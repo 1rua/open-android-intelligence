@@ -179,17 +179,17 @@ class ExpressiveMotionNavigationTest {
     }
 
     @Test
-    fun remoteLoginSharedBoundsAndMorphingButtonsWorkInStandardMode() {
+    fun remoteLoginSharedBoundsAndPrimaryButtonsWorkInStandardMode() {
         assertRemoteLoginMotion(MotionPolicy(reduceMotion = false, durationScale = 1f))
     }
 
     @Test
-    fun remoteLoginSharedBoundsAndMorphingButtonsDegradeWithReduceMotion() {
+    fun remoteLoginSharedBoundsAndPrimaryButtonsDegradeWithReduceMotion() {
         assertRemoteLoginMotion(MotionPolicy(reduceMotion = true, durationScale = 1f))
     }
 
     @Test
-    fun remoteLoginSharedBoundsAndMorphingButtonsDegradeWithZeroDurationScale() {
+    fun remoteLoginSharedBoundsAndPrimaryButtonsDegradeWithZeroDurationScale() {
         assertRemoteLoginMotion(MotionPolicy(reduceMotion = false, durationScale = 0f))
     }
 
@@ -261,8 +261,8 @@ class ExpressiveMotionNavigationTest {
         listOf(840.dp, 839.dp, 960.dp).forEach { nextWidth ->
             compose.runOnIdle { width = nextWidth }
             compose.waitForIdle()
-            compose.onNodeWithText("外观与交互").assertIsDisplayed()
-            val currentOffset = compose.onNode(androidx.compose.ui.test.hasScrollAction())
+            compose.onNodeWithText(context.getString(UiR.string.settings_section_theme_mode)).assertExists()
+            val currentOffset = compose.onNode(androidx.compose.ui.test.hasScrollAction() and androidx.compose.ui.test.hasAnyAncestor(androidx.compose.ui.test.hasTestTag("settings-navigation")))
                 .fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
             assertEquals("跨 840dp 断点移动 SettingsNavHost 后滚动位置不得丢失", initialOffset, currentOffset, 1f)
             assertEquals(0, dismissals)
@@ -297,7 +297,7 @@ class ExpressiveMotionNavigationTest {
             }
         }
 
-        // 官方模式：GitHub 主按钮复用 M3MorphingButton，保留 Button 语义与 >= 48dp 热区
+        // 官方模式：GitHub 主按钮复用官方组件，保留 Button 语义与 >= 48dp 热区
         val githubLabel = context.getString(UiR.string.remote_login_github)
         compose.onNodeWithTag("remote-official-login").assertIsDisplayed()
         compose.onNodeWithText(githubLabel)

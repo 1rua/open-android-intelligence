@@ -1,7 +1,8 @@
 package com.openandroidintelligence.conversation.workbench
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.semantics.role
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -31,7 +32,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -148,14 +148,16 @@ private fun PermissionPresetListBody(
                 modifier = Modifier.testTag(SessionQuickControlTags.PERMISSION_ERROR),
             )
         }
-        options.forEach { option ->
-            val isSelected = option.value == permission.currentPreset
-            PermissionPresetOptionCard(
-                option = option,
-                selected = isSelected,
-                busy = permission.busy,
-                onClick = { if (!permission.busy && !isSelected) onSelectPreset(option.value) },
-            )
+        Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
+            options.forEach { option ->
+                val isSelected = option.value == permission.currentPreset
+                PermissionPresetOptionCard(
+                    option = option,
+                    selected = isSelected,
+                    busy = permission.busy,
+                    onClick = { if (!permission.busy && !isSelected) onSelectPreset(option.value) },
+                )
+            }
         }
     }
 }
@@ -176,13 +178,14 @@ private fun PermissionPresetOptionCard(
     }
 
     Surface(
+        selected = selected,
+        onClick = onClick,
+        enabled = !busy,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(AppRadius.Card))
-            .semantics { this.selected = selected }
-            .clickable(enabled = !busy, role = Role.RadioButton, onClick = onClick)
+            .semantics { role = Role.RadioButton }
             .testTag(SessionQuickControlTags.permissionOption(option.value)),
-        shape = RoundedCornerShape(AppRadius.Card),
+        shape = MaterialTheme.shapes.medium,
         color = palette.container,
         contentColor = palette.content,
         border = BorderStroke(Dimensions.StrokeHairline, palette.border),

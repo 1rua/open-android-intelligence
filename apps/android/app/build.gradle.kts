@@ -15,7 +15,6 @@ import org.gradle.api.tasks.TaskAction
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
@@ -71,6 +70,19 @@ tasks.withType<Test>().configureEach {
         jvmArgs("-Xlog:gc:file=$performancePath/gc-%p.log:time,uptime")
         doFirst { File(performancePath).mkdirs() }
     }
+    // 源码守卫也读取其他 UI 模块。跨模块新增违规必须使测试缓存失效。
+    val uiModules = listOf("app", "conversation-ui", "assistant-holder", "plugin-ui", "screen-control", "design-system")
+    val uiSetFile = rootProject.layout.projectDirectory.file("ci/ui-source-sets.txt")
+    val uiSets = providers.fileContents(uiSetFile).asText.get().lines().filter(String::isNotBlank)
+    inputs.file(uiSetFile).withPathSensitivity(PathSensitivity.RELATIVE)
+    val uiSources = uiModules.map { module ->
+        rootProject.fileTree("$module/src") {
+            include(uiSets.map { "$it/**/*.kt" })
+        }
+    }
+    inputs.files(uiSources).withPropertyName("uiSources").withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file(rootProject.file("ci/material-token-baseline.txt")).withPropertyName("materialTokenBaseline")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
     // 参考插件的真实编译产物与清单：测试用它们构造与发布同构的签名包，
     // 因此这些输入变动必须让测试失效，不能复用旧结果。
     for (spec in listOf(
@@ -155,7 +167,7 @@ abstract class StageBundledPlugins : DefaultTask() {
     }
 }
 
-val stageBundledPlugins by tasks.registering(StageBundledPlugins::class) {
+val stageBundledPlugins = tasks.register<StageBundledPlugins>("stageBundledPlugins") {
     bundleRequired.set(requireBundledPlugins)
     pluginIds.set(bundledPlugins.joinToString(",") { "${it.name}=${it.pluginId}" })
     bundledPluginsDirectory.get().takeIf(String::isNotBlank)?.let { signedPackages.set(file(it)) }
@@ -282,6 +294,7 @@ android {
     }
     testOptions.unitTests.apply {
         isIncludeAndroidResources = true
+        val recordScreenshots = providers.gradleProperty("oai.recordScreenshots").map(String::toBooleanStrict).orElse(false)
         all {
             // Resolve to a plain String: closing over a Project-derived File
             // captured the script/Project object and made the configuration
@@ -289,6 +302,11 @@ android {
             val testHomePath = rootProject.layout.projectDirectory
                 .dir(".gradle/robolectric-home").asFile.absolutePath
             it.systemProperty("user.home", testHomePath)
+            // 常规测试只验证已入库的截图，显式录制时每次执行并禁止缓存写入。
+            it.systemProperty("roborazzi.test.record", recordScreenshots.get())
+            it.systemProperty("roborazzi.test.verify", !recordScreenshots.get())
+            it.outputs.upToDateWhen { !recordScreenshots.get() }
+            it.outputs.doNotCacheIf("录制会写回截图基准") { recordScreenshots.get() }
             // Robolectric downloads its android-all runtime into `user.home`.
             // The directory must exist, or every test fails in
             // MavenDependencyResolver with FileNotFoundException. Only the plain
@@ -298,7 +316,7 @@ android {
     }
     if (providers.gradleProperty("oai.testPerformance").orElse("false").get().toBooleanStrict()) {
         // 性能实验才注册公开的 Robolectric 统计插件，普通门禁不额外开启其统计器。
-        sourceSets.getByName("test").resources.srcDir("src/testPerformance/resources")
+        sourceSets.getByName("test").resources.directories.add("src/testPerformance/resources")
     }
 }
 
@@ -369,6 +387,7 @@ tasks.matching { it.name.matches(Regex("(package|bundle).*Release|sign.*ReleaseB
 }
 
 dependencies {
+    implementation(project(":design-system"))
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation(project(":ui-resources"))
     implementation(project(":core-model"))
@@ -390,7 +409,7 @@ dependencies {
     runtimeOnly(project(":notification-host"))
     runtimeOnly(project(":device-primitives"))
 
-    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    implementation(platform(libs.compose.bom))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
@@ -398,7 +417,7 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.animation:animation")
-    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation(libs.activity.compose)
     implementation("androidx.navigation:navigation-compose:2.8.5")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
@@ -410,16 +429,20 @@ dependencies {
     // 应用更新使用独立客户端；Call.cancel 可立即中止正在读取的响应。
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi:1.81.0")
+    testImplementation("org.jetbrains.kotlin:kotlin-compiler-embeddable:2.2.10")
     // API 36 tests require JDK 21; application bytecode remains Java 17.
     testImplementation("org.robolectric:robolectric:4.16")
     testImplementation("androidx.test:core:1.6.1")
     // Compose 界面语义测试：禁用态条目的点击门控只在组件层保证，
     // 需要在界面层用语义树验证「点了没反应」。
-    testImplementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    testImplementation(platform(libs.compose.bom))
     testImplementation("androidx.compose.ui:ui-test-junit4")
     testImplementation("androidx.compose.ui:ui-test-manifest")
-    androidTestImplementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    androidTestImplementation(platform(libs.compose.bom))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4-accessibility")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("junit:junit:4.13.2")

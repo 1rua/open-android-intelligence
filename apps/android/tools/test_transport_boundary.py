@@ -39,7 +39,8 @@ class TransportBoundaryTest(unittest.TestCase):
         properties = (ROOT / "gradle" / "wrapper" / "gradle-wrapper.properties").read_text(
             encoding="utf-8"
         )
-        self.assertIn("gradle-8.12-bin.zip", properties)
+        self.assertIn("gradle-9.6.0-bin.zip", properties)
+        self.assertRegex(properties, r"(?m)^distributionSha256Sum=[0-9a-f]{64}$")
         self.assertTrue((ROOT / "gradle" / "wrapper" / "gradle-wrapper.jar").is_file())
 
     def test_closed_contract_modules_are_registered_and_scanned(self):

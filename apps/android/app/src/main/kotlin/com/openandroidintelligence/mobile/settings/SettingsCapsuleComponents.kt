@@ -1,14 +1,9 @@
 package com.openandroidintelligence.mobile.settings
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.defaultMinSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Badge
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -16,11 +11,9 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -28,18 +21,12 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 
-private val FilterPillShape = RoundedCornerShape(AppRadius.Compact)
-private val CompactPillPadding = PaddingValues(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall)
-private val CompactPillMinHeight = 40.dp
-private val LargeFontFieldShape = RoundedCornerShape(AppRadius.Card)
 internal const val LARGE_FONT_FIELD_SCALE_THRESHOLD = 1.25f
 
 /**
- * 统一全圆角胶囊输入框：供能力详情页关键词/号码筛选与应用选择器搜索栏共享。
+ * 统一描边输入框：供能力详情页关键词/号码筛选与应用选择器搜索栏共享。
  */
 @Composable
 internal fun SettingsPillTextField(
@@ -50,7 +37,6 @@ internal fun SettingsPillTextField(
     enabled: Boolean = true,
     leadingIcon: (@Composable () -> Unit)? = null,
 ) {
-    val colors = MaterialTheme.colorScheme
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val allowHintWrap = LocalDensity.current.fontScale > LARGE_FONT_FIELD_SCALE_THRESHOLD
@@ -59,39 +45,23 @@ internal fun SettingsPillTextField(
         onValueChange = { next -> onValueChange(if (allowHintWrap) next.replace("\n", "") else next) },
         enabled = enabled,
         singleLine = !allowHintWrap,
-        shape = if (allowHintWrap) LargeFontFieldShape else CircleShape,
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
         keyboardActions = KeyboardActions(onDone = { keyboardController?.hide(); focusManager.clearFocus() }),
         placeholder = {
             Text(
                 text = placeholder,
-                style = MaterialTheme.typography.bodyMedium,
                 maxLines = if (allowHintWrap) Int.MAX_VALUE else 1,
                 overflow = if (allowHintWrap) TextOverflow.Clip else TextOverflow.Ellipsis,
             )
         },
         leadingIcon = leadingIcon,
-        textStyle = MaterialTheme.typography.bodyMedium,
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = colors.primary,
-            unfocusedBorderColor = colors.outline,
-            disabledBorderColor = colors.outlineVariant,
-            focusedContainerColor = Color.Transparent,
-            unfocusedContainerColor = Color.Transparent,
-            disabledContainerColor = Color.Transparent,
-            focusedPlaceholderColor = colors.onSurfaceVariant,
-            unfocusedPlaceholderColor = colors.onSurfaceVariant,
-            focusedLeadingIconColor = colors.onSurfaceVariant,
-            unfocusedLeadingIconColor = colors.onSurfaceVariant,
-        ),
-        // 胶囊输入不绘制外浮边框 label，通过持久 contentDescription 确保输入有值时屏幕阅读器仍可识别用途。
+        textStyle = MaterialTheme.typography.bodyLarge,
+        // 输入内容覆盖占位提示后，读屏仍能识别字段用途。
         modifier = modifier.semantics { contentDescription = placeholder },
     )
 }
 
-/**
- * 统一圆角胶囊 Tonal 按钮：供「添加」、未就绪授权引导及应用选择器批量操作复用。
- */
+/** 直接授权入口保留较高强调级别，普通编辑动作使用填充色调按钮。 */
 @Composable
 internal fun SettingsTonalPillButton(
     label: String,
@@ -101,38 +71,27 @@ internal fun SettingsTonalPillButton(
     emphasized: Boolean = false,
     maxLines: Int = 1,
 ) {
-    val colors = MaterialTheme.colorScheme
-    val buttonColors = if (emphasized) {
-        ButtonDefaults.filledTonalButtonColors(
-            containerColor = colors.primaryContainer,
-            contentColor = colors.onPrimaryContainer,
-        )
-    } else {
-        ButtonDefaults.filledTonalButtonColors(
-            containerColor = colors.surfaceContainerHigh,
-            contentColor = colors.onSurface,
-        )
-    }
-    FilledTonalButton(
-        onClick = onClick,
-        enabled = enabled,
-        shape = CircleShape,
-        colors = buttonColors,
-        contentPadding = CompactPillPadding,
-        modifier = modifier.defaultMinSize(minHeight = CompactPillMinHeight),
-    ) {
+    val content: @Composable () -> Unit = {
         Text(
             text = label,
-            style = MaterialTheme.typography.labelLarge,
             maxLines = maxLines,
             overflow = if (maxLines == 1) TextOverflow.Ellipsis else TextOverflow.Clip,
         )
     }
+    if (emphasized) {
+        Button(
+            onClick = onClick, enabled = enabled, modifier = modifier,
+            shapes = ButtonDefaults.shapes(),
+        ) { content() }
+    } else {
+        FilledTonalButton(
+            onClick = onClick, enabled = enabled, modifier = modifier,
+            shapes = ButtonDefaults.shapes(),
+        ) { content() }
+    }
 }
 
-/**
- * 统一筛选胶囊：选中态使用柔和 `secondaryContainer` 填充，未选中态使用 `outline` 描边。
- */
+/** 选中、按下及禁用反馈都由筛选芯片提供。 */
 @Composable
 internal fun SettingsFilterPill(
     label: String,
@@ -141,65 +100,25 @@ internal fun SettingsFilterPill(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val colors = MaterialTheme.colorScheme
     FilterChip(
         selected = selected,
         onClick = onClick,
         enabled = enabled,
-        shape = FilterPillShape,
-        label = {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        },
-        border = FilterChipDefaults.filterChipBorder(
-            enabled = enabled,
-            selected = selected,
-            borderColor = colors.outline,
-            selectedBorderColor = Color.Transparent,
-            disabledBorderColor = colors.outlineVariant,
-        ),
-        colors = FilterChipDefaults.filterChipColors(
-            containerColor = Color.Transparent,
-            labelColor = colors.onSurface,
-            selectedContainerColor = colors.secondaryContainer,
-            selectedLabelColor = colors.onSecondaryContainer,
-        ),
+        shapes = FilterChipDefaults.shapes(),
+        label = { Text(label) },
         modifier = modifier,
     )
 }
 
-/**
- * 统一低调圆角状态标签：用于已就绪权限等无需强调的只读状态。
- */
+/** 权限就绪和只读状态使用官方徽章，保持文本标签与读屏节点一致。 */
 @Composable
-internal fun SettingsStatusPill(
-    text: String,
-    modifier: Modifier = Modifier,
-    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
-    contentColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
-    borderColor: Color? = null,
-) {
-    Text(
-        text = text,
-        style = MaterialTheme.typography.labelMedium,
-        color = contentColor,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        modifier = modifier
-            .background(color = containerColor, shape = CircleShape)
-            .then(
-                if (borderColor != null) {
-                    Modifier.border(Dimensions.StrokeHairline, borderColor, CircleShape)
-                } else {
-                    Modifier
-                },
-            )
-            .padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceTiny),
-    )
+internal fun SettingsStatusPill(text: String, modifier: Modifier = Modifier) {
+    Badge(
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+    ) {
+        Text(text, modifier = modifier)
+    }
 }
 
 /**

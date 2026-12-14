@@ -8,6 +8,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
@@ -43,11 +45,11 @@ class CapabilityAuthorizationControlsTest {
                 CapabilityAuthorizationControls(plugin, read, true, policy, { saved = it; policy = it }, title())
             }
         }
-        compose.onNodeWithTag("capability-mode:$plugin:$read:READ_ONLY").assertIsEnabled().performClick()
+        compose.onNodeWithTag("capability-mode:$plugin:$read:READ_ONLY").assertHeightIsAtLeast(48.dp).assertIsEnabled().performClick()
         compose.onNodeWithTag("capability-mode:$plugin:$read:READ_ONLY").assertIsSelected()
         assertEquals(original.copy(mode = CapabilityAuthorizationMode.READ_ONLY), saved)
         compose.onNodeWithTag("capability-mode:$plugin:$read:AUTOMATIC").performClick()
-        compose.onNodeWithTag("capability-enabled:$plugin:$read").assertIsOff().performClick()
+        compose.onNodeWithTag("capability-enabled:$plugin:$read").assertHeightIsAtLeast(48.dp).assertIsOff().performClick()
         assertEquals(original.copy(enabled = true, mode = CapabilityAuthorizationMode.AUTOMATIC), saved)
         compose.onNodeWithText("设置保存在本地。系统权限与确认提示仍需单独允许。", substring = true).assertExists()
     }

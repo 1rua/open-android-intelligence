@@ -38,9 +38,9 @@
     <string name="conv_composer_attachment_err_code">错误代码：%1$s</string>
     <string name="conv_composer_generation_queued">消息已接收，等待回复</string>
     <string name="conv_composer_generation_running">正在接收回复</string>
-    <string name="conv_composer_generation_cancel_requested">正在请求停止，等待 Gateway 确认</string>
+    <string name="conv_composer_generation_cancel_requested">正在请求停止，等待确认</string>
     <string name="conv_composer_generation_cancelled">本次生成已停止</string>
-    <string name="conv_composer_generation_stop_unsupported">当前 Gateway 不支持停止生成</string>
+    <string name="conv_composer_generation_stop_unsupported">当前不支持停止生成</string>
     <string name="conv_composer_queue_cd">排队等待当前任务完成</string>
     <string name="conv_composer_queue_label">排队</string>
     <string name="conv_composer_steer_cd">引导当前任务</string>
@@ -105,7 +105,7 @@
     <string name="conv_timeline_action_copied">复制成功</string>
     <string name="conv_timeline_send_failed_with_code">发送失败 · %1$s</string>
     <string name="conv_timeline_waiting_merge">等待合并</string>
-    <string name="conv_timeline_waiting_gateway">等待 Gateway 接收</string>
+    <string name="conv_timeline_waiting_gateway">等待接收</string>
     <string name="conv_timeline_streaming_output">正在输出…</string>
     <string name="conv_timeline_thinking_indicator">正在思考</string>
     <string name="conv_timeline_scroll_to_latest">回到最新</string>
@@ -160,8 +160,7 @@
     <string name="conv_browser_sort_recent">最近更新</string>
     <string name="conv_browser_sort_cd">会话排序</string>
     <string name="conv_browser_sort_by_update_desc">按更新时间倒序</string>
-    <string name="conv_browser_mgmt_unsupported">此 Gateway 暂不支持会话管理，请更新 Gateway。</string>
-    <string name="conv_browser_mgmt_need_online">连接 Gateway 后可管理会话。</string>
+    <string name="conv_browser_mgmt_need_online">连接后可管理会话。</string>
     <string name="conv_browser_mgmt_saving">正在保存会话设置…</string>
     <string name="conv_browser_mgmt_local_storage_hint">文件夹与排序保存在本机；长按会话可拖动排序</string>
     <string name="conv_browser_mgmt_drag_hint">长按会话并拖动可调整顺序</string>
@@ -176,7 +175,7 @@
     <string name="conv_browser_dialog_move_folder_title">移动到文件夹</string>
     <string name="conv_browser_dialog_move_folder_empty_hint">请先在“管理文件夹”中新建文件夹。</string>
     <string name="conv_browser_dialog_delete_thread_title">删除对话</string>
-    <string name="conv_browser_dialog_delete_thread_message">确定删除“%1$s”？对话记录将从 Gateway 删除。</string>
+    <string name="conv_browser_dialog_delete_thread_message">确定删除“%1$s”？对话记录将从远端删除。</string>
     <string name="conv_browser_unnamed_thread">未命名对话</string>
     <string name="conv_browser_folder_mgmt_title">管理文件夹</string>
     <string name="conv_browser_folder_mgmt_empty">暂无文件夹</string>
@@ -227,8 +226,8 @@
     <string name="conv_approval_outcome_expired_awaiting">审批已超时，命令不会再执行</string>
     <string name="conv_approval_outcome_expired_normal">审批已超时，命令没有执行</string>
     <string name="conv_approval_outcome_withdrawn">审批已撤回，命令没有执行</string>
-    <string name="conv_approval_outcome_unknown">审批结果未知，请以 Gateway 记录为准</string>
-    <string name="conv_approval_unsupported_gateway">该网关不支持审批卡片，请用 /approve 文本命令回复。</string>
+    <string name="conv_approval_outcome_unknown">审批结果未知，请以远端记录为准</string>
+    <string name="conv_approval_unsupported_gateway">当前不支持审批卡片，请用 /approve 文本命令回复。</string>
     <string name="conv_approval_choice_once">允许一次</string>
     <string name="conv_approval_choice_session">本次会话允许</string>
     <string name="conv_approval_choice_always">添加到白名单</string>
@@ -249,6 +248,8 @@
     <string name="conv_workbench_start_chat_prompt">发送消息开始对话</string>
     <string name="conv_workbench_title_rename_dialog">重命名对话</string>
     <string name="conv_workbench_title_rename_label">对话标题</string>
+    <string name="conv_sidebar_collapse">收起会话栏</string>
+    <string name="conv_sidebar_expand">展开会话栏</string>
     <string name="conv_workbench_cd_open_drawer">打开会话抽屉</string>
     <string name="conv_workbench_cd_new_conversation">新建对话</string>
     <string name="conv_workbench_cd_more_actions">更多操作</string>
@@ -258,7 +259,7 @@
     <string name="conv_workbench_empty_headline">有什么想聊的？</string>
     <string name="conv_workbench_empty_subtitle">随时向 Agent 提问，或发送图片与文件。</string>
     <string name="conv_workbench_action_new_conversation">新建对话</string>
-    <string name="conv_workbench_empty_command_hint">输入 / 可查看此 Gateway 提供的命令。</string>
+    <string name="conv_workbench_empty_command_hint">输入 / 可查看可用命令。</string>
     <string name="conv_workbench_creating_thread">正在创建对话…</string>
     <string name="conv_drawer_nav_attachments">附件库</string>
     <string name="conv_drawer_nav_settings">设置</string>
@@ -271,7 +272,7 @@
 
     <!-- 8. 屏幕圈选交互 (ScreenSelectionOverlay) -->
     <string name="conv_selection_cd_screen">屏幕圈选</string>
-    <string name="conv_selection_current_bounds">当前选区 %1$d × %2$d</string>
+    <string name="conv_selection_current_bounds">当前选区 %1$d × %2$d dp</string>
     <string name="conv_selection_none_selected">尚未选择区域</string>
     <string name="conv_selection_btn_freehand">自由圈选</string>
     <string name="conv_selection_btn_rectangle">切换矩形选区</string>
@@ -289,7 +290,7 @@
     <string name="conv_selection_edge_top">上边界</string>
     <string name="conv_selection_edge_right">右边界</string>
     <string name="conv_selection_edge_bottom">下边界</string>
-    <string name="conv_selection_size_constraint">选区至少需要 %1$d dp，并且必须位于截图范围内。</string>
+    <string name="conv_selection_size_constraint">选区至少需要 %1$ddp，并且必须位于截图范围内。</string>
     <string name="conv_selection_action_confirm">确认选区</string>
     <string name="conv_selection_slider_cd">%1$s，可调节</string>
     <string name="conv_selection_slider_state">%1$d像素</string>
@@ -371,10 +372,10 @@
     <string name="conv_md_toast_link_open_failed">无法打开链接</string>
 
     <!-- 12. 状态视图与错误提示 (StateViews) -->
-    <string name="conv_state_fallback_content">暂时无法取得内容。请检查连接后重试；若持续失败，请检查 Gateway 服务。</string>
-    <string name="conv_state_fallback_connection">无法连接 Gateway。请检查地址与网络，并确认 App 与插件版本一致后重试；若持续失败，请查看 Gateway 服务与日志。</string>
-    <string name="conv_state_session_rejected">登录已成功，但 Gateway 拒绝了事件通道的会话认证，本机授权已冻结。账号资料和历史记录已保留，请重新登录；若持续发生，请检查 Gateway 的会话与设备认证配置。</string>
-    <string name="conv_state_session_revoked">当前 Gateway 会话已被撤销，本机授权已冻结。账号资料和历史记录已保留，请重新登录。</string>
+    <string name="conv_state_fallback_content">暂时无法取得内容，请检查连接后重试。</string>
+    <string name="conv_state_fallback_connection">无法连接 Remote。请检查地址与网络，并确认 App 与插件版本一致后重试。若持续失败，请查看服务运行日志。</string>
+    <string name="conv_state_session_rejected">登录成功，但实时事件通道认证失败，本机授权已冻结。账号资料和历史记录已保留，请重新登录。若持续发生，请检查会话与设备认证配置。</string>
+    <string name="conv_state_session_revoked">当前登录会话已被撤销，本机授权已冻结。账号资料和历史记录已保留，请重新登录。</string>
     <string name="conv_state_stage_session_setup">本机会话</string>
     <string name="conv_state_stage_pairing_state">本机授权状态</string>
     <string name="conv_state_stage_device_execution">本机设备功能</string>
@@ -387,14 +388,14 @@
     <string name="conv_state_local_save_failed">会话记录保存失败，同步已暂停。请检查存储空间后重新进入会话重试；暂勿重复发送原消息。</string>
     <string name="conv_state_sync_data_unprocessed">会话同步数据未能处理，本机记录已保留。请重新进入会话重试；若持续失败，请检查 App 与 Core 的版本兼容性。</string>
     <string name="conv_state_device_key_upgrade">设备认证已修复，请重新登录一次以更新设备公钥。</string>
-    <string name="conv_state_master_key_unavailable">网关暂时无法保存附件或发送消息（主密钥来源不可用）。请重启网关；若持续发生，请让网关部署者检查密钥文件的路径、所有者与权限。</string>
+    <string name="conv_state_master_key_unavailable">主密钥不可用，暂时无法保存附件或发送消息。请重启服务。若仍未恢复，请联系管理员检查密钥文件的路径、所有者与权限。</string>
     <string name="conv_state_approval_unavailable">审批卡暂时无法显示，命令仍在等待执行。请回复 /approve 或 /deny 完成审批。</string>
     <string name="conv_state_approval_timeout">审批已超时，命令未执行。如需执行请让 Agent 重新发起。</string>
-    <string name="conv_state_approval_not_delivered">审批决策没有送达 Gateway，卡片已恢复为可点击，请重试。</string>
+    <string name="conv_state_approval_not_delivered">审批决定未送达，请在卡片上重试。</string>
     <string name="conv_state_steer_delivered">引导消息已交给 Agent，由 Agent 处理当前任务。</string>
     <string name="conv_state_steer_attachments_rejected">实时引导只接受文本；带附件的消息请选择排队。</string>
     <string name="conv_state_steer_failed">引导消息未提交，草稿已保留，请重试。</string>
-    <string name="conv_state_mgmt_unsupported">当前 Gateway 不支持会话管理，请安装配套网关更新后重试。</string>
+    <string name="conv_state_mgmt_unsupported">当前无法管理会话。</string>
     <string name="conv_state_delete_unsupported">当前 Agent 不支持删除对话，会话记录已保留。</string>
     <string name="conv_state_archive_unsupported">当前 Agent 不支持归档操作，会话记录已保留。</string>
     <string name="conv_state_rename_unsupported">当前 Agent 不支持重命名对话。</string>
@@ -403,47 +404,47 @@
     <string name="conv_state_conversation_busy">会话仍有发送或任务正在处理，请等待结束后再归档或删除。</string>
     <string name="conv_state_organization_conflict">另一端已修改文件夹或排序，已重新同步，请重试这次操作。</string>
     <string name="conv_state_folder_not_found">文件夹已发生变化，请刷新会话列表后重试。</string>
-    <string name="conv_state_mgmt_failed">Gateway 尚未确认这次会话修改，请刷新列表并重试。</string>
+    <string name="conv_state_mgmt_failed">会话修改尚未确认，请刷新列表后重试。</string>
     <string name="conv_state_thread_sync_failed">历史会话同步失败，已保留本机记录。请检查连接后刷新。</string>
     <string name="conv_state_conversation_creating">正在等待 Agent 返回新会话，请稍候。</string>
-    <string name="conv_state_create_missing_result">Agent 已经回话了，但没有返回新建会话的结果，无法确认新会话的标识，因此仍停留在原会话。通常意味着当前 Gateway/宿主未实现该命令入口，请重启或升级后重试。</string>
-    <string name="conv_state_app_create_unsupported">该 Gateway 不支持由 App 新建对话。App 不会创建只有本机可见的会话，请升级 Gateway 或联系部署者。</string>
+    <string name="conv_state_create_missing_result">Agent 已回复，但未返回新会话标识，仍停留在原会话。请确认当前 Agent 支持新建会话后重试。</string>
+    <string name="conv_state_app_create_unsupported">当前不支持从 App 新建对话，请联系管理员。</string>
     <string name="conv_state_create_unavailable">还没有可承接新对话的会话，请先发送一条消息。</string>
-    <string name="conv_state_create_timeout">Agent 迟迟没有返回新建的会话，已停在原会话。请确认 Gateway 与 Agent 正在运行后重试。</string>
+    <string name="conv_state_create_timeout">Agent 尚未返回新会话，仍停留在原会话。请确认连接正常且 Agent 正在运行后重试。</string>
     <string name="conv_state_create_stopped">已停止等待新建对话，仍停留在原会话。可以重新点击「新建对话」。</string>
     <string name="conv_state_outcome_unknown">操作结果尚未确认。请刷新核实，避免重复提交。</string>
-    <string name="conv_state_create_failed_fallback">新建对话失败，已停留在原会话，本地没有留下与 Gateway 不一致的会话。请检查连接后重试。</string>
-    <string name="conv_state_rename_failed">网关没有保存这次重命名，已恢复原标题。请确认网关版本支持会话重命名。</string>
-    <string name="conv_state_request_body_invalid">网关拒绝了这次请求的内容，请更新 App 或检查网关版本。</string>
+    <string name="conv_state_create_failed_fallback">新建对话失败，已停留在原会话。请检查连接后重试。</string>
+    <string name="conv_state_rename_failed">重命名未保存，已恢复原标题。请确认当前服务支持重命名。</string>
+    <string name="conv_state_request_body_invalid">请求内容被拒绝，请更新 App 或检查服务版本。</string>
     <string name="conv_state_cursor_expired">会话进度已过期，请刷新以重新同步内容。</string>
-    <string name="conv_state_url_scheme_unsupported">网关地址不受支持，请使用 http:// 或 https:// 开头的地址。</string>
-    <string name="conv_state_missing_tls_identity">Gateway 未提供可核验的 TLS 身份，已按安全要求拒绝连接。</string>
-    <string name="conv_state_protocol_mismatch">App 与 Gateway 协议版本不一致（或连接已失效），连接被拒绝。请把 App 与插件升级到同一版本后重试；若刚升级过，重新登录一次即可。</string>
-    <string name="conv_state_host_incompatible">Gateway 与当前 Agent 宿主版本不兼容，请在 Agent 端升级插件或宿主后重试。</string>
-    <string name="conv_state_gateway_connecting_fallback">Gateway 正在连接或连接未完成。请确认地址指向有效的 Gateway 服务，并检查版本与运行日志。</string>
+    <string name="conv_state_url_scheme_unsupported">不支持此服务地址，请使用 http:// 或 https:// 开头的地址。</string>
+    <string name="conv_state_missing_tls_identity">无法核验服务器的 TLS 身份，已拒绝连接。</string>
+    <string name="conv_state_protocol_mismatch">App 与服务端协议版本不一致或连接已失效。请将 App 与插件升级到同一版本后重试。若刚升级过，请重新登录。</string>
+    <string name="conv_state_host_incompatible">插件与当前 Agent 宿主版本不兼容，请在 Agent 端升级插件或宿主后重试。</string>
+    <string name="conv_state_gateway_connecting_fallback">连接尚未完成，请确认服务地址，并检查版本与运行日志。</string>
     <string name="conv_state_attachment_read_failed">Agent 无法读取附件，请重新选择文件后重试。</string>
     <string name="conv_state_attachment_unsupported">Agent 不支持处理此附件格式。</string>
     <string name="conv_state_model_attachment_rejected">模型拒绝了包含附件的请求格式，请检查 Agent 端模型配置。</string>
-    <string name="conv_state_agent_unavailable_attachment_queued">Agent 当前不可用，附件已由 Gateway 接收但尚未处理。</string>
+    <string name="conv_state_agent_unavailable_attachment_queued">Agent 当前不可用，附件已接收但尚未处理。</string>
     <string name="conv_state_idempotency_conflict">这次请求与已有操作冲突，请刷新会话核实结果。</string>
-    <string name="conv_state_unauthorized">登录凭据已失效，请前往账号与 Gateway 重新登录。</string>
-    <string name="conv_state_forbidden">当前账号没有访问权限，请检查账号或联系 Gateway 管理员。</string>
-    <string name="conv_state_ssl_error">无法验证 Gateway 的安全连接，请检查地址与证书配置。</string>
-    <string name="conv_state_attachment_storage_unavailable">Gateway 附件存储空间不可用，请检查 Agent 端磁盘空间后重试。</string>
-    <string name="conv_state_payload_too_large">Gateway 或反向代理拒绝了上传请求，请检查服务端存储与代理配置。</string>
+    <string name="conv_state_unauthorized">登录凭据已失效，请前往「连接与账号」重新登录。</string>
+    <string name="conv_state_forbidden">当前账号没有访问权限，请检查账号或联系管理员。</string>
+    <string name="conv_state_ssl_error">无法验证安全连接，请检查地址与证书配置。</string>
+    <string name="conv_state_attachment_storage_unavailable">远端附件存储空间不可用，请检查 Agent 端磁盘空间后重试。</string>
+    <string name="conv_state_payload_too_large">上传请求被拒绝，请检查服务端存储与代理配置。</string>
     <string name="conv_state_rate_limit">请求过于频繁，请稍后重试。</string>
-    <string name="conv_state_no_reply">Gateway 一直没有返回回复。已尝试重新同步会话，若仍无内容请检查 Gateway 与 Agent 是否在运行。</string>
-    <string name="conv_state_sync_unconfirmed">会话同步进度尚未获 Gateway 确认，本机记录已保留。请检查连接后重新进入会话重试同步，避免重复发送原消息。</string>
+    <string name="conv_state_no_reply">暂未收到回复，已尝试重新同步会话。若仍无内容，请检查连接和 Agent 运行状态。</string>
+    <string name="conv_state_sync_unconfirmed">会话同步进度尚未确认，本机记录已保留。请检查连接后重新进入会话重试同步，避免重复发送原消息。</string>
     <string name="conv_state_sync_read_failed">读取会话同步数据失败，本机记录已保留。请重新进入会话重试；若持续失败，请检查 App、Core 与 Agent 的版本兼容性。</string>
-    <string name="conv_state_stream_disconnected">与 Gateway 的实时通道已断开，暂时收不到新回复。</string>
+    <string name="conv_state_stream_disconnected">实时通道已断开，暂时收不到新回复。请检查网络和服务状态后重试。</string>
     <string name="conv_state_timeout">连接超时，请检查网络后重试。</string>
-    <string name="conv_state_network_error">暂时无法连接 Gateway，请检查网络和服务地址后重试。</string>
+    <string name="conv_state_network_error">暂时无法连接，请检查网络和服务地址后重试。</string>
     <string name="conv_stream_health_idle">实时通道未建立</string>
     <string name="conv_stream_health_connecting">正在连接…</string>
     <string name="conv_stream_health_live">已连接</string>
     <string name="conv_stream_health_reconnecting">重连中…</string>
     <string name="conv_stream_health_failed">通道已断开</string>
-    <string name="conv_stream_hint_connecting">正在连接 Gateway…</string>
+    <string name="conv_stream_hint_connecting">正在连接…</string>
     <string name="conv_stream_hint_reconnecting">连接中断，正在重连…</string>
     <string name="conv_stream_hint_failed">实时通道已断开，暂时收不到回复</string>
 
@@ -493,13 +494,13 @@
     <string name="conv_notice_new_conversation">已创建新对话</string>
 
     <!-- 16. 主 App 会话交互界面 (BubbleConversationActivity & NativeAgentSessionsScreen 等) -->
-    <string name="conv_bubble_gateway_runtime_unavailable">Gateway 运行环境不可用</string>
+    <string name="conv_bubble_gateway_runtime_unavailable">连接服务暂不可用</string>
     <string name="conv_bubble_link_invalid">会话链接无效</string>
-    <string name="conv_bubble_connecting_gateway">正在连接 Gateway…</string>
+    <string name="conv_bubble_connecting_gateway">正在连接…</string>
     <string name="conv_bubble_discovering_agent">正在查找该 Agent…</string>
     <string name="conv_bubble_other_account">此气泡属于其他账号，无法读取或回复</string>
-    <string name="conv_bubble_connection_failed">Gateway 连接失败，请在应用中重新连接</string>
-    <string name="conv_bubble_not_connected">Gateway 尚未连接，请在应用中连接后重试</string>
+    <string name="conv_bubble_connection_failed">连接失败，请在应用中重新连接</string>
+    <string name="conv_bubble_not_connected">尚未连接，请在应用中连接后重试</string>
     <string name="conv_bubble_action_session_list">会话列表</string>
     <string name="conv_bubble_title_all_sessions">全部会话</string>
     <string name="conv_bubble_title_agent_session">Agent 会话</string>
@@ -606,12 +607,12 @@
     <string name="assistant_disconnected_desc">助理进程无法访问主进程的对话状态。请先打开 App，再从系统助理重新唤起。</string>
     <string name="assistant_disconnected_action_open_app">打开 App</string>
     <string name="assistant_gateway_status_disconnected_service">助理服务未连接</string>
-    <string name="assistant_gateway_status_disconnected_gateway">Gateway 未连接</string>
-    <string name="assistant_gateway_status_stopping">Gateway 已连接 · 正在停止生成</string>
-    <string name="assistant_gateway_status_generating">Gateway 已连接 · 正在生成</string>
-    <string name="assistant_gateway_status_connected">Gateway 已连接</string>
+    <string name="assistant_gateway_status_disconnected_gateway">未连接</string>
+    <string name="assistant_gateway_status_stopping">已连接 · 正在停止生成</string>
+    <string name="assistant_gateway_status_generating">已连接 · 正在生成</string>
+    <string name="assistant_gateway_status_connected">已连接</string>
     <string name="assistant_composer_block_service_unavailable">助理服务无法连接，请打开 App 后重试</string>
-    <string name="assistant_composer_block_gateway_disconnected">请先在 App 中连接 Gateway</string>
+    <string name="assistant_composer_block_gateway_disconnected">请先在 App 中连接</string>
     <string name="assistant_composer_block_outcome_unknown">上一条消息结果未知，请先在 App 中确认</string>
 
     <!-- 系统截图、文件选择与附件草稿 -->

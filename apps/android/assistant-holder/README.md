@@ -44,7 +44,7 @@ real Photo Picker/SAF adapter, encryption implementation, or upload path.
 | `AssistantSessionContent.kt` | 主题根、圈选舞台切换、根组合装配 |
 | `AssistantConversationBody.kt` | 仅保留共享提示条 `AssistantNoticeBar` |
 | `AssistantBridgeClient.kt` | 只依赖 `Context` 的桥接客户端：`StateFlow<AssistantState>` + 命令方法 |
-| `AssistantState.kt` | 桥接 JSON 的只读映射，以及"Gateway 状态/禁用原因"的文案规则 |
+| `AssistantState.kt` | 桥接 JSON 的只读映射，以及连接状态与操作禁用原因的文案规则 |
 | `AssistantScreenCrop.kt` | 圈选画布坐标 → 截图像素的裁剪换算 |
 | `AssistantScreenshotEncoder.kt` | 原有 PNG 编码工作线程（未改动） |
 
@@ -54,8 +54,8 @@ real Photo Picker/SAF adapter, encryption implementation, or upload path.
    `cancel` / `draft` / `screen` / `voice` / `attachment.remove` / `approval` / `retry` /
    `disconnect`，字段白名单与主进程 `AssistantBridgeService` 一致；状态帧由
    `conversation-ui` 的 `AssistantBridgeProtocol.decodeState()` 解析（`revision` 单调递增，
-   旧帧丢弃）。本进程不初始化 Gateway、不持有凭据，只做呈现。
-2. **不伪造状态**：未绑定主进程、未连接 Gateway 时分别显示对应引导，消息全部来自
+   旧帧丢弃）。助理进程只负责呈现，Remote 连接和凭据由主进程管理。
+2. **不伪造状态**：未绑定主进程、未连接 Remote 时分别显示对应引导，消息全部来自
    主进程发布的状态，没有演示数据。
 3. **窗口由内容测量驱动**：窗口常驻 `MATCH_PARENT` 宽、`Gravity.BOTTOM`、背景透明；
    Compose 根节点把自身高度回传会话，会话用 `window.setLayout(MATCH_PARENT, heightPx)`

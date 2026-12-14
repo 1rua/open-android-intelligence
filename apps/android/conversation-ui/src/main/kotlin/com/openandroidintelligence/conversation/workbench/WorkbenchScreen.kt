@@ -1,52 +1,20 @@
 package com.openandroidintelligence.conversation.workbench
 
 import androidx.compose.animation.ExperimentalSharedTransitionApi
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AttachFile
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Menu
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.collectAsState
@@ -61,51 +29,42 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.text
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.offset
-import androidx.compose.ui.unit.sp
-import com.openandroidintelligence.conversation.components.M3ExpressiveCard
-import com.openandroidintelligence.conversation.components.M3MorphingButtonDefaults
-import com.openandroidintelligence.conversation.components.M3MorphingIconButton
-import com.openandroidintelligence.conversation.components.SignalStitch
-import com.openandroidintelligence.conversation.components.connectionLabel
 import com.openandroidintelligence.conversation.composer.ComposerModelSelectorState
 import com.openandroidintelligence.conversation.model.RemoteTransportRoute
 import com.openandroidintelligence.conversation.model.StreamHealth
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.motion.EnsureSharedTransitionHost
-import com.openandroidintelligence.conversation.ports.AgentCommand
-import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
-import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.state.WorkbenchUiState
-import com.openandroidintelligence.conversation.theme.AppRadius
-import com.openandroidintelligence.conversation.theme.AppTextStyles
-import com.openandroidintelligence.conversation.theme.Dimensions
-import com.openandroidintelligence.conversation.theme.LocalWindowMaxWidth
+import com.openandroidintelligence.design.adaptive.currentAdaptiveLayout
 import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
-import com.openandroidintelligence.ui.resources.R as UiR
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 /** 仅模块内测试使用的组合观测缝，生产环境默认为 null，不产生额外分配或快照订阅。 */
 internal val LocalWorkbenchCompositionObserver = staticCompositionLocalOf<((String) -> Unit)?> { null }
+
+/** 只在外部导航被控制器接受后收起工作台浮层，同一会话的重复通知也要生效。 */
+@Composable
+fun WorkbenchNavigationHost(content: @Composable (onOpened: () -> Unit) -> Unit) {
+    var revision by remember { mutableLongStateOf(0L) }
+    CompositionLocalProvider(LocalWorkbenchNavigationRevision provides revision) {
+        content { revision++ }
+    }
+}
+
+internal val LocalWorkbenchNavigationRevision = compositionLocalOf { 0L }
 
 internal fun Modifier.dockBottomPadding(
     extra: Dp = 0.dp,
@@ -150,7 +109,7 @@ fun WorkbenchScreen(
     onPickCamera: () -> Unit,
     onPickGallery: () -> Unit,
     onPickDocument: () -> Unit,
-    onVoiceInput: () -> Unit,
+    onVoiceInput: (() -> Unit)?,
     modifier: Modifier = Modifier,
     recording: ActiveVoiceRecording? = null,
     onCancelRecording: () -> Unit = {},
@@ -178,6 +137,7 @@ fun WorkbenchScreen(
     quickControlState: SessionQuickControlUiState? = null,
     quickControlCallbacks: SessionQuickControlCallbacks = SessionQuickControlCallbacks(),
     organizationStoredLocally: Boolean = false,
+    bubbleTitle: String? = null,
     olderHistoryNotice: @Composable (String, () -> Unit) -> Unit = { text, dismiss ->
         WorkbenchHistoryNotice(text, dismiss)
     },
@@ -185,7 +145,8 @@ fun WorkbenchScreen(
     LocalWorkbenchCompositionObserver.current?.invoke("workbench")
     val state by controller.state.collectAsState()
     val handles = rememberWorkbenchTimelineHandles(controller, state, settingsOpen)
-    val drawer = rememberDrawerState(DrawerValue.Closed)
+    val navigation = LocalWorkbenchNavigationRevision.current
+    val drawer = key(controller, navigation) { rememberDrawerState(DrawerValue.Closed) }
     val snackbar = remember { SnackbarHostState() }
     val bottomDockHeightPx = remember { mutableIntStateOf(0) }
     val reduceMotion = LocalMotionPolicy.current.isReduced
@@ -193,7 +154,7 @@ fun WorkbenchScreen(
 
     val hostParams = WorkbenchHostParams(
         controller = controller, state = state, handles = handles, drawer = drawer, snackbar = snackbar,
-        bottomDockHeightPx = bottomDockHeightPx, reduceMotion = reduceMotion, gatewayLabel = gatewayLabel,
+        bubbleTitle = bubbleTitle, bottomDockHeightPx = bottomDockHeightPx, reduceMotion = reduceMotion, gatewayLabel = gatewayLabel,
         displayStreamHealth = workbenchDisplayStreamHealth(connectionHealth, state.streamHealth),
         accountName = accountName, agentName = agentName, accountAvatar = accountAvatar, onChangeAvatar = onChangeAvatar,
         settingsOpen = settingsOpen, onSettingsOpenChange = onSettingsOpenChange, settingsPanel = settingsPanel,
@@ -238,7 +199,7 @@ internal data class WorkbenchHostParams(
     val onPickCamera: () -> Unit,
     val onPickGallery: () -> Unit,
     val onPickDocument: () -> Unit,
-    val onVoiceInput: () -> Unit,
+    val onVoiceInput: (() -> Unit)?,
     val onCancelRecording: () -> Unit,
     val onFinishRecording: () -> Unit,
     val onLogout: () -> Unit,
@@ -247,6 +208,7 @@ internal data class WorkbenchHostParams(
     val header: @Composable () -> Unit,
     val olderHistoryNotice: @Composable (String, () -> Unit) -> Unit,
     val emptyTimelineMessage: String,
+    val bubbleTitle: String?,
 )
 
 @OptIn(ExperimentalSharedTransitionApi::class)
@@ -257,10 +219,13 @@ private fun WorkbenchResponsiveHost(
     modifier: Modifier,
 ) {
     val scope = rememberCoroutineScope()
-    var settingsFromConversations by rememberSaveable { mutableStateOf(false) }
-    var showAttachmentLibrary by remember { mutableStateOf(false) }
-    var showRenameDialog by remember { mutableStateOf(false) }
-    var renameDraft by remember { mutableStateOf("") }
+    val navigation = LocalWorkbenchNavigationRevision.current
+    val owner = params.controller
+    val threadId = params.state.activeThreadId
+    var settingsFromConversations by rememberSaveable(owner, navigation) { mutableStateOf(false) }
+    var showAttachmentLibrary by remember(owner, threadId, navigation) { mutableStateOf(false) }
+    var showRenameDialog by remember(owner, threadId, navigation) { mutableStateOf(false) }
+    var renameDraft by remember(owner, threadId, navigation) { mutableStateOf("") }
 
     EnsureSharedTransitionHost {
         val currentBody by rememberUpdatedState<@Composable (Dp) -> Unit> { availableWidth ->
@@ -282,16 +247,11 @@ private fun WorkbenchResponsiveHost(
         val movableBody = remember { movableContentOf<Dp> { width -> currentBody(width) } }
         if (availableWidthOverride != null) {
             Box(modifier.fillMaxSize()) {
-                CompositionLocalProvider(LocalWindowMaxWidth provides availableWidthOverride) {
-                    movableBody(availableWidthOverride)
-                }
+                movableBody(availableWidthOverride)
             }
         } else {
             BoxWithConstraints(modifier.fillMaxSize()) {
-                val measuredWidth = maxWidth
-                CompositionLocalProvider(LocalWindowMaxWidth provides measuredWidth) {
-                    movableBody(measuredWidth)
-                }
+                movableBody(maxWidth)
             }
         }
     }
@@ -312,7 +272,7 @@ private fun WorkbenchResponsiveBody(
     onRenameDraftChange: (String) -> Unit,
     onDismissRenameDialog: () -> Unit,
 ) {
-    val expanded = availableWidth >= Dimensions.ExpandedWindow
+    val expanded = currentAdaptiveLayout(maxWidth = availableWidth).supportsSideBySide
     val sidebarPanel = if (params.settingsOpen) SidebarPanel.SETTINGS else SidebarPanel.CONVERSATIONS
     ObserveDrawerAndSettingsSync(params, expanded, onSettingsFromConversationsChange)
 
@@ -334,11 +294,14 @@ private fun WorkbenchResponsiveBody(
         },
         onSettingsOpenChange = params.onSettingsOpenChange,
         drawerContent = {
-            WorkbenchThreadDrawerSlot(
-                params = params, expanded = expanded, scope = scope,
-                onSettingsFromConversationsChange = onSettingsFromConversationsChange,
-                onShowAttachmentLibrary = { onShowAttachmentLibraryChange(true) },
-            )
+            // 浏览条件归外层持有。接受外部跳转后只丢弃当前行的菜单和管理弹窗。
+            key(params.controller, LocalWorkbenchNavigationRevision.current) {
+                WorkbenchThreadDrawerSlot(
+                    params = params, expanded = expanded, scope = scope,
+                    onSettingsFromConversationsChange = onSettingsFromConversationsChange,
+                    onShowAttachmentLibrary = { onShowAttachmentLibraryChange(true) },
+                )
+            }
         },
         mainContent = { WorkbenchMainScaffold(mainConfig) },
         settingsPanel = params.settingsPanel,
@@ -442,249 +405,4 @@ private fun WorkbenchThreadDrawerSlot(
         workspaceMenu = params.workspaceMenu, hostMenu = params.hostMenu, agentMenu = params.agentMenu,
         transportRoute = params.transportRoute,
     )
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun WorkbenchTopBar(
-    threadTitle: String,
-    gatewayLabel: String,
-    streamHealth: StreamHealth,
-    transportRoute: RemoteTransportRoute?,
-    expanded: Boolean,
-    canRename: Boolean,
-    creatingThread: Boolean,
-    overflowExpanded: Boolean,
-    subtitleInBar: Boolean,
-    onOpenDrawer: () -> Unit,
-    onCreateThread: () -> Unit,
-    onRenameThread: () -> Unit,
-    onOpenAttachments: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onOverflowExpandedChange: (Boolean) -> Unit,
-) {
-    TopAppBar(
-        windowInsets = TopAppBarDefaults.windowInsets,
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact)) {
-                Column(modifier = Modifier.weight(1f, fill = false)) {
-                    Text(
-                        text = resolveDisplayConversationTitle(threadTitle),
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (subtitleInBar) {
-                        WorkbenchContextLine(gatewayLabel, streamHealth, transportRoute)
-                    }
-                }
-            }
-        },
-        navigationIcon = {
-            if (!expanded) {
-                IconButton(onClick = onOpenDrawer, modifier = Modifier.testTag("chat-open-drawer")) {
-                    Icon(Icons.Default.Menu, contentDescription = stringResource(UiR.string.conv_workbench_cd_open_drawer))
-                }
-            }
-        },
-        actions = {
-            WorkbenchTopBarActions(
-                canRename = canRename, creatingThread = creatingThread, overflowExpanded = overflowExpanded,
-                onCreateThread = onCreateThread, onRenameThread = onRenameThread,
-                onOpenAttachments = onOpenAttachments, onOpenSettings = onOpenSettings,
-                onOverflowExpandedChange = onOverflowExpandedChange,
-            )
-        },
-    )
-}
-
-@Composable
-private fun WorkbenchTopBarActions(
-    canRename: Boolean,
-    creatingThread: Boolean,
-    overflowExpanded: Boolean,
-    onCreateThread: () -> Unit,
-    onRenameThread: () -> Unit,
-    onOpenAttachments: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onOverflowExpandedChange: (Boolean) -> Unit,
-) {
-    M3MorphingIconButton(
-        onClick = onCreateThread,
-        icon = Icons.Default.Add,
-        contentDescription = stringResource(UiR.string.conv_workbench_cd_new_conversation),
-        modifier = Modifier.testTag("chat-new-conversation"),
-        enabled = !creatingThread,
-        colors = M3MorphingButtonDefaults.primaryColors(),
-    )
-    Spacer(Modifier.width(Dimensions.SpaceSmall))
-    Box {
-        IconButton(onClick = { onOverflowExpandedChange(true) }, modifier = Modifier.testTag("chat-more-actions")) {
-            Icon(Icons.Default.MoreVert, contentDescription = stringResource(UiR.string.conv_workbench_cd_more_actions))
-        }
-        DropdownMenu(expanded = overflowExpanded, onDismissRequest = { onOverflowExpandedChange(false) }) {
-            DropdownMenuItem(
-                text = { Text(stringResource(UiR.string.conv_workbench_menu_rename)) },
-                enabled = canRename,
-                leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
-                onClick = { onOverflowExpandedChange(false); onRenameThread() },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(UiR.string.conv_workbench_menu_attachment_lib)) },
-                leadingIcon = { Icon(Icons.Default.AttachFile, contentDescription = null) },
-                onClick = { onOverflowExpandedChange(false); onOpenAttachments() },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(UiR.string.conv_workbench_menu_settings)) },
-                leadingIcon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                onClick = { onOverflowExpandedChange(false); onOpenSettings() },
-            )
-        }
-    }
-}
-
-/** Core 已连接时允许原生请求正常空闲，同时保留原生连接、恢复和失败状态。 */
-internal fun workbenchDisplayStreamHealth(coreHealth: StreamHealth?, nativeHealth: StreamHealth): StreamHealth = when {
-    coreHealth == null -> nativeHealth
-    coreHealth == StreamHealth.LIVE && nativeHealth != StreamHealth.IDLE -> nativeHealth
-    else -> coreHealth
-}
-
-@Composable
-internal fun WorkbenchContextLine(
-    gatewayLabel: String,
-    streamHealth: StreamHealth,
-    transportRoute: RemoteTransportRoute? = null,
-    modifier: Modifier = Modifier,
-) {
-    val host = gatewayLabel.removePrefix("https://").removePrefix("http://").trimEnd('/')
-    val statusLabel = connectionLabel(streamHealth, transportRoute)
-    val fullLabel = if (host.isNotEmpty()) "$host · $statusLabel" else statusLabel
-    val textColor = if (streamHealth == StreamHealth.FAILED) {
-        MaterialTheme.colorScheme.error
-    } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    Row(
-        modifier = modifier.clearAndSetSemantics { text = AnnotatedString(fullLabel) },
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (host.isNotEmpty()) {
-            Text(
-                text = host,
-                style = MaterialTheme.typography.labelMedium,
-                fontFamily = AppTextStyles.MonoSmall.fontFamily,
-                fontSize = 11.sp,
-                color = textColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .weight(1f, fill = false)
-                    .testTag("workbench-context-host"),
-            )
-            Text(
-                text = " · ",
-                style = MaterialTheme.typography.labelMedium,
-                fontSize = 11.sp,
-                color = textColor,
-                maxLines = 1,
-                softWrap = false,
-            )
-        }
-        Text(
-            text = statusLabel,
-            style = MaterialTheme.typography.labelMedium,
-            fontSize = 11.sp,
-            color = textColor,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.testTag("workbench-context-status"),
-        )
-    }
-}
-
-@Composable
-internal fun ConversationWelcome(
-    onCreate: (() -> Unit)?,
-    catalog: Loadable<AgentCommandCatalog>,
-    onSelectCommand: (String) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val commands: List<AgentCommand> = (catalog as? Loadable.Ready)?.value?.commands.orEmpty()
-    Box(modifier.fillMaxWidth().testTag("chat-welcome-empty"), contentAlignment = Alignment.Center) {
-        Column(
-            Modifier.widthIn(max = Dimensions.FormWidth).padding(Dimensions.SpaceXLarge),
-            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceMedium),
-        ) {
-            SignalStitch(modifier = Modifier.height(Dimensions.BrandMark))
-            Text(stringResource(UiR.string.conv_workbench_empty_headline), style = MaterialTheme.typography.headlineMedium)
-            Text(
-                stringResource(UiR.string.conv_workbench_empty_subtitle),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (onCreate != null) {
-                Button(onClick = onCreate) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(Dimensions.SmallIcon))
-                    Spacer(Modifier.width(Dimensions.SpaceSmall))
-                    Text(stringResource(UiR.string.conv_workbench_cd_new_conversation))
-                }
-            }
-            if (commands.isNotEmpty()) {
-                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
-                    commands.take(3).forEach { command ->
-                        AssistChip(onClick = { onSelectCommand(command.command) }, label = { Text("/${command.command}") })
-                    }
-                }
-            } else if (onCreate == null) {
-                Text(
-                    stringResource(UiR.string.conv_workbench_empty_command_hint),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-internal fun CreatedThreadJumpRow(label: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
-    M3ExpressiveCard(
-        onClick = onClick,
-        modifier = modifier.fillMaxWidth(),
-        containerColor = MaterialTheme.colorScheme.surfaceContainer,
-        restingCornerRadius = AppRadius.Card,
-        pressedCornerRadius = AppRadius.Large,
-        contentPadding = PaddingValues(Dimensions.SpaceMedium),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
-        ) {
-            Icon(Icons.Default.Add, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(Dimensions.SmallIcon))
-            Text(text = label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f))
-            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(Dimensions.SmallIcon))
-        }
-    }
-}
-
-@Composable
-internal fun CreatingThreadRow(onCancel: () -> Unit, modifier: Modifier = Modifier) {
-    Surface(shape = RoundedCornerShape(AppRadius.Card), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceCompact),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
-        ) {
-            CircularProgressIndicator(strokeWidth = Dimensions.StrokeStitch, color = MaterialTheme.colorScheme.primary, modifier = Modifier.size(Dimensions.SmallIcon))
-            Text(
-                text = stringResource(UiR.string.conv_workbench_creating_thread),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f),
-            )
-            TextButton(onClick = onCancel) { Text(stringResource(UiR.string.common_action_cancel)) }
-        }
-    }
 }

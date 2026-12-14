@@ -6,8 +6,6 @@ import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.calculateEndPadding
-import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -31,7 +29,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -136,16 +133,11 @@ internal fun AppUpdateScreen(
                 }
                 SettingsSectionCard {
                     SettingsCardHeader("更新渠道")
-                    val layoutDirection = LocalLayoutDirection.current
                     SettingsAdaptiveSingleChoiceSelector(
                         options = AppUpdateChannel.entries,
                         selected = state.channel,
                         labelOf = { if (it == AppUpdateChannel.STABLE) "正式版" else "预览版" },
                         onSelect = onSelectChannel,
-                        presentation = presentation,
-                        horizontalChrome = Dimensions.ScreenHorizontal * 2 + Dimensions.SpaceMedium * 2,
-                        horizontalInsets = padding.calculateStartPadding(layoutDirection) +
-                            padding.calculateEndPadding(layoutDirection),
                     )
                     Text(
                         text = if (state.channel == AppUpdateChannel.STABLE) {

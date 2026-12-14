@@ -101,7 +101,6 @@ class ConversationAttachmentPickersTest {
             val release: (WorkbenchController) -> Unit = { released += it; it.close() }
             try {
                 window.bind(main, target, open, release)
-                window.select("bubble-thread")
                 val bubble = window.controller!!
                 bubble.editDraft("气泡草稿")
                 bubble.addAttachment(LocalAttachmentSelection("rotation.pdf", "application/pdf",
@@ -118,10 +117,8 @@ class ConversationAttachmentPickersTest {
                 assertEquals(1, opened.size)
                 assertTrue(released.isEmpty())
 
-                window.showBrowser()
-                window.select("bubble-thread")
-                assertSame(bubble, window.controller)
-                window.select("historical-thread")
+                // 切换到另一条系统通知时，旧会话的上传必须被准确释放。
+                window.bind(main, target.copy(conversationId = "historical-thread"), open, release)
                 assertEquals("historical-thread", window.controller!!.state.value.activeThreadId)
                 assertEquals(listOf(bubble), released)
                 assertEquals(listOf("rotating-photo"), discarded)

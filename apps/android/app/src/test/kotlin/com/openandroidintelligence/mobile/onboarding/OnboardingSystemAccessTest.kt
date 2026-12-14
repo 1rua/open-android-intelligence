@@ -1,5 +1,6 @@
 package com.openandroidintelligence.mobile.onboarding
 
+import android.Manifest
 import android.app.Application
 import android.app.role.RoleManager
 import android.content.ActivityNotFoundException
@@ -9,6 +10,7 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -34,6 +36,7 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
@@ -128,7 +131,7 @@ class OnboardingSystemAccessTest {
         registerSystemSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
         showPermissions()
 
-        cardText("screen_capture", UiR.string.perm_status_screen_accessibility_off).assertExists()
+        cardText("screen_capture", UiR.string.onboarding_accessibility_disabled).assertExists()
         cardButton("screen_capture", UiR.string.perm_action_settings).performScrollTo().performClick()
         pauseActivity()
         // 模拟用户在系统设置打开本应用服务，其他服务的设置同时存在。
@@ -136,14 +139,14 @@ class OnboardingSystemAccessTest {
         setEnabledServices("${another.flattenToString()}:${service.flattenToShortString()}")
         resumeActivity()
 
-        cardText("screen_capture", UiR.string.perm_status_granted).performScrollTo().assertIsDisplayed()
-        cardText("screen_capture", UiR.string.perm_action_enabled).assertExists()
+        cardText("screen_capture", UiR.string.onboarding_accessibility_enabled).performScrollTo().assertIsDisplayed()
+        cardText("screen_capture", UiR.string.perm_status_granted).assertDoesNotExist()
 
         pauseActivity()
         setEnabledServices(another.flattenToString())
         resumeActivity()
 
-        cardText("screen_capture", UiR.string.perm_status_screen_accessibility_off)
+        cardText("screen_capture", UiR.string.onboarding_accessibility_disabled)
             .performScrollTo().assertIsDisplayed()
         cardButton("screen_capture", UiR.string.perm_action_settings).performClick()
         assertEquals(
@@ -302,7 +305,7 @@ class OnboardingSystemAccessTest {
         showPermissions(narrowLargeText = true)
 
         val cards = mapOf(
-            "screen_capture" to UiR.string.perm_status_screen_accessibility_off,
+            "screen_capture" to UiR.string.onboarding_accessibility_disabled,
             "assistant_role" to UiR.string.perm_status_role_not_set,
         )
         cards.forEach { (card, statusRes) ->
@@ -320,6 +323,44 @@ class OnboardingSystemAccessTest {
         }
     }
 
+    @Test fun photoUploadsRequestOnlyTheCamera() {
+        shadowOf(activity.packageManager).setSystemFeature(PackageManager.FEATURE_CAMERA_ANY, true)
+        assertSingleRequest("camera", Manifest.permission.CAMERA)
+    }
+
+    @Test fun messageSendingDoesNotRequestReadAccess() = assertSingleRequest("sms-send", Manifest.permission.SEND_SMS)
+
+    @Test fun subscriptionCheckIsIndependentOfMessageAccess() =
+        assertSingleRequest("sms-subscription", Manifest.permission.READ_PHONE_STATE)
+
+    private fun assertSingleRequest(card: String, permission: String) {
+        shadowOf(app).checkActivities(false)
+        shadowOf(app).denyPermissions(permission)
+        showPermissions(primitives = setOf("kernel.sms.send"))
+        compose.runOnIdle { assertEquals(null, shadowOf(activity).lastRequestedPermission) }
+        cardButton(card, UiR.string.perm_action_enable).performScrollTo().performClick()
+        compose.runOnIdle {
+            val request = checkNotNull(shadowOf(activity).lastRequestedPermission)
+            assertEquals(listOf(permission), request.requestedPermissions.toList())
+        }
+    }
+
+    @Test fun unavailableNotificationAccessSettingsExplainWhyTheActionCannotOpen() {
+        showPermissions()
+        cardButton("notification_access", UiR.string.perm_action_settings).performScrollTo().performClick()
+        assertEquals(activity.getString(UiR.string.onboarding_permissions_unavailable), ShadowToast.getTextOfLatestToast())
+    }
+
+    @Test fun bubbleSettingsAreOptionalAndOnlyOpenOnExplicitRequest() {
+        registerSystemSettings(Settings.ACTION_APP_NOTIFICATION_BUBBLE_SETTINGS)
+        showPermissions()
+        assertTrue(attempts.isEmpty())
+        compose.onNodeWithText("会话气泡").performScrollTo().performClick()
+        assertEquals(listOf(Settings.ACTION_APP_NOTIFICATION_BUBBLE_SETTINGS), attempts)
+        assertEquals(activity.packageName, shadowOf(activity).nextStartedActivity.getStringExtra(Settings.EXTRA_APP_PACKAGE))
+        compose.onNodeWithText("实时任务状态").assertDoesNotExist()
+    }
+
     @Test
     fun skippingOptionalPermissionsStillContinuesOnboarding() {
         var next: OnboardingStage? = null
@@ -333,6 +374,7 @@ class OnboardingSystemAccessTest {
 
     private fun showPermissions(
         narrowLargeText: Boolean = false,
+        primitives: Set<String> = emptySet(),
         lifecycleOwner: (() -> LifecycleOwner)? = null,
         onStageChange: (OnboardingStage) -> Unit = {},
         rejectedActions: Set<String> = emptySet(),
@@ -366,6 +408,7 @@ class OnboardingSystemAccessTest {
                             state = OnboardingState(stage = OnboardingStage.PERMISSIONS),
                             appearanceSettings = AppearanceSettings(),
                             appearancePreferences = preferences,
+                            pluginPrimitives = primitives,
                             onStageChange = onStageChange,
                             onGatewaySelected = {},
                             onFinished = {},

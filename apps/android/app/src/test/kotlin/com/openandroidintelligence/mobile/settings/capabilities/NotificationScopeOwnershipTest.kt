@@ -126,7 +126,7 @@ class NotificationScopeOwnershipTest {
         // 这些文案对应已退役的共享开关与旧投递状态。
         compose.onNodeWithText("允许读取通知").assertDoesNotExist()
         compose.onNodeWithText("读取通知的标题与正文").assertDoesNotExist()
-        compose.onNodeWithText("自动把通知发送给 Gateway").assertDoesNotExist()
+        compose.onNodeWithText("自动把通知发送给", substring = true).assertDoesNotExist()
         compose.onNodeWithText("旧通知投递通道").assertDoesNotExist()
         compose.onNodeWithText(app.getString(UiR.string.capability_notification_push)).assertDoesNotExist()
     }

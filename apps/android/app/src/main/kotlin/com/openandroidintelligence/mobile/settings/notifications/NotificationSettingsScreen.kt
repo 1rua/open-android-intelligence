@@ -13,7 +13,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import com.openandroidintelligence.conversation.components.SettingsListItem
 import com.openandroidintelligence.conversation.components.SettingsNavigationItem
-import com.openandroidintelligence.conversation.components.SettingsSectionCard
+import com.openandroidintelligence.conversation.components.SettingsSegmentedList
 import com.openandroidintelligence.conversation.components.SettingsSwitchItem
 import com.openandroidintelligence.mobile.ConversationBubbleSettingsItem
 import com.openandroidintelligence.mobile.LiveUpdatesSettingsItem
@@ -42,7 +42,7 @@ internal fun NotificationSettingsScreen(
         SettingsPageColumn(padding) {
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             SectionLabel("App 通知偏好")
-            SettingsSectionCard {
+            SettingsSegmentedList(1) {
                 SettingsSwitchItem(
                     headline = "Agent 任务通知",
                     checked = uiState.replyNotificationsEnabled,
@@ -52,17 +52,25 @@ internal fun NotificationSettingsScreen(
                 )
             }
             SectionLabel("Android 系统设置")
-            SettingsSectionCard {
-                SettingsListItem("系统通知权限", supporting = if (uiState.replyNotificationsAllowed) "已允许" else "系统未允许；App 偏好仍保留")
-                SettingsNavigationItem("系统通知设置", supporting = "管理权限与通知类别", onClick = ::openSystemNotifications)
-                ConversationBubbleSettingsItem(uiState.replyNotificationsAllowed)
-                if (android.os.Build.VERSION.SDK_INT >= 36) {
-                    SettingsListItem("实时任务状态权限", supporting = if (uiState.liveUpdatesAllowed) "已允许突出显示进行中的任务" else "未允许或类别已关闭")
-                    LiveUpdatesSettingsItem()
-                } else {
-                    SettingsListItem("实时任务状态", supporting = "需 Android 16+")
-                }
+            SystemNotificationSettings(uiState, ::openSystemNotifications)
+        }
+    }
+}
+
+@Composable
+private fun SystemNotificationSettings(uiState: SettingsUiState, onOpenSystem: () -> Unit) {
+    val liveUpdatesAvailable = android.os.Build.VERSION.SDK_INT >= 36
+    SettingsSegmentedList(if (liveUpdatesAvailable) 5 else 4) { index ->
+        when (index) {
+            0 -> SettingsListItem("系统通知权限", supporting = if (uiState.replyNotificationsAllowed) "已允许" else "系统未允许；App 偏好仍保留")
+            1 -> SettingsNavigationItem("系统通知设置", supporting = "管理权限与通知类别", onClick = onOpenSystem)
+            2 -> ConversationBubbleSettingsItem(uiState.replyNotificationsAllowed)
+            3 -> if (liveUpdatesAvailable) {
+                SettingsListItem("实时任务状态权限", supporting = if (uiState.liveUpdatesAllowed) "已允许突出显示进行中的任务" else "未允许或类别已关闭")
+            } else {
+                SettingsListItem("实时任务状态", supporting = "需 Android 16+")
             }
+            4 -> LiveUpdatesSettingsItem()
         }
     }
 }

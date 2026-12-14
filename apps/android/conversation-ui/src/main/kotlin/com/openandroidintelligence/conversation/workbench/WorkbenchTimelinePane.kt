@@ -86,7 +86,8 @@ internal data class WorkbenchMainPaneConfig(
     val onPickCamera: () -> Unit,
     val onPickGallery: () -> Unit,
     val onPickDocument: () -> Unit,
-    val onVoiceInput: () -> Unit,
+    val onVoiceInput: (() -> Unit)?,
+    val bubbleTitle: String?,
     val onCancelRecording: () -> Unit,
     val onFinishRecording: () -> Unit,
     val onPasteImages: ((PastedImageContent) -> Unit)?,
@@ -118,7 +119,7 @@ internal fun rememberWorkbenchMainPaneConfig(
         modelSelector = params.modelSelector, quickControlState = params.quickControlState,
         quickControlCallbacks = params.quickControlCallbacks, onPickCamera = params.onPickCamera,
         onPickGallery = params.onPickGallery, onPickDocument = params.onPickDocument,
-        onVoiceInput = params.onVoiceInput, onCancelRecording = params.onCancelRecording,
+        bubbleTitle = params.bubbleTitle, onVoiceInput = params.onVoiceInput, onCancelRecording = params.onCancelRecording,
         onFinishRecording = params.onFinishRecording, onPasteImages = params.onPasteImages,
         onOpenSettingsFromTopBar = onOpenSettings,
         onOpenAttachments = onOpenAttachments,
@@ -132,7 +133,9 @@ internal fun WorkbenchMainScaffold(config: WorkbenchMainPaneConfig) {
     val context = LocalContext.current
     LaunchedEffect(context) { warmUpMarkdownMathDiskCache(context) }
     val scope = rememberCoroutineScope()
-    var overflowExpanded by remember { mutableStateOf(false) }
+    var overflowExpanded by remember(config.controller, config.state.activeThreadId, LocalWorkbenchNavigationRevision.current) {
+        mutableStateOf(false)
+    }
     var commandPopupDismissed by remember(config.state.activeThreadId) { mutableStateOf(false) }
     var approvalHintDismissed by remember { mutableStateOf(false) }
     val timelineScrolled by remember(config.handles.listState) {
@@ -196,7 +199,7 @@ private fun WorkbenchTopBarColumn(
     val stackedContext = LocalDensity.current.fontScale > 1.55f
     Column {
         WorkbenchTopBar(
-            threadTitle = config.state.activeThreadTitle,
+            threadTitle = config.state.activeThreadTitle.ifBlank { config.bubbleTitle.orEmpty() },
             gatewayLabel = config.gatewayLabel,
             streamHealth = config.displayStreamHealth,
             transportRoute = config.transportRoute,

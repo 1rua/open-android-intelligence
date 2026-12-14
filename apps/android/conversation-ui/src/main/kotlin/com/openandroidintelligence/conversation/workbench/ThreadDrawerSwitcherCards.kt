@@ -1,7 +1,10 @@
 package com.openandroidintelligence.conversation.workbench
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,14 +15,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.CircularProgressIndicator
+import com.openandroidintelligence.design.components.AppLoadingIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -33,19 +35,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.components.SwitcherChevron
 import com.openandroidintelligence.conversation.components.SwitcherMenuCard
-import com.openandroidintelligence.conversation.components.SwitcherOptionCard
 import com.openandroidintelligence.conversation.components.SwitcherTriggerCard
 import com.openandroidintelligence.conversation.components.rememberExpandChevronRotation
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
@@ -60,7 +58,7 @@ internal fun DrawerHostMenuCard(
 ) {
     val isSwitchingHost = hostMenu.switchingHostId != null
     Surface(
-        shape = RoundedCornerShape(AppRadius.Card),
+        shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         modifier = modifier.fillMaxWidth().testTag("drawer-host-menu"),
     ) {
@@ -85,11 +83,12 @@ internal fun DrawerHostMenuCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(max = DrawerSwitcherListMaxHeight)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
+                        .verticalScroll(rememberScrollState()).selectableGroup(),
+                    verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
                 ) {
-                    hostMenu.hosts.forEach { host ->
+                    hostMenu.hosts.forEachIndexed { index, host ->
                         DrawerSwitcherOptionRow(
+                            index = index, count = hostMenu.hosts.size,
                             label = host.name,
                             online = host.online,
                             selected = host.selected,
@@ -125,10 +124,11 @@ private fun DrawerHostMenuHeader(
             IconButton(
                 onClick = refresh,
                 enabled = !refreshing && !isSwitchingHost,
-                modifier = Modifier.size(DrawerCardActionSize).testTag("drawer-host-refresh"),
+                shapes = IconButtonDefaults.shapes(),
+                modifier = Modifier.size(Dimensions.MinimumTouchTarget).testTag("drawer-host-refresh"),
             ) {
                 if (refreshing) {
-                    CircularProgressIndicator(modifier = Modifier.size(DrawerInlineProgressSize), strokeWidth = Dimensions.StrokeStitch)
+                    AppLoadingIndicator(modifier = Modifier.size(DrawerInlineProgressSize))
                 } else {
                     Icon(
                         imageVector = Icons.Default.Refresh,
@@ -181,9 +181,8 @@ private data class AgentTriggerPalette(val container: Color, val content: Color,
 @Composable
 private fun DrawerAgentTriggerIcon(isSwitching: Boolean, tint: Color) {
     if (isSwitching) {
-        CircularProgressIndicator(
+        AppLoadingIndicator(
             modifier = Modifier.size(DrawerInlineProgressSize).testTag("drawer-agent-switching-indicator"),
-            strokeWidth = Dimensions.StrokeStitch,
         )
     } else {
         Icon(Icons.Default.Hub, contentDescription = null, tint = tint, modifier = Modifier.size(Dimensions.SmallIcon))
@@ -279,11 +278,12 @@ internal fun DrawerAgentMenuCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = DrawerSwitcherListMaxHeight)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
+                .verticalScroll(rememberScrollState()).selectableGroup(),
+            verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
         ) {
-            agents.forEach { agent ->
+            agents.forEachIndexed { index, agent ->
                 DrawerSwitcherOptionRow(
+                    index = index, count = agents.size,
                     label = agent.label,
                     online = agent.online,
                     selected = agent.selected,
@@ -306,39 +306,38 @@ fun DrawerSwitcherOptionRow(
     switching: Boolean,
     enabled: Boolean,
     testTag: String,
+    index: Int = 0,
+    count: Int = 1,
     expanded: Boolean? = null,
     offlineLabel: String? = null,
     onClick: () -> Unit,
 ) {
     val stateColors = LocalAppStateColors.current
-    val textColor = when {
-        selected -> MaterialTheme.colorScheme.onSecondaryContainer
-        online -> MaterialTheme.colorScheme.onSurface
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    SwitcherOptionCard(
+    SegmentedListItem(
         selected = selected,
-        interaction = Modifier
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .semantics { this.selected = selected }
-            .testTag(testTag),
+        onClick = onClick,
+        shapes = ListItemDefaults.segmentedShapes(index, count),
+        enabled = enabled,
+        modifier = Modifier.fillMaxWidth().heightIn(min = Dimensions.MinimumTouchTarget).testTag(testTag),
+        leadingContent = {
+            Box(
+                modifier = Modifier.size(DrawerStatusDot).clip(CircleShape)
+                    .background(if (online) stateColors.success else MaterialTheme.colorScheme.outline),
+            )
+        },
+        trailingContent = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                DrawerSwitcherOptionAccessories(online, selected, switching, expanded, offlineLabel)
+            }
+        },
     ) {
-        Box(
-            modifier = Modifier
-                .size(DrawerStatusDot)
-                .clip(CircleShape)
-                .background(if (online) stateColors.success else MaterialTheme.colorScheme.outline),
-        )
         Text(
             text = label,
             style = MaterialTheme.typography.bodySmall,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = textColor,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
         )
-        DrawerSwitcherOptionAccessories(online, selected, switching, expanded, offlineLabel)
     }
 }
 
@@ -351,7 +350,7 @@ private fun DrawerSwitcherOptionAccessories(
     offlineLabel: String?,
 ) {
     if (switching) {
-        CircularProgressIndicator(modifier = Modifier.size(DrawerInlineProgressSize), strokeWidth = Dimensions.StrokeStitch)
+        AppLoadingIndicator(modifier = Modifier.size(DrawerInlineProgressSize))
     } else {
         if (!online && (offlineLabel != null || !selected)) {
             Text(offlineLabel ?: stringResource(UiR.string.common_status_offline),
@@ -376,5 +375,4 @@ private fun DrawerSwitcherDisclosureChevron(expanded: Boolean) {
     )
 }
 
-private val DrawerCardActionSize = 32.dp
 private val DrawerSwitcherListMaxHeight = 220.dp

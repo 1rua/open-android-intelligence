@@ -9,9 +9,9 @@ import android.content.pm.PackageManager
  *
  * 负责在用户切换「图标动态取色」偏好时，通过平台标准原语 [PackageManager.setComponentEnabledSetting]
  * 切换 [MainActivityThemed] 与 [MainActivityClassic] 两个启动别名：
- * - 动态取色开启（默认）：启用带 `<monochrome>` 单色图层的别名；
- * - 动态取色关闭：启用不含单色图层的别名，确保在任何开启了主题图标的系统上均保留经典原版外观；
- * - 传入 [PackageManager.DONT_KILL_APP] 标志，避免切换别名时操作系统杀死当前前台进程，保证交互流畅。
+ * - 图标动态取色开启：启用带 `<monochrome>` 单色图层的别名；
+ * - 图标动态取色关闭（默认）：启用不含单色图层的别名，确保在任何开启了主题图标的系统上均保留经典原版外观；
+ * - [PackageManager.DONT_KILL_APP] 请求保留进程。安装时启用的别名须和首次偏好一致，避免冷启动即禁用入口。
  */
 object LauncherIconManager {
 

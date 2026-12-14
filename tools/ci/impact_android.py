@@ -30,6 +30,7 @@ MODULE_DEPENDENTS = {
     "device-primitives": ("device", "plugins"),
     "conversation-domain": ("conversation", "plugins"),
     "ui-resources": ("conversation", "device"),
+    "design-system": ("conversation", "plugins"),
 }
 
 ANDROID_MODULE_LANES = {
@@ -46,6 +47,7 @@ ANDROID_MODULE_LANES = {
     "artifact-ports": "platform",
     "assistant-holder": "platform",
     "ui-resources": "platform",
+    "design-system": "platform",
     "notification-control": "notifications",
     "notification-host": "notifications",
     "notification-collector": "notifications",

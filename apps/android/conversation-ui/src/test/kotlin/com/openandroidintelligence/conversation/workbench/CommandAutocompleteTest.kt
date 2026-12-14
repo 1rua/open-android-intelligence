@@ -2,10 +2,17 @@ package com.openandroidintelligence.conversation.workbench
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.model.CatalogVersion
 import com.openandroidintelligence.conversation.ports.AgentCommand
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
@@ -56,7 +63,10 @@ class CommandAutocompleteTest {
             }
         }
 
-        compose.onNodeWithText("/deploy").assertIsDisplayed()
+        val item = compose.onNodeWithText("/deploy").assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        item.assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+        item.performTouchInput { down(center); cancel() }
+        compose.runOnIdle { assertEquals(null, selectedCommand) }
         compose.onNodeWithText("[environment]").assertIsDisplayed()
         compose.onNodeWithText("Deploy to the selected environment").assertIsDisplayed()
         compose.onNodeWithText("/models").assertDoesNotExist()

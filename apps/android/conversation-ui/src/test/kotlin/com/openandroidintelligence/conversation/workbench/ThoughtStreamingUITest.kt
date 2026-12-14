@@ -1,7 +1,5 @@
 package com.openandroidintelligence.conversation.workbench
 
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.view.View
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
@@ -9,9 +7,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -23,7 +18,6 @@ import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
-import kotlin.math.ceil
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
@@ -272,7 +266,7 @@ class ThoughtStreamingUITest {
 
         compose.setContent {
             CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = false)) {
-                MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFFFF00FF))) {
+                MaterialTheme(colorScheme = lightColorScheme(primary = CursorColor)) {
                     StreamingThoughtBody(
                         thoughtText = thoughtState.value,
                         frame = frameState.value,
@@ -590,35 +584,7 @@ class ThoughtStreamingUITest {
             .orEmpty()
 
     private fun cursorPixelCount(contentView: View, tag: String): Int {
-        val bounds = compose.onNodeWithTag(tag, useUnmergedTree = true)
-            .fetchSemanticsNode().boundsInRoot
-        if (bounds.width <= 0f || bounds.height <= 0f) return 0
-        val image = compose.runOnIdle {
-            val bitmap = Bitmap.createBitmap(
-                ceil(bounds.width).toInt(),
-                ceil(bounds.height).toInt(),
-                Bitmap.Config.ARGB_8888,
-            )
-            val canvas = Canvas(bitmap)
-            canvas.translate(-bounds.left, -bounds.top)
-            contentView.draw(canvas)
-            bitmap.asImageBitmap()
-        }.toPixelMap()
-        var count = 0
-        for (y in 0 until image.height) {
-            for (x in 0 until image.width) {
-                val color = image[x, y]
-                if (color.red > 0.6f && color.blue > 0.6f && color.green < 0.6f &&
-                    color.red - color.green > 0.3f && color.blue - color.green > 0.3f && color.alpha > 0.9f
-                ) {
-                    count++
-                }
-            }
-        }
-        return count
-    }
-
-    private companion object {
-        val CursorColor = Color(0xFFFF00FF)
+        val bounds = compose.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        return compose.countCursorPixels(contentView, bounds)
     }
 }

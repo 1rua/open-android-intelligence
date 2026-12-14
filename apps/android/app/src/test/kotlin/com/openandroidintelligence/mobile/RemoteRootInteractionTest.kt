@@ -307,6 +307,8 @@ private class BubbleTimelineScenario(private val compose: ComposeContentTestRule
 
         timeline().performScrollToNode(hasText("暂停期间的实时回复"))
         compose.onNodeWithText("暂停期间的实时回复").assertIsDisplayed()
+        // 滚到文字可见时仍可能有复制按钮和底部间距，继续滑至真实列表末端后恢复跟随。
+        timeline().performTouchInput { swipeUp(durationMillis = 450) }
         publishReply("live-three", "恢复跟随后收到的回复", 330)
         compose.onNodeWithText("恢复跟随后收到的回复").assertIsDisplayed()
     }
@@ -323,7 +325,7 @@ private class BubbleTimelineScenario(private val compose: ComposeContentTestRule
         }
     }
 
-    private fun timeline() = compose.onNode(hasScrollToIndexAction())
+    private fun timeline() = compose.onNodeWithTag("chat-timeline")
 
     private fun verticalScrollPosition() =
         timeline().fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
@@ -376,7 +378,7 @@ private class BubbleTimelineScenario(private val compose: ComposeContentTestRule
                     BubbleChat(
                         controller, status = null,
                         pickers = ConversationAttachmentPickers({}, {}, {}, { false }, {}),
-                        modifier = Modifier,
+                        modifier = Modifier, onClose = {}, onLogout = {}, settings = { _, _, _ -> },
                     )
                 }
             }

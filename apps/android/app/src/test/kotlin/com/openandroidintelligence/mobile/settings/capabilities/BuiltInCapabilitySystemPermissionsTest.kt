@@ -31,7 +31,6 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
-import com.openandroidintelligence.conversation.theme.LocalWindowMaxWidth
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.READ_ONLY
 import com.openandroidintelligence.mobile.AppearancePreferences
@@ -233,7 +232,6 @@ class BuiltInCapabilitySystemPermissionsTest {
         compose.setContent {
             val baseDensity = LocalDensity.current
             CompositionLocalProvider(
-                LocalWindowMaxWidth provides 320.dp,
                 LocalDensity provides Density(baseDensity.density, fontScale = 2f),
             ) {
                 MaterialTheme { Box(Modifier.width(288.dp)) { PermissionCard() } }

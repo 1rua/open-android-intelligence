@@ -6,7 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import com.openandroidintelligence.conversation.components.SettingsListItem
-import com.openandroidintelligence.conversation.components.SettingsSectionCard
+import com.openandroidintelligence.conversation.components.SettingsSegmentedList
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.settings.SectionLabel
 import com.openandroidintelligence.mobile.settings.SettingsPageColumn
@@ -26,20 +26,18 @@ internal fun BuildDetailsContent(installed: InstalledAppBuild, presentation: Set
     SettingsPageScaffold(title = "构建详情", presentation = presentation, onBack = onBack) { padding ->
         SettingsPageColumn(contentPadding = padding) {
             SectionLabel("当前安装")
-            SettingsSectionCard {
-                SettingsListItem(headline = "版本", supporting = installed.versionName.ifBlank { "未知" })
-                SettingsListItem(headline = "版本代码", supporting = installed.versionCode.toString())
-                SettingsListItem(
-                    headline = "构建渠道",
-                    supporting = settingsBuildChannelLabel(installed),
-                )
-                SettingsListItem(headline = "Git Commit", supporting = installed.commit.ifBlank { "未知" })
-                SettingsListItem(headline = "应用 ID", supporting = installed.applicationId.ifBlank { "未知" })
-                SettingsListItem(headline = "分发版本", supporting = installed.distribution.ifBlank { "未知" })
-                SettingsListItem(
-                    headline = "签名证书 SHA-256",
-                    supporting = installed.signingCertificateSha256?.takeIf { it.isNotBlank() } ?: "未知",
-                )
+            val fields = listOf(
+                "版本" to installed.versionName,
+                "版本代码" to installed.versionCode.toString(),
+                "构建渠道" to settingsBuildChannelLabel(installed),
+                "Git Commit" to installed.commit,
+                "应用 ID" to installed.applicationId,
+                "分发版本" to installed.distribution,
+                "签名证书 SHA-256" to installed.signingCertificateSha256.orEmpty(),
+            )
+            SettingsSegmentedList(fields.size) { index ->
+                val (label, value) = fields[index]
+                SettingsListItem(headline = label, supporting = value.ifBlank { "未知" })
             }
             Text(
                 "以上信息来自当前安装包及其构建信息。",

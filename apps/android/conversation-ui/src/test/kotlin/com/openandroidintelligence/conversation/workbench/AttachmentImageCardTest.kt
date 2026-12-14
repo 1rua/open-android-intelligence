@@ -101,7 +101,7 @@ class AttachmentImageCardTest {
         compose.onNodeWithText("camera_1792374688850.jpg").assertDoesNotExist()
         compose.onNodeWithText("下载").assertDoesNotExist()
         compose.onNodeWithContentDescription("查看大图", substring = true).assertDoesNotExist()
-        compose.onNodeWithContentDescription("图片预览不可用").assertIsDisplayed()
+        compose.onNodeWithContentDescription("图片预览不可用").assertIsDisplayed().assertIsNotEnabled().assertHasNoClickAction()
     }
 
     @Test

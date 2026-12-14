@@ -3,9 +3,10 @@
 本文档是 Open Android Intelligence（OAI）Android 客户端的权威设计系统规范。全篇严格以 **Google Material Design 3（MD3）官方文档**（`m3.material.io`）及 **Jetpack Compose Material 3 官方实现指南**（`developer.android.com`）为准绳，覆盖色彩、动效、交互、排版、形状、海拔、自适应布局与组件选用，并将官方标准映射至本项目的多模块架构与自动化守卫门禁。
 
 > **适用范围与技术基线**
-> - 目标模块：`apps/android/app`、`apps/android/conversation-ui`、`apps/android/assistant-holder`、`apps/android/plugin-ui`、`apps/android/ui-resources`。
-> - 平台基线：`minSdk 31`（Android 12，原生支持动态取色 Monet）、`targetSdk 35`、`compileSdk 36`，当前依赖 `androidx.compose:compose-bom:2024.12.01`（Compose `1.7.6` / Material 3 `1.3.1`）。
-> - 核心原则：**一切界面均优先采用 Material 3 官方语义令牌与标准组件**；自定义样式仅允许在标准组件无法表达业务安全边界（如无障碍无焦点急停浮窗、圈选层、流式思考卡）时使用，且仍须严格复用官方色彩、动效与交互令牌。
+> - `:design-system` 为 `:app`、`:conversation-ui`、`:assistant-holder` 与 `:plugin-ui` 提供主题、动效、窗口信息和公共原语。文案由 `:ui-resources` 维护。原生急停浮窗通过 `:control-ports` 获取主题，`:screen-control` 无需加载 Compose。
+> - Android 客户端以 Android 12 为安装下限（`minSdk 31`），使用 `targetSdk 35`、`compileSdk 37.1`、JDK 21。项目锁定 [Compose BOM 2026.12.00](https://developer.android.com/develop/ui/compose/bom/bom-mapping)、Compose UI 1.13.1、Material 3 1.5.0 和 Adaptive 1.3.0。
+> - [MD3 Expressive 全面重构规格](docs/specs/2026-12-13-android-md3-expressive-full-refactor.zh-CN.md) 记录迁移前的审计、依赖实验和交互契约。第 7 节列出实现与回归入口。
+> - 核心原则：**一切界面均优先采用 Material 3 Expressive 官方语义令牌与标准组件**；自定义样式仅允许在标准组件无法表达业务安全边界或品牌语义签名（如无障碍无焦点急停浮窗、圈选层、应用图标）时使用，且仍须严格复用官方色彩、动效与交互原语，**严禁手绘假 MD3 控件或非标准按压缩放**。
 
 ---
 
@@ -30,9 +31,9 @@ Material Design 3 的色彩系统基于 **HCT（Hue 色相 / Chroma 色度 / Ton
 
 | 优先级 | 来源 | 实现方式 | 规范要求 |
 | --- | --- | --- | --- |
-| 1 | **系统动态取色（Dynamic Color / Monet）** | Android 12+（API 31+）调用官方 `dynamicLightColorScheme(context)` / `dynamicDarkColorScheme(context)` | 严禁自行解析壁纸计算色值；开启后全量角色由系统 Monet 引擎提供 |
-| 2 | **静态预设色板（Static Baseline / Presets）** | 基于单一种子色经感知明度色调阶梯推导出完整 `ColorScheme` | 当用户关闭动态取色或设备不支持时生效；所有预设均须满足同一套 MD3 Tone 映射与对比度门禁 |
-| 3 | **扩展语义色（Custom Semantic Colors）** | `LocalAppStateColors` 提供 `success` / `warning` 及其容器与前景角色 | 仅用于 MD3 标准角色未覆盖的「成功 / 警告待确认」结果表达，遵循相同对比度标准 |
+| 1 | **系统动态取色（Dynamic Color / Monet）** | Android 12+（API 31+）调用官方 `dynamicLightColorScheme(context)` / `dynamicDarkColorScheme(context)` | **默认开启（遵循 [ADR-0049](docs/adr/0049-default-to-android-12-dynamic-color-with-brand-fallback.md)）**；严禁自行解析壁纸计算色值，开启后全量角色由系统 Monet 引擎提供 |
+| 2 | **静态预设色板（Static Baseline / Presets）** | 基于单一种子色经官方 **HCT（`material-color-utilities`）** 推导完整 `ColorScheme`（含 `*Fixed` 角色） | 当用户关闭动态取色或设备不支持时生效（默认回退品牌炽橙 `EMBER`，保留 6 套预设）；所有预设均须满足同一套 MD3 Tone 映射与对比度门禁 |
+| 3 | **扩展语义色（Custom Semantic Colors）** | `LocalAppStateColors` 提供 `success` / `warning` 及其容器与前景角色，并接入官方 **Color Harmonization** | 仅用于 MD3 标准角色未覆盖的「成功 / 警告待确认」结果表达；向当前主题主色做受限色相调和以融入动态配色，同时保持绿/琥珀语义识别与 ≥ 4.5:1 对比度 |
 
 - **深浅色模式**：支持「跟随系统 / 浅色 / 深色」三种模式，切换时使用 `animateColorAsState` 逐角色平滑过渡，禁止整棵组件树 `Crossfade` 重建造成闪烁或状态丢失；开启「减少动态」时瞬时切换（`snap()`）。
 - **硬编码红线**：除主题定义文件外，全仓 UI 代码**严禁**出现 `Color(0x...)` 字面量，所有取色一律经由 `MaterialTheme.colorScheme` 或 `LocalAppStateColors`。
@@ -114,7 +115,7 @@ MD3 将「表面层级」从阴影海拔中解耦，**禁止**以单一 `surface
 
 ### 1.4 扩展语义状态色（Custom Semantic Colors）
 
-MD3 官方标准 `ColorScheme` 仅包含 `error`，不含 `success` 与 `warning`。按照 MD3 Custom Colors 指南，OAI 通过 `LocalAppStateColors` 补充四元组结构（主色 / `on*` / `*Container` / `on*Container`），且**不随用户主题色板漂移**（保证绿色始终代表成功/已完成、琥珀色始终代表等待/需确认/结果未知）：
+MD3 官方标准 `ColorScheme` 仅包含 `error`，不含 `success` 与 `warning`。按照 MD3 Custom Colors 与 Color Harmonization 指南，OAI 通过 `LocalAppStateColors` 补充四元组结构（主色 / `on*` / `*Container` / `on*Container`），以绿色代表成功/已完成、琥珀色代表等待/需确认/结果未知，并经由官方 `material-color-utilities` 的 **Color Harmonization** 向当前动态/预设主色做受限色相调和，避免与壁纸主色生硬冲突且不破坏语义识别（下表为未调和基准色参考）：
 
 | 扩展语义角色 | 浅色值 | 深色值 | 适用场景 |
 | --- | --- | --- | --- |
@@ -139,34 +140,34 @@ MD3 将全部动画属性严格区分为两大类：
 
 每个类别按组件尺度与运动幅度分为 `fast`（小控件/瞬态反馈）、`default`（常规容器与局部布局）、`slow`（大面积容器与整屏转场）三档，并提供 **Standard（实用克制）** 与 **Expressive（富有表现力）** 两套官方方案（质量均按标准 `mass = 1`）：
 
-#### 2.1.1 Standard 方案（实用型 — OAI 默认推荐）
+#### 2.1.1 Standard 方案（实用克制 — 布局重测与无过冲场景）
 
-适合高频效率工具、对话阅读与设置界面，响应利落、几乎无回弹：
+适合直接触发布局重测的容器展开/折叠或需严格抑制回弹的工具场景：
 
 | 官方 Token（`md.sys.motion.spring.*`） | 类别 | `dampingRatio` | `stiffness` | 等效非弹簧回退（Cubic-Bezier / 时长） | 典型场景 |
 | --- | --- | :---: | :---: | --- | --- |
-| `standard.fast.spatial` | Spatial | `0.9f` | `1400f` | `cubic-bezier(0.27, 1.06, 0.18, 1.00)` · `350ms` | 开关滑块、按钮形态切换、小图标位移 |
-| `standard.default.spatial` | Spatial | `0.9f` | `700f` | `cubic-bezier(0.27, 1.06, 0.18, 1.00)` · `500ms` | 卡片展开/收起、底部弹层、抽屉、附件条高度变化 |
-| `standard.slow.spatial` | Spatial | `0.9f` | `300f` | `cubic-bezier(0.27, 1.06, 0.18, 1.00)` · `750ms` | 全屏级空间过渡、大容器展开 |
+| `standard.fast.spatial` | Spatial | `0.9f` | `1400f` | `cubic-bezier(0.27, 1.06, 0.18, 1.00)` · `350ms` | 紧凑工具控件位移、无回弹辅助形变 |
+| `standard.default.spatial` | Spatial | `0.9f` | `700f` | `cubic-bezier(0.27, 1.06, 0.18, 1.00)` · `500ms` | 触发布局重测的卡片展开/收起、列表高度变化 |
+| `standard.slow.spatial` | Spatial | `0.9f` | `300f` | `cubic-bezier(0.27, 1.06, 0.18, 1.00)` · `750ms` | 大面积低回弹空间过渡 |
 | `standard.fast.effects` | Effects | `1.0f` | `3800f` | `cubic-bezier(0.31, 0.94, 0.34, 1.00)` · `150ms` | 按钮/图标颜色切换、状态层淡入淡出 |
 | `standard.default.effects` | Effects | `1.0f` | `1600f` | `cubic-bezier(0.34, 0.80, 0.34, 1.00)` · `200ms` | 页面内容淡入淡出、主题色平滑切换 |
 | `standard.slow.effects` | Effects | `1.0f` | `800f` | `cubic-bezier(0.34, 0.88, 0.34, 1.00)` · `300ms` | 大面积背景遮罩（Scrim）、大块内容显现 |
 
-#### 2.1.2 Expressive 方案（表现型 — 关键时刻选用）
+#### 2.1.2 Expressive 方案（表现型 — 官方最新 M3 Expressive 全局默认）
 
-适合欢迎引导页、默认数字助理唤起、FAB/停靠球弹性交互等需要突出情感与触感的英雄时刻（Hero Moments）：
+遵循 Google 官方最新 Material 3 Expressive 规范，全应用主题以 **`MaterialExpressiveTheme(motionScheme = MotionScheme.expressive())`** 为默认动效方案，为按钮/开关形变、导航指示、弹层与手势交互提供统一且富有生命力的弹簧物理反馈：
 
 | 官方 Token（`md.sys.motion.spring.*`） | 类别 | `dampingRatio` | `stiffness` | 等效非弹簧回退（Cubic-Bezier / 时长） | 典型场景 |
 | --- | --- | :---: | :---: | --- | --- |
-| `expressive.fast.spatial` | Spatial | `0.6f` | `800f` | `cubic-bezier(0.42, 1.67, 0.21, 0.90)` · `350ms` | 小型微交互、选中弹跳指示、快捷操作弹开 |
-| `expressive.default.spatial` | Spatial | `0.8f` | `380f` | `cubic-bezier(0.38, 1.21, 0.22, 1.00)` · `500ms` | 助理悬浮栏进场、局部弹层展开、手势吸附释放 |
+| `expressive.fast.spatial` | Spatial | `0.6f` | `800f` | `cubic-bezier(0.42, 1.67, 0.21, 0.90)` · `350ms` | 按钮 `ButtonShapes` 按压形变、开关滑块、选中指示与微交互 |
+| `expressive.default.spatial` | Spatial | `0.8f` | `380f` | `cubic-bezier(0.38, 1.21, 0.22, 1.00)` · `500ms` | 底部弹层、抽屉、助理悬浮栏进场、手势吸附释放 |
 | `expressive.slow.spatial` | Spatial | `0.8f` | `200f` | `cubic-bezier(0.39, 1.29, 0.35, 0.98)` · `650ms` | 全屏容器变换、大型沉浸式展开 |
 | `expressive.fast.effects` | Effects | `1.0f` | `3800f` | `cubic-bezier(0.31, 0.94, 0.34, 1.00)` · `150ms` | 同 Standard（Effects 永不过冲） |
 | `expressive.default.effects` | Effects | `1.0f` | `1600f` | `cubic-bezier(0.34, 0.80, 0.34, 1.00)` · `200ms` | 同 Standard（Effects 永不过冲） |
 | `expressive.slow.effects` | Effects | `1.0f` | `800f` | `cubic-bezier(0.34, 0.88, 0.34, 1.00)` · `300ms` | 同 Standard（Effects 永不过冲） |
 
-> **布局稳定性约束**：当使用带过冲（`dampingRatio < 1.0f`）的 Expressive Spatial 弹簧时，**优先作用于 `Modifier.graphicsLayer`（位移、缩放）**；若直接驱动会触发布局重测的高度/宽度属性（如 `animateContentSize`），应优先采用 `Standard` 或无过冲阻尼（`dampingRatio = 1.0f`），避免下方消息列表或按钮发生视觉抖动。
-> **Compose 版本衔接**：当前项目使用 `material3 1.3.1`，直接在 `MotionSpecs.kt` 中用 `spring(dampingRatio, stiffness)` 精确实现上述官方数值；待依赖升级至 Compose Material 3 `1.4+` 时，直接接入 `MaterialExpressiveTheme(motionScheme = MotionScheme.standard())`（局部高光节点按需覆盖 `MotionScheme.expressive()`）。
+> **布局稳定性约束**：当使用带过冲（`dampingRatio < 1.0f`）的 Expressive Spatial 弹簧时，**优先作用于官方组件内置形变或 `Modifier.graphicsLayer`**；若直接驱动会触发布局重测的高度/宽度属性（如长列表内的 `animateContentSize`），应采用无过冲阻尼（`dampingRatio = 1.0f` 或 `Standard`），避免下方消息列表或按钮发生视觉抖动。
+> 主题默认使用 `MaterialExpressiveTheme` 与 `MotionScheme.expressive()`。空间过渡、效果和尺寸变化直接读取组件库的运动规格。涉及重测的展开和收起使用无过冲的 Effects。系统或应用关闭动态时，组件内置过渡和尺寸变化直接落位，页面淡化遵循第 2.4 节。
 
 ### 2.2 官方 MD3 缓动曲线与时长刻度（Easing & Duration Tokens）
 
@@ -240,7 +241,10 @@ MD3 不再为每个组件手写悬停色或按压色，而是在组件容器之�
 | **Selected / Activated（选中）** | 容器角色切换 | 见说明 | 通过切换语义容器色（如 `secondaryContainer` / `primaryContainer`）与图标实心化表达，并允许与 Hover/Focus/Pressed 状态层**叠加组合** |
 | **Disabled（禁用）** | 容器 `0.12` / 内容 `0.38` | 不可交互 | 容器填充降至 `onSurface` **12%（`0.12f`）**、前景文字与图标降至 `onSurface` **38%（`0.38f`）**；**完全阻断 Hover、Focus、Pressed、Dragged 与点击回调** |
 
-> **按压微形变约束**：若对自定义圆形按钮或卡片叠加轻微按压缩放（如 `bouncyClickable` 的 `0.97f`），仅作为标准 Ripple 状态层的补充，**不得移除或替换 `LocalIndication.current` 的 MD3 Ripple**；且「减少动态」开启时必须关闭缩放，保留 Ripple 与完整点击语义。
+> **按压反馈与官方形变红线**：
+> 1. **严禁非标准按压缩放（Press Scale）**：禁止使用 `bouncyClickable`、`graphicsLayer { scaleX/scaleY = 0.95f..0.98f }` 等 iOS 式整块缩水动画模拟按钮、卡片或列表项的按压反馈。
+> 2. **严禁自绘替代官方控件与劫持波纹**：禁止以 `Box`/`Row` + `clickable` 手搓假 MD3 按钮/卡片/Tab，禁止无合理理由传入 `indication = null` 关掉水波纹或通过协程延迟伪造按压脉冲（如历史 `SettingsItemMorph`），亦禁止在自带 Ripple 的组件上再手动叠加按压背景改色造成双重反馈。
+> 3. **统一采用官方原语与 Shape Morphing**：按钮、图标按钮、开关、按钮组与列表项必须直接使用官方 Compose Material 3 Expressive 组件内置的 **`IndicationNodeFactory` Ripple State Layer** 与官方 **Shape Morphing**（`ButtonDefaults.shapes()`、`IconButtonShapes`、`ButtonGroup`、`ListItemShapes`），并在减少动态时遵循官方降级行为。
 
 ### 3.2 触摸目标与热区（Touch Targets）
 
@@ -363,9 +367,9 @@ MD3 将**阴影海拔（Z 轴物理高度）**与**表面色调（Surface Contai
 
 1. **8dp 基准栅格**：所有页面留白、卡片间距、控件尺寸严格落在 `8dp` 步进体系（`8 / 16 / 24 / 32 / 48 / 64 dp`）；`4dp` 仅允许用于图标与文字间的紧凑微调，`12dp` 仅用于卡片内次级元素间距。
 2. **舒适阅读宽度上限**：在 Medium 及以上窗口中，对话时间线正文区约束最大宽度（如 `680dp`），表单区约束最大宽度（如 `480dp`），避免超长单行文本降低扫描效率。
-3. **OAI 工作台与设置自适应规则**：
-   - 窗口 `< 840dp`（Compact / Medium）：工作台采用 `ModalNavigationDrawer`（抽屉宽 `320dp`）+ 主会话区；设置页采用单栈列表 → 详情推进。
-   - 窗口 `≥ 840dp`（Expanded 及以上）：工作台切换为固定常驻侧栏（`320dp`）+ 右侧主会话区；设置中心采用 List-Detail 双窗格布局。
+3. **OAI 工作台与设置自适应规则（官方 `material3-adaptive` 标准）**：
+   - 使用 Adaptive 1.3.0 的 [currentWindowAdaptiveInfoV2()](https://developer.android.com/reference/kotlin/androidx/compose/material3/adaptive/package-summary) 读取五档窗口和折叠姿态。嵌入式区域以可用宽高重新分级，保留系统铰链信息。
+   - 设置中心采用官方 **`ListDetailPaneScaffold`**（Compact 单栏推进、Expanded 及以上双窗格联动）；工作台按窗口分级采用标准抽屉/常驻侧栏与多窗格布局。
 
 ### 5.3 全面屏与安全区（Edge-to-Edge & WindowInsets）
 
@@ -386,13 +390,13 @@ Android 15（API 35）起强制 Edge-to-Edge，所有 Activity 均须遵循以�
 
 | OAI 界面表面 | 所属模块 | 推荐 MD3 组件与表面层级 | 色彩、动效与交互要点 |
 | --- | --- | --- | --- |
-| **1. 对话工作台（Workbench）** | `:app`、`:conversation-ui` | `Scaffold` + `TopAppBar`（`surface` / 滚动升 `surfaceContainer`）+ `ModalNavigationDrawer` / 常驻侧栏（`surfaceContainerLow`）+ 底部输入坞（`surfaceContainerHigh`） | 顶栏收敛高频动作避免截断标题；用户气泡与助手正文通过容器层次与左侧引导线清晰区分；流式生成不强抢用户滚动位置；发送/停止按钮使用同一容器平滑过渡 |
-| **2. 思考过程与工具调用卡** | `:conversation-ui` | `OutlinedCard` 或 `surfaceContainerLow` 紧凑卡（`Medium` `12dp` 圆角） | 默认采用无过冲 `standard.default.spatial` 展开/收起；状态由 `LocalAppStateColors` + 文字 + 图标共同表达，严禁仅靠颜色区分成败 |
-| **3. 默认数字助理与圈选层** | `:assistant-holder`、`:conversation-ui` | 悬浮输入栏 ↔ 停靠球（`surfaceContainerHigh` + Level 3 海拔、`ExtraLarge`/`Full` 形状）+ 全屏圈选覆层 | 展开/停靠使用 Container Transform 保持内容挂载；停靠球支持 1:1 拖拽、速度投射与非手势关闭入口；无真实外部截图时明确展示不可用态，松手不自动越权提交 |
-| **4. 设置中心与本机能力管理** | `:app` | 分组卡片（`surfaceContainerLow` / `surfaceContainer`）+ 标准 `ListItem` + `Switch` + `SegmentedButton` / `RadioButton` | Compact 单栏 Shared Axis X 推进，Expanded 双栏 List-Detail；能力独立开关与三级授权模式（每次手动 / 仅允许只读 / 自动允许）状态文案清晰无歧义 |
-| **5. 气泡会话窗口（Bubble）** | `:app` | 精简 `Scaffold` + 透明系统栏（复用 `applySystemBarContrast`） | 与主应用共享完全一致的 `OpenAndroidIntelligenceTheme`、`LocalMotionPolicy` 与安全区策略 |
-| **6. 本机敏感确认与无障碍急停浮窗** | `:app`、`:screen-control` | `AlertDialog`（应用内）或 `TYPE_ACCESSIBILITY_OVERLAY` 无焦点浮窗（`surfaceContainerHigh` + Level 5 + `error` 急停按钮） | 强制清晰展示调用方、动作内容与影响范围；急停按钮热区 `≥ 48dp × 48dp` 且使用高对比 `error`/`onError`；禁止点击穿透确认浮窗；锁屏期间不拉起界面 |
-| **7. 插件声明式 UI** | `:plugin-ui` | 严格受限于 MD3 令牌渲染的 `Surface` / `Card` / `Text` / `Button` | 仅允许映射 `MaterialTheme.colorScheme` 与 `typography`，禁止插件透传任意硬编码色值或自定义不受控动画 |
+| **1. 对话工作台（Workbench）** | `:design-system`、`:app`、`:conversation-ui` | `Scaffold` + `TopAppBar`（`surface` / 滚动升 `surfaceContainer`）+ 官方 `material3-adaptive` 侧栏/抽屉（`surfaceContainerLow`）+ 底部输入坞（`surfaceContainer`）+ 官方 M3 Expressive `Button`/`IconButton`/`ButtonGroup`/`FilterChip` | 顶栏收敛高频动作避免截断标题；助手气泡保留方向尾角和自然留白；全部按钮与胶囊采用官方 `ButtonShapes` 与 ≥ 48dp 热区；流式生成不强抢用户滚动位置 |
+| **2. 思考过程与工具调用卡** | `:conversation-ui` | 官方 `OutlinedCard` 或 `Card`（`surfaceContainerLow`、`Medium` `12dp` 圆角） | 默认采用无过冲展开/收起；禁用按压缩放与反向胀大圆角；状态由 Harmonized `LocalAppStateColors` + 文字 + 图标共同表达，严禁仅靠颜色区分成败 |
+| **3. 默认数字助理与圈选层** | `:assistant-holder`、`:design-system`、`:conversation-ui` | 悬浮输入栏 ↔ 停靠球（`surfaceContainerHigh` + Level 3 海拔、`ExtraLarge`/`Full` 形状）+ 全屏圈选覆层 | 复用 `:design-system` 主题与 `LocalMotionPolicy.current.isReduced`（严禁漏判系统动画关闭）；移除硬编码按压缩放；无真实外部截图时明确展示不可用态，松手不自动越权提交 |
+| **4. 设置中心与本机能力管理** | `:app`、`:design-system` | 官方 M3 Expressive **Segmented List**（分组独立圆角列表项 + 2dp 缝隙 + 官方 `ListItem` / `ListItemShapes`）+ 原生 `Switch`（共享交互源）+ `ButtonGroup` / `SegmentedButton` / `RadioButton` | 接入官方 `material3-adaptive` `ListDetailPaneScaffold`；彻底移除 100ms 延时胶囊化与整行缩水；能力独立开关与三级授权模式状态文案清晰无歧义 |
+| **5. 气泡会话窗口（Bubble）** | `:app`、`:design-system` | 标准 `Scaffold` + `TopAppBar` + 透明系统栏（复用 `applySystemBarContrast`） | 与主应用共享完全一致的 `MaterialExpressiveTheme`、`LocalMotionPolicy` 与安全区策略 |
+| **6. 本机敏感确认与无障碍急停浮窗** | `:app`、`:screen-control` | `AlertDialog`（应用内）或 `TYPE_ACCESSIBILITY_OVERLAY` 无焦点浮窗（与 `:design-system` 主题角色对齐，消除硬编码错误色与散值圆角） | 强制清晰展示调用方、动作内容与影响范围；急停按钮热区 `≥ 48dp × 48dp` 且使用高对比 `error`/`onError`；禁止点击穿透确认浮窗；锁屏期间不拉起界面 |
+| **7. 插件声明式 UI** | `:plugin-ui`、`:design-system` | 严格受限于 `:design-system` MD3 令牌与标准组件的 `Surface` / `Card` / `Text` / `Button` / `selectableGroup` 单选行 | 仅允许映射 `MaterialTheme.colorScheme` 与 `typography`，补齐无障碍 `Role.RadioButton` 与 48dp 触控热区，禁止插件透传任意硬编码色值或自定义不受控动画 |
 
 **跨界面通用铁律**：
 1. **文案国际化**：所有面向用户的 UI 文案与无障碍 `contentDescription` 必须在 `apps/android/ui-resources/src/main/res/values/strings_*.xml` 中集中维护，严禁在 Kotlin 代码中硬编码中文字符串（受 `tools/check_hardcoded_chinese.py` 与 `tools/check_string_resources_integrity.py` 门禁检查）。
@@ -402,31 +406,44 @@ Android 15（API 35）起强制 Edge-to-Edge，所有 Activity 均须遵循以�
 
 ## 7. 代码映射、自动化守卫与现状对齐清单
 
-### 7.1 现行设计令牌与守卫测试映射
+### 7.1 源码入口
 
-| 规范维度 | 现行代码入口（相对路径） | 自动化守卫测试 |
+| 设计职责 | 代码 | 回归入口 |
 | --- | --- | --- |
-| 主题入口与动态取色 | [Theme.kt](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/Theme.kt) | [ThemeContrastTest.kt](apps/android/conversation-ui/src/test/kotlin/com/openandroidintelligence/conversation/theme/ThemeContrastTest.kt) |
-| 预设色板与色调推导 | [AppPalettes.kt](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt) | [ThemeContrastTest.kt](apps/android/conversation-ui/src/test/kotlin/com/openandroidintelligence/conversation/theme/ThemeContrastTest.kt)、[MaterialTokenGuardTest.kt](apps/android/app/src/test/kotlin/com/openandroidintelligence/mobile/MaterialTokenGuardTest.kt) |
-| 扩展状态色 | [AppStateColors.kt](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppStateColors.kt) | [ThemeContrastTest.kt](apps/android/conversation-ui/src/test/kotlin/com/openandroidintelligence/conversation/theme/ThemeContrastTest.kt) |
-| 排版与等宽样式 | [AppTypography.kt](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppTypography.kt) | — |
-| 圆角、间距与断点 | [DesignTokens.kt](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/DesignTokens.kt) | [MaterialTokenGuardTest.kt](apps/android/app/src/test/kotlin/com/openandroidintelligence/mobile/MaterialTokenGuardTest.kt) |
-| 动效时长、曲线与弹簧 | [MotionSpecs.kt](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/motion/MotionSpecs.kt)、[AppTransitions.kt](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/motion/AppTransitions.kt) | [MotionPhysicsTest.kt](apps/android/conversation-ui/src/test/kotlin/com/openandroidintelligence/conversation/motion/MotionPhysicsTest.kt)、[AppTransitionsTest.kt](apps/android/conversation-ui/src/test/kotlin/com/openandroidintelligence/conversation/motion/AppTransitionsTest.kt) |
-| 减少动态策略与触觉偏好 | [MotionPolicy.kt](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/ui/design/MotionPolicy.kt)、[StreamingFeedback.kt](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/StreamingFeedback.kt)、[AppearancePreferences.kt](apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/AppearancePreferences.kt) | — |
-| 交互修饰符与系统栏 | [Interaction.kt](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/Interaction.kt)、[SystemBars.kt](apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/SystemBars.kt) | — |
+| 主题与偏好 | [Theme.kt](apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/theme/Theme.kt)、[AppearancePreferences.kt](apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/AppearancePreferences.kt) | `AppThemeContractTest`、`AppearanceSettingsScreenTest` |
+| 预设与状态色 | [色板生成脚本](tools/generate-palettes.mjs)、[色板选择](apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt)、[状态调和](apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppStateColors.kt) | `ThemeContrastTest`、`node --import tsx tools/generate-palettes.mjs --check` |
+| 排版与尺寸 | [AppTypography.kt](apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppTypography.kt)、[DesignTokens.kt](apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/theme/DesignTokens.kt) | `AppThemeContractTest`、`MaterialTokenGuardTest` |
+| 动效与减少动态 | [MotionSpecs.kt](apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/motion/MotionSpecs.kt)、[MotionPolicy.kt](apps/android/design-system/src/main/kotlin/com/openandroidintelligence/ui/design/MotionPolicy.kt)、[页面转场](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/motion/AppTransitions.kt) | `MotionPhysicsTest`、`AppTransitionsTest`、`ExpressiveMotionNavigationTest` |
+| 分组列表和开关 | [SettingsComponents.kt](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/SettingsComponents.kt) | `SettingsSegmentedListTest`、`SettingsSwitchFeedbackTest` |
+| 五档窗口和铰链 | [AdaptiveLayout.kt](apps/android/design-system/src/main/kotlin/com/openandroidintelligence/design/adaptive/AdaptiveLayout.kt)、[工作台分栏](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/WorkbenchLayoutShell.kt) | `AdaptiveLayoutTest`、`SettingsResponsiveHostRegressionTest`、`WorkbenchLayoutRegressionTest` |
+| 原生急停和确认 | [PhoneControlOverlayView.kt](apps/android/screen-control/src/main/kotlin/com/openandroidintelligence/screen/PhoneControlOverlayView.kt)、[应用内确认](apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/screen/ScreenControlConfirmationDialog.kt) | `PhoneControlOverlayTest`、`ScreenControlConfirmationDialogTest` |
 
-### 7.2 现状核对与后续源码对齐清单（Audit Gap）
+### 7.2 迁移现状
 
-对照本文档所确立的 Google MD3 官方规范，现行代码存在以下小范围历史偏移，后续进行 UI 迭代或重构时**须按本规范逐步收口**：
+下表沿用迁移前的 G1 至 G12 编号，便于从原问题查到当前实现。各项均已在代码中落地。具体提交的验收结果见 [PR #337](https://github.com/1rua/open-android-intelligence/pull/337) 对应的构建与检查。
 
-| 编号 | 现行实现 | Google MD3 官方规范 | 建议对齐方向 |
-| :---: | --- | --- | --- |
-| G1 | `MotionSpecs.EmphasizedEasing` 使用 `CubicBezierEasing(0.2f, 0f, 0f, 1f)`（实为 `Standard` 曲线） | 两段式 `PathInterpolator(M 0,0 C 0.05,0, 0.133333,0.06, 0.166666,0.4 C 0.208333,0.82, 0.25,1, 1,1)` | 补齐真实 Emphasized 曲线或直接迁移至 §2.1 官方 Spring 令牌 |
-| G2 | `MotionSpecs.EmphasizedAccelerateEasing` 使用 `(0.3f, 0f, 1.0f, 0f)` | `CubicBezierEasing(0.3f, 0.0f, 0.8f, 0.15f)` | 修正控制点为官方 `(0.3f, 0.0f, 0.8f, 0.15f)` |
-| G3 | `MotionSpecs` 自定义了 `SpatialSpring (0.9/380)`、`MorphSpring (1.0/520)`、`SnappySpring (0.85/900)` 等历史参数 | Standard (`0.9 / 1400, 700, 300` & `1.0 / 3800, 1600, 800`) 与 Expressive (`0.6/800, 0.8/380, 0.8/200`) | 按 §2.1 收敛至官方 Standard/Expressive 弹簧参数，升级 Material 3 `1.4+` 后切换为原生 `MotionScheme` |
-| G4 | `AppRadius` 中 `Medium = 16dp`、`Large = 24dp`，并额外保留 `Compact = 12dp`、`Bubble = 20dp` | 官方 `Shapes`：`ExtraSmall = 4dp`、`Small = 8dp`、`Medium = 12dp`、`Large = 16dp`、`ExtraLarge = 28dp` | `AppShapes` 回归官方 `4 / 8 / 12 / 16 / 28dp` 映射，业务特化圆角（如气泡 `20dp`）仅作为语义别名而非改写 `MaterialTheme.shapes` 基准槽位 |
-| G5 | `AppPalettes` 浅色 `surface = tone 98.5`、`surfaceBright = tone 100`，且尚未显式填充 `primaryFixed*` 等 Fixed 角色 | 浅色 `surface = tone 98`、`surfaceBright = tone 98`；完整支持 `*Fixed` / `*FixedDim` / `on*Fixed*` 角色 | 同步校正浅色 `surface`/`surfaceBright` 至 `tone 98`，并补全 Fixed 角色及 `ThemeContrastTest` 校验 |
-| G6 | `AppTypography` 对 `headlineLarge/Medium/Small` 与 `titleLarge` 做了字号微调与 `SemiBold` 统一 | 官方基准 `headlineLarge 32/40`、`headlineMedium 28/36`、`headlineSmall 24/32`、`titleLarge 22/28`（均 `Regular`） | 保留中文长文行高/字距可读性优化的同时，新页面优先回归 MD3 标准字阶层次，避免不同页面标题尺度分裂 |
+| 编号 | 已落地的约束 |
+| :---: | --- |
+| G1 | `:design-system` 属于 Android 12 运行库。四个 Compose 模块直接依赖它，共用 BOM。 |
+| G2 | 官方组件负责形状变化、状态层与波纹。滑动、长按和取消保留各自语义，按下不缩放触控区域。 |
+| G3 | 输入坞使用标准输入框、图标按钮与按钮组。复制操作共用按钮，工具详情用 `OutlinedCard` 展开。助手气泡、引导、登录和附件页不绘制竖线和端点装饰。 |
+| G4 | 设置采用 `SegmentedListItem`、`ListItemDefaults.segmentedShapes` 和官方间隙。总览六个分类分成三组，手机端采用可折叠大标题，按可用高度调节行内留白。主题模式通过连接式 `ToggleButton` 的首、中、末形状在按住和选中时变形。整行开关与只读尾部 `Switch` 共享交互源。文件差异页的全屏遮罩只响应关闭，点击遮罩不绘制控件波纹。 |
+| G5 | Compose 界面按 `LocalMotionPolicy.current.isReduced` 处理系统和应用偏好。布局尺寸无过冲，流式文本减少动态时停用拖尾。 |
+| G6 | `Shapes()` 提供标准槽位，卡片使用 Medium。仅需数值的画布和拼接边缘使用对应尺寸令牌。 |
+| G7 | 新装默认 Monet，保留用户已选开关和预设。关闭动态色且未指定预设时使用 EMBER。官方 HCT 工具从图标炽橙和其他五套原主色生成深浅角色及固定角色。成功和警告色随主题主色调和。 |
+| G8 | 使用系统字体与 Material 3 的 15 档字阶，保留中文正文行高及代码等宽样式。 |
+| G9 | 图标、附件、抽屉和插件选项按至少 48dp 检查。单选组暴露选中状态，助理提供可朗读操作。 |
+| G10 | 页面按表面角色分层。原生急停使用 `error` 和 `onError`、Material 按钮与系统主题回退，保留无焦点和实体触摸限制。 |
+| G11 | 工作台与设置采用 `ListDetailPaneScaffold` 及 `HingePolicy.AvoidSeparating`。平板会话栏默认展开，标题行末端提供收起按钮，折叠后通过窄栏顶部按钮恢复，保留搜索、滚动位置和草稿。会话管理不可用时不显示升级提示，相关操作保持禁用。气泡通知与普通通知直接进入 [WorkbenchScreen](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/WorkbenchScreen.kt) 的目标会话，切换会话使用同一抽屉，保留气泡独立草稿，使用系统返回关闭。 |
+| G12 | 源码守卫要求零存量，Compose Lint 不加载豁免。旧手绘控件的私有参数断言已退役，保留业务行为、可访问性和视觉回归。 |
+
+新版引导按功能展示通知、麦克风、拍照上传图片和跨应用协助等权限。短信发送和 SIM 卡核验仅在对应能力存在时提供，各项可跳过。气泡、实时任务和系统角色沿用系统设置入口。登录页省去凭据说明行，保留密码遮挡、安全存储和配对确认的防截屏要求。
+
+### 7.3 自动化验证
+
+- [界面检查](.github/workflows/remote-client.yml) 对六个模块的生产代码执行 [MaterialTokenGuardTest](apps/android/app/src/test/kotlin/com/openandroidintelligence/mobile/MaterialTokenGuardTest.kt)，涵盖 Full 与 Play 源集。Compose 模块另用 Slack Compose Lint 检查 `Modifier.composed` 与 Material 2 API。
+- Roborazzi 在 API 34 的 Robolectric 原生渲染模式下比对四个 Compose 模块的 `src/test/resources/screenshots`。组合覆盖浅色、深色、动态取色、1.5 倍字体、窄屏、宽屏、静息和按住。只有本地明确传入 `-Poai.recordScreenshots=true` 才更新基准。
+- [设备无障碍检查](apps/android/app/src/androidTest/kotlin/com/openandroidintelligence/mobile/AccessibilityGateInstrumentedTest.kt) 在 API 35 模拟器上执行 ATF，并核对焦点、朗读标签、选中状态、触控尺寸和代表性对比度。同一隔离环境运行聊天和故障演练。真机握持手感、实际壁纸和实体折叠屏仍需安装 APK 体验。
 
 ---
 

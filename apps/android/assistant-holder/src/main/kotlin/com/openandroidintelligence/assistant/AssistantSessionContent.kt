@@ -337,6 +337,7 @@ private fun BoxScope.AssistantStandardRootMount(
         onExit = onExit,
         controller = controller,
         timeline = state.timeline,
+        sessionId = state.sessionId,
         threadId = state.activeThread,
         generation = state.generationState,
         generationId = state.generationId,
@@ -390,6 +391,8 @@ private fun AssistantFrozenSceneMount(
     AssistantFrozenSelectionScene(
         screenshot = frozen,
         previews = previews,
+        sessionId = state.sessionId,
+        threadId = state.activeThread,
         draft = state.draft,
         onDraftChange = client::updateDraft,
         enabled = state.bridgeAvailable && !state.bridgeComposerOmitted,

@@ -39,11 +39,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
-import com.openandroidintelligence.conversation.components.M3ExpandableExpressiveCard
+import com.openandroidintelligence.conversation.components.DisclosureCard
 import com.openandroidintelligence.conversation.components.rememberExpandChevronRotation
 import com.openandroidintelligence.conversation.motion.AppTransitions
 import com.openandroidintelligence.conversation.state.TimelineEntry
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
@@ -112,8 +111,7 @@ fun AssistantExecutionTurnBody(
 
 /**
  * 从首个执行步骤挂载的过程折叠卡：
- * 完整复用工具卡片容器视觉（`surfaceContainerHigh` / `onSurface` / `outlineVariant` 1dp 边框 /
- * `AppRadius.Compact -> AppRadius.Medium` 圆角形变）与统一折叠动效令牌（`ExpandableRegion` +
+ * 复用工具卡片的官方描边容器与统一折叠动效（`ExpandableRegion` +
  * `rememberExpandChevronRotation`），展开状态随 [segmentKey] 持久化避免滚动回收丢失。
  */
 @Composable
@@ -135,7 +133,7 @@ internal fun TurnProcessCollapseCard(
     val chevronRotation = rememberExpandChevronRotation(expanded, reduceMotion, label = "turn-process-chevron")
 
     ExecutionCardEntrance(cardKey = segmentKey, animateEntrance = animateEntrance, modifier = Modifier.fillMaxWidth()) {
-        M3ExpandableExpressiveCard(
+        DisclosureCard(
             expanded = expanded,
             onExpandedChange = { bodyEntranceGate.reset(); expanded = it },
             modifier = Modifier
@@ -145,9 +143,6 @@ internal fun TurnProcessCollapseCard(
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             contentColor = MaterialTheme.colorScheme.onSurface,
             border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
-            collapsedCornerRadius = AppRadius.Card,
-            expandedCornerRadius = AppRadius.Card,
-            pressedCornerRadius = AppRadius.Large,
             toggleClickLabel = stringResource(
                 if (expanded) UiR.string.conv_turn_process_collapse_label else UiR.string.conv_turn_process_expand_label,
             ),

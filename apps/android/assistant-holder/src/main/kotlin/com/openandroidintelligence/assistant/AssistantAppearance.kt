@@ -18,7 +18,7 @@ internal data class AssistantAppearance(
     /** 主进程保存的模式名：SYSTEM / LIGHT / DARK。 */
     val theme: String,
     val dynamicColor: Boolean,
-    /** 预设色板名（ThemePalette 枚举名），非法或缺失时回落到靛蓝。 */
+    /** 预设色板名（ThemePalette 枚举名），非法或缺失时回落到炽橙。 */
     val palette: String,
     val reduceMotion: Boolean,
     val streamingHapticFeedback: Boolean = false,
@@ -39,7 +39,7 @@ internal fun readFallbackAppearance(context: Context): AssistantAppearance {
     val prefs = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
     return AssistantAppearance(
         theme = prefs.getString(KEY_THEME, THEME_SYSTEM) ?: THEME_SYSTEM,
-        dynamicColor = prefs.getBoolean(KEY_DYNAMIC_COLOR, false),
+        dynamicColor = prefs.getBoolean(KEY_DYNAMIC_COLOR, true),
         palette = prefs.getString(KEY_PALETTE, ThemePalette.EMBER.name) ?: ThemePalette.EMBER.name,
         reduceMotion = prefs.getBoolean(KEY_REDUCE_MOTION, false),
         streamingHapticFeedback = prefs.getBoolean("streaming_haptic_feedback", false),

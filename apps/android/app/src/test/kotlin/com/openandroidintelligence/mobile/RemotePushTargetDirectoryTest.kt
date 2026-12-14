@@ -296,6 +296,8 @@ class RemotePushTargetDirectoryTest : RemoteRuntimeRedesignTestSupport() {
     private fun click(label: String) {
         awaitText(label)
         compose.onNodeWithText(label).performScrollTo().performClick()
+        // 先让点击触发的重组启动目录加载，再等待外部通道的读取记录。
+        compose.waitForIdle()
     }
 
     private fun assertOffline(label: String) {

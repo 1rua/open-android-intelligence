@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from .failure_drill import SCENARIO_NAME, IntentionalDrillTimeoutError
+from tools.e2e.scenarios.failure_drill import SCENARIO_NAME, IntentionalDrillTimeoutError
 
 
 @pytest.mark.skipif(

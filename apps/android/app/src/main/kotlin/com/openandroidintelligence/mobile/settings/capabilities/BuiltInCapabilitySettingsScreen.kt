@@ -136,7 +136,7 @@ internal fun CapabilityDetailLayout(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact)) {
                     CapabilityOverviewRow(group, title, policy, readiness.available, editable, saveFailed, onPolicyChange)
-                    CapabilityAuthorizationModeCard(group, policy, editable, presentation, onPolicyChange)
+                    CapabilityAuthorizationModeCard(group, policy, editable, onPolicyChange)
                     coreFooter()
                 }
             }

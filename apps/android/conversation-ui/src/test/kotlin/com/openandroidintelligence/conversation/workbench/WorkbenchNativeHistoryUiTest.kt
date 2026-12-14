@@ -477,7 +477,7 @@ class WorkbenchNativeHistoryUiTest {
         const val NO_LOCAL_HISTORY = "暂无可用的会话缓存。"
         const val PROMPT = "请检查这份历史记录"
         const val ANSWER = "历史记录已经核对"
-        const val ORIGINAL_FALLBACK = "暂时无法取得内容。请检查连接后重试；若持续失败，请检查 Gateway 服务。"
+        const val ORIGINAL_FALLBACK = "暂时无法取得内容，请检查连接后重试。"
         const val PRIVATE_DIAGNOSTIC = "诊断原文仅供内部排查"
     }
 }

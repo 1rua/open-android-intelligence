@@ -1,24 +1,28 @@
 package com.openandroidintelligence.conversation.workbench
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DrawerState
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -27,19 +31,33 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
+import androidx.compose.material3.adaptive.layout.ListDetailPaneScaffold
+import androidx.compose.material3.adaptive.layout.PaneAdaptedValue
+import androidx.compose.material3.adaptive.layout.ThreePaneScaffoldValue
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import com.openandroidintelligence.conversation.motion.AppTransitions
 import com.openandroidintelligence.conversation.motion.FullscreenPredictiveSlideOverlay
 import com.openandroidintelligence.conversation.motion.NavPageTransitionRole
@@ -50,9 +68,14 @@ import com.openandroidintelligence.conversation.motion.rememberPredictiveOverlay
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.state.WorkbenchUiState
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
+import com.openandroidintelligence.design.adaptive.LocalSettingsDetailHost
+import com.openandroidintelligence.design.adaptive.currentAdaptiveLayout
 import com.openandroidintelligence.ui.resources.R as UiR
+import kotlinx.coroutines.launch
+
+/** 会话栏的显隐由宿主管理。窄窗抽屉拥有独立开关，设置详情借用侧栏时保持原状态。 */
+internal val LocalConversationSidebar = compositionLocalOf<MutableState<Boolean>?> { null }
 
 /** 响应式容器壳：平板端常驻侧栏原地切换，手机端侧栏抽屉与全屏预测返回设置分层承载。 */
 @Composable
@@ -71,6 +94,8 @@ internal fun WorkbenchResponsiveShell(
     val sidebarInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
         .only(WindowInsetsSides.Vertical + WindowInsetsSides.Start)
     val savedSidebarState = rememberSaveableStateHolder()
+    val savedDrawer = rememberDrawerContent(drawerContent)
+    val sidebarVisible = rememberSaveable { mutableStateOf(true) }
     val latestMainContent by rememberUpdatedState(mainContent)
     val movableMain = remember { movableContentOf { latestMainContent() } }
     val latestSettingsPanel by rememberUpdatedState(settingsPanel)
@@ -90,11 +115,10 @@ internal fun WorkbenchResponsiveShell(
     )
     if (expanded) {
         WorkbenchTabletLayout(
-            sidebarPanel = sidebarPanel,
+            sidebarPanel = sidebarPanel, visible = sidebarVisible,
             sidebarInsets = sidebarInsets,
             reduceMotion = reduceMotion,
-            savedSidebarState = savedSidebarState,
-            drawerContent = drawerContent,
+            drawerContent = savedDrawer,
             movableMain = movableMain,
             movableSettings = movableSettings,
             onCloseSettings = { onSettingsOpenChange(false) },
@@ -106,7 +130,7 @@ internal fun WorkbenchResponsiveShell(
             sidebarInsets = sidebarInsets,
             reduceMotion = reduceMotion,
             phoneOverlayController = phoneOverlayController,
-            drawerContent = drawerContent,
+            drawerContent = savedDrawer,
             movableMain = movableMain,
             movableSettings = movableSettings,
             dismissPhoneSettings = dismissPhoneSettings,
@@ -117,21 +141,23 @@ internal fun WorkbenchResponsiveShell(
 @Composable
 private fun WorkbenchTabletLayout(
     sidebarPanel: SidebarPanel,
+    visible: MutableState<Boolean>,
     sidebarInsets: WindowInsets,
     reduceMotion: Boolean,
-    savedSidebarState: SaveableStateHolder,
     drawerContent: @Composable () -> Unit,
     movableMain: @Composable () -> Unit,
     movableSettings: @Composable (() -> Unit) -> Unit,
     onCloseSettings: () -> Unit,
 ) {
     val sidebarTransitionRoles = remember { mutableMapOf<SidebarPanel, NavPageTransitionRole>() }
-    Row(Modifier.fillMaxSize()) {
+    val detail = remember { mutableStateOf(false) }
+    val update = remember { { visible: Boolean -> detail.value = visible } }
+    val overlay = detail.value && sidebarPanel == SidebarPanel.SETTINGS
+    val sidebar: @Composable () -> Unit = {
         Box(
-            Modifier.width(Dimensions.DrawerWidth).fillMaxHeight()
-                .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                .clipToBounds()
-                .windowInsetsPadding(sidebarInsets),
+            Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerLow)
+                // 详情按完整窗口分栏后分别避开系统栏，避免 840dp 临界宽度被提前扣减。
+                .clipToBounds().then(if (overlay) Modifier else Modifier.windowInsetsPadding(sidebarInsets)),
         ) {
             AnimatedContent(
                 targetState = sidebarPanel,
@@ -147,16 +173,77 @@ private fun WorkbenchTabletLayout(
                             .navPageTransitionDecoration(roleProvider = { sidebarTransitionRoles[panel] }, reduced = reduceMotion),
                     ) {
                         when (panel) {
-                            SidebarPanel.CONVERSATIONS -> savedSidebarState.SaveableStateProvider(panel) { drawerContent() }
-                            SidebarPanel.SETTINGS -> movableSettings(onCloseSettings)
+                            SidebarPanel.CONVERSATIONS -> if (visible.value) drawerContent() else CollapsedConversationSidebar()
+                            SidebarPanel.SETTINGS -> CompositionLocalProvider(LocalSettingsDetailHost provides update) {
+                                movableSettings(onCloseSettings)
+                            }
                         }
                     }
                 }
             }
         }
-        VerticalDivider()
-        Box(Modifier.weight(1f)) { movableMain() }
     }
+    val currentSidebar by rememberUpdatedState(sidebar)
+    val movableSidebar = remember { movableContentOf { currentSidebar() } }
+    val controls = visible.takeIf { sidebarPanel == SidebarPanel.CONVERSATIONS }
+    CompositionLocalProvider(LocalConversationSidebar provides controls) {
+        WorkbenchPanes(overlay, controls?.value != false, movableSidebar, movableMain)
+    }
+}
+
+@Composable
+private fun CollapsedConversationSidebar() {
+    Box(
+        Modifier.fillMaxSize().testTag("chat-collapsed-sidebar").padding(top = Dimensions.SpaceSmall),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        ConversationSidebarToggle()
+    }
+}
+
+/** 官方布局负责分隔铰链和阅读区间距。设置详情覆盖时保留会话和草稿，只公开前景语义。 */
+@OptIn(ExperimentalMaterial3AdaptiveApi::class)
+@Composable
+private fun WorkbenchPanes(
+    overlay: Boolean,
+    visible: Boolean,
+    sidebar: @Composable () -> Unit,
+    main: @Composable () -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val adaptive = currentAdaptiveLayout(maxWidth, maxHeight)
+        val expanded = PaneAdaptedValue.Expanded
+        val width = if (visible) Dimensions.DrawerWidth else Dimensions.MinimumTouchTarget + Dimensions.SpaceMedium
+        ListDetailPaneScaffold(
+            directive = adaptive.directive,
+            value = ThreePaneScaffoldValue(expanded, expanded, PaneAdaptedValue.Hidden),
+            listPane = {
+                Box(Modifier.preferredWidth(width).fillMaxHeight()) {
+                    if (!overlay) sidebar()
+                }
+            },
+            detailPane = {
+                WorkbenchConversationPane(overlay, main)
+            },
+        )
+        if (overlay) sidebar()
+    }
+}
+
+/** 覆盖详情时保留会话组合与输入内容，同时让键盘和读屏只访问前景。 */
+@Composable
+private fun WorkbenchConversationPane(covered: Boolean, content: @Composable () -> Unit) {
+    val focus = LocalFocusManager.current
+    val focused = remember { mutableStateOf(false) }
+    LaunchedEffect(covered, focused.value) {
+        if (covered && focused.value) focus.clearFocus(force = true)
+    }
+    val accessibility = if (covered) Modifier.clearAndSetSemantics {} else Modifier
+    Box(
+        Modifier.fillMaxSize().onFocusChanged { focused.value = it.hasFocus }
+            .focusProperties { onEnter = { if (covered) cancelFocusChange() } }
+            .focusGroup().then(accessibility),
+    ) { content() }
 }
 
 private fun sidebarPanelTransition(
@@ -189,8 +276,6 @@ private fun WorkbenchPhoneLayout(
     movableSettings: @Composable (() -> Unit) -> Unit,
     dismissPhoneSettings: () -> Unit,
 ) {
-    val latestPhoneDrawerContent by rememberUpdatedState(drawerContent)
-    val movablePhoneDrawer = remember { movableContentOf { latestPhoneDrawerContent() } }
     FullscreenPredictiveSlideOverlay(
         controller = phoneOverlayController,
         reduced = reduceMotion,
@@ -201,10 +286,18 @@ private fun WorkbenchPhoneLayout(
                 drawerState = drawer,
                 gesturesEnabled = !settingsOpen,
                 drawerContent = {
-                    ModalDrawerSheet(
-                        modifier = Modifier.width(Dimensions.DrawerWidth).testTag("workbench-drawer"),
-                        windowInsets = sidebarInsets,
-                    ) { movablePhoneDrawer() }
+                    val modifier = Modifier.width(Dimensions.DrawerWidth).testTag("workbench-drawer")
+                    if (reduceMotion) {
+                        val scope = rememberCoroutineScope()
+                        BackHandler(enabled = !settingsOpen && drawer.targetValue == DrawerValue.Open) {
+                            scope.launch { drawer.snapTo(DrawerValue.Closed) }
+                        }
+                        ModalDrawerSheet(modifier = modifier, windowInsets = sidebarInsets) { drawerContent() }
+                    } else {
+                        ModalDrawerSheet(drawerState = drawer, modifier = modifier, windowInsets = sidebarInsets) {
+                            drawerContent()
+                        }
+                    }
                 },
             ) { movableMain() }
         },
@@ -233,7 +326,6 @@ internal fun WorkbenchModalOverlays(
         ModalBottomSheet(
             onDismissRequest = onDismissAttachmentLibrary,
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            shape = RoundedCornerShape(topStart = AppRadius.Card, topEnd = AppRadius.Card),
             containerColor = MaterialTheme.colorScheme.surface,
         ) {
             AttachmentLibraryScreen(
@@ -250,13 +342,18 @@ internal fun WorkbenchModalOverlays(
             )
         }
     }
-    if (showRenameDialog) {
+    val activeController by rememberUpdatedState(controller)
+    val targetId = state.activeThreadId
+    if (showRenameDialog && targetId != null) {
         WorkbenchRenameThreadDialog(
             renameDraft = renameDraft,
             onRenameDraftChange = onRenameDraftChange,
             onConfirm = {
                 val trimmed = renameDraft.trim()
-                if (trimmed.isNotEmpty()) controller.renameActiveThread(trimmed)
+                // 导航与确认可能发生在同一帧，提交前再核实弹窗打开时的控制器和会话。
+                if (activeController === controller && controller.state.value.activeThreadId == targetId && trimmed.isNotEmpty()) {
+                    controller.renameThread(targetId, trimmed)
+                }
                 onDismissRenameDialog()
             },
             onDismiss = onDismissRenameDialog,
@@ -273,7 +370,6 @@ private fun WorkbenchRenameThreadDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(AppRadius.Card),
         title = { Text(stringResource(UiR.string.conv_workbench_title_rename_dialog)) },
         text = {
             OutlinedTextField(
@@ -284,7 +380,7 @@ private fun WorkbenchRenameThreadDialog(
                 modifier = Modifier.fillMaxWidth(),
             )
         },
-        confirmButton = { TextButton(onClick = onConfirm) { Text(stringResource(UiR.string.common_action_confirm)) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(UiR.string.common_action_cancel)) } },
+        confirmButton = { TextButton(onClick = onConfirm, shapes = ButtonDefaults.shapes()) { Text(stringResource(UiR.string.common_action_confirm)) } },
+        dismissButton = { TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) { Text(stringResource(UiR.string.common_action_cancel)) } },
     )
 }

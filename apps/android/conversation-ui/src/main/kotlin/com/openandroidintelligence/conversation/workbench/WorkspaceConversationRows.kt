@@ -1,6 +1,9 @@
 package com.openandroidintelligence.conversation.workbench
 
-import androidx.compose.foundation.clickable
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -54,7 +57,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import com.openandroidintelligence.conversation.components.bouncyClickable
 import com.openandroidintelligence.conversation.components.rememberExpandChevronRotation
 import com.openandroidintelligence.conversation.ports.ConversationSortMode
 import com.openandroidintelligence.conversation.ports.ConversationSummary
@@ -188,13 +190,13 @@ internal fun WorkspaceBrowserHint(
     val managementHint = when {
         managing -> stringResource(UiR.string.conv_browser_mgmt_saving)
         workspaceReorderAvailable -> stringResource(UiR.string.conv_browser_mgmt_drag_hint)
-        !managementSupported -> stringResource(UiR.string.conv_browser_mgmt_unsupported)
+        !managementSupported -> null
         !online && !organizationStoredLocally -> stringResource(UiR.string.conv_browser_mgmt_need_online)
         else -> stringResource(UiR.string.conv_browser_mgmt_drag_hint)
     }
     Column(modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 2.dp)) {
         Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(managementHint, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (managementHint != null) Text(managementHint, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -212,15 +214,16 @@ internal fun WorkspaceGroupHeader(
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val chevronRotation = rememberExpandChevronRotation(!collapsed, reduceMotion, "workspace-chevron:${group.workspaceKey}", if (isRtl) 90f else -90f, 0f)
     Surface(
+        onClick = onToggleCollapse,
         color = if (group.isActive) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f) else MaterialTheme.colorScheme.surfaceContainer,
         shape = RoundedCornerShape(AppRadius.Card),
-        modifier = modifier.fillMaxWidth().padding(top = Dimensions.SpaceSmall).clip(RoundedCornerShape(AppRadius.Card)),
+        modifier = modifier.fillMaxWidth().padding(top = Dimensions.SpaceSmall)
+            .semantics { role = Role.Button }
+            .testTag("workspace-group-header:${group.workspaceKey}"),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(onClick = onToggleCollapse)
-                .testTag("workspace-group-header:${group.workspaceKey}")
                 .padding(start = Dimensions.SpaceSmall, end = 4.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -301,8 +304,10 @@ internal fun WorkspaceThreadRow(
         trailingIconColor = iconColor,
     )
 
+    val openLabel = stringResource(UiR.string.conv_browser_action_open_thread)
     ListItem(
-        headlineContent = {
+        onClick = onOpen,
+        content = {
             Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis)
         },
         supportingContent = details.takeIf { it.isNotEmpty() }?.let {
@@ -319,7 +324,7 @@ internal fun WorkspaceThreadRow(
             .fillMaxWidth()
             .padding(start = 10.dp)
             .clip(RoundedCornerShape(AppRadius.Card))
-            .bouncyClickable(onClickLabel = stringResource(UiR.string.conv_browser_action_open_thread), onClick = onOpen),
+            .semantics { this.selected = selected; role = Role.Button; onClick(label = openLabel, action = null) },
     )
 }
 
@@ -445,30 +450,22 @@ internal fun WorkspaceEmptyGroupRow(
         return
     }
     val switchLabel = stringResource(UiR.string.conv_workspace_switch_cd, group.title)
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(start = 10.dp, top = 2.dp)
-            .clip(RoundedCornerShape(AppRadius.Card))
-            .bouncyClickable(role = Role.Button, onClickLabel = switchLabel, onClick = onSelectWorkspace)
-            .testTag("workspace-empty-select:${group.workspaceKey}")
-            .padding(start = 18.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-    ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(emptyText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(
-                text = stringResource(UiR.string.conv_workspace_empty_switch_hint),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary,
-            )
-        }
-        Icon(
-            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(Dimensions.SmallIcon),
-        )
-    }
+    ListItem(
+        onClick = onSelectWorkspace,
+        modifier = modifier.fillMaxWidth().padding(start = 10.dp, top = 2.dp)
+            .semantics { role = Role.Button; onClick(label = switchLabel, action = null) }
+            .testTag("workspace-empty-select:${group.workspaceKey}"),
+        supportingContent = { Text(stringResource(UiR.string.conv_workspace_empty_switch_hint)) },
+        trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null) },
+    ) { Text(emptyText) }
+}
+
+@Composable
+internal fun ConversationBrowserHint(text: Int) {
+    Text(
+        stringResource(text),
+        Modifier.padding(bottom = Dimensions.SpaceTiny),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }

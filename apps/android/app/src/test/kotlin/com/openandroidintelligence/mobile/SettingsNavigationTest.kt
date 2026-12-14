@@ -3,7 +3,11 @@ package com.openandroidintelligence.mobile
 import android.app.Application
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
@@ -20,6 +24,8 @@ import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.kernel.*
 import com.openandroidintelligence.mobile.plugins.thirdPartyOnlyHost
 import com.openandroidintelligence.mobile.settings.notifications.NotificationSettingsScreen
+import com.openandroidintelligence.mobile.settings.security.SecuritySettingsScreen
+import com.openandroidintelligence.mobile.settings.capabilities.DeviceCapabilitiesScreen
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -113,6 +119,61 @@ class SettingsNavigationTest {
         assertSafeAuditSummary()
         compose.onNodeWithContentDescription("返回").performClick()
         compose.onNodeWithText("安全与隐私").assertIsDisplayed()
+    }
+
+    @Config(qualifiers = "zh-rCN-w480dp-h960dp-mdpi")
+    @Test fun operatingSystemActionsAreGroupedSeparatelyFromTheNotificationPreference() {
+        compose.setContent {
+            MaterialTheme {
+                NotificationSettingsScreen(
+                    SettingsUiState(replyNotificationsWired = true, replyNotificationsEnabled = true),
+                    SettingsPresentation.SCREEN, {}, {},
+                )
+            }
+        }
+        compose.onNodeWithText("Agent 任务通知").assertIsOn()
+        assertConsecutive("系统通知权限", "系统通知设置")
+        assertConsecutive("系统通知设置", "会话气泡")
+        assertConsecutive("会话气泡", "实时任务状态")
+    }
+
+    @Config(qualifiers = "zh-rCN-w480dp-h960dp-mdpi")
+    @Test fun pluginStatusFollowsTrustModeAndStoppedControlsCannotDispatchRequests() {
+        var events = 0
+        compose.setContent {
+            MaterialTheme {
+                SecuritySettingsScreen(
+                    SettingsUiState(isEmergencyStopped = true, allowDeveloperTrustMode = true),
+                    SettingsPresentation.SCREEN, {}, { events++ }, {}, { events++ },
+                )
+            }
+        }
+        assertConsecutive("开发者信任模式", "插件运行环境")
+        for (label in listOf("开发者信任模式", "紧急停止所有插件")) {
+            compose.onNodeWithText(label).performScrollTo().assertIsNotEnabled().performTouchInput { click() }
+        }
+        assertEquals(0, events)
+    }
+
+    private fun assertConsecutive(before: String, after: String) {
+        val first = compose.onNodeWithText(before).fetchSemanticsNode()
+        val second = compose.onNodeWithText(after).fetchSemanticsNode()
+        val gap = with(compose.density) { ListItemDefaults.SegmentedGap.roundToPx().toFloat() }
+        assertEquals(gap, second.boundsInRoot.top - first.boundsInRoot.bottom, 0.1f)
+    }
+
+    @Config(qualifiers = "zh-rCN-w480dp-h960dp-mdpi")
+    @Test fun deviceOperationsStayGroupedAndPluginManagementStaysSeparate() {
+        val settings = environment()
+        compose.setContent {
+            MaterialTheme {
+                DeviceCapabilitiesScreen(settings, SettingsPresentation.SCREEN, {}, {}, {})
+            }
+        }
+        assertConsecutive("屏幕", "短信")
+        assertConsecutive("短信", "通知")
+        assertConsecutive("通知", "通话")
+        compose.onNodeWithText("插件管理").assertIsDisplayed()
     }
 
     private fun assertSafeAuditSummary() {

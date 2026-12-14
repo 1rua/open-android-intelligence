@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.text.AnnotatedString
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.kernel.*
@@ -31,10 +32,45 @@ import org.robolectric.annotation.GraphicsMode
 /** 使用真实登录布局与设置宿主验证；认证动作仅记录回调，不向真实账号发请求。 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [34], application = Application::class, qualifiers = "w411dp-h900dp-160dpi")
+@Config(sdk = [34], application = Application::class, qualifiers = "zh-rCN-w411dp-h900dp-160dpi")
 class RemoteLoginPresentationTest {
     @get:Rule val compose = createComposeRule()
     private val context get() = ApplicationProvider.getApplicationContext<Application>()
+
+    @Test fun pairingFailureIsAnnouncedWithoutExposingTheFailureDetailAndBusyPreventsConfirmation() {
+        val retry = context.getString(com.openandroidintelligence.ui.resources.R.string.remote_pairing_retry_body)
+        val confirm = context.getString(com.openandroidintelligence.ui.resources.R.string.remote_pairing_confirm_origin)
+        var cancelled = 0
+        val state = RemoteLoginEntryState(busy = true, pairingState = "origin", errorCode = "sensitive-detail")
+        compose.setContent {
+            OpenAndroidIntelligenceTheme(reduceMotion = true) {
+                RemotePairingAlertDialog(
+                    state, { cancelled++ }, { error("连接时不可确认") }, { error("不可跳过服务器确认") }, {},
+                )
+            }
+        }
+        compose.onNodeWithText(confirm).assertIsNotEnabled()
+        compose.onNodeWithText("sensitive-detail").assertDoesNotExist()
+        compose.onNodeWithText(retry).assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion))
+        compose.onNodeWithText(context.getString(android.R.string.cancel)).performClick()
+        assertEquals(1, cancelled)
+    }
+
+    @Test fun loginPressKeepsTheTouchRegionStableAndCancelDoesNotSubmit() {
+        var clicks = 0
+        showLogin(onOAuth = { clicks++ })
+        val login = compose.onNodeWithText("使用 GitHub 登录").performScrollTo()
+        val resting = login.fetchSemanticsNode().boundsInRoot
+        compose.mainClock.autoAdvance = false
+        login.performTouchInput { down(center) }
+        compose.mainClock.advanceTimeBy(320)
+        val pressed = login.fetchSemanticsNode().boundsInRoot
+        login.performTouchInput { cancel() }
+        compose.mainClock.autoAdvance = true
+        assertEquals(resting.width, pressed.width, 0.5f)
+        assertEquals(resting.height, pressed.height, 0.5f)
+        assertEquals(0, clicks)
+    }
 
     @Test fun officialEntryKeepsTheOriginalBrandAndOnlyTheRequestedActions() {
         val providers = mutableListOf<String>()
@@ -51,7 +87,7 @@ class RemoteLoginPresentationTest {
         compose.onNodeWithText("使用 Google 登录").performClick()
         assertEquals(1, scans)
         assertEquals(listOf("github", "zhihu", "google"), providers)
-        compose.onNodeWithText("凭据只用于本次认证，刷新凭据由 Android Keystore 保护").assertExists()
+        compose.onNodeWithText("凭据只用于本次认证，刷新凭据由 Android Keystore 保护").assertDoesNotExist()
         compose.onNodeWithText("前往设置").assertExists()
     }
 
@@ -62,16 +98,36 @@ class RemoteLoginPresentationTest {
         compose.onNodeWithTag("remote-self-hosted-login").assertIsDisplayed()
         compose.onNodeWithText("邮箱 / 账号").performTextInput("alice")
         compose.onNodeWithText("访问凭据 / 密码").performTextInput("secret")
-        compose.onNodeWithText("访问凭据 / 密码").assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
+        assertPasswordPresentation(obfuscated = true, displayed = "••••••")
         compose.onNodeWithContentDescription("显示密码").performClick()
-        compose.onNodeWithText("访问凭据 / 密码").assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Password))
+        assertPasswordPresentation(obfuscated = false, displayed = "secret")
         compose.onNodeWithContentDescription("隐藏密码").performClick()
+        assertPasswordPresentation(obfuscated = true, displayed = "••••••")
+        switchLoginModeAndAssertPasswordCleared()
+        compose.onNodeWithText("访问凭据 / 密码").performTextInput("secret")
+        compose.onNodeWithContentDescription("显示密码").performClick()
+        assertPasswordPresentation(obfuscated = false, displayed = "secret")
+        switchLoginModeAndAssertPasswordCleared()
+        assertEquals("切换入口与密码显示都不能发起认证", 0, logins)
+    }
+
+    // 无论切换前是否显示密码，返回时均保留账号、清空凭据并恢复遮挡。
+    private fun switchLoginModeAndAssertPasswordCleared() {
         compose.onNodeWithText("使用官方服务").performClick()
         compose.onNodeWithTag("remote-official-login").assertIsDisplayed()
         compose.onNodeWithText("使用自部署服务").performClick()
         compose.onNodeWithText("邮箱 / 账号").assertTextContains("alice")
-        compose.onNodeWithText("访问凭据 / 密码").assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, androidx.compose.ui.text.AnnotatedString("")))
-        assertEquals("切换入口与密码显示都不能发起认证", 0, logins)
+        assertPasswordPresentation(obfuscated = true, displayed = "")
+        compose.onNodeWithText("访问凭据 / 密码")
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.InputText, AnnotatedString("")))
+    }
+
+    // 凭据身份始终保留，读屏报告的遮挡状态必须与实际显示内容一致。
+    private fun assertPasswordPresentation(obfuscated: Boolean, displayed: String) {
+        compose.onNodeWithText("访问凭据 / 密码")
+            .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.IsPasswordObfuscated, obfuscated))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString(displayed)))
     }
 
     @Test fun selfHostedLoginSubmitsTheActualFormOnceAndClearsTheSecret() {
@@ -84,7 +140,7 @@ class RemoteLoginPresentationTest {
         compose.onNodeWithText("登录 Remote 服务器").performScrollTo().performClick()
         assertEquals(listOf(listOf("https://remote.example", "alice", "secret")), submitted)
         compose.onNodeWithText("登录 Remote 服务器").assertIsNotEnabled()
-        compose.onNodeWithText("访问凭据 / 密码").assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, androidx.compose.ui.text.AnnotatedString("")))
+        compose.onNodeWithText("访问凭据 / 密码").assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("")))
     }
 
     @Test fun busyEntryDisablesAuthenticationAndModeChanges() {
@@ -98,6 +154,7 @@ class RemoteLoginPresentationTest {
         showLogin(onLogin = { _, _, _ -> logins++ })
         compose.onNodeWithText("使用自部署服务").performClick()
         compose.onNodeWithText("Remote 服务地址").performTextReplacement("https://")
+        compose.onNodeWithText("https://remote.example.com", substring = true).assertExists()
         compose.onNodeWithText("邮箱 / 账号").performTextInput("alice")
         compose.onNodeWithText("访问凭据 / 密码").performTextInput("secret")
         compose.onNodeWithText("登录 Remote 服务器").assertIsNotEnabled()
@@ -115,7 +172,7 @@ class RemoteLoginPresentationTest {
                 RemoteLoginPhase(false, "UNKNOWN_FAILURE:https://secret.example/token", { retries++ })
             }
         }
-        compose.onNodeWithText("无法连接 Remote。请检查地址与网络，并确认 App 与插件版本一致后重试；若持续失败，请查看 Remote 服务与日志。").assertIsDisplayed()
+        compose.onNodeWithText("无法连接 Remote。请检查地址与网络，并确认 App 与插件版本一致后重试。若持续失败，请查看服务运行日志。").assertIsDisplayed()
         compose.onNodeWithText("UNKNOWN_FAILURE:https://secret.example/token").assertDoesNotExist()
         compose.onNodeWithText("重试").performClick()
         assertEquals(1, retries)
@@ -175,7 +232,7 @@ class RemoteLoginPresentationTest {
                 contentView = LocalView.current
                 surface = MaterialTheme.colorScheme.surface
                 card = MaterialTheme.colorScheme.surfaceContainer
-                tonalButton = MaterialTheme.colorScheme.surfaceContainerHigh
+                tonalButton = androidx.compose.material3.ButtonDefaults.filledTonalButtonColors().containerColor
                 primaryButton = MaterialTheme.colorScheme.primary
                 Surface(Modifier.fillMaxSize(), color = surface) {
                     RemoteLoginScreen(false, false, false, "https://remote.example", null, {}, { _, _, _ -> }, {}, {})

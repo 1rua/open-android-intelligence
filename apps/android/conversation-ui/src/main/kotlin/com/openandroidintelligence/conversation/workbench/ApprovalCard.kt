@@ -37,8 +37,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
+import com.openandroidintelligence.ui.resources.R as UiR
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.ApprovalOutcome
 import com.openandroidintelligence.conversation.model.ApprovalRequest
@@ -68,7 +70,7 @@ object ApprovalCardTags {
 const val APPROVAL_COUNTDOWN_TICK_MILLIS = 1_000L
 
 /**
- * 绘制命令审批卡（协议 §7.2），只显示网关提供的选项。
+ * 绘制命令审批卡（协议 §7.2），只显示可用的选项。
  * 提交时锁定按钮组，由按下的选项在原位显示进度，网关确认后再呈现结论。
  * 倒计时以网关给出的申请时间和超时为准，重进会话不会重置。
  */
@@ -302,7 +304,7 @@ private fun OutcomeRow(outcome: ApprovalOutcome, awaitingGateway: Boolean) {
             if (awaitingGateway) "审批已超时，命令不会再执行" else "审批已超时，命令没有执行",
         )
         ApprovalOutcome.WITHDRAWN -> Triple(Icons.Default.Close, MaterialTheme.colorScheme.onSurfaceVariant, "审批已撤回，命令没有执行")
-        ApprovalOutcome.UNKNOWN -> Triple(Icons.Default.Schedule, MaterialTheme.colorScheme.onSurfaceVariant, "审批结果未知，请以 Gateway 记录为准")
+        ApprovalOutcome.UNKNOWN -> Triple(Icons.Default.Schedule, MaterialTheme.colorScheme.onSurfaceVariant, stringResource(UiR.string.conv_approval_outcome_unknown))
     }
     Row(
         modifier = Modifier
@@ -323,7 +325,7 @@ private fun OutcomeRow(outcome: ApprovalOutcome, awaitingGateway: Boolean) {
     }
 }
 
-/** 网关不支持审批卡时，提示用户用文本命令回复。 */
+/** 无法使用审批卡时，提示用户用文本命令回复。 */
 @Composable
 fun ApprovalUnsupportedHint(onDismiss: (() -> Unit)? = null, modifier: Modifier = Modifier) {
     Surface(
@@ -346,7 +348,7 @@ fun ApprovalUnsupportedHint(onDismiss: (() -> Unit)? = null, modifier: Modifier 
                 modifier = Modifier.size(Dimensions.SmallIcon),
             )
             Text(
-                text = "该网关不支持审批卡片，请用 /approve 文本命令回复。",
+                text = stringResource(UiR.string.conv_approval_unsupported_gateway),
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.weight(1f),
             )

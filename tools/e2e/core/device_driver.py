@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .adb_command import E2EDeviceError, run_adb_command
+from .adb_command import E2EDeviceError, clear_before_launch, run_adb_command
 from .layout_pruner import (
     SemanticNode,
     prune_android_cli_json,
@@ -436,6 +436,14 @@ class AdbAndroidDriver:
         target_user = self.get_current_user_id() if user_id is None else user_id
         return self._resolve_launcher_activity_for_user(package, target_user)
 
+    def _launcher_components(self, package: str, activity: str | None, user_id: int | None) -> list[str]:
+        """默认入口跟随当前图标，调用方指定其它组件时优先启动该组件。"""
+        resolved = self._resolve_launcher_activity_for_user(package, user_id)
+        requested = self._format_component(package, activity) if activity else None
+        aliases = (resolved, requested) if activity == DEFAULT_APP_ACTIVITY else (requested, resolved)
+        components = (*aliases, self._format_component(package, ".MainActivity"))
+        return list(dict.fromkeys(component for component in components if component))
+
     def start_app(
         self,
         package: str = DEFAULT_APP_PACKAGE,
@@ -450,41 +458,14 @@ class AdbAndroidDriver:
         user_args = ["--user", str(target_user)] if target_user is not None else []
 
         if clear_data:
-            clear_cmd = ["shell", "pm", "clear", *user_args, package]
-            clear_proc = self._run(
-                clear_cmd, check=False, timeout=self.command_timeout
-            )
-            clear_out = f"{clear_proc.stdout or ''}\n{clear_proc.stderr or ''}".strip()
-            lowered_clear = clear_out.lower()
-            if (
-                clear_proc.returncode != 0
-                or "failed" in lowered_clear
-                or "exception" in lowered_clear
-                or "error:" in lowered_clear
-            ):
-                raise E2EDeviceError(
-                    f"清理应用数据失败 ({' '.join(clear_cmd)}): {clear_out or f'code={clear_proc.returncode}'}"
-                )
+            clear_before_launch(self._run, package, user_args, self.command_timeout)
         elif cold:
             self._run(
                 ["shell", "am", "force-stop", *user_args, package],
                 timeout=self.command_timeout,
             )
 
-        resolved = self._resolve_launcher_activity_for_user(package, target_user)
-        candidates: list[str] = []
-        if not activity or activity == DEFAULT_APP_ACTIVITY:
-            if resolved:
-                candidates.append(resolved)
-            if activity:
-                candidates.append(self._format_component(package, activity))
-        else:
-            candidates.append(self._format_component(package, activity))
-            if resolved:
-                candidates.append(resolved)
-        candidates.append(self._format_component(package, ".MainActivity"))
-        candidates = list(dict.fromkeys(candidates))
-
+        candidates = self._launcher_components(package, activity, target_user)
         start_timeout = max(self.command_timeout, 25.0)
         errors: list[str] = []
         for component in candidates:
@@ -509,15 +490,7 @@ class AdbAndroidDriver:
             errors.append(f"{component}: {combined or f'code={proc.returncode}'}")
 
         monkey_proc = self._run(
-            [
-                "shell",
-                "monkey",
-                "-p",
-                package,
-                "-c",
-                "android.intent.category.LAUNCHER",
-                "1",
-            ],
+            ["shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1"],
             check=False,
             timeout=start_timeout,
         )

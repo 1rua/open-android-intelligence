@@ -117,13 +117,12 @@ class SettingsBackupCoordinatorTest {
         keyProvider = key,
         runtimeRefresh = refreshes,
     )
-
     @Test
     fun exportThenImportRestoresAppearanceNotificationsAndUpdateChannel() {
         appearance.applySettings(
             com.openandroidintelligence.mobile.AppearanceSettings(
                 theme = ThemePreference.DARK,
-                dynamicColor = true,
+                dynamicColor = false,
                 dynamicIconColor = true,
                 palette = com.openandroidintelligence.conversation.theme.ThemePalette.VIOLET,
                 reduceMotion = true,
@@ -143,7 +142,7 @@ class SettingsBackupCoordinatorTest {
 
         val outcome = coordinator().import(exported.json).getOrThrow()
         assertEquals(ThemePreference.DARK, appearance.settings.value.theme)
-        assertTrue(appearance.settings.value.dynamicColor)
+        assertFalse(AppearancePreferences(context).settings.value.dynamicColor)
         assertTrue(appearance.settings.value.dynamicIconColor)
         assertEquals(com.openandroidintelligence.conversation.theme.ThemePalette.VIOLET, appearance.settings.value.palette)
         assertTrue(appearance.settings.value.reduceMotion)
@@ -153,7 +152,6 @@ class SettingsBackupCoordinatorTest {
         assertTrue(outcome.appliedSummaries.isNotEmpty())
         assertTrue(outcome.ignoredFields.isEmpty())
     }
-
     @Test
     fun pushBackupRestoresFiltersAndKeepsDeviceSpecificSwitchesAndTargets() {
         val push = DevicePushRuntime(
@@ -181,7 +179,6 @@ class SettingsBackupCoordinatorTest {
         ), restored)
         assertFalse(exported.json.contains("local-push-target"))
     }
-
     @Test
     fun importingAnOlderAppearanceBackupDefaultsStreamingHapticsOff() {
         appearance.setStreamingHapticFeedback(true)
@@ -198,7 +195,6 @@ class SettingsBackupCoordinatorTest {
         assertFalse(appearance.settings.value.streamingHapticFeedback)
         assertTrue(coordinator().exportSummary().none { it.contains("震动反馈") })
     }
-
     @Test
     fun importingTheSameFileTwiceWritesNothingTheSecondTime() {
         appearance.applySettings(com.openandroidintelligence.mobile.AppearanceSettings(theme = ThemePreference.LIGHT))
@@ -210,7 +206,6 @@ class SettingsBackupCoordinatorTest {
             second.appliedSummaries.all { it.contains("本机已是该值") },
         )
     }
-
     @Test
     fun conversationOrganizationFromAnotherBuildIsSkippedInsteadOfInvented() {
         val text = backupWith(
@@ -327,6 +322,10 @@ class SettingsBackupCoordinatorTest {
 
     @Test
     fun rejectedNotificationWriteDoesNotNeedRollback() {
+        appearance.setDynamicColor(false)
+        appearance.setDynamicIconColor(true)
+        appearance.selectPalette(com.openandroidintelligence.conversation.theme.ThemePalette.VIOLET)
+        val original = appearance.settings.value
         val rejecting = object : com.openandroidintelligence.notification.control.NotificationPolicyPort {
             override fun snapshot() = com.openandroidintelligence.notification.control.NotificationPolicySnapshot(
                 installed = true,
@@ -352,7 +351,7 @@ class SettingsBackupCoordinatorTest {
         val message = failure!!.message.orEmpty()
         assertFalse("未成功写入的项目无需回滚：$message", message.contains("未能恢复"))
         assertTrue("应指出保存失败的项目：$message", message.contains("通知采集范围"))
-        assertFalse(appearance.settings.value.streamingHapticFeedback)
+        assertEquals(original, AppearancePreferences(context).settings.value)
     }
 
     @Test

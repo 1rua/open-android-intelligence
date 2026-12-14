@@ -3,23 +3,20 @@ package com.openandroidintelligence.conversation.workbench
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -34,16 +31,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import com.openandroidintelligence.conversation.components.bouncyClickable
 import com.openandroidintelligence.conversation.motion.MotionSpecs
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
@@ -95,7 +94,6 @@ fun ComposerAttachmentSheet(
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(topStart = AppRadius.Card, topEnd = AppRadius.Card),
         modifier = modifier.testTag(ComposerAttachmentSheetTags.SHEET),
     ) {
         ComposerAttachmentSheetContent(onDismiss = onDismiss, onPick = onPick)
@@ -161,14 +159,14 @@ fun ComposerAttachmentSheetContent(
 /**
  * 在宿主**自己的窗口内**渲染的附件卡片（助手浮层专用）。
  *
- * 与主 App 的 `ModalBottomSheet` 是同一份内容与同一套令牌：28dp 顶部圆角、surfaceContainerLow
- * 底色、条目 56dp 高、40dp 圆形前置图标。差别只在承载方式——这里用图层叠加与位移动画，
- * 不创建 Dialog 窗口，因此不会与 `VoiceInteractionSession` 的窗口类型冲突。
+ * 复用主 App 的底部卡片形状、遮罩和列表。图层留在会话窗口内，避免另建 Dialog 与
+ * `VoiceInteractionSession` 的窗口类型冲突。
  *
  * 交互对齐 M3 底部卡片：点遮罩关闭；减少动态时不做位移，只做极短淡入淡出。
  *
  * @param visible 是否展开；为 true 时覆盖整个宿主区域。
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ComposerAttachmentOverlay(
     visible: Boolean,
@@ -200,12 +198,12 @@ fun ComposerAttachmentOverlay(
             Modifier
                 .fillMaxSize()
                 .graphicsLayer { this.alpha = alpha.coerceIn(0f, 1f) }
-                .background(MaterialTheme.colorScheme.scrim.copy(alpha = ScrimAlpha))
+                .background(BottomSheetDefaults.ScrimColor)
                 .pointerInput(Unit) { detectTapGestures { onDismiss() } },
         )
         Surface(
-            shape = RoundedCornerShape(topStart = AppRadius.Card, topEnd = AppRadius.Card),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            shape = BottomSheetDefaults.ExpandedShape,
+            color = BottomSheetDefaults.ContainerColor,
             contentColor = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -223,10 +221,7 @@ fun ComposerAttachmentOverlay(
     }
 }
 
-/**
- * 底部弹层的单个选项：M3 ListItem 的视觉节奏（40dp tonal 圆形前置图标 +
- * 标题/说明两行），条目最小高度 56dp。
- */
+/** 图片、相机与文档入口共享标准列表项及其交互反馈。 */
 @Composable
 private fun ComposerAttachmentChoice(
     icon: ImageVector,
@@ -235,53 +230,17 @@ private fun ComposerAttachmentChoice(
     tag: String,
     onClick: () -> Unit,
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = AttachmentChoiceMinHeight)
-            .bouncyClickable(
-                role = Role.Button,
-                onClickLabel = title,
-                onClick = onClick,
-            )
-            .padding(horizontal = Dimensions.SpaceLarge, vertical = Dimensions.SpaceCompact)
-            .testTag(tag),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceMedium),
-    ) {
-        Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.primaryContainer,
-            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-            modifier = Modifier.size(AttachmentChoiceIconDiameter),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    modifier = Modifier.size(Dimensions.Icon),
-                )
-            }
-        }
-        Column(modifier = Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            Text(
-                text = description,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
+    ListItem(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth().testTag(tag).semantics {
+            role = Role.Button
+            onClick(label = title, action = null)
+        },
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        leadingContent = { Icon(icon, contentDescription = null) },
+        supportingContent = { Text(description) },
+    ) { Text(title) }
 }
 
-/** 与主 App 输入坞弹层一致的条目高度。 */
-private val AttachmentChoiceMinHeight = 56.dp
-
-/** 与主 App 输入坞弹层一致的前置圆形图标直径。 */
-private val AttachmentChoiceIconDiameter = 40.dp
-
-/** 卡片进场时从屏幕下方上移的距离；与 M3 底部卡片的手感一致。 */
+/** 卡片进场时从屏幕下方上移的距离。 */
 private val SheetTravel = 48.dp
-
-/** 遮罩不透明度：与 M3 modal scrim 的默认强度一致。 */
-private const val ScrimAlpha = 0.32f

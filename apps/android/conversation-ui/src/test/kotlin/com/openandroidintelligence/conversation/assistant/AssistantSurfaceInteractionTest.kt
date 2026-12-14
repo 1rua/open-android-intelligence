@@ -5,8 +5,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Modifier
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.swipe
+import com.openandroidintelligence.ui.design.LocalMotionPolicy
+import com.openandroidintelligence.ui.design.MotionPolicy
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -102,6 +109,34 @@ class AssistantSurfaceInteractionTest {
     }
 
     @Test
+    fun zeroSystemScaleAllowsDockingAndAccessibleMovementWithoutOpeningSelection() {
+        var expansions = 0
+        var selections = 0
+        compose.setContent {
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = false, durationScale = 0f)) {
+                MaterialTheme {
+                    AssistantSurface(
+                        expanded = false,
+                        onExpandedChange = { expansions++ },
+                        onClose = {},
+                        onStartSelection = { selections++ },
+                    )
+                }
+            }
+        }
+        val ball = compose.onNodeWithContentDescription("智能助理，已收起")
+        val start = ball.getBoundsInRoot()
+        val travel = with(compose.density) { start.left.toPx() }
+        ball.performTouchInput { swipe(center, center - Offset(travel, 0f), 200) }
+        assertTrue(ball.getBoundsInRoot().left < start.left)
+        val move = ball.fetchSemanticsNode().config[SemanticsActions.CustomActions].single { it.label == "移动到右侧" }
+        compose.runOnIdle { assertTrue(move.action()) }
+        assertEquals(start.left, ball.getBoundsInRoot().left)
+        assertEquals(0, expansions)
+        assertEquals(0, selections)
+    }
+
+    @Test
     fun expandedSurfaceContentButtonStillHandlesClicks() {
         var selectionCalls = 0
         compose.setContent {
@@ -118,6 +153,9 @@ class AssistantSurfaceInteractionTest {
             }
         }
 
+        compose.onNodeWithText("圈选").assertHeightIsAtLeast(48.dp)
+        compose.onNodeWithContentDescription("收起助理").assertHeightIsAtLeast(48.dp)
+        compose.onNodeWithContentDescription("结束助理").assertHeightIsAtLeast(48.dp)
         compose.onNodeWithText("展开态里的圈选").performClick()
         compose.waitForIdle()
 

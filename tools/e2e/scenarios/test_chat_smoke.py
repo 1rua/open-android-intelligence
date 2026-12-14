@@ -15,5 +15,5 @@ def test_chat_smoke() -> None:
     """按需真机/模拟器冒烟测试入口（仅在 OAI_E2E_LIVE=1 时执行）。"""
     from tools.e2e.run import main as e2e_main
 
-    exit_code = e2e_main(["--scenario", SCENARIO_NAME])
+    exit_code = e2e_main(["--scenario", SCENARIO_NAME, "--verbose"])
     assert exit_code == 0

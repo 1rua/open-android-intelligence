@@ -174,11 +174,12 @@ jobs:
         run: |
           npm test
           npm run typecheck
+          node --import tsx tools/generate-palettes.mjs --check
 
       - name: CI planning helpers
         run: |
           python3 -m pytest -q -p no:cacheprovider tools/test_ci_planning.py tools/test_smart_test.py \
-            tools/test_ci_android_planning.py tools/test_ci_workflow_wiring.py \
+            tools/test_ci_android_planning.py tools/test_ci_workflow_wiring.py tools/test_android_ui_checks.py \
             tools/test_android_jvm_reuse.py tools/test_android_app_performance.py \
             tools/test_download_latest_apk.py \
             tools/test_check_hardcoded_chinese.py tools/test_check_hardcoded_chinese_assertions.py \
@@ -380,10 +381,7 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - uses: android-actions/setup-android@v3
-        with:
-          packages: platform-tools
-          log-accepted-android-sdk-licenses: false
+      - uses: ./.github/actions/android-sdk
 
       - name: 配置 Gradle 官方分发地址
         working-directory: apps/android
@@ -401,6 +399,135 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew noVpnSurfaceCheck --stacktrace
+
+  android-ui:
+    name: Android 界面静态与截图回归
+    needs: changes
+    if: needs.changes.outputs.runs_android_preflight == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: ./.github/actions/android-sdk
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: true
+      - name: 检查源码与 Compose Lint 的豁免清单均为空
+        run: python3 tools/ci/android_ui_checks.py baseline
+      - name: 核对全部 Compose 模块的交互规则
+        working-directory: apps/android
+        run: |
+          ./gradlew -Poai.composeChecks=true :design-system:lintDebug :conversation-ui:lintDebug :plugin-ui:lintDebug \
+            :assistant-holder:lintDebug :app:lintFullDebug :app:lintPlayDebug --continue
+      - name: 验证控件和页面只使用允许的样式
+        run: |
+          ./apps/android/gradlew -p apps/android :app:testFullDebugUnitTest --tests=MaterialTokenGuardTest --rerun
+          python3 tools/ci/android_ui_checks.py report apps/android/app/build/test-results/testFullDebugUnitTest \
+            com.openandroidintelligence.mobile.MaterialTokenGuardTest
+      - name: 验证静息和按下画面
+        run: |
+          ./apps/android/gradlew -p apps/android :conversation-ui:testDebugUnitTest --tests=ConversationScreenshotTest --rerun
+          python3 tools/ci/android_ui_checks.py report apps/android/conversation-ui/build/test-results/testDebugUnitTest \
+            com.openandroidintelligence.conversation.visual.ConversationScreenshotTest
+          ./apps/android/gradlew -p apps/android :plugin-ui:testDebugUnitTest --tests=PluginScreenshotTest --rerun
+          python3 tools/ci/android_ui_checks.py report apps/android/plugin-ui/build/test-results/testDebugUnitTest \
+            com.openandroidintelligence.plugin.ui.PluginScreenshotTest
+          ./apps/android/gradlew -p apps/android :assistant-holder:testDebugUnitTest --tests=AssistantScreenshotTest --rerun
+          python3 tools/ci/android_ui_checks.py report apps/android/assistant-holder/build/test-results/testDebugUnitTest \
+            com.openandroidintelligence.assistant.AssistantScreenshotTest
+          ./apps/android/gradlew -p apps/android :app:testFullDebugUnitTest --tests=AppScreenshotTest --rerun
+          python3 tools/ci/android_ui_checks.py report apps/android/app/build/test-results/testFullDebugUnitTest \
+            com.openandroidintelligence.mobile.AppScreenshotTest
+      - name: 留存失败报告
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-ui-differences
+          path: |
+            apps/android/*/build/reports/lint-results-*.xml
+            apps/android/*/build/test-results/*/TEST-*.xml
+            apps/android/*/build/test-results/roborazzi/results/*.json
+            apps/android/*/build/outputs/roborazzi/
+          retention-days: 5
+
+  android-accessibility:
+    name: Android 无障碍设备检查
+    needs: changes
+    if: needs.changes.outputs.runs_android_preflight == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: ./.github/actions/android-sdk
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.18.0'
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: 准备隔离的端到端测试环境
+        run: |
+          python3 -m pip install --quiet 'pytest>=8.3,<9' Pillow
+          npm ci --prefix tools/remote-server --prefer-offline --no-audit --fund=false
+          npm ci --prefix tools/remote-interop --prefer-offline --no-audit --fund=false
+      - name: 为当前运行用户启用模拟器硬件加速
+        run: sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+      - name: 在独立模拟器上验证页面可访问性
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 35
+          profile: pixel_6
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          script: |
+            ./apps/android/gradlew -p apps/android :app:connectedFullDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.openandroidintelligence.mobile.AccessibilityGateInstrumentedTest
+            adb install -r apps/android/app/build/outputs/apk/full/debug/app-full-debug.apk
+            OAI_E2E_LIVE=1 python3 -m pytest -q tools/e2e/scenarios
+      - name: 拒绝缺失、零用例与跳过的设备报告
+        run: |
+          python3 tools/ci/android_ui_checks.py report apps/android/app/build/outputs/androidTest-results/connected \
+            com.openandroidintelligence.mobile.AccessibilityGateInstrumentedTest --require \
+              settingsNavigationChecksCategoryAndBackButton \
+              settingsSwitchExposesStateAndRespondsToKeyboardFocus \
+              unlabeledIconFailsAtfAndTheSameControlPassesWithALabel \
+              pluginChoicesExposeOneSelectionAndDispatchOnlyThroughTheHost \
+              composerAnnouncesSendAndAttachmentActionsInDynamicColor \
+              fileChangesOpenSwitchAndCloseTheDiff \
+              attachmentLibraryExposesPickRetryRemoveAndCloseActions \
+              bubbleWindowUsesTheWorkbenchAndClosesWithoutAnExtraList \
+              remoteLoginExposesProviderAndPairingActions \
+              pairingRequiresExplicitConfirmationOrCancellation \
+              commandsAndQuickTaskControlsRemainAccessible \
+              toolCallAnnouncesExpandedStateAndKeepsItsOutputReadable \
+              permissionGuideCanBeSkippedWithoutGrantingAnyPermission \
+              sensitiveConfirmationHasAnAccessibleDenial \
+              assistantActivityExposesTheExpandedSessionControls \
+              welcomeTitleAndBodyKeepRenderedContrastInBothThemes
+      - name: 保存设备执行结果
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-ui-accessibility
+          path: apps/android/app/build/outputs/androidTest-results/connected/
+          if-no-files-found: error
+          retention-days: 5
 
   android-device:
     name: Android Device & Authorization
@@ -583,6 +710,8 @@ jobs:
       # 被 skip，若不显式依赖，gate 会把「夹具没构建出来」误判为通过。
       - android-setup
       - android-preflight
+      - android-ui
+      - android-accessibility
       - android-app-compile
       - android-device
       - android-platform

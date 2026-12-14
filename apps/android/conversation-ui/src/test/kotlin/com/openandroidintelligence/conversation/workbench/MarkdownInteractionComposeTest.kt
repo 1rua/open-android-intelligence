@@ -5,14 +5,21 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -46,6 +53,22 @@ class MarkdownInteractionComposeTest {
         pendingAcceptance = false,
         batchGroupId = null,
     )
+
+    @Test
+    fun codeBlockCopiesSourceFromAnAccessibleActionWithoutCopyingLanguage() {
+        val code = "val greeting = 123\n"
+        compose.setContent {
+            MaterialTheme { MarkdownCodeBlock(TimelineBlock.CodeBlock("kotlin", code)) }
+        }
+        compose.onNodeWithContentDescription("复制代码")
+            .assertHeightIsAtLeast(48.dp)
+            .assertWidthIsAtLeast(48.dp)
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+            .performClick()
+        compose.onNodeWithText("已复制").assertIsDisplayed()
+        val clipboard = RuntimeEnvironment.getApplication().getSystemService(ClipboardManager::class.java)
+        assertEquals(code, clipboard.primaryClip?.getItemAt(0)?.text?.toString())
+    }
 
     @Test
     fun userMessageCopyButtonCopiesRawMarkdownAndShowsFeedback() {

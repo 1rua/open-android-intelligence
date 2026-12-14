@@ -122,7 +122,7 @@ fun Modifier.m3SharedBounds(
     sharedTransitionScope: SharedTransitionScope? = LocalSharedTransitionScope.current,
     animatedVisibilityScope: AnimatedVisibilityScope? = LocalAnimatedVisibilityScope.current,
     expressive: Boolean = true,
-    resizeMode: SharedTransitionScope.ResizeMode = SharedTransitionScope.ResizeMode.ScaleToBounds(
+    resizeMode: SharedTransitionScope.ResizeMode = SharedTransitionScope.ResizeMode.scaleToBounds(
         ContentScale.Fit,
         Alignment.Center,
     ),
@@ -185,7 +185,7 @@ fun Modifier.m3SharedElement(
 ) { base, state, visibility, boundsSpec ->
     if (clipShape != null) {
         base.sharedElement(
-            state = state,
+            sharedContentState = state,
             animatedVisibilityScope = visibility,
             boundsTransform = boundsSpec,
             renderInOverlayDuringTransition = renderInOverlayDuringTransition,
@@ -194,7 +194,7 @@ fun Modifier.m3SharedElement(
         )
     } else {
         base.sharedElement(
-            state = state,
+            sharedContentState = state,
             animatedVisibilityScope = visibility,
             boundsTransform = boundsSpec,
             renderInOverlayDuringTransition = renderInOverlayDuringTransition,

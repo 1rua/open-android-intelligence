@@ -205,8 +205,8 @@ class AssistantStateJsonTest {
         assertNull(state.account)
         assertNull(state.sessionId)
         assertFalse(state.timelineTruncated)
-        assertEquals("Gateway 未连接", state.gatewayStatusLabel(RuntimeEnvironment.getApplication()))
-        assertEquals("请先在 App 中连接 Gateway", state.composerBlockReason(RuntimeEnvironment.getApplication()))
+        assertEquals("未连接", state.gatewayStatusLabel(RuntimeEnvironment.getApplication()))
+        assertEquals("请先在 App 中连接", state.composerBlockReason(RuntimeEnvironment.getApplication()))
     }
 
     @Test fun connectedWithoutAccountStillAllowsInteractionAndPublishesNoAccount() {
@@ -214,7 +214,7 @@ class AssistantStateJsonTest {
 
         assertTrue(state.canInteract)
         assertNull(state.account)
-        assertEquals("Gateway 已连接", state.gatewayStatusLabel(RuntimeEnvironment.getApplication()))
+        assertEquals("已连接", state.gatewayStatusLabel(RuntimeEnvironment.getApplication()))
         assertNull(state.composerBlockReason(RuntimeEnvironment.getApplication()))
     }
 

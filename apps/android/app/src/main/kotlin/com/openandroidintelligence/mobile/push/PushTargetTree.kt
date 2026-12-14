@@ -1,24 +1,23 @@
 package com.openandroidintelligence.mobile.push
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.ListItemShapes
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -39,15 +38,13 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.components.ExpandableRegion
 import com.openandroidintelligence.conversation.components.rememberExpandChevronRotation
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
+import com.openandroidintelligence.design.components.AppLoadingIndicator
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.mobile.settings.SettingsCardDivider
@@ -59,7 +56,6 @@ import kotlinx.coroutines.ensureActive
 
 private val TargetStatusDotSize = 8.dp
 private val TargetProgressSize = 16.dp
-private val TargetRowShape = RoundedCornerShape(AppRadius.Compact)
 
 @Composable
 internal fun PushTargetTree(
@@ -88,7 +84,7 @@ internal fun PushTargetTree(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             val edit = PushTargetEdit(directory, account, selected, enabled, onChange)
-            Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny)) {
+            Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
                 hosts.values.forEach { host ->
                     key(host.deviceId) {
                         PushHostBranch(directory, host, saved.filter { it.hostDeviceId == host.deviceId }, edit)
@@ -156,9 +152,12 @@ private fun PushAgentBranch(
         load = { if (agent != null) directory.workspaces(agent) else emptyList() },
     ) { workspaces, children ->
         val found = workspaces.associateBy { it.id }
-        (found.keys + saved.map { it.workspaceId }).forEach { id ->
-            key(id) {
-                PushWorkspaceBranch(directory, found[id], saved.filter { it.workspaceId == id }, children, edit)
+        // 同一助理的所有工作区共用一个目标会话选择组。
+        Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
+            (found.keys + saved.map { it.workspaceId }).forEach { id ->
+                key(id) {
+                    PushWorkspaceBranch(directory, found[id], saved.filter { it.workspaceId == id }, children, edit)
+                }
             }
         }
     }
@@ -185,32 +184,42 @@ private fun PushWorkspaceBranch(
     ) { sessions, children ->
         val currentIds = if (children.current) sessions.mapTo(mutableSetOf()) { it.identity } else emptySet()
         val savedById = saved.associateBy { it.identity }
-        (sessions + saved).distinctBy { it.identity }.forEach { entry ->
+        val rows = (sessions + saved).distinctBy { it.identity }
+        rows.forEachIndexed { index, entry ->
             val isOnline = entry.identity in currentIds
             val target = if (isOnline) entry else savedById[entry.identity] ?: entry
             key(entry.identity) {
-                PushSessionOption(target, workspace?.agent?.host, isOnline,
-                    edit.copy(enabled = edit.enabled && children.expanded))
+                PushSessionOption(
+                    target, workspace?.agent?.host, isOnline,
+                    edit.copy(enabled = edit.enabled && children.expanded),
+                    ListItemDefaults.segmentedShapes(index, rows.size),
+                )
             }
         }
     }
 }
 
 @Composable
-private fun PushSessionOption(target: RemotePushTarget, host: PushTargetHost?, online: Boolean, edit: PushTargetEdit) {
+private fun PushSessionOption(
+    target: RemotePushTarget,
+    host: PushTargetHost?,
+    online: Boolean,
+    edit: PushTargetEdit,
+    shapes: ListItemShapes,
+) {
     val name = pushTargetName(target.names.session, target.sessionId)
     val selected = target.endpoint() in edit.selected
-    PushTargetNodeRow(
-        label = name ?: stringResource(UiR.string.conv_browser_unnamed_thread),
-        online = online,
+    SegmentedListItem(
+        modifier = Modifier.testTag("push-target-session"),
         selected = selected,
-        loading = false,
         enabled = edit.enabled && (online || selected),
-        testTag = "push-target-session",
-        expanded = null,
-        offlineLabel = stringResource(UiR.string.capability_status_offline),
+        shapes = shapes,
         onClick = { edit.toggle(target, host, online) },
-    )
+        leadingContent = { PushTargetLeadingIndicator(online, selected) },
+        supportingContent = if (online) null else {
+            { Text(stringResource(UiR.string.capability_status_offline)) }
+        },
+    ) { Text(name ?: stringResource(UiR.string.conv_browser_unnamed_thread)) }
 }
 
 private fun branchName(discovered: String?, saved: String?, online: Boolean, vararg identifiers: String): String? {
@@ -255,12 +264,12 @@ private fun <T> PushDirectoryBranch(
     val offlineLabel = stringResource(if (unavailable) UiR.string.capability_app_unavailable else UiR.string.capability_status_offline)
     Column(Modifier.fillMaxWidth()) {
         PushTargetNodeRow(
-            label = label, online = online && !unavailable, selected = false,
+            label = label, online = online && !unavailable,
             loading = status == PushBranchLoad.LOADING, enabled = parentExpanded, testTag = tag,
             expanded = expanded, offlineLabel = offlineLabel, onClick = { expanded = !expanded },
         )
         ExpandableRegion(expanded = visible, modifier = Modifier.fillMaxWidth().pushBranchGuideLine(guideColor)) {
-            Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny)) {
+            Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
                 content(entries, PushBranchChildren(visible, status == PushBranchLoad.LOADED))
             }
         }
@@ -284,56 +293,37 @@ private fun Modifier.pushBranchGuideLine(guideColor: Color): Modifier = this
     }
     .padding(start = Dimensions.SpaceCompact)
 
-/** 推送目标树统一行样式：分支显示状态点与展开箭头，选中会话突出勾选标记。 */
+/** 目录只负责展开与收起，选中状态由叶子会话独占。 */
 @Composable
 private fun PushTargetNodeRow(
     label: String,
     online: Boolean,
-    selected: Boolean,
     loading: Boolean,
     enabled: Boolean,
     testTag: String,
-    expanded: Boolean?,
+    expanded: Boolean,
     offlineLabel: String,
     onClick: () -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
-    val textColor = when {
-        selected -> colors.onSecondaryContainer
-        online -> colors.onSurface
-        else -> colors.onSurfaceVariant
-    }
-    Surface(
-        shape = TargetRowShape,
-        color = if (selected) colors.secondaryContainer.copy(alpha = 0.55f) else Color.Transparent,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(TargetRowShape)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .semantics { this.selected = selected }
-            .testTag(testTag),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = Dimensions.MinimumTouchTarget)
-                .padding(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
-            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            PushTargetLeadingIndicator(online = online, selected = selected)
-            Text(
-                text = label,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
-                color = textColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            PushTargetTrailingAccessories(online, selected, loading, expanded, offlineLabel)
-        }
-    }
+    val rotation = rememberExpandChevronRotation(expanded, LocalMotionPolicy.current.isReduced, "push-target-chevron")
+    SegmentedListItem(
+        modifier = Modifier.testTag(testTag).semantics { role = Role.Button },
+        onClick = onClick,
+        enabled = enabled,
+        shapes = ListItemDefaults.segmentedShapes(0, 1),
+        leadingContent = { PushTargetLeadingIndicator(online, selected = false) },
+        supportingContent = if (online) null else { { Text(offlineLabel) } },
+        trailingContent = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (loading) AppLoadingIndicator(modifier = Modifier.size(TargetProgressSize))
+                Icon(
+                    imageVector = Icons.Default.ExpandMore,
+                    contentDescription = stringResource(if (expanded) UiR.string.drawer_collapse_cd else UiR.string.drawer_expand_cd),
+                    modifier = Modifier.size(Dimensions.SmallIcon).graphicsLayer { rotationZ = rotation },
+                )
+            }
+        },
+    ) { Text(label) }
 }
 
 @Composable
@@ -351,34 +341,6 @@ private fun PushTargetLeadingIndicator(online: Boolean, selected: Boolean) {
     Box(
         modifier = Modifier.size(TargetStatusDotSize).clip(CircleShape).background(dotColor),
     )
-}
-
-@Composable
-private fun PushTargetTrailingAccessories(
-    online: Boolean,
-    selected: Boolean,
-    loading: Boolean,
-    expanded: Boolean?,
-    offlineLabel: String,
-) {
-    if (loading) {
-        CircularProgressIndicator(modifier = Modifier.size(TargetProgressSize), strokeWidth = Dimensions.StrokeStitch)
-    } else if (!online) {
-        Text(
-            text = offlineLabel,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-    if (expanded != null) {
-        val rotation = rememberExpandChevronRotation(expanded, LocalMotionPolicy.current.isReduced, "push-target-chevron")
-        Icon(
-            imageVector = Icons.Default.ExpandMore,
-            contentDescription = stringResource(if (expanded) UiR.string.drawer_collapse_cd else UiR.string.drawer_expand_cd),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(Dimensions.SmallIcon).graphicsLayer { rotationZ = rotation },
-        )
-    }
 }
 
 private fun logPushDirectoryUnavailable(failure: PushDirectoryUnavailable) {

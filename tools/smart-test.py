@@ -179,7 +179,7 @@ def _component_checks(level: str, impact: dict[str, bool]):
         yield "CI 规划与门禁自身回归", [
             sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
             "tools/test_smart_test.py", "tools/test_ci_planning.py", "tools/test_ci_android_planning.py",
-            "tools/test_ci_workflow_wiring.py", "tools/test_android_jvm_reuse.py",
+            "tools/test_ci_workflow_wiring.py", "tools/test_android_ui_checks.py", "tools/test_android_jvm_reuse.py",
             "tools/test_android_app_performance.py", "tools/test_download_latest_apk.py",
             "tools/test_check_hardcoded_chinese.py",
             "tools/test_check_hardcoded_chinese_assertions.py", "tools/test_check_hardcoded_chinese_syntax.py",

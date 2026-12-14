@@ -1,6 +1,5 @@
 plugins {
     id("com.android.library")
-    id("org.jetbrains.kotlin.android")
 }
 
 // 裁决 D6：纯接口模块。只有 port 契约与 deny-first 默认实现，

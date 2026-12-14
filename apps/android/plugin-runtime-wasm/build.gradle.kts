@@ -1,6 +1,5 @@
 plugins {
     id("com.android.library")
-    id("org.jetbrains.kotlin.android")
 }
 
 android {
@@ -17,8 +16,8 @@ android {
 // copy that could drift out of sync.
 android {
     sourceSets {
-        getByName("test").kotlin.srcDir("src/jvmTest/kotlin")
-        getByName("androidTest").kotlin.srcDirs("src/test/kotlin")
+        getByName("test").kotlin.directories.add("src/jvmTest/kotlin")
+        getByName("androidTest").kotlin.directories.add("src/test/kotlin")
     }
 }
 

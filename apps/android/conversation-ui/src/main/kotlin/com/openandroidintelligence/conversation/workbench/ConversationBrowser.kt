@@ -15,6 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -23,7 +24,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
-import com.openandroidintelligence.conversation.components.bouncyClickable
 import com.openandroidintelligence.conversation.components.noticeText
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.state.Loadable
@@ -36,7 +36,6 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
-/** The same history and organization controls are used in the drawer and the native bubble. */
 @Composable
 fun ConversationBrowser(
     controller: WorkbenchController,
@@ -48,7 +47,7 @@ fun ConversationBrowser(
     val state by controller.state.collectAsState()
     Column(modifier) {
         state.notice?.let { notice ->
-            Text(noticeText(notice), Modifier.fillMaxWidth().padding(12.dp),
+            Text(LocalContext.current.noticeText(notice), Modifier.fillMaxWidth().padding(12.dp),
                 color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         }
         ConversationBrowser(
@@ -191,14 +190,14 @@ fun ConversationBrowser(
         unarchiveSupported, renameSupported, organizationStoredLocally, managing, online,
         busyThreadIds, actions, onOpenThread, onCreateThread, onRefresh,
     )
-    var query by rememberSaveable { mutableStateOf("") }
-    var filter by rememberSaveable { mutableStateOf(selectedFolderId?.let { FOLDER_PREFIX + it } ?: ALL_THREADS) }
+    val browser = LocalConversationSearch.current ?: rememberDrawerSearchState()
+    var query by browser.query
+    val filter = browser.filter.value ?: selectedFolderId?.let { FOLDER_PREFIX + it } ?: ALL_THREADS
     val dialogs = remember { ConversationBrowserDialogState() }
-    val listState = rememberLazyListState()
-    val drag = remember(listState) { ConversationDragState(listState) }
+    val drag = remember(browser.scroll) { ConversationDragState(browser.scroll) }
     val folderId = filter.takeIf { it.startsWith(FOLDER_PREFIX) }?.removePrefix(FOLDER_PREFIX)
     val selectedFolder = organization.folders.firstOrNull { it.folderId == folderId }
-    SyncConversationFilterEffects(selectedFolderId, folderId, selectedFolder, organization.folders, filter, actions.selectFolder) { filter = it }
+    SyncConversationFilterEffects(selectedFolderId, folderId, selectedFolder, organization.folders, filter, actions.selectFolder) { browser.filter.value = it }
     LaunchedEffect(config.canManage, query, filter) { if (!config.canManage || drag.draggedId != null) drag.cancel() }
     ConversationAutoScrollEffect(drag)
     val defaultTitle = stringResource(UiR.string.conv_title_new_default)
@@ -209,7 +208,7 @@ fun ConversationBrowser(
     ConversationBrowserList(
         threads, ordered, filtered, query, filter, selectedFolder, config, dialogs, drag,
         onQueryChange = { query = it },
-        onSelectFilter = { nextFilter, nextFolder -> filter = nextFilter; actions.selectFolder(nextFolder) },
+        onSelectFilter = { nextFilter, nextFolder -> browser.filter.value = nextFilter; actions.selectFolder(nextFolder) },
         modifier = modifier,
     )
     ConversationThreadDialogs(organization, actions, dialogs)
@@ -396,16 +395,16 @@ private fun ConversationGroupHeader(filtered: List<ConversationSummary>, config:
                 }
             }
         }
-        Text(browserStatusHint(config), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = Dimensions.SpaceTiny))
+        browserStatusHint(config)?.let { ConversationBrowserHint(it) }
     }
 }
 
-private fun browserStatusHint(config: ConversationBrowserConfig): String = when {
-    !config.managementSupported -> "此 Gateway 暂不支持会话管理，请更新 Gateway。"
-    !config.online -> "连接 Gateway 后可管理会话。"
-    config.managing -> "正在保存会话设置…"
-    config.organizationStoredLocally -> "文件夹与排序保存在本机；长按会话可拖动排序"
-    else -> "长按会话并拖动可调整顺序"
+private fun browserStatusHint(config: ConversationBrowserConfig): Int? = when {
+    !config.managementSupported -> null
+    !config.online -> UiR.string.conv_browser_mgmt_need_online
+    config.managing -> UiR.string.conv_browser_mgmt_saving
+    config.organizationStoredLocally -> UiR.string.conv_browser_mgmt_local_storage_hint
+    else -> UiR.string.conv_browser_mgmt_drag_hint
 }
 
 private fun LazyListScope.conversationListStatusItem(
@@ -572,7 +571,7 @@ private fun ConversationBrowserRow(
     val entranceModifier = rememberDrawerRowEntranceModifier(entranceIndex, entranceVisible, DrawerRowEnterRise)
     val details = buildConversationRowDetails(busy, thread.archived, folder, relativeTime)
     ListItem(
-        headlineContent = { ConversationBrowserRowHeadline(resolveDisplayConversationTitle(thread.title), selected) },
+        onClick = onOpen, content = { ConversationBrowserRowHeadline(resolveDisplayConversationTitle(thread.title), selected) },
         supportingContent = details.takeIf { it.isNotEmpty() }?.let { { ConversationBrowserRowSupporting(it) } },
         leadingContent = if (canManage) { { ConversationBrowserRowDragIcon() } } else null,
         trailingContent = {
@@ -585,7 +584,7 @@ private fun ConversationBrowserRow(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(AppRadius.Card))
-            .bouncyClickable(onClickLabel = "打开会话", onClick = onOpen)
+            .semantics { role = Role.Button; this.selected = selected; onClick(label = "打开会话", action = null) }
             .then(entranceModifier),
     )
 }

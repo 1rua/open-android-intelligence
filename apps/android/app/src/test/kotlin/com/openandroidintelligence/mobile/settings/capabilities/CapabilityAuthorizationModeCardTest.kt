@@ -30,7 +30,6 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
-import com.openandroidintelligence.conversation.theme.LocalWindowMaxWidth
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.AUTOMATIC
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL
@@ -49,9 +48,33 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], application = Application::class)
+@Config(sdk = [34], application = Application::class, qualifiers = "w412dp-h800dp-160dpi")
 class CapabilityAuthorizationModeCardTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w1000dp-h740dp-160dpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun narrowPaneInWideWindowUsesGroupedRowsAndKeepsSelectionWhenResized() {
+        val group = BuiltInDeviceCapability.SCREEN
+        val width = mutableStateOf(220.dp)
+        val selected = mutableStateOf(CapabilityPolicy(mode = READ_ONLY))
+        compose.setContent {
+            MaterialTheme {
+                Column(Modifier.width(width.value)) {
+                    CapabilityAuthorizationModeCard(group, selected.value, enabled = true) { selected.value = it }
+                }
+            }
+        }
+        val first = option(group, READ_ONLY).fetchSemanticsNode().touchBoundsInRoot
+        val second = option(group, MANUAL).fetchSemanticsNode().touchBoundsInRoot
+        assertEquals("窄面板中的单选项应按官方分组列表间隙排列", 2f, second.top - first.bottom, 0.5f)
+        option(group, MANUAL).performClick().assertIsSelected()
+        compose.runOnIdle { width.value = 480.dp }
+        option(group, MANUAL).assertIsSelected()
+        val wideTop = option(group, READ_ONLY).fetchSemanticsNode().boundsInRoot.top
+        assertEquals(wideTop, option(group, MANUAL).fetchSemanticsNode().boundsInRoot.top, 1f)
+    }
 
     @Test fun `屏幕分段胶囊直接可切换三种授权并同步说明`() = assertWritableModes(BuiltInDeviceCapability.SCREEN)
 
@@ -79,7 +102,6 @@ class CapabilityAuthorizationModeCardTest {
         compose.setContent {
             val baseDensity = LocalDensity.current
             CompositionLocalProvider(
-                LocalWindowMaxWidth provides 320.dp,
                 LocalDensity provides Density(baseDensity.density, fontScale = 2f),
             ) {
                 MaterialTheme {
@@ -152,11 +174,9 @@ class CapabilityAuthorizationModeCardTest {
         initial: CapabilityPolicy = CapabilityPolicy(mode = READ_ONLY),
     ) = mutableStateOf(initial).also { policy ->
         compose.setContent {
-            CompositionLocalProvider(LocalWindowMaxWidth provides 412.dp) {
-                MaterialTheme {
-                    Column(Modifier.width(380.dp)) {
-                        CapabilityAuthorizationModeCard(group, policy.value, editable) { policy.value = it }
-                    }
+            MaterialTheme {
+                Column(Modifier.width(380.dp)) {
+                    CapabilityAuthorizationModeCard(group, policy.value, editable) { policy.value = it }
                 }
             }
         }

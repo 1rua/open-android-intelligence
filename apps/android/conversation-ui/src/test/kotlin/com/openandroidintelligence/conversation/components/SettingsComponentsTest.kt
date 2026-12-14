@@ -1,12 +1,20 @@
 package com.openandroidintelligence.conversation.components
 
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
@@ -16,6 +24,8 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
+import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -51,6 +61,66 @@ class SettingsComponentsTest {
     }
 
     @Test
+    fun cancelledSettingsNavigationPressLeavesTheNextTapWorking() {
+        var opens = 0
+        compose.setContent {
+            MaterialTheme {
+                SettingsSectionCard {
+                    SettingsNavigationItem("外观与动效", onClick = { opens++ })
+                }
+            }
+        }
+
+        val row = compose.onNodeWithText("外观与动效")
+        row.performTouchInput { down(center) }
+        compose.mainClock.advanceTimeBy(250L)
+        compose.runOnIdle { assertEquals("按住期间不应打开设置子页", 0, opens) }
+
+        row.performTouchInput { cancel() }
+        compose.runOnIdle { assertEquals("取消触摸不应打开设置子页", 0, opens) }
+        row.performTouchInput { click() }
+        compose.runOnIdle { assertEquals("取消后再次点击应只打开一次", 1, opens) }
+    }
+
+    @Test
+    fun draggingASettingsRowScrollsWithoutOpeningIt() {
+        var opens = 0
+        lateinit var scrollState: ScrollState
+        compose.setContent {
+            MaterialTheme {
+                scrollState = rememberScrollState()
+                Column(Modifier.height(240.dp).verticalScroll(scrollState)) {
+                    SettingsSectionCard {
+                        repeat(8) { index ->
+                            SettingsNavigationItem("设置条目 $index", onClick = { opens++ })
+                        }
+                    }
+                }
+            }
+        }
+
+        compose.onNodeWithText("设置条目 1").performTouchInput { swipeUp() }
+        compose.runOnIdle {
+            assertTrue("拖动应实际滚动设置条目", scrollState.value > 0)
+            assertEquals("拖动并松手不应打开设置子页", 0, opens)
+        }
+    }
+
+    @Test
+    fun readOnlySettingsRowExposesNoClickAction() {
+        compose.setContent {
+            MaterialTheme {
+                SettingsSectionCard {
+                    SettingsListItem(headline = "连接状态", supporting = "已连接")
+                }
+            }
+        }
+
+        compose.onNodeWithText("连接状态")
+            .assert(SemanticsMatcher.keyNotDefined(SemanticsActions.OnClick))
+    }
+
+    @Test
     fun settingsSwitchItemRendersAndToggles() {
         val checkedState = mutableStateOf(false)
         var changes = 0
@@ -73,6 +143,28 @@ class SettingsComponentsTest {
         row.performTouchInput { click(centerRight - androidx.compose.ui.geometry.Offset(24f, 0f)) }
         row.assertIsOff()
         assertEquals("点击开关一侧也只切换一次", 2, changes)
+    }
+
+    @Test
+    fun cancellingSettingsSwitchPressKeepsTheOriginalValue() {
+        val checked = mutableStateOf(false)
+        var changes = 0
+        compose.setContent {
+            MaterialTheme {
+                SettingsSectionCard {
+                    SettingsSwitchItem("系统动态取色", checked = checked.value, onCheckedChange = {
+                        checked.value = it
+                        changes++
+                    })
+                }
+            }
+        }
+
+        val row = compose.onNodeWithText("系统动态取色")
+        row.performTouchInput { down(center) }
+        row.performTouchInput { cancel() }
+        row.assertIsOff()
+        compose.runOnIdle { assertEquals("取消触摸不应切换开关", 0, changes) }
     }
 
     @Test

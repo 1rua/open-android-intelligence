@@ -27,17 +27,18 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import com.openandroidintelligence.conversation.components.M3ExpandableExpressiveCard
+import com.openandroidintelligence.conversation.components.DisclosureCard
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
+import com.openandroidintelligence.ui.resources.R as UiR
 
 /**
  * 独立调用时的思维链流式呈现驱动器：复用与正文完全一致的 [StreamingPresentationState]
@@ -159,7 +160,7 @@ internal fun StreamingThoughtBody(
  * 思维链呈现卡片 (Thought Card)：展示推理思考过程（规格 §4.1）。
  *
  * 状态与交互：
- * - **流式**：默认展开，标题「正在思考」+ 跳动点，正文接入 [StreamingThoughtBody] 逐字素渐显与光标，liveRegion=Polite；
+ * - **流式**：默认展开，标题「正在思考」+ 加载指示器，正文接入 [StreamingThoughtBody] 逐字素渐显与光标，liveRegion=Polite；
  * - **完成**：自动收起，标题「已思考 · N 字 · 可选耗时 · 点击展开/收起」；
  * - **中断**（未闭合但消息已不再流式）：标题「思考已中断 · N 字 · 点击展开」，warning 色 + 图标；
  * - **空内容**：流式中只显示光标，结束后显示「无思考内容」；
@@ -167,7 +168,7 @@ internal fun StreamingThoughtBody(
  *
  * 正文走 [MarkdownParser.parseNarrative] + [MarkdownDocumentView]：
  * 不识别 `<think>` / `<tool_call>`，避免思考正文里再嵌套出思考卡；
- * 通过 [LocalMarkdownCompact] 使用 13sp / 18.2sp 的紧凑 Markdown。
+ * 通过 [LocalMarkdownCompact] 使用主题的紧凑正文字阶。
  *
  * @param timingKey 宿主提供的耗时观察 key（`<entryKey>#<blockIndex>`）；
  *   为 null 时不显示耗时。
@@ -183,187 +184,169 @@ fun MarkdownThoughtBlockView(
     presentations: StreamingPresentationRegistry? = LocalStreamingPresentationRegistry.current,
     observeTiming: Boolean = true,
 ) {
-    val reduceMotion = LocalMotionPolicy.current.isReduced
-    val stateColors = LocalAppStateColors.current
-
+    val reduced = LocalMotionPolicy.current.isReduced
     val live = isStreaming && !block.isComplete
-    val interrupted = !isStreaming && !block.isComplete
-    val hasContent = block.thought.isNotBlank()
-    val expandable = hasContent || live
-
-    // 用户手动展开/收起优先于自动状态；live 结束时不覆盖用户选择。
+    val expandable = block.thought.isNotBlank() || live
+    // 记录手动选择，流式回复结束时不覆盖已经展开或收起的状态。
     var userExpanded by remember { mutableStateOf<Boolean?>(null) }
     val expanded = userExpanded ?: live
-
     if (observeTiming) ObserveExecutionTiming(timingKey, live)
-    val durationMillis = timingKey?.let { LocalExecutionTiming.current?.durationOf(it) }
-    val durationSuffix = durationMillis?.let { " · ${formatExecutionDuration(it)}" } ?: ""
+    val duration = timingKey?.let { LocalExecutionTiming.current?.durationOf(it) }
+    val stream = rememberThoughtStream(block.thought, live, reduced, thoughtKey, presentations)
+    val labels = thoughtToggleLabels(expandable, expanded)
 
-    val useHostedRegistry = presentations != null && thoughtKey != null
-    val hostedFrame = if (useHostedRegistry) presentations!!.thoughtFrameFor(thoughtKey, live) else null
-    val localDriver = if (!useHostedRegistry) {
-        remember(thoughtKey ?: Unit) {
-            LocalThoughtPresentationDriver(
-                initialText = if (live && !reduceMotion) "" else block.thought,
-                initialLive = live,
-            )
-        }
-    } else {
-        null
-    }
-    if (localDriver != null) {
-        LaunchedEffect(localDriver, block.thought, live, reduceMotion) {
-            if (!reduceMotion) {
-                withFrameNanos { localDriver.sync(block.thought, live, it) }
-            }
-        }
-        val pending = localDriver.hasPending
-        LaunchedEffect(localDriver, pending, reduceMotion) {
-            if (!reduceMotion) {
-                while (localDriver.hasPending) {
-                    withFrameNanos { localDriver.advance(it) }
-                }
-            }
-        }
-    }
-
-    val activeFrame = hostedFrame ?: localDriver?.frame
-    // 与 StreamingReplyBody 对齐：一旦已进入流式帧驱动（activeFrame != null），排空末帧
-    // active 翻转为 false 时继续保持 StreamingThoughtBody / StreamingMarkdownContainer 挂载，
-    // 让最终批次的 120ms 淡入动画与状态自然收敛，避免末帧硬切销毁容器。
-    val useStreamingContainer = !reduceMotion && (live || activeFrame != null)
-    val narrativeBlocks = remember(block.thought, useStreamingContainer) {
-        if (useStreamingContainer) emptyList() else MarkdownParser.parseNarrative(block.thought)
-    }
-
-    val actionSuffix = if (expanded) " · 点击收起" else " · 点击展开"
-    val headerText = when {
-        live -> if (expanded) "正在思考" else "正在思考 · 点击展开"
-        hasContent && interrupted -> "思考已中断 · ${block.thought.length} 字$durationSuffix$actionSuffix"
-        hasContent -> "已思考 · ${block.thought.length} 字$durationSuffix$actionSuffix"
-        interrupted -> "思考已中断 · 无思考内容"
-        else -> "无思考内容"
-    }
-    val headerColor = when {
-        live -> MaterialTheme.colorScheme.primary
-        interrupted -> stateColors.warning
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-
-    val chevronRotation = com.openandroidintelligence.conversation.components.rememberExpandChevronRotation(
-        expanded = expanded,
-        reduced = reduceMotion,
-        label = "thought-chevron",
-    )
-
-    M3ExpandableExpressiveCard(
+    DisclosureCard(
         expanded = expandable && expanded,
-        onExpandedChange = if (expandable) {
-            { next -> userExpanded = next }
-        } else {
-            null
-        },
+        onExpandedChange = if (expandable) { { next -> userExpanded = next } } else null,
         modifier = modifier.fillMaxWidth(),
         enabled = expandable,
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        collapsedCornerRadius = AppRadius.Card,
-        expandedCornerRadius = AppRadius.Card,
-        pressedCornerRadius = AppRadius.Large,
-        toggleClickLabel = if (expandable) {
-            if (expanded) "收起思考过程" else "展开思考过程"
-        } else {
-            null
-        },
-        toggleStateDescription = if (expandable) {
-            if (expanded) "已展开" else "已收起"
-        } else {
-            null
-        },
+        toggleClickLabel = labels.first,
+        toggleStateDescription = labels.second,
         header = {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-            ) {
-                Text(
-                    text = headerText,
-                    style = AppTextStyles.Thought,
-                    color = headerColor,
-                    modifier = Modifier.weight(1f),
-                )
-                if (live) {
-                    TypingDots(reduced = reduceMotion)
-                }
-                if (interrupted) {
-                    Icon(
-                        imageVector = Icons.Default.Warning,
-                        contentDescription = "思考已中断",
-                        tint = headerColor,
-                        modifier = Modifier.size(Dimensions.SmallIcon),
-                    )
-                }
-                if (expandable) {
-                    Icon(
-                        imageVector = Icons.Default.ExpandMore,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier
-                            .size(Dimensions.SmallIcon)
-                            .rotate(chevronRotation),
-                    )
-                }
-            }
+            ThoughtHeader(block, live, expanded, expandable, duration)
         },
         expandedContent = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(
-                        start = Dimensions.SpaceCompact,
-                        end = Dimensions.SpaceCompact,
-                        bottom = Dimensions.SpaceCompact,
-                    ),
-            ) {
-                Spacer(Modifier.height(Dimensions.SpaceSmall))
-                if (!hasContent && live) {
-                    // 流式中还没有任何思考文本：只保留一个光标表达「还在想」。
-                    StreamingCursor()
-                } else if (hasContent) {
-                    CompositionLocalProvider(LocalMarkdownCompact provides true) {
-                        val bodyModifier = if (live) {
-                            Modifier
-                                .fillMaxWidth()
-                                .semantics { liveRegion = LiveRegionMode.Polite }
-                        } else {
-                            Modifier.fillMaxWidth()
-                        }
-                        if (useStreamingContainer) {
-                            StreamingThoughtBody(
-                                thoughtText = block.thought,
-                                frame = activeFrame,
-                                live = live,
-                                reduceMotion = reduceMotion,
-                                identityKey = thoughtKey ?: localDriver ?: Unit,
-                                modifier = bodyModifier,
-                            ) { blocks, active ->
-                                MarkdownDocumentView(
-                                    blocks = blocks,
-                                    isStreaming = active,
-                                )
-                            }
-                        } else {
-                            MarkdownDocumentView(
-                                blocks = narrativeBlocks,
-                                isStreaming = false,
-                                modifier = bodyModifier,
-                            )
-                        }
-                    }
-                }
-            }
+            ThoughtContent(block.thought, live, reduced, stream)
         },
     )
+}
+
+@Composable
+private fun thoughtToggleLabels(expandable: Boolean, expanded: Boolean): Pair<String?, String?> {
+    if (!expandable) return null to null
+    val action = if (expanded) UiR.string.conv_thought_action_collapse_label else UiR.string.conv_thought_action_expand_label
+    val state = if (expanded) UiR.string.conv_assistant_state_expanded else UiR.string.conv_assistant_state_collapsed
+    return stringResource(action) to stringResource(state)
+}
+
+private data class ThoughtStream(val frame: StreamingPresentationFrame?, val identity: Any)
+
+/** 流式驱动留在折叠区域外，收起过程时继续接收进度。 */
+@Composable
+private fun rememberThoughtStream(
+    text: String,
+    live: Boolean,
+    reduced: Boolean,
+    key: String?,
+    presentations: StreamingPresentationRegistry?,
+): ThoughtStream {
+    if (presentations != null && key != null) return ThoughtStream(presentations.thoughtFrameFor(key, live), key)
+    val driver = remember(key) {
+        LocalThoughtPresentationDriver(initialText = if (live && !reduced) "" else text, initialLive = live)
+    }
+    LaunchedEffect(driver, text, live, reduced) {
+        if (!reduced) withFrameNanos { driver.sync(text, live, it) }
+    }
+    LaunchedEffect(driver, driver.hasPending, reduced) {
+        if (!reduced) {
+            while (driver.hasPending) withFrameNanos { driver.advance(it) }
+        }
+    }
+    return ThoughtStream(driver.frame, key ?: driver)
+}
+
+@Composable
+private fun thoughtLabel(
+    text: String, live: Boolean, interrupted: Boolean, expanded: Boolean, duration: Long?,
+): String {
+    if (live) {
+        return stringResource(if (expanded) UiR.string.conv_thought_live_expanded else UiR.string.conv_thought_live_collapsed)
+    }
+    if (text.isBlank()) {
+        return stringResource(if (interrupted) UiR.string.conv_thought_interrupted_empty else UiR.string.conv_thought_empty)
+    }
+    val durationSuffix = duration?.let { " · ${formatExecutionDuration(it)}" } ?: ""
+    val action = if (expanded) UiR.string.conv_thought_action_click_collapse else UiR.string.conv_thought_action_click_expand
+    return stringResource(
+        if (interrupted) UiR.string.conv_thought_interrupted_with_content else UiR.string.conv_thought_completed_with_content,
+        text.length,
+        durationSuffix,
+        stringResource(action),
+    )
+}
+
+@Composable
+private fun ThoughtHeader(
+    block: TimelineBlock.ThoughtBlock,
+    live: Boolean,
+    expanded: Boolean,
+    expandable: Boolean,
+    duration: Long?,
+) {
+    val interrupted = !live && !block.isComplete
+    val headerColor = when {
+        live -> MaterialTheme.colorScheme.primary
+        interrupted -> LocalAppStateColors.current.warning
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val rotation = com.openandroidintelligence.conversation.components.rememberExpandChevronRotation(
+        expanded = expanded,
+        label = "thought-chevron",
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+    ) {
+        Text(
+            text = thoughtLabel(block.thought, live, interrupted, expanded, duration),
+            style = AppTextStyles.Thought,
+            color = headerColor,
+            modifier = Modifier.weight(1f),
+        )
+        if (live) TypingDots()
+        if (interrupted) {
+            Icon(
+                imageVector = Icons.Default.Warning,
+                contentDescription = stringResource(UiR.string.conv_thought_interrupted_cd),
+                tint = headerColor,
+                modifier = Modifier.size(Dimensions.SmallIcon),
+            )
+        }
+        if (expandable) {
+            Icon(
+                imageVector = Icons.Default.ExpandMore,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(Dimensions.SmallIcon).rotate(rotation),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ThoughtContent(text: String, live: Boolean, reduced: Boolean, stream: ThoughtStream) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(
+            start = Dimensions.SpaceCompact,
+            end = Dimensions.SpaceCompact,
+            bottom = Dimensions.SpaceCompact,
+        ),
+    ) {
+        Spacer(Modifier.height(Dimensions.SpaceSmall))
+        if (text.isBlank()) {
+            if (live) StreamingCursor()
+            return@Column
+        }
+        CompositionLocalProvider(LocalMarkdownCompact provides true) {
+            val body = if (live) Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite }
+                else Modifier.fillMaxWidth()
+            // 末帧排空时仍保留流式容器，避免最后一批文字的渐入被重置。
+            if (!reduced && (live || stream.frame != null)) {
+                StreamingThoughtBody(
+                    thoughtText = text,
+                    frame = stream.frame,
+                    live = live,
+                    reduceMotion = reduced,
+                    identityKey = stream.identity,
+                    modifier = body,
+                ) { blocks, active -> MarkdownDocumentView(blocks = blocks, isStreaming = active) }
+            } else {
+                val blocks = remember(text) { MarkdownParser.parseNarrative(text) }
+                MarkdownDocumentView(blocks = blocks, isStreaming = false, modifier = body)
+            }
+        }
+    }
 }

@@ -2,7 +2,6 @@ package com.openandroidintelligence.assistant
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
@@ -61,10 +60,9 @@ internal fun cropAssistantFreehand(
     canvasWidth: Float,
     canvasHeight: Float,
 ): Bitmap? {
-    if (source.isRecycled || points.size < 3) return null
+    if (source.isRecycled) return null
     val bounds = scaleToSource(source, canvasWidth, canvasHeight) ?: return null
-    val scaled = points.map { Offset(it.x * bounds.scaleX, it.y * bounds.scaleY) }
-        .filter { it.x.isFinite() && it.y.isFinite() }
+    val scaled = bounds.finitePoints(points)
     if (scaled.size < 3) return null
     val left = floor(scaled.minOf { it.x }).toInt().coerceIn(0, source.width - 1)
     val top = floor(scaled.minOf { it.y }).toInt().coerceIn(0, source.height - 1)
@@ -84,7 +82,8 @@ internal fun cropAssistantFreehand(
             }
             close()
         }
-        canvas.drawPath(mask, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE })
+        // SRC_IN 只读取蒙版的透明度，默认不透明画笔即可保留选区原色。
+        canvas.drawPath(mask, Paint(Paint.ANTI_ALIAS_FLAG))
         canvas.drawBitmap(
             source,
             -left.toFloat(),
@@ -99,6 +98,9 @@ internal fun cropAssistantFreehand(
 private const val MINIMUM_CROP_PIXELS = 4
 
 private class SourceScale(val scaleX: Float, val scaleY: Float)
+
+private fun SourceScale.finitePoints(points: List<Offset>): List<Offset> =
+    points.map { Offset(it.x * scaleX, it.y * scaleY) }.filter { it.x.isFinite() && it.y.isFinite() }
 
 private fun scaleToSource(source: Bitmap, canvasWidth: Float, canvasHeight: Float): SourceScale? {
     if (!canvasWidth.isFinite() || !canvasHeight.isFinite()) return null

@@ -4,7 +4,10 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.Icon
@@ -18,7 +21,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.ui.resources.R as UiR
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 
@@ -44,7 +46,7 @@ internal fun AssistantNoticeBar(
         modifier = modifier.fillMaxWidth(),
         color = colors.warningContainer,
         contentColor = colors.onWarningContainer,
-        shape = RoundedCornerShape(AppRadius.Card),
+        shape = MaterialTheme.shapes.medium,
         border = BorderStroke(Dimensions.StrokeHairline, colors.warning),
     ) {
         Row(
@@ -62,10 +64,16 @@ internal fun AssistantNoticeBar(
                 modifier = Modifier.weight(1f),
             )
             if (onRetry != null) {
-                TextButton(onClick = onRetry) { Text(stringResource(UiR.string.common_action_retry)) }
+                TextButton(
+                    onClick = onRetry, shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.heightIn(min = Dimensions.MinimumTouchTarget),
+                ) { Text(stringResource(UiR.string.common_action_retry)) }
             }
             if (onDismiss != null) {
-                IconButton(onClick = onDismiss) {
+                IconButton(
+                    onClick = onDismiss, shapes = IconButtonDefaults.shapes(),
+                    modifier = Modifier.size(Dimensions.MinimumTouchTarget),
+                ) {
                     Icon(imageVector = Icons.Outlined.Close, contentDescription = stringResource(UiR.string.assistant_notice_dismiss_desc))
                 }
             }

@@ -1,13 +1,6 @@
 package com.openandroidintelligence.conversation.workbench
 
-import android.content.Context
-import android.util.Log
-import android.view.View
-import android.view.WindowManager
-import android.widget.Toast
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,9 +8,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -25,51 +18,38 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
+import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.model.FileChangeEntry
 import com.openandroidintelligence.conversation.model.FileChangeKind
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 import com.openandroidintelligence.ui.resources.R as UiR
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 /** 轮次文件改动与 Unified Diff 详情内容视图。 */
 @Composable
@@ -151,6 +131,7 @@ private fun FileDiffDetailHeader(
         }
         IconButton(
             onClick = onDismiss,
+            shapes = IconButtonDefaults.shapes(),
             modifier = Modifier.testTag(FileDiffSheetTags.CLOSE_BUTTON),
         ) {
             Icon(
@@ -168,8 +149,9 @@ private fun FileDiffChipRow(
     selectedIndex: Int,
     onSelectFile: (Int) -> Unit,
 ) {
+    // 保留懒加载与按序号滚动能力，文件名和行数共同组成一个标签。
     LazyRow(
-        modifier = Modifier
+        modifier = Modifier.selectableGroup()
             .fillMaxWidth()
             .testTag(FileDiffSheetTags.FILE_CHIP_ROW),
         contentPadding = PaddingValues(horizontal = Dimensions.SpaceMedium),
@@ -193,33 +175,27 @@ private fun FileDiffChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh
-    val contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
-    val borderColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-    Surface(
-        shape = RoundedCornerShape(AppRadius.Compact),
-        color = containerColor,
-        contentColor = contentColor,
-        border = BorderStroke(Dimensions.StrokeHairline, borderColor),
-        modifier = modifier
-            .clip(RoundedCornerShape(AppRadius.Compact))
-            .semantics { this.selected = selected }
-            .clickable(role = Role.Tab, onClick = onClick),
+    Tab(
+        selected = selected,
+        onClick = onClick,
+        modifier = modifier.heightIn(min = Dimensions.MinimumTouchTarget),
+        selectedContentColor = MaterialTheme.colorScheme.primary,
+        unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
     ) {
         Row(
             modifier = Modifier.padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
         ) {
             Icon(
                 imageVector = fileChangeKindIcon(entry.kind),
                 contentDescription = null,
-                tint = if (selected) contentColor else fileChangeKindTint(entry.kind),
-                modifier = Modifier.size(16.dp),
+                tint = if (selected) MaterialTheme.colorScheme.primary else fileChangeKindTint(entry.kind),
+                modifier = Modifier.size(Dimensions.SmallIcon),
             )
             Text(
                 text = fileChangeBasename(entry.path),
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.titleSmall,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -239,13 +215,11 @@ private fun FileDiffSelectedPathBar(
     } else {
         entry.path
     }
-    Surface(
+    Card(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = Dimensions.SpaceMedium),
-        shape = RoundedCornerShape(AppRadius.Compact),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        contentColor = MaterialTheme.colorScheme.onSurface,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
     ) {
         Row(
             modifier = Modifier
@@ -274,14 +248,15 @@ private fun FileDiffSelectedPathBar(
 
 @Composable
 private fun FileDiffEmptyStateCard() {
-    Surface(
+    Card(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = Dimensions.SpaceMedium)
             .testTag(FileDiffSheetTags.EMPTY_DIFF),
-        shape = RoundedCornerShape(AppRadius.Card),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        ),
     ) {
         Column(
             modifier = Modifier
@@ -310,13 +285,11 @@ private fun FileDiffLinesCard(
     diffLines: List<DiffDisplayLine>,
     modifier: Modifier = Modifier,
 ) {
-    Surface(
+    OutlinedCard(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = Dimensions.SpaceMedium),
-        shape = RoundedCornerShape(AppRadius.Card),
-        color = MaterialTheme.colorScheme.surfaceContainerLowest,
-        border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
+        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest),
     ) {
         LazyColumn(
             modifier = Modifier
@@ -334,67 +307,17 @@ private fun FileDiffLinesCard(
     }
 }
 
-// 复制已完成。某一种系统反馈不可用时仍尝试另一种反馈。
-private fun announceDiffCopied(view: View, context: Context, announcement: String, toast: String) {
-    try {
-        view.announceForAccessibility(announcement)
-    } catch (failure: IllegalStateException) {
-        Log.w("FileDiffCopy", "DIFF_COPY_ACCESSIBILITY_FAILED", failure)
-    }
-    try {
-        Toast.makeText(context, toast, Toast.LENGTH_SHORT).show()
-    } catch (failure: WindowManager.BadTokenException) {
-        Log.w("FileDiffCopy", "DIFF_COPY_TOAST_FAILED", failure)
-    } catch (failure: IllegalStateException) {
-        Log.w("FileDiffCopy", "DIFF_COPY_TOAST_FAILED", failure)
-    }
-}
-
 @Composable
 private fun CopyDiffButton(diffText: String, enabled: Boolean) {
-    val clipboardManager = LocalClipboardManager.current
-    val context = LocalContext.current
-    val view = LocalView.current
-    val coroutineScope = rememberCoroutineScope()
-    var copied by remember(diffText, enabled) { mutableStateOf(false) }
-
-    val copyLabel = stringResource(UiR.string.conv_file_changes_copy_diff)
-    val copiedLabel = stringResource(UiR.string.conv_file_changes_copied_diff)
-    val announced = stringResource(UiR.string.conv_file_changes_copy_diff_announced)
-    val toast = stringResource(UiR.string.conv_file_changes_copy_diff_toast)
-    val activeTint = if (copied) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-
-    Row(
-        modifier = Modifier
-            .defaultMinSize(minHeight = 36.dp)
-            .clip(RoundedCornerShape(AppRadius.Small))
-            .clickable(enabled = enabled, role = Role.Button, onClickLabel = copyLabel) {
-                if (!enabled) return@clickable
-                clipboardManager.setText(AnnotatedString(diffText))
-                copied = true
-                announceDiffCopied(view, context, announced, toast)
-                coroutineScope.launch {
-                    delay(1500)
-                    copied = false
-                }
-            }
-            .padding(horizontal = Dimensions.SpaceSmall, vertical = 6.dp)
-            .testTag(FileDiffSheetTags.COPY_BUTTON),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
-    ) {
-        Icon(
-            imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
-            contentDescription = null,
-            tint = activeTint,
-            modifier = Modifier.size(16.dp),
-        )
-        Text(
-            text = if (copied) copiedLabel else copyLabel,
-            style = MaterialTheme.typography.labelSmall,
-            color = activeTint,
-        )
-    }
+    ConversationCopyButton(
+        text = diffText,
+        enabled = enabled,
+        copyLabel = stringResource(UiR.string.conv_file_changes_copy_diff),
+        copiedLabel = stringResource(UiR.string.conv_file_changes_copied_diff),
+        announcement = stringResource(UiR.string.conv_file_changes_copy_diff_announced),
+        toast = stringResource(UiR.string.conv_file_changes_copy_diff_toast),
+        modifier = Modifier.testTag(FileDiffSheetTags.COPY_BUTTON),
+    )
 }
 
 private data class DiffLineStyle(
