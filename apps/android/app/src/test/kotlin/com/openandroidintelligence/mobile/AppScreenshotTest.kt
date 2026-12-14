@@ -54,6 +54,16 @@ import com.openandroidintelligence.kernel.PairingGrantStateHolder
 import com.openandroidintelligence.kernel.PhoneLimits
 import com.openandroidintelligence.kernel.PluginKernel
 import com.openandroidintelligence.mobile.onboarding.screens.WelcomeScreen
+import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
+import com.openandroidintelligence.kernel.CapabilityPolicy
+import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
+import com.openandroidintelligence.mobile.push.PushConfiguration
+import com.openandroidintelligence.mobile.push.SmsPushSection
+import com.openandroidintelligence.mobile.push.SmsPushSettings
+import com.openandroidintelligence.mobile.settings.capabilities.CapabilityDetailLayout
+import com.openandroidintelligence.mobile.settings.capabilities.DeviceCapabilityReadiness
+import com.openandroidintelligence.mobile.settings.capabilities.DeviceCapabilitiesScreen
+import com.openandroidintelligence.mobile.settings.capabilities.NotificationReadScopeInlineSection
 import com.openandroidintelligence.ui.resources.R as UiR
 import java.io.File
 import java.time.LocalDateTime
@@ -188,6 +198,48 @@ class AppScreenshotTest {
             compose.onAllNodesWithText(disconnected).fetchSemanticsNodes().size
         }
         compose.onNodeWithText(disconnected).assertIsDisplayed()
+    }
+
+    @Test fun smsModesKeepTheSwitchOnWhileChoosingAnAction() {
+        val policy = androidx.compose.runtime.mutableStateOf(CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY))
+        var changes = 0
+        val config = PushConfiguration(sms = SmsPushSettings(enabled = true))
+        mount(dark = true, dynamic = true) {
+            CapabilityDetailLayout(
+                BuiltInDeviceCapability.SMS, policy.value, DeviceCapabilityReadiness(true, setOf("sms")),
+                editable = true, presentation = SettingsPresentation.SCREEN, onBack = {},
+                onPolicyChange = { changes++; policy.value = it },
+            ) {
+                SmsPushSection(config, directory = null, saving = false, onConfigurationChange = { error("不应触发推送") })
+            }
+        }
+        captureGesture("capability-sms-dark", compose.onNodeWithTag("capability-mode:sms:AUTOMATIC")) { changes }
+        assertEquals(CapabilityAuthorizationMode.AUTOMATIC, policy.value.mode)
+        assertTrue(policy.value.enabled)
+    }
+
+    @Test fun notificationReadScopeHasOneApplicationPicker() {
+        mount {
+            CapabilityDetailLayout(
+                BuiltInDeviceCapability.NOTIFICATION, CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY),
+                DeviceCapabilityReadiness(true, setOf("notifications")), editable = true,
+                presentation = SettingsPresentation.SCREEN, onBack = {}, onPolicyChange = {},
+                coreFooter = { NotificationReadScopeInlineSection(SettingsPresentation.SCREEN) },
+                configuration = {},
+            )
+        }
+        compose.onNodeWithTag("notification-select-apps").assertIsDisplayed()
+        capture(drawPage(), "capability-notification-light")
+    }
+
+    @Test fun deviceCapabilityRowsOpenOnlyTheirOwnCategory() {
+        val environment = settingsEnvironment()
+        val selected = mutableListOf<BuiltInDeviceCapability>()
+        mount {
+            DeviceCapabilitiesScreen(environment, SettingsPresentation.SCREEN, {}, { selected.add(it) }, {})
+        }
+        captureGesture("capability-list-light", compose.onNodeWithTag("capability-entry:sms")) { selected.size }
+        assertEquals(listOf(BuiltInDeviceCapability.SMS), selected)
     }
 
     private fun settingsEnvironment(): PlatformSettingsEnvironment {

@@ -328,12 +328,12 @@ class SettingsHonestyCopyTest {
         notificationEntry.performClick()
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(MotionSpecs.ReducedMotionCrossfadeDuration.toLong() / 4)
-        // 测试应用未装配插件宿主，因此详情页如实显示这一事实；它是详情页里唯一的稳定标记。
+        // 入场时状态文字可能还在窗口外，使用未裁切的布局坐标测量转场。
         val detail = compose.onNodeWithTag("capability-effective-status:notification")
-        val entering = detail.fetchSemanticsNode().boundsInRoot.left
+        val entering = detail.fetchSemanticsNode().positionInRoot.x
         compose.mainClock.autoAdvance = true
         compose.waitForIdle()
-        val settled = detail.fetchSemanticsNode().boundsInRoot.left
+        val settled = detail.fetchSemanticsNode().positionInRoot.x
         if (reducedMotion) {
             assertEquals("减少动态时进入不应产生水平位移", settled, entering, 1f)
         } else {

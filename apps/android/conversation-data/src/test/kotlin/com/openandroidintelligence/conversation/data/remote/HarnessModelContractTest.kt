@@ -54,8 +54,8 @@ class HarnessModelContractTest {
         val result = HarnessSessionCarrier(channel).models("会话一")
 
         assertEquals(listOf(
-            SessionModelOption(first, "同名模型 (provider-a/同一模型)"),
-            SessionModelOption(second, "同名模型 (provider-b/同一模型)"),
+            SessionModelOption(first, "同名模型 (provider-a/同一模型)", providerName = "提供商甲"),
+            SessionModelOption(second, "同名模型 (provider-b/同一模型)", providerName = "提供商乙"),
         ), result.models)
         assertEquals(listOf(ReasoningEffortOption("high", "高")), result.efforts[second])
         assertEquals(RemoteModelSelection(second, "high"), result.selected)

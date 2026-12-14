@@ -10,7 +10,8 @@ data class ModelKey(val modelId: String, val providerId: String? = null) {
     }
 }
 
-data class SessionModelOption(val key: ModelKey, val displayName: String)
+/** 宿主给出的提供商名称只用于展示，选择和回执仍按模型标识匹配。 */
+data class SessionModelOption(val key: ModelKey, val displayName: String, val providerName: String? = null)
 
 data class ReasoningEffortOption(val id: String, val displayName: String) {
     init { require(id.isNotEmpty()) { "思考强度标识不能为空" } }

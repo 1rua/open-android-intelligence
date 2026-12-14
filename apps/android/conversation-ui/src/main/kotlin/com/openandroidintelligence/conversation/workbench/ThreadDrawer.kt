@@ -21,9 +21,9 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -36,12 +36,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.components.ExpandableRegion
 import com.openandroidintelligence.conversation.components.connectionLabel
 import com.openandroidintelligence.conversation.components.transportRouteLabel
@@ -51,7 +54,6 @@ import com.openandroidintelligence.conversation.ports.ConversationOrganization
 import com.openandroidintelligence.conversation.ports.ConversationSummary
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.theme.AppRadius
-import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
@@ -100,6 +102,16 @@ fun ThreadDrawer(
     val reduceMotion = LocalMotionPolicy.current.isReduced
     val switcherState = rememberDrawerSwitcherState(hostMenu, agentMenu, online)
     val availableAgents = agentMenu?.agents.orEmpty()
+    val browserFocused = remember { mutableStateOf(false) }
+    val manager = LocalFocusManager.current
+    val input = LocalInputModeManager.current
+    val finishBrowsing = remember(manager, input, onCloseDrawer) {
+        {
+            // 触屏点选会话后结束列表搜索，保留主输入栏和外接键盘的焦点。
+            if (browserFocused.value && input.inputMode == InputMode.Touch) manager.clearFocus()
+            onCloseDrawer()
+        }
+    }
 
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize().navigationBarsPadding()) {
@@ -114,8 +126,8 @@ fun ThreadDrawer(
                 workspaceMenu, threads, organization, selectedFolderId, activeThreadId,
                 managementSupported, deleteSupported, archiveSupported, unarchiveSupported, renameSupported,
                 organizationStoredLocally, managing, online, busyThreadIds, actions,
-                onOpenThread, onCreateThread, onRefresh, onCloseDrawer,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
+                onOpenThread, onCreateThread, onRefresh, finishBrowsing,
+                modifier = Modifier.weight(1f).fillMaxWidth().onFocusChanged { browserFocused.value = it.hasFocus },
             )
             DrawerFooterSection(
                 agentMenu, availableAgents, online, switcherState.agentExpanded, switcherState.canExpandAgents,
@@ -335,33 +347,10 @@ private fun DrawerHeader(
         modifier = Modifier
             .fillMaxWidth()
             .statusBarsPadding()
-            .padding(start = Dimensions.ScreenHorizontal, end = Dimensions.SpaceSmall, top = DrawerHeaderTopPadding, bottom = Dimensions.SpaceMedium),
+            .padding(start = Dimensions.SpaceMedium, end = Dimensions.SpaceSmall, top = Dimensions.SpaceSmall, bottom = Dimensions.SpaceCompact),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().testTag("drawer-header-title-row"),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = stringResource(UiR.string.common_app_name),
-                style = if (showClose) AppTextStyles.BrandWordmark else MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = if (showClose) 1 else 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            if (showClose) {
-                IconButton(onClick = onCloseDrawer, shapes = IconButtonDefaults.shapes()) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = stringResource(UiR.string.conv_drawer_cd_close),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            } else {
-                ConversationSidebarToggle()
-            }
-        }
-        Spacer(Modifier.height(Dimensions.SpaceMedium))
+        DrawerBrandRow(showClose, onCloseDrawer)
+        Spacer(Modifier.height(Dimensions.SpaceSmall))
         DrawerAccountRow(
             username, gatewayLabel, online, agentName, avatar, onChangeAvatar,
             streamHealth, transportRoute, hostMenu, hostExpanded, canExpandHosts, reduceMotion, onToggleHostMenu,
@@ -396,15 +385,42 @@ internal fun accountConnectionLabel(
     return listOfNotNull(agentName?.trim()?.takeIf(String::isNotEmpty), status).joinToString(" ")
 }
 
-private val DrawerHeaderTopPadding = 20.dp
+/** 标题与会话顶栏共用字阶。控件先取得热区，剩余空间按系统字号自然换行。 */
+@Composable
+private fun DrawerBrandRow(showClose: Boolean, onCloseDrawer: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().testTag("drawer-header-title-row"),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(UiR.string.common_app_name),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f).padding(end = Dimensions.SpaceSmall),
+        )
+        if (showClose) {
+            // 触屏打开抽屉时由关闭按钮接收初始焦点，避免自动进入搜索输入状态。
+            FilledTonalIconButton(
+                onClick = onCloseDrawer,
+                modifier = Modifier.focusProperties { canFocus = true },
+                shapes = IconButtonDefaults.shapes(),
+            ) {
+                Icon(Icons.Default.Close, contentDescription = stringResource(UiR.string.conv_drawer_cd_close))
+            }
+        } else if (LocalConversationSidebar.current?.value == true) {
+            ConversationSidebarToggle()
+        }
+    }
+}
 
-/** 会话栏内的切换按钮。展开时位于标题末尾，折叠后保留在窄栏顶部。 */
+/** 展开时从会话栏标题末尾收起，收起后从会话顶栏恢复。 */
 @Composable
 internal fun ConversationSidebarToggle() {
     val sidebar = LocalConversationSidebar.current ?: return
     val visible = sidebar.value
     val label = if (visible) UiR.string.conv_sidebar_collapse else UiR.string.conv_sidebar_expand
-    IconButton(
+    FilledTonalIconButton(
         onClick = { sidebar.value = !sidebar.value },
         shapes = IconButtonDefaults.shapes(),
         modifier = Modifier.size(Dimensions.MinimumTouchTarget).testTag("chat-toggle-sidebar"),

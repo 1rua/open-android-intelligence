@@ -12,28 +12,37 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.HourglassEmpty
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.LoadingIndicator
-import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuGroup
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.DropdownMenuPopup
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorPosition
+import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -43,14 +52,23 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.motion.SharedTransitionKeys
@@ -87,8 +105,8 @@ internal fun ComposerCapabilitySelectors(
             ComposerOptionDropdownPill(
                 label = label,
                 contentDescription = stringResource(UiR.string.composer_model_selector_cd, label),
-                options = selector.models.map { it.key to it.label },
-                selectedLabel = selector.currentModelLabel,
+                options = selector.models,
+                selectedKey = selector.currentModelKey,
                 expanded = modelMenuExpanded,
                 onExpandedChange = { modelMenuExpanded = it },
                 enabled = interactive,
@@ -103,8 +121,8 @@ internal fun ComposerCapabilitySelectors(
             ComposerOptionDropdownPill(
                 label = label,
                 contentDescription = stringResource(UiR.string.composer_effort_selector_cd, label),
-                options = selector.efforts.map { it.id to it.label },
-                selectedLabel = selector.currentEffortLabel,
+                options = selector.efforts.map { ComposerModelOption(it.id, it.label) },
+                selectedKey = selector.currentEffortId,
                 expanded = effortMenuExpanded,
                 onExpandedChange = { effortMenuExpanded = it },
                 enabled = interactive,
@@ -120,8 +138,8 @@ internal fun ComposerCapabilitySelectors(
 private fun ComposerOptionDropdownPill(
     label: String,
     contentDescription: String,
-    options: List<Pair<String, String>>,
-    selectedLabel: String?,
+    options: List<ComposerModelOption>,
+    selectedKey: String?,
     expanded: Boolean,
     onExpandedChange: (Boolean) -> Unit,
     enabled: Boolean,
@@ -129,7 +147,8 @@ private fun ComposerOptionDropdownPill(
     onSelect: (String) -> Unit,
     pillTestTag: String,
 ) {
-    Box {
+    var anchor by remember { mutableStateOf(Rect.Zero) }
+    Box(Modifier.onGloballyPositioned { anchor = it.boundsInWindow() }) {
         ComposerSelectorPill(
             label = label,
             contentDescription = contentDescription,
@@ -138,33 +157,78 @@ private fun ComposerOptionDropdownPill(
             onClick = { onExpandedChange(true) },
             modifier = Modifier.testTag(pillTestTag),
         )
-        DropdownMenu(
+        DropdownMenuPopup(
             expanded = expanded,
+            modifier = Modifier.heightIn(max = menuHeightLimit(anchor)),
+            popupPositionProvider = MenuDefaults.rememberDropdownMenuPopupPositionProvider(MenuAnchorPosition.Above),
             onDismissRequest = { onExpandedChange(false) },
         ) {
-            options.forEach { (id, optionLabel) ->
-                val isSelected = optionLabel == selectedLabel
-                DropdownMenuItem(
-                    modifier = Modifier.semantics { selected = isSelected },
-                    enabled = enabled,
-                    text = { Text(text = optionLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    trailingIcon = if (isSelected) {
-                        {
-                            Icon(
-                                imageVector = Icons.Default.Check,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(Dimensions.SmallIcon),
-                            )
-                        }
-                    } else null,
-                    onClick = {
-                        onExpandedChange(false)
-                        onSelect(id)
-                    },
-                )
+            // 先给出菜单宽度，让列表按可用高度测量，避免查询未渲染项的固有尺寸。
+            Box(Modifier.weight(1f, fill = false).width(OptionMenuWidth)) {
+                ComposerOptionMenu(options, selectedKey, enabled) {
+                    onExpandedChange(false)
+                    onSelect(it)
+                }
             }
         }
+    }
+}
+
+/** 标题与选项共享菜单的滚动区域，按提供商首次出现的顺序分组。 */
+@Composable
+private fun ComposerOptionMenu(
+    options: List<ComposerModelOption>,
+    selectedKey: String?,
+    enabled: Boolean,
+    onSelect: (String) -> Unit,
+) {
+    val groups = remember(options) { options.groupBy { it.providerId } }
+    DropdownMenuGroup(shapes = MenuDefaults.groupShapes()) {
+        LazyColumn(Modifier.selectableGroup()) {
+            groups.forEach { (id, models) ->
+                val provider = models.first().providerName?.takeIf(String::isNotBlank) ?: id
+                if (!provider.isNullOrBlank()) providerHeading(provider)
+                items(models) { model ->
+                    ComposerOptionRow(model.label, model.key == selectedKey, enabled) { onSelect(model.key) }
+                }
+            }
+        }
+    }
+}
+
+private fun LazyListScope.providerHeading(name: String) {
+    item {
+        MenuDefaults.DropdownMenuGroupLabel {
+            Text(name, Modifier.semantics { heading() }, color = MaterialTheme.colorScheme.primary)
+        }
+    }
+}
+
+@Composable
+private fun ComposerOptionRow(label: String, isSelected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    DropdownMenuItem(
+        text = { Text(label) },
+        modifier = Modifier.semantics {
+            role = Role.RadioButton
+            selected = isSelected
+        },
+        trailingIcon = if (isSelected) {
+            { Icon(Icons.Default.Check, null, Modifier.size(Dimensions.SmallIcon), tint = MaterialTheme.colorScheme.primary) }
+        } else null,
+        enabled = enabled,
+        onClick = onClick,
+    )
+}
+
+/** 根据窗口中入口上下两侧的可见高度约束菜单，避开状态栏、挖孔和软键盘。 */
+@Composable
+private fun menuHeightLimit(anchor: Rect): Dp {
+    val window = LocalWindowInfo.current.containerSize
+    val safe = WindowInsets.safeDrawing
+    return with(LocalDensity.current) {
+        val above = anchor.top - safe.getTop(this)
+        val below = window.height - safe.getBottom(this) - anchor.bottom
+        (maxOf(above, below).toDp() - OptionMenuVerticalMargin).coerceAtLeast(Dimensions.MinimumTouchTarget)
     }
 }
 
@@ -341,5 +405,8 @@ private fun PrimaryActionIconSwap(
     }
 }
 
+// 对齐 Material 3 菜单项最大宽度和菜单与窗口边缘的垂直间距。
+private val OptionMenuWidth = 280.dp
+private val OptionMenuVerticalMargin = 48.dp
 private val StopActionWidth = 56.dp
 private val SelectorPillMaxTextWidth = 144.dp

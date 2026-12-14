@@ -30,6 +30,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.AUTOMATIC
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL
@@ -74,6 +75,37 @@ class CapabilityAuthorizationModeCardTest {
         option(group, MANUAL).assertIsSelected()
         val wideTop = option(group, READ_ONLY).fetchSemanticsNode().boundsInRoot.top
         assertEquals(wideTop, option(group, MANUAL).fetchSemanticsNode().boundsInRoot.top, 1f)
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "zh-rCN-w412dp-h800dp-160dpi")
+    fun smsSelectionSpringsIntoPlaceWithoutShiftingOtherSettings() {
+        val group = BuiltInDeviceCapability.SMS
+        val policy = mutableStateOf(CapabilityPolicy(mode = READ_ONLY))
+        compose.setContent {
+            OpenAndroidIntelligenceTheme(dynamicColor = false) {
+                Column(Modifier.width(352.dp)) {
+                    CapabilityAuthorizationModeCard(group, policy.value, enabled = true) { policy.value = it }
+                }
+            }
+        }
+        val target = option(group, AUTOMATIC)
+        fun width() = target.fetchSemanticsNode().boundsInRoot.width
+        val initial = width()
+        val top = description(group).fetchSemanticsNode().boundsInRoot.top
+        compose.mainClock.autoAdvance = false
+        target.performClick()
+        val frames = List(18) {
+            compose.mainClock.advanceTimeBy(16)
+            width()
+        }
+        compose.mainClock.autoAdvance = true
+        target.assertIsSelected()
+        val settled = width()
+        assertTrue("选中项应为图标让出空间 $initial → $frames → $settled", settled > initial)
+        assertTrue("选中项须有展开中间帧", frames.any { it > initial && it < settled })
+        assertTrue("选中项须有回弹 $frames → $settled", frames.max() > settled)
+        assertEquals(top, description(group).fetchSemanticsNode().boundsInRoot.top, 0.5f)
     }
 
     @Test fun `屏幕分段胶囊直接可切换三种授权并同步说明`() = assertWritableModes(BuiltInDeviceCapability.SCREEN)

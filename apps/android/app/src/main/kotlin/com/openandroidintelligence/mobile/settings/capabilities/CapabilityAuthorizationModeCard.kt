@@ -4,6 +4,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.TouchApp
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -15,7 +19,8 @@ import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
 import com.openandroidintelligence.kernel.CapabilityPolicy
 import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
-import com.openandroidintelligence.mobile.settings.SettingsStatusPill
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Surface
 import com.openandroidintelligence.mobile.settings.SettingsAdaptiveSingleChoiceSelector
 import com.openandroidintelligence.ui.resources.R as UiR
 
@@ -42,6 +47,7 @@ internal fun CapabilityAuthorizationModeCard(
             selected = policy.mode,
             enabled = enabled,
             labelOf = { stringResource(it.labelRes()) },
+            selectionIcon = { it.selectionIcon() },
             onSelect = { mode -> if (mode != policy.mode) onPolicyChange(policy.copy(mode = mode)) },
             modifier = Modifier.testTag("capability-mode-options:${group.routeKey}"),
             itemModifier = { mode -> Modifier.testTag("capability-mode:${group.routeKey}:${mode.name}") },
@@ -65,10 +71,17 @@ private fun ReadOnlyCapabilityModeSummary(
         horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        SettingsStatusPill(
-            text = stringResource(mode.labelRes()),
-            modifier = Modifier.testTag("capability-mode:${group.routeKey}:${mode.name}"),
-        )
+        Surface(
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surface,
+        ) {
+            Text(
+                text = stringResource(mode.labelRes()),
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceTiny)
+                    .testTag("capability-mode:${group.routeKey}:${mode.name}"),
+            )
+        }
         Text(
             text = stringResource(mode.descriptionRes()),
             style = MaterialTheme.typography.bodySmall,
@@ -76,6 +89,12 @@ private fun ReadOnlyCapabilityModeSummary(
             modifier = Modifier.weight(1f).testTag("capability-mode-desc:${group.routeKey}"),
         )
     }
+}
+
+private fun CapabilityAuthorizationMode.selectionIcon() = when (this) {
+    CapabilityAuthorizationMode.READ_ONLY -> Icons.Outlined.Visibility
+    CapabilityAuthorizationMode.MANUAL -> Icons.Outlined.TouchApp
+    CapabilityAuthorizationMode.AUTOMATIC -> Icons.Outlined.AutoAwesome
 }
 
 private fun CapabilityAuthorizationMode.labelRes(): Int = when (this) {
