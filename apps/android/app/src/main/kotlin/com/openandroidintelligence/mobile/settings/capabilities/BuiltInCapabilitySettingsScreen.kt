@@ -21,6 +21,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -119,14 +120,12 @@ private class CapabilityPolicyEditor {
     suspend fun save(host: ProductionPluginHost, group: BuiltInDeviceCapability, previous: CapabilityPolicy): Boolean {
         failed = false
         try {
-            // 离开页面也要保存用户最后一次选择，避免连续点击时只落盘了中途的授权。
-            withContext(NonCancellable) {
-                var expected = previous
-                while (requested != expected) {
-                    val next = checkNotNull(requested)
-                    withContext(Dispatchers.IO) { host.setDeviceCapabilityPolicy(group, next, expectedPolicy = expected) }
-                    expected = next
-                }
+            try {
+                // 一帧内只提交最后的选择，尤其不能先写入已经撤回的自动授权。
+                withFrameNanos { }
+            } finally {
+                // 即使页面在下一帧之前退出，也要保存用户的最终决定。
+                withContext(NonCancellable) { persistChanges(host, group, previous) }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -138,6 +137,15 @@ private class CapabilityPolicyEditor {
             requested = null
         }
         return !failed
+    }
+
+    private suspend fun persistChanges(host: ProductionPluginHost, group: BuiltInDeviceCapability, previous: CapabilityPolicy) {
+        var expected = previous
+        while (requested != expected) {
+            val next = checkNotNull(requested)
+            withContext(Dispatchers.IO) { host.setDeviceCapabilityPolicy(group, next, expectedPolicy = expected) }
+            expected = next
+        }
     }
 
     private fun recordFailure(failure: Exception) {

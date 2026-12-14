@@ -38,6 +38,8 @@ import com.openandroidintelligence.kernel.PairingGrantStore
 import com.openandroidintelligence.kernel.PhoneLimits
 import com.openandroidintelligence.kernel.PluginKernel
 import com.openandroidintelligence.mobile.BuildConfig
+import com.openandroidintelligence.mobile.LocalSettingsRuntime
+import com.openandroidintelligence.mobile.ReplyNotificationSettings
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability.SMS
@@ -115,13 +117,15 @@ class BuiltInCapabilityTransitionTest {
         compose.onNodeWithTag("capability-effective-status:sms").assertTextEquals("已开启")
     }
 
-    @Test fun `同帧点自动再撤回只读时保留最后一次决定`() {
+    @Test fun `同帧点自动再撤回只读时不得写入中间授权`() {
         assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
         val app = ApplicationProvider.getApplicationContext<OpenAndroidIntelligenceApplication>()
         app.pluginHost.setDeviceCapabilityPolicy(SMS, CapabilityPolicy(mode = READ_ONLY))
         val environment = app.platformSettingsEnvironment().copy(devicePush = null)
+        var completed = false
+        val runtime = LocalSettingsRuntime(ReplyNotificationSettings(app), {}, {}, {}, refreshCapabilities = { completed = true })
         compose.setContent {
-            MaterialTheme { BuiltInCapabilitySettingsScreen(SMS, environment, null, SettingsPresentation.SCREEN, {}) }
+            MaterialTheme { BuiltInCapabilitySettingsScreen(SMS, environment, runtime, SettingsPresentation.SCREEN, {}) }
         }
         val grants = environment.pairingGrants
         val start = checkNotNull(grants.state.value)
@@ -136,11 +140,36 @@ class BuiltInCapabilityTransitionTest {
             }
             read.assertIsSelected()
         })
-        compose.waitUntil("已保存撤回的选择", 5_000) {
-            val result = grants.state.value
-            result != null && result.revision > start.revision && result.localError == null &&
-                app.pluginHost.deviceCapabilityPolicy(SMS) == CapabilityPolicy(mode = READ_ONLY)
+        compose.waitUntil("模式变更已处理", 5_000) { completed }
+        assertEquals(CapabilityPolicy(mode = READ_ONLY), app.pluginHost.deviceCapabilityPolicy(SMS))
+        assertEquals("同帧撤回不能写入临时自动权限", start.revision, grants.state.value?.revision)
+    }
+
+    @Test fun `首笔写入已完成时仍接受上一帧控件发出的撤回`() {
+        assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
+        val app = ApplicationProvider.getApplicationContext<OpenAndroidIntelligenceApplication>()
+        app.pluginHost.setDeviceCapabilityPolicy(SMS, CapabilityPolicy(mode = READ_ONLY))
+        val environment = app.platformSettingsEnvironment().copy(devicePush = null)
+        var completed = 0
+        val runtime = LocalSettingsRuntime(ReplyNotificationSettings(app), {}, {}, {}, refreshCapabilities = { completed++ })
+        compose.setContent {
+            MaterialTheme { BuiltInCapabilitySettingsScreen(SMS, environment, runtime, SettingsPresentation.SCREEN, {}) }
         }
+        val read = compose.onNodeWithTag("capability-mode:sms:READ_ONLY")
+        val revert = checkNotNull(read.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.onNodeWithTag("capability-mode:sms:AUTOMATIC").performClick()
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitUntil("第一笔已写入", 5_000) { completed == 1 }
+            assertEquals(AUTOMATIC, app.pluginHost.deviceCapabilityPolicy(SMS).mode)
+            compose.runOnIdle { assertTrue(revert()) }
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+        compose.waitUntil("已撤回自动授权", 5_000) { completed == 2 }
+        read.assertIsSelected()
+        assertEquals(READ_ONLY, app.pluginHost.deviceCapabilityPolicy(SMS).mode)
     }
 
     @Test fun `同帧关闭短信并调整模式后立即返回也不得重新开启能力`() {
