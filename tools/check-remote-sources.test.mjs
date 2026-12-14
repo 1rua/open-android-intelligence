@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { cp, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
-import { verifyEntries, verifyMediaSources, verifyRemoteSources, verifyHarnessConsumerSources, verifyInteropReleaseSources } from './remote-source-integrity.ts';
+import { verifyProtocolVectors, verifyAndroidLicenses, verifyEntries, verifyMediaSources, verifyRemoteSources, verifyHarnessConsumerSources, verifyInteropReleaseSources } from './remote-source-integrity.ts';
 
 const bytes = Buffer.from('固定上游原文\n');
 const sha256 = createHash('sha256').update(bytes).digest('hex');
@@ -80,10 +80,53 @@ test('官方桌面消费者拒绝包版本或npm发行完整性篡改', async ()
   await assert.rejects(verifyHarnessConsumerSources(base), /来源身份不匹配/u);
 });
 
-test('Remote实际0.6.5发布差异拒绝漏登或未登记文件', async () => {
+test('Remote 0.6.11 原生传输拒绝混入其他版本或未登记文件', async () => {
   const base = await mkdtemp(resolve(tmpdir(), 'oai-release-consumer-integrity-'));
   await cp(new URL('./remote-interop/release-fixtures/', import.meta.url), base, { recursive: true });
-  assert.equal(await verifyInteropReleaseSources(base), 8);
+  const path = resolve(base, 'source.json');
+  const source = JSON.parse(await readFile(path, 'utf8'));
+  assert.equal(await verifyInteropReleaseSources(base), 18);
+  for (const changed of [
+    { ...source, release: 'v0.6.5' },
+    // 旧主线曾与正式包原文一致，仍须阻止回退或混用两个提交的身份。
+    { ...source, checkedMain: '980e126f935d21ec1b5c456c24bbe0c40ddbd5a6' },
+    { ...source, checkedMain: source.commit },
+    { ...source, commit: source.checkedMain },
+    { ...source, checkedMain: '0'.repeat(40) },
+    { ...source, npmIntegrity: 'sha512-invalid' },
+    { ...source, files: source.files.slice(1) },
+  ]) {
+    await writeFile(path, JSON.stringify(changed));
+    await assert.rejects(verifyInteropReleaseSources(base));
+  }
+  await writeFile(path, JSON.stringify(source));
   await writeFile(resolve(base, 'unregistered.ts'), '// 未登记\n');
   await assert.rejects(verifyInteropReleaseSources(base), /清单不完整/u);
+});
+
+test('向量来源拒绝替换整个摘要表、缺失或额外原文', async () => {
+  const base = await mkdtemp(resolve(tmpdir(), 'oai-protocol-integrity-'));
+  await cp(resolve('apps/android/gateway-client/src/test/resources/dsh-remote'), base, { recursive: true });
+  const path = resolve(base, 'SHA256SUMS');
+  const sums = await readFile(path, 'utf8');
+  assert.equal(await verifyProtocolVectors(base), 26);
+  await writeFile(path, sums.slice(sums.indexOf('\n') + 1));
+  await assert.rejects(verifyProtocolVectors(base), /向量清单/u);
+  await writeFile(path, sums);
+  await writeFile(resolve(base, 'fixtures/extra.json'), '{}');
+  await assert.rejects(verifyProtocolVectors(base), /清单不完整/u);
+});
+
+test('Android 分发的 Remote 许可不能错用其他提交或仓库', async () => {
+  const base = await mkdtemp(resolve(tmpdir(), 'oai-license-integrity-'));
+  await cp(resolve('apps/android/gateway-client/src/main/assets/licenses/remote'), base, { recursive: true });
+  assert.equal(await verifyAndroidLicenses(base), 7);
+  const path = resolve(base, 'sources.json');
+  const sources = JSON.parse(await readFile(path, 'utf8'));
+  const license = sources.licenseAssets.find(item => item.asset === 'dsh-remote-MIT.txt');
+  for (const changed of [{ commit: '0'.repeat(40) }, { repository: 'other/repo' }, { sourcePath: 'COPYING' }]) {
+    const licenseAssets = sources.licenseAssets.map(item => item === license ? { ...license, ...changed } : item);
+    await writeFile(path, JSON.stringify({ licenseAssets }));
+    await assert.rejects(verifyAndroidLicenses(base), /Remote 许可身份/u);
+  }
 });

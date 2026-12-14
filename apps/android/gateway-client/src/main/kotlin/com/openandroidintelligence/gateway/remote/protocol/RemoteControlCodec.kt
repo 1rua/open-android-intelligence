@@ -3,6 +3,7 @@ package com.openandroidintelligence.gateway.remote.protocol
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.net.URI
+import java.net.URISyntaxException
 import kotlin.math.floor
 
 /** 帧本身不在 toString 中打印 payload，避免 hello 的 bearer 泄露到诊断输出。 */
@@ -73,7 +74,35 @@ object RemoteControlCodec {
         return RemoteControlFrame(text(envelope, "id"), type, number(envelope, "timestamp"), parsed)
     }
 
-    private fun parsePayload(type: String, value: JsonValue): JsonValue.JObject = schema(value) {
+    private fun parsePayload(type: String, value: JsonValue): JsonValue.JObject =
+        schema(value, strict = type == "host.attention.signal") {
+            when (type) {
+                "hello", "hello.ack" -> hello(type)
+                "connect.request", "connect.incoming", "connect.accepted", "connect.rejected" -> connection(type)
+                "secure.handshake", "relay", "signal.offer", "signal.answer", "signal.ice", "transport.selected" -> transport(type)
+                "host.attention.signal" -> required("digest", ::attentionDigest)
+                else -> maintenance(type)
+            }
+        }
+
+    // 控制面只允许上游规定的计数和不透明令牌，拒绝标题、正文、会话标识等额外字段。
+    private fun attentionDigest(value: JsonValue): JsonValue.JObject = schema(value, strict = true) {
+        required("revision", integer(0))
+        required("pendingApprovals", integer(0, 99))
+        required("pendingQuestions", integer(0, 99))
+        required("runningSessions", integer(0, 99))
+        required("completedUnread", integer(0, 99))
+        required("urgentKind", nullable(oneOf("approval_needed", "question_needed", "turn_completed", "turn_failed", "clear")))
+        required("urgency", oneOf("critical", "normal", "silent"))
+        optional("attentionToken") { token ->
+            val raw = (token as? JsonValue.JString)?.value ?: invalid()
+            if (!ATTENTION_TOKEN.matches(raw)) invalid()
+            token
+        }
+        required("updatedAt", integer(0))
+    }
+
+    private fun ObjectSchema.hello(type: String) {
         when (type) {
             "hello" -> {
                 optional("recoveryTickets", array(string(1, 4096), 0, 64))
@@ -96,6 +125,11 @@ object RemoteControlCodec {
                 optional("webrtcEnabled", boolean())
                 optional("webrtcFallbackTimeoutMs", integer(1))
             }
+        }
+    }
+
+    private fun ObjectSchema.connection(type: String) {
+        when (type) {
             "connect.request" -> {
                 required("hostDeviceId", string())
                 required("preferredTransports", transports())
@@ -105,14 +139,22 @@ object RemoteControlCodec {
                 optional("recoveryTicket", string(1, 4096))
                 required("connectionId", string())
                 if (type == "connect.incoming") {
+                    optional("memberUploadExpiresAt", integer(1))
                     required("clientDeviceId", string())
                     required("clientIdentityKey", identityKey())
                     required("authorization", oneOf("account"))
                     required("preferredTransports", transports())
+                } else {
+                    optional("parallelConnections", boolean())
+                    optional("webrtcFallbackTimeoutMs", integer(1, Int.MAX_VALUE.toLong()))
                 }
                 optional("relayEndpoint") {
                     string()(it).also { v ->
-                        val uri = try { URI((v as JsonValue.JString).value) } catch (_: Exception) { invalid() }
+                        val uri = try { URI((v as JsonValue.JString).value) } catch (failure: URISyntaxException) {
+                            // 原异常包含完整中继地址，诊断只保留语法出错的位置。
+                            val diagnostic = URISyntaxException("", "RELAY_ENDPOINT_INVALID", failure.index)
+                            throw RemoteProtocolException("INVALID_MESSAGE").apply { initCause(diagnostic) }
+                        }
                         if (!uri.isAbsolute) invalid()
                     }
                 }
@@ -125,6 +167,11 @@ object RemoteControlCodec {
                 optional("code", string(0))
                 optional("message", string(0))
             }
+        }
+    }
+
+    private fun ObjectSchema.transport(type: String) {
+        when (type) {
             "secure.handshake" -> {
                 connectionTarget()
                 required("step") { v -> integer(1, 2)(v) }
@@ -156,6 +203,11 @@ object RemoteControlCodec {
                 required("transport", oneOf("lan", "p2p", "turn", "relay"))
                 optional("turnNode", string(1, 253))
             }
+        }
+    }
+
+    private fun ObjectSchema.maintenance(type: String) {
+        when (type) {
             "connection.lease.request", "connection.lease.ack" -> {
                 required("connectionId", string(1, 128))
                 required("requestId", string(1, 128))
@@ -186,9 +238,10 @@ object RemoteControlCodec {
         if (bytes > minOf(protocolMaximum, configured)) invalid("FRAME_TOO_LARGE")
     }
 
+    private val ATTENTION_TOKEN = Regex("[a-f0-9]{32}")
     private val controlTypes = setOf("hello", "hello.ack", "connect.request", "connect.incoming", "connect.accepted",
         "connect.rejected", "secure.handshake", "relay", "signal.offer", "signal.answer", "signal.ice", "transport.selected",
-        "connection.lease.request", "connection.lease.ack", "connection.lease.close", "ping", "pong", "error")
+        "connection.lease.request", "connection.lease.ack", "connection.lease.close", "host.attention.signal", "ping", "pong", "error")
 }
 
 internal typealias ValueRule = (JsonValue) -> JsonValue

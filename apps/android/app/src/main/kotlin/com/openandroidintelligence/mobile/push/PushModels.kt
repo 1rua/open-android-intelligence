@@ -4,6 +4,7 @@ import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.kernel.SmsScopeMatcher
 import com.openandroidintelligence.kernel.SmsScopeMode
+import java.util.UUID
 
 /** 投递端点由完整的 Remote 会话身份确定。 */
 data class PushEndpoint(val remoteTarget: RemotePushTarget)
@@ -83,7 +84,7 @@ data class PushConfiguration(
     val maxQueueBytes: Int = 4 * 1_024 * 1_024,
 ) {
     init {
-        require(retentionHours in 1..168) { "PUSH_RETENTION_INVALID" }
+        require(retentionHours in 1..MAX_PUSH_RETENTION_HOURS) { "PUSH_RETENTION_INVALID" }
         require(maxEvents in 1..4_096) { "PUSH_CAPACITY_INVALID" }
         require(maxQueueBytes in 4_096..8 * 1_024 * 1_024) { "PUSH_BYTE_CAPACITY_INVALID" }
     }
@@ -165,34 +166,25 @@ data class PushEvent(
     val payloadJson: String,
 )
 
-data class PushDelivery(val event: PushEvent, val endpoint: PushEndpoint)
+data class PushDelivery(val event: PushEvent, val endpoint: PushEndpoint, val requestId: String)
 
-/** Exact cleanup batch: stable endpoint plus event IDs, never a route-wide revocation. */
-data class PushRevocation(val endpoint: PushEndpoint, val eventIds: Set<String>) {
-    init {
-        require(eventIds.isNotEmpty() && eventIds.size <= MAX_PUSH_REVOCATION_BATCH) { "PUSH_REVOCATION_BATCH_INVALID" }
-        require(eventIds.all { it.isNotBlank() && it.toByteArray().size <= 128 }) { "PUSH_REVOCATION_EVENT_INVALID" }
-    }
-    internal fun frozen() = copy(eventIds = eventIds.toSet())
-}
-
-enum class PushReceiptState { ACCEPTED, CONSUMED, RETRY }
-
-data class PushReceipt(
-    val endpoint: PushEndpoint,
-    val eventId: String,
-    val deliveryId: String,
-    val state: PushReceiptState,
+/** 最终提交前将本次请求标记为结果未知，只有确证未提交才恢复待发。 */
+internal data class PushDispatch(
+    val requestId: String = "push_" + UUID.randomUUID().toString().replace("-", ""),
+    val outcomeUnknown: Boolean = false,
 )
+
+enum class PushOutcome { DELIVERED, NOT_SENT, OUTCOME_UNKNOWN, TOO_LARGE, REJECTED }
+
+data class PushFailure(val eventId: String, val reason: PushOutcome)
 
 /** 目标暂不可用时保留本机配置和队列。 */
 enum class EndpointVerification { VALID, UNAVAILABLE }
 
-/** 按当前授权通知原会话或核对原回执。只有收件方 ACK 表示已消费。 */
+/** 每条出站请求（含正文分片）前复核 stillAuthorized，仅在最终提交前执行 beginDispatch。 */
 interface PushTransport {
     suspend fun verifyEndpoint(endpoint: PushEndpoint): EndpointVerification
-    suspend fun send(delivery: PushDelivery, stillAuthorized: () -> Boolean): PushReceipt
-    suspend fun poll(delivery: PushDelivery, deliveryId: String, stillAuthorized: () -> Boolean): PushReceipt
+    suspend fun send(delivery: PushDelivery, stillAuthorized: () -> Boolean, beginDispatch: () -> Unit): PushOutcome
 }
 
 /** 反映本机访问决定。决策可变的来源同时报告安装策略的变更版本。 */
@@ -229,13 +221,13 @@ data class PushSnapshot(
     val expiredEvents: Long,
     val revokedDeliveries: Long,
     val capacityRejections: Long,
-    val pendingRevocations: Int = 0,
+    val unknownDeliveries: Int,
+    val lastFailureByTarget: Map<String, PushFailure>,
 )
 
 data class PushDeliveryResult(
     val attempted: Int,
-    val accepted: Int,
-    val acknowledged: Int,
+    val delivered: Int,
     val pending: Int,
     val failures: Int,
     val paused: Boolean,
@@ -244,18 +236,15 @@ data class PushDeliveryResult(
 internal const val MAX_SMS_PUSH_FILTER_ENTRIES = 256
 internal const val MAX_SMS_PUSH_FILTER_ENTRY_LENGTH = 256
 internal const val MAX_PUSH_ENDPOINTS = 32
-internal const val MAX_PUSH_RECIPIENTS = MAX_PUSH_ENDPOINTS * 2
 internal const val MAX_PUSH_SEEN_EVENTS = 16_384
-internal const val MAX_PUSH_EVENT_BYTES = 64 * 1_024
+internal const val MAX_PUSH_EVENT_BYTES = 8 * 1_024 * 1_024
+internal const val MAX_PUSH_RETENTION_HOURS = 168
 internal const val PUSH_HOUR_MS = 3_600_000L
-internal const val MAX_PUSH_REVOCATION_BATCH = 128
-internal const val MAX_PUSH_REVOCATION_ROUTES = 4_096
-internal const val MAX_PUSH_REVOCATION_IDS = 131_072
 internal const val MAX_PUSH_STATE_BYTES = 12 * 1_024 * 1_024
 
 internal data class QueuedPushEvent(
     val event: PushEvent,
-    val targets: Map<PushEndpoint, String?>,
+    val targets: Map<PushEndpoint, PushDispatch>,
     val retentionDeadlineEpochMs: Long = event.expiresAtEpochMs,
     // Only matched configured keywords, never an undisclosed SMS body.
     val smsMatchedKeywords: Set<String> = emptySet(),
@@ -266,19 +255,13 @@ internal data class PushStoredState(
     val observedAtEpochMs: Long = 0,
     val configuration: PushConfiguration = PushConfiguration(),
     val events: List<QueuedPushEvent> = emptyList(),
-    // ACK/revocation tombstones contain only a hash and deadline, no SMS/notification content.
+    // 已处理事件只保留去重散列和期限。
     val seen: Map<String, Long> = emptyMap(),
     val expiredEvents: Long = 0,
     val revokedDeliveries: Long = 0,
     val capacityRejections: Long = 0,
     val smsCursor: PushSmsCursor? = null,
-    // Retried independently of login, enabled capabilities, and the sensitive-content queue.
-    val revocations: Map<PushEndpoint, Set<String>> = emptyMap(),
-    val remoteReceipts: Map<String, RemotePushReceiptRecord> = emptyMap(),
-    val remoteRecipients: Map<PushEndpoint,RemotePushRecipientBinding> = emptyMap(),
+    // 每个已配置目标仅保留最近一次明确失败，不保留已出队的敏感正文。
+    val lastFailureByTarget: Map<String, PushFailure> = emptyMap(),
     val authorizationGeneration: Long = 0,
 )
-
-internal fun PushReceipt.matches(delivery: PushDelivery, pendingId: String?): Boolean =
-    endpoint == delivery.endpoint && eventId == delivery.event.eventId && deliveryId.isNotBlank() &&
-        deliveryId.toByteArray().size <= 512 && (pendingId == null || deliveryId == pendingId)

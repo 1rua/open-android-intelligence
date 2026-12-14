@@ -62,8 +62,7 @@ function bridgeFailure(res, status, error) {
   writeJson(res, status, { ok: false, error: { code, message: '手机工具调用失败，请核对授权与原请求状态。', ...(typeof error?.taskSessionId === 'string' ? { taskSessionId: error.taskSessionId } : {}) } });
 }
 
-function validateRouteOrigin(webServer, connection, bearer) {
-  if (typeof connection.requestRejection !== 'function') throw new Error('DSH_LOCAL_REQUEST_VALIDATOR_REQUIRED');
+function validateRouteOrigin(webServer, bearer) {
   validateWebServer(webServer);
   if (!validBearer(bearer)) throw new Error('BRIDGE_BEARER_INVALID');
   const origin = webServer.getOrigin();
@@ -187,11 +186,17 @@ function routeHandler({ bridge, allowedHosts, token, state }) {
 
 /** 将本机手机桥注册到 DSH 提供的 WebServer。 */
 export function registerPhoneMcpRoute({ webServer, connection, bridge, bearer = randomBytes(32).toString('base64url') }) {
-  const { origin, allowedHosts } = validateRouteOrigin(webServer, connection, bearer);
+  // 新旧版 Connection 都缺少准入接口时，拒绝注册桥路由。
+  if (typeof connection?.admit !== 'function' && typeof connection?.requestRejection !== 'function') {
+    throw new Error('DSH_LOCAL_REQUEST_VALIDATOR_REQUIRED');
+  }
+  const { origin, allowedHosts } = validateRouteOrigin(webServer, bearer);
   const token = Buffer.from(bearer, 'utf8');
   const state = { closed: false, revoked: false };
   const dispose = webServer.register({
-    kind: 'prefix', path: BRIDGE_PREFIX, handler: routeHandler({ bridge, allowedHosts, token, state }),
+    // DSH 仍检查请求来源。仅此前缀由桥验证本机令牌，无需 DSH 登录 Cookie。
+    kind: 'prefix', path: BRIDGE_PREFIX, auth: 'anonymous',
+    handler: routeHandler({ bridge, allowedHosts, token, state }),
   });
   let disposed = false;
   async function shutdown(reason) {

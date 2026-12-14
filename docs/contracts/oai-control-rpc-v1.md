@@ -1,11 +1,11 @@
 ---
 status: accepted
 date: 2026-11-13
-updated: 2026-12-04
+updated: 2026-12-14
 implementation_status: in_progress
 acceptance_status: pending
 issue: 185
-upstream_commit: ea1c0925f8be825a5f5afac32ad2d0b2c699f7f7
+upstream_commit: fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc
 ---
 
 # OAI 手机控制 RPC v1
@@ -90,31 +90,16 @@ ui.tap --request-id f4b76bb2-d134-419f-a948-65059486660b {"snapshotId":"snapshot
 | `plugin.invoke` | `pluginId`、版本化 `capabilityId`、`method`、`params`；按已验证 `.alp` 声明与内核端口执行 | 以下数据工具及通用已授权插件调用 |
 | `request.status` | `targetRequestId`、`targetTaskSessionId`；经当前 control-bus 查询该可信拥有者的原最小回执，不恢复旧任务 | `android_request_status` |
 | `request.cancel` | `targetRequestId`；仅取消同一任务内该可信拥有者的指定请求，返回原请求的真实状态 | `android_cancel_request` |
-| `push.read_delivery` | `deliveryId`、`eventId`、`payloadDigest`；首次本机确认绑定实际收件主体与精确目标，读取不等于消费 | `android_read_delivery` |
-| `push.ack_delivery` | 相同三个引用；仅已读取的同一可信主体确认，原子清理该端点正文 | `android_ack_delivery` |
 
-主动推送精确寻址当前账号中已选的 Host、Agent、工作区与会话，工作台当前选择保持原样。设置保存稳定身份，按用户展开动作读目录。每类推送内每个 Agent 绑定一个目标会话。见[目标选择规格](../specs/2026-12-04-device-capability-authorization-ui-and-sms-send.md#推送目标)。
+主动推送精确寻址当前账号中已选的 Host、Agent、工作区与会话，工作台当前选择保持原样。设置保存稳定身份，按用户展开动作读目录。每类推送内每个 Agent 选择一个目标会话。见[目标选择规格](../specs/2026-12-04-device-capability-authorization-ui-and-sms-send.md#推送目标)。
 
-主动推送的普通 `session/prompt` 只携带非秘密事件引用，不携带 bearer、正文或可转授凭证。
-引用和摘要是定位/完整性信息，本身不授权；接口拒绝 token、自报账号、收件人及目标身份字段。
-首次 `push.read_delivery` 经手机既有 `TYPE_ACCESSIBILITY_OVERLAY` 展示认证通道的实际来访
-Client ID/公钥指纹，以及手机已保存的目标 Host/pin、backend、workspaceId 和 sessionId。
-用户本机明确授权“此设备读取这个目标的推送”后，原子加密保存完整目标到该主体的绑定。
-此确认建立授权关系，不声称证明来访 Client 来自目标 Host 或目标会话；同账号、手机自己的
-Client 身份、公开引用及首次来访均不产生授权。已有绑定不能由另一主体抢占或静默替换。
+通知和短信分别受本机推送开关、范围、系统权限、账号身份、目标 Host 公钥和当前连接约束。手机在认证的 Remote 通道上向已选的原会话提交一条完整的中文消息。Harness 和 ACP 使用 `session/prompt`，Codex 使用 `turn/start`。每条消息只有一个文本块。通知包含「【通知】」、来源、可选标题、当地时间和数字时区偏移、完整正文。短信包含「【短信】」、发件人、当地时间和数字时区偏移、完整正文。保留原始正文中的空格和换行。超出上游或本机允许的大小时，按目标明确记录失败，不能截断或拆成多条消息重发。
 
-后续同目标按现有独立推送开关、范围、白名单和系统权限自动取件；授权前后和正文/历史/流出队
-都复核账号代次、Host/pin、当前认证连接、本机配置授权代次与急停。推送配置、账号或身份变化
-以及急停使旧许可失效；正常手动切换当前聊天不撤销已选目标，也不把旧队列改投新会话。
-ACK 必须来自已实际读取原事件的同一主体，精确匹配事件与摘要；ACK 与正文清理同一加密提交，
-重复 ACK 只返回原元数据。prompt 受理、turn 结束和模型回复均不是消费确认；未知结果不自动重发通知。
+大消息可在传输层分片。上传分片仅传送数据，尚未向会话提交消息。手机在发送每个含正文的分片前都须复核授权、目标身份和当前连接。仅在发出最终提交请求（直发的 `*.call` 或分片传输的 `*.transfer.commit`）前，手机才将该目标的结果持久标记为未知，并在写帧前再次复核。只有明确证明尚未提交时才可继续尝试。结果未知不自动重发。
 
+明确投递成功后清理该目标的待发记录，明确拒绝或超限记录该目标的失败。Harness 以 `accepted: true` 为投递结果，Codex 以返回非空轮次 ID 为投递结果，ACP 则等待匹配请求与轮次的 `end_turn`。其他结果按实际返回值记录。上述结果不证明 Agent 已理解或处理消息。目标离线时保留有效队列与已选目标，不将旧事件改投到新的聊天。改变配置或撤权按当前策略清理受影响待发数据。
 
-本机收件绑定采用两阶段持久提交：候选`pending`不授信，保存候选后复核原认证连接和本机授权代次；
-随后与本机撤销/配置/账号变更同锁串行的`active`加密提交，是批准生效点。候选后崩溃、写失败或
-复核失败，重启仍拒绝取件并允许重新本机确认，不依赖后续回滚写入恢复安全。成功提交的许可可在
-正常重启后保留；提交后的外部断连由每次访问的当前连接检查拒绝，不宣称与网络断连跨系统原子。
-短信与通知分别允许32个目标，持久收件绑定按合法并集最多64个读取和写入，不缩小用户配置。
+加密状态使用安装级 `device-push-v2` 文件及对应密钥别名。该文件内的载荷从格式 7 升级为格式 8 时，在完整校验旧结构后保留配置、短信游标和去重期限，旧积压和旧收件授权不恢复、不投递。`device-push-v1` 不迁移。损坏、未知版本或写入冲突时停止出站，不以替换密钥或空数据绕过。
 
 滚动、拖动、启动应用和时长参数来自现有
 [屏幕端口](../../apps/android/control-ports/src/main/kotlin/com/openandroidintelligence/control/ScreenContracts.kt)，
@@ -339,12 +324,14 @@ Bridge 是安装在电脑 DSH 进程内的 OAI 适配插件。Stdio MCP 由各 A
 复用 DSH 既有 WebServer 注册 loopback 专用 `/oai-android-mcp/v1` 命名空间，并明确区分两类本地路由的鉴权归属：
 
 - **OAI 专用回环路由（`/oai-android-mcp/v1/*`）**：面向本机 Stdio MCP 客户端，由 OAI 桥自身在 `WebServer`
-  上执行严格回环准入校验，**不再复用**要求 DSH Cookie / API Peer 身份的 `Connection.requestRejection`。
+  上执行严格回环准入校验，不要求 DSH Cookie 或 API Peer。DSH `0.3.0-rc.1` 仅在该前缀声明
+  `auth: 'anonymous'`，由 Connection 先检查请求来源，再由桥验证专属 bearer。DSH 登录身份不能替代桥令牌。
   准入规则固定包含：仅限 `http:` 回环地址与有效端口（含默认端口 `80`，拒绝 `:0` 与非法端口）、精确 `Host` 校验、
   拒绝 `Origin` 与 `Sec-Fetch-Site` 浏览器跨站头、精确原始路径匹配（拒绝多余斜杠、查询串与片段以防路径走私），
   以及常数时间校验当前 Bridge 专属的运行期随机 bearer。
-- **DSH 通用路由（非 `/oai-android-mcp/v1/*`）**：继续完全由 DSH 既有 `Connection.requestRejection`
-  （Cookie / API Peer 本地请求校验）保护；OAI 桥绝不修改、放宽或绕过 DSH 通用路由的本地鉴权。
+- **DSH 通用路由（非 `/oai-android-mcp/v1/*`）**：保留各路由原有鉴权策略。DSH `0.3.0-rc.1` 的
+  WebServer 默认要求登录，由 Connection 经 `webserver/authorize` 校验来源和身份，旧版沿用
+  `Connection.requestRejection`。桥令牌不授予任何 DSH 身份，桥不得修改或放宽 DSH 通用路由的本地鉴权。
 
 Bridge 专属 bearer 通过 `0700` 目录、`0600` 权限的用户私有配置交给 Stdio 客户端，不进入 URL、浏览器、Prompt 或日志。
 签发桥凭据时即绑定当前登录身份代次、Remote Server origin 与活动账号；退出登录、切换 Server 或卸载插件时旧凭据立即永久失效，
@@ -406,7 +393,7 @@ MCP 首次 `android_get_ui_tree` 或截图调用可以真实创建任务，并�
   账本失败、取消竞态均不重复副作用；unknown 查询不被当作“尚未执行”。
 - 屏幕和短信的只读、手动、自动分别走真实授权路径。核对系统权限撤销、锁屏、授权代次变化和本机确认胶囊的远端操作隔离。
 - 短信显式有效 SIM、指定卡失效（默认卡可用）、缺省使用有效默认卡、默认卡缺失或派发前切换，均检查实际系统调用次数和原任务回执。
-- 主动推送只抵达已选的可信会话。首次取件、同主体精确 ACK、重复 ACK、离线保留和未知投递结果按原目标核验。
+- 主动推送按原目标核验完整消息、离线保留、逐目标超限失败和结果未知不自动重发。各后端的返回值与真实设备接收应分开验收。
 - 控制胶囊不抢焦点、不进入树/截图；无法排除的捕获显式失败。Kill Switch 可阻止后续
   注入，原生与 Shizuku 共用门禁；原生运行、前后台和锁屏真机分别验收。
 - 快照跨任务、布局变化、旋转、缩放和 SoM 编号重用均拒绝旧引用；400ms 静默、3000ms

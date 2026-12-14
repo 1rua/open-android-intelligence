@@ -1,6 +1,8 @@
 package com.openandroidintelligence.notifications
 
 import android.app.Notification
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.os.UserHandle
 import android.service.notification.StatusBarNotification
 import com.openandroidintelligence.core.model.AuthorizationDecision
@@ -22,11 +24,33 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class NotificationListenerPushFailureTest {
+    @Test
+    fun 主动推送读取来源应用名并保留展开后的多行正文() {
+        val received = mutableListOf<RawNotification>()
+        withListener({ received += it }) { listener, _ ->
+            val source = "com.example.mail"
+            shadowOf(listener.packageManager).installPackage(PackageInfo().apply {
+                packageName = source
+                applicationInfo = ApplicationInfo().apply {
+                    packageName = source
+                    nonLocalizedLabel = "测试邮件"
+                }
+            })
+            val event = notification(1)
+            event.notification.extras.putCharSequence(Notification.EXTRA_TEXT, "摘要")
+            event.notification.extras.putCharSequence(Notification.EXTRA_BIG_TEXT, " 首行\n尾行 ")
+            listener.onNotificationPosted(event)
+            assertEquals("测试邮件", received.single().appLabel)
+            assertEquals(" 首行\n尾行 ", received.single().body)
+        }
+    }
+
     @Test
     fun 推送写盘失败被记录且系统回调仍处理独立的被动读取() {
         val disk = InMemoryOutboxPersistence()

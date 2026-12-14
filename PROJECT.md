@@ -6,7 +6,7 @@ Open Android Intelligence（OAI）将 Android 手机与电脑或服务器上的�
 
 ## 1. DSH Remote 三端架构
 
-当前仓库采用 **DSH Remote** 架构（规格见 [DSH Remote 架构重构规格](docs/specs/2026-11-13-dsh-remote-architecture-refactor.md)，上游固定参考 `liguobao/ds-harness-remote@ea1c0925f8be825a5f5afac32ad2d0b2c699f7f7`），核心由三端协作组成：
+当前仓库采用 **DSH Remote** 架构（规格见 [DSH Remote 架构重构规格](docs/specs/2026-11-13-dsh-remote-architecture-refactor.md)，上游固定参考 `liguobao/ds-harness-remote@fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc`（发布版 `0.6.11`，核对的 main 为 `266583c2c0d40cf26b303ad27ff0345630802d70`）），核心由三端协作组成：
 
 ```text
 +-------------------------------------------------------------------+

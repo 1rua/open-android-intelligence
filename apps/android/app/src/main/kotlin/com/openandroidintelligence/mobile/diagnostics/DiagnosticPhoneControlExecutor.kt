@@ -64,6 +64,5 @@ private fun ControlOperation.logCode(): RuntimeLogCode = when (this) {
     ControlOperation.CaptureSom -> RuntimeLogCode.SCREEN_CAPTURE
     is ControlOperation.Screen -> RuntimeLogCode.SCREEN_CONTROL
     is ControlOperation.PluginInvoke -> RuntimeLogCode.PLUGIN_INVOKE
-    is ControlOperation.Delivery -> RuntimeLogCode.PUSH_DELIVERY
     else -> RuntimeLogCode.UNKNOWN
 }

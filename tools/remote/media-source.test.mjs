@@ -10,9 +10,12 @@ import { createTsVmLoader, loadVerifiedFixtures } from './shared-vm-loader.mjs';
 // 复用 MCP 集成已锁定的 zod 依赖，不在探针中维护第二份依赖版本。
 const integrationRequire = createRequire(new URL('../../integrations/oai-android-mcp/package.json', import.meta.url));
 
+import { upstreamModules } from '../remote-interop/upstream-modules.mjs';
+const upstream = await upstreamModules();
+const protocol = await upstream.load('packages/protocol/src/index.ts');
 const fixtureRoot = new URL('./fixtures/media-upstream/', import.meta.url);
 const { sources } = await loadVerifiedFixtures(fixtureRoot, {
-  expectedCommit: 'ea1c0925f8be825a5f5afac32ad2d0b2c699f7f7',
+  expectedCommit: 'fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc',
   pathKey: 'path',
   verifyGitBlob: true,
 });
@@ -32,11 +35,11 @@ function originalModules() {
     ['packages/plugin/src/terminal-policy.ts', { TerminalPolicy: class {} }],
     ['packages/client-core/src/remote-gateway.ts', { RemoteGatewayError: GatewayError, RemoteTypertGateway: Gateway, createRemoteId: () => 'probe-request' }],
     ['packages/client-core/src/harness-questions.ts', { HarnessQuestions: class {} }],
-    ['@dsh-remote/protocol', { AGENT_ACP_TRANSFER_CHUNK_BYTES: 512 * 1024, MAX_AGENT_ACP_TRANSFER_BYTES: 288 * 1024 * 1024, REMOTE_COMPACTION_CAPABILITY: 'session.compact.v1' }],
+    ['@ds-harness-remote/protocol', protocol],
   ]);
   const virtualModules = {
     zod: () => import(pathToFileURL(integrationRequire.resolve('zod')).href),
-    '@dsh-remote/client-core': async ({ load }) => {
+    '@ds-harness-remote/client-core': async ({ load }) => {
       const acp = await load('packages/client-core/src/acp-client.ts');
       return { AgentAcpClient: acp.AgentAcpClient, RemoteTypertGateway: Gateway };
     },
@@ -106,7 +109,7 @@ test('原始ACP客户端工具链通过dsh/toolCall绑定backend及公开Session
   const { WorkspaceBridge } = await original.load('packages/plugin/src/workspace-bridge.ts');
   const { AcpWorkspaceTools } = await original.load('packages/plugin/src/acp/workspace-tools.ts');
   const { AgentAcpClient } = await original.load('packages/client-core/src/acp-client.ts');
-  const { AcpSessionTools } = await original.load('apps/android/src/services/session-tools.ts');
+  const { AcpSessionTools } = await original.load('packages/app-core/src/services/session-tools.ts');
   const fixture = await workspaceFiles();
   for (const backend of ['hermes', 'antigravity']) {
     const prefix = backend === 'antigravity' ? 'acp' : backend;
@@ -126,15 +129,17 @@ test('原始ACP客户端工具链通过dsh/toolCall绑定backend及公开Session
       return host.call(params.sessionId, params.backend, params.endpoint, params.args);
     } });
     const tools = new AcpSessionTools(client, backend);
-    const stat = await tools.statFile(`${prefix}:session-one`, 'report.bin');
+    // 应用入口传后端前缀，原工具把 Antigravity 的文件作用域转换为 acp。
+    const sessionId = `${backend}:session-one`;
+    const stat = await tools.statFile(sessionId, 'report.bin');
     identity(stat, fixture.root, fixture.bytes);
-    const chunk = await tools.readBytes(`${prefix}:session-one`, 'report.bin', 0, 262144);
+    const chunk = await tools.readBytes(sessionId, 'report.bin', 0, 262144);
     identity(chunk, fixture.root, fixture.bytes);
     assert.equal(chunk.offset, 0); assert.equal(chunk.eof, false);
     assert.deepEqual(Buffer.from(chunk.data, 'base64'), fixture.bytes.subarray(0, 262144));
     assert.equal(requests.length, 2);
     await assert.rejects(host.call('session-one', backend, 'workspaceFiles/stat', { workspaceFileScopeId: `${prefix}:other`, path: 'report.bin' }), error => error.code === 'PERMISSION_DENIED');
-    await assert.rejects(tools.statFile(`${prefix}:session-one`, 'escape.bin'), error => error.code === 'ACP_WORKSPACE_PATH_DENIED');
+    await assert.rejects(tools.statFile(sessionId, 'escape.bin'), error => error.code === 'ACP_WORKSPACE_PATH_DENIED');
     await host.close();
   }
 });

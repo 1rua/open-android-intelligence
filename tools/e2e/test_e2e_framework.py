@@ -671,7 +671,7 @@ const tokens = await post('/api/v1/devices/register', {
     role: 'client',
     platform: 'android',
     identityKey: clientKeys.publicKey,
-    clientVersion: '0.6.5+oai.android',
+    clientVersion: '0.6.11',
   },
 }, login.token);
 
@@ -710,7 +710,7 @@ sendCtrl('hello', {
   accessToken: tokens.accessToken,
   protocols: [1],
   capabilities: ['transport.relay'],
-  clientVersion: '0.6.5+oai.android',
+  clientVersion: '0.6.11',
 });
 
 let frame = await nextFrame();

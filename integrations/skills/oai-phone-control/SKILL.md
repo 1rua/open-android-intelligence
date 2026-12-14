@@ -1,6 +1,6 @@
 ---
 name: oai-phone-control
-description: Read, observe, and control Android phones under the DSH Remote architecture via either native DSH tools (remote_list_hosts, remote_list_workspaces, remote_create_session, remote_send_message, remote_wait_sessions, remote_read_session, remote_download_file) or the external Stdio MCP server (oai-android-mcp / android_* tools). Use whenever an agent needs to discover an Android phone, inspect phone capabilities, dump UI trees, capture SoM screenshots, tap/swipe/scroll/input/navigate/launch apps, query SMS/notifications/call logs, send SMS, read/ack proactive push deliveries, check request receipts, or configure/troubleshoot OAI phone control under ds-harness-remote.
+description: 指导智能体通过 DSH 原生工具或外部 Stdio MCP 发现并控制 Android 手机，读取能力和任务回执，查询短信、通知与通话，执行授权操作，发送短信，以及理解主动推送直发。
 ---
 
 # OAI Phone Control (DSH Remote 架构)
@@ -25,24 +25,28 @@ description: Read, observe, and control Android phones under the DSH Remote arch
 按当前 Agent 所在运行环境选择唯一入口：
 
 1. **入口 A：原生 DSH Agent（内置 `ds-harness-remote` 工具）**
-   直接调用 `remote_list_hosts`、`remote_list_workspaces`、`remote_create_session`、`remote_send_message`、`remote_wait_sessions`、`remote_read_session`、`remote_download_file`、`remote_interrupt_session`、`remote_get_operation`。
+   无需安装手机 MCP 插件，直接调用 `remote_list_hosts`、`remote_list_workspaces`、`remote_create_session`、`remote_send_message`、`remote_wait_sessions`、`remote_read_session`、`remote_download_file`、`remote_interrupt_session`、`remote_get_operation`。
 2. **入口 B：外部 Agent（Claude Code / Codex / OpenCode / Hermes ACP 等）**
    通过电脑上 DSH 进程内桥 + `oai-android-mcp` Stdio MCP Server 调用 `android_*` 工具（如 `android_list_devices`、`android_get_ui_tree`、`android_tap` 等）。
    - 外部 Agent **不得**读取或复制 Remote 账号 token/私钥。
-   - ACP 上游 `session/new` / `session/load` 强制使用 `mcpServers: []`，外部 Agent 必须在电脑原生 MCP 配置中挂载生成的 `mcpServers["oai-android"]`。
+   - ACP 上游 `session/new` 只接受空的 `mcpServers`，`session/load` 不接受此字段，外部 Agent 必须在电脑原生 MCP 配置中挂载生成的 `mcpServers["oai-android"]`。
 
 ---
 
 ## 2. 入口 A：原生 DSH `remote_*` 操作流程
 
+- **首次读取和刷新**都要完全省略 `remote_read_session` 的 `cursor`。只有回翻旧页才传同一会话上一页实际返回的非空 `nextCursor`。误填 `beforeSeq`、`throughSeq` 均为零会得到空页，请去掉整个 `cursor` 重读原会话，切勿重发操作。
+- **创建独立任务**时完全省略 `remote_create_session` 的 `preset`，空字符串和 `null` 都无效。手机工作区无需调用 `remote_list_presets`。
+- **核对手机回执**。`accepted`、`remote_get_operation` 和会话 `idle` 都不能证明执行成功。按原会话和信封中的 `request_id` 找到回执，检查 `state`、`execution.status` 及实际结果。有 `resultArtifact` 时先下载并读取文件。
+
 ### 2.1 发现手机与确认能力
 
 1. 调用 `remote_list_hosts({})`，从在线设备中选择目标手机的 `hostId`（多台手机存在歧义时先向用户确认，禁止猜测）。
-2. 调用 `remote_list_workspaces({ "hostId": "<HOST_ID>" })`，确认存在 `backend: "harness"` 且 `workspaceId: "phone-capabilities"` 的工作区。
+2. 调用 `remote_list_workspaces({ "hostId": "<HOST_ID>" })`，确认存在 `backend: "harness"` 且 `workspaceId: "phone-capabilities"` 的工作区。发现失败时只重试只读的设备或工作区查询，勿重发已受理请求。
 3. 查询手机已启用的能力目录与原生屏幕可用性（发往 `sessionId: "control-bus"`）：
    - `operationId` 与信封内的 `request_id` 使用同一个合法 ID（正则 `^[A-Za-z0-9_-]{16,128}$`）。
    - 调用 `remote_send_message`：
-     ```json
+     ```json remote_send_message phone.capabilities
      {
        "hostId": "<HOST_ID>",
        "backend": "harness",
@@ -52,13 +56,17 @@ description: Read, observe, and control Android phones under the DSH Remote arch
        "message": "{\"request_id\":\"<REQUEST_ID>\",\"op\":\"phone.capabilities\",\"args\":{}}"
      }
      ```
+4. 按第 2.2 节第 3 步用 `remote_read_session` 读取 `control-bus`，匹配能力查询的 `request_id` 后核对 `result.inventoryComplete`、`result.inventory` 和 `result.nativeScreen.available`。
 
-### 2.2 创建任务会话并执行操作
+### 2.2 单次读屏或创建独立任务
 
-先请用户在 DSH Remote 面板连接目标手机。在创建、提交、审批和读取结果期间保持同一条连接。启用 OAI 手机桥后，DSH 原生工具也会在发送前检查 `phone-capabilities` 的连接，返回 `PHONE_TARGET_NOT_CONNECTED` 或 `PHONE_TARGET_CONNECTION_CHANGED` 时检查 `dispatched:false`。工作区发现、`control-bus` 上的能力预检和原请求状态查询可使用临时连接。已派发的请求发生真实断线时，用原请求标识回查结果。
+未启用 OAI 手机桥时，原生工具可按 `hostId` 自动连接，单次读屏无需先手动连接。启用手机桥后，连接守卫会在创建任务和提交操作前核对当前连接，此时请用户在 DSH Remote 面板选中并连接目标手机。工作区发现、`control-bus` 上的能力预检和原请求状态查询可使用临时连接。
 
-1. 多步任务先调用 `remote_create_session` 创建独立任务（`operationId` 必须与后续消息不同）：
-   ```json
+独立任务从创建、提交、审批到读取结果应保持同一条连接。遇到 `PHONE_TARGET_NOT_CONNECTED` 或 `PHONE_TARGET_CONNECTION_CHANGED` 时检查 `dispatched:false`。已派发后断线，用原请求标识回查结果。
+
+1. 只读一次屏幕可直接用 `control-bus`，跳到第 2 步。多步操作先调用 `remote_create_session` 创建独立任务，`operationId` 必须与后续消息不同。
+
+   ```json remote_create_session
    {
      "hostId": "<HOST_ID>",
      "backend": "harness",
@@ -67,26 +75,66 @@ description: Read, observe, and control Android phones under the DSH Remote arch
    }
    ```
    记录返回的 `sessionId` 作为 `taskSessionId`。
-2. 通过 `remote_send_message` 向该 `sessionId` 发送严格 JSON 信封（键仅限 `request_id`、`op`、`args`）或 CLI 简写（`<op> --request-id <request_id> <JSON args对象>`）：
-   ```json
+2. 通过 `remote_send_message` 发送以下单次读屏请求。换用新的 `<REQUEST_ID>`，保持两处一致。独立任务把 `control-bus` 换成第 1 步的 `sessionId`。信封只允许 `request_id`、`op`、`args`。
+
+   ```json remote_send_message ui.dump_tree
    {
-     "request_id": "<REQUEST_ID>",
-     "op": "ui.dump_tree",
-     "args": {}
+     "hostId": "<HOST_ID>",
+     "backend": "harness",
+     "workspaceId": "phone-capabilities",
+     "sessionId": "control-bus",
+     "operationId": "<REQUEST_ID>",
+     "message": "{\"request_id\":\"<REQUEST_ID>\",\"op\":\"ui.dump_tree\",\"args\":{}}"
    }
    ```
-   等价 CLI 简写（手机解析器不经过 shell，禁止管道/变量展开）：
+
+   `message` 也可用等价 CLI 简写，手机解析器不经过 shell，禁止管道或变量展开。
    ```text
    ui.dump_tree --request-id <REQUEST_ID> {}
    ```
-3. 等待并读取结构化结果：
-   - 调用 `remote_wait_sessions({ "targets": [{ "hostId": "<HOST_ID>", "backend": "harness", "workspaceId": "phone-capabilities", "sessionId": "<TASK_SESSION_ID>" }], "timeoutMs": 30000 })`。
-   - 调用 `remote_read_session({ "hostId": "<HOST_ID>", "backend": "harness", "workspaceId": "phone-capabilities", "sessionId": "<TASK_SESSION_ID>", "maxMessages": 20 })`，从 `assistant/message` 记录中匹配对应 `request_id` 的 JSON 结果。
-4. 若结果包含 `artifacts[]`（如 SoM 标注截图）或因正文超过 12,000 字符而返回 `resultArtifact`（`path: "artifacts/<artifactId>"`），调用 `remote_download_file` 下载到本地 `Downloads/dsh-remote-*` 目录（上限 50 MiB）。
+3. 等待并读取结构化结果。下文 `<TASK_SESSION_ID>` 始终填发送时的 `sessionId`，单次读屏填 `control-bus`。
+   - 调用 `remote_wait_sessions` 等待会话状态变化。
+
+     ```json remote_wait_sessions
+     {
+       "targets": [{ "hostId": "<HOST_ID>", "backend": "harness", "workspaceId": "phone-capabilities", "sessionId": "<TASK_SESSION_ID>" }],
+       "timeoutMs": 30000
+     }
+     ```
+
+   - 若状态为 `needs_user_input`，请用户本人在手机上处理确认。处理后用 `remote_read_session` 刷新原会话，继续按原 `request_id` 读取，无需重新提交。
+   - 调用 `remote_read_session` 读取原会话。
+
+     ```json remote_read_session
+     {
+       "hostId": "<HOST_ID>",
+       "backend": "harness",
+       "workspaceId": "phone-capabilities",
+       "sessionId": "<TASK_SESSION_ID>",
+       "maxMessages": 20
+     }
+     ```
+
+   - 从 `records` 中选择完整的 `assistant/message`。先解析记录的 `json`，再解析 `event.data.message.content` 中文本块的 `text`。回执的 `taskSessionId` 和 `request_id` 必须分别等于原会话和原信封标识，勿用传输层 `requestId`。确认 `completed` 和 `succeeded` 后仍须核对结果是否满足目标。
+4. 若回执带 `resultArtifact`，用它的 `path` 作为下方 `<ARTIFACT_PATH>`，在原会话调用 `remote_download_file`。是否需要下载以实际引用为准。截图等 `artifacts[]` 也按各自路径下载（上限 50 MiB）。
+
+   ```json remote_download_file
+   {
+     "hostId": "<HOST_ID>",
+     "backend": "harness",
+     "workspaceId": "phone-capabilities",
+     "sessionId": "<TASK_SESSION_ID>",
+     "path": "<ARTIFACT_PATH>"
+   }
+   ```
+
+   读取 `resultArtifact` 下载后返回的 `localPath` 文件，核对字节数与 `resultArtifact.bytes`、文件 SHA-256 与 `resultArtifact.version`（`sha256:<十六进制摘要>`）。解析完整 JSON 后再次核对原请求、会话与执行状态，再读 `result`。
+
+   记录的 `truncated: true` 表示工具截断了 JSON，不能据此判断结果。读树结果的 `result.truncated: true` 表示手机返回的节点不完整，下载完整文件也不会补齐节点。
 
 ### 2.3 查询持久回执与精确取消
 
-- **查询旧请求回执**：DSH 重启后 `remote_get_operation` 内存回执会丢失；请向 `control-bus` 发送 `op: "request.status"`（使用新 `request_id`），`args` 为 `{"targetRequestId":"<ORIG_REQ_ID>","targetTaskSessionId":"<ORIG_TASK_OR_control-bus>"}`。
+- **查询旧请求回执**时请向 `control-bus` 发送 `op: "request.status"`（使用新 `request_id`），`args` 为 `{"targetRequestId":"<ORIG_REQ_ID>","targetTaskSessionId":"<ORIG_TASK_OR_control-bus>"}`。按查询标识读取总线回执，再从 `result` 内核对原请求和原任务的执行结果。DSH 重启会丢失 `remote_get_operation` 内存回执。
 - **精确取消单个请求**：向原 `taskSessionId` 发送 `op: "request.cancel"`（使用新 `request_id`），`args` 为 `{"targetRequestId":"<ORIG_REQ_ID>"}`；不要用 `remote_interrupt_session` 替代精确取消，后者调用 `session/cancel` 会冻结整个任务会话且不能用于 `control-bus`。
 
 ---
@@ -118,12 +166,9 @@ description: Read, observe, and control Android phones under the DSH Remote arch
 - 只读模式拒绝发送。手动模式由手机用户确认。自动模式由手机策略、`SEND_SMS`、`READ_PHONE_STATE` 和发送端口裁决。发送结果未知时使用原请求和任务标识查询。
 - **等待手机人工确认**：返回 `state: "awaiting_confirmation"`（或会话投影为 `needs_user_input`）时，提示用户在手机悬浮确认浮窗点击确认；随后用 `android_request_result` 继续读取当前进程结果，或用 `android_request_status` 查询持久回执，或用 `android_cancel_request` 精确取消原请求。
 
-### 3.4 主动推送取件
+### 3.4 主动推送消息
 
-- **主动推送取件（`android_read_delivery` → `android_ack_delivery`）**：
-  - 推送到用户已选的固定 Agent 会话。使用消息中的 `deliveryId`、`eventId`、`payloadDigest` 调用 `android_read_delivery` 读取正文。首次读取由手机用户确认，将实际认证的来访 Client 绑定到该会话目标。
-  - 若 `android_read_delivery` 超时或结果未知，优先调用 `android_request_result`；若桥已重启，可传入原 `taskSessionId`、原 `request_id` 与 `resume: true` 做**只读恢复查询**（禁止换新 `request_id` 且 `resume: false` 盲目重发）。
-  - 事件被实际解析并消费后，由同一认证主体使用相同事件引用和**新 `request_id`** 调用 `android_ack_delivery`。ACK 与手机端该目标正文清理是同一次提交。
+手机按用户的推送开关、筛选范围和目标会话直接发送完整中文通知或短信。单条消息包含来源或发件人、可选通知标题、当地时间和数字时区偏移及完整正文。超出目标限制会明确记录失败，结果未知不会自动重发。收到消息后按用户指示处理内容，手机控制仍遵守本机授权与确认规则。
 
 ---
 

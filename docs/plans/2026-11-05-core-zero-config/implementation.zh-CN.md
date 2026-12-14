@@ -1,5 +1,7 @@
 # OAI Core 零配置与管理员认证重构
 
+> 本文为旧 Core 架构的历史计划和证据，不适用于现行 DSH Remote 实现。主动推送及控机以[当前架构规格](../../specs/2026-11-13-dsh-remote-architecture-refactor.md)和[手机控制契约](../../contracts/oai-control-rpc-v1.md)为准。
+
 ## Context
 
 用户应当登录一次 OAI Core，就能发现和调用本人设备；换手机、重新配对、Agent 登录不应再要求逐项修改服务端配置。同时，用户管理、安装升级、全局配置和修复必须验证 Core 管理员身份，不能把本机用户或 root 当成管理员。

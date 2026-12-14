@@ -36,17 +36,18 @@ ui.tap --request-id f4b76bb2-d134-419f-a948-65059486660b {"snapshotId":"snapshot
 
 ### 2.1 发现、回执、取消与文件
 
+下表的固定目标为 `hostId`、`backend: "harness"`、`workspaceId: "phone-capabilities"`。原生工具用 `sessionId` 选择会话，MCP 用 `taskSessionId` 指定原任务。查询与取消各自使用新的 `request_id`。
+
 | 用途 | 原生 DSH 操作 / 信封 `op` | 外部 Stdio MCP 工具 | 关键参数与说明 |
 | --- | --- | --- | --- |
 | 检查本机桥 | （不适用，原生直连） | `android_bridge_status` | `{}`；返回 `{ available, protocol, phoneOnly }` |
 | 列出手机 | `remote_list_hosts` + `remote_list_workspaces` | `android_list_devices` | 筛选同时在线且公开 `harness / phone-capabilities` 的手机 |
-| 查询能力目录 | `phone.capabilities`（发往 `control-bus`） | `android_list_capabilities` | 参数 `{ hostId, backend: "harness", workspaceId: "phone-capabilities" }`；返回已验证插件清单与 `nativeScreen` |
-| 查持久回执 | `request.status`（发往 `control-bus`） | `android_request_status` | `args: { targetRequestId, targetTaskSessionId }`；只读元数据，不恢复旧任务 |
-| 读内存结果 | `remote_read_session` | `android_request_result` | `{ ...fixed, taskSessionId, targetRequestId }`；读取当前进程内结构化结果 |
-| 精确取消 | `request.cancel`（发往原 `taskSessionId`） | `android_cancel_request` | `args: { targetRequestId }`；绕过动作队列，不取消同任务其他请求 |
-| 下载任务产物 | `remote_download_file` | `android_read_artifact` | 路径固定 `artifacts/<artifactId>`；仅限当前任务与当前持有者 |
-| 读取主动推送 | `push.read_delivery` | `android_read_delivery` | `deliveryId` (`delivery_[0-9a-f]{32}`)、`eventId` (`push_[0-9a-f]{64}`)、`payloadDigest` (`sha256:[0-9a-f]{64}`)；可选 `taskSessionId` / `resume` |
-| 确认消费推送 | `push.ack_delivery` | `android_ack_delivery` | 须与 `read_delivery` 同主体且使用新 `request_id`；原子清理手机正文 |
+| 查询能力目录 | `phone.capabilities` 发往 `control-bus`，`args` 为空对象 | `android_list_capabilities` 传固定目标 | 检查回执 `result` 中的 `inventoryComplete`、`inventory` 和 `nativeScreen.available` |
+| 创建独立任务 | `remote_create_session` 传固定目标和 `operationId` | 首次读树或截图可自动创建 | 原生工具完全省略 `preset`，无需列预设 |
+| 查持久回执 | `request.status` 发往 `control-bus`，`args` 传 `targetRequestId`、`targetTaskSessionId` | `android_request_status` 传固定目标、`taskSessionId`、`targetRequestId` 和新的 `request_id` | 原请求的最小回执位于查询回执的 `result` 内，不恢复旧任务 |
+| 读内存结果 | `remote_read_session` 传固定目标和原 `sessionId` | `android_request_result` 传固定目标、`taskSessionId` 和 `targetRequestId` | 原生工具首次和刷新省略 `cursor`，仅向前翻旧页时传返回的 `nextCursor` |
+| 精确取消 | `request.cancel` 发往原会话，`args` 传 `targetRequestId` | `android_cancel_request` 传固定目标、`taskSessionId`、`targetRequestId` 和新的 `request_id` | 绕过动作队列，不取消同任务其他请求 |
+| 下载任务产物 | `remote_download_file` 传固定目标、原 `sessionId` 和回执中的 `path`（`artifacts/<artifactId>`） | `android_read_artifact` 传固定目标、`taskSessionId` 和裸 `artifactId`，去掉 `artifacts/` 前缀 | 仅限原任务与当前持有者。原生工具遇到 `resultArtifact` 要下载并核对 JSON 的字节数、版本、请求与任务。MCP 桥已自动校验并解析 `resultArtifact` |
 
 ### 2.2 屏幕感知与控制（`ui.*`）
 
@@ -104,7 +105,7 @@ ui.tap --request-id f4b76bb2-d134-419f-a948-65059486660b {"snapshotId":"snapshot
 | --- | --- | --- |
 | `PHONE_WORKSPACE_UNAVAILABLE` | 目标设备未在线或未暴露 `harness / phone-capabilities` | 让用户确认手机端已登录同一 Remote 账号且 Virtual Host 在线 |
 | `BRIDGE_AUTHORITY_CHANGED` / `REMOTE_AUTHORIZATION_CHANGED` | DSH 注销、切换账号/Server 或连接代际已更新 | 停止旧桥任务；重新登录 DSH 并重新生成 `oai-android-mcp` 私有配置 |
-| `TASK_SESSION_REQUIRED` | 除首次读树/截图/投递读取外未传 `taskSessionId` | 先调用 `android_get_ui_tree` 或 `remote_create_session` 获取任务 ID（或对单步数据查询显式传 `"control-bus"`） |
+| `TASK_SESSION_REQUIRED` | 除首次读树/截图外未传 `taskSessionId` | 先调用 `android_get_ui_tree` 或 `remote_create_session` 获取任务 ID（或对单步数据查询显式传 `"control-bus"`） |
 | `REQUEST_ID_CONFLICT` | 同一 `request_id` 复用了不同的任务或参数 | 若查原请求请保持原任务与原参数；新操作请生成新 `request_id` |
 | `SNAPSHOT_STALE` | 窗口、前台应用、旋转或布局已变化，旧快照失效 | 重新调用 `ui.dump_tree` / `android_get_ui_tree` 获取新 `snapshotId` |
 | `CONTROL_TARGET_CONFLICT` | `ui.tap`/`ui.long_press` 同时传入或均未传 `nodeId` 与 `x/y` | 只传 `nodeId`，或只传成对的 `(x, y)` |

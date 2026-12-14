@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createTsVmLoader, loadVerifiedFixtures } from './shared-vm-loader.mjs';
 
+import { upstreamModules } from '../remote-interop/upstream-modules.mjs';
+const upstream = await upstreamModules();
+const protocol = await upstream.load('packages/protocol/src/index.ts');
 const fixtureRoot = new URL('./fixtures/dsh-remote/', import.meta.url);
-const { sources } = await loadVerifiedFixtures(fixtureRoot, { pathKey: 'fixture' });
+const { sources } = await loadVerifiedFixtures(fixtureRoot, { pathKey: 'fixture', expectedCommit: 'fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc', verifyGitBlob: true });
 
 // 保留原始投影、工作区映射、事件载体与队列；仅替换后端连接、会话内容和标题展示。
 async function projectionFixture() {
-  class TestCache { getFresh() {} getStale() {} set() {} }
+  const cache = await upstream.load('packages/plugin/src/session-history-cache.ts');
   class TestLive { async ensureFollow() {} }
   class TestTitles {
     nativeTitle(title) { return title; }
@@ -17,11 +20,11 @@ async function projectionFixture() {
   }
   const unavailable = () => { throw new Error('未声明的外部探针调用'); };
   const doubles = {
-    '@dsh-remote/client-core': { AgentAcpClient: unavailable },
-    '@dsh-remote/protocol': { ACP_TOOL_CALL_ENDPOINTS: [], ACP_TOOL_STREAM_ENDPOINTS: [] },
-    '../session-history-cache.js': { AcpSessionHistoryCache: TestCache },
+    '@ds-harness-remote/client-core': { AgentAcpClient: unavailable },
+    '@ds-harness-remote/protocol': protocol,
+    '../session-history-cache.js': cache,
     './image-content.js': { acpImageContent: unavailable, parseAcpImage: unavailable, acpImageLimits: () => ({}) },
-    './virtual-live.js': { AcpLiveProjection: TestLive },
+    './virtual-live.js': { AcpLiveProjection: TestLive, contextPressureProjection: unavailable },
     './virtual-titles.js': { AcpSessionTitles: TestTitles },
   };
   const loader = createTsVmLoader({ sources, doubles });
@@ -29,7 +32,7 @@ async function projectionFixture() {
   const calls = [];
   const client = {
     async createSession(cwd) { return { sessionId: 'seed-session', cwd }; },
-    async listSessions() { return []; },
+    async listSessions() { return [{ conversationId: 'collision', title: '回归', createdAt: 1, updatedAt: 2 }]; },
     async loadSessionHistory() { return []; },
     async prompt(sessionId, text, signal, images, backend) { calls.push({ sessionId, backend }); },
   };

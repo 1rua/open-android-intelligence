@@ -53,7 +53,6 @@ class RemotePhoneControlComposition(
     @Volatile private var stopped = false
     private val nativeKernel = NativePhoneControlKernel(grants, grants.authorization, { pluginHost.hostCapabilities },
         { pluginHost.phoneCapabilities }, pluginHost::nativePhonePolicy, { stopped || pluginHost.remoteEmergencyStopped() })
-    private val pushKernel = NativePushDeliveryKernel(grants) { stopped || pluginHost.remoteEmergencyStopped() }
     private val metadataFile = File(context.noBackupFilesDir, "remote-control-metadata-v1.enc")
     private val metadataKeys = AndroidKeystoreOutboxKeyProvider("oai_remote_control_metadata_v1")
     private val ledger = ControlMetadataStore(AesGcmEncryptedBlobStore(FileEncryptedOutboxPersistence(metadataFile),
@@ -110,35 +109,10 @@ class RemotePhoneControlComposition(
         val connection = connection(context.access)
         val confirmation = LocalConfirmation(context)
         return when (operation) {
-            is ControlOperation.Delivery -> executeDelivery(context, connection, operation, confirmation)
             is ControlOperation.DumpTree, is ControlOperation.Screen, ControlOperation.CaptureSom ->
                 executeNative(context, connection, operation, confirmation)
             else -> executePlugin(context, connection, operation, confirmation)
         }
-    }
-
-    private suspend fun executeDelivery(
-        context: PhoneExecutionContext, connection: Connection, operation: ControlOperation.Delivery,
-        confirmation: LocalConfirmation,
-    ): PhoneControlResult {
-        val access = context.access
-        val app = this.context.applicationContext as? com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
-            ?: fail("PUSH_RUNTIME_UNAVAILABLE")
-        val push = app.devicePush ?: fail("PUSH_RUNTIME_UNAVAILABLE")
-        try {
-            push.authorizeDelivery(access, operation, { connection(access) }, context.awaitingConfirmation) { parameters ->
-                confirmation.ask("push.bind_recipient", parameters)
-            }
-            val result = pushKernel.execute(connection.binding, { push.deliveryPolicy(access, operation) }, context.beforeDispatch) {
-                push.delivery(access, operation)
-            }
-            connection(access)
-            val policy = result.policy
-            return PhoneControlResult(value(result.value) as ControlValue.Object, requireContentAccess = { deliveryAccess ->
-                deliveryBinding(access, deliveryAccess)
-                push.requireDeliveryContent(deliveryAccess, operation, policy)
-            })
-        } finally { confirmation.finish() }
     }
 
     private inner class PluginInvocation(

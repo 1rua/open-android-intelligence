@@ -18,104 +18,120 @@ class NotificationPushScopePersistenceTest {
     private val b = testPushEndpoint("host-b")
     private val key = SecretKeySpec(ByteArray(32) { 17 }, "AES")
 
-    @Test fun largeScopesKeepEncryptedQueueReceiptsCursorExpiryAndRevocationsAcrossFileRestarts() = runBlocking {
+    @Test fun 大范围通知筛选跨文件重启保留队列游标和撤销统计() = runBlocking {
         for (count in listOf(257, 1_025, 2_049)) {
-            val packages = (1..count).mapTo(linkedSetOf()) { "com.example.selected$it" }
-            val clock = TestPushClock()
-            val file = temporary.root.resolve("notification-$count.bin")
-            fun store() = EncryptedPushStateStore("notification-$count", FileEncryptedOutboxPersistence(file), key)
+            val fixture = LargeScope(count)
+            val captured = fixture.captureBeforeRestart()
+            fixture.verifyRestartAndExpiry(captured)
+        }
+    }
+
+    private inner class LargeScope(private val count: Int) {
+        val packages = (1..count).mapTo(linkedSetOf()) { "com.example.selected$it" }
+        val clock = TestPushClock()
+        val file = temporary.root.resolve("notification-$count.bin")
+        val cursor = PushSmsCursor(73, clock.epoch - 100)
+        val notification = PushNotification("last-selected", packages.last(), clock.epoch, "title", "encrypted body $count")
+        val removedNotification = PushNotification("removed", packages.first(), clock.epoch)
+        val configuration = PushConfiguration(
+            notifications = NotificationPushSettings(true, NotificationPushScope(packages), setOf(a, b)),
+            sms = SmsPushSettings(true, SmsPushScope(setOf("sender")), setOf(a, b)),
+        )
+        val retainedConfiguration = configuration.copy(retentionHours = 1)
+        fun store() = EncryptedPushStateStore("notification-$count", FileEncryptedOutboxPersistence(file), key)
+
+        suspend fun captureBeforeRestart(): Map<PushNotification, String> {
             val original = DevicePushRuntime(store(), PushSystemAccess { true }, clock)
-            val configuration = PushConfiguration(
-                notifications = NotificationPushSettings(true, NotificationPushScope(packages), setOf(a, b)),
-                sms = SmsPushSettings(true, SmsPushScope(setOf("sender")), setOf(a, b)),
-            )
             original.configure(configuration)
             original.signInForPush(a)
-            val cursor = PushSmsCursor(73, clock.epoch - 100)
             assertTrue(original.advanceSmsCursor(cursor, configuration.sms.scope))
-
-            // Create real pending cleanup, then restore the full selected application set.
-            val removed = original.onNotification(PushNotification("removed", packages.first(), clock.epoch))
+            // 先撤销一条已采集的通知，再恢复全部应用。
+            val removed = original.onNotification(removedNotification)
             assertEquals(PushCaptureStatus.ENQUEUED, removed.status)
             original.configure(configuration.copy(notifications = configuration.notifications.copy(
                 scope = NotificationPushScope(packages - packages.first()),
             )))
             original.configure(configuration)
-            val notification = PushNotification("last-selected", packages.last(), clock.epoch, "title", "encrypted body $count")
             val captured = original.onNotification(notification)
             assertEquals(PushCaptureStatus.ENQUEUED, captured.status)
-            val receipts = mapOf(a to "receipt-a-$count", b to "receipt-b-$count")
-            val transport = TestPushTransport().apply {
-                receiptOverride = { delivery -> PushReceipt(delivery.endpoint, delivery.event.eventId,
-                    receipts.getValue(delivery.endpoint), PushReceiptState.ACCEPTED) }
-            }
-            assertEquals(2, original.deliver(transport).accepted)
-            val retainedConfiguration = configuration.copy(retentionHours = 1)
+            val transport = TestPushTransport { PushOutcome.OUTCOME_UNKNOWN }
+            assertEquals(2, original.deliver(transport).pending)
+            assertEquals(setOf(a, b), transport.deliveries.map { it.endpoint }.toSet())
+            assertEquals(2, transport.deliveries.map { it.requestId }.distinct().size)
+            val event = transport.deliveries.map { it.event }.distinct().single()
+            assertEquals(captured.eventId, event.eventId)
+            assertEquals(PushKind.NOTIFICATION, event.kind)
+            assertTrue(event.payloadJson.contains("encrypted body $count"))
+            assertEquals(clock.epoch + 72 * PUSH_HOUR_MS, event.expiresAtEpochMs)
             original.configure(retainedConfiguration)
+            assertUnknownDeliveries(original)
+            val ciphertext = file.readBytes().toString(Charsets.UTF_8)
+            assertFalse(ciphertext.contains("encrypted body $count"))
+            assertFalse(ciphertext.contains(packages.last()))
+            assertFalse(ciphertext.contains(event.eventId))
+            return mapOf(removedNotification to checkNotNull(removed.eventId), notification to event.eventId)
+        }
 
-            val before = store().load()
-            assertEquals(retainedConfiguration, before.configuration)
-            assertEquals(packages, before.configuration.notifications.scope.packageIds)
-            assertEquals(1, before.events.size)
-            val queued = before.events.single()
-            assertEquals(captured.eventId, queued.event.eventId)
-            assertEquals(PushKind.NOTIFICATION, queued.event.kind)
-            assertTrue(queued.event.payloadJson.contains("encrypted body $count"))
-            assertEquals(receipts, queued.targets)
-            assertEquals(clock.epoch + 72 * PUSH_HOUR_MS, queued.event.expiresAtEpochMs)
-            assertEquals(clock.epoch + PUSH_HOUR_MS, queued.retentionDeadlineEpochMs)
-            assertEquals(mapOf(removed.eventId!! to queued.event.expiresAtEpochMs,
-                captured.eventId!! to queued.event.expiresAtEpochMs), before.seen)
-            assertEquals(cursor, before.smsCursor)
-            val pendingCleanup = setOf(removed.eventId!!)
-            assertEquals(mapOf(a to pendingCleanup, b to pendingCleanup), before.revocations)
-            assertEquals(2L, before.revokedDeliveries)
-            assertEquals(0L, before.expiredEvents)
-            assertEquals(0L, before.capacityRejections)
-            val ciphertext = file.readBytes()
-            assertFalse(ciphertext.contentEquals(PushStateCodec.encode(before)))
-            assertFalse(ciphertext.toString(Charsets.UTF_8).contains("encrypted body $count"))
-            assertFalse(ciphertext.toString(Charsets.UTF_8).contains(packages.last()))
+        private fun assertUnknownDeliveries(runtime: DevicePushRuntime) {
+            val snapshot = runtime.snapshot()
+            assertEquals(retainedConfiguration, snapshot.configuration)
+            assertEquals(packages, snapshot.configuration.notifications.scope.packageIds)
+            assertEquals(1, snapshot.queuedEvents)
+            assertEquals(2, snapshot.pendingDeliveries)
+            assertEquals(2, snapshot.unknownDeliveries)
+            assertEquals(cursor, runtime.smsCursor())
+            assertEquals(2L, snapshot.revokedDeliveries)
+            assertEquals(0L, snapshot.expiredEvents)
+            assertEquals(0L, snapshot.capacityRejections)
+        }
 
-            // New persistence, store and runtime instances must recover the actual encrypted file.
-            val reopenedStore = store()
-            assertEquals(before, reopenedStore.load())
-            val restarted = DevicePushRuntime(reopenedStore, PushSystemAccess { true }, clock)
-            assertEquals(before, reopenedStore.load())
+        suspend fun verifyRestartAndExpiry(captured: Map<PushNotification, String>) {
+            val restarted = DevicePushRuntime(store(), PushSystemAccess { true }, clock)
             assertFalse(restarted.snapshot().hasLoggedInAccount)
-            assertEquals(1, restarted.snapshot().queuedEvents)
-            assertEquals(2, restarted.snapshot().pendingDeliveries)
-            assertEquals(cursor, restarted.smsCursor())
+            assertUnknownDeliveries(restarted)
             restarted.signInForPush(a)
-            assertEquals(PushCaptureStatus.DUPLICATE, restarted.onNotification(notification).status)
+            val before = restarted.snapshot()
+            val retry = TestPushTransport()
+            assertEquals(0, restarted.deliver(retry).attempted)
+            assertTrue(retry.deliveries.isEmpty())
+            assertDuplicates(restarted, captured)
             assertEquals(PushCaptureStatus.OUT_OF_SCOPE, restarted.onNotification(
                 notification.copy(notificationKey = "unselected", packageName = "com.example.unselected"),
             ).status)
-            assertEquals(before, store().load())
-
+            assertEquals(before, restarted.snapshot())
             clock.epoch += PUSH_HOUR_MS - 1
             clock.elapsed += PUSH_HOUR_MS - 1
             restarted.maintain()
-            assertEquals(before.events, store().load().events)
+            assertUnknownDeliveries(restarted)
             clock.epoch += 1
             clock.elapsed += 1
-            restarted.maintain()
-            val expired = store().load()
-            assertTrue(expired.events.isEmpty())
+            val expired = restarted.maintain()
+            assertEquals(0, expired.queuedEvents)
+            assertEquals(0, expired.pendingDeliveries)
+            assertEquals(0, expired.unknownDeliveries)
             assertEquals(1L, expired.expiredEvents)
-            assertEquals(before.seen, expired.seen)
-            assertEquals(before.smsCursor, expired.smsCursor)
+            assertEquals(cursor, restarted.smsCursor())
             assertEquals(retainedConfiguration, expired.configuration)
-            assertEquals(mapOf(a to (pendingCleanup + captured.eventId!!),
-                b to (pendingCleanup + captured.eventId!!)), expired.revocations)
             val afterExpiry = DevicePushRuntime(store(), PushSystemAccess { true }, clock)
-            assertEquals(0, afterExpiry.snapshot().queuedEvents)
-            assertEquals(4, afterExpiry.snapshot().pendingRevocations)
-            assertEquals(expired, store().load())
+            afterExpiry.signInForPush(a)
+            assertEquals(expired, afterExpiry.snapshot())
+            assertEquals(cursor, afterExpiry.smsCursor())
+            // 延长保留期后，已撤销和已到期的通知在最长采集窗口内都不得重发。
+            afterExpiry.configure(configuration.copy(retentionHours = 168))
+            clock.epoch = notification.postedAtEpochMs + 168 * PUSH_HOUR_MS - 1
+            assertDuplicates(afterExpiry, captured)
+            assertEquals(0, afterExpiry.deliver(retry).attempted)
+            assertTrue(retry.deliveries.isEmpty())
+        }
+
+        private fun assertDuplicates(runtime: DevicePushRuntime, captured: Map<PushNotification, String>) {
+            for ((row, id) in captured) {
+                assertEquals(PushCaptureResult(PushCaptureStatus.DUPLICATE, id), runtime.onNotification(row))
+            }
         }
     }
 
-    @Test fun lastOf2049SelectedApplicationsStillEnqueuesAfterRestartAndUnselectedApplicationCannot() {
+    @Test fun lastOf2049SelectedApplicationsStillEnqueuesAfterRestartAndUnselectedApplicationCannot() = runBlocking {
         val packages = (1..2_049).mapTo(linkedSetOf()) { "com.example.selected$it" }
         val clock = TestPushClock()
         val file = temporary.root.resolve("scope.bin")
@@ -130,14 +146,19 @@ class NotificationPushScopePersistenceTest {
         val selected = PushNotification("selected", packages.last(), clock.epoch, body = "last selected app")
         val result = restarted.onNotification(selected)
         assertEquals(PushCaptureStatus.ENQUEUED, result.status)
-        val before = store().load()
-        assertEquals(result.eventId, before.events.single().event.eventId)
-        assertTrue(before.events.single().event.payloadJson.contains(packages.last()))
-        assertEquals(setOf(a, b), before.events.single().targets.keys)
+        val before = restarted.snapshot()
+        assertEquals(1, before.queuedEvents)
+        assertEquals(2, before.pendingDeliveries)
         assertEquals(PushCaptureStatus.OUT_OF_SCOPE, restarted.onNotification(
             selected.copy(notificationKey = "unselected", packageName = "com.example.unselected"),
         ).status)
-        assertEquals(before, store().load())
+        assertEquals(before, restarted.snapshot())
+        val transport = TestPushTransport()
+        assertEquals(2, restarted.deliver(transport).delivered)
+        assertEquals(setOf(a, b), transport.deliveries.map { it.endpoint }.toSet())
+        val event = transport.deliveries.map { it.event }.distinct().single()
+        assertEquals(result.eventId, event.eventId)
+        assertTrue(event.payloadJson.contains(packages.last()))
     }
 
     @Test fun 写入前的文件故障保留已保存快照且同一运行时可再次保存() {

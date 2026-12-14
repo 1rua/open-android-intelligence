@@ -1,6 +1,6 @@
 # 设备能力与授权页面及短信发送闭环规格
 
-2026-12-04 · 2026-12-05 按真机录屏修订 · 运行验收待完成 · issue #296 · PR #297
+2026-12-04 · 2026-12-05 按真机录屏修订 · 2026-12-14 修订主动推送直发 · 运行验收待完成 · issue #296 · PR #297
 
 ## 目标
 
@@ -88,7 +88,7 @@ Agent 可按需读取收件箱短信，使用请求级筛选。读取结果和�
 - 推送设置保存失败时，原设置区显示「失败」（Failed）。通知应用勾选失败时，提示显示在原应用选择器中，勾选和计数仍显示已保存的值。设置写入遇到 I/O 故障时，只有重新验证磁盘仍保存着完整原账本，当前运行时才允许查看原配置和再次保存。推送暂停到配置实际保存成功。提交结果不明、外部写入冲突或派发账本写入失败时，当前运行时继续封闭敏感操作。
 - 短信推送在「全部」「关键词」「电话号码」中单选。「全部」隐藏输入区，其他模式仅显示对应标签输入区。显式选择关键词或电话号码且列表为空时无匹配。
 - 关键词与电话号码共用单行输入框和「添加」操作。一次添加一条，去除首尾空白、忽略空白输入并去重。标签可单条删除。
-- 通知和短信事件始终包含正文。能力总开关关闭时暂停相应采集、投递和取件，已配置的筛选和目标仍保留。开启后仍按真实系统权限、配置授权代次及精确目标校验。
+- 通知和短信事件始终包含正文。能力总开关关闭时暂停相应采集和投递，已配置的筛选和目标仍保留。开启后仍按真实系统权限、配置授权代次及精确目标校验。
 
 ### 推送目标
 
@@ -97,11 +97,13 @@ Agent 可按需读取收件箱短信，使用请求级筛选。读取结果和�
 - 手机断网时已展开分支标为离线，已选目标仍可移除。新增目标前核对当前账号、网络与 Host 状态。恢复网络后重新核对已展开分支。
 - 每类推送可以同时选择多个 Host 的多个 Agent。每个 Host 下的同一个 Agent 最多选一个会话，选择另一个会话即替换该 Agent 的选中项。配置层按稳定身份校验该约束。
 - 每次投递精确寻址已选会话。离线保留原配置及仍有资格的待确认投递，回到相同可信目标才恢复投递。已排队内容绑定原目标，配置变更、撤销或身份不符按现有授权规则处理。
-- `prepared` 持久化原投递标识，写入 `dispatched` 后才可提交会话引用。进程在派发记录生效前中断、本机 RPC 证实引用未发帧，或 Codex 在 `thread/resume` 准备阶段断线或耗尽投递时限时，恢复后以同一标识重新核验授权和目标并尝试。ACP Host 明确拒绝被占用的会话时，等释放后沿用原标识。提交引用后结果未知时只核对原回执，直到原确认或到期。ACP 固定上游提供最多 100 条的工作区会话目录，超出该窗口的已选会话保留原配置和待投递记录，在到期前继续等待可核验的目录结果。
+- 大消息的分片仅用于传输，上传分片不会向会话提交消息。发送每个含正文的分片前都要复核授权、目标身份和当前连接。手机仅在最终提交前将对应目标持久标记为结果未知，写入提交帧前再次复核。明确证明尚未提交时可在复核后继续尝试。结果未知不自动重发，明确拒绝或超限按目标记录失败。
+- ACP 固定上游提供最多 100 条的工作区会话目录，超出该窗口的已选会话保留原配置和待投递记录，在到期前继续等待可核验的目录结果。
 - 固定版 Remote Server 为每个 Client 设备保留一条数据链路。手机首次展开在线 Host 时，在当前账号下以 Virtual Host 的有效设备票据通过 `register-owned-role` 登记推送专用 Client。已有有效 Virtual Host 的用户可沿用当前登录。专用 Client 顺序访问多个 Host，每次查目录或投递后释放连接。Host 须达到固定上游的多 Client 版本门槛 `0.2.15`。目录请求失败在对应分支显示「不可用」。
 - 发送连接请求前，专用 Client 在控制握手完成后再次核验 Host 在线版本和公钥。固定版服务端的连接请求只携带 Host 标识和传输方式。Host 在最后一次核验后降级重连时，要彻底防止替换其他 Client，仍需要服务端在受理连接时原子校验版本。
 - 推送 Client 使用普通 Remote Client 的账号权限，独立密钥、设备访问与续期票据、Host 公钥绑定以及账号代次受本机加密凭据仓保护。账号级登录票据只用于现有登录登记流程。退出或切换账号停止在途推送，并原子清除专用 Client 的本机票据和 Host 公钥绑定。安装密钥加密保留，供同账号下次登记同一个设备。账号设备列表仍可查看或撤销该设备；服务端撤销该设备后，使用同一设备 ID 的连接与续期失败，原目标和队列继续绑定原身份。
-- Android 保存稳定身份、显示名称及加密队列。投递到 Agent 会话的 prompt 仅含事件引用。首次取件须在手机本机把实际认证的来访 Client 绑定到完整会话目标，同一主体读取后按精确事件和摘要 ACK。ACK 与正文清理原子提交，重复 ACK 只返回原元数据。详见 [取件与 ACK 契约](../contracts/oai-control-rpc-v1.md#2-唯一请求格式与操作映射)。
+- Android 保存稳定身份、显示名称及加密队列。Harness 和 ACP 通过 `session/prompt`、Codex 通过 `turn/start` 向已选会话提交一个中文文本块。通知包含「【通知】」、来源、可选标题、当地时间、数字时区偏移和完整正文。短信包含「【短信】」、发件人、当地时间、数字时区偏移和完整正文。保留正文中的空格和换行，禁止截断或拆成多条消息，超限逐目标明确失败。按实际后端返回条件确认投递，不宣称 Agent 已消费内容。详见[主动推送契约](../contracts/oai-control-rpc-v1.md#2-唯一请求格式与操作映射)。
+- 当前安装级 `device-push-v2` 加密载荷从格式 7 升级为 8 时，完整校验旧结构，保留配置、短信游标和去重期限，不恢复旧积压与旧收件授权。`device-push-v1` 不迁移。
 
 ## 退役范围
 
@@ -155,7 +157,6 @@ Agent 可按需读取收件箱短信，使用请求级筛选。读取结果和�
 | 通用详情权限恢复指引 | 通知使用权已开启但监听服务尚未连接，请回到通知使用权设置确认已开启<br>无法自动打开无障碍设置。请手动进入：系统设置 → 无障碍 → 已下载的服务 / 已安装的应用 → 找到本应用 → 开启，并确认服务显示「已连接」。<br>无法自动打开通知使用权设置。请手动进入：系统设置 → 通知 → 通知使用权（或「设备和应用通知」→ 特殊访问权限）→ 找到本应用 → 允许。<br>屏幕共享需要一次系统授权。请在应用内重新点击「屏幕共享」发起；若系统未提供录屏服务，无障碍截图仍是可用路径。<br>无法自动申请该权限。请手动进入：系统设置 → 应用 → 本应用 → 权限 → 允许%1$s。 | Notification access is on, but the listener is disconnected. Check that notification access is enabled in system settings.<br>Could not open accessibility settings. In system settings, go to Accessibility → Downloaded services or Installed apps → this app. Turn on the service and check that it shows as connected.<br>Could not open notification access settings. In system settings, go to Notifications → Notification access, or Device and app notifications → Special access. Allow notification access for this app.<br>Screen sharing needs system approval. Tap Screen sharing in the app to request it again. If the system has no screen recording service, accessibility screenshots can still be used.<br>Could not request this permission. In system settings, go to Apps → this app → Permissions and allow %1$s. |
 | 备份恢复预览中的通知项目 | 通知读取范围（N 个应用） | Notification reading scope (N apps) |
 | 手动发送确认 | 确认发送短信／收件人／SIM 订阅号／正文 | Confirm SMS / Recipient / SIM subscription ID / Message |
-| 首次授权取件 | 授权此设备读取这个目标的推送／来访设备指纹／主机指纹／主机／Agent／工作区／会话／未命名 | Allow this device to read deliveries for this target / Recipient fingerprint / Host fingerprint / Host / Agent / Workspace / Session / Unnamed |
 
 文案审阅包括上表及资源中的完整标点和占位符。设置页见 [简体中文](../../apps/android/ui-resources/src/main/res/values/strings_capabilities.xml) 与 [English](../../apps/android/ui-resources/src/main/res/values-en/strings_capabilities.xml)。通用详情见 [简体中文](../../apps/android/ui-resources/src/main/res/values/strings_capability_detail.xml) 与 [English](../../apps/android/ui-resources/src/main/res/values-en/strings_capability_detail.xml)，复用的权限文案见 [简体中文](../../apps/android/ui-resources/src/main/res/values/strings_permissions.xml) 与 [English](../../apps/android/ui-resources/src/main/res/values-en/strings_permissions.xml)。本机确认见 [简体中文](../../apps/android/screen-control/src/main/res/values/strings_remote_phone.xml) 与 [English](../../apps/android/screen-control/src/main/res/values-en/strings_remote_phone.xml)。
 
@@ -175,7 +176,7 @@ Agent 可按需读取收件箱短信，使用请求级筛选。读取结果和�
 
 - Compose 验证一级四项入口、开关状态、四页骨架顺序、模式折叠和即时选择。覆盖系统权限未就绪的红色状态、短信只读缺少发送权限时仍生效、通知空读取白名单时仍可显示绿色状态。
 - 验证屏幕和短信的开关及模式矩阵、实际系统权限映射、短信 Schema 和两条远程入口。覆盖指定有效卡、指定失效卡（默认卡可用）、缺省使用有效默认卡、无有效默认卡，以及调用前权限撤销和订阅变更。核对手动与自动模式共用派发栅栏。回执未知时用原 ID 查询，并核对系统发送计数。
-- 验证两个通知白名单独立、应用与关键词交集、正文载荷、短信筛选互斥、标签增删去重、关闭隐藏及保留配置。用多个 Host 和 Agent 覆盖分级请求、每 Agent 单会话、工作台选择不变、离线身份与名称保留、旧队列不改投，以及精确取件和 ACK。
-- 在持久派发写入的前后中断并重启，核对原投递标识和发帧次数。覆盖发帧前连接关闭、传输背压、帧送达后断开、再次尝试前权限撤销，以及结果未知时等待原回执。
+- 验证两个通知白名单独立、应用与关键词交集、正文载荷、短信筛选互斥、标签增删去重、关闭隐藏及保留配置。用多个 Host 和 Agent 覆盖分级请求、每 Agent 单会话、工作台选择不变、离线身份与名称保留、旧队列不改投，以及各目标的完整正文直发、超限失败和未知结果不重发。
+- 在最终提交的持久记录写入前后中断并重启，核对原投递标识和提交次数。覆盖分片上传中撤权、提交前连接关闭、传输背压、提交帧送达后断开、再次尝试前权限撤销，以及结果未知时不自动重发。
 - 通过 `kernel.notifications.read` 原语验证权限拒绝优先、混合包名只返回白名单内记录、空交集不访问采集源。覆盖勾选时权限同步及白名单并发更新、保存失败反馈，以及导入写入前并发撤权、成功提交后的回滚与版本冲突。
 - 受影响的 Gradle、Rust、MCP、代码规范及 PR CI 记录实际结果。真实双卡设备分别验证指定卡、系统默认卡、系统权限和回执，与自动化、模拟器和 APK 构建证据分开记录。

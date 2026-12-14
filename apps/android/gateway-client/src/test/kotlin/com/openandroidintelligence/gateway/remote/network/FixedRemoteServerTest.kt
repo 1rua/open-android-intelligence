@@ -32,20 +32,22 @@ import org.robolectric.annotation.Config
 @Config(manifest = Config.NONE, sdk = [35])
 class FixedRemoteServerTest {
     private val context get() = RuntimeEnvironment.getApplication()
-    private class Server : AutoCloseable {
+    internal class Server : AutoCloseable {
         private val root = generateSequence(File(System.getProperty("user.dir"))) { it.parentFile }.first { File(it, "tools/remote-server/fixed-server.mjs").isFile }
         private val node = System.getenv("OAI_NODE") ?: "node"
         private val process = ProcessBuilder(node, "--experimental-vm-modules", "tools/remote-server/fixed-server.mjs").directory(root).redirectError(ProcessBuilder.Redirect.INHERIT).start()
         private val output = process.inputStream.bufferedReader().readLine().let { RemoteWireJson.parse(it).objectValue() }
         val api = RemoteServerApi(output.requiredText("origin"))
         suspend fun login() = api.login(output.requiredText("account"), output.requiredText("password"))
+        suspend fun login(runtime: RemoteAccountRuntime) =
+            runtime.login(api.origin, output.requiredText("account"), output.requiredText("password"))
         override fun close() { process.outputStream.close(); if (!process.waitFor(5, TimeUnit.SECONDS)) process.destroy() }
     }
     private fun handler() = object : RemoteRpcHostHandler {
         override suspend fun invoke(scope: RemoteRpcConnectionScope, method: String, params: JsonValue.JObject) = obj("capabilities" to listOf("harness.remote.v3"))
         override fun events(scope: RemoteRpcConnectionScope) = emptyFlow<RemoteRpcEvent>()
     }
-    private class PlainProtector : RemoteIdentityProtector {
+    internal class PlainProtector : RemoteIdentityProtector {
         private val keys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         override fun hasKey(scopeKey: String) = scopeKey in keys
         override fun seal(scopeKey: String, plaintext: ByteArray, associatedData: ByteArray) = plaintext.copyOf().also { keys += scopeKey }

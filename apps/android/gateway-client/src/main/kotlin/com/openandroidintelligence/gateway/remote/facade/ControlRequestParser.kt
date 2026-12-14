@@ -36,36 +36,42 @@ object ControlRequestParser {
     catch (_: Exception) { fail("CONTROL_PARAMETERS_INVALID") }
 
     private fun operation(op: String, a: Map<String, JsonValue>): ControlOperation = when (op) {
-        "ui.dump_tree" -> {
-            a.allowed(setOf("operation", "maxNodes", "maxDepth", "maxBytes", "text", "resourceId", "description", "previousHash"))
-            val defaults = ScreenReadQuery()
-            ControlOperation.DumpTree(ScreenReadQuery(operation = a.optionalText("operation") ?: defaults.operation,
-                maxNodes = a.optionalInt("maxNodes") ?: defaults.maxNodes, maxDepth = a.optionalInt("maxDepth") ?: defaults.maxDepth,
-                maxBytes = a.optionalInt("maxBytes") ?: defaults.maxBytes, text = a.optionalText("text"), resourceId = a.optionalText("resourceId"),
-                description = a.optionalText("description"), previousHash = a.optionalText("previousHash")))
-        }
+        "ui.dump_tree" -> dumpTree(a)
         "ui.capture_som" -> { a.exact(emptySet()); ControlOperation.CaptureSom }
         "phone.capabilities" -> { a.exact(emptySet()); ControlOperation.Capabilities }
-        "ui.tap", "ui.long_press" -> {
-            a.allowed(setOf("snapshotId", "nodeId", "x", "y") + if (op == "ui.long_press") setOf("durationMs") else emptySet())
-            val node = a.optionalText("nodeId")
-            val x = a.optionalInt("x"); val y = a.optionalInt("y")
-            if (node != null && (x != null || y != null) || node == null && (x == null || y == null)) fail("CONTROL_TARGET_CONFLICT")
-            val action = if (op == "ui.tap") ScreenAction.Click(node, x, y)
-                else ScreenAction.LongPress(node, x, y).let { defaults ->
-                    a.optionalLong("durationMs")?.let { defaults.copy(durationMs = it) } ?: defaults
-                }
-            ControlOperation.Screen(a.text("snapshotId"), action)
+        "plugin.invoke" -> {
+            a.exact(setOf("pluginId", "capabilityId", "method", "params"))
+            ControlOperation.PluginInvoke(a.text("pluginId"), a.text("capabilityId"), a.text("method"), toControl(a.getValue("params")) as? ControlValue.Object
+                ?: fail("CONTROL_PARAMETERS_INVALID"))
         }
-        "ui.swipe", "ui.drag" -> {
-            a.allowed(setOf("snapshotId", "x", "y", "endX", "endY", "durationMs"))
-            val action = if (op == "ui.swipe") ScreenAction.Swipe(a.int("x"), a.int("y"), a.int("endX"), a.int("endY")).let { defaults ->
-                a.optionalLong("durationMs")?.let { defaults.copy(durationMs = it) } ?: defaults
-            } else ScreenAction.Drag(a.int("x"), a.int("y"), a.int("endX"), a.int("endY")).let { defaults ->
-                a.optionalLong("durationMs")?.let { defaults.copy(durationMs = it) } ?: defaults
-            }
-            ControlOperation.Screen(a.text("snapshotId"), action)
+        "request.status" -> {
+            a.exact(setOf("targetRequestId", "targetTaskSessionId"))
+            ControlOperation.Status(requestId(a.text("targetRequestId")), a.text("targetTaskSessionId"))
         }
+        "request.cancel" -> {
+            a.exact(setOf("targetRequestId")); ControlOperation.Cancel(requestId(a.text("targetRequestId")))
+        }
+        else -> screenOperation(op, a)
+    }
+
+    private fun dumpTree(a: Map<String, JsonValue>): ControlOperation.DumpTree {
+        a.allowed(setOf("operation", "maxNodes", "maxDepth", "maxBytes", "text", "resourceId", "description", "previousHash"))
+        val defaults = ScreenReadQuery()
+        return ControlOperation.DumpTree(ScreenReadQuery(
+            operation = a.optionalText("operation") ?: defaults.operation,
+            maxNodes = a.optionalInt("maxNodes") ?: defaults.maxNodes,
+            maxDepth = a.optionalInt("maxDepth") ?: defaults.maxDepth,
+            maxBytes = a.optionalInt("maxBytes") ?: defaults.maxBytes,
+            text = a.optionalText("text"),
+            resourceId = a.optionalText("resourceId"),
+            description = a.optionalText("description"),
+            previousHash = a.optionalText("previousHash"),
+        ))
+    }
+
+    private fun screenOperation(op: String, a: Map<String, JsonValue>): ControlOperation.Screen = when (op) {
+        "ui.tap", "ui.long_press" -> press(op, a)
+        "ui.swipe", "ui.drag" -> move(op, a)
         "ui.input_text" -> {
             a.exact(setOf("snapshotId", "nodeId", "text"))
             ControlOperation.Screen(a.text("snapshotId"), ScreenAction.SetText(a.text("nodeId"), a.text("text", allowEmpty = true)))
@@ -86,26 +92,40 @@ object ControlRequestParser {
             a.exact(setOf("snapshotId", "packageName"))
             ControlOperation.Screen(a.text("snapshotId"), ScreenAction.LaunchApp(a.text("packageName")))
         }
-        "plugin.invoke" -> {
-            a.exact(setOf("pluginId", "capabilityId", "method", "params"))
-            ControlOperation.PluginInvoke(a.text("pluginId"), a.text("capabilityId"), a.text("method"), toControl(a.getValue("params")) as? ControlValue.Object
-                ?: fail("CONTROL_PARAMETERS_INVALID"))
-        }
-        "request.status" -> {
-            a.exact(setOf("targetRequestId", "targetTaskSessionId"))
-            ControlOperation.Status(requestId(a.text("targetRequestId")), a.text("targetTaskSessionId"))
-        }
-        "request.cancel" -> {
-            a.exact(setOf("targetRequestId")); ControlOperation.Cancel(requestId(a.text("targetRequestId")))
-        }
-        "push.read_delivery", "push.ack_delivery" -> {
-            a.exact(setOf("deliveryId","eventId","payloadDigest"))
-            val delivery=a.text("deliveryId");val event=a.text("eventId");val digest=a.text("payloadDigest")
-            if (!Regex("delivery_[0-9a-f]{32}").matches(delivery) || !Regex("push_[0-9a-f]{64}").matches(event) ||
-                !Regex("sha256:[0-9a-f]{64}").matches(digest)) fail("CONTROL_PARAMETERS_INVALID")
-            ControlOperation.Delivery(delivery,event,digest,op == "push.ack_delivery")
-        }
         else -> fail("CONTROL_OPERATION_UNSUPPORTED")
+    }
+
+    private fun press(op: String, a: Map<String, JsonValue>): ControlOperation.Screen {
+        val keys = setOf("snapshotId", "nodeId", "x", "y")
+        a.allowed(if (op == "ui.long_press") keys + "durationMs" else keys)
+        val node = a.optionalText("nodeId")
+        val x = a.optionalInt("x")
+        val y = a.optionalInt("y")
+        // 节点和完整坐标必须且只能指定一种。
+        val validTarget = if (node == null) x != null && y != null else x == null && y == null
+        if (!validTarget) fail("CONTROL_TARGET_CONFLICT")
+        val action = if (op == "ui.tap") ScreenAction.Click(node, x, y) else {
+            val defaults = ScreenAction.LongPress(node, x, y)
+            a.optionalLong("durationMs")?.let { defaults.copy(durationMs = it) } ?: defaults
+        }
+        return ControlOperation.Screen(a.text("snapshotId"), action)
+    }
+
+    private fun move(op: String, a: Map<String, JsonValue>): ControlOperation.Screen {
+        a.allowed(setOf("snapshotId", "x", "y", "endX", "endY", "durationMs"))
+        val x = a.int("x")
+        val y = a.int("y")
+        val endX = a.int("endX")
+        val endY = a.int("endY")
+        val duration = a.optionalLong("durationMs")
+        val action = if (op == "ui.swipe") {
+            val defaults = ScreenAction.Swipe(x, y, endX, endY)
+            duration?.let { defaults.copy(durationMs = it) } ?: defaults
+        } else {
+            val defaults = ScreenAction.Drag(x, y, endX, endY)
+            duration?.let { defaults.copy(durationMs = it) } ?: defaults
+        }
+        return ControlOperation.Screen(a.text("snapshotId"), action)
     }
 
     /** 与现有原生后端相同的静态约束；屏幕上界、节点可用性仍须在真实快照上复核。 */
@@ -132,22 +152,22 @@ object ControlRequestParser {
             "description" to it.description, "previousHash" to it.previousHash) }
         ControlOperation.CaptureSom -> emptyMap<String, Any>()
         ControlOperation.Capabilities -> emptyMap<String, Any>()
-        is ControlOperation.Screen -> mapOf("snapshotId" to operation.snapshotId) + when (val action = operation.action) {
-            is ScreenAction.Click -> mapOf("nodeId" to action.nodeId, "x" to action.x, "y" to action.y)
-            is ScreenAction.LongPress -> mapOf("nodeId" to action.nodeId, "x" to action.x, "y" to action.y, "durationMs" to action.durationMs)
-            is ScreenAction.Swipe -> mapOf("x" to action.x, "y" to action.y, "endX" to action.endX, "endY" to action.endY, "durationMs" to action.durationMs)
-            is ScreenAction.Drag -> mapOf("x" to action.x, "y" to action.y, "endX" to action.endX, "endY" to action.endY, "durationMs" to action.durationMs)
-            is ScreenAction.SetText -> mapOf("nodeId" to action.nodeId, "text" to action.text)
-            is ScreenAction.Scroll -> mapOf("nodeId" to action.nodeId, "direction" to action.direction)
-            is ScreenAction.Global -> mapOf("globalAction" to action.globalAction)
-            is ScreenAction.LaunchApp -> mapOf("packageName" to action.packageName)
-        }
+        is ControlOperation.Screen -> mapOf("snapshotId" to operation.snapshotId) + screenArgs(operation.action)
         is ControlOperation.PluginInvoke -> mapOf("pluginId" to operation.pluginId, "capabilityId" to operation.capabilityId,
             "method" to operation.method, "params" to fromControl(operation.params))
         is ControlOperation.Status -> mapOf("targetRequestId" to operation.targetRequestId, "targetTaskSessionId" to operation.targetTaskSessionId)
         is ControlOperation.Cancel -> mapOf("targetRequestId" to operation.targetRequestId)
-        is ControlOperation.Delivery -> mapOf("deliveryId" to operation.deliveryId,"eventId" to operation.eventId,
-            "payloadDigest" to operation.payloadDigest)
+    }
+
+    private fun screenArgs(action: ScreenAction): Map<String, Any?> = when (action) {
+        is ScreenAction.Click -> mapOf("nodeId" to action.nodeId, "x" to action.x, "y" to action.y)
+        is ScreenAction.LongPress -> mapOf("nodeId" to action.nodeId, "x" to action.x, "y" to action.y, "durationMs" to action.durationMs)
+        is ScreenAction.Swipe -> mapOf("x" to action.x, "y" to action.y, "endX" to action.endX, "endY" to action.endY, "durationMs" to action.durationMs)
+        is ScreenAction.Drag -> mapOf("x" to action.x, "y" to action.y, "endX" to action.endX, "endY" to action.endY, "durationMs" to action.durationMs)
+        is ScreenAction.SetText -> mapOf("nodeId" to action.nodeId, "text" to action.text)
+        is ScreenAction.Scroll -> mapOf("nodeId" to action.nodeId, "direction" to action.direction)
+        is ScreenAction.Global -> mapOf("globalAction" to action.globalAction)
+        is ScreenAction.LaunchApp -> mapOf("packageName" to action.packageName)
     }
 
     private fun fromControl(value: ControlValue): JsonValue = when (value) {

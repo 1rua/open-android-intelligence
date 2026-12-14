@@ -31,12 +31,15 @@ class Wire {
   }
   close() { this.socket.terminate(); }
 }
-test('固定Server只为合法OAI版本转发Relay选择并保留并存Client', async () => {
+test('固定服务端对正式版与历史客户端正确转发 Relay 选择并保留并存连接', async () => {
   const child = spawn(process.execPath, ['--experimental-vm-modules', new URL('./fixed-server.mjs', import.meta.url).pathname], { stdio: ['pipe', 'pipe', 'inherit'] });
   const lines = createInterface({ input: child.stdout });
   const [line] = await once(lines, 'line'); const server = JSON.parse(line); const wires = [];
   const versionFile = await readFile(new URL('../../apps/android/app/version.properties', import.meta.url), 'utf8');
-  const version = `${/^versionName=(.+)$/m.exec(versionFile)[1]}+oai.android`;
+  const legacyVersion = `${/^versionName=(.+)$/m.exec(versionFile)[1]}+oai.android`;
+  const source = JSON.parse(await readFile(new URL('./fixtures/source.json', import.meta.url), 'utf8'));
+  const version = source.release.slice(1);
+  assert.equal(version, '0.6.11');
   async function request(path, body, bearer) {
     const response = await fetch(server.origin + path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) }, body: JSON.stringify(body) });
     assert.equal(response.status, 200); return response.json();
@@ -50,10 +53,12 @@ test('固定Server只为合法OAI版本转发Relay选择并保留并存Client', 
       await once(socket, 'open'); wire.send('hello', { role, deviceId: descriptor.deviceId, accessToken: tokens.accessToken, protocols: [1], capabilities: ['transport.relay'], clientVersion });
       await wire.next('hello.ack'); return { wire, descriptor };
     }
-    for (const [clientVersion, modern] of [['oai-android', false], [version, true]]) {
+    for (const [clientVersion, modern] of [['oai-android', false], [legacyVersion, true], [version, true]]) {
       const host = await device('host', clientVersion); const first = await device('client', version);
       first.wire.send('connect.request', { hostDeviceId: host.descriptor.deviceId, preferredTransports: ['relay'] });
-      const incoming = await host.wire.next('connect.incoming'); host.wire.send('connect.accepted', { connectionId: incoming.connectionId }); await first.wire.next('connect.accepted');
+      const incoming = await host.wire.next('connect.incoming'); host.wire.send('connect.accepted', { connectionId: incoming.connectionId }); const accepted = await first.wire.next('connect.accepted');
+      // 原生工具的连接池通过该字段判断是否允许同一网关并发连接。
+      assert.equal(accepted.parallelConnections, modern ? true : undefined, clientVersion);
       first.wire.send('transport.selected', { connectionId: incoming.connectionId, targetDeviceId: host.descriptor.deviceId, transport: 'relay' });
       first.wire.send('ping', { nonce: 'selection-barrier' }); await first.wire.next('pong');
       host.wire.send('ping', { nonce: 'host-barrier' }); await host.wire.next('pong');

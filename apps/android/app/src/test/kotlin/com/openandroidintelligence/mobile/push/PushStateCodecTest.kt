@@ -24,29 +24,28 @@ class PushStateCodecTest {
         names = RemotePushTargetNames("书房电脑", "编码助手", "项目空间", "日常会话"),
     )
 
-    @Test fun encryptedCurrentFormatKeepsTargetNamesQueueReceiptsBindingsAndCursor() {
+    @Test fun 加密队列跨重启保留名称和短信游标且结果未知不重发() = kotlinx.coroutines.runBlocking {
         val memory = InMemoryOutboxPersistence()
         val target = remote.endpoint()
         val config = PushConfiguration(
             notifications = NotificationPushSettings(true, NotificationPushScope(setOf("test.app"), setOf("通知")), setOf(target)),
             sms = SmsPushSettings(true, SmsPushScope(mode = SmsScopeMode.KEYWORDS, keywords = setOf("代码")), setOf(target)),
         )
-        val event = PushEvent("event", PushKind.SMS, clock.epoch, clock.epoch + PUSH_HOUR_MS, "{\"record\":{\"body\":\"私密正文\"}}")
-        val receipt = RemotePushReceiptRecord("delivery", target, event.eventId, fingerprint('4'), event.expiresAtEpochMs,
-            readerKey = "5".repeat(64), dispatchState = RemotePushDispatchState.ACCEPTED, kind = PushKind.SMS)
-        val pending = PushStoredState("push-codec", configuration = config,
-            events = listOf(QueuedPushEvent(event, mapOf(target to receipt.deliveryId), smsMatchedKeywords = setOf("代码"))),
-            seen = mapOf(event.eventId to event.expiresAtEpochMs), smsCursor = PushSmsCursor(8, clock.epoch),
-            revocations = mapOf(target to setOf("old-event")), remoteReceipts = mapOf(receipt.deliveryId to receipt),
-            remoteRecipients = mapOf(target to RemotePushRecipientBinding("5".repeat(64), fingerprint('6'))),
-            authorizationGeneration = 10,
-        )
-        val committed = EncryptedPushStateStore("push-codec", memory, key).save(0, pending)
-        val loaded = EncryptedPushStateStore("push-codec", memory, key).load()
-        assertEquals(committed, loaded)
+        fun open() = DevicePushRuntime(EncryptedPushStateStore("push-codec", memory, key), PushSystemAccess { true }, clock)
+        val writer = open().apply {
+            configure(config)
+            signInForPush(target)
+            onSms(PushSms(8, clock.epoch, "发送人", "代码和私密正文"))
+        }
+        assertEquals(1, writer.deliver(TestPushTransport { PushOutcome.OUTCOME_UNKNOWN }).pending)
+        val restored = open().apply { signInForPush(target) }
+        val loaded = restored.snapshot()
+        assertEquals(config, loaded.configuration)
         assertEquals(remote.names, loaded.configuration.notifications.endpoints.single().remoteTarget.names)
-        assertEquals(remote.names, loaded.events.single().targets.keys.single().remoteTarget.names)
-        assertEquals(remote.names, loaded.remoteReceipts.getValue(receipt.deliveryId).endpoint.remoteTarget.names)
+        assertEquals(remote.names, loaded.configuration.sms.endpoints.single().remoteTarget.names)
+        assertEquals(PushSmsCursor(8, clock.epoch), restored.smsCursor())
+        assertEquals(1, loaded.unknownDeliveries)
+        assertEquals(0, restored.deliver(TestPushTransport()).attempted)
         assertFalse(memory.read()!!.decodeToString().contains("私密正文"))
         assertFalse(memory.read()!!.decodeToString().contains("日常会话"))
     }
@@ -80,12 +79,11 @@ class PushStateCodecTest {
         assertArrayEquals(ciphertext, memory.read())
     }
 
-    @Test fun namesHaveNoEffectOnTheAuthorizationDigestOrEndpointIdentity() {
+    @Test fun 名称变化不影响目标摘要和身份() {
         val renamed = remote.copy(names = remote.names.copy(session = "新会话名称"))
-        val before = stateFor(remote)
         val after = stateFor(renamed)
         assertEquals(remote.endpoint(), renamed.endpoint())
-        assertArrayEquals(PushStateCodec.encodeAuthorization(before), PushStateCodec.encodeAuthorization(after))
+        assertEquals(remote.identity, renamed.identity)
         assertEquals(renamed.names, PushStateCodec.decode(PushStateCodec.encode(after))
             .configuration.sms.endpoints.single().remoteTarget.names)
     }

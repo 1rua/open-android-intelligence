@@ -46,7 +46,7 @@
 由 [tools/check-remote-sources.mjs](tools/check-remote-sources.mjs) 调用 [tools/remote-source-integrity.ts](tools/remote-source-integrity.ts) 执行，在 `fast`、`pr`、`full` 级别及每次 CI 中必跑。核验以下目录的 SHA-256、字节长度、Git blob 校验和与清单完备性（禁止存在未登记文件或符号链接）：
 - `tools/remote/fixtures/dsh-remote/` 与 `tools/remote/fixtures/media-upstream/`
 - `tools/remote-server/fixtures/`
-- `tools/remote-interop/fixtures/`、`release-fixtures/`（`v0.6.5`）、`harness-fixtures/`（`0.2.2-rc.1`）
+- `tools/remote-interop/fixtures/`、`release-fixtures/`（`v0.6.11`，`fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc`；核对的 main 为 `266583c2c0d40cf26b303ad27ff0345630802d70`）、`harness-fixtures/`（`0.2.2-rc.1`）
 - `integrations/oai-android-mcp/test/fixtures/dsh-remote/`
 - `apps/android/gateway-client/src/test/resources/dsh-remote/`（`SHA256SUMS`）
 - `apps/android/gateway-client/src/main/assets/licenses/remote/`（`sources.json`）

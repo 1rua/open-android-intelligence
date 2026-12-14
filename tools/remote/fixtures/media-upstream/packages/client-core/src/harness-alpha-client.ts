@@ -1,12 +1,21 @@
 import { HarnessQuestions } from './harness-questions.js'
-import { RemoteGatewayError, RemoteTypertGateway, createRemoteId, type RemoteGatewayResult, type RemoteGatewayStream } from './remote-gateway.js'
+import {
+  RemoteGatewayError,
+  RemoteTypertGateway,
+  createRemoteId,
+  type RemoteGatewayOptions,
+  type RemoteGatewayResult,
+  type RemoteGatewayStream,
+} from './remote-gateway.js'
 import type { RemoteClientCore } from './index.js'
 import {
   REMOTE_COMPACTION_CAPABILITY,
+  REMOTE_SESSION_LIST_ARCHIVE_FILTER_CAPABILITY,
+  type SessionListArchivedFilter,
   type RemoteCompactionState,
   type RemoteCompactionStatusResult,
   type RemoteCompactionSubmitResult,
-} from '@dsh-remote/protocol'
+} from '@ds-harness-remote/protocol'
 
 export interface HarnessAlphaHostInfo {
   clientVersion?: string
@@ -102,7 +111,7 @@ export interface HarnessRemoteSession {
   blank: boolean
   title?: string
   parentSessionId?: string
-  origin?: 'subagent'
+  origin?: 'subagent' | 'side'
   cwd?: string
   agentPreset?: string
   projections?: {
@@ -157,7 +166,8 @@ export interface ScheduleCatalogEntry {
   title: string
   prompt: string
   scheduledAt: string
-  status: 'active' | 'inactive'
+  status: 'active' | 'inactive' | 'paused' | 'ended'
+  updatedAt?: string
   afterSeconds?: number
   everySeconds?: number
   time?: string
@@ -252,6 +262,7 @@ export interface HarnessDirectoryEntry {
 }
 
 export interface HarnessDirectoryListing {
+  canCreateDirectory?: boolean
   path: string
   home: string
   crumbs: HarnessDirectoryEntry[]
@@ -329,11 +340,15 @@ interface AssistantStreamState {
 
 type SessionFollowHandle = StreamHandle & {
   sessionId: string
+  durableCursor: number
+  transientInGap: number
   assistant?: AssistantStreamState
 }
 
 const LEGACY_AGENT_PRESET = 'code'
 const LEGACY_AGENT_PRESET_TARGET = 'ptc'
+const SESSION_LIST_COALESCE_WINDOW_MS = 5_000
+const SESSION_LIST_SETTLED_REUSE_MS = 2_000
 
 export class HarnessAlphaClient {
   readonly mode = 'remote' as const
@@ -348,14 +363,30 @@ export class HarnessAlphaClient {
   private control?: StreamHandle
   private sessionFollow?: SessionFollowHandle
   private followGeneration = 0
+  private sessionListEpoch = 0
+  private sessionListSeq = 0
+  private readonly latestAppliedSessionListSeqByFilter = new Map<SessionListArchivedFilter, number>()
+  private readonly settledSessionLists = new Map<SessionListArchivedFilter, {
+    settledAt: number
+    items: HarnessRemoteSession[]
+  }>()
+  private readonly pendingSessionLists = new Map<SessionListArchivedFilter, {
+    epoch: number
+    seq: number
+    startedAt: number
+    promise: Promise<HarnessRemoteSession[]>
+  }>()
   private eventClientId?: string
   private eventHostHome?: string
+  private hasLoadedSessionList = false
 
   constructor(
     core: RemoteClientCore,
     private readonly host: HarnessAlphaHostInfo = {},
     private readonly onFrame?: (frame: HarnessClientFrame) => void,
     private readonly compactionPersistence?: RemoteCompactionPersistence,
+    /** Large detail projection owned by the active view, never by the catalog cache. */
+    private readonly followOnlyProjection?: string,
   ) {
     this.gateway = new RemoteTypertGateway(core)
     this.questions = new HarnessQuestions(this.gateway, (id, outcome) => this.respondEvent(id, outcome), frame => this.emitFrame(frame))
@@ -375,34 +406,102 @@ export class HarnessAlphaClient {
   }
 
   async close(notifyRemote = true): Promise<void> {
+    this.invalidateSessionListInFlight()
     ++this.followGeneration
     this.questions.close(notifyRemote)
-    await Promise.all([
-      this.closeHandle(this.sessionFollow, notifyRemote),
-      this.closeHandle(this.events, notifyRemote),
-      this.closeHandle(this.control, notifyRemote),
-    ])
+    const follow = this.sessionFollow
+    const events = this.events
+    const control = this.control
     this.sessionFollow = undefined
     this.events = undefined
     this.control = undefined
+    await Promise.all([
+      this.closeHandle(follow, notifyRemote),
+      this.closeHandle(events, notifyRemote),
+      this.closeHandle(control, notifyRemote),
+    ])
     this.pendingEvents.clear()
+    this.sessionsCache.clear()
+    this.latestAppliedSessionListSeqByFilter.clear()
+    this.hasLoadedSessionList = false
     this.eventClientId = undefined
   }
 
-  async sessionList(): Promise<HarnessRemoteSession[]> {
-    const result = await this.callValue<{ items: HarnessRemoteSession[] }>('session/list', { _request: {} })
-    const items = Array.isArray(result.items) ? result.items.map(item => normalizeSession(item)).filter((item): item is HarnessRemoteSession => item !== undefined) : []
-    for (const item of items) this.sessionsCache.set(item.sessionId, item)
-    return items
+  private invalidateSessionListInFlight(): void {
+    this.sessionListEpoch += 1
+    this.pendingSessionLists.clear()
+    this.settledSessionLists.clear()
+  }
+
+  supportsSessionListArchiveFilter(): boolean {
+    return this.host.capabilities?.includes(REMOTE_SESSION_LIST_ARCHIVE_FILTER_CAPABILITY) === true
+  }
+
+  async sessionList(options?: { archivedFilter?: SessionListArchivedFilter }): Promise<HarnessRemoteSession[]> {
+    const wireArchivedFilter = this.supportsSessionListArchiveFilter()
+      ? (options?.archivedFilter ?? 'active')
+      : undefined
+    const filterKey: SessionListArchivedFilter = wireArchivedFilter ?? 'active'
+    const settled = this.settledSessionLists.get(filterKey)
+    if (settled !== undefined && performance.now() - settled.settledAt < SESSION_LIST_SETTLED_REUSE_MS) {
+      return [...settled.items]
+    }
+    const existing = this.pendingSessionLists.get(filterKey)
+    if (existing !== undefined && (performance.now() - existing.startedAt) < SESSION_LIST_COALESCE_WINDOW_MS) {
+      return [...await existing.promise]
+    }
+    const epoch = this.sessionListEpoch
+    const seq = ++this.sessionListSeq
+    const entry: {
+      epoch: number
+      seq: number
+      startedAt: number
+      promise: Promise<HarnessRemoteSession[]>
+    } = {
+      epoch,
+      seq,
+      startedAt: performance.now(),
+      promise: Promise.resolve([]),
+    }
+    entry.promise = (async () => {
+      const result = await this.callValue<{ items: HarnessRemoteSession[] }>(
+        'session/list',
+        { _request: {} },
+        undefined,
+        wireArchivedFilter === undefined ? undefined : { archivedFilter: wireArchivedFilter },
+      )
+      const items = Array.isArray(result.items)
+        ? result.items.map(item => normalizeSession(item)).filter((item): item is HarnessRemoteSession => item !== undefined)
+        : []
+      const latestAppliedSeq = this.latestAppliedSessionListSeqByFilter.get(filterKey) ?? 0
+      if (this.sessionListEpoch === epoch && seq >= latestAppliedSeq) {
+        this.latestAppliedSessionListSeqByFilter.set(filterKey, seq)
+        this.settledSessionLists.set(filterKey, { settledAt: performance.now(), items })
+        this.hasLoadedSessionList = true
+        for (const item of items) this.sessionsCache.set(item.sessionId, item)
+      }
+      return items
+    })().finally(() => {
+      if (this.pendingSessionLists.get(filterKey) === entry) {
+        this.pendingSessionLists.delete(filterKey)
+      }
+    })
+    void entry.promise.catch(() => undefined)
+    this.pendingSessionLists.set(filterKey, entry)
+    return [...await entry.promise]
   }
 
   async sessionCreate(workspaceId?: string, cwd?: string): Promise<{ sessionId: string }> {
+    const normalizedWorkspaceId = workspaceId?.trim() ?? ''
+    const normalizedCwd = cwd?.trim() ?? ''
+    if (normalizedWorkspaceId.length === 0 && normalizedCwd.length === 0) {
+      throw new RemoteGatewayError('INVALID_MESSAGE', 'A workspaceId or explicit workspace cwd is required to create a session.')
+    }
+    this.invalidateSessionListInFlight()
     const result = await this.callValue<{ sessionId: string }>('session/create', {
-      request: workspaceId !== undefined
-        ? { workspaceId }
-        : cwd !== undefined
-          ? { cwd }
-          : {},
+      request: normalizedWorkspaceId.length > 0
+        ? { workspaceId: normalizedWorkspaceId }
+        : { cwd: cwd! },
     })
     if (typeof result.sessionId !== 'string') {
       throw new RemoteGatewayError('INVALID_MESSAGE', 'The Host returned an invalid session creation result.')
@@ -428,6 +527,7 @@ export class HarnessAlphaClient {
 
   async sessionFork(sessionId: string, atSeq?: number): Promise<{ sessionId: string }> {
     if (atSeq !== undefined && (!Number.isSafeInteger(atSeq) || atSeq < 0)) throw new RemoteGatewayError('INVALID_MESSAGE', 'Invalid fork boundary.')
+    this.invalidateSessionListInFlight()
     const request = atSeq === undefined ? { sessionId } : { sessionId, atSeq }
     const result = await this.callValue<{ sessionId: string }>('session/fork', { request })
     if (typeof result?.sessionId !== 'string' || result.sessionId.length === 0) throw new RemoteGatewayError('INVALID_MESSAGE', 'Invalid fork result.')
@@ -458,6 +558,7 @@ export class HarnessAlphaClient {
   }
 
   async sessionSelectModel(sessionId: string, selection: HarnessModelSelection): Promise<HarnessModelSelection> {
+    this.invalidateSessionListInFlight()
     const result = await this.callValue<{ selected: HarnessModelSelection }>('session/selectModel', {
       request: {
         sessionId,
@@ -474,6 +575,7 @@ export class HarnessAlphaClient {
   }
 
   async sessionExecuteCommand(sessionId: string, line: string): Promise<{ kind: 'success' | 'error'; text?: string }> {
+    this.invalidateSessionListInFlight()
     // `/compact` inside the official UI is a blocking command by design, but the
     // underlying summarization can outlive any single RPC deadline. When the
     // Host advertises the async contract, run it as a tracked Host operation so
@@ -511,6 +613,7 @@ export class HarnessAlphaClient {
     sessionId: string,
     options: { requestId?: string; budgetMs?: number; signal?: AbortSignal } = {},
   ): Promise<RemoteCompactionSubmitResult> {
+    this.invalidateSessionListInFlight()
     return await this.gateway.submitCompaction({
       sessionId,
       requestId: options.requestId ?? createRemoteId(),
@@ -531,6 +634,7 @@ export class HarnessAlphaClient {
     operationId: string,
     signal?: AbortSignal,
   ): Promise<RemoteCompactionStatusResult> {
+    this.invalidateSessionListInFlight()
     return await this.gateway.cancelCompaction({ sessionId, operationId }, signal)
   }
 
@@ -643,6 +747,7 @@ export class HarnessAlphaClient {
     if (persistence === undefined) return undefined
     const record = await safeLoad(persistence.store, persistence.scope, sessionId)
     if (record?.operationId === undefined) return undefined
+    this.invalidateSessionListInFlight()
     const status = await this.gateway.cancelCompaction({ sessionId, operationId: record.operationId })
     await safeSave(persistence.store, persistence.scope, {
       ...record,
@@ -687,6 +792,7 @@ export class HarnessAlphaClient {
     requestId: string,
     options: RemoteCompactionRunOptions,
   ): Promise<RemoteCompactionSubmitResult> {
+    this.invalidateSessionListInFlight()
     let failures = 0
     for (;;) {
       try {
@@ -737,6 +843,7 @@ export class HarnessAlphaClient {
     if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(preset)) {
       throw new RemoteGatewayError('INVALID_MESSAGE', 'Harness returned an invalid permission preset.')
     }
+    this.invalidateSessionListInFlight()
     const result = await this.sessionExecuteCommand(sessionId, `/permission ${preset}`)
     if (result.kind === 'error') {
       throw new RemoteGatewayError('COMMAND_FAILED', result.text ?? 'The Host rejected the permission preset.')
@@ -766,8 +873,18 @@ export class HarnessAlphaClient {
     if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(agentPreset)) {
       throw new RemoteGatewayError('INVALID_MESSAGE', 'Harness returned an invalid agent preset.')
     }
+    this.invalidateSessionListInFlight()
     const committed = await this.callValue<unknown>('agentPresets/select', { agentId: sessionId, agentPreset })
     return typeof committed === 'string' && committed.length > 0 ? committed : agentPreset
+  }
+
+  /** Enable or disable agent team collaboration for a native Harness session. */
+  async agentTeamSetEnabled(sessionId: string, enabled: boolean): Promise<void> {
+    if (typeof sessionId !== 'string' || sessionId.trim().length === 0 || typeof enabled !== 'boolean') {
+      throw new RemoteGatewayError('INVALID_MESSAGE', 'Invalid agent team toggle parameters.')
+    }
+    this.invalidateSessionListInFlight()
+    await this.callValue<void>('agentTeams/setEnabled', { agentId: sessionId, enabled })
   }
 
   /**
@@ -779,6 +896,24 @@ export class HarnessAlphaClient {
     return parentSessionId === undefined
       ? { kind: 'session' as const, sessionId }
       : { kind: 'subagent' as const, parentSessionId, childSessionId: sessionId, mode: 'unknown' as const }
+  }
+
+  async searchSessionBodies(query: string, signal?: AbortSignal): Promise<{
+    items: Array<{ sessionId: string; snippet: string }>
+    hasMore: boolean
+  }> {
+    const value = await this.callValue<unknown>('session/search', { request: { query } }, signal)
+    if (!isRecord(value) || !Array.isArray(value.items)) {
+      throw new RemoteGatewayError('INVALID_MESSAGE', 'The Host returned an invalid search response.')
+    }
+    const items = value.items.flatMap((item: unknown) => {
+      if (!isRecord(item)) return []
+      const session = isRecord(item.session) ? item.session : undefined
+      const sessionId = item.sessionId ?? item.id ?? session?.sessionId ?? session?.id
+      if (typeof sessionId !== 'string' || !sessionId.trim()) return []
+      return [{ sessionId, snippet: typeof item.snippet === 'string' ? item.snippet : '' }]
+    })
+    return { items, hasMore: value.hasMore === true }
   }
 
   async sessionHistory(sessionId: string, beforeSeq?: number, maxMessages = 60, parentSessionId?: string): Promise<HarnessSessionHistoryPage> {
@@ -802,7 +937,12 @@ export class HarnessAlphaClient {
     const generation = ++this.followGeneration
     await this.closeSessionFollow()
     if (generation !== this.followGeneration) throw new RemoteGatewayError('CANCELLED', 'The session follow was superseded.')
-    const handle: SessionFollowHandle = { sessionId, controller: new AbortController() }
+    const handle: SessionFollowHandle = {
+      sessionId,
+      controller: new AbortController(),
+      durableCursor: -1,
+      transientInGap: 0,
+    }
     this.sessionFollow = handle
     const opened = this.gateway.open('session/follow', {
       args: {
@@ -834,14 +974,68 @@ export class HarnessAlphaClient {
     const snapshot = first.value
     const cursor = typeof snapshot.cursor === 'number' ? snapshot.cursor : undefined
     if (cursor !== undefined) this.followCursors.set(sessionId, cursor)
-    if (this.host.sessionFormat === 3) handle.assistant = assistantStreamBaseline(snapshot.assistantStream)
+    handle.durableCursor = cursor ?? -1
+    handle.transientInGap = 0
+    const events = historyEntriesFromRecords(Array.isArray(snapshot.records) ? snapshot.records : [])
+    if (this.host.sessionFormat === 3) {
+      handle.assistant = assistantStreamBaseline(snapshot.assistantStream)
+      if (handle.assistant !== undefined && handle.assistant.nextIndex >= 0
+        && isRecord(snapshot.assistantStream) && isRecord(snapshot.assistantStream.activeAttempt)
+        && Array.isArray(snapshot.assistantStream.activeAttempt.stream)) {
+        const attempt = handle.assistant
+        const chunks = expandAssistantStreamRecords(snapshot.assistantStream.activeAttempt.stream)
+        for (const member of chunks.slice(0, attempt.nextIndex)) {
+          handle.transientInGap += 1
+          events.push({
+            event: {
+              type: 'assistant/chunk',
+              seq: nextTransientSeq(handle, attempt),
+              time: member.time,
+              data: { turn: attempt.turn, step: attempt.step, chunk: member.chunk },
+            },
+          })
+        }
+      }
+    }
     this.applyProjectionBaseline(sessionId, snapshot.projections)
     this.republishPendingSessionInteractions(sessionId, isRecord(snapshot.projections) && isRecord(snapshot.projections.values) && snapshot.projections.values.userQuestions !== undefined)
     void this.pumpSessionFollow(handle, iterator).catch(error => this.emitStreamFailure(handle, this.sessionFollow, error))
     return {
-      events: historyEntriesFromRecords(Array.isArray(snapshot.records) ? snapshot.records : []),
+      events,
       hasMore: snapshot.hasMore === true,
       ...(cursor === undefined ? {} : { throughSeq: cursor }),
+    }
+  }
+
+  /**
+   * Read another session's recent history without closing or displacing the
+   * currently followed session stream.
+   */
+  async sessionReadOnlyHistory(sessionId: string, maxMessages = 60, parentSessionId?: string): Promise<HarnessSessionHistoryPage> {
+    const address = this.sessionAddress(sessionId, parentSessionId)
+    let pageFallback: HarnessSessionHistoryPage | undefined
+    try {
+      const page = await this.callValue<ReadOnlyHistoryEnvelope | unknown[]>('session/page', {
+        request: { address, maxMessages },
+      })
+      const converted = readOnlyHistoryPageFromEnvelope(page, maxMessages, true)
+      if (converted !== undefined) {
+        if (converted.page.events.length > 0 || converted.usedRecords) return converted.page
+        pageFallback = converted.page
+      }
+    } catch (error) {
+      if (!isReadOnlyHistoryFallbackError(error)) throw error
+    }
+
+    try {
+      const eventsPayload = await this.callValue<ReadOnlyHistoryEnvelope | unknown[]>('session/events', {
+        request: { address },
+      })
+      const converted = readOnlyHistoryPageFromEnvelope(eventsPayload, maxMessages)
+      return converted?.page ?? pageFallback ?? { events: [], hasMore: false }
+    } catch (error) {
+      if (pageFallback !== undefined && isReadOnlyHistoryFallbackError(error)) return pageFallback
+      throw error
     }
   }
 
@@ -850,7 +1044,15 @@ export class HarnessAlphaClient {
     return this.callValue('fileUploads/upload', { agentId: sessionId, request: { data, ...(name === undefined ? {} : { name }) } })
   }
 
-  async sessionPrompt(sessionId: string, text: string, requestId = createRemoteId(), images: HarnessPromptImage[] = [], files: { receiptId: string }[] = []): Promise<void> {
+  async sessionPrompt(
+    sessionId: string,
+    text: string,
+    requestId = createRemoteId(),
+    images: HarnessPromptImage[] = [],
+    files: { receiptId: string }[] = [],
+    mode: 'queue' | 'steer' = 'queue',
+  ): Promise<void> {
+    this.invalidateSessionListInFlight()
     const timeZone = clientTimeZone()
     const content = [
       ...files.map(file => ({ type: 'file' as const, receiptId: file.receiptId })),
@@ -866,7 +1068,7 @@ export class HarnessAlphaClient {
       request: {
         requestId,
         sessionId,
-        mode: 'queue',
+        mode,
         content,
         ...(timeZone === undefined ? {} : { clientTimeZone: timeZone }),
       },
@@ -874,6 +1076,7 @@ export class HarnessAlphaClient {
   }
 
   async sessionCancel(sessionId: string): Promise<void> {
+    this.invalidateSessionListInFlight()
     const result = await this.callValue<{ accepted: true }>('session/cancel', { request: { sessionId } })
     if (result.accepted !== true) throw new RemoteGatewayError('INVALID_MESSAGE', 'The Host did not accept the stop request.')
   }
@@ -924,6 +1127,12 @@ export class HarnessAlphaClient {
     return result
   }
 
+  async hostCreateDirectory(path: string, name: string): Promise<string> {
+    const value = await this.callValue<unknown>('directoryPicker/createDirectory', { path, name })
+    if (typeof value !== 'string' || !value) throw new RemoteGatewayError('INVALID_MESSAGE', 'Invalid directory creation response.')
+    return value
+  }
+
   async workspaceList(): Promise<HarnessWorkspaceList> {
     const source = await this.gateway.open('workspace/follow', { args: {} })
     const iterator = source[Symbol.asyncIterator]()
@@ -939,6 +1148,7 @@ export class HarnessAlphaClient {
   }
 
   async workspaceCreate(path: string): Promise<{ workspace: HarnessWorkspaceView; created: boolean }> {
+    this.invalidateSessionListInFlight()
     const result = await this.callValue<{ workspace: HarnessWorkspaceView; created: boolean }>('workspace/create', { request: { path } })
     if (typeof result.workspace?.workspaceId !== 'string') {
       throw new RemoteGatewayError('INVALID_MESSAGE', 'The Host returned an invalid workspace.')
@@ -947,6 +1157,7 @@ export class HarnessAlphaClient {
   }
 
   async workspaceRename(workspaceId: string, title: string): Promise<HarnessWorkspaceView> {
+    this.invalidateSessionListInFlight()
     const result = await this.callValue<{ workspace: HarnessWorkspaceView }>('workspace/rename', { request: { workspaceId, title } })
     if (typeof result.workspace?.workspaceId !== 'string') {
       throw new RemoteGatewayError('INVALID_MESSAGE', 'The Host returned an invalid workspace.')
@@ -955,10 +1166,12 @@ export class HarnessAlphaClient {
   }
 
   async workspaceDelete(workspaceId: string): Promise<void> {
+    this.invalidateSessionListInFlight()
     await this.callValue('workspace/delete', { request: { workspaceId } })
   }
 
   async workspaceArchiveSession(sessionId: string, options?: { stopActivity?: boolean }): Promise<string[]> {
+    this.invalidateSessionListInFlight()
     const request: { sessionId: string; stopActivity?: boolean } = {
       sessionId,
       stopActivity: options?.stopActivity ?? true,
@@ -968,21 +1181,25 @@ export class HarnessAlphaClient {
   }
 
   async workspaceUnarchiveSession(sessionId: string): Promise<string[]> {
+    this.invalidateSessionListInFlight()
     const result = await this.callValue<{ archivedSessionIds: string[] }>('workspace/unarchiveSession', { request: { sessionId } })
     return Array.isArray(result.archivedSessionIds) ? result.archivedSessionIds : []
   }
 
   async workspacePinSession(sessionId: string): Promise<string[]> {
+    this.invalidateSessionListInFlight()
     const result = await this.callValue<{ pinnedSessionIds: string[] }>('workspace/pinSession', { request: { sessionId } })
     return Array.isArray(result.pinnedSessionIds) ? result.pinnedSessionIds : []
   }
 
   async workspaceUnpinSession(sessionId: string): Promise<string[]> {
+    this.invalidateSessionListInFlight()
     const result = await this.callValue<{ pinnedSessionIds: string[] }>('workspace/unpinSession', { request: { sessionId } })
     return Array.isArray(result.pinnedSessionIds) ? result.pinnedSessionIds : []
   }
 
   async sessionRename(sessionId: string, title: string): Promise<{ title: string; seq: number }> {
+    this.invalidateSessionListInFlight()
     return this.callValue<{ title: string; seq: number }>('session/rename', { request: { sessionId, title } })
   }
 
@@ -1029,6 +1246,17 @@ export class HarnessAlphaClient {
     return this.callValue<ScheduleUpdateResult>('schedule/update', {
       request,
     })
+  }
+
+  async scheduleSetActive(id: string, active: boolean, expectedUpdatedAt: string | null): Promise<ScheduleCatalogEntry | undefined> {
+    const result = await this.callValue<ScheduleCatalogEntry | { id: string; code: string }>('schedule/edit', {
+      request: { id, action: 'update', patch: { active }, expectedUpdatedAt },
+    })
+    if (typeof result !== 'object' || result === null || 'code' in result
+      || result.id !== id || result.status !== (active ? 'active' : 'paused')) {
+      return undefined
+    }
+    return result
   }
 
   async scheduleDelete(sessionId: string, id: string): Promise<ScheduleDeleteResult> {
@@ -1135,8 +1363,15 @@ export class HarnessAlphaClient {
     })
   }
 
-  private async callValue<T>(endpoint: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
-    const value = await this.gateway.call<T | RemoteGatewayResult<T>>(endpoint, { args }, signal)
+  private async callValue<T>(
+    endpoint: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+    options?: RemoteGatewayOptions,
+  ): Promise<T> {
+    const value = options === undefined
+      ? await this.gateway.call<T | RemoteGatewayResult<T>>(endpoint, { args }, signal)
+      : await this.gateway.call<T | RemoteGatewayResult<T>>(endpoint, { args }, signal, options)
     if (isRecord(value) && value.ok === true) return value.value as T
     if (isRecord(value) && value.ok === false && isRecord(value.error)) {
       const error = value.error
@@ -1156,7 +1391,15 @@ export class HarnessAlphaClient {
     handle.iterator = iterator
     while (this.events === handle) {
       const next = await iterator.next()
-      if (next.done) return
+      if (next.done) {
+        if (this.events === handle) {
+          this.events = undefined
+          if (!handle.controller.signal.aborted) {
+            this.emitFrame({ rpcId: '', payload: { type: 'stream/closed', reason: 'completed' } })
+          }
+        }
+        return
+      }
       this.routeEventFrame(next.value)
     }
   }
@@ -1168,7 +1411,15 @@ export class HarnessAlphaClient {
     handle.iterator = iterator
     while (this.control === handle) {
       const next = await iterator.next()
-      if (next.done) return
+      if (next.done) {
+        if (this.control === handle) {
+          this.control = undefined
+          if (!handle.controller.signal.aborted) {
+            this.emitFrame({ rpcId: '', payload: { type: 'stream/closed', reason: 'completed' } })
+          }
+        }
+        return
+      }
       this.routeControlFrame(next.value)
     }
   }
@@ -1197,7 +1448,12 @@ export class HarnessAlphaClient {
 
   private entriesFromSessionFollow(handle: SessionFollowHandle, value: unknown): HarnessHistoryEntry[] {
     if (this.host.sessionFormat !== 3 || !isRecord(value) || value.type !== 'assistant-stream') {
-      return entriesFromFollowValue(value)
+      const entries = entriesFromFollowValue(value)
+      for (const entry of entries) {
+        handle.durableCursor = Math.max(handle.durableCursor, entry.event.seq)
+        handle.transientInGap = 0
+      }
+      return entries
     }
     const frame = isRecord(value.frame) ? value.frame : undefined
     if (frame === undefined || typeof frame.type !== 'string') return []
@@ -1207,7 +1463,20 @@ export class HarnessAlphaClient {
     }
     const attempt = handle.assistant
     if (frame.type === 'end') {
-      if (attempt !== undefined && frame.attemptId === attempt.attemptId) handle.assistant = undefined
+      if (attempt !== undefined && frame.attemptId === attempt.attemptId) {
+        handle.assistant = undefined
+        if (isRecord(frame.outcome) && frame.outcome.kind === 'abandoned') {
+          handle.transientInGap += 1
+          return [{
+            event: {
+              type: 'assistant/attempt-abandoned',
+              seq: nextTransientSeq(handle, attempt),
+              time: Date.now(),
+              data: { turn: attempt.turn, step: attempt.step, attemptId: attempt.attemptId },
+            },
+          }]
+        }
+      }
       return []
     }
     if (frame.type !== 'chunk' || attempt === undefined
@@ -1216,10 +1485,11 @@ export class HarnessAlphaClient {
       || typeof frame.time !== 'number'
       || !isRecord(frame.chunk)) return []
     attempt.nextIndex += 1
+    handle.transientInGap += 1
     return [{
       event: {
         type: 'assistant/chunk',
-        seq: attempt.startedAfterSeq + 1 - 1 / (attempt.nextIndex + 1),
+        seq: nextTransientSeq(handle, attempt),
         time: frame.time,
         data: { turn: attempt.turn, step: attempt.step, chunk: frame.chunk },
       },
@@ -1234,11 +1504,75 @@ export class HarnessAlphaClient {
       this.eventHostHome = typeof host?.home === 'string' ? host.home : undefined
       return
     }
+    if (value.type === 'emit' && typeof value.event === 'string' && Array.isArray(value.args)) {
+      this.routeForwardedEvent(value.event, value.args)
+      return
+    }
     if (value.type === 'waterfall' && typeof value.eventId === 'string' && typeof value.agentId === 'string' && isRecord(value.request)) {
       this.routeWaterfall(value.event, value.eventId, value.agentId, value.request)
       return
     }
     if (value.type === 'cancel' && typeof value.eventId === 'string') this.cancelRemoteEvent(value.eventId)
+  }
+
+  private routeForwardedEvent(event: string, args: unknown[]): void {
+    switch (event) {
+      case 'api-session/added': {
+        const session = normalizeSession(args[0])
+        if (session === undefined) return
+        this.invalidateSessionListInFlight()
+        const known = this.sessionsCache.has(session.sessionId)
+        this.sessionsCache.set(session.sessionId, session)
+        this.emitFrame({ rpcId: '', payload: { type: 'session/added', session, known } })
+        return
+      }
+      case 'api-session/removed': {
+        const sessionId = args[0]
+        if (typeof sessionId !== 'string' || sessionId.length === 0) return
+        this.invalidateSessionListInFlight()
+        const existed = this.sessionsCache.delete(sessionId)
+        this.emitFrame({ rpcId: '', payload: { type: 'session/removed', sessionId, existed } })
+        return
+      }
+      case 'api-session/status': {
+        const sessionId = args[0]
+        const running = args[1]
+        if (typeof sessionId !== 'string' || sessionId.length === 0 || typeof running !== 'boolean') return
+        this.invalidateSessionListInFlight()
+        const cached = this.sessionsCache.get(sessionId)
+        if (cached !== undefined && cached.running !== running) {
+          this.sessionsCache.set(sessionId, { ...cached, running })
+        }
+        this.emitFrame({ rpcId: '', payload: { type: 'session/status', sessionId, running } })
+        return
+      }
+      case 'api-session/activity': {
+        const sessionId = args[0]
+        const updatedAt = args[1]
+        if (typeof sessionId !== 'string' || sessionId.length === 0 || typeof updatedAt !== 'number' || !Number.isFinite(updatedAt)) return
+        this.invalidateSessionListInFlight()
+        const cached = this.sessionsCache.get(sessionId)
+        if (cached !== undefined && updatedAt > cached.updatedAt) {
+          this.sessionsCache.set(sessionId, { ...cached, updatedAt })
+        }
+        this.emitFrame({ rpcId: '', payload: { type: 'session/activity', sessionId, updatedAt } })
+        return
+      }
+      case 'api-session/error': {
+        const sessionId = args[0]
+        const message = args[1]
+        if (typeof sessionId !== 'string' || sessionId.length === 0) return
+        this.emitFrame({
+          rpcId: '',
+          payload: {
+            type: 'session/error',
+            sessionId,
+            ...(typeof message === 'string' ? { message } : {}),
+          },
+        })
+        return
+      }
+    }
   }
 
   private routeWaterfall(event: unknown, eventId: string, sessionId: string, request: Record<string, unknown>): void {
@@ -1301,18 +1635,60 @@ export class HarnessAlphaClient {
   private routeControlFrame(value: unknown): void {
     if (!isRecord(value) || typeof value.type !== 'string') return
     if (value.type === 'baseline' && isRecord(value.value) && isRecord(value.value.projections)) {
-      for (const [sessionId, block] of Object.entries(value.value.projections)) this.applyProjectionBaseline(sessionId, block)
+      let catalogChanged = false
+      for (const [sessionId, block] of Object.entries(value.value.projections)) {
+        if (this.hasLoadedSessionList && !this.sessionsCache.has(sessionId)) catalogChanged = true
+        this.applyProjectionBaseline(sessionId, block)
+      }
+      if (catalogChanged) this.emitCatalogChanged('control-baseline')
       return
     }
-    if (value.type === 'projection' && typeof value.sessionId === 'string' && typeof value.key === 'string') {
-      this.applyProjection(value.sessionId, value.key, value.value, typeof value.seq === 'number' ? value.seq : undefined)
+    if (value.type === 'projection' && typeof value.sessionId === 'string') {
+      const seq = typeof value.seq === 'number' ? value.seq : undefined
+      if (Array.isArray(value.changes)) {
+        let emitted = false
+        for (const change of value.changes) {
+          if (!isRecord(change) || typeof change.key !== 'string') continue
+          if (!emitted && this.hasLoadedSessionList && !this.sessionsCache.has(value.sessionId)) {
+            emitted = true
+            this.emitCatalogChanged('control-projection', value.sessionId)
+          }
+          this.applyProjection(value.sessionId, change.key, change.val, seq)
+        }
+        return
+      }
+      if (typeof value.key === 'string') {
+        if (this.hasLoadedSessionList && !this.sessionsCache.has(value.sessionId)) {
+          this.emitCatalogChanged('control-projection', value.sessionId)
+        }
+        this.applyProjection(value.sessionId, value.key, value.value, seq)
+      }
     }
+  }
+
+  private emitCatalogChanged(reason: string, sessionId?: string): void {
+    this.emitFrame({
+      rpcId: '',
+      payload: {
+        type: 'session/catalog-changed',
+        reason,
+        ...(sessionId === undefined ? {} : { sessionId }),
+      },
+    })
   }
 
   private applyProjectionBaseline(sessionId: string, block: unknown): void {
     if (!isRecord(block) || !isRecord(block.values)) return
     const seq = typeof block.asOfSeq === 'number' ? block.asOfSeq : undefined
     const values = normalizeProjectionValues(block.values)
+    // Only a complete baseline for this session can clear a missing detail key.
+    // List summaries and unrelated control changes must leave it alone.
+    const detail = this.followOnlyProjection
+    if (detail !== undefined) {
+      const value = Object.hasOwn(values, detail) ? values[detail] : undefined
+      delete values[detail]
+      this.applyProjection(sessionId, detail, value, seq)
+    }
     const cached = this.sessionsCache.get(sessionId)
     if (cached !== undefined) {
       this.sessionsCache.set(sessionId, {
@@ -1324,11 +1700,18 @@ export class HarnessAlphaClient {
   }
 
   private applyProjection(sessionId: string, key: string, value: unknown, seq?: number): void {
+    if (key === this.followOnlyProjection) {
+      if (this.sessionFollow?.sessionId === sessionId) {
+        this.emitFrame({ rpcId: '', payload: { type: 'session/projection', sessionId, key, value, seq } })
+      }
+      return
+    }
     const projectedValue = normalizeProjectionValue(key, value)
     const cached = this.sessionsCache.get(sessionId)
     if (cached !== undefined) {
       this.sessionsCache.set(sessionId, {
         ...cached,
+        ...(key === 'title' && typeof projectedValue === 'string' && projectedValue !== '' ? { title: projectedValue } : {}),
         projections: {
           asOfSeq: seq ?? cached.projections?.asOfSeq,
           values: { ...cached.projections?.values, [key]: projectedValue },
@@ -1347,6 +1730,9 @@ export class HarnessAlphaClient {
   }
 
   private emitStreamFailure(handle: StreamHandle, active: StreamHandle | undefined, error: unknown): void {
+    if (this.events === handle) this.events = undefined
+    if (this.control === handle) this.control = undefined
+    if (this.sessionFollow === handle) this.sessionFollow = undefined
     if (active !== handle || handle.controller.signal.aborted) return
     const failure = this.gateway.failure(error)
     this.emitFrame({ rpcId: '', payload: { type: 'stream/closed', reason: 'failed', error: failure } })
@@ -1522,19 +1908,23 @@ function normalizeSession(value: unknown): HarnessRemoteSession | undefined {
     || typeof value.running !== 'boolean'
     || typeof value.blank !== 'boolean') return undefined
   const session = value as unknown as HarnessRemoteSession
+  const projections = session.projections === undefined
+    ? undefined
+    : {
+        ...session.projections,
+        ...(isRecord(session.projections.values)
+          ? { values: normalizeProjectionValues(session.projections.values) }
+          : {}),
+      }
+  const projectedTitle = isRecord(projections?.values) && typeof projections.values.title === 'string' && projections.values.title !== ''
+    ? projections.values.title
+    : undefined
+  const title = typeof session.title === 'string' && session.title !== '' ? session.title : projectedTitle
   return {
     ...session,
+    ...(title === undefined ? {} : { title }),
     ...(session.agentPreset === undefined ? {} : { agentPreset: normalizeAgentPreset(session.agentPreset) as string }),
-    ...(session.projections === undefined
-      ? {}
-      : {
-          projections: {
-            ...session.projections,
-            ...(isRecord(session.projections.values)
-              ? { values: normalizeProjectionValues(session.projections.values) }
-              : {}),
-          },
-        }),
+    ...(projections === undefined ? {} : { projections }),
   }
 }
 
@@ -1552,18 +1942,142 @@ function normalizeAgentPreset(value: unknown): unknown {
   return value === LEGACY_AGENT_PRESET ? LEGACY_AGENT_PRESET_TARGET : value
 }
 
-function normalizeWorkspaceList(value: Record<string, unknown>): HarnessWorkspaceList {
+export function normalizeWorkspaceList(value: Record<string, unknown>): HarnessWorkspaceList {
+  const rawItems = Array.isArray(value.items)
+    ? value.items.filter((item): item is Record<string, unknown> => isRecord(item) && typeof item.workspaceId === 'string')
+    : []
+  const pinnedSessionIds = Array.isArray(value.pinnedSessionIds)
+    ? [...new Set(value.pinnedSessionIds.filter((item): item is string => typeof item === 'string'))]
+    : rawItems.some(item => Array.isArray(item.pinnedSessionIds))
+      ? [...new Set(rawItems.flatMap(item =>
+          Array.isArray(item.pinnedSessionIds)
+            ? item.pinnedSessionIds.filter((id): id is string => typeof id === 'string')
+            : [],
+        ))]
+      : undefined
   return {
-    items: Array.isArray(value.items)
-      ? value.items.filter(item => isRecord(item) && typeof item.workspaceId === 'string') as HarnessWorkspaceView[]
-      : [],
+    items: rawItems as unknown as HarnessWorkspaceView[],
     archivedSessionIds: Array.isArray(value.archivedSessionIds)
       ? value.archivedSessionIds.filter((item): item is string => typeof item === 'string')
       : [],
-    pinnedSessionIds: Array.isArray(value.pinnedSessionIds)
-      ? value.pinnedSessionIds.filter((item): item is string => typeof item === 'string')
-      : [],
+    ...(pinnedSessionIds === undefined ? {} : { pinnedSessionIds }),
   }
+}
+
+type ReadOnlyHistoryEnvelope = {
+  records?: unknown[]
+  events?: unknown[]
+  hasMore?: boolean
+  throughSeq?: number
+  cursor?: number
+}
+
+const READ_ONLY_HISTORY_FALLBACK_CODES = new Set([
+  'METHOD_NOT_FOUND',
+  'method-not-found',
+  'gateway/method-not-found',
+  'gateway/arguments-invalid',
+  'FEATURE_NOT_SUPPORTED',
+  'UNSUPPORTED',
+  'unsupported',
+])
+
+function isReadOnlyHistoryFallbackError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  const code = (error as { code?: unknown }).code
+  return typeof code === 'string' && READ_ONLY_HISTORY_FALLBACK_CODES.has(code)
+}
+
+function sliceReadOnlyEntriesByMessageLimit(
+  entries: HarnessHistoryEntry[],
+  limit: number,
+): { events: HarnessHistoryEntry[]; sliced: boolean } {
+  if (limit <= 0) {
+    return { events: [], sliced: entries.length > 0 }
+  }
+  const groups: HarnessHistoryEntry[][] = []
+  let activeChunkGroup: HarnessHistoryEntry[] | undefined
+  for (const entry of entries) {
+    if (entry.event.type === 'assistant/chunk') {
+      if (activeChunkGroup === undefined) {
+        activeChunkGroup = [entry]
+        groups.push(activeChunkGroup)
+      } else {
+        activeChunkGroup.push(entry)
+      }
+    } else {
+      activeChunkGroup = undefined
+      groups.push([entry])
+    }
+  }
+  if (groups.length <= limit) {
+    return { events: entries, sliced: false }
+  }
+  return {
+    events: groups.slice(-limit).flat(),
+    sliced: true,
+  }
+}
+
+function readOnlyHistoryPageFromEnvelope(
+  value: unknown,
+  maxMessages?: number,
+  sliceOnlyWithoutRecords = false,
+): { page: HarnessSessionHistoryPage; usedRecords: boolean } | undefined {
+  let rawItems: unknown[] | undefined
+  let usedRecords = false
+  let hasMore = false
+  let explicitThroughSeq: number | undefined
+  if (Array.isArray(value)) {
+    rawItems = value
+  } else if (isRecord(value)) {
+    const records = Array.isArray(value.records) ? value.records : undefined
+    const events = Array.isArray(value.events) ? value.events : undefined
+    if (records !== undefined && (records.length > 0 || events === undefined)) {
+      rawItems = records
+      usedRecords = true
+    } else if (events !== undefined) {
+      rawItems = events
+    }
+    hasMore = value.hasMore === true
+    if (typeof value.throughSeq === 'number') explicitThroughSeq = value.throughSeq
+    else if (typeof value.cursor === 'number' && value.cursor >= 0) explicitThroughSeq = value.cursor
+  }
+  if (rawItems === undefined) return undefined
+  const converted = historyEntriesFromReadOnlyItems(rawItems)
+  const shouldSlice = maxMessages !== undefined && (!sliceOnlyWithoutRecords || !usedRecords)
+  const limit = shouldSlice ? (Number.isFinite(maxMessages) ? Math.max(0, Math.floor(maxMessages)) : 0) : undefined
+  const { events, sliced } = limit === undefined
+    ? { events: converted, sliced: false }
+    : sliceReadOnlyEntriesByMessageLimit(converted, limit)
+  let maxSeq: number | undefined
+  for (const entry of events) {
+    if (maxSeq === undefined || entry.event.seq > maxSeq) maxSeq = entry.event.seq
+  }
+  const throughSeq = explicitThroughSeq !== undefined && maxSeq !== undefined
+    ? Math.max(explicitThroughSeq, maxSeq)
+    : maxSeq ?? explicitThroughSeq
+  return {
+    page: {
+      events,
+      hasMore: hasMore || sliced,
+      ...(throughSeq === undefined ? {} : { throughSeq }),
+    },
+    usedRecords,
+  }
+}
+
+function historyEntriesFromReadOnlyItems(items: unknown[]): HarnessHistoryEntry[] {
+  const normalized = items.flatMap(item => {
+    if (!isRecord(item)) return []
+    if ((item.type === 'event' || item.type === 'chunks') && isRecord(item.event)) return [item]
+    if (typeof item.type === 'string' && typeof item.seq === 'number' && typeof item.time === 'number') {
+      return [{ type: 'event', event: item }]
+    }
+    if (isRecord(item.event)) return [{ type: 'event', event: item.event }]
+    return []
+  })
+  return historyEntriesFromRecords(normalized)
 }
 
 function historyEntriesFromRecords(records: unknown[]): HarnessHistoryEntry[] {
@@ -1630,6 +2144,61 @@ function assistantStreamAttempt(value: Record<string, unknown>, defaultNextIndex
         nextIndex,
       }
     : undefined
+}
+
+function nextTransientSeq(handle: SessionFollowHandle, attempt: AssistantStreamState): number {
+  const baseSeq = Math.max(handle.durableCursor, attempt.startedAfterSeq)
+  return baseSeq + 1 - 1 / (handle.transientInGap + 1)
+}
+
+function expandAssistantStreamRecords(stream: unknown[]): Array<{ time: number; chunk: Record<string, unknown> }> {
+  const chunks: Array<{ time: number; chunk: Record<string, unknown> }> = []
+  for (const record of stream) {
+    if (!isRecord(record) || typeof record.type !== 'string') continue
+    if (record.type === 'chunk') {
+      if (typeof record.time === 'number' && isRecord(record.chunk)) {
+        chunks.push({ time: record.time, chunk: record.chunk })
+      }
+      continue
+    }
+    if (typeof record.time0 !== 'number') continue
+    const dt = Array.isArray(record.dt) ? record.dt.filter((item): item is number => typeof item === 'number') : []
+    const chunkIndex = typeof record.index === 'number' ? record.index : undefined
+    if (record.type === 'text-chunks' || record.type === 'reasoning-chunks') {
+      const texts = Array.isArray(record.texts) ? record.texts.filter((item): item is string => typeof item === 'string') : []
+      let time = record.time0
+      for (let offset = 0; offset < texts.length; offset += 1) {
+        if (offset > 0) time += dt[offset - 1] ?? 0
+        chunks.push({
+          time,
+          chunk: {
+            type: record.type === 'text-chunks' ? 'text-delta' : 'reasoning-delta',
+            ...(chunkIndex === undefined ? {} : { index: chunkIndex }),
+            text: texts[offset]!,
+          },
+        })
+      }
+      continue
+    }
+    if (record.type === 'tool-call-chunks') {
+      const args = Array.isArray(record.args) ? record.args.filter((item): item is string => typeof item === 'string') : []
+      let time = record.time0
+      for (let offset = 0; offset < args.length; offset += 1) {
+        if (offset > 0) time += dt[offset - 1] ?? 0
+        chunks.push({
+          time,
+          chunk: {
+            type: 'tool-call-delta',
+            ...(chunkIndex === undefined ? {} : { index: chunkIndex }),
+            ...(typeof record.id === 'string' ? { id: record.id } : {}),
+            ...(typeof record.name === 'string' ? { name: record.name } : {}),
+            argumentsDelta: args[offset]!,
+          },
+        })
+      }
+    }
+  }
+  return chunks
 }
 
 function entriesFromChunkRun(event: Record<string, unknown>): HarnessHistoryEntry[] {

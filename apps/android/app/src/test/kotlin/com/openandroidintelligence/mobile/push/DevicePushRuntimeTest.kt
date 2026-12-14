@@ -43,15 +43,15 @@ class DevicePushRuntimeTest {
         assertEquals(PushCaptureStatus.DISABLED, runtime.onSms(sms).status)
     }
 
-    @Test fun installationConfigurationAndUnackedPerEndpointStateSurviveRealEncryptedFileRestart() = runBlocking {
+    @Test fun installationConfigurationAndPendingPerEndpointStateSurviveRealEncryptedFileRestart() = runBlocking {
         val file = temporary.newFile("push.bin")
         // An absent ciphertext file is the only valid empty state.
         val persistence = FileEncryptedOutboxPersistence(java.io.File(file.parentFile, "state.bin"))
         val runtime = ready(persistence)
         val event = runtime.onNotification(notification)
         assertEquals(PushCaptureStatus.ENQUEUED, event.status)
-        val transport = TestPushTransport { delivery -> if (delivery.endpoint == a) PushReceiptState.CONSUMED else PushReceiptState.ACCEPTED }
-        assertEquals(1, runtime.deliver(transport).acknowledged)
+        val transport = TestPushTransport { delivery -> if (delivery.endpoint == a) PushOutcome.DELIVERED else PushOutcome.NOT_SENT }
+        assertEquals(1, runtime.deliver(transport).delivered)
         val disk = persistence.read()!!
         assertFalse(disk.toString(Charsets.UTF_8).contains("secret notification body"))
         val recovered = runtime(persistence)
@@ -59,15 +59,15 @@ class DevicePushRuntimeTest {
         assertEquals(1, recovered.snapshot().pendingDeliveries)
         assertTrue(recovered.deliver(transport).paused)
         recovered.signInForPush(a)
-        transport.state = { PushReceiptState.CONSUMED }
-        assertEquals(1, recovered.deliver(transport).acknowledged)
+        transport.state = { PushOutcome.DELIVERED }
+        assertEquals(1, recovered.deliver(transport).delivered)
         assertEquals(0, recovered.snapshot().queuedEvents)
         assertEquals(PushCaptureStatus.DUPLICATE, recovered.onNotification(notification).status)
         assertEquals(listOf(a, b, b), transport.deliveries.map { it.endpoint })
-        assertEquals(1, transport.polls)
+        assertEquals(transport.deliveries[1].requestId, transport.deliveries[2].requestId)
     }
 
-    @Test fun retryingEndpointCannotStarveAcknowledgingEndpointAcrossBatchRestarts() = runBlocking {
+    @Test fun retryingEndpointCannotStarveOnlineEndpointAcrossBatchRestarts() = runBlocking {
         val persistence = InMemoryOutboxPersistence()
         var current = ready(persistence)
         val eventIds = (1L..65L).map { id ->
@@ -76,7 +76,7 @@ class DevicePushRuntimeTest {
             }.eventId!!
         }.toSet()
         val transport = TestPushTransport { delivery ->
-            if (delivery.endpoint == a) PushReceiptState.RETRY else PushReceiptState.CONSUMED
+            if (delivery.endpoint == a) PushOutcome.NOT_SENT else PushOutcome.DELIVERED
         }
         repeat(10) {
             assertTrue(current.deliver(transport).attempted <= 64)
@@ -90,7 +90,7 @@ class DevicePushRuntimeTest {
         assertEquals(0L, current.snapshot().expiredEvents)
         assertEquals(0L, current.snapshot().revokedDeliveries)
 
-        transport.state = { PushReceiptState.CONSUMED }
+        transport.state = { PushOutcome.DELIVERED }
         repeat(2) { current.deliver(transport) }
         assertEquals(0, runtime(persistence).snapshot().pendingDeliveries)
         assertEquals(65, transport.deliveries.count { it.endpoint == b })
@@ -111,11 +111,11 @@ class DevicePushRuntimeTest {
         }
         assertEquals(1, current.deliver(transport, maxDeliveries = 1).failures)
         val reopened = runtime(persistence).also { it.signInForPush(a) }
-        assertEquals(1, reopened.deliver(transport, maxDeliveries = 1).acknowledged)
+        assertEquals(1, reopened.deliver(transport, maxDeliveries = 1).delivered)
         assertEquals(listOf(b), sent.deliveries.map { it.endpoint })
         assertEquals(eventId, sent.deliveries.single().event.eventId)
         assertEquals(1, reopened.snapshot().pendingDeliveries)
-        assertEquals(1, reopened.deliver(sent, maxDeliveries = 1).acknowledged)
+        assertEquals(1, reopened.deliver(sent, maxDeliveries = 1).delivered)
         assertEquals(0, runtime(persistence).snapshot().queuedEvents)
     }
 
@@ -139,7 +139,7 @@ class DevicePushRuntimeTest {
         withTimeout(1_000) { interrupted.join() }
         assertTrue(sent.deliveries.isEmpty())
         val reopened = runtime(persistence).also { it.signInForPush(a) }
-        assertEquals(1, reopened.deliver(sent, maxDeliveries = 1).acknowledged)
+        assertEquals(1, reopened.deliver(sent, maxDeliveries = 1).delivered)
         assertEquals("Interrupted work must yield to the next target", listOf(b), sent.deliveries.map { it.endpoint })
         assertEquals(1, reopened.snapshot().pendingDeliveries)
     }
@@ -157,15 +157,16 @@ class DevicePushRuntimeTest {
         assertTrue(transport.deliveries.all { it.event.payloadJson.contains("secret sms body") })
     }
 
-    @Test fun promptAcceptanceIsNotReceiverAckAndMismatchedAckNeverCleansTheQueue() = runBlocking {
+    @Test fun 未经提交就返回的成功不能出队() = runBlocking {
         val runtime = ready()
         runtime.onSms(sms)
-        val transport = TestPushTransport { PushReceiptState.ACCEPTED }
-        assertEquals(0, runtime.deliver(transport).acknowledged)
+        val transport = object : PushTransport by TestPushTransport() {
+            override suspend fun send(delivery: PushDelivery, stillAuthorized: () -> Boolean, beginDispatch: () -> Unit) =
+                PushOutcome.DELIVERED
+        }
+        assertEquals(0, runtime.deliver(transport).delivered)
         assertEquals(2, runtime.snapshot().pendingDeliveries)
-        transport.receiptOverride = { delivery -> PushReceipt(delivery.endpoint.remoteTarget.copy(accountEpoch = 9).endpoint(), delivery.event.eventId, "delivery", PushReceiptState.CONSUMED) }
-        assertEquals(0, runtime.deliver(transport).acknowledged)
-        assertEquals(2, runtime.snapshot().pendingDeliveries)
+        assertEquals(2, runtime.deliver(TestPushTransport()).delivered)
     }
 
     @Test fun independentScopesAndSystemPermissionsAreRecheckedOnCollectionAndDelivery() = runBlocking {
@@ -198,13 +199,14 @@ class DevicePushRuntimeTest {
         val unrelated = runtime.onNotification(notification.copy(notificationKey = "unrelated", title = null, body = null))
         assertEquals(PushCaptureStatus.ENQUEUED, unrelated.status)
         applyScope(setOf("test.app"), setOf("TITLE", "body"))
-        assertEquals(setOf(unrelated.eventId), runtime.pendingRevocations().single().eventIds)
+        assertEquals(1L, runtime.snapshot().revokedDeliveries)
+        assertEquals(0, runtime.snapshot().queuedEvents)
         assertEquals(PushCaptureStatus.OUT_OF_SCOPE, runtime.onNotification(notification.copy(packageName = "not.allowed")).status)
         assertEquals(PushCaptureStatus.OUT_OF_SCOPE, runtime.onNotification(notification.copy(title = "other", body = "other")).status)
         assertEquals(PushCaptureStatus.ENQUEUED, runtime.onNotification(notification.copy(body = "content")).status)
         assertEquals(PushCaptureStatus.ENQUEUED, runtime.onNotification(notification.copy(title = "other")).status)
         val transport = TestPushTransport()
-        assertEquals(2, runtime.deliver(transport).acknowledged)
+        assertEquals(2, runtime.deliver(transport).delivered)
         assertTrue(transport.deliveries.any { "test title" in it.event.payloadJson && "content" in it.event.payloadJson })
         assertTrue(transport.deliveries.any { "secret notification body" in it.event.payloadJson })
     }
@@ -230,12 +232,11 @@ class DevicePushRuntimeTest {
         val never = CompletableDeferred<Unit>()
         val transport = object : PushTransport {
             override suspend fun verifyEndpoint(endpoint: PushEndpoint) = EndpointVerification.VALID
-            override suspend fun send(delivery: PushDelivery, stillAuthorized: () -> Boolean): PushReceipt {
+            override suspend fun send(delivery: PushDelivery, stillAuthorized: () -> Boolean, beginDispatch: () -> Unit): PushOutcome {
                 entered.complete(Unit)
                 never.await()
                 error("MUST_BE_CANCELLED")
             }
-            override suspend fun poll(delivery: PushDelivery, deliveryId: String, stillAuthorized: () -> Boolean) = send(delivery, stillAuthorized)
         }
         val run = async { runtime.deliver(transport) }
         entered.await()
@@ -245,7 +246,7 @@ class DevicePushRuntimeTest {
         assertEquals(PushCaptureStatus.LOGGED_OUT, runtime.onNotification(notification).status)
         val recoveredTransport = TestPushTransport()
         runtime.signInForPush(a)
-        assertEquals(2, runtime.deliver(recoveredTransport).acknowledged)
+        assertEquals(2, runtime.deliver(recoveredTransport).delivered)
         assertEquals(setOf(a, b), recoveredTransport.verified.toSet())
         assertEquals(2, recoveredTransport.verified.size)
     }
@@ -300,13 +301,13 @@ class DevicePushRuntimeTest {
         assertEquals(1L, runtime.snapshot().expiredEvents)
     }
 
-    @Test fun restartWithWallClockRollbackKeepsUnacknowledgedEventsAndTheirOriginalDeadline() = runBlocking {
+    @Test fun restartWithWallClockRollbackKeepsPendingEventsAndTheirOriginalDeadline() = runBlocking {
         val persistence = InMemoryOutboxPersistence()
         val original = runtime(persistence)
         original.configure(configuration().copy(retentionHours = 1))
         original.signInForPush(a)
         original.onSms(sms)
-        val sent = TestPushTransport { PushReceiptState.ACCEPTED }
+        val sent = TestPushTransport { PushOutcome.NOT_SENT }
         original.deliver(sent)
         val before = sent.deliveries.first().event
         clock.epoch -= PUSH_HOUR_MS
@@ -314,7 +315,7 @@ class DevicePushRuntimeTest {
         assertEquals(1, restarted.snapshot().queuedEvents)
         assertEquals(0L, restarted.snapshot().expiredEvents)
         restarted.signInForPush(a)
-        val after = TestPushTransport { PushReceiptState.ACCEPTED }
+        val after = TestPushTransport { PushOutcome.NOT_SENT }
         restarted.deliver(after)
         assertEquals(before, after.deliveries.first().event)
         clock.elapsed += PUSH_HOUR_MS
@@ -361,6 +362,39 @@ class DevicePushRuntimeTest {
         assertTrue(runtime.isCollectionAllowed(PushKind.SMS))
     }
 
+    @Test fun 大于六十四千字节的短信保留多行全文和游标并在重启后去重() = runBlocking {
+        val memory = InMemoryOutboxPersistence()
+        val long = sms.copy(body = " 前一行\n" + "文".repeat(65_537) + "\r\n 结尾 ")
+        val source = ready(memory)
+        assertEquals(PushCaptureStatus.ENQUEUED, source.onSms(long).status)
+        val restored = runtime(memory).apply { signInForPush(a) }
+        assertEquals(PushSmsCursor(long.providerId, long.receivedAtEpochMs), restored.smsCursor())
+        assertEquals(PushCaptureStatus.DUPLICATE, restored.onSms(long).status)
+        val transport = TestPushTransport()
+        restored.deliver(transport)
+        val payload = com.openandroidintelligence.gateway.schema.Json.parse(transport.deliveries.first().event.payloadJson)
+        with(com.openandroidintelligence.gateway.schema.JsonFields) {
+            assertEquals(long.body, string(obj(field(obj(payload), "record")), "body"))
+        }
+    }
+
+    @Test fun 整条放不下时逐目标记录失败并允许下一条短信入队() = runBlocking {
+        val memory = InMemoryOutboxPersistence()
+        val local = ready(memory)
+        local.configure(configuration().copy(maxQueueBytes = 8_192))
+        val rejected = local.onSms(sms.copy(body = "文".repeat(3_000)))
+        assertEquals(PushCaptureStatus.TOO_LARGE, rejected.status)
+        val recovered = runtime(memory).apply { signInForPush(a) }
+        assertEquals(PushSmsCursor(sms.providerId, sms.receivedAtEpochMs), recovered.smsCursor())
+        assertEquals(0, recovered.snapshot().queuedEvents)
+        assertEquals(setOf(a.remoteTarget.identity, b.remoteTarget.identity), recovered.snapshot().lastFailureByTarget.keys)
+        assertTrue(recovered.snapshot().lastFailureByTarget.values.all {
+            it.eventId == rejected.eventId && it.reason == PushOutcome.TOO_LARGE
+        })
+        assertEquals(PushCaptureStatus.ENQUEUED, recovered.onSms(sms.copy(providerId = 43)).status)
+        assertEquals(2, recovered.deliver(TestPushTransport()).delivered)
+    }
+
     @Test fun invalidSettingsAndOversizePayloadAreRejectedWithoutInventingAnEvent() {
         assertThrows(IllegalArgumentException::class.java) { PushConfiguration(retentionHours = 0) }
         assertThrows(IllegalArgumentException::class.java) { PushConfiguration(retentionHours = 169) }
@@ -368,48 +402,45 @@ class DevicePushRuntimeTest {
         assertEquals(PushCaptureStatus.TOO_LARGE, runtime.onSms(sms.copy(body = "x".repeat(MAX_PUSH_EVENT_BYTES))).status)
         assertEquals(0, runtime.snapshot().queuedEvents)
     }
-    @Test fun remoteRevocationHookRunsAfterLocalCommitAndCannotRollItBackWhenItThrows() {
+    @Test fun 配置撤销落盘后调度失败不能回滚原决定() {
         val runtime = ready()
         runtime.onSms(sms)
-        val revoked = mutableListOf<PushRevocation>()
-        runtime.onRevocationAvailable = {
+        runtime.onWorkAvailable = {
             assertEquals(0, runtime.snapshot().queuedEvents)
             assertFalse(runtime.snapshot().configuration.sms.enabled)
-            revoked += runtime.pendingRevocations()
-            throw IllegalStateException("network offline")
+            throw IllegalStateException("网络离线")
         }
         runtime.configure(PushConfiguration())
-        assertEquals(setOf(a, b), revoked.map { it.endpoint }.toSet())
-        assertTrue(runtime.revocationCallbackFailed)
+        assertEquals(2L, runtime.snapshot().revokedDeliveries)
+        assertTrue(runtime.schedulingFailed)
         assertFalse(runtime.snapshot().configuration.notifications.enabled)
         assertEquals(0, runtime.snapshot().queuedEvents)
     }
 
-    @Test fun wideningScopeKeepsUnacknowledgedContentAndDoesNotRevokeItsRoute() = runBlocking {
+    @Test fun wideningScopeKeepsPendingContentAndDoesNotRevokeItsRoute() = runBlocking {
         val runtime = ready()
         runtime.onNotification(notification)
-        val revoked = mutableListOf<PushRevocation>()
-        runtime.onRevocationAvailable = { revoked += runtime.pendingRevocations() }
         runtime.configure(configuration().let { it.copy(notifications = it.notifications.copy(
             scope = it.notifications.scope.copy(packageIds = setOf("test.app", "another.app")))) })
         assertEquals(1, runtime.snapshot().queuedEvents)
-        assertTrue(revoked.isEmpty())
+        assertEquals(0L, runtime.snapshot().revokedDeliveries)
         val transport = TestPushTransport()
-        assertEquals(2, runtime.deliver(transport).acknowledged)
+        assertEquals(2, runtime.deliver(transport).delivered)
     }
 
-    @Test fun shorteningLocalRetentionKeepsTheOriginalReceiptAndUnconfirmedEvent() = runBlocking {
+    @Test fun shorteningLocalRetentionKeepsTheOriginalRequestAndPendingEvent() = runBlocking {
         val runtime = ready()
         runtime.onSms(sms)
-        val transport = TestPushTransport { PushReceiptState.ACCEPTED }
+        val transport = TestPushTransport { PushOutcome.NOT_SENT }
         runtime.deliver(transport)
         val original = transport.deliveries.first().event
         runtime.configure(configuration().copy(retentionHours = 1))
-        transport.state = { PushReceiptState.RETRY }
+        transport.state = { PushOutcome.NOT_SENT }
         runtime.deliver(transport)
-        transport.state = { PushReceiptState.CONSUMED }
+        transport.state = { PushOutcome.DELIVERED }
         runtime.deliver(transport)
-        assertEquals(4, transport.polls)
+        assertEquals(6, transport.deliveries.size)
+        assertEquals(2, transport.deliveries.map { it.requestId }.distinct().size)
         assertTrue(transport.deliveries.all { it.event == original })
     }
 
@@ -431,24 +462,20 @@ internal fun DevicePushRuntime.signInForPush(endpoint: PushEndpoint) {
 }
 
 /** 队列状态测试使用的传输替身。 */
-internal class TestPushTransport(var state: (PushDelivery) -> PushReceiptState = { PushReceiptState.CONSUMED }) : PushTransport {
+internal class TestPushTransport(var state: (PushDelivery) -> PushOutcome = { PushOutcome.DELIVERED }) : PushTransport {
     val deliveries = mutableListOf<PushDelivery>()
     val verified = mutableListOf<PushEndpoint>()
-    var polls = 0
     var beforeVerify: (() -> Unit)? = null
-    var receiptOverride: ((PushDelivery) -> PushReceipt)? = null
     override suspend fun verifyEndpoint(endpoint: PushEndpoint): EndpointVerification {
         verified += endpoint
         beforeVerify?.invoke()
         return EndpointVerification.VALID
     }
-    override suspend fun send(delivery: PushDelivery, stillAuthorized: () -> Boolean): PushReceipt {
+    override suspend fun send(delivery: PushDelivery, stillAuthorized: () -> Boolean, beginDispatch: () -> Unit): PushOutcome {
         check(stillAuthorized())
         deliveries += delivery
-        return receiptOverride?.invoke(delivery) ?: PushReceipt(delivery.endpoint, delivery.event.eventId, "delivery", state(delivery))
-    }
-    override suspend fun poll(delivery: PushDelivery, deliveryId: String, stillAuthorized: () -> Boolean): PushReceipt {
-        polls++
-        return send(delivery, stillAuthorized)
+        val result = state(delivery)
+        if (result != PushOutcome.NOT_SENT) beginDispatch()
+        return result
     }
 }

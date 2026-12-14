@@ -3,7 +3,7 @@ package com.openandroidintelligence.mobile.push
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/** 队列与回执在同一把锁下交换加密后的完整状态。 */
+/** 正文与逐目标发送状态在同一把锁下交换加密后的完整状态。 */
 internal class PushStateJournal(
     private val store: EncryptedPushStateStore,
     private val clock: PushClock,

@@ -6,6 +6,7 @@ import { stripTypeScriptTypes } from 'node:module';
 import { SourceTextModule, SyntheticModule } from 'node:vm';
 import * as http from 'node:http';
 import * as fs from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
 import * as path from 'node:path';
 import * as url from 'node:url';
 import * as crypto from 'node:crypto';
@@ -24,12 +25,12 @@ for (const entry of source.files.filter(entry => entry.path.endsWith('.ts'))) {
     identifier: entry.path, initializeImportMeta(meta) { meta.url = new URL(entry.path, fixtureRoot).href; },
   }));
 }
-const namespaces = new Map([['node:http', http], ['node:fs', fs], ['node:path', path], ['node:url', url],
+const namespaces = new Map([['node:http', http], ['node:fs', fs], ['node:fs/promises', fsPromises], ['node:path', path], ['node:url', url],
   ['node:crypto', crypto], ['node:net', net], ['ws', ws], ['zod', { z }]]);
 const externals = new Map();
 const root = modules.get('apps/server/src/server.ts');
 await root.link((specifier, referencing) => {
-  if (specifier === '@dsh-remote/protocol') return modules.get('packages/protocol/src/index.ts');
+  if (specifier === '@ds-harness-remote/protocol') return modules.get('packages/protocol/src/index.ts');
   if (specifier.startsWith('.')) return modules.get(path.posix.normalize(path.posix.join(path.posix.dirname(referencing.identifier), specifier.replace(/\.js$/, '.ts'))));
   if (!namespaces.has(specifier)) throw Error(`未登记导入：${specifier}`);
   if (!externals.has(specifier)) {
@@ -49,6 +50,6 @@ app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening');
 process.stdout.write(`${JSON.stringify({ origin: `http://127.0.0.1:${app.server.address().port}`, account: 'fixture@example.test', password: 'fixture-local-password' })}\n`);
 const input = createInterface({ input: process.stdin });
 await once(input, 'close');
-app.gateway.close(); await new Promise(resolve => app.server.close(resolve));
+await app.close();
 const trash = new URL('../../.worktrees/trash/', import.meta.url); await mkdir(trash, { recursive: true });
 await rename(stateDirectory, new URL(`fixed-server-${Date.now()}`, trash));

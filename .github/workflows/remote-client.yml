@@ -282,6 +282,9 @@ jobs:
       - name: 手机 MCP 官方客户端与进程内桥回归
         run: npm run test:phone-mcp:unit
 
+      - name: 安装固定 Remote 互通探针依赖
+        run: npm ci --prefix tools/remote-interop --prefer-offline --no-audit --fund=false
+
       - name: 固定 ACP 投影及媒体原文回归
         run: npm run test:remote
 

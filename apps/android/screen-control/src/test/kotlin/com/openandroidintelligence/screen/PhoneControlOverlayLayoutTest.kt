@@ -23,8 +23,9 @@ class PhoneControlOverlayLayoutTest {
         val density = context.resources.displayMetrics.density
         val panel = PhoneControlOverlayView(
             context, systemPhoneControlOverlayColors(context),
-            context.getString(R.string.remote_phone_push_recipient_title),
-            "1234567890\n".repeat(80), { error("测量时不能批准") }, { error("测量时不能停止") },
+            context.getString(R.string.remote_phone_sms_confirmation_title),
+            context.getString(R.string.remote_phone_sms_confirmation, "+15550000777", 7, "1234567890\n".repeat(80)),
+            { error("测量时不能批准") }, { error("测量时不能停止") },
         )
         fun limit(dp: Int) = MeasureSpec.makeMeasureSpec((dp * density).roundToInt(), MeasureSpec.AT_MOST)
         panel.measure(limit(640), limit(320))

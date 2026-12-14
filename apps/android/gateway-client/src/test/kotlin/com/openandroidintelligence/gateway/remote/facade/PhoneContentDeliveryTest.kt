@@ -44,7 +44,7 @@ class PhoneContentDeliveryTest {
                         current = false
                         throw ControlRequestException("REMOTE_AUTHORIZATION_CHANGED")
                     }
-                    if (!contentCurrent || contentCurrentByRequest[context.scope.key.requestId] == false) throw ControlRequestException("PUSH_DELIVERY_REVOKED")
+                    if (!contentCurrent || contentCurrentByRequest[context.scope.key.requestId] == false) throw ControlRequestException("LOCAL_AUTHORIZATION_CHANGED")
                 }, ui = if (screenAction) ControlValue.Object(mapOf(
                     "snapshotId" to ControlValue.Text("private-snapshot"),
                     "nodes" to ControlValue.Array(listOf(ControlValue.Text(SECRET))),

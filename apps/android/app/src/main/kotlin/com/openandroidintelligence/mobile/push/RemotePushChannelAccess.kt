@@ -1,15 +1,18 @@
 package com.openandroidintelligence.mobile.push
 
 import com.openandroidintelligence.conversation.data.remote.AcpSessionCarrier
+import com.openandroidintelligence.conversation.data.remote.RemotePushResult
 import com.openandroidintelligence.conversation.data.remote.RemoteSessionCarrier
+import com.openandroidintelligence.conversation.data.remote.dispatchPushText
 import com.openandroidintelligence.gateway.remote.network.AuthenticatedRemotePeer
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcCancellationEvidence
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
-import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcSendGuard
 import com.openandroidintelligence.gateway.schema.JsonValue
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -23,35 +26,46 @@ internal class RemotePushChannel(
 ) {
     fun guarded(beforeRequest: () -> Unit = {}): RemoteRpcChannel = guarded(beforeRequest, dispatch = null)
 
-    private fun guarded(beforeRequest: () -> Unit, dispatch: ReferenceDispatch?): RemoteRpcChannel =
+    private fun guarded(beforeRequest: () -> Unit, dispatch: TextDispatch?): RemoteRpcChannel =
         object : RemoteRpcChannel by channel {
             override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
-                val stage = dispatch?.stage
-                requireCurrentBeforeRequest(beforeRequest, stage)
+                val stage = dispatch?.stageFor(method)
+                val context = currentCoroutineContext()
+                requireCurrentBeforeRequest(beforeRequest, stage, context)
+                if (dispatch == null) {
+                    val result = channel.invoke(method, params, requestId, timeoutMs)
+                    check(isCurrent()) { "PUSH_SESSION_CHANGED" }
+                    return result
+                }
+                // 每片正文与最终提交都在获得发送权后重新核验，随后由 RPC 在同一把锁下认领。
+                val guard = RemoteRpcSendGuard(context[RemotePushAttempt]?.authorizationLock ?: dispatch) {
+                    requireCurrentBeforeRequest(beforeRequest, stage, context)
+                    true
+                }
                 val result = try {
-                    if (dispatch != null && stage == ReferenceStage.SUBMITTING) {
-                        dispatch.submit(channel, method, params, requestId, timeoutMs)
-                    } else channel.invoke(method, params, requestId, timeoutMs)
+                    withContext(guard) {
+                        if (stage == DispatchStage.SUBMITTING) dispatch.submit(channel, method, params, requestId, timeoutMs)
+                        else channel.invoke(method, params, requestId, timeoutMs)
+                    }
                 } catch (failure: RemoteRpcException) {
-                    throw dispatch?.classify(stage, failure) ?: failure
+                    throw dispatch.classify(stage, failure)
                 }
                 if (!isCurrent()) {
-                    if (stage == ReferenceStage.PREPARING) throw RemotePushNotDispatched("PUSH_SESSION_CHANGED")
+                    if (stage == DispatchStage.PREPARING) throw RemotePushNotDispatched("PUSH_SESSION_CHANGED")
                     error("PUSH_SESSION_CHANGED")
                 }
                 return result
             }
         }
 
-    private suspend fun requireCurrentBeforeRequest(beforeRequest: () -> Unit, stage: ReferenceStage?) {
-        val context = currentCoroutineContext()
+    private fun requireCurrentBeforeRequest(beforeRequest: () -> Unit, stage: DispatchStage?, context: CoroutineContext) {
         try {
             beforeRequest()
             context.ensureActive()
             if (!isCurrent()) throw RemotePushNotDispatched("PUSH_SESSION_CHANGED")
         } catch (failure: RemotePushNotDispatched) {
             context.ensureActive()
-            if (stage != ReferenceStage.AFTER_SUBMISSION) throw failure
+            if (stage != DispatchStage.AFTER_SUBMISSION) throw failure
             throw IllegalStateException(failure.message, failure)
         }
     }
@@ -64,19 +78,25 @@ internal class RemotePushChannel(
         override val target = target
         override fun isCurrent(): Boolean = this@RemotePushChannel.isCurrent() && identityCurrent()
 
-        override suspend fun notifyReference(requestId: String, reference: RemotePushReference, beforeSend: () -> Unit) {
-            val dispatch = ReferenceDispatch()
+        override suspend fun sendText(
+            requestId: String, text: String, beforeSend: () -> Unit, beginDispatch: () -> Unit,
+        ): PushOutcome {
+            val dispatch = TextDispatch(beginDispatch)
             val carrier = carriers(guarded(beforeSend, dispatch)).firstOrNull { it.backend == target.backend }
-                ?: error("PUSH_BACKEND_UNAVAILABLE")
+                ?: return PushOutcome.NOT_SENT
             dispatch.isAcp = carrier is AcpSessionCarrier
-            val content = Json.of(mapOf("type" to "text", "text" to Json.canonical(reference.encode())))
             try {
-                carrier.dispatchPrompt(target.sessionId, requestId, listOf(content), model = null) {
-                    dispatch.beforeSubmission()
+                val receipt = carrier.dispatchPushText(target.sessionId, requestId, text, dispatch::beforeSubmission)
+                if (!isCurrent()) return PushOutcome.OUTCOME_UNKNOWN
+                return when (receipt) {
+                    RemotePushResult.DELIVERED -> PushOutcome.DELIVERED
+                    RemotePushResult.REJECTED -> PushOutcome.REJECTED
+                    RemotePushResult.TOO_LARGE -> PushOutcome.TOO_LARGE
+                    RemotePushResult.UNKNOWN -> PushOutcome.OUTCOME_UNKNOWN
                 }
             } catch (cancelled: CancellationException) {
-                if (cancelled !is RemotePushNotDispatched && dispatch.definitelyNotSubmitted) {
-                    cancelled.addSuppressed(UnsubmittedPushReference(reference))
+                if (cancelled is RemotePushNotDispatched || dispatch.definitelyNotSubmitted) {
+                    currentCoroutineContext()[RemotePushAttempt]?.confirmNotSent()
                 }
                 throw cancelled
             }
@@ -84,20 +104,26 @@ internal class RemotePushChannel(
     }
 }
 
-private enum class ReferenceStage { PREPARING, SUBMITTING, AFTER_SUBMISSION }
+private enum class DispatchStage { PREPARING, SUBMITTING, AFTER_SUBMISSION }
 
-/** 准备 RPC 不会把引用提交给会话。回调后的第一条 RPC 才提交引用。 */
-private class ReferenceDispatch {
+/** 只有载体指明的提交请求会将正文送入目标会话。准备和后续读取独立校验授权。 */
+private class TextDispatch(private val beginDispatch: () -> Unit) {
     var isAcp = false
-    var stage = ReferenceStage.PREPARING
-        private set
+    private var stage = DispatchStage.PREPARING
     private var submission: RemoteRpcCancellationEvidence? = null
     val definitelyNotSubmitted: Boolean
-        get() = stage != ReferenceStage.AFTER_SUBMISSION || submission?.retiredBeforeSend == true
+        get() = stage != DispatchStage.AFTER_SUBMISSION || submission?.retiredBeforeSend == true
 
     fun beforeSubmission() {
-        check(stage == ReferenceStage.PREPARING)
-        stage = ReferenceStage.SUBMITTING
+        check(stage == DispatchStage.PREPARING)
+        stage = DispatchStage.SUBMITTING
+    }
+
+    // 三种载体都只通过直接调用或分片提交派发正文。提交前取消仍会单独关闭传输。
+    fun stageFor(method: String): DispatchStage = when {
+        stage != DispatchStage.SUBMITTING -> stage
+        method.endsWith(".call") || method.endsWith(".transfer.commit") -> DispatchStage.SUBMITTING
+        else -> DispatchStage.PREPARING
     }
 
     suspend fun submit(
@@ -105,26 +131,22 @@ private class ReferenceDispatch {
     ): JsonValue {
         val evidence = RemoteRpcCancellationEvidence(channel.scope, requestId)
         return withContext(evidence) {
-            stage = ReferenceStage.AFTER_SUBMISSION
+            beginDispatch()
+            currentCoroutineContext().ensureActive()
+            stage = DispatchStage.AFTER_SUBMISSION
             submission = evidence
             channel.invoke(method, params, requestId, timeoutMs)
         }
     }
 
-    fun classify(stage: ReferenceStage?, failure: RemoteRpcException): Exception = when {
-        stage == ReferenceStage.PREPARING -> RemotePushNotDispatched(failure.code, failure)
-        stage != ReferenceStage.SUBMITTING -> failure
+    fun classify(stage: DispatchStage?, failure: RemoteRpcException): Exception = when {
+        stage == DispatchStage.PREPARING -> RemotePushNotDispatched(failure.code, failure)
+        stage != DispatchStage.SUBMITTING -> failure
         failure.isLocalNotSent() -> RemotePushNotDispatched(failure.code, failure)
         isAcp && failure.isAcpOwnershipRejection() -> RemotePushNotDispatched(ACP_SESSION_OWNED, failure)
         else -> failure
     }
 }
-
-/** 绑定本次调用的引用实例，重试同一投递编号时需要重新取得证据。 */
-private class UnsubmittedPushReference(val reference: RemotePushReference) : Throwable(null, null, false, false)
-
-internal fun CancellationException.provesReferenceNotSent(reference: RemotePushReference): Boolean =
-    this is RemotePushNotDispatched || suppressed.any { it is UnsubmittedPushReference && it.reference === reference }
 
 private fun RemoteRpcException.isLocalNotSent(): Boolean =
     origin != RemoteRpcFailureOrigin.REMOTE && deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT

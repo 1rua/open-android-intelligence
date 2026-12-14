@@ -11,15 +11,23 @@ val remoteAppVersion = providers.fileContents(rootProject.layout.projectDirector
 android {
     buildFeatures { buildConfig = true }
     defaultConfig {
-        buildConfigField("String", "OAI_REMOTE_CLIENT_VERSION", "\"0.6.5\"")
+        buildConfigField("String", "OAI_REMOTE_CLIENT_VERSION", "\"0.6.11\"")
         buildConfigField("String", "OAI_IMPLEMENTATION_VERSION", "\"${remoteAppVersion.get()}\"")
     }
     namespace = "com.openandroidintelligence.gateway.client"
     defaultConfig { testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
     testOptions.unitTests.all {
         // Node 原客户端、固定 Server 与其锁文件变化必须使互通测试失效，不能沿用旧的 JVM 通过结果。
+        it.inputs.file(rootProject.file("../../tools/remote/shared-vm-loader.mjs"))
+            .withPathSensitivity(org.gradle.api.tasks.PathSensitivity.RELATIVE)
         listOf("tools/remote-interop", "tools/remote-server", "integrations/oai-android-mcp/test/fixtures/dsh-remote").forEach { source ->
             it.inputs.files(rootProject.fileTree("../../$source") { exclude("node_modules/**") })
+                .withPathSensitivity(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+        }
+        // 选择官方安装包时必须重新验证该入口，不能复用仅运行固定样本的结果。
+        it.inputs.property("requireInstalledDiscovery", providers.environmentVariable("OAI_REQUIRE_INSTALLED_DISCOVERY").orElse(""))
+        providers.environmentVariable("OAI_DSH_REMOTE_ENTRY").orNull?.let { entry ->
+            it.inputs.files(file(entry), file(entry).parentFile.parentFile.resolve("package.json"))
                 .withPathSensitivity(org.gradle.api.tasks.PathSensitivity.RELATIVE)
         }
         val testHome = rootProject.layout.projectDirectory.dir(".gradle/robolectric-home").asFile

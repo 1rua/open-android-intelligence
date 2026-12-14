@@ -223,7 +223,7 @@ class PhoneReceiptBudgetTest {
                         ControlValue.Object(mapOf("value" to ControlValue.Text("first-result"))),
                         listOf(ControlArtifact("shared-artifact", "text/plain", "v1", "first-artifact-bytes".toByteArray())),
                         requireContentAccess = {
-                            if (!firstContentAllowed) throw ControlRequestException("PUSH_DELIVERY_REVOKED")
+                            if (!firstContentAllowed) throw ControlRequestException("LOCAL_AUTHORIZATION_CHANGED")
                         },
                     )
                 } else {

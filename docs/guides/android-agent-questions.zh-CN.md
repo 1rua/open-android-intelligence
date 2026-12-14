@@ -4,7 +4,7 @@
 
 ## Host 兼容范围
 
-核对基线为 `ds-harness-remote` 的 `main@f5326bbc`（2026 年 12 月 2 日）与 `v0.6.9@f453609f`（2026 年 12 月 1 日发布）。仓库的原始互操作夹具保留 `ea1c0925` 和 `v0.6.5`。 [上游分支快照](https://github.com/liguobao/ds-harness-remote/tree/f5326bbc7d6eefeaf086ce8258f36a2fc4178afe) · [v0.6.9 发布](https://github.com/liguobao/ds-harness-remote/releases/tag/v0.6.9)
+核对基线为 `ds-harness-remote` 的 `main@f5326bbc`（2026 年 12 月 2 日）与 `v0.6.9@f453609f`（2026 年 12 月 1 日发布）。这是当时的历史调查。当前仓库固定的发布版为 `v0.6.11@fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc`，核对的 main 为 `266583c2c0d40cf26b303ad27ff0345630802d70`。下表的功能判断尚需在新固定版本逐项复核。 [上游分支快照](https://github.com/liguobao/ds-harness-remote/tree/f5326bbc7d6eefeaf086ce8258f36a2fc4178afe) · [v0.6.9 发布](https://github.com/liguobao/ds-harness-remote/releases/tag/v0.6.9)
 
 | 后端 | 支持范围 |
 | --- | --- |

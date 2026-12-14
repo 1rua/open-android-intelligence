@@ -50,6 +50,7 @@ internal class RemoteSignalService(
     @Volatile private var target: RemoteAuthorizedPeer? = null
     @Volatile private var clientResult = CompletableDeferred<RemoteRpcChannel>()
     private val clientSelection = Mutex()
+    private val hostPublication = Mutex()
     private val clientPublication = Any()
     private val transportCreation = Any()
     @Volatile private var transportCreationStopped = false
@@ -167,28 +168,7 @@ internal class RemoteSignalService(
     }
     private suspend fun handleConnectIncoming(payload: JsonValue.JObject) {
         if (identityScope.role != RemoteRole.HOST || hostHandler == null) throw RemoteRpcException("METHOD_NOT_ALLOWED")
-        val connectionId = payload.requiredText("connectionId")
-        runSignalOperation(onFailure = { rejectIncoming(connectionId, it) }) {
-            val peer = authorizePeer(payload.requiredText("clientDeviceId"), RemoteRole.CLIENT)
-            if (payload.requiredText("authorization") != "account" || !peer.publicKey.contentEquals(RemoteBase64Url.decode(payload.requiredText("clientIdentityKey")))) {
-                throw RemoteRpcException("PEER_IDENTITY_MISMATCH")
-            }
-            tunnels.values.filter { it.peer.device.deviceId == peer.device.deviceId }.forEach { it.fail("CONNECTION_REPLACED") }
-            newTunnel(connectionId, peer, payload)
-            sendControl("connect.accepted", obj("connectionId" to connectionId))
-        }
-    }
-    private fun rejectIncoming(connectionId: String, failure: Exception) {
-        val code = (failure as? RemoteRpcException)?.let { safeRoleErrorCode(it.code, "PEER_AUTHORIZATION_FAILED") }
-            ?: "PEER_AUTHORIZATION_FAILED"
-        Log.w(RemoteHostControl.TAG, "PEER_AUTHORIZATION $code")
-        // 对端只接收可采取行动的固定分类，手机的凭据错误不离开本机。
-        val rejection = when (code) {
-            "PEER_IDENTITY_MISMATCH", "MEMBERSHIP_REQUIRED" -> code
-            "DEVICE_NOT_FOUND", "PERMISSION_DENIED", "DEVICE_OWNERSHIP_REQUIRED" -> "MEMBERSHIP_REQUIRED"
-            else -> "CONNECTION_FAILED"
-        }
-        sendControl("connect.rejected", obj("connectionId" to connectionId, "code" to rejection))
+        acceptHostCandidate(payload, authorizePeer, ::sendControl) { id, peer -> newTunnel(id, peer, payload) }
     }
     private fun handleConnectionError(frame: RemoteControlFrame) {
         val payload = frame.payload
@@ -248,6 +228,10 @@ internal class RemoteSignalService(
             closeCode?.let { throw RemoteRpcException(it) }
             if (id in tunnels.keys) throw RemoteRpcException("CONNECTION_REPLACED")
             val selectionResult = if (identityScope.role == RemoteRole.CLIENT) clientResult else null
+            if (selectionResult == null) {
+                val pending = tunnels.values.count { it.pending && it.binding.clientDeviceId == peer.device.deviceId }
+                if (pending >= MAX_HOST_CANDIDATES_PER_CLIENT || tunnels.size >= MAX_HOST_LINKS) throw RemoteRpcException("RATE_LIMITED")
+            }
             createTransport { Tunnel(id, peer, assignment, selectionResult).also { tunnels[id] = it } }
         }
     }
@@ -314,6 +298,10 @@ internal class RemoteSignalService(
         private val mutableActiveTransport = MutableStateFlow<RemoteTransportType?>(null)
         override val activeTransport: StateFlow<RemoteTransportType?> = mutableActiveTransport.asStateFlow()
         private var rpc: RemoteRpcSession? = null
+        val pending get() = rpc == null
+        private val candidateTimeout = if (selectionResult != null) null else worker.startHostCandidateTimeout {
+            hostPublication.withLock { if (pending) fail("CONNECTION_FAILED") }
+        }
         private val rtcState = RemoteTunnelRtc(
             worker = worker,
             stateLock = rtcStateLock,
@@ -416,7 +404,7 @@ internal class RemoteSignalService(
         }
         suspend fun selectHostTransport(transport: String) = transportSelection.withLock {
             if (selectedOnWire != null) {
-                // 固定 v0.6.5 Host 在已认证隧道上忽略迟到重复 transport.selected，不切换数据面也不撕毁连接。
+                // 固定 v0.6.11 Host 在已认证隧道上忽略迟到重复 transport.selected，不切换数据面也不撕毁连接。
                 if (secure.complete) return@withLock
                 throw RemoteRpcException("CONNECTION_REPLACED")
             }
@@ -572,7 +560,7 @@ internal class RemoteSignalService(
             withTimeout(20_000) { carrierReady.await() }; requireCurrent()
             if (terminal != null) throw RemoteRpcException("SECURE_CHANNEL_FAILED")
             if (secure.complete) {
-                // 固定 v0.6.5 Host 只忽略同隧道的重复首帧，不重跑 Noise 或认证。
+                // 固定 v0.6.11 Host 只忽略同隧道的重复首帧，不重跑 Noise 或认证。
                 if (identityScope.role == RemoteRole.HOST &&
                     frame.payload.requiredText("connectionId") == id &&
                     frame.payload.requiredText("targetDeviceId") == credential.identity.deviceId.value &&
@@ -582,8 +570,19 @@ internal class RemoteSignalService(
             secure.readHandshakeFrame(frame)
             if (identityScope.role == RemoteRole.HOST) {
                 val reply = secure.writeHandshakeFrame(UUID.randomUUID().toString(), System.currentTimeMillis())
-                publishRpc(); sendControlFrame(reply)
+                publishHost(reply)
             } else publishRpc()
+        }
+        private suspend fun publishHost(reply: RemoteControlFrame) = hostPublication.withLock {
+            // 先登记以便承接首条请求，第二帧成功入队后才替换同设备的旧会话。
+            publishRpc()
+            requireCurrentSelection()
+            sendControlFrame(reply)
+            candidateTimeout?.cancel()
+            tunnels.values.filter { it !== this && !it.pending && it.binding.clientDeviceId == binding.clientDeviceId }
+                .forEach { old ->
+                    runSignalOperation({ logRtcFailure("CONNECTION_CLEANUP_FAILED", it) }) { old.fail("CONNECTION_REPLACED") }
+                }
         }
         private fun publishRpc() {
             try {
@@ -664,6 +663,7 @@ internal class RemoteSignalService(
             }
             val (closingRtc, cancellingInit, cancellingObserver) = invalidateRtc()
             tunnels.remove(id, this)
+            candidateTimeout?.cancel()
             if (identityScope.role == RemoteRole.HOST && code != "CLIENT_CLOSED") {
                 Log.d(RemoteHostControl.TAG, "PEER_DISCONNECTED ${safeRoleErrorCode(code, "PEER_CONNECTION_CLOSED")}")
             }

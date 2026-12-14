@@ -34,7 +34,6 @@ test('连接断开后写入门禁必须立即拒绝，不得回退沿用旧的�
   runtime.setState({ connected: false, connectedTargetDeviceId: undefined });
   await assert.rejects(bridge.call('start', { ...fixed, request: { request_id: 'request-after-drop01', op: 'ui.dump_tree', args: {} } }), /PHONE_TARGET_NOT_CONNECTED/u);
   await assert.rejects(bridge.call('cancel', { ...fixed, taskSessionId: 'task-1', request_id: 'cancel-after-drop001', targetRequestId: 'request-after-drop01' }), /PHONE_TARGET_NOT_CONNECTED/u);
-  await assert.rejects(bridge.call('delivery', { ...fixed, request_id: 'delivery-after-drop1', deliveryId: `delivery_${'1'.repeat(32)}`, eventId: `push_${'2'.repeat(64)}`, payloadDigest: `sha256:${'3'.repeat(64)}`, acknowledge: false }), /PHONE_TARGET_NOT_CONNECTED/u);
   assert.deepEqual(runtime.calls, []);
 });
 

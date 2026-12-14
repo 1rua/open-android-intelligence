@@ -57,7 +57,7 @@ internal class RemotePushDirectory(
         }
     }
 
-    suspend fun withSession(target: RemotePushTarget, action: suspend (RemotePushSession) -> PushReceipt): PushReceipt? {
+    suspend fun withSession(target: RemotePushTarget, action: suspend (RemotePushSession) -> PushOutcome): PushOutcome? {
         val owner = connection.peekRestorableAccount()?.takeIf {
             it.origin == target.origin && it.accountId == target.accountId && it.epoch == target.accountEpoch
         } ?: return null

@@ -254,6 +254,22 @@ def test_full_ci_preserves_android_release_tool_regressions():
         assert f"unittest discover -s apps/android/tools -p '{filename}'" in commands
 
 
+def test_remote_ci_installs_isolated_dependencies_before_remote_tests():
+    """互通与媒体探针从各自的锁文件解析依赖，不能依赖其它任务的安装结果。"""
+    import yaml
+
+    jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/remote-client.yml").read_text())["jobs"]
+    commands = [
+        shlex.split(line)
+        for step in jobs["remote"]["steps"]
+        if not step.get("if")
+        for line in step.get("run", "").splitlines()
+    ]
+    before_tests = commands[:commands.index(["npm", "run", "test:remote"])]
+    for directory in ("tools/remote-interop", "integrations/oai-android-mcp"):
+        assert any(cmd[:4] == ["npm", "ci", "--prefix", directory] for cmd in before_tests), directory
+
+
 def test_remote_ci_prepares_real_jvm_in_the_same_job_before_original_probe():
     import json
 
