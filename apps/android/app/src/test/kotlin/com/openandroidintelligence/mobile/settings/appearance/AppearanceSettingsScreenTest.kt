@@ -152,6 +152,32 @@ class AppearanceSettingsScreenTest {
     }
 
     @Test
+    @Config(qualifiers = "zh-rCN-w720dp-h1000dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun wideSettingsPairPresetsAndPreserveTheSelectedPalette() {
+        var current by mutableStateOf(AppearanceSettings(dynamicColor = false))
+        compose.setContent {
+            MaterialTheme {
+                AppearanceSettingsScreen(
+                    uiState = SettingsUiState(appearance = current),
+                    presentation = SettingsPresentation.SIDEBAR, onBack = {},
+                    onSetTheme = {}, onSetDynamicColor = {}, onSetDynamicIconColor = {},
+                    onSetReduceMotion = {}, onStreamingHapticFeedbackChange = {},
+                    onSetPalette = { current = current.copy(palette = it) },
+                )
+            }
+        }
+        val first = compose.onNodeWithText("炽橙").assertIsSelected()
+        val next = compose.onNodeWithText("靛蓝")
+        val left = first.fetchSemanticsNode().touchBoundsInRoot
+        val right = next.fetchSemanticsNode().touchBoundsInRoot
+        assertEquals(left.top, right.top, 1f)
+        assertTrue("两个色板的触控区域应彼此分离", left.right < right.left)
+        next.performClick().assertIsSelected()
+        compose.runOnIdle { assertEquals(ThemePalette.INDIGO, current.palette) }
+    }
+
+    @Test
     @Config(qualifiers = "zh-rCN-w420dp-h1200dp-160dpi")
     fun groupedPresetsExposeSingleSelectionAndIndependentTargets() {
         var appearance by mutableStateOf(AppearanceSettings(dynamicColor = false))

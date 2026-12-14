@@ -1,6 +1,8 @@
 package com.openandroidintelligence.mobile
 
 import android.app.Application
+import android.view.View
+import androidx.activity.BackEventCompat
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.foundation.layout.Box
@@ -19,6 +21,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -26,6 +29,9 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -91,6 +97,85 @@ class SettingsResponsiveHostRegressionTest {
         detail.assertIsDisplayed()
         compose.onNodeWithText("安全与隐私").performScrollTo().performClick()
         compose.onNodeWithText(context.getString(com.openandroidintelligence.ui.resources.R.string.settings_audit_title)).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test fun workbenchSettingsKeepTwoSafePanesAt840dp() = checkDetailInsets(workbench = true)
+
+    @Test fun loginSettingsKeepTwoSafePanesAt840dp() = checkDetailInsets(workbench = false)
+
+    private fun checkDetailInsets(workbench: Boolean) {
+        val environment = settingsEnvironment()
+        val controller = testWorkbenchController()
+        lateinit var view: View
+        compose.setContent {
+            view = LocalView.current
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(true)) {
+                MaterialTheme {
+                    Box(Modifier.size(840.dp, 700.dp)) {
+                        if (workbench) {
+                            WorkbenchSettingsHost { presentation ->
+                                com.openandroidintelligence.conversation.workbench.WorkbenchScreen(
+                                    controller = controller, gatewayLabel = "https://gateway.example.com",
+                                    onOpenSettings = {}, onLogout = {}, onPickCamera = {}, onPickGallery = {},
+                                    onPickDocument = {}, onVoiceInput = {}, settingsOpen = true,
+                                    settingsPanel = { close -> SettingsScreen(environment, close, presentation = presentation) },
+                                )
+                            }
+                        } else {
+                            PlatformSettingsDrawer(true, {}, environment, onRequestScreenCaptureAuthorization = {}) {}
+                        }
+                    }
+                }
+            }
+        }
+        compose.runOnIdle {
+            val insets = WindowInsetsCompat.Builder()
+                .setInsets(WindowInsetsCompat.Type.navigationBars(), Insets.of(36, 0, 48, 0))
+                .build()
+            ViewCompat.dispatchApplyWindowInsets(view, insets)
+        }
+        compose.onNodeWithText("外观与交互").performScrollTo().performClick()
+        val list = compose.onNodeWithText("连接与账号").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val detail = compose.onNodeWithText("系统动态取色").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue("分类与详情应并排", list.right < detail.left)
+        assertTrue("分类不得被左侧系统栏遮挡，当前边界为 $list", list.left >= 36f)
+        assertTrue("详情不得被右侧系统栏遮挡，当前边界为 $detail", detail.right <= 840f - 48f)
+    }
+
+    @Test fun wideLoginBackPopsDetailBeforePreviewingAndClosingTheDrawer() {
+        val environment = settingsEnvironment()
+        lateinit var dispatcher: OnBackPressedDispatcher
+        var open by mutableStateOf(true)
+        var dismissals = 0
+        compose.setContent {
+            dispatcher = checkNotNull(LocalOnBackPressedDispatcherOwner.current).onBackPressedDispatcher
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(false)) {
+                MaterialTheme {
+                    PlatformSettingsDrawer(
+                        open, { dismissals++; open = false }, environment, onRequestScreenCaptureAuthorization = {},
+                    ) { Text("登录页面") }
+                }
+            }
+        }
+        compose.onNodeWithText("外观与交互").performScrollTo().performClick()
+        compose.onNodeWithTag("settings-categories").assertIsDisplayed()
+        compose.runOnIdle { dispatcher.onBackPressed() }
+        compose.onNodeWithTag("settings-categories").assertDoesNotExist()
+        compose.runOnIdle { assertTrue(open); assertEquals(0, dismissals) }
+        fun bounds() = compose.onNodeWithTag("settings-navigation").fetchSemanticsNode().boundsInRoot
+        val overview = bounds()
+        fun preview() = compose.runOnIdle {
+            dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 120f, 0f, BackEventCompat.EDGE_LEFT))
+            dispatcher.dispatchOnBackProgressed(BackEventCompat(38f, 120f, 0.6f, BackEventCompat.EDGE_LEFT))
+        }
+        preview()
+        assertTrue("设置总览跟随返回手势预览", bounds().height < overview.height)
+        compose.runOnIdle { dispatcher.dispatchOnBackCancelled() }
+        assertEquals(overview, bounds())
+        compose.runOnIdle { assertTrue(open); assertEquals(0, dismissals) }
+        preview()
+        compose.runOnIdle { dispatcher.onBackPressed() }
+        compose.runOnIdle { assertFalse(open); assertEquals(1, dismissals) }
     }
 
     @Test fun workbenchUsesHostWidthAt840dpEvenThoughTheSettingsSlotIs320dp() {
@@ -190,6 +275,10 @@ class SettingsResponsiveHostRegressionTest {
 
     @Test fun loginSettingsKeepsTheRealSubpageAcrossCompactExpandedCompact() {
         assertRealSettingsNavigation(839.dp, listOf(840.dp, 839.dp), reduceMotion = false)
+    }
+
+    @Test fun loginSettingsKeepsDetailBackPriorityWhenWideningWithMotion() {
+        assertRealSettingsNavigation(839.dp, listOf(840.dp), reduceMotion = false)
     }
 
     @Test fun loginSettingsKeepsTheRealSubpageAcrossExpandedCompactExpandedWithReducedMotion() {

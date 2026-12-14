@@ -3,6 +3,7 @@ package com.openandroidintelligence.mobile.settings
 import android.app.Application
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.InputChipDefaults
 import androidx.compose.material3.MaterialExpressiveTheme
@@ -19,6 +20,9 @@ import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import com.openandroidintelligence.mobile.SettingsPresentation
+import org.junit.Assert.assertTrue
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.text.TextLayoutResult
@@ -38,6 +42,54 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34], qualifiers = "zh-rCN-w411dp-h891dp-mdpi", application = Application::class)
 class SettingsActionTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun themeModeMorphsOnPressAndSelectionWithoutResizingTheTarget() {
+        val chosen = mutableStateOf(0)
+        lateinit var pressed: Shape
+        lateinit var checked: Shape
+        compose.setContent {
+            MaterialExpressiveTheme {
+                val shapes = ButtonGroupDefaults.connectedMiddleButtonShapes()
+                pressed = shapes.pressedShape
+                checked = shapes.checkedShape
+                SettingsAdaptiveSingleChoiceSelector(
+                    listOf(0, 1, 2), chosen.value, { listOf("跟随系统", "浅色", "深色")[it] },
+                    { chosen.value = it }, itemModifier = { Modifier.testTag("mode-$it") },
+                )
+            }
+        }
+        val light = compose.onNodeWithTag("mode-1")
+        val initial = light.fetchSemanticsNode().touchBoundsInRoot
+        compose.mainClock.autoAdvance = false
+        light.performTouchInput { down(center) }
+        compose.mainClock.advanceTimeBy(440L)
+        assertShape("mode-1", pressed)
+        assertEquals(initial, light.fetchSemanticsNode().touchBoundsInRoot)
+        assertEquals(0, chosen.value)
+        light.performTouchInput { up() }
+        compose.mainClock.autoAdvance = true
+        light.assertIsSelected().assertHeightIsAtLeast(48.dp)
+        assertShape("mode-1", checked)
+        assertEquals(1, chosen.value)
+    }
+
+    @Test fun settingsOverviewSeparatesCategoriesAndKeepsNavigationInOrder() {
+        val routes = mutableListOf<String>()
+        compose.setContent {
+            MaterialExpressiveTheme {
+                SettingsOverview(SettingsPresentation.SCREEN, {}, { routes += it })
+            }
+        }
+        val categories = SettingsCategory.entries
+        val rows = categories.map { compose.onNodeWithText(it.label) }
+        val bounds = rows.map { it.fetchSemanticsNode().touchBoundsInRoot }
+        val gaps = bounds.zipWithNext { current, next -> next.top - current.bottom }
+        assertTrue("组间留白应比组内更明显", gaps[1] > gaps[0] && gaps[3] > gaps[2])
+        rows.forEach { it.assertHeightIsAtLeast(48.dp).performClick() }
+        assertEquals(categories.map { it.route }, routes)
+    }
 
     @Test fun addFilterUsesOfficialPressedOutlineAndActsOnlyOnRelease() {
         lateinit var pressed: Shape

@@ -106,3 +106,14 @@ def test_first_enrollment_rejects_legacy_exemptions(tmp_path):
     assert subprocess.run(command, cwd=tmp_path, capture_output=True).returncode != 0
     issues.write_text("<issues/>", encoding="utf-8")
     subprocess.run(command, cwd=tmp_path, check=True)
+
+
+def test_device_report_must_exercise_all_required_surfaces(tmp_path):
+    report = tmp_path / "TEST-device.xml"
+    command = [sys.executable, "tools/ci/android_ui_checks.py", "report", str(tmp_path), "example.PageTest",
+               "--require", "overview", "assistant"]
+    for methods, accepted in [(("overview",), False), (("overview", "assistant"), True)]:
+        cases = "".join(f'<testcase classname="example.PageTest" name="{name}"/>' for name in methods)
+        report.write_text(f"<testsuite>{cases}</testsuite>", encoding="utf-8")
+        result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True)
+        assert (result.returncode == 0) == accepted, result

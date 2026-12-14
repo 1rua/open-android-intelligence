@@ -16,7 +16,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
@@ -257,15 +256,9 @@ internal fun RemoteLoginScreen(
             }
             if (signedIn) RemoteLoginPhase(busy, error, onRetry)
             Spacer(Modifier.height(Dimensions.SpaceMedium))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(Dimensions.SmallIcon))
-                Spacer(Modifier.width(Dimensions.SpaceTiny))
-                Text(stringResource(UiR.string.conn_login_keystore_security_hint), style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
             TextButton(
                 onClick = onOpenSettings,
+                shapes = ButtonDefaults.shapes(),
                 modifier = Modifier.testTag("remote-login-open-settings"),
             ) {
                 Text(stringResource(UiR.string.common_action_settings), style = MaterialTheme.typography.labelMedium,

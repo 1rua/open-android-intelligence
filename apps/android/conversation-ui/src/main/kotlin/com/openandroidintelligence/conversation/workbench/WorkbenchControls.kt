@@ -17,6 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
@@ -44,6 +45,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
@@ -76,6 +79,7 @@ internal fun WorkbenchTopBar(
     onOpenAttachments: () -> Unit,
     onOpenSettings: () -> Unit,
     onOverflowExpandedChange: (Boolean) -> Unit,
+    onCloseWindow: (() -> Unit)? = null,
 ) {
     TopAppBar(
         windowInsets = TopAppBarDefaults.windowInsets,
@@ -84,6 +88,7 @@ internal fun WorkbenchTopBar(
                 Column(modifier = Modifier.weight(1f, fill = false)) {
                     Text(
                         text = resolveDisplayConversationTitle(threadTitle),
+                        modifier = Modifier.semantics { heading() },
                         style = MaterialTheme.typography.titleMedium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -108,6 +113,11 @@ internal fun WorkbenchTopBar(
                 onOpenAttachments = onOpenAttachments, onOpenSettings = onOpenSettings,
                 onOverflowExpandedChange = onOverflowExpandedChange,
             )
+            if (onCloseWindow != null) {
+                IconButton(onClick = onCloseWindow, shapes = IconButtonDefaults.shapes(), modifier = Modifier.testTag("chat-close-window")) {
+                    Icon(Icons.Default.Close, contentDescription = stringResource(UiR.string.common_action_close))
+                }
+            }
         },
     )
 }

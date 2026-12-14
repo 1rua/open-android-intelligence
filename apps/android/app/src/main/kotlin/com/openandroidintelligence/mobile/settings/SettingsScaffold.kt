@@ -4,6 +4,17 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ButtonGroupDefaults
+import androidx.compose.material3.ToggleButton
+import androidx.compose.material3.ToggleButtonDefaults
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -31,9 +42,6 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -154,34 +162,60 @@ internal fun <T> SettingsAdaptiveSingleChoiceSelector(
                 }
             }
         } else {
-            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+            ) {
                 options.forEachIndexed { index, option ->
-                    SegmentedButton(
-                        selected = selected == option,
-                        onClick = { onSelect(option) },
-                        modifier = itemModifier(option),
-                        enabled = enabled,
-                        shape = SegmentedButtonDefaults.itemShape(index, options.size),
-                    ) { Text(labels[index]) }
+                    ConnectedChoice(
+                        labels[index], index, options.lastIndex, selected == option, enabled,
+                        itemModifier(option).weight(1f), onSelect = { onSelect(option) },
+                    )
                 }
             }
         }
     }
 }
 
-/** 官方等宽分段按钮为每项预留选中图标及其与文字之间的间距。 */
+/** 使用官方连接式按钮的首、中、末形状，按住和选中时保持目标区域不变。 */
+@Composable
+private fun ConnectedChoice(
+    label: String, index: Int, last: Int, active: Boolean, enabled: Boolean,
+    modifier: Modifier, onSelect: () -> Unit,
+) {
+    val shapes = when (index) {
+        0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+        last -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+        else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+    }
+    ToggleButton(
+        checked = active,
+        onCheckedChange = { onSelect() },
+        modifier = modifier.heightIn(min = Dimensions.MinimumTouchTarget).semantics {
+            role = Role.RadioButton
+            selected = active
+        },
+        enabled = enabled,
+        shapes = shapes,
+        icon = if (active) { { Icon(Icons.Default.Check, contentDescription = null) } } else null,
+    ) { Text(label) }
+}
+
+/** 预留选中图标和官方间隙，避免大字或长标签挤出面板。 */
 @Composable
 private fun segmentedRowWidth(labels: List<String>): Dp {
     val density = LocalDensity.current
     val direction = LocalLayoutDirection.current
-    val padding = SegmentedButtonDefaults.ContentPadding
+    val size = ToggleButtonDefaults.size
+    val padding = ToggleButtonDefaults.contentPaddingFor(size, hasStartIcon = true)
     val edges = padding.calculateStartPadding(direction) + padding.calculateEndPadding(direction)
     val measure = rememberTextMeasurer()
     val style = MaterialTheme.typography.labelLarge
     val textWidth = labels.maxOfOrNull { measure.measure(it, style, softWrap = false).size.width } ?: 0
     val label = with(density) { textWidth.toDp() }
-    val required = edges + SegmentedButtonDefaults.IconSize + Dimensions.SpaceSmall + label
-    return maxOf(required, Dimensions.MinimumTouchTarget) * labels.size
+    val required = edges + ButtonDefaults.iconSizeFor(size.height) + ButtonDefaults.iconSpacingFor(size.height) + label
+    val gaps = ButtonGroupDefaults.ConnectedSpaceBetween * (labels.size - 1).coerceAtLeast(0)
+    return maxOf(required, Dimensions.MinimumTouchTarget) * labels.size + gaps
 }
 
 @Composable

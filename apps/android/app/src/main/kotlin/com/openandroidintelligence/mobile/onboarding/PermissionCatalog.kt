@@ -7,11 +7,12 @@ import android.os.Build
 import androidx.annotation.StringRes
 import androidx.core.content.ContextCompat
 import com.openandroidintelligence.mobile.plugins.DeviceCapabilityPermissionRequests
+import com.openandroidintelligence.mobile.plugins.androidPermissionRequirements
 import com.openandroidintelligence.mobile.screen.accessibilityServiceEnabledInSettings
 import com.openandroidintelligence.ui.resources.R as UiR
 
 /** 权限的分组。 */
-enum class PermissionGroup(@StringRes val titleRes: Int) {
+enum class PermissionGroup(@param:StringRes val titleRes: Int) {
     REQUIRED(UiR.string.perm_group_required),
     OPTIONAL(UiR.string.perm_group_optional),
     DEVICE_CAPABILITY(UiR.string.perm_group_device_capability),
@@ -45,8 +46,8 @@ enum class PermissionAvailability {
  */
 data class PermissionEntry(
     val id: String,
-    @StringRes val displayNameRes: Int,
-    @StringRes val purposeRes: Int,
+    @param:StringRes val displayNameRes: Int,
+    @param:StringRes val purposeRes: Int,
     val group: PermissionGroup,
     val isSpecialSystemAccess: Boolean,
     val availability: PermissionAvailability,
@@ -55,124 +56,56 @@ data class PermissionEntry(
     val requiredForLogin: Boolean = false,
 )
 
-/**
- * 依据设备实际能力与插件状态，计算当前应展示的权限列表。
- *
- * **为什么必须动态计算**：需求明确要求「不请求不存在或尚不需要的权限」。
- * 短信 / 通话记录 / 通知使用权这三项，只有在对应设备能力插件已安装并启用时才有意义；
- * 在插件不存在的情况下把它们列出来，用户点「开启」会拿到一个永远无法使用的授权，
- * 既浪费注意力也制造误导。因此这类权限是**整体不出现**，而不是显示成禁用态。
- *
- * 排序固定为 REQUIRED → OPTIONAL → DEVICE_CAPABILITY，组内按声明顺序，
- * 保证同一设备每次进入看到的布局一致。
- *
- * @param androidSdk 当前设备的 `Build.VERSION.SDK_INT`。
- * @param enabledPluginPrimitives 已启用插件声明的 kernel primitive 集合，
- *   元素形如 `kernel.sms.read` / `kernel.notifications.read`。
- */
+/** 基础功能可独立跳过，短信发送和 SIM 卡核验只在已启用插件提供发送能力时出现。 */
 fun buildVisiblePermissions(
     androidSdk: Int,
     enabledPluginPrimitives: Set<String>,
-): List<PermissionEntry> {
-    val entries = buildList {
-        // ---- 基础功能 ----
-        add(
-            PermissionEntry(
-                id = "notifications",
-                displayNameRes = UiR.string.perm_catalog_notifications_title,
-                purposeRes = UiR.string.perm_catalog_notifications_desc,
-                group = PermissionGroup.REQUIRED,
-                isSpecialSystemAccess = false,
-                availability = PermissionAvailability.AVAILABLE,
-                // POST_NOTIFICATIONS 自 Android 13（API 33）起才是运行时权限；
-                // 更早的系统上通知默认开启，没有可申请的东西。
-                manifestPermissions = if (androidSdk >= Build.VERSION_CODES.TIRAMISU) {
-                    listOf(Manifest.permission.POST_NOTIFICATIONS)
-                } else {
-                    emptyList()
-                },
-            ),
-        )
+): List<PermissionEntry> = buildList {
+    val notifications = if (androidSdk >= Build.VERSION_CODES.TIRAMISU) {
+        listOf(Manifest.permission.POST_NOTIFICATIONS)
+    } else {
+        emptyList()
+    }
+    add(PermissionEntry(
+        "notifications", UiR.string.perm_catalog_notifications_title, UiR.string.perm_catalog_notifications_desc,
+        PermissionGroup.REQUIRED, false, PermissionAvailability.AVAILABLE, notifications,
+    ))
+    add(PermissionEntry(
+        "microphone", UiR.string.perm_catalog_microphone_title, UiR.string.perm_catalog_microphone_desc,
+        PermissionGroup.OPTIONAL, false, PermissionAvailability.AVAILABLE, listOf(Manifest.permission.RECORD_AUDIO),
+    ))
+    add(PermissionEntry(
+        "camera", UiR.string.onboarding_camera_title, UiR.string.onboarding_camera_purpose,
+        PermissionGroup.OPTIONAL, false, PermissionAvailability.AVAILABLE, listOf(Manifest.permission.CAMERA),
+    ))
+    add(PermissionEntry(
+        "screen_capture", UiR.string.onboarding_accessibility_title, UiR.string.onboarding_accessibility_guide,
+        PermissionGroup.OPTIONAL, true, PermissionAvailability.AVAILABLE,
+    ))
+    add(PermissionEntry(
+        "assistant_role", UiR.string.perm_catalog_assistant_role_title, UiR.string.perm_catalog_assistant_role_desc,
+        PermissionGroup.OPTIONAL, true, PermissionAvailability.AVAILABLE, systemRole = SystemRole.ASSISTANT,
+    ))
+    addAll(devicePermissions(enabledPluginPrimitives))
+}
 
-        // ---- 可选增强 ----
-        add(
-            PermissionEntry(
-                id = "microphone",
-                displayNameRes = UiR.string.perm_catalog_microphone_title,
-                purposeRes = UiR.string.perm_catalog_microphone_desc,
-                group = PermissionGroup.OPTIONAL,
-                isSpecialSystemAccess = false,
-                availability = PermissionAvailability.AVAILABLE,
-                manifestPermissions = listOf(Manifest.permission.RECORD_AUDIO),
-            ),
-        )
-        add(
-            PermissionEntry(
-                id = "screen_capture",
-                displayNameRes = UiR.string.perm_catalog_screen_capture_title,
-                purposeRes = UiR.string.perm_catalog_screen_capture_desc,
-                group = PermissionGroup.OPTIONAL,
-                // 这张卡片引导开启无障碍服务。系统投屏确认仍由实际使用场景触发。
-                isSpecialSystemAccess = true,
-                availability = PermissionAvailability.AVAILABLE,
-                manifestPermissions = emptyList(),
-            ),
-        )
-        add(
-            PermissionEntry(
-                id = "assistant_role",
-                displayNameRes = UiR.string.perm_catalog_assistant_role_title,
-                purposeRes = UiR.string.perm_catalog_assistant_role_desc,
-                group = PermissionGroup.OPTIONAL,
-                // 默认助理是 RoleManager 管理的系统角色，不是运行时权限，
-                // 由用户在系统设置中选择，状态查询走 AssistantRole。
-                isSpecialSystemAccess = true,
-                availability = PermissionAvailability.AVAILABLE,
-                manifestPermissions = emptyList(),
-                systemRole = SystemRole.ASSISTANT,
-            ),
-        )
-
-        // ---- 设备能力扩展（短信、通话、通知使用权等） ----
-        add(
-            PermissionEntry(
-                id = "sms",
-                displayNameRes = UiR.string.perm_catalog_sms_title,
-                purposeRes = UiR.string.perm_catalog_sms_desc,
-                group = PermissionGroup.DEVICE_CAPABILITY,
-                isSpecialSystemAccess = false,
-                availability = PermissionAvailability.AVAILABLE,
-                manifestPermissions = listOf(Manifest.permission.READ_SMS),
-            ),
-        )
-        add(
-            PermissionEntry(
-                id = "call_log",
-                displayNameRes = UiR.string.perm_catalog_call_log_title,
-                purposeRes = UiR.string.perm_catalog_call_log_desc,
-                group = PermissionGroup.DEVICE_CAPABILITY,
-                isSpecialSystemAccess = false,
-                availability = PermissionAvailability.AVAILABLE,
-                manifestPermissions = listOf(
-                    Manifest.permission.READ_CALL_LOG,
-                ),
-            ),
-        )
-        add(
-            PermissionEntry(
-                id = "notification_access",
-                displayNameRes = UiR.string.perm_catalog_notification_access_title,
-                purposeRes = UiR.string.perm_catalog_notification_access_desc,
-                group = PermissionGroup.DEVICE_CAPABILITY,
-                isSpecialSystemAccess = true,
-                availability = PermissionAvailability.AVAILABLE,
-                manifestPermissions = emptyList(),
-            ),
+/** 保留三项既有内置入口，发送和 SIM 核验分别按设置页的真实权限清单申请。 */
+private fun devicePermissions(enabledPluginPrimitives: Set<String>): List<PermissionEntry> {
+    val primitives = enabledPluginPrimitives + setOf(KERNEL_SMS_READ, KERNEL_CALL_LOG_READ, KERNEL_NOTIFICATIONS_READ)
+    return androidPermissionRequirements(primitives).mapNotNull { request ->
+        val id = when (request.key) {
+            "sms", "sms-send", "sms-subscription" -> request.key
+            "call-log" -> "call_log"
+            "notifications" -> "notification_access"
+            else -> return@mapNotNull null
+        }
+        PermissionEntry(
+            id, request.labelRes, request.purposeRes, PermissionGroup.DEVICE_CAPABILITY,
+            isSpecialSystemAccess = request.manifestPermission == null,
+            availability = PermissionAvailability.AVAILABLE,
+            manifestPermissions = listOfNotNull(request.manifestPermission),
         )
     }
-
-    // 稳定排序：REQUIRED → OPTIONAL → DEVICE_CAPABILITY，同组保持声明顺序。
-    return entries.sortedBy { it.group.ordinal }
 }
 
 /**
@@ -201,6 +134,13 @@ fun resolvePermissionStatus(context: Context, entry: PermissionEntry): Permissio
     }
 
     if (entry.isSpecialSystemAccess) return resolveSpecialSystemAccess(context, entry.id)
+    return runtimePermissionStatus(context, entry)
+}
+
+private fun runtimePermissionStatus(context: Context, entry: PermissionEntry): PermissionStatus {
+    if (entry.id == "camera" && !context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+        return PermissionStatus.UNSUPPORTED
+    }
 
     // 没有对应 manifest 权限的项直接无需处理（早期系统上的通知）。
     if (entry.manifestPermissions.isEmpty()) {
@@ -215,10 +155,16 @@ fun resolvePermissionStatus(context: Context, entry: PermissionEntry): Permissio
     val missingPermissions = entry.manifestPermissions.filter {
         ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
     }
-    if (entry.id == "sms" || entry.id == "call_log") return resolveDevicePermissionStatus(context, entry, missingPermissions)
+    if (entry.useSharedPermissionRequests) {
+        return resolveDevicePermissionStatus(context, entry, missingPermissions)
+    }
     if (missingPermissions.isEmpty()) return PermissionStatus.GRANTED
     return resolveOtherRuntimePermission(context, entry.manifestPermissions)
 }
+
+/** 需要用户点击后按单项申请，拒绝记录与系统设置使用同一判定。 */
+internal val PermissionEntry.useSharedPermissionRequests: Boolean
+    get() = group == PermissionGroup.DEVICE_CAPABILITY || id == "camera"
 
 private fun resolveSpecialSystemAccess(context: Context, entryId: String): PermissionStatus {
     val granted = when (entryId) {

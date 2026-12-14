@@ -1,11 +1,12 @@
 package com.openandroidintelligence.mobile.onboarding
 
-import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -227,8 +228,10 @@ private fun openPermissionSettings(context: Context, id: String) {
         "screen_capture" -> if (!openOnboardingAccessibilitySettings(context)) {
             Toast.makeText(context, UiR.string.perm_accessibility_settings_unavailable, Toast.LENGTH_LONG).show()
         }
-        "notification_access" -> openNotificationAccessSettings(context)
-        else -> openAppDetailsSettings(context)
+        "notification_access" -> launchPermissionSettings(context, Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        else -> launchPermissionSettings(
+            context, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)),
+        )
     }
 }
 
@@ -255,8 +258,7 @@ private fun rememberPermissionActions(context: Context, pluginPrimitives: Set<St
         val entry = entries.firstOrNull { it.id == id } ?: return
         when {
             entry.systemRole != null -> visit.value = requestSystemRole(context, entry.systemRole)
-            // 通知使用权是特殊权限：只能引导用户去系统设置页开启。
-            id == "notification_access" -> openNotificationAccessSettings(context)
+            entry.isSpecialSystemAccess -> openPermissionSettings(context, id)
             else -> requestRuntimePermission(entry)
         }
     }
@@ -330,18 +332,11 @@ private fun rememberRuntimePermissionRequest(
         pendingPermissionId = null
         refreshPermissions()
     }
-    val requestDevicePermissions = rememberOnboardingDevicePermissionLauncher { results ->
-        results.forEach { (permission, granted) ->
-            manifestPermissionToEntryId(permission)?.let { id ->
-                statuses[id] = if (granted) PermissionStatus.GRANTED else PermissionStatus.DENIED
-            }
-        }
-        pendingPermissionId = null
-        refreshPermissions()
-    }
+    // 回调只负责记录拒绝结果，状态统一从系统重读，避免维护第二张权限到卡片的映射表。
+    val requestDevicePermissions = rememberOnboardingDevicePermissionLauncher(refreshPermissions)
     return request@{ entry ->
         val id = entry.id
-        if (id in setOf("sms", "call_log")) {
+        if (entry.useSharedPermissionRequests) {
             val needed = entry.manifestPermissions.filter {
                 ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
             }
@@ -366,10 +361,10 @@ private enum class AssistantSettingsVisit {
     PAUSED,
 }
 
-/** 打开本应用的系统详情页：权限被永久拒绝后的唯一可靠出口。 */
+/** 与设备能力设置共用拒绝记录，用户取消后仍可再次申请。 */
 @Composable
 private fun rememberOnboardingDevicePermissionLauncher(
-    onResult: (Map<String, Boolean>) -> Unit,
+    refreshPermissions: () -> Unit,
 ): (List<String>) -> Unit {
     val context = LocalContext.current
     val requests = remember(context) { DeviceCapabilityPermissionRequests(context) }
@@ -377,7 +372,7 @@ private fun rememberOnboardingDevicePermissionLauncher(
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
         results.forEach { (permission, granted) -> requests.recordResult(permission, permission in retryable, granted) }
         retryable = arrayListOf()
-        onResult(results)
+        refreshPermissions()
     }
     return { needed ->
         retryable = needed.filterTo(arrayListOf(), requests::showsRationale)
@@ -385,35 +380,17 @@ private fun rememberOnboardingDevicePermissionLauncher(
     }
 }
 
-private fun openAppDetailsSettings(context: Context) {
-    context.startActivity(
-        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-    )
-}
-
-/** 打开系统「通知使用权」列表；Android 没有可供本应用直接勾选的接口。 */
-private fun openNotificationAccessSettings(context: Context): Boolean = try {
-    context.startActivity(
-        Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-    )
-    true
-} catch (_: android.content.ActivityNotFoundException) {
-    false
-}
-
-/**
- * 由 manifest 权限名反查权限卡片 id，用于多权限申请的逐项结果归属。
- *
- * 只处理本项目实际会申请的权限；未知权限返回 null（不制造假状态）。
- */
-private fun manifestPermissionToEntryId(permission: String): String? = when (permission) {
-    Manifest.permission.POST_NOTIFICATIONS -> "notifications"
-    Manifest.permission.RECORD_AUDIO -> "microphone"
-    Manifest.permission.READ_SMS -> "sms"
-    Manifest.permission.READ_CALL_LOG -> "call_log"
-    else -> null
+/** 设置入口不可用时明确告知用户，保留跳过和继续操作。 */
+private fun launchPermissionSettings(context: Context, intent: Intent) {
+    try {
+        context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    } catch (failure: ActivityNotFoundException) {
+        Log.w("Onboarding", "系统未提供权限设置入口", failure)
+        Toast.makeText(context, UiR.string.onboarding_permissions_unavailable, Toast.LENGTH_LONG).show()
+    } catch (failure: SecurityException) {
+        Log.w("Onboarding", "系统拒绝打开权限设置入口", failure)
+        Toast.makeText(context, UiR.string.onboarding_permissions_unavailable, Toast.LENGTH_LONG).show()
+    }
 }
 
 /**

@@ -19,8 +19,10 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.isEnabled
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -238,8 +240,10 @@ class PushSettingsScreenTest {
         node("push-sms-add").assertIsNotEnabled()
         enter("push-sms", "  Code  ")
         enter("push-sms", "code")
+        node("push-sms-input").performTextReplacement("未添加")
         assertEquals(setOf("Code"), configuration.value.sms.scope.keywords)
         chooseSmsMode("phone_numbers", SmsScopeMode.PHONE_NUMBERS)
+        node("push-sms-input").assertTextContains("")
         node("push-sms-chip-Code").assertDoesNotExist()
         enter("push-sms", " +15550001234 ")
         assertEquals(setOf("+15550001234"), configuration.value.sms.scope.senderAddresses)
@@ -249,6 +253,47 @@ class PushSettingsScreenTest {
         node("push-sms-chip-Code").performScrollTo().performClick()
         assertEquals(emptySet<String>(), configuration.value.sms.scope.keywords)
         assertEquals(setOf("+15550001234"), configuration.value.sms.scope.senderAddresses)
+    }
+
+    @Test fun draftStaysReadOnlyWhileSavingAndCannotMoveToAnotherEditor() {
+        val prefix = mutableStateOf("push-sms")
+        val enabled = mutableStateOf(true)
+        compose.setContent {
+            MaterialTheme {
+                PushFilterEditor(
+                    UiR.string.capability_push_keywords_hint, emptySet(), enabled.value, prefix.value,
+                    onChange = { error("未点击可用的添加按钮时不能写入") },
+                )
+            }
+        }
+        node("push-sms-input").performTextReplacement("快递")
+        compose.runOnIdle { enabled.value = false }
+        node("push-sms-input").assertIsNotEnabled().assertTextContains("快递")
+        node("push-sms-add").assertIsNotEnabled().performClick()
+        compose.runOnIdle { enabled.value = true }
+        node("push-sms-input").assertTextContains("快递")
+        compose.runOnIdle { prefix.value = "push-notification" }
+        node("push-notification-input").assertTextContains("")
+        node("push-notification-add").assertIsNotEnabled()
+    }
+
+    @Test fun restoredDraftBelongsOnlyToTheEditorThatSavedIt() {
+        val restoration = StateRestorationTester(compose)
+        var prefix = "push-sms"
+        restoration.setContent {
+            MaterialTheme {
+                PushFilterEditor(
+                    UiR.string.capability_push_keywords_hint, emptySet(), true, prefix,
+                    onChange = { error("恢复草稿时不能写入") },
+                )
+            }
+        }
+        node("push-sms-input").performTextReplacement("快递")
+        // 模拟重建后同一位置承载了另一类筛选器。
+        prefix = "push-notification"
+        restoration.emulateSavedInstanceStateRestore()
+        node("push-notification-input").assertTextContains("")
+        node("push-notification-add").assertIsNotEnabled()
     }
 
     @Test fun notificationUsesTheSameSingleEntryEditorAndKeepsSmsDisabled() {

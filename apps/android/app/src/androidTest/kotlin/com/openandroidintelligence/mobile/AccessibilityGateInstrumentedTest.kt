@@ -63,6 +63,8 @@ import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceThe
 import com.openandroidintelligence.mobile.onboarding.screens.WelcomeScreen
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.workbench.ComposerBar
+import com.openandroidintelligence.conversation.workbench.MarkdownToolCallView
+import com.openandroidintelligence.conversation.workbench.TimelineBlock
 import com.openandroidintelligence.plugin.ui.PluginDeclarativeUi
 import com.openandroidintelligence.plugin.ui.PluginUiActionValue
 import com.openandroidintelligence.plugin.ui.UiActionId
@@ -215,6 +217,131 @@ class AccessibilityGateInstrumentedTest {
         compose.onNodeWithTag("chat-composer-attach").assertAccessibleControl(Role.Button)
         compose.onNodeWithTag("chat-composer-send").assertAccessibleControl(Role.Button).performClick()
         compose.runOnIdle { assertEquals(1, sends) }
+    }
+
+    @Test fun bubbleWindowUsesTheWorkbenchAndClosesWithoutAnExtraList() {
+        val title = "周末计划"
+        var closes = 0
+        compose.enableAccessibilityChecks()
+        BubbleAccessibilitySession().use { session ->
+            compose.setContent {
+                OpenAndroidIntelligenceTheme(darkTheme = true, dynamicColor = false, reduceMotion = true) {
+                    BubbleChat(
+                        controller = session.controller, status = null, pickers = session.pickers,
+                        modifier = Modifier.fillMaxSize(), title = title, onClose = { closes++ },
+                        onLogout = {}, settings = { _, _, _ -> },
+                    )
+                }
+            }
+            compose.onNodeWithTag("chat-workbench-root").assertIsDisplayed()
+            compose.onNodeWithText(title).assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading))
+            compose.onNodeWithText(resourceText(UiR.string.conv_bubble_action_session_list)).assertDoesNotExist()
+            compose.onNodeWithTag("chat-open-drawer").assertAccessibleControl(Role.Button)
+            compose.onNodeWithTag("chat-new-conversation").assertAccessibleControl(Role.Button)
+            compose.onNodeWithTag("chat-composer-attach").assertAccessibleControl(Role.Button)
+            compose.onNodeWithTag("chat-close-window").assertAccessibleControl(Role.Button)
+                .assert(hasContentDescription(resourceText(UiR.string.common_action_close)))
+                .tryPerformAccessibilityChecks().performClick()
+            compose.runOnIdle { assertEquals(1, closes) }
+        }
+    }
+
+    @Test fun remoteLoginExposesProviderAndPairingActions() {
+        val actions = mutableListOf<String>()
+        compose.enableAccessibilityChecks()
+        compose.setContent {
+            OpenAndroidIntelligenceTheme(darkTheme = false, dynamicColor = false, reduceMotion = true) {
+                RemoteLoginScreen(
+                    busy = false, connected = false, signedIn = false, initialOrigin = "", error = null,
+                    onOpenSettings = { actions += "settings" },
+                    onLogin = { _, _, _ -> error("未选择自部署登录") },
+                    onScanPairing = { actions += "scan" },
+                    onOAuthLogin = { actions += it },
+                )
+            }
+        }
+        val labels = listOf(
+            UiR.string.remote_login_scan_pairing, UiR.string.remote_login_github,
+            UiR.string.remote_login_zhihu, UiR.string.remote_login_google,
+        )
+        labels.forEach { id ->
+            compose.onNodeWithText(resourceText(id)).performScrollTo().assertAccessibleControl(Role.Button)
+                .tryPerformAccessibilityChecks().performClick()
+        }
+        compose.onNodeWithTag("remote-login-open-settings").performScrollTo().assertAccessibleControl(Role.Button).performClick()
+        compose.runOnIdle { assertEquals(listOf("scan", "github", "zhihu", "google", "settings"), actions) }
+    }
+
+    @Test fun toolCallAnnouncesExpandedStateAndKeepsItsOutputReadable() {
+        val result = "周末计划"
+        val block = TimelineBlock.ToolCallBlock(toolName = "calendar", command = "weekend", output = result)
+        compose.enableAccessibilityChecks()
+        compose.setContent {
+            OpenAndroidIntelligenceTheme(darkTheme = false, dynamicColor = false, reduceMotion = true) {
+                Surface(Modifier.fillMaxSize()) {
+                    Box(contentAlignment = Alignment.Center) { MarkdownToolCallView(block) }
+                }
+            }
+        }
+        val toggle = compose.onNodeWithText("[calendar]")
+        val output = compose.onNodeWithText(result)
+        val collapsed = resourceText(UiR.string.conv_assistant_state_collapsed)
+        val expanded = resourceText(UiR.string.conv_assistant_state_expanded)
+        output.assertDoesNotExist()
+        toggle.assertAccessibleControl(Role.Button).assertToolState(collapsed, UiR.string.conv_tool_action_expand_label)
+        toggle.tryPerformAccessibilityChecks().performClick()
+        toggle.assertToolState(expanded, UiR.string.conv_tool_action_collapse_label)
+        output.assertIsDisplayed().tryPerformAccessibilityChecks()
+        compose.onNodeWithText(resourceText(UiR.string.conv_tool_btn_copy)).assertAccessibleControl(Role.Button)
+        toggle.performClick()
+        toggle.assertToolState(collapsed, UiR.string.conv_tool_action_expand_label)
+        output.assertDoesNotExist()
+    }
+
+    private fun SemanticsNodeInteraction.assertToolState(state: String, @StringRes action: Int) {
+        assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, state))
+        assertEquals(resourceText(action), fetchSemanticsNode().config[SemanticsActions.OnClick].label)
+    }
+
+    @Test fun permissionGuideCanBeSkippedWithoutGrantingAnyPermission() {
+        var skips = 0
+        compose.enableAccessibilityChecks()
+        compose.setContent {
+            OpenAndroidIntelligenceTheme(darkTheme = false, dynamicColor = false, reduceMotion = true) {
+                Surface(Modifier.fillMaxSize()) {
+                    com.openandroidintelligence.mobile.onboarding.screens.PermissionsScreen(
+                        entries = com.openandroidintelligence.mobile.onboarding.buildVisiblePermissions(emptySet()),
+                        statuses = emptyMap(), onRequestPermission = { error("跳过不能申请权限") },
+                        onOpenSystemSettings = { error("跳过不能跳转到系统设置") },
+                        onNext = { error("未选择下一步") }, onSkipOptional = { skips++ }, onBack = {},
+                    )
+                }
+            }
+        }
+        compose.onNodeWithTag("onboarding-permissions-next").assertAccessibleControl(Role.Button)
+        compose.onNodeWithTag("onboarding-permissions-skip").assertAccessibleControl(Role.Button).performClick()
+        compose.runOnIdle { assertEquals(1, skips) }
+    }
+
+    @Test fun sensitiveConfirmationHasAnAccessibleDenial() {
+        var denials = 0
+        val expiry = System.currentTimeMillis() + 60_000
+        compose.enableAccessibilityChecks()
+        compose.setContent {
+            OpenAndroidIntelligenceTheme(darkTheme = false, dynamicColor = false, reduceMotion = true) {
+                com.openandroidintelligence.mobile.screen.ScreenControlConfirmationDialog(
+                    "sample", "plugin", "org.openandroidintelligence.sms.query@1.0.0", "{}", "测试 Agent",
+                    "核对测试请求", "query", expiry, onApprove = { error("拒绝不得授权") }, onDeny = { denials++ },
+                )
+            }
+        }
+        compose.onNodeWithTag("screen-confirmation-deny").assertAccessibleControl(Role.Button).performClick()
+        compose.runOnIdle { assertEquals(1, denials) }
+    }
+
+    @Test fun assistantActivityExposesTheExpandedSessionControls() {
+        // 独立进程的助理窗口须经系统无障碍树核验，当前进程的 Compose 规则看不到它。
+        AssistantWindowAccessibility(compose.activity).checkExpandedConversation()
     }
 
     @Test fun welcomeTitleAndBodyKeepRenderedContrastInBothThemes() {

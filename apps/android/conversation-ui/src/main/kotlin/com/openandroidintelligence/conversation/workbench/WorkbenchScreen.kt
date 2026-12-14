@@ -82,6 +82,9 @@ internal class TimelineReadingPosition {
     var opened = false
 }
 
+/** 嵌入系统窗口时沿用同一个工作台，额外提供宿主的标题回退和关闭操作。 */
+data class WorkbenchWindowActions(val fallbackTitle: String, val onClose: () -> Unit)
+
 /**
  * 对话工作台界面：负责顶栏、时间线滚动编排、底部输入坞与响应式侧栏容器。
  */
@@ -94,7 +97,7 @@ fun WorkbenchScreen(
     onPickCamera: () -> Unit,
     onPickGallery: () -> Unit,
     onPickDocument: () -> Unit,
-    onVoiceInput: () -> Unit,
+    onVoiceInput: (() -> Unit)?,
     modifier: Modifier = Modifier,
     recording: ActiveVoiceRecording? = null,
     onCancelRecording: () -> Unit = {},
@@ -122,6 +125,7 @@ fun WorkbenchScreen(
     quickControlState: SessionQuickControlUiState? = null,
     quickControlCallbacks: SessionQuickControlCallbacks = SessionQuickControlCallbacks(),
     organizationStoredLocally: Boolean = false,
+    windowActions: WorkbenchWindowActions? = null,
     olderHistoryNotice: @Composable (String, () -> Unit) -> Unit = { text, dismiss ->
         WorkbenchHistoryNotice(text, dismiss)
     },
@@ -137,7 +141,7 @@ fun WorkbenchScreen(
 
     val hostParams = WorkbenchHostParams(
         controller = controller, state = state, handles = handles, drawer = drawer, snackbar = snackbar,
-        bottomDockHeightPx = bottomDockHeightPx, reduceMotion = reduceMotion, gatewayLabel = gatewayLabel,
+        windowActions = windowActions, bottomDockHeightPx = bottomDockHeightPx, reduceMotion = reduceMotion, gatewayLabel = gatewayLabel,
         displayStreamHealth = workbenchDisplayStreamHealth(connectionHealth, state.streamHealth),
         accountName = accountName, agentName = agentName, accountAvatar = accountAvatar, onChangeAvatar = onChangeAvatar,
         settingsOpen = settingsOpen, onSettingsOpenChange = onSettingsOpenChange, settingsPanel = settingsPanel,
@@ -182,7 +186,7 @@ internal data class WorkbenchHostParams(
     val onPickCamera: () -> Unit,
     val onPickGallery: () -> Unit,
     val onPickDocument: () -> Unit,
-    val onVoiceInput: () -> Unit,
+    val onVoiceInput: (() -> Unit)?,
     val onCancelRecording: () -> Unit,
     val onFinishRecording: () -> Unit,
     val onLogout: () -> Unit,
@@ -191,6 +195,7 @@ internal data class WorkbenchHostParams(
     val header: @Composable () -> Unit,
     val olderHistoryNotice: @Composable (String, () -> Unit) -> Unit,
     val emptyTimelineMessage: String,
+    val windowActions: WorkbenchWindowActions?,
 )
 
 @OptIn(ExperimentalSharedTransitionApi::class)

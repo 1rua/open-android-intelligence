@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
@@ -33,6 +34,7 @@ import com.openandroidintelligence.mobile.SettingsScreen
 import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -126,6 +128,33 @@ class BuiltInCapabilityNavigationTest {
         compose.waitUntil(5_000) { compose.onAllNodes(input).fetchSemanticsNodes().size == 1 }
         toggle.assertIsOn()
         compose.onAllNodes(hasText("选择应用")).assertCountEquals(2)
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w1200dp-h900dp-160dpi")
+    fun wideSmsDraftSurvivesCategorySwitch() = checkKeywordDraft("sms", "快递")
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w1200dp-h900dp-160dpi")
+    fun wideNotificationDraftSurvivesCategorySwitch() = checkKeywordDraft("notification", "邮件")
+
+    private fun checkKeywordDraft(route: String, draft: String) {
+        val runtime = requireNotNull(openPage(route).devicePush?.runtime)
+        val prefix = "push-$route"
+        awaitEnabledControl("$prefix-enabled").performScrollTo().performClick()
+        if (route == "sms") awaitEnabledControl("push-sms-mode-keywords").performScrollTo().performClick()
+        awaitEnabledControl("$prefix-input").performScrollTo().performTextReplacement(draft)
+        val before = runtime.snapshot().configuration
+        assertTrue(before.sms.scope.keywords.isEmpty() && before.notifications.scope.keywords.isEmpty())
+        val categories = hasAnyAncestor(hasTestTag("settings-categories"))
+        compose.onNode(hasText("外观与交互") and categories).performScrollTo().performClick()
+        compose.onNodeWithTag("$prefix-input").assertDoesNotExist()
+        compose.onNode(hasText("设备能力与授权") and categories).performScrollTo().performClick()
+        awaitEnabledControl("$prefix-input").performScrollTo().assertTextContains(draft)
+        assertEquals("切换分类不得把草稿写入筛选规则", before, runtime.snapshot().configuration)
+        awaitEnabledControl("$prefix-add").performScrollTo().performClick()
+        awaitEnabledControl("$prefix-chip-$draft").performScrollTo().assertIsDisplayed()
+        awaitEnabledControl("$prefix-input").assertTextContains("")
     }
 
     private fun openPage(route: String, pushAvailable: Boolean = true): OpenAndroidIntelligenceApplication {

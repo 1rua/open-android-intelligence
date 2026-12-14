@@ -87,7 +87,7 @@ class RemoteLoginPresentationTest {
         compose.onNodeWithText("使用 Google 登录").performClick()
         assertEquals(1, scans)
         assertEquals(listOf("github", "zhihu", "google"), providers)
-        compose.onNodeWithText("凭据只用于本次认证，刷新凭据由 Android Keystore 保护").assertExists()
+        compose.onNodeWithText("凭据只用于本次认证，刷新凭据由 Android Keystore 保护").assertDoesNotExist()
         compose.onNodeWithText("前往设置").assertExists()
     }
 

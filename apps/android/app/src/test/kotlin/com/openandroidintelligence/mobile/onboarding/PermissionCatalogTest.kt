@@ -1,9 +1,12 @@
 package com.openandroidintelligence.mobile.onboarding
 
+import android.Manifest
 import android.app.Application
 import android.content.ComponentName
 import android.content.Context
+import android.content.pm.PackageManager
 import android.provider.Settings
+import org.robolectric.Shadows.shadowOf
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.mobile.screen.accessibilityServiceClassName
 import org.junit.Assert.assertEquals
@@ -37,6 +40,7 @@ class PermissionCatalogTest {
             listOf(
                 "notifications",
                 "microphone",
+                "camera",
                 "screen_capture",
                 "assistant_role",
                 "sms",
@@ -46,6 +50,31 @@ class PermissionCatalogTest {
             entries.map { it.id },
         )
         assertTrue(entries.any { it.group == PermissionGroup.DEVICE_CAPABILITY })
+    }
+
+    @Test fun cameraIsOnlyForOptionalQrPairing() {
+        val camera = buildVisiblePermissions(34, emptySet()).single { it.id == "camera" }
+        assertEquals(listOf(Manifest.permission.CAMERA), camera.manifestPermissions)
+        assertEquals(PermissionGroup.OPTIONAL, camera.group)
+        assertFalse(camera.requiredForLogin)
+        assertTrue(context.getString(camera.purposeRes).contains("扫码"))
+    }
+
+    @Test fun deviceWithoutACameraDoesNotOfferAScannerPermission() {
+        val camera = buildVisiblePermissions(34, emptySet()).single { it.id == "camera" }
+        shadowOf(context.packageManager).setSystemFeature(PackageManager.FEATURE_CAMERA_ANY, false)
+        assertEquals(PermissionStatus.UNSUPPORTED, resolvePermissionStatus(context, camera))
+    }
+
+    @Test fun sendingAndCheckingTheSelectedSimNeedSeparateOptInsOnlyForEnabledSending() {
+        val granted = buildVisiblePermissions(34, setOf("kernel.sms.send"))
+        val send = granted.single { it.id == "sms-send" }
+        val subscription = granted.single { it.id == "sms-subscription" }
+        assertEquals(listOf(Manifest.permission.SEND_SMS), send.manifestPermissions)
+        assertEquals(listOf(Manifest.permission.READ_PHONE_STATE), subscription.manifestPermissions)
+        assertTrue(listOf(send, subscription).all { !it.requiredForLogin && it.group == PermissionGroup.DEVICE_CAPABILITY })
+        val readOnly = buildVisiblePermissions(34, setOf(KERNEL_SMS_READ))
+        assertFalse(readOnly.any { it.id == send.id || it.id == subscription.id })
     }
 
     /**

@@ -1,16 +1,12 @@
 package com.openandroidintelligence.conversation.workbench
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
-import androidx.compose.material3.adaptive.layout.ListDetailPaneScaffold
-import androidx.compose.material3.adaptive.layout.PaneAdaptedValue
-import androidx.compose.material3.adaptive.layout.ThreePaneScaffoldValue
-import androidx.compose.ui.semantics.clearAndSetSemantics
-import com.openandroidintelligence.design.adaptive.currentAdaptiveLayout
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
@@ -24,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerState
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -32,21 +29,30 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
+import androidx.compose.material3.adaptive.layout.ListDetailPaneScaffold
+import androidx.compose.material3.adaptive.layout.PaneAdaptedValue
+import androidx.compose.material3.adaptive.layout.ThreePaneScaffoldValue
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import com.openandroidintelligence.design.adaptive.LocalSettingsDetailHost
 import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import com.openandroidintelligence.conversation.motion.AppTransitions
 import com.openandroidintelligence.conversation.motion.FullscreenPredictiveSlideOverlay
 import com.openandroidintelligence.conversation.motion.NavPageTransitionRole
@@ -58,7 +64,10 @@ import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.state.WorkbenchUiState
 import com.openandroidintelligence.conversation.theme.Dimensions
+import com.openandroidintelligence.design.adaptive.LocalSettingsDetailHost
+import com.openandroidintelligence.design.adaptive.currentAdaptiveLayout
 import com.openandroidintelligence.ui.resources.R as UiR
+import kotlinx.coroutines.launch
 
 /** 响应式容器壳：平板端常驻侧栏原地切换，手机端侧栏抽屉与全屏预测返回设置分层承载。 */
 @Composable
@@ -138,7 +147,8 @@ private fun WorkbenchTabletLayout(
     val sidebar: @Composable () -> Unit = {
         Box(
             Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerLow)
-                .clipToBounds().windowInsetsPadding(sidebarInsets),
+                // 详情按完整窗口分栏后分别避开系统栏，避免 840dp 临界宽度被提前扣减。
+                .clipToBounds().then(if (overlay) Modifier else Modifier.windowInsetsPadding(sidebarInsets)),
         ) {
             AnimatedContent(
                 targetState = sidebarPanel,
@@ -189,12 +199,27 @@ private fun WorkbenchPanes(
                 }
             },
             detailPane = {
-                val accessibility = if (overlay) Modifier.clearAndSetSemantics {} else Modifier
-                Box(accessibility.fillMaxSize()) { main() }
+                WorkbenchConversationPane(overlay, main)
             },
         )
         if (overlay) sidebar()
     }
+}
+
+/** 覆盖详情时保留会话组合与输入内容，同时让键盘和读屏只访问前景。 */
+@Composable
+private fun WorkbenchConversationPane(covered: Boolean, content: @Composable () -> Unit) {
+    val focus = LocalFocusManager.current
+    val focused = remember { mutableStateOf(false) }
+    LaunchedEffect(covered, focused.value) {
+        if (covered && focused.value) focus.clearFocus(force = true)
+    }
+    val accessibility = if (covered) Modifier.clearAndSetSemantics {} else Modifier
+    Box(
+        Modifier.fillMaxSize().onFocusChanged { focused.value = it.hasFocus }
+            .focusProperties { onEnter = { if (covered) cancelFocusChange() } }
+            .focusGroup().then(accessibility),
+    ) { content() }
 }
 
 private fun sidebarPanelTransition(
@@ -239,10 +264,18 @@ private fun WorkbenchPhoneLayout(
                 drawerState = drawer,
                 gesturesEnabled = !settingsOpen,
                 drawerContent = {
-                    ModalDrawerSheet(
-                        modifier = Modifier.width(Dimensions.DrawerWidth).testTag("workbench-drawer"),
-                        windowInsets = sidebarInsets,
-                    ) { movablePhoneDrawer() }
+                    val modifier = Modifier.width(Dimensions.DrawerWidth).testTag("workbench-drawer")
+                    if (reduceMotion) {
+                        val scope = rememberCoroutineScope()
+                        BackHandler(enabled = !settingsOpen && drawer.targetValue == DrawerValue.Open) {
+                            scope.launch { drawer.snapTo(DrawerValue.Closed) }
+                        }
+                        ModalDrawerSheet(modifier = modifier, windowInsets = sidebarInsets) { movablePhoneDrawer() }
+                    } else {
+                        ModalDrawerSheet(drawerState = drawer, modifier = modifier, windowInsets = sidebarInsets) {
+                            movablePhoneDrawer()
+                        }
+                    }
                 },
             ) { movableMain() }
         },

@@ -1,6 +1,7 @@
 package com.openandroidintelligence.mobile
 
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
@@ -9,9 +10,8 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DrawerState
-import androidx.compose.ui.unit.Dp
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -19,23 +19,28 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.Dp
 import com.openandroidintelligence.conversation.motion.FullscreenPredictiveSlideOverlay
 import com.openandroidintelligence.conversation.motion.rememberPredictiveOverlayBackController
 import com.openandroidintelligence.conversation.theme.Dimensions
-import androidx.compose.runtime.mutableStateOf
-import com.openandroidintelligence.design.adaptive.currentAdaptiveLayout
 import com.openandroidintelligence.design.adaptive.LocalSettingsDetailHost
+import com.openandroidintelligence.design.adaptive.currentAdaptiveLayout
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
 import kotlinx.coroutines.launch
+
+/** 宽屏登录抽屉由 Material 处理根层返回，常驻工作台侧栏仍由设置页关闭。 */
+internal val LocalSettingsDrawerHandlesBack = compositionLocalOf { false }
 
 /**
  * 登录等非工作台页面的设置承载容器：
@@ -100,7 +105,7 @@ internal fun PlatformSettingsDrawer(
         CompositionLocalProvider(LocalSettingsDetailHost provides if (expanded) update else null) {
             if (expanded) {
                 WideSettingsDrawer(
-                    open, onDismiss, reduceMotion, if (detail.value) windowMaxWidth else Dimensions.DrawerWidth,
+                    open, onDismiss, reduceMotion, windowMaxWidth, detail.value,
                     movableSettings, content,
                 )
             } else {
@@ -120,7 +125,7 @@ internal fun PlatformSettingsDrawer(
 
 @Composable
 private fun WideSettingsDrawer(
-    open: Boolean, onDismiss: () -> Unit, reduceMotion: Boolean, width: Dp,
+    open: Boolean, onDismiss: () -> Unit, reduceMotion: Boolean, windowWidth: Dp, detail: Boolean,
     movableSettings: @Composable (SettingsPresentation, () -> Unit) -> Unit,
     content: @Composable () -> Unit,
 ) {
@@ -131,19 +136,26 @@ private fun WideSettingsDrawer(
         drawerState = drawer,
         gesturesEnabled = open,
         drawerContent = {
-            ModalDrawerSheet(
-                modifier = Modifier.width(width)
-                    .testTag("platform-settings-drawer"),
-                windowInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
-                    .only(WindowInsetsSides.Vertical + WindowInsetsSides.Start),
-            ) {
+            // 宿主改变宽度时子页导航可先于新抽屉注册，详情和减少动态模式都不安装抽屉手势处理器。
+            val handlesBack = open && !detail && !reduceMotion
+            val modifier = Modifier.width(if (detail) windowWidth else Dimensions.DrawerWidth).testTag("platform-settings-drawer")
+            val insets = if (detail) WindowInsets(0, 0, 0, 0) else
+                WindowInsets.systemBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Vertical + WindowInsetsSides.Start)
+            val settings: @Composable ColumnScope.() -> Unit = {
                 if (open || !drawer.isClosed || drawer.isAnimationRunning) {
-                    movableSettings(SettingsPresentation.SIDEBAR) {
-                        scope.launch {
-                            if (reduceMotion) drawer.snapTo(DrawerValue.Closed) else drawer.close()
+                    CompositionLocalProvider(LocalSettingsDrawerHandlesBack provides handlesBack) {
+                        movableSettings(SettingsPresentation.SIDEBAR) {
+                            scope.launch {
+                                if (reduceMotion) drawer.snapTo(DrawerValue.Closed) else drawer.close()
+                            }
                         }
                     }
                 }
+            }
+            if (handlesBack) {
+                ModalDrawerSheet(drawerState = drawer, modifier = modifier, windowInsets = insets, content = settings)
+            } else {
+                ModalDrawerSheet(modifier = modifier, windowInsets = insets, content = settings)
             }
         },
         content = content,

@@ -3,6 +3,13 @@ package com.openandroidintelligence.mobile.settings.appearance
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.platform.LocalDensity
+import com.openandroidintelligence.design.adaptive.currentAdaptiveLayout
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
@@ -26,7 +33,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.components.SettingsSegmentedList
 import com.openandroidintelligence.conversation.components.SettingsSwitchItem
 import com.openandroidintelligence.conversation.theme.Dimensions
@@ -93,13 +99,11 @@ internal fun AppearanceEditorContent(
     val feedback = remember { AppearanceFeedback() }
     Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceMedium)) {
         SectionLabel(stringResource(UiR.string.settings_section_theme_mode))
-        SettingsSectionCard {
-            ThemeSelector(
-                selected = settings.theme,
-                onboarding = !showAdvanced,
-            ) { theme -> feedback.save("theme") { onSetTheme(theme) } }
-            if ("theme" in feedback.failures) AppearanceSaveFailure()
-        }
+        ThemeSelector(
+            selected = settings.theme,
+            onboarding = !showAdvanced,
+        ) { theme -> feedback.save("theme") { onSetTheme(theme) } }
+        if ("theme" in feedback.failures) AppearanceSaveFailure()
         SectionLabel(stringResource(UiR.string.settings_section_theme_color))
         // 引导以前只在支持动态色的设备上显示开关。设置页保留原有入口。
         if (showAdvanced || supportsDynamicColor()) {
@@ -167,21 +171,8 @@ private fun PaletteGroup(
                 Text("（已启用动态取色）", style = MaterialTheme.typography.bodySmall)
             }
         }
-        Column(
-            modifier = Modifier.selectableGroup(),
-            verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
-        ) {
-            ThemePalette.entries.forEachIndexed { index, palette ->
-                PaletteOption(
-                    index = index,
-                    palette = palette,
-                    isDark = isDark,
-                    showIconMatch = !showAdvanced,
-                    selected = !settings.dynamicColor && settings.palette == palette,
-                    enabled = !settings.dynamicColor || allowPaletteWhileDynamic,
-                    onSelect = { feedback.save("palette") { onSetPalette(palette) } },
-                )
-            }
+        PaletteChoices(settings, isDark, showAdvanced, allowPaletteWhileDynamic) { palette ->
+            feedback.save("palette") { onSetPalette(palette) }
         }
         if ("palette" in feedback.failures) AppearanceSaveFailure()
         Text(
@@ -270,9 +261,49 @@ private fun themeLabel(option: ThemePreference, onboarding: Boolean): String = w
     ThemePreference.DARK -> if (onboarding) "深色模式" else "深色"
 }
 
+/** 两列时按行朗读，字体放大或空间不足时回到整行列表。 */
+@Composable
+private fun PaletteChoices(
+    settings: AppearanceSettings,
+    isDark: Boolean,
+    showAdvanced: Boolean,
+    allowPaletteWhileDynamic: Boolean,
+    onSetPalette: (ThemePalette) -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val window = currentAdaptiveLayout(maxWidth / LocalDensity.current.fontScale.coerceAtLeast(1f), maxHeight)
+        val columns = if (window.windowInfo.windowSizeClass.minWidthDp > 0) 2 else 1
+        val rows = ThemePalette.entries.chunked(columns)
+        Column(
+            modifier = Modifier.selectableGroup(),
+            verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+        ) {
+            rows.forEachIndexed { index, palettes ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+                ) {
+                    palettes.forEach { palette ->
+                        PaletteOption(
+                            index = index, count = rows.size, palette = palette, isDark = isDark,
+                            showIconMatch = !showAdvanced,
+                            selected = !settings.dynamicColor && settings.palette == palette,
+                            enabled = !settings.dynamicColor || allowPaletteWhileDynamic,
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                            onSelect = { onSetPalette(palette) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun PaletteOption(
     index: Int,
+    count: Int,
+    modifier: Modifier,
     palette: ThemePalette,
     isDark: Boolean,
     showIconMatch: Boolean,
@@ -285,7 +316,8 @@ private fun PaletteOption(
         selected = selected,
         enabled = enabled,
         onClick = onSelect,
-        shapes = ListItemDefaults.segmentedShapes(index = index, count = ThemePalette.entries.size),
+        modifier = modifier,
+        shapes = ListItemDefaults.segmentedShapes(index = index, count = count),
         leadingContent = {
             Row(horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny)) {
                 Box(Modifier.size(Dimensions.SpaceCompact).background(colors.primary, CircleShape))

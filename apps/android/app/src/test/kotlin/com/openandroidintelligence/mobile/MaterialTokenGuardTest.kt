@@ -281,16 +281,20 @@ class MaterialTokenGuardTest {
 
     @Test fun flagsPressScaleButAcceptsUnrelatedLayoutScale() {
         val source = """
+            import androidx.compose.ui.graphics.graphicsLayer as transformLayer
             fun scaleOnPress(source: MutableInteractionSource, pressed: Boolean, zoom: Float) {
                 val pushed by source.collectIsPressedAsState()
                 val factor by animateFloatAsState(if (pushed) 0.96f else 1f)
                 val motion = Modifier.graphicsLayer { scaleX = factor; scaleY = factor }
                 Modifier.scale(scale = if (pressed) 0.96f else 1f)
+                Modifier.graphicsLayer(factor, factor)
+                Modifier.transformLayer(1f, factor)
                 Modifier.scale(scale = zoom)
+                Modifier.graphicsLayer(zoom, zoom, if (pressed) 0.75f else 1f)
                 Modifier.graphicsLayer { scaleX = 1.25f; scaleY = 1.25f }
             }
         """
-        assertEquals(listOf(4, 5).map { "PRESS_SCALE" to it }, findingsIn(source).map { it.rule to it.line })
+        assertEquals(listOf(5, 6, 7, 8).map { "PRESS_SCALE" to it }, findingsIn(source).map { it.rule to it.line })
     }
 
     @Test fun detectsExplicitGraphicsLayerReceiverWithoutFlaggingIndependentZoom() {
@@ -337,11 +341,12 @@ class MaterialTokenGuardTest {
                 Surface(onClick = onTab) { Text(label) }
                 Surface { Row(Modifier.clickable(onClick = onTab)) { Text(label) } }
                 Row(Modifier.padding(8.dp)) { Text(label) }
+                Row(Modifier.then(m)) { Text(label) }
                 Box(Modifier.fillMaxSize().clickable(onClick = onDismiss)) { DialogContent() }
             }
             """,
         )
-        assertEquals(listOf(2, 4, 6, 8).map { "HAND_DRAWN_CONTROL" to it }, findings.map { it.rule to it.line })
+        assertEquals(listOf(2, 4, 6, 8, 10).map { "HAND_DRAWN_CONTROL" to it }, findings.map { it.rule to it.line })
     }
 
     @Test fun flagsNullClickIndicationButAcceptsNullClickLabel() {

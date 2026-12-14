@@ -98,7 +98,8 @@ internal class PhoneControlOverlayView(
                 })
             }
             detailView = scroll
-            addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, resources.displayMetrics.heightPixels / 3).apply {
+            // 受限高度优先压缩可滚动的详情，始终为拒绝和急停保留完整的实测高度。
+            addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, resources.displayMetrics.heightPixels / 3, 1f).apply {
                 topMargin = dp(8)
             })
         }

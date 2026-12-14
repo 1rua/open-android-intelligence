@@ -427,15 +427,17 @@ Android 15（API 35）起强制 Edge-to-Edge，所有 Activity 均须遵循以�
 | G1 | `:design-system` 属于 Android 12 运行库。四个 Compose 模块直接依赖它，共用 BOM。 |
 | G2 | 官方组件负责形状变化、状态层与波纹。滑动、长按和取消保留各自语义，按下不缩放触控区域。 |
 | G3 | 输入坞使用标准输入框、图标按钮与按钮组。复制操作共用按钮，工具详情用 `OutlinedCard` 展开。对话助手保留信号缝线。 |
-| G4 | 设置采用 `SegmentedListItem`、`ListItemDefaults.segmentedShapes` 和官方间隙。整行开关与只读尾部 `Switch` 共享交互源。文件差异页的全屏遮罩只响应关闭，点击遮罩不绘制控件波纹。 |
+| G4 | 设置采用 `SegmentedListItem`、`ListItemDefaults.segmentedShapes` 和官方间隙。总览六个分类分成三组。主题模式通过连接式 `ToggleButton` 的首、中、末形状在按住和选中时变形。整行开关与只读尾部 `Switch` 共享交互源。文件差异页的全屏遮罩只响应关闭，点击遮罩不绘制控件波纹。 |
 | G5 | Compose 界面按 `LocalMotionPolicy.current.isReduced` 处理系统和应用偏好。布局尺寸无过冲，流式文本减少动态时停用拖尾。 |
 | G6 | `Shapes()` 提供标准槽位，卡片使用 Medium。仅需数值的画布和拼接边缘使用对应尺寸令牌。 |
 | G7 | 新装默认 Monet，保留用户已选开关和预设。关闭动态色且未指定预设时使用 EMBER。官方 HCT 工具从图标炽橙和其他五套原主色生成深浅角色及固定角色。成功和警告色随主题主色调和。 |
 | G8 | 使用系统字体与 Material 3 的 15 档字阶，保留中文正文行高及代码等宽样式。 |
 | G9 | 图标、附件、抽屉和插件选项按至少 48dp 检查。单选组暴露选中状态，助理提供可朗读操作。 |
 | G10 | 页面按表面角色分层。原生急停使用 `error` 和 `onError`、Material 按钮与系统主题回退，保留无焦点和实体触摸限制。 |
-| G11 | 工作台与设置采用 `ListDetailPaneScaffold` 及 `HingePolicy.AvoidSeparating`。气泡使用 `Scaffold`、`TopAppBar` 与共享系统栏策略。 |
+| G11 | 工作台与设置采用 `ListDetailPaneScaffold` 及 `HingePolicy.AvoidSeparating`。气泡通知与普通通知直接进入 [WorkbenchScreen](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/WorkbenchScreen.kt) 的目标会话，切换会话使用同一抽屉，保留气泡独立草稿和关闭入口。 |
 | G12 | 源码守卫要求零存量，Compose Lint 不加载豁免。旧手绘控件的私有参数断言已退役，保留业务行为、可访问性和视觉回归。 |
+
+新版引导按功能展示通知、麦克风、扫码相机和跨应用协助等权限。短信发送和 SIM 卡核验仅在对应能力存在时提供，各项可跳过。气泡、实时任务和系统角色沿用系统设置入口。登录页省去凭据说明行，保留密码遮挡、安全存储和配对确认的防截屏要求。
 
 ### 7.3 自动化验证
 

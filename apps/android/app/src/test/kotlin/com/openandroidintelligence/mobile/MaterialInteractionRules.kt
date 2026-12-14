@@ -21,16 +21,19 @@ internal fun findHandDrawnControls(source: MaterialSourceFile): List<MaterialVio
     }
 
 private fun MaterialSourceFile.modifierCalls(modifier: KtExpression): List<KtCallExpression> {
-    // 只沿修饰符接收者追溯变量，避免将内容中的子控件归到外层布局。
+    // 合并 then 中的修饰符和接收者引用，避免把子控件的内容当成外层操作。
     val calls = mutableListOf<KtCallExpression>()
     val visited = mutableSetOf<KtExpression>()
-    var current = KtPsiUtil.deparenthesize(modifier)
-    while (current != null && current !is KtLambdaExpression && visited.add(current)) {
-        calls.addAll(current.elements<KtCallExpression>())
+    fun collect(expression: KtExpression?) {
+        val current = KtPsiUtil.deparenthesize(expression) ?: return
+        if (current is KtLambdaExpression || !visited.add(current)) return
+        val chain = current.elements<KtCallExpression>()
+        calls.addAll(chain)
+        chain.filter { callName(it) == "then" }.forEach { collect(it.positionalArgument(0)) }
         val receiver = generateSequence(current) { (it as? KtQualifiedExpression)?.receiverExpression }.last()
-        val reference = receiver as? KtNameReferenceExpression ?: break
-        current = KtPsiUtil.deparenthesize(initializerOf(reference))
+        if (receiver is KtNameReferenceExpression) collect(initializerOf(receiver))
     }
+    collect(modifier)
     return calls
 }
 

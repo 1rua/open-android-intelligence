@@ -300,6 +300,9 @@ class ReplyNotificationsTest {
         assertEquals(shortcut.id, notification.bubbleMetadata!!.shortcutId)
         assertNull("Shortcut bubbles use the shortcut launch intent, not an app PendingIntent", notification.bubbleMetadata!!.intent)
         assertTrue("The separate normal notification tap remains immutable", notification.contentIntent.isImmutable)
+        val regularTap = shadowOf(notification.contentIntent).savedIntent
+        assertEquals(MainActivity::class.java.name, regularTap.component!!.className)
+        assertEquals(BubbleConversationActivity.targetFromIntent(shortcut.intent!!), ReplyNotificationTarget.from(regularTap))
         assertFalse(ReplyNotificationSettings(context).liveUpdatesSupported)
         assertNull(ReplyNotificationSettings(context).liveUpdatesSettingsIntent())
     }

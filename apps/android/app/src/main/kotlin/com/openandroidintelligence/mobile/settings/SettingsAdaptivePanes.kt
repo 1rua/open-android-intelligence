@@ -1,6 +1,13 @@
 package com.openandroidintelligence.mobile.settings
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material.icons.Icons
@@ -20,8 +27,27 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import com.openandroidintelligence.conversation.components.SettingsNavigationItem
-import com.openandroidintelligence.conversation.components.SettingsSegmentedList
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.MaterialShapes
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SegmentedListItem
+import androidx.compose.material3.Text
+import androidx.compose.material3.toShape
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import com.openandroidintelligence.conversation.theme.Dimensions
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
 import com.openandroidintelligence.design.adaptive.LocalSettingsDetailHost
 import com.openandroidintelligence.design.adaptive.currentAdaptiveLayout
 import com.openandroidintelligence.mobile.SettingsPresentation
@@ -43,16 +69,25 @@ internal fun SettingsAdaptivePanes(
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val window = currentAdaptiveLayout(maxWidth, maxHeight)
         val showList = inDetail && window.supportsSideBySide
+        // 先按宿主宽度分栏，再仅给临近系统栏的外侧留白，铰链仍使用窗口坐标。
+        val safe = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+        val insetDetail = inDetail && host != null
+        val start = safe.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start)
+        val end = if (showList) safe.only(WindowInsetsSides.Vertical + WindowInsetsSides.End) else safe
         val hidden = PaneAdaptedValue.Hidden
         val expanded = PaneAdaptedValue.Expanded
         ListDetailPaneScaffold(
             directive = window.directive,
             value = ThreePaneScaffoldValue(expanded, if (showList) expanded else hidden, hidden),
             listPane = {
-                if (showList) Box(Modifier.fillMaxSize().testTag("settings-categories")) { list() }
+                if (showList) {
+                    val pane = if (insetDetail) Modifier.windowInsetsPadding(start) else Modifier
+                    Box(pane.fillMaxSize().testTag("settings-categories")) { list() }
+                }
             },
             detailPane = {
-                Box(Modifier.fillMaxSize().testTag("settings-navigation")) { navigation() }
+                val pane = if (insetDetail) Modifier.windowInsetsPadding(end) else Modifier
+                Box(pane.fillMaxSize().testTag("settings-navigation")) { navigation() }
             },
         )
     }
@@ -72,23 +107,70 @@ internal fun SettingsOverview(
         closeSemantics = route != null || presentation == SettingsPresentation.SIDEBAR,
     ) { padding ->
         SettingsPageColumn(padding) {
-            SettingsSegmentedList(SettingsCategory.entries.size) { index ->
-                val category = SettingsCategory.entries[index]
-                SettingsNavigationItem(
-                    headline = category.label,
-                    supporting = category.summary,
-                    selected = route?.let { it == category.route || settingsOwner(it) == category.route },
-                    icon = when (category) {
-                        SettingsCategory.APPEARANCE -> Icons.Default.Palette
-                        SettingsCategory.CONNECTION -> Icons.Default.Hub
-                        SettingsCategory.NOTIFICATIONS -> Icons.Default.Notifications
-                        SettingsCategory.CAPABILITIES -> Icons.Default.Extension
-                        SettingsCategory.SECURITY -> Icons.Default.Security
-                        SettingsCategory.ADVANCED -> Icons.Default.Info
-                    },
-                    onClick = { onCategory(category.route) },
-                )
+            CategoryGroup(SettingsCategory.APPEARANCE, SettingsCategory.CONNECTION, route, onCategory)
+            CategoryGroup(SettingsCategory.NOTIFICATIONS, SettingsCategory.CAPABILITIES, route, onCategory)
+            CategoryGroup(SettingsCategory.SECURITY, SettingsCategory.ADVANCED, route, onCategory)
+        }
+    }
+}
+
+/** 相邻入口共享组内间距，跳转详情时仍由同一个导航栈保存选中项。 */
+@Composable
+private fun CategoryGroup(
+    first: SettingsCategory,
+    second: SettingsCategory,
+    route: String?,
+    onCategory: (String) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
+        listOf(first, second).forEachIndexed { index, category ->
+            val active = route == category.route || (route != null && settingsOwner(route) == category.route)
+            val shape = ListItemDefaults.segmentedShapes(index, 2)
+            val target = Modifier.fillMaxWidth().heightIn(min = Dimensions.MinimumTouchTarget).semantics { role = Role.Button }
+            val title = @Composable { Text(category.label, style = MaterialTheme.typography.titleMedium) }
+            val description = @Composable { Text(category.summary, style = MaterialTheme.typography.bodySmall) }
+            val symbol = @Composable { CategorySymbol(category, active) }
+            if (route == null) {
+                SegmentedListItem(
+                    onClick = { onCategory(category.route) }, shapes = shape, modifier = target,
+                    leadingContent = symbol, supportingContent = description,
+                    trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null) },
+                ) { title() }
+            } else {
+                SegmentedListItem(
+                    selected = active, onClick = { onCategory(category.route) }, shapes = shape, modifier = target,
+                    leadingContent = symbol, supportingContent = description,
+                ) { title() }
             }
         }
     }
+}
+
+/** 三组沿用主题强调色。选中项使用实色图标底衬，文字与选中语义独立保留。 */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun CategorySymbol(category: SettingsCategory, active: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    val (icon, shape) = categorySymbol(category)
+    val (background, foreground) = when {
+        active -> colors.primary to colors.onPrimary
+        category == SettingsCategory.APPEARANCE || category == SettingsCategory.CONNECTION ->
+            colors.primaryContainer to colors.onPrimaryContainer
+        category == SettingsCategory.NOTIFICATIONS || category == SettingsCategory.CAPABILITIES ->
+            colors.tertiaryContainer to colors.onTertiaryContainer
+        else -> colors.secondaryContainer to colors.onSecondaryContainer
+    }
+    Box(Modifier.size(44.dp).background(background, shape.toShape()), contentAlignment = Alignment.Center) {
+        Icon(icon, null, tint = foreground, modifier = Modifier.size(Dimensions.Icon))
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+private fun categorySymbol(category: SettingsCategory) = when (category) {
+    SettingsCategory.APPEARANCE -> Icons.Default.Palette to MaterialShapes.Cookie12Sided
+    SettingsCategory.CONNECTION -> Icons.Default.Hub to MaterialShapes.Square
+    SettingsCategory.NOTIFICATIONS -> Icons.Default.Notifications to MaterialShapes.Circle
+    SettingsCategory.CAPABILITIES -> Icons.Default.Extension to MaterialShapes.Cookie4Sided
+    SettingsCategory.SECURITY -> Icons.Default.Security to MaterialShapes.Gem
+    SettingsCategory.ADVANCED -> Icons.Default.Info to MaterialShapes.Circle
 }

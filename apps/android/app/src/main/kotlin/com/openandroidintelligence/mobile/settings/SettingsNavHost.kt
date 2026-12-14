@@ -25,6 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -171,7 +172,8 @@ private fun settingsBackModifier(
         )
         null
     }
-    BackHandler(enabled = hostOpen && atOverview && presentation == SettingsPresentation.SIDEBAR, onBack = onBack)
+    val drawerHandlesBack = com.openandroidintelligence.mobile.LocalSettingsDrawerHandlesBack.current
+    BackHandler(enabled = hostOpen && atOverview && presentation == SettingsPresentation.SIDEBAR && !drawerHandlesBack, onBack = onBack)
     // 设置内部无跨路由共享边界需求，避免挂载冗余 SharedTransitionLayout（LookaheadScope）引发双倍测量。
     return if (standaloneBackState != null) {
         modifier
@@ -338,11 +340,15 @@ private fun rememberSettingsDialogs() = SettingsDialogs(
 
 @Composable
 private fun SettingsSafetyDialogs(viewModel: SettingsViewModel, state: SettingsDialogs) {
-    if (state.trust) AlertDialog(onDismissRequest = { state.trust = false }, title = { Text("开启开发者信任模式？") },
+    if (state.trust) AlertDialog(
+        properties = DialogProperties(dismissOnClickOutside = false),
+        onDismissRequest = { state.trust = false }, title = { Text("开启开发者信任模式？") },
         text = { Text("原生插件将使用本应用的权限并访问全部数据。请仅在信任插件来源时开启。\n\n${DeveloperTrustMode.Acknowledgement.REQUIRED_TEXT}") },
         confirmButton = { TextButton(onClick = { viewModel.enableTrustMode(); state.trust = false }) { Text("我已知晓并开启") } },
         dismissButton = { TextButton(onClick = { state.trust = false }) { Text("取消") } })
-    if (state.emergency) AlertDialog(onDismissRequest = { state.emergency = false }, title = { Text("紧急停止所有插件？") },
+    if (state.emergency) AlertDialog(
+        properties = DialogProperties(dismissOnClickOutside = false),
+        onDismissRequest = { state.emergency = false }, title = { Text("紧急停止所有插件？") },
         text = { Text("将立即停止所有插件并撤销临时授权，需重启应用恢复。保存的设置与系统权限不变。") },
         confirmButton = { TextButton(onClick = { viewModel.emergencyStop(); state.emergency = false }) { Text("确认停止", color = MaterialTheme.colorScheme.error) } },
         dismissButton = { TextButton(onClick = { state.emergency = false }) { Text("取消") } })

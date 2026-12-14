@@ -503,7 +503,19 @@ jobs:
       - name: 拒绝缺失、零用例与跳过的设备报告
         run: |
           python3 tools/ci/android_ui_checks.py report apps/android/app/build/outputs/androidTest-results/connected \
-            com.openandroidintelligence.mobile.AccessibilityGateInstrumentedTest
+            com.openandroidintelligence.mobile.AccessibilityGateInstrumentedTest --require \
+              settingsNavigationChecksCategoryAndBackButton \
+              settingsSwitchExposesStateAndRespondsToKeyboardFocus \
+              unlabeledIconFailsAtfAndTheSameControlPassesWithALabel \
+              pluginChoicesExposeOneSelectionAndDispatchOnlyThroughTheHost \
+              composerAnnouncesSendAndAttachmentActionsInDynamicColor \
+              bubbleWindowUsesTheWorkbenchAndClosesWithoutAnExtraList \
+              remoteLoginExposesProviderAndPairingActions \
+              toolCallAnnouncesExpandedStateAndKeepsItsOutputReadable \
+              permissionGuideCanBeSkippedWithoutGrantingAnyPermission \
+              sensitiveConfirmationHasAnAccessibleDenial \
+              assistantActivityExposesTheExpandedSessionControls \
+              welcomeTitleAndBodyKeepRenderedContrastInBothThemes
       - name: 保存设备执行结果
         if: always()
         uses: actions/upload-artifact@v7

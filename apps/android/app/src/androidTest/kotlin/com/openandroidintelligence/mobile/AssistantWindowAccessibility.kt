@@ -1,0 +1,118 @@
+package com.openandroidintelligence.mobile
+
+import android.accessibilityservice.AccessibilityService
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Rect
+import android.os.Build
+import android.os.SystemClock
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.annotation.RequiresApi
+import androidx.annotation.StringRes
+import androidx.test.platform.app.InstrumentationRegistry
+import com.google.android.apps.common.testing.accessibility.framework.AccessibilityCheckResult.AccessibilityCheckResultType
+import com.google.android.apps.common.testing.accessibility.framework.checks.DuplicateClickableBoundsCheck
+import com.google.android.apps.common.testing.accessibility.framework.checks.SpeakableTextPresentCheck
+import com.google.android.apps.common.testing.accessibility.framework.checks.TouchTargetSizeCheck
+import com.google.android.apps.common.testing.accessibility.framework.uielement.AccessibilityHierarchyAndroid
+import com.openandroidintelligence.assistant.AssistantActivity
+import com.openandroidintelligence.ui.resources.R as UiR
+import kotlin.math.roundToInt
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+
+/** 用真实的 ASSIST 入口检查另一进程的虚拟节点。只触发本地圈选说明，不提交草稿。 */
+@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+internal class AssistantWindowAccessibility(private val host: Activity) {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val automation = instrumentation.uiAutomation
+
+    fun checkExpandedConversation() {
+        val intent = Intent(host, AssistantActivity::class.java).setAction(Intent.ACTION_ASSIST)
+        instrumentation.runOnMainSync { host.startActivity(intent) }
+        try {
+            val ready = awaitAssistantWindow { root ->
+                root.named(UiR.string.assistant_handle_content_desc) != null &&
+                    root.named(UiR.string.assistant_compact_action_screen_crop) != null
+            }
+            checkHierarchy(ready)
+            checkHandle(ready)
+            checkInput(ready)
+            ready.button(UiR.string.assistant_compact_action_add_attachment)
+            val crop = ready.button(UiR.string.assistant_compact_action_screen_crop)
+            assertTrue("圈选入口须支持无障碍点击", crop.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            val hint = host.getString(UiR.string.assistant_activity_no_screenshot_hint)
+            val advisory = awaitAssistantWindow { root -> root.visibleNodes().any { it.text?.toString() == hint } }
+            checkHierarchy(advisory)
+            advisory.button(UiR.string.assistant_notice_dismiss_desc)
+        } finally {
+            if (automation.rootInActiveWindow?.named(UiR.string.assistant_compact_action_screen_crop) != null) {
+                assertTrue("应能返回测试窗口", automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+                automation.waitForIdle(300, 5_000)
+            }
+        }
+    }
+
+    private fun checkHandle(root: AccessibilityNodeInfo) {
+        val handle = requireNotNull(root.named(UiR.string.assistant_handle_content_desc))
+        assertEquals(host.getString(UiR.string.assistant_handle_state_expanded), handle.stateDescription?.toString())
+        val openApp = host.getString(UiR.string.assistant_disconnected_action_open_app)
+        assertTrue("上滑交接必须有等效的读屏操作", handle.actionList.any { it.label?.toString() == openApp })
+        checkSize(handle, openApp)
+    }
+
+    private fun checkInput(root: AccessibilityNodeInfo) {
+        val label = UiR.string.assistant_compact_input_desc
+        val description = requireNotNull(root.named(label)) { "缺少助理输入框的朗读说明" }
+        val input = generateSequence(description) { it.parent }.first { it.isEditable }
+        assertTrue("助理输入框应支持无障碍编辑", input.isEnabled && input.isFocusable)
+        checkSize(input, host.getString(label))
+    }
+
+    private fun checkHierarchy(root: AccessibilityNodeInfo) {
+        val hierarchy = AccessibilityHierarchyAndroid.newBuilder(root, host).build()
+        val failures = listOf(SpeakableTextPresentCheck(), TouchTargetSizeCheck(), DuplicateClickableBoundsCheck())
+            .flatMap { it.runCheckOnHierarchy(hierarchy) }
+            .filter { it.type == AccessibilityCheckResultType.ERROR || it.type == AccessibilityCheckResultType.WARNING }
+        assertTrue("数字助理无障碍问题 ${failures.joinToString()}", failures.isEmpty())
+    }
+
+    /** 首次连接主进程后，助理才会开放交接和输入操作。仅从应用自己的前台窗口取样。 */
+    private fun awaitAssistantWindow(ready: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo {
+        val deadline = SystemClock.elapsedRealtime() + 20_000
+        do {
+            val root = automation.rootInActiveWindow
+            if (root?.packageName?.toString() == host.packageName && ready(root)) return root
+            SystemClock.sleep(100)
+        } while (SystemClock.elapsedRealtime() < deadline)
+        throw AssertionError("未在应用前台窗口读到所需的助理无障碍节点")
+    }
+
+    private fun AccessibilityNodeInfo.button(@StringRes label: Int): AccessibilityNodeInfo {
+        // 图标说明有时作为按钮的子节点导出，点击和尺寸以所属按钮为准。
+        val name = host.getString(label)
+        val icon = requireNotNull(named(label)) { "缺少助理操作 $name" }
+        val button = generateSequence(icon) { it.parent }.first { it.isClickable }
+        assertTrue("$name 必须可用", button.isEnabled)
+        // Compose 会把带图标的按钮角色导出为按钮内部的独立语义节点。
+        assertTrue("$name 应提供按钮语义", button.visibleNodes().any { it.className?.toString() == "android.widget.Button" })
+        checkSize(button, name)
+        return button
+    }
+
+    private fun checkSize(node: AccessibilityNodeInfo, name: String) {
+        val minimum = (48 * host.resources.displayMetrics.density).roundToInt()
+        val bounds = Rect().also(node::getBoundsInScreen)
+        assertTrue("$name 的触控区域应至少为 48dp，实际为 $bounds", bounds.width() >= minimum && bounds.height() >= minimum)
+    }
+
+    private fun AccessibilityNodeInfo.named(@StringRes label: Int): AccessibilityNodeInfo? {
+        val expected = host.getString(label)
+        return visibleNodes().firstOrNull { it.contentDescription?.toString() == expected }
+    }
+
+    private fun AccessibilityNodeInfo.visibleNodes(): Sequence<AccessibilityNodeInfo> = sequence {
+        if (isVisibleToUser) yield(this@visibleNodes)
+        repeat(childCount) { index -> getChild(index)?.let { yieldAll(it.visibleNodes()) } }
+    }
+}

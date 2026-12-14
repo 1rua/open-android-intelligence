@@ -27,10 +27,9 @@ private fun MaterialSourceFile.scaleValues(call: KtCallExpression): List<KtExpre
         it.operationToken == KtTokens.EQ && isLayerScale(it.left)
     }.mapNotNull { it.right }
     val named = SCALE_AXES.mapNotNull(call::namedArgument)
-    val factors = if (callName(call) == "scale") {
-        listOfNotNull(call.namedArgument("scale"), call.positionalArgument(0), call.positionalArgument(1))
-    } else emptyList()
-    return assignments + named + factors
+    // scale 和 graphicsLayer 的前两个位置参数都可以表达两个轴的缩放。
+    val factors = listOfNotNull(call.namedArgument("scale"), call.positionalArgument(0), call.positionalArgument(1))
+    return assignments + named + factors.filterNot { it is KtLambdaExpression }
 }
 
 private fun MaterialSourceFile.isLayerScale(target: KtExpression?): Boolean = when (target) {

@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.window.DialogProperties
 import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.resources.R as UiR
@@ -52,6 +53,7 @@ fun ScreenControlConfirmationDialog(
     }
     AlertDialog(
         onDismissRequest = onDeny,
+        properties = DialogProperties(dismissOnClickOutside = false),
         title = { Text(stringResource(UiR.string.perm_confirm_dialog_title)) },
         text = {
             key(requestId) {

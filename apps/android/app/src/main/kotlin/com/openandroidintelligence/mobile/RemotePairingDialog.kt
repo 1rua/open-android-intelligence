@@ -66,7 +66,11 @@ internal fun RemotePairingAlertDialog(
 ) {
     AlertDialog(
         onDismissRequest = onCancel,
-        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        properties = DialogProperties(
+            // 仅核对服务与电脑身份时须显式关闭，浏览器等待、验证码和恢复步骤沿用外部点击取消。
+            dismissOnClickOutside = state.awaitingBrowser || (state.pairingState != "origin" && state.pairingState != "confirm"),
+            securePolicy = SecureFlagPolicy.SecureOn,
+        ),
         title = { Text(stringResource(if (state.awaitingBrowser) UiR.string.remote_oauth_wait_title else UiR.string.remote_pairing_title)) },
         text = { RemotePairingDialogBody(state) },
         confirmButton = { RemotePairingConfirmButton(state, onConfirmOrigin, onConfirmHost, onRetry) },

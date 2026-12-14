@@ -1,6 +1,9 @@
 package com.openandroidintelligence.mobile
 
 import android.app.Application
+import com.openandroidintelligence.mobile.onboarding.buildVisiblePermissions
+import com.openandroidintelligence.mobile.onboarding.PermissionStatus
+import com.openandroidintelligence.mobile.onboarding.screens.PermissionsScreen
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.view.View
@@ -107,11 +110,22 @@ class AppScreenshotTest {
     @Test
     @Config(qualifiers = "zh-rCN-w360dp-h540dp-mdpi")
     fun compactBubbleKeepsItsDraftUntilReleaseAndSendsInTheOpenSession() {
+        captureBubble("bubble-dark-compact", 1f)
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w360dp-h540dp-mdpi")
+    fun compactBubbleKeepsSendReachableWithLargeText() {
+        captureBubble("bubble-dark-compact-large", 1.5f)
+    }
+
+    private fun captureBubble(name: String, fontScale: Float) {
         val job = SupervisorJob()
         val host = BubbleHistory()
         val controller = WorkbenchController(
             CoroutineScope(job + Dispatchers.Unconfined), host, host,
             { ConversationScope("profile", "gateway", "account", "installation") },
+            supportsApprovalCards = true,
             replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false),
             mediaDispatcher = Dispatchers.Unconfined,
         )
@@ -119,18 +133,45 @@ class AppScreenshotTest {
         try {
             controller.openThread("planning")
             controller.editDraft("再加一份行李清单。")
-            mount(dark = true) {
-                BubbleFrame(title = "周末计划", onShowBrowser = {}, onClose = {}) {
-                    BubbleChat(controller, status = null, pickers = pickers, modifier = Modifier.weight(1f))
-                }
+            mount(dark = true, fontScale = fontScale) {
+                BubbleChat(
+                    controller, status = null, pickers = pickers, modifier = Modifier.fillMaxSize(), title = "周末计划",
+                    onClose = {}, onLogout = {}, settings = { _, _, _ -> },
+                )
             }
             compose.onNodeWithText("上午逛公园", substring = true).assertIsDisplayed()
-            captureGesture("bubble-dark-compact", compose.onNodeWithTag("chat-composer-send")) { host.sent.size }
+            captureGesture(name, compose.onNodeWithTag("chat-composer-send")) { host.sent.size }
             assertEquals(listOf("planning" to "再加一份行李清单。"), host.sent)
         } finally {
             controller.close()
             job.cancel()
         }
+    }
+
+    @Test
+    fun permissionsOfferAPreviewWithoutRequestingAnything() {
+        var advances = 0
+        mount {
+            PermissionsScreen(
+                entries = buildVisiblePermissions(setOf("kernel.sms.send")),
+                statuses = mapOf("camera" to PermissionStatus.DENIED, "sms-send" to PermissionStatus.BLOCKED),
+                onRequestPermission = { error("翻页不能申请权限") },
+                onOpenSystemSettings = { error("翻页不能打开系统设置") },
+                onNext = { advances++ }, onSkipOptional = { error("未点击跳过") }, onBack = {},
+            )
+        }
+        captureGesture("permissions-light-compact", compose.onNodeWithTag("onboarding-permissions-next")) { advances }
+    }
+
+    @Test
+    fun compactSettingsGroupsKeepEveryDestinationReachable() {
+        val environment = settingsEnvironment()
+        mount { SettingsScreen(environment, onBack = {}) }
+        val category = compose.onNodeWithText(context.getString(UiR.string.settings_title_appearance))
+        captureGesture("settings-light-compact", category) {
+            compose.onAllNodesWithText(context.getString(UiR.string.settings_color_dynamic)).fetchSemanticsNodes().size
+        }
+        compose.onNodeWithText(context.getString(UiR.string.settings_color_dynamic)).assertIsDisplayed()
     }
 
     @Test

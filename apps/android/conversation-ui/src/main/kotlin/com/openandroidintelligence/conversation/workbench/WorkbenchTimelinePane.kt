@@ -86,7 +86,8 @@ internal data class WorkbenchMainPaneConfig(
     val onPickCamera: () -> Unit,
     val onPickGallery: () -> Unit,
     val onPickDocument: () -> Unit,
-    val onVoiceInput: () -> Unit,
+    val onVoiceInput: (() -> Unit)?,
+    val windowActions: WorkbenchWindowActions?,
     val onCancelRecording: () -> Unit,
     val onFinishRecording: () -> Unit,
     val onPasteImages: ((PastedImageContent) -> Unit)?,
@@ -118,7 +119,7 @@ internal fun rememberWorkbenchMainPaneConfig(
         modelSelector = params.modelSelector, quickControlState = params.quickControlState,
         quickControlCallbacks = params.quickControlCallbacks, onPickCamera = params.onPickCamera,
         onPickGallery = params.onPickGallery, onPickDocument = params.onPickDocument,
-        onVoiceInput = params.onVoiceInput, onCancelRecording = params.onCancelRecording,
+        windowActions = params.windowActions, onVoiceInput = params.onVoiceInput, onCancelRecording = params.onCancelRecording,
         onFinishRecording = params.onFinishRecording, onPasteImages = params.onPasteImages,
         onOpenSettingsFromTopBar = onOpenSettings,
         onOpenAttachments = onOpenAttachments,
@@ -196,7 +197,8 @@ private fun WorkbenchTopBarColumn(
     val stackedContext = LocalDensity.current.fontScale > 1.55f
     Column {
         WorkbenchTopBar(
-            threadTitle = config.state.activeThreadTitle,
+            threadTitle = config.state.activeThreadTitle.ifBlank { config.windowActions?.fallbackTitle.orEmpty() },
+            onCloseWindow = config.windowActions?.onClose,
             gatewayLabel = config.gatewayLabel,
             streamHealth = config.displayStreamHealth,
             transportRoute = config.transportRoute,

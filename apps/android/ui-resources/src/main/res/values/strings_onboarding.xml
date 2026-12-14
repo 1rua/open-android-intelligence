@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 首次引导与部署教程 (Onboarding) -->
+    <string name="conn_onboarding_remote_setup_category">连接方式</string>
+    <string name="conn_onboarding_connection_heading">连接</string>
+    <string name="conn_onboarding_deploy_choice_title">连接 DSH Remote</string>
+    <string name="conn_onboarding_deploy_choice_desc">登录账号或扫描电脑上的配对码，再选择要使用的工作区。</string>
+    <string name="conn_onboarding_deploy_choice_already_deployed">准备登录</string>
+    <string name="conn_onboarding_deploy_choice_already_deployed_desc">使用 Remote 账号，或扫码配对电脑。</string>
+    <string name="conn_onboarding_deploy_choice_btn_login">进入登录</string>
+    <string name="conn_onboarding_deploy_choice_not_deployed">先看连接指引</string>
+    <string name="conn_onboarding_deploy_choice_not_deployed_desc">了解 Remote 登录、电脑发现、工作区选择与本机授权。</string>
+    <string name="conn_onboarding_deploy_choice_btn_tutorial">查看教程</string>
+    <string name="conn_onboarding_deploy_choice_notice_label">说明</string>
+    <string name="conn_onboarding_deploy_choice_notice_content">默认连接 dsh.r2049.cn；兼容的自托管 Remote 地址也可使用。</string>
+    <string name="conn_onboarding_guide_btn_deployed">了解完毕，进入登录</string>
+    <string name="conn_onboarding_guide_hint_incomplete">未完成？可稍后在设置中重新查看</string>
+    <string name="conn_onboarding_guide_title_format">%1$s 连接指引</string>
+    <string name="conn_onboarding_guide_open_repo_format">打开官方仓库 %1$s</string>
+    <string name="conn_onboarding_guide_repo_label">官方仓库</string>
+    <string name="conn_onboarding_guide_verified_preview">验证通过的样子</string>
+    <string name="conn_onboarding_welcome_connect_title">连接 DSH Remote</string>
+    <string name="conn_onboarding_welcome_hero_title">在手机上继续对话</string>
+    <string name="conn_onboarding_welcome_hero_desc_1">通过 DSH Remote 连接电脑，</string>
+    <string name="conn_onboarding_welcome_hero_desc_2">选择工作区，随时查看任务进度或接着聊。</string>
+    <string name="conn_onboarding_welcome_pill_keystore">登录凭据由 Android Keystore 保护</string>
+    <string name="conn_onboarding_welcome_pill_permissions">可逐项选择设备权限，也可稍后设置</string>
+    <string name="conn_onboarding_welcome_subtitle">登录 DSH Remote 后，选择你的电脑与工作区。</string>
+    <string name="conn_onboarding_welcome_core_address_label">连接 DSH Remote</string>
+    <string name="conn_onboarding_welcome_core_address_hint">使用官方服务或兼容的自托管 Remote 地址。</string>
+    <string name="onboarding_appearance_step">外观</string>
+    <string name="onboarding_access_step">权限</string>
+    <string name="onboarding_guide_step">连接指引</string>
+    <string name="onboarding_camera_title">相机</string>
+    <string name="onboarding_camera_purpose">扫码配对电脑。也可以改用账号登录。</string>
+    <string name="onboarding_notifications_more">更多通知选项</string>
+    <string name="onboarding_permissions_title">选择要开启的功能</string>
+    <string name="onboarding_permissions_intro">可以全部跳过，登录和文字对话不受影响。需要时再到设置中开启。</string>
+    <string name="onboarding_permissions_apps">通知与对话</string>
+    <string name="onboarding_permissions_tools">跨应用协助</string>
+    <string name="onboarding_permissions_device">设备能力</string>
+    <string name="onboarding_accessibility_title">屏幕采集与操控</string>
+    <string name="onboarding_accessibility_enabled">已开启无障碍服务</string>
+    <string name="onboarding_accessibility_disabled">未开启无障碍服务</string>
+    <string name="onboarding_accessibility_guide">在系统无障碍设置中选择 OAI，按提示开启服务。屏幕许可仍需单独确认。</string>
+    <string name="onboarding_listener_off">未开启通知使用权</string>
+    <string name="onboarding_listener_on">已开启通知使用权</string>
+    <string name="onboarding_permissions_unavailable">系统未提供此设置入口，可稍后在应用信息中查看。</string>
+</resources>

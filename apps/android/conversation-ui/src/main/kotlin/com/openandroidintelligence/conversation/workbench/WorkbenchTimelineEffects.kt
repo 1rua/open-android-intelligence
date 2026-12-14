@@ -323,11 +323,15 @@ private fun ApplyInitialReadingPosition(state: WorkbenchUiState, handles: Workbe
     var applied by remember(handles.readingPosition, state.timelineRequestEpoch, handles.timelineReady) {
         mutableStateOf(false)
     }
+    // 加载中发送的本地消息可能比小窗还高。首批完整历史就位时先显示它之前的最新历史。
+    val openingKeys = remember(handles.readingPosition, state.timelineRequestEpoch) { mutableSetOf<String>() }
     SideEffect {
+        if (state.openingSubmissionRows.isNotEmpty()) handles.displayItems.mapTo(openingKeys) { it.key }
         if (!handles.timelineReady || applied) return@SideEffect
         val savedAnchor = handles.readingPosition.anchor
         if (!handles.readingPosition.opened || handles.followLatestState.value) {
-            val target = if (handles.readingPosition.opened) handles.lastItemIndex else handles.displayItems.size
+            val target = if (handles.readingPosition.opened) handles.lastItemIndex
+                else firstHistoryTarget(handles.displayItems, openingKeys)
             if (target > 0) handles.listState.requestScrollToItem(target)
         } else if (savedAnchor != null) {
             val index = handles.displayItems.indexOfFirst { it.key == savedAnchor.key }
@@ -336,6 +340,13 @@ private fun ApplyInitialReadingPosition(state: WorkbenchUiState, handles: Workbe
         handles.readingPosition.opened = true
         applied = true
     }
+}
+
+private fun firstHistoryTarget(items: List<TimelineDisplayItem>, openingKeys: Set<String>): Int {
+    if (openingKeys.isEmpty()) return items.size
+    val lastHistory = items.indexOfLast { it.key !in openingKeys }
+    // 第一项是工作台顶部的状态区域。
+    return if (lastHistory >= 0) lastHistory + 1 else items.size
 }
 
 @Composable
