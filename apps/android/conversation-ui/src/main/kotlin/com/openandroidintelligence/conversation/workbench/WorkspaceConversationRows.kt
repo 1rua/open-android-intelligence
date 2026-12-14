@@ -190,13 +190,13 @@ internal fun WorkspaceBrowserHint(
     val managementHint = when {
         managing -> stringResource(UiR.string.conv_browser_mgmt_saving)
         workspaceReorderAvailable -> stringResource(UiR.string.conv_browser_mgmt_drag_hint)
-        !managementSupported -> stringResource(UiR.string.conv_browser_mgmt_unsupported)
+        !managementSupported -> null
         !online && !organizationStoredLocally -> stringResource(UiR.string.conv_browser_mgmt_need_online)
         else -> stringResource(UiR.string.conv_browser_mgmt_drag_hint)
     }
     Column(modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 2.dp)) {
         Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(managementHint, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (managementHint != null) Text(managementHint, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -458,4 +458,14 @@ internal fun WorkspaceEmptyGroupRow(
         supportingContent = { Text(stringResource(UiR.string.conv_workspace_empty_switch_hint)) },
         trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null) },
     ) { Text(emptyText) }
+}
+
+@Composable
+internal fun ConversationBrowserHint(text: Int) {
+    Text(
+        stringResource(text),
+        Modifier.padding(bottom = Dimensions.SpaceTiny),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }

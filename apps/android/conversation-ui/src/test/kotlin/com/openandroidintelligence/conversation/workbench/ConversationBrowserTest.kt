@@ -400,6 +400,7 @@ class ConversationBrowserTest {
             }
         }
 
+        compose.onNodeWithText("暂不支持会话管理", substring = true).assertDoesNotExist()
         compose.onNodeWithContentDescription("管理文件夹").assertIsNotEnabled()
         compose.onNodeWithText("最近更新").assertIsNotEnabled()
         compose.onNodeWithContentDescription("管理会话 Old thread").performClick()

@@ -13,8 +13,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import com.openandroidintelligence.conversation.components.CONNECTION_FAILURE_FALLBACK
 import com.openandroidintelligence.conversation.components.readableFailure
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.theme.AppRadius
@@ -23,11 +23,11 @@ import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
 import com.openandroidintelligence.ui.resources.R as UiR
 
-/** 复用原有中文错误指引，仅替换已退役产品名；异常原文和服务地址不直接展示。 */
+/** 复用会话错误指引，避免暴露异常原文与服务地址。 */
 @Composable
 internal fun remoteConnectionFailureText(code: String): String {
     if (isAuthRevokedError(code)) return stringResource(UiR.string.conn_toast_session_revoked)
-    return readableFailure(code, CONNECTION_FAILURE_FALLBACK).replace("Gateway", "Remote")
+    return LocalContext.current.readableFailure(code, stringResource(UiR.string.conv_state_fallback_connection))
 }
 
 /** 登录阶段继续使用原来的淡化、错误色面与可重试入口。 */

@@ -82,7 +82,7 @@ class WorkbenchLayoutRegressionTest {
         }
         compose.onNodeWithText("有什么想聊的？").assertIsDisplayed()
         compose.onNodeWithText("正在连接…", substring = true).assertIsDisplayed()
-        compose.onNodeWithText("该网关不支持审批卡片，请用 /approve 文本命令回复。").assertDoesNotExist()
+        compose.onNodeWithText("当前不支持审批卡片，请用 /approve 文本命令回复。").assertDoesNotExist()
         // 空白草稿下右侧为单一动态主按钮（语音输入），不再永久挂载禁用发送按钮
         compose.onNodeWithContentDescription("语音输入").assertIsDisplayed()
         compose.onNodeWithContentDescription("发送").assertDoesNotExist()
@@ -404,7 +404,7 @@ class WorkbenchLayoutRegressionTest {
         }
     }
 
-    @Test fun failedSendExplainsItselfInsteadOfShowingABareErrorCode() {
+    @Test fun failedSendExplainsItselfInsteadOfShowingABareErrorCode() = with(org.robolectric.RuntimeEnvironment.getApplication()) {
         val readable = noticeText("SEND_FAILED:MASTER_KEY_UNAVAILABLE")
         assertTrue("失败提示必须给出可操作说明：$readable", readable.contains("主密钥") && !readable.contains("MASTER_KEY_UNAVAILABLE"))
         assertTrue(noticeText("STEERING_UNAVAILABLE:CAPABILITY").contains("草稿已保留"))

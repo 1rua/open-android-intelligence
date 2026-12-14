@@ -237,8 +237,9 @@ class BuiltInCapabilityNavigationTest {
     private fun assertNoRetiredSections(page: Page) {
         // 拒绝旧能力详情、旧后台配置，以及混入其他能力页的专属配置。
         val retired = listOf("运行状态", "后台任务", "短信任务", "屏幕共享（备用）", "停止当前请求",
-            "读取通知的标题与正文", "自动把通知发送给 Gateway", "推送目标", "Android 系统权限")
+            "读取通知的标题与正文", "推送目标", "Android 系统权限")
         val otherSections = listOf("通知读取范围", "选择应用", "通知主动推送", "短信主动推送") - page.sections.toSet()
+        compose.onNodeWithText("自动把通知发送给", substring = true).assertDoesNotExist()
         (retired + otherSections).forEach { compose.onNodeWithText(it).assertDoesNotExist() }
         compose.onNodeWithText("org.openandroidintelligence.", substring = true).assertDoesNotExist()
         if (page.route == "sms") compose.onNodeWithTag("grant-action:accessibility").assertDoesNotExist()

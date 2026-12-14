@@ -21,6 +21,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.conversation.components.noticeText
 import com.openandroidintelligence.conversation.components.workbenchHistoryFailureText
@@ -257,7 +258,7 @@ private fun ObserveWorkbenchNoticeSnackbar(
     val noticeLabel = when (visibleNotice) {
         "EVENTS_FAILED:EVENT_STREAM_FAILED" -> stringResource(UiR.string.conv_failure_subscription)
         null -> null
-        else -> noticeText(visibleNotice)
+        else -> LocalContext.current.noticeText(visibleNotice)
     }
     LaunchedEffect(visibleNotice, noticeLabel) {
         if (visibleNotice != null && noticeLabel != null) {

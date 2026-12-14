@@ -14,6 +14,8 @@ import androidx.compose.ui.test.printToString
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.performScrollTo
+import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.mobile.plugins.capabilityStatusLabel
 import com.openandroidintelligence.kernel.AndroidAuditStore
 import com.openandroidintelligence.kernel.CapabilityProviderSelector
 import com.openandroidintelligence.kernel.DeveloperTrustMode
@@ -38,8 +40,10 @@ import org.robolectric.annotation.Config
  * 三态文案必须如实呈现，禁用条目点了必须真的没有反应。
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], application = Application::class)
+@Config(sdk = [34], application = Application::class, qualifiers = "zh-rCN")
 class SettingsCapabilityUiTest {
+
+    private val context get() = ApplicationProvider.getApplicationContext<Application>()
 
     @get:Rule
     val compose = createComposeRule()
@@ -71,7 +75,6 @@ class SettingsCapabilityUiTest {
     fun bubbleSettingsEntryOpensTheSystemBubbleControlsForThisApp() {
         setContent { ConversationBubbleSettingsItem() }
         compose.onNodeWithText("会话气泡").performClick()
-        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.app.Application>()
         val intent = org.robolectric.Shadows.shadowOf(context).nextStartedActivity
         assertEquals(android.provider.Settings.ACTION_APP_NOTIFICATION_BUBBLE_SETTINGS, intent.action)
         assertEquals(context.packageName, intent.getStringExtra(android.provider.Settings.EXTRA_APP_PACKAGE))
@@ -82,7 +85,6 @@ class SettingsCapabilityUiTest {
     fun liveUpdatesSettingsEntryOpensTheAndroid16PromotionControls() {
         setContent { LiveUpdatesSettingsItem() }
         compose.onNodeWithText("实时任务状态").performClick()
-        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.app.Application>()
         val intent = org.robolectric.Shadows.shadowOf(context).nextStartedActivity
         assertEquals(android.provider.Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS, intent.action)
         assertEquals(context.packageName, intent.getStringExtra(android.provider.Settings.EXTRA_APP_PACKAGE))
@@ -112,7 +114,7 @@ class SettingsCapabilityUiTest {
 
         // 三种状态都必须真实出现，不能被折叠成同一种
         compose.onAllNodesWithText("已启用").assertCountEquals(2)
-        compose.onAllNodesWithText("本网关不支持").assertCountEquals(1)
+        compose.onAllNodesWithText("服务端不支持").assertCountEquals(1)
         // 客户端只声明了 3 项，其余能力保持「未声明」。
         compose.onAllNodesWithText("未声明").assertCountEquals(ConversationUiFeature.CLOSED_SET.size - 4)
         // 闭集全部渲染，并为会话管理提供人类可读的标签。
@@ -127,9 +129,9 @@ class SettingsCapabilityUiTest {
 
     @Test
     fun statusLabelFunctionMatchesTheRenderedWording() {
-        assertEquals("已启用", conversationUiStatusLabel(true))
-        assertEquals("本网关不支持", conversationUiStatusLabel(false))
-        assertEquals("未声明", conversationUiStatusLabel(null))
+        assertEquals("已启用", context.getString(conversationUiStatusLabel(true)))
+        assertEquals("服务端不支持", context.getString(conversationUiStatusLabel(false)))
+        assertEquals("未声明", context.getString(conversationUiStatusLabel(null)))
     }
 
     // ------------------------------------------------------------------
@@ -141,12 +143,12 @@ class SettingsCapabilityUiTest {
         var dismissed = false
         setContent {
             OperationNoticeBanner(
-                text = "Gateway 拒绝续期：刷新凭据已失效，本机自动登录凭据已清除，请重新登录。",
+                text = "服务器拒绝续期：刷新凭据已失效，本机自动登录凭据已清除，请重新登录。",
                 onDismiss = { dismissed = true },
             )
         }
 
-        compose.onNodeWithText("Gateway 拒绝续期：刷新凭据已失效，本机自动登录凭据已清除，请重新登录。")
+        compose.onNodeWithText("服务器拒绝续期：刷新凭据已失效，本机自动登录凭据已清除，请重新登录。")
             .assertIsDisplayed()
         compose.onNodeWithContentDescription(NOTICE_DISMISS_LABEL).performClick()
         assertTrue(dismissed)
@@ -164,7 +166,7 @@ class SettingsCapabilityUiTest {
             pushChannelWired = false,
         )
         assertFalse(unwired.enabled)
-        assertTrue(unwired.supporting.contains("推送"))
+        assertEquals("未接入推送通道，通知推送不可用", context.getString(unwired.supporting))
 
         val wired = notificationPushCapabilityPresentation(
             grantsBound = true,
@@ -178,12 +180,84 @@ class SettingsCapabilityUiTest {
             mirrorAgreed = true,
         )
         assertFalse(unbound.enabled)
-        assertTrue(unbound.supporting.contains("配对"))
+        assertTrue(context.getString(unbound.supporting).contains("配对"))
+    }
+
+    @Test
+    fun missingAndDeclinedSyncHaveDistinctPushExplanations() {
+        val undeclared = notificationPushPresentation(pushChannelWired = true, mirrorAgreed = null)
+        val refused = notificationPushPresentation(pushChannelWired = true, mirrorAgreed = false)
+        assertEquals("服务端未声明支持会话同步，通知推送不可用", context.getString(undeclared.supporting))
+        assertEquals("服务端不支持会话同步，通知推送不可用", context.getString(refused.supporting))
+    }
+
+    @Test
+    fun missingStatusPointsToTheConnectionAndServerVersion() {
+        assertEquals("服务端未提供能力状态，请检查连接与 OAI Core 版本", context.capabilityStatusLabel("STATUS_UNAVAILABLE"))
+        assertEquals("尚未选择此能力提供者", context.capabilityStatusLabel("PROVIDER_NOT_SELECTED"))
+    }
+
+    @Test
+    @Config(qualifiers = "en-rUS")
+    fun englishStatusExplainsMissingServerSupportAndNextSteps() {
+        assertEquals("Not supported by the server", context.getString(conversationUiStatusLabel(false)))
+        assertEquals(
+            "The server did not report capability status. Check the connection and the OAI Core version.",
+            context.capabilityStatusLabel("STATUS_UNAVAILABLE"),
+        )
+    }
+
+    @Test
+    fun failedSyncRemainsRecoverable() {
+        // 同步失败由状态主文案说明失败与自动重试，不追加设备不可恢复的阻塞解释。
+        val syncing = context.capabilityStatusLabel("SYNC_FAILED", "NETWORK_ERROR")
+        assertTrue("同步失败必须可见", syncing.contains("同步失败"))
+        assertTrue("必须说明仍在重试", syncing.contains("重试"))
+        assertFalse("同步失败不能表述成不可恢复", syncing.contains("不能在本机恢复"))
+    }
+
+    @Test
+    fun capabilityStatusLabelNeverDropsTheRecoveryHint() {
+        val label = context.capabilityStatusLabel("ANDROID_PERMISSION_REQUIRED", "ACCESSIBILITY_SERVICE_UNAVAILABLE")
+        assertTrue(label.contains("Android 系统权限"))
+        assertTrue("必须告诉用户这是可恢复的", label.contains("服务未连接"))
+
+        val unavailable = context.capabilityStatusLabel("PROVIDER_UNAVAILABLE", "SCREEN_CAPTURE_UNSUPPORTED")
+        assertTrue("真正不可用要说明不能恢复", unavailable.contains("不能在本机恢复"))
+
+        val notificationListener = context.capabilityStatusLabel("PROVIDER_UNAVAILABLE", "NOTIFICATION_LISTENER_UNAVAILABLE")
+        assertTrue(notificationListener.contains("服务未连接"))
+        assertFalse(notificationListener.contains("不能在本机恢复"))
+    }
+
+    @Test
+    fun localAuthorizationStorageErrorsRemainVisibleInCapabilityDiagnostics() {
+        for (code in listOf(
+            "LOCAL_AUTHORIZATION_STATE_INCOMPLETE",
+            "INSTALLATION_CAPABILITY_MIGRATION_FAILED",
+            "LOCAL_AUTHORIZATION_MODEL_UNSUPPORTED",
+        )) {
+            val label = context.capabilityStatusLabel("LOCAL_GRANT_REQUIRED", code)
+            assertTrue(label.contains("无法读取本机授权设置，请检查存储或升级应用后重试"))
+            assertTrue(label.contains(code))
+            assertFalse(label.contains("复核"))
+        }
+    }
+
+    @Test
+    fun capabilityStatusLabelsExplainLegacyServerAndLocalReasonsWithoutInventingWireStates() {
+        assertEquals(
+            "服务端尚不支持 Android 统一授权，请升级 OAI Core；当前设备能力不可用",
+            context.capabilityStatusLabel("AUTHORIZATION_MODEL_UNSUPPORTED"),
+        )
+        assertEquals("服务端仍使用旧账号能力策略，请升级 OAI Core", context.capabilityStatusLabel("GATEWAY_DISABLED"))
+        assertEquals("本机能力尚未开启或需要重新同步", context.capabilityStatusLabel("LOCAL_GRANT_REQUIRED"))
+        assertTrue(context.capabilityStatusLabel("SYNC_FAILED", "GRANT_STALE").contains("GRANT_STALE"))
+        assertTrue(context.capabilityStatusLabel("SYNC_RETRYING", "NETWORK_ERROR").contains("正在重试同步"))
     }
 
     @Test
     fun pairingSettingsDescribeLocalCapabilitySwitchesAndSeparateSystemPermissions() {
-        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.app.Application>()
         val trustMode = DeveloperTrustMode()
         val audit = AndroidAuditStore(InMemoryAuditSink())
         val environment = PlatformSettingsEnvironment(

@@ -94,6 +94,19 @@ class DrawerResizeTest {
         assertEquals(before, pane.fetchSemanticsNode().boundsInRoot.width, 1f)
     }
 
+    @Test fun workspaceWithoutManagementKeepsTheAgentNameWithoutUpgradePrompts() {
+        val menu = WorkspaceMenuState(
+            agentTitle = "工作电脑",
+            groups = listOf(WorkspaceConversationGroup("one", "主工作区", isActive = true)),
+        )
+        compose.setContent {
+            MaterialTheme { WorkspaceConversationBrowser(menu, null, {}, {}, {}) }
+        }
+        compose.onNodeWithText("工作电脑").assertIsDisplayed()
+        compose.onNodeWithText("暂不支持会话管理", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("长按会话并拖动可调整顺序").assertDoesNotExist()
+    }
+
     @Test fun workspaceSearchSurvivesChangingBetweenModalAndPersistentDrawer() {
         val expanded = mutableStateOf(false)
         val threads = listOf(

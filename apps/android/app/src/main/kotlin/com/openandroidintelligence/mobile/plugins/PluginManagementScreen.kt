@@ -31,6 +31,7 @@ import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.OperationNoticeBanner
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.settings.*
+import com.openandroidintelligence.mobile.settings.capabilities.capabilitySyncStatusResource
 import com.openandroidintelligence.mobile.settings.capabilities.isBuiltInPlugin
 import com.openandroidintelligence.plugin.pkg.PackageRejected
 import com.openandroidintelligence.plugin.ui.*
@@ -161,7 +162,7 @@ private class PluginManagementController(
             }
             UiActionId.SET_SETTING -> runCatching {
                 activeHost.setting(id, app?.remoteRuntime?.connectedAccountId ?: error("PAIRING_REQUIRED"), component, pluginSettingValue(value))
-            }.fold(onSuccess = { notice = "设置已保存到当前账号。" }, onFailure = { notice = "保存失败：请先登录 Gateway。" })
+            }.fold(onSuccess = { notice = "设置已保存到当前账号。" }, onFailure = { notice = context.getString(UiR.string.capability_detail_setting_login_required) })
         }
     }
 
@@ -520,24 +521,11 @@ private fun PluginInstallEntrySection(allowRuntimePlugins: Boolean, onPickFile: 
     }
 }
 
-internal fun capabilityStatusLabel(status: String, reason: String? = null): String {
-    val label = when(status) {
-    "READY" -> "服务端报告已就绪；本机权限与数据范围仍单独检查"
-    "GATEWAY_DISABLED" -> "服务端仍使用旧账号能力策略，请升级 OAI Core"
-    "AUTHORIZATION_MODEL_UNSUPPORTED" -> "服务端尚不支持 Android 统一授权，请升级 OAI Core；当前设备能力不可用"
-    "PLUGIN_NOT_INSTALLED" -> "Android 未安装对应插件"
-    "PLUGIN_DISABLED" -> "Android 插件未启用"
-    "LOCAL_GRANT_REQUIRED" -> "本机能力尚未开启或需要重新同步"
-    "ANDROID_PERMISSION_REQUIRED" -> "需要 Android 系统权限"
-    "PROVIDER_UNAVAILABLE" -> "本机采集器或监听服务未就绪"
-    "PROVIDER_NOT_SELECTED" -> "尚未选择此能力提供者"
-    "SYNCING" -> "正在同步本机能力设置，尚未确认服务端状态"
-    "SYNC_RETRYING" -> "正在重试同步，尚未确认当前能力状态"
-    "SYNC_FAILED" -> "设备能力同步失败，正在重试"
-    "ANDROID_STATE_UNKNOWN" -> "Android 版本未提供详细授权状态"
-    "STATUS_UNAVAILABLE" -> "Gateway 未提供能力状态；请检查连接与 OAI Core 版本"
-    else -> "等待同步当前设备能力状态"
-    }
+internal fun Context.capabilityStatusLabel(status: String, reason: String? = null): String {
+    val label = getString(
+        if (status == "PROVIDER_NOT_SELECTED") UiR.string.capability_detail_sync_provider_not_selected
+        else capabilitySyncStatusResource(status),
+    )
     if (reason.isNullOrBlank()) return label
     // 截图相关的新诊断码用可恢复性说明（问题三）：它们必须讲清「能不能恢复、下一步做什么」。
     if (reason in screenshotDiagnosisReasons) return "$label；${capabilityBlockDetail(status, reason)}"
@@ -704,7 +692,7 @@ private fun CapabilityStatusRow(entryId: String, status: String, reason: String?
         Column(modifier = Modifier.weight(1f)) {
             // 能力 ID 是技术元数据，用等宽样式；状态说明走正文辅助样式。
             Text(text = entryId, style = AppTextStyles.MonoSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(text = capabilityStatusLabel(status, reason), style = MaterialTheme.typography.bodySmall, color = textColor)
+            Text(text = LocalContext.current.capabilityStatusLabel(status, reason), style = MaterialTheme.typography.bodySmall, color = textColor)
         }
     }
 }

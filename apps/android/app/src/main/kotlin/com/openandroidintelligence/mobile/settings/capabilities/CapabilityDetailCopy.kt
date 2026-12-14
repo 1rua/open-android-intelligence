@@ -19,7 +19,7 @@ internal fun localAvailabilityLabel(status: String?, reason: String?): String = 
 internal fun capabilityDetailSyncLabel(diagnostic: DeviceCapabilityDiagnostic): String = stringResource(
     UiR.string.capability_detail_sync_format,
     diagnosticLabel(
-        statusRes = syncStatusResources[diagnostic.status] ?: UiR.string.capability_detail_sync_waiting,
+        statusRes = capabilitySyncStatusResource(diagnostic.status),
         reasonRes = diagnosticReasonRes(diagnostic.status, diagnostic.reason),
     ),
 )
@@ -41,6 +41,10 @@ private fun localStatusRes(status: String?): Int = when (status) {
     "PROVIDER_UNAVAILABLE" -> UiR.string.capability_detail_provider_unavailable
     else -> UiR.string.capability_detail_unavailable
 }
+
+@StringRes
+internal fun capabilitySyncStatusResource(status: String): Int =
+    syncStatusResources[status] ?: UiR.string.capability_detail_sync_waiting
 
 // 本机就绪与 Core 确认是不同的状态，分别描述并保留各自的恢复建议。
 private val syncStatusResources = mapOf(

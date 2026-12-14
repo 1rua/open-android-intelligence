@@ -117,3 +117,18 @@ def test_device_report_must_exercise_all_required_surfaces(tmp_path):
         report.write_text(f"<testsuite>{cases}</testsuite>", encoding="utf-8")
         result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True)
         assert (result.returncode == 0) == accepted, result
+
+
+def test_android_copy_avoids_retired_product_names():
+    """仅检查展示给用户的内容，保留协议、资源名和存储标识。"""
+    from xml.etree import ElementTree
+
+    outdated = []
+    for file in (REPO_ROOT / "apps/android").glob("*/src/*/res/values*/*.xml"):
+        for entry in ElementTree.parse(file).getroot():
+            if entry.tag not in {"string", "plurals", "string-array"}:
+                continue
+            text = "".join(entry.itertext()).casefold()
+            if "gateway" in text or "网关" in text:
+                outdated.append((file.name, entry.get("name")))
+    assert not outdated, outdated

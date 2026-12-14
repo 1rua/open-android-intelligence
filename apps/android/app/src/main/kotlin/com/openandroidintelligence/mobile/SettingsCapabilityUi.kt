@@ -24,12 +24,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.conversation.components.SettingsListItem
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.components.SettingsSwitchItem
 import com.openandroidintelligence.conversation.components.SettingsNavigationItem
 import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
+import com.openandroidintelligence.ui.resources.R as UiR
 
 /** 操作提示条关闭按钮的 contentDescription，界面测试据此定位。 */
 const val NOTICE_DISMISS_LABEL = "关闭操作提示"
@@ -44,9 +46,9 @@ const val NOTICE_DISMISS_LABEL = "关闭操作提示"
 const val PUSH_CHANNEL_WIRED = true
 
 fun replyNotificationPresentation(wired: Boolean, systemAllowed: Boolean): CapabilityPresentation = when {
-    !wired -> CapabilityPresentation(false, "当前版本未接入任务回复通知")
-    !systemAllowed -> CapabilityPresentation(true, "系统尚未允许通知；打开开关会请求权限，或前往系统设置手动允许")
-    else -> CapabilityPresentation(true, "任务进行中与完成时会通知你，可直接在通知里查看并回复")
+    !wired -> CapabilityPresentation(false, UiR.string.conn_reply_notifications_unavailable)
+    !systemAllowed -> CapabilityPresentation(true, UiR.string.conn_reply_notifications_permission)
+    else -> CapabilityPresentation(true, UiR.string.conn_reply_notifications_ready)
 }
 
 @Composable
@@ -125,7 +127,7 @@ fun notificationPushCapabilityPresentation(
 ): CapabilityPresentation = when {
     !grantsBound -> CapabilityPresentation(
         enabled = false,
-        supporting = "未绑定活动配对，授权暂不可用",
+        supporting = UiR.string.conn_push_pairing_missing,
     )
     else -> notificationPushPresentation(
         pushChannelWired = pushChannelWired,
@@ -199,7 +201,7 @@ private val visibleNegotiatedCapabilityKeys = ConversationUiFeature.CLOSED_SET.f
 /**
  * 「协商能力」分组：按契约 §4 接收 已连接状态 的完整能力位，
  * 但只渲染有用户可见含义的项目。三种状态各有各的话——
- * `true`「已启用」、`false`「本网关不支持」、`null`「未声明」——任何把
+ * `true`「已启用」、`false`「服务端不支持」、`null`「未声明」——任何把
  * 未声明折叠成不支持的写法都会把一台可以升级的网关说成已拒绝。
  */
 @Composable
@@ -215,15 +217,13 @@ fun NegotiatedCapabilitiesGroup(
                 }
                 SettingsListItem(
                     headline = negotiatedCapabilityLabels[key] ?: key,
-                    supporting = conversationUiStatusLabel(conversationUi[key]),
+                    supporting = stringResource(conversationUiStatusLabel(conversationUi[key])),
                     icon = null,
                 )
             }
         }
     }
 }
-
-private fun capabilitySupporting(presentation: CapabilityPresentation): String = presentation.supporting
 
 /**
  * 「系统通知推送」授权条目：
@@ -239,7 +239,7 @@ fun NotificationPushCapabilityItem(
 ) {
     SettingsSwitchItem(
         headline = "Agent 任务通知",
-        supporting = capabilitySupporting(presentation),
+        supporting = stringResource(presentation.supporting),
         checked = checked,
         enabled = presentation.enabled,
         icon = icon,

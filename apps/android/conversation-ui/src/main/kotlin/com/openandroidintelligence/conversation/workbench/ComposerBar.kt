@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.workbench
 
+import android.content.Context
 import android.net.Uri
 import android.os.Bundle
 import androidx.compose.animation.AnimatedVisibility
@@ -32,6 +33,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -150,7 +152,7 @@ fun ComposerBar(
             )
         },
         bottomSlot = {
-            generationLabel(generation)?.let { label -> ComposerGenerationStatus(label = label, generation = generation) }
+            LocalContext.current.generationLabel(generation)?.let { label -> ComposerGenerationStatus(label = label, generation = generation) }
         },
     )
 
@@ -358,13 +360,13 @@ fun attachmentStateLabel(state: AttachmentState): String = when (state) {
     AttachmentState.CANCELLED -> "已取消上传"
 }
 
-fun generationLabel(state: GenerationState): String? = when (state) {
+fun Context.generationLabel(state: GenerationState): String? = when (state) {
     GenerationState.IDLE, GenerationState.COMPLETED, GenerationState.FAILED -> null
-    GenerationState.QUEUED -> "消息已接收，等待回复"
-    GenerationState.RUNNING -> "正在接收回复"
-    GenerationState.CANCEL_REQUESTED -> "正在请求停止，等待 Gateway 确认"
-    GenerationState.CANCELLED -> "本次生成已停止"
-    GenerationState.UNSUPPORTED -> "当前 Gateway 不支持停止生成"
+    GenerationState.QUEUED -> getString(UiR.string.conv_composer_generation_queued)
+    GenerationState.RUNNING -> getString(UiR.string.conv_composer_generation_running)
+    GenerationState.CANCEL_REQUESTED -> getString(UiR.string.conv_composer_generation_cancel_requested)
+    GenerationState.CANCELLED -> getString(UiR.string.conv_composer_generation_cancelled)
+    GenerationState.UNSUPPORTED -> getString(UiR.string.conv_composer_generation_stop_unsupported)
     GenerationState.OUTCOME_UNKNOWN -> null
 }
 

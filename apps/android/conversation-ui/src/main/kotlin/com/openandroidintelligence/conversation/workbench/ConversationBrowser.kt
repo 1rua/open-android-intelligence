@@ -15,6 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -35,7 +36,6 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
-/** The same history and organization controls are used in the drawer and the native bubble. */
 @Composable
 fun ConversationBrowser(
     controller: WorkbenchController,
@@ -47,7 +47,7 @@ fun ConversationBrowser(
     val state by controller.state.collectAsState()
     Column(modifier) {
         state.notice?.let { notice ->
-            Text(noticeText(notice), Modifier.fillMaxWidth().padding(12.dp),
+            Text(LocalContext.current.noticeText(notice), Modifier.fillMaxWidth().padding(12.dp),
                 color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         }
         ConversationBrowser(
@@ -395,16 +395,16 @@ private fun ConversationGroupHeader(filtered: List<ConversationSummary>, config:
                 }
             }
         }
-        Text(browserStatusHint(config), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = Dimensions.SpaceTiny))
+        browserStatusHint(config)?.let { ConversationBrowserHint(it) }
     }
 }
 
-private fun browserStatusHint(config: ConversationBrowserConfig): String = when {
-    !config.managementSupported -> "此 Gateway 暂不支持会话管理，请更新 Gateway。"
-    !config.online -> "连接 Gateway 后可管理会话。"
-    config.managing -> "正在保存会话设置…"
-    config.organizationStoredLocally -> "文件夹与排序保存在本机；长按会话可拖动排序"
-    else -> "长按会话并拖动可调整顺序"
+private fun browserStatusHint(config: ConversationBrowserConfig): Int? = when {
+    !config.managementSupported -> null
+    !config.online -> UiR.string.conv_browser_mgmt_need_online
+    config.managing -> UiR.string.conv_browser_mgmt_saving
+    config.organizationStoredLocally -> UiR.string.conv_browser_mgmt_local_storage_hint
+    else -> UiR.string.conv_browser_mgmt_drag_hint
 }
 
 private fun LazyListScope.conversationListStatusItem(

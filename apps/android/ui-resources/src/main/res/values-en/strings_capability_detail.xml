@@ -58,7 +58,9 @@
     <string name="capability_detail_sync_retrying">Retrying sync. The current capability status has not been confirmed.</string>
     <string name="capability_detail_sync_failed">Device capability sync failed. Retrying.</string>
     <string name="capability_detail_sync_android_state_unknown">This Android version does not provide detailed authorization status.</string>
-    <string name="capability_detail_sync_status_unavailable">The gateway did not report capability status. Check the connection and the OAI Core version.</string>
+    <string name="capability_detail_setting_login_required">Sign in before saving your settings.</string>
+    <string name="capability_detail_sync_provider_not_selected">No provider selected for this capability.</string>
+    <string name="capability_detail_sync_status_unavailable">The server did not report capability status. Check the connection and the OAI Core version.</string>
     <string name="capability_detail_sync_waiting">Waiting to sync the current capability status.</string>
     <string name="capability_detail_reason_local_changed">Local settings changed. The latest settings are syncing.</string>
     <string name="capability_detail_reason_connection_changed">The connection changed. Waiting to sync on the current connection.</string>

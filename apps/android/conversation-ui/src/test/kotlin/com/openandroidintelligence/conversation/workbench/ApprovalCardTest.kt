@@ -308,7 +308,7 @@ class ApprovalCardTest {
         }
 
         compose.onNodeWithTag(ApprovalCardTags.UNSUPPORTED_HINT).assertIsDisplayed()
-        compose.onNodeWithText("该网关不支持审批卡片，请用 /approve 文本命令回复。").assertIsDisplayed()
+        compose.onNodeWithText("当前不支持审批卡片，请用 /approve 文本命令回复。").assertIsDisplayed()
         compose.onNodeWithTag(ApprovalCardTags.UNSUPPORTED_HINT_DISMISS).performClick()
 
         kotlin.test.assertTrue(dismissed, "提示条必须可以被读过的用户收起")

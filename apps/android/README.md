@@ -127,11 +127,11 @@ work as reboot-resilient until that reviewed policy decision is made.
 ## 附件导入与账号资料
 
 - 主窗口支持系统 `ACTION_SEND` / `ACTION_SEND_MULTIPLE` 的图片、文档等 `content://` 文件分享。冷启动收到的附件在登录且目标会话选定、历史恢复完成后加入待发送区；没有会话时保留到用户创建或选择会话，旋转屏幕不会重复导入。纯文字或链接分享会明确提示复制后粘贴；`text/plain` 文件仍可作为附件分享。
-- 主窗口、浮动会话面板和会话气泡共用附件选择/上传逻辑。相册支持多选；输入框的系统粘贴支持图片，同时保留普通文字和混合内容中的文字粘贴。
+- 主窗口和会话气泡共用附件选择与上传逻辑。相册支持多选；输入框的系统粘贴支持图片，同时保留普通文字和混合内容中的文字粘贴。
 - 所有入口复用现有元数据解析、流式暂存、上传、校验和发送流程。处理期间切换账号、会话或发送消息，会阻止尚未处理的附件进入另一个输入草稿；读取失败的文件不阻断其余文件。
 - 每批最多导入 10 个附件，超出时提示分批操作；每个输入草稿最多容纳 10 个附件，尚在准备中的附件也占用名额，防止多个导入任务绕过上限。系统相册使用相同上限。切换账号或会话时重建输入框的选区、输入法组合和撤销历史。
-- 侧边栏显示真实登录账号与账号名首字符头像。点击头像使用单选系统相册，将缩放至最长边 256px 的图片副本保存到该账号的 AccountManager 公开资料，独立于相册临时 URI 权限，退出或重新登录后保留，移除账号时删除。
-- Agent 状态由工作台的实时通道状态驱动，区分在线、连接中、重连和离线。名称优先使用协商响应的可选 `X-Open-Android-Intelligence-Agent-Name` 头（例如 `DSH`、`Hermes`，1–128 个字符、单行、单个值）；未提供时显示实际 `gatewayIdentity.deploymentId`。名称仅用于展示，不参与身份校验或授权，不更改 v2 JSON Schema 或契约摘要。
+- 侧栏显示当前账号和头像。选择新头像时，应用只保存缩放后的图片副本，按服务地址和账号分别存储。选择途中切换账号不会覆盖另一个账号的头像。
+- 工作台按实时连接状态显示在线、连接中、重连或离线。名称优先取当前工作区的端点显示名，缺失时使用当前 Agent 名。显示名不参与身份校验或授权。
 
 ## Built-in device capabilities
 
@@ -256,26 +256,11 @@ publish successfully.
 完整字段定义、版本顺序和最小验证命令见
 [`App 更新发布元数据 v1`](../../docs/contracts/app-update-release-v1.md)。
 
-## Account lifecycle
+## 连接与账号
 
-Public Gateway profiles live in Android `AccountManager`; passwords and refresh
-credentials are never stored there. Selecting another profile tears down the
-active client and restores only that profile's credential, approved TLS identity
-and event cursor. Logout revokes the target refresh credential, keeps the public
-profile and preserves its pairing key. Remove-account first confirms logout
-when credentials remain, then deletes that profile's local secrets and staging
-data. Unpair sends the signed pairing-revocation request and removes device keys
-and grants only after a matching server confirmation.
+可扫码配对电脑上的 DSH Remote 插件，也可登录 Remote 服务器后选择已接入的 Agent 和工作区。会话、附件和历史记录按账号隔离。
 
-The system account authenticator refuses removal through Android Settings;
-remove profiles in the App so credential revocation and local cleanup run before
-their public metadata is removed. It also exposes no Gateway auth tokens.
-
-An approved TLS identity survives logout. Cold restoration pins it before the
-first network request. A changed deployment or SPKI is refused; the login form
-offers explicit identity reconfirmation after the user checks the administrator's
-change. This clears the old automatic-login credential before password login.
-Automatic acceptance of a rotation proof is not implemented.
+退出账号时，应用停止重连和历史预取，撤销本机的活动登录状态，关闭当前账号的连接并清理工作区缓存。退出操作不会删除服务器上的账号。
 
 ## 安装实例全局设备授权
 

@@ -32,7 +32,7 @@ import org.robolectric.annotation.GraphicsMode
 /** 使用真实登录布局与设置宿主验证；认证动作仅记录回调，不向真实账号发请求。 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [34], application = Application::class, qualifiers = "w411dp-h900dp-160dpi")
+@Config(sdk = [34], application = Application::class, qualifiers = "zh-rCN-w411dp-h900dp-160dpi")
 class RemoteLoginPresentationTest {
     @get:Rule val compose = createComposeRule()
     private val context get() = ApplicationProvider.getApplicationContext<Application>()
@@ -154,6 +154,7 @@ class RemoteLoginPresentationTest {
         showLogin(onLogin = { _, _, _ -> logins++ })
         compose.onNodeWithText("使用自部署服务").performClick()
         compose.onNodeWithText("Remote 服务地址").performTextReplacement("https://")
+        compose.onNodeWithText("https://remote.example.com", substring = true).assertExists()
         compose.onNodeWithText("邮箱 / 账号").performTextInput("alice")
         compose.onNodeWithText("访问凭据 / 密码").performTextInput("secret")
         compose.onNodeWithText("登录 Remote 服务器").assertIsNotEnabled()
@@ -171,7 +172,7 @@ class RemoteLoginPresentationTest {
                 RemoteLoginPhase(false, "UNKNOWN_FAILURE:https://secret.example/token", { retries++ })
             }
         }
-        compose.onNodeWithText("无法连接 Remote。请检查地址与网络，并确认 App 与插件版本一致后重试；若持续失败，请查看 Remote 服务与日志。").assertIsDisplayed()
+        compose.onNodeWithText("无法连接 Remote。请检查地址与网络，并确认 App 与插件版本一致后重试。若持续失败，请查看服务运行日志。").assertIsDisplayed()
         compose.onNodeWithText("UNKNOWN_FAILURE:https://secret.example/token").assertDoesNotExist()
         compose.onNodeWithText("重试").performClick()
         assertEquals(1, retries)
