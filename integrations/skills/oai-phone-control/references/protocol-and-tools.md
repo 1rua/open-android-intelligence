@@ -36,15 +36,18 @@ ui.tap --request-id f4b76bb2-d134-419f-a948-65059486660b {"snapshotId":"snapshot
 
 ### 2.1 发现、回执、取消与文件
 
+下表的固定目标为 `hostId`、`backend: "harness"`、`workspaceId: "phone-capabilities"`。原生工具用 `sessionId` 选择会话，MCP 用 `taskSessionId` 指定原任务。查询与取消各自使用新的 `request_id`。
+
 | 用途 | 原生 DSH 操作 / 信封 `op` | 外部 Stdio MCP 工具 | 关键参数与说明 |
 | --- | --- | --- | --- |
 | 检查本机桥 | （不适用，原生直连） | `android_bridge_status` | `{}`；返回 `{ available, protocol, phoneOnly }` |
 | 列出手机 | `remote_list_hosts` + `remote_list_workspaces` | `android_list_devices` | 筛选同时在线且公开 `harness / phone-capabilities` 的手机 |
-| 查询能力目录 | `phone.capabilities`（发往 `control-bus`） | `android_list_capabilities` | 参数 `{ hostId, backend: "harness", workspaceId: "phone-capabilities" }`；返回已验证插件清单与 `nativeScreen` |
-| 查持久回执 | `request.status`（发往 `control-bus`） | `android_request_status` | `args: { targetRequestId, targetTaskSessionId }`；只读元数据，不恢复旧任务 |
-| 读内存结果 | `remote_read_session` | `android_request_result` | `{ ...fixed, taskSessionId, targetRequestId }`；读取当前进程内结构化结果 |
-| 精确取消 | `request.cancel`（发往原 `taskSessionId`） | `android_cancel_request` | `args: { targetRequestId }`；绕过动作队列，不取消同任务其他请求 |
-| 下载任务产物 | `remote_download_file` | `android_read_artifact` | 路径固定 `artifacts/<artifactId>`；仅限当前任务与当前持有者 |
+| 查询能力目录 | `phone.capabilities` 发往 `control-bus`，`args` 为空对象 | `android_list_capabilities` 传固定目标 | 检查回执 `result` 中的 `inventoryComplete`、`inventory` 和 `nativeScreen.available` |
+| 创建独立任务 | `remote_create_session` 传固定目标和 `operationId` | 首次读树或截图可自动创建 | 原生工具完全省略 `preset`，无需列预设 |
+| 查持久回执 | `request.status` 发往 `control-bus`，`args` 传 `targetRequestId`、`targetTaskSessionId` | `android_request_status` 传固定目标、`taskSessionId`、`targetRequestId` 和新的 `request_id` | 原请求的最小回执位于查询回执的 `result` 内，不恢复旧任务 |
+| 读内存结果 | `remote_read_session` 传固定目标和原 `sessionId` | `android_request_result` 传固定目标、`taskSessionId` 和 `targetRequestId` | 原生工具首次和刷新省略 `cursor`，仅向前翻旧页时传返回的 `nextCursor` |
+| 精确取消 | `request.cancel` 发往原会话，`args` 传 `targetRequestId` | `android_cancel_request` 传固定目标、`taskSessionId`、`targetRequestId` 和新的 `request_id` | 绕过动作队列，不取消同任务其他请求 |
+| 下载任务产物 | `remote_download_file` 传固定目标、原 `sessionId` 和回执中的 `path`（`artifacts/<artifactId>`） | `android_read_artifact` 传固定目标、`taskSessionId` 和裸 `artifactId`，去掉 `artifacts/` 前缀 | 仅限原任务与当前持有者。原生工具遇到 `resultArtifact` 要下载并核对 JSON 的字节数、版本、请求与任务。MCP 桥已自动校验并解析 `resultArtifact` |
 
 ### 2.2 屏幕感知与控制（`ui.*`）
 
