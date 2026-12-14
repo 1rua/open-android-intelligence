@@ -9,7 +9,12 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import com.openandroidintelligence.design.components.PrimaryAction
+import androidx.compose.material3.Card
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Surface
+import com.openandroidintelligence.conversation.components.DisclosureCard
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -34,11 +39,26 @@ import com.github.takahirom.roborazzi.captureRoboImage
 import com.openandroidintelligence.conversation.components.SettingsNavigationItem
 import com.openandroidintelligence.conversation.components.SettingsSegmentedList
 import com.openandroidintelligence.conversation.components.SettingsSwitchItem
+import com.openandroidintelligence.conversation.model.FileChangeEntry
+import com.openandroidintelligence.conversation.model.FileChangeKind
+import com.openandroidintelligence.conversation.model.StreamHealth
+import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.conversation.workbench.ComposerBar
 import com.openandroidintelligence.conversation.workbench.MessageTimeline
+import com.openandroidintelligence.conversation.workbench.DrawerAccountRow
+import com.openandroidintelligence.conversation.workbench.FileDiffDetailContent
+import com.openandroidintelligence.conversation.workbench.DrawerHostMenuState
+import com.openandroidintelligence.conversation.workbench.DrawerHostOption
+import com.openandroidintelligence.conversation.workbench.MarkdownCodeBlock
+import com.openandroidintelligence.conversation.workbench.SidebarPanel
+import com.openandroidintelligence.conversation.workbench.TimelineBlock
+import com.openandroidintelligence.conversation.workbench.TurnFileChangesCard
+import com.openandroidintelligence.conversation.workbench.WorkbenchResponsiveShell
+import com.openandroidintelligence.conversation.workbench.WorkbenchTopBar
+import com.openandroidintelligence.conversation.workbench.WorkspaceBrowserSearchField
 import com.openandroidintelligence.ui.resources.R as UiR
 import java.io.File
 import kotlin.math.roundToInt
@@ -123,6 +143,58 @@ class ConversationScreenshotTest {
         captureRestingAndPressed("conversation-dynamic-wide-large-text", COMPOSER_SEND) { sends }
     }
 
+    @Test
+    fun compactTopBarKeepsCodeAndFileActionsSeparate() {
+        var opens = 0
+        mountSurface(width = 360.dp) {
+            WorkbenchTopBar(
+                "整理计划", "本地", StreamHealth.LIVE, null, false, true, false,
+                false, true, {}, { opens++ }, {}, {}, {}, {},
+            )
+            MarkdownCodeBlock(TimelineBlock.CodeBlock("kotlin", "val day = 1"))
+            TurnFileChangesCard(fileChanges(), { _, _ -> })
+        }
+        captureRestingAndPressed("workbench-compact", "chat-new-conversation") { opens }
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w1024dp-h720dp-mdpi")
+    fun wideWorkbenchKeepsTheDrawerBesideTheSelectedDiff() {
+        var toggles = 0
+        val hostMenu = DrawerHostMenuState(
+            "本地", listOf(DrawerHostOption("current", "本地", true, true)), onSelectHost = {},
+        )
+        mountSurface(width = 1000.dp, dark = true, fontScale = 1.5f) {
+            WorkbenchResponsiveShell(
+                expanded = true, drawer = rememberDrawerState(DrawerValue.Closed),
+                settingsOpen = false, sidebarPanel = SidebarPanel.CONVERSATIONS, reduceMotion = false,
+                dismissPhoneSettings = {}, onSettingsOpenChange = {},
+                drawerContent = {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                        DrawerAccountRow(
+                            "小周", "本地", true, null, null, null, StreamHealth.LIVE, null,
+                            hostMenu, false, true, false, { toggles++ },
+                        )
+                        WorkspaceBrowserSearchField("计划") {}
+                    }
+                },
+                mainContent = { FileDiffDetailContent(fileChanges(), 0, {}, {}) },
+                settingsPanel = null,
+            )
+        }
+        captureRestingAndPressed("workbench-dark-wide", "drawer-host-switcher") { toggles }
+    }
+
+    private fun fileChanges() = TurnFileChangeSummary(
+        files = listOf(
+            FileChangeEntry(
+                path = "app/Plan.kt", kind = FileChangeKind.MODIFY, addedLines = 1, removedLines = 1,
+                unifiedDiff = "@@ -1 +1 @@\n-val day = 0\n+val day = 1",
+            ),
+        ),
+        totalAddedLines = 1, totalRemovedLines = 1,
+    )
+
     private fun mountSurface(
         width: Dp,
         dark: Boolean = false,
@@ -152,10 +224,10 @@ class ConversationScreenshotTest {
         val open = androidx.compose.runtime.mutableStateOf(false)
         mountSurface(width = 360.dp) {
             val color = androidx.compose.material3.MaterialTheme.colorScheme.primaryContainer
-            com.openandroidintelligence.conversation.components.M3ExpressiveCard(
-                containerColor = color,
+            Card(
+                colors = CardDefaults.cardColors(containerColor = color),
             ) { Text("普通卡片", Modifier.padding(16.dp)) }
-            com.openandroidintelligence.conversation.components.M3ExpandableExpressiveCard(
+            DisclosureCard(
                 expanded = open.value,
                 onExpandedChange = { open.value = it },
                 containerColor = color,

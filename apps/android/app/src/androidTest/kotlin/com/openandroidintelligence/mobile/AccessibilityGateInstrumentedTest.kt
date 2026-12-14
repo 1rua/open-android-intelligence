@@ -35,6 +35,9 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
@@ -58,6 +61,14 @@ import com.google.android.apps.common.testing.accessibility.framework.integratio
 import com.openandroidintelligence.conversation.components.SettingsSwitchItem
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.mobile.onboarding.screens.WelcomeScreen
+import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.workbench.ComposerBar
+import com.openandroidintelligence.plugin.ui.PluginDeclarativeUi
+import com.openandroidintelligence.plugin.ui.PluginUiActionValue
+import com.openandroidintelligence.plugin.ui.UiActionId
+import com.openandroidintelligence.plugin.ui.UiComponent
+import com.openandroidintelligence.plugin.ui.UiContribution
+import com.openandroidintelligence.plugin.ui.UiSelectOption
 import com.openandroidintelligence.ui.resources.R as UiR
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
@@ -153,6 +164,57 @@ class AccessibilityGateInstrumentedTest {
         }
         compose.onNode(hasClickAction() and hasContentDescription(closeLabel)).performClick()
         compose.runOnIdle { assertEquals(1, clicks) }
+    }
+
+    @Test fun pluginChoicesExposeOneSelectionAndDispatchOnlyThroughTheHost() {
+        val selection = mutableStateOf("a")
+        var actions = 0
+        compose.enableAccessibilityChecks()
+        compose.setContent {
+            OpenAndroidIntelligenceTheme(darkTheme = true, dynamicColor = false, reduceMotion = true) {
+                val choice = UiComponent.Select(
+                    id = "source", label = "数据源", value = selection.value,
+                    options = listOf(UiSelectOption("a", "选项甲"), UiSelectOption("b", "选项乙")),
+                    action = UiActionId.SET_SETTING,
+                )
+                Surface(Modifier.fillMaxSize()) {
+                    PluginDeclarativeUi(UiContribution("plugin", null, choice), onAction = { id, action, value ->
+                        assertEquals("source", id)
+                        assertEquals(UiActionId.SET_SETTING, action)
+                        selection.value = (value as PluginUiActionValue.ChoiceValue).optionId
+                        actions++
+                    })
+                }
+            }
+        }
+        val group = SemanticsMatcher.keyIsDefined(SemanticsProperties.SelectableGroup)
+        val first = compose.onNodeWithText("选项甲").assertAccessibleControl(Role.RadioButton)
+        val second = compose.onNodeWithText("选项乙").assertAccessibleControl(Role.RadioButton)
+        first.assert(hasAnyAncestor(group)).assertIsSelected()
+        second.assert(hasAnyAncestor(group)).assertIsNotSelected().performClick().assertIsSelected()
+        first.assertIsNotSelected()
+        compose.runOnIdle { assertEquals(1, actions) }
+    }
+
+    @Test fun composerAnnouncesSendAndAttachmentActionsInDynamicColor() {
+        var sends = 0
+        compose.enableAccessibilityChecks()
+        compose.setContent {
+            OpenAndroidIntelligenceTheme(darkTheme = false, reduceMotion = true) {
+                Surface(Modifier.fillMaxSize()) {
+                    Box(contentAlignment = Alignment.BottomCenter) {
+                        ComposerBar(
+                            draft = "本地草稿", onDraftChange = {}, generation = GenerationState.IDLE,
+                            canSend = true, onSend = { sends++ }, onStop = {}, onPickCamera = {},
+                            onPickGallery = {}, onPickDocument = {}, onVoiceInput = {},
+                        )
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("chat-composer-attach").assertAccessibleControl(Role.Button)
+        compose.onNodeWithTag("chat-composer-send").assertAccessibleControl(Role.Button).performClick()
+        compose.runOnIdle { assertEquals(1, sends) }
     }
 
     @Test fun welcomeTitleAndBodyKeepRenderedContrastInBothThemes() {

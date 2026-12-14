@@ -22,7 +22,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.TimelineEntry
@@ -32,6 +31,7 @@ import com.openandroidintelligence.conversation.components.OpeningHistoryStatus
 import com.openandroidintelligence.conversation.components.readableFailure
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.theme.Dimensions
+import com.openandroidintelligence.design.components.AppLoadingIndicator
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.conversation.workbench.AttachmentPreviewHost
 import com.openandroidintelligence.conversation.workbench.FileDiffSheetHost
@@ -76,7 +76,7 @@ class BubbleConversationActivity : ComponentActivity() {
                 streamingHapticFeedback = appearance.streamingHapticFeedback,
             ) {
                 Surface(Modifier.fillMaxSize()) {
-                    if (runtime == null) BubbleUnavailable("Gateway 运行环境不可用", ::finish)
+                    if (runtime == null) BubbleUnavailable(stringResource(UiR.string.conv_bubble_gateway_runtime_unavailable), ::finish)
                     else BubbleConversationContent(runtime, target, ::finish)
                 }
             }
@@ -166,7 +166,7 @@ private fun BubbleConversationContent(runtime: RemoteRuntime, target: ReplyNotif
 
     if (!valid) {
         val message = when {
-            target == null -> "会话链接无效"
+            target == null -> stringResource(UiR.string.conv_bubble_link_invalid)
             agentConn.busy -> stringResource(UiR.string.remote_bubble_connecting)
             agentConn.account != null -> stringResource(UiR.string.remote_bubble_select_workspace)
             else -> stringResource(UiR.string.remote_bubble_disconnected)
@@ -177,29 +177,24 @@ private fun BubbleConversationContent(runtime: RemoteRuntime, target: ReplyNotif
     val launchTarget = target ?: return
     val selected = sessions.firstOrNull { it.target == selectedTarget }
     BackHandler(enabled = selectedId != null) { window.showBrowser() }
-    Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = Dimensions.SpaceSmall), verticalAlignment = Alignment.CenterVertically) {
-            if (selectedId != null) TextButton(onClick = window::showBrowser) { Text("会话列表") }
-            Text(if (selectedId == null) "全部会话" else selected?.title ?: chatState?.activeThreadTitle?.ifBlank { "Agent 会话" } ?: "Agent 会话",
-                modifier = Modifier.weight(1f).padding(Dimensions.SpaceSmall), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.titleMedium)
-            TextButton(onClick = onClose) { Text("关闭") }
-        }
-        HorizontalDivider()
+    val title = if (selectedId == null) stringResource(UiR.string.conv_bubble_title_all_sessions)
+        else selected?.title ?: chatState?.activeThreadTitle?.takeIf(String::isNotBlank)
+            ?: stringResource(UiR.string.conv_bubble_title_agent_session)
+    BubbleFrame(title, if (selectedId == null) null else window::showBrowser, onClose) {
         window.notice?.let { Text(it, Modifier.padding(Dimensions.SpaceCompact), color = MaterialTheme.colorScheme.error) }
         if (selectedId == null) {
-            if (window.creatingThread) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (window.creatingThread) AppLoadingIndicator(Modifier.align(Alignment.CenterHorizontally))
             // 原生气泡的会话列表来自气泡自己的控制器；旧链路借用主账号工作台。
             val history = if (target?.agentId != null) windowController else activeSession
             if (!bound || history == null) {
-                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { AppLoadingIndicator() }
             } else {
                 val historyState by history.state.collectAsState()
                 val notificationInHistory = (historyState.threads as? Loadable.Ready)?.value.orEmpty()
                     .any { it.id.value == launchTarget.conversationId && !it.archived }
                 if (!notificationInHistory) {
-                    TextButton(onClick = { window.select(launchTarget.conversationId) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("打开通知对应的会话")
+                    TextButton(shapes = ButtonDefaults.shapes(), onClick = { window.select(launchTarget.conversationId) }, modifier = Modifier.fillMaxWidth()) {
+                        Text(stringResource(UiR.string.conv_bubble_open_notification_session))
                     }
                 }
                 ConversationBrowser(
@@ -211,7 +206,7 @@ private fun BubbleConversationContent(runtime: RemoteRuntime, target: ReplyNotif
                 )
             }
         } else {
-            if (chat == null) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { Text("会话连接已失效，请返回列表重试") }
+            if (chat == null) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { Text(stringResource(UiR.string.conv_bubble_session_connection_invalid)) }
             else key(chat) { BubbleChat(chat, selected?.status, attachmentPickers, Modifier.weight(1f)) }
         }
     }
@@ -274,14 +269,14 @@ private fun BubbleChatTimelineHost(
     modifier: Modifier,
 ) {
     when (timeline) {
-        Loadable.Idle, Loadable.Loading -> Box(modifier, contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+        Loadable.Idle, Loadable.Loading -> Box(modifier, contentAlignment = Alignment.Center) { AppLoadingIndicator() }
         is Loadable.Failed -> Column(modifier.padding(Dimensions.SpaceCompact)) {
             val title = if (timeline.isHistoryReadFailure) stringResource(UiR.string.conv_history_load_failed)
                 else readableFailure(timeline.code)
             // 普通会话错误保留原按钮文案。
             val retry = if (timeline.isHistoryReadFailure) stringResource(UiR.string.conv_history_retry) else "重试"
             Text(title)
-            TextButton(onClick = controller::retryTimeline) { Text(retry) }
+            TextButton(shapes = ButtonDefaults.shapes(), onClick = controller::retryTimeline) { Text(retry) }
         }
         else -> BubbleChatTimelineList(controller, state, entries, displayItems, modifier)
     }
@@ -345,7 +340,7 @@ private fun BubbleChatTimelineItems(
         contentPadding = PaddingValues(Dimensions.SpaceCompact),
         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
     ) {
-        if (displayItems.isEmpty()) item { Text("此会话暂无消息") }
+        if (displayItems.isEmpty()) item { Text(stringResource(UiR.string.conv_bubble_empty_messages)) }
         items(displayItems, key = { it.key }, contentType = { it.contentType }) { item ->
             TimelineDisplayRow(
                 item = item,
@@ -465,16 +460,17 @@ private fun BubbleUnavailable(message: String, onClose: () -> Unit) {
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(Dimensions.ScreenHorizontal), verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally) {
         Text(message)
-        TextButton(onClick = onClose) { Text("关闭") }
+        TextButton(shapes = ButtonDefaults.shapes(), onClick = onClose) { Text(stringResource(UiR.string.common_action_close)) }
     }
 }
 
-private fun NativeConversationStatus.label(): String = when (this) {
-    NativeConversationStatus.QUEUED -> "排队中"
-    NativeConversationStatus.RUNNING -> "Agent 正在处理"
-    NativeConversationStatus.COMPLETED -> "已完成"
-    NativeConversationStatus.FAILED -> "任务失败"
-    NativeConversationStatus.CANCELLED -> "已取消"
-    NativeConversationStatus.ENDED -> "本次处理已结束"
-    NativeConversationStatus.DISCONNECTED -> "连接中断，等待恢复"
-}
+@Composable
+private fun NativeConversationStatus.label(): String = stringResource(when (this) {
+    NativeConversationStatus.QUEUED -> UiR.string.conv_bubble_status_queued
+    NativeConversationStatus.RUNNING -> UiR.string.conv_bubble_status_running
+    NativeConversationStatus.COMPLETED -> UiR.string.conv_bubble_status_completed
+    NativeConversationStatus.FAILED -> UiR.string.conv_bubble_status_failed
+    NativeConversationStatus.CANCELLED -> UiR.string.conv_bubble_status_cancelled
+    NativeConversationStatus.ENDED -> UiR.string.conv_bubble_status_ended
+    NativeConversationStatus.DISCONNECTED -> UiR.string.conv_bubble_status_disconnected
+})

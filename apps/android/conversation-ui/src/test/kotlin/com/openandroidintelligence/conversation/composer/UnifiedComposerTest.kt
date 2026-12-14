@@ -5,12 +5,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
@@ -90,7 +92,8 @@ class UnifiedComposerTest {
         )
 
         val compactAttach = compose.onNodeWithTag("chat-composer-attach").getUnclippedBoundsInRoot()
-        val compactInput = compose.onNodeWithTag("chat-composer-input").getUnclippedBoundsInRoot()
+        val compactInput = compose.onNodeWithTag("chat-composer-input")
+            .assertHeightIsAtLeast(TextFieldDefaults.MinHeight).getUnclippedBoundsInRoot()
         val compactPrimary = compose.onNodeWithContentDescription("语音输入").getUnclippedBoundsInRoot()
         assertTrue("紧凑态输入框应位于 + 右侧", compactInput.left >= compactAttach.right - 1.dp)
         assertTrue("紧凑态主按钮应位于输入框右侧", compactPrimary.left >= compactInput.right - 1.dp)
@@ -137,7 +140,7 @@ class UnifiedComposerTest {
             },
         )
 
-        compose.onNodeWithTag(UnifiedComposerTags.MODEL_SELECTOR).assertIsDisplayed().performClick()
+        compose.onNodeWithTag(UnifiedComposerTags.MODEL_SELECTOR).assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
         compose.onNodeWithTag(UnifiedComposerTags.EFFORT_SELECTOR).assertDoesNotExist()
         compose.waitForIdle()
         compose.onNodeWithText("Opus").assertIsDisplayed().performClick()
@@ -145,7 +148,7 @@ class UnifiedComposerTest {
 
         compose.runOnIdle { efforts = listOf(ComposerEffortOption("medium", "中"), ComposerEffortOption("high", "高")) }
         compose.waitForIdle()
-        compose.onNodeWithTag(UnifiedComposerTags.EFFORT_SELECTOR).assertIsDisplayed().performClick()
+        compose.onNodeWithTag(UnifiedComposerTags.EFFORT_SELECTOR).assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
         compose.waitForIdle()
         compose.onNodeWithText("高").assertIsDisplayed().performClick()
         assertEquals(listOf("high"), selectedEfforts)

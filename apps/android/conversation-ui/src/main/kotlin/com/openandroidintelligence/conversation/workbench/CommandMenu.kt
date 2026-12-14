@@ -3,18 +3,15 @@ package com.openandroidintelligence.conversation.workbench
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsHoveredAsState
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -28,21 +25,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.ports.AgentCommand
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.state.Loadable
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
+import com.openandroidintelligence.ui.resources.R as UiR
 
-/** Only commands actually reported by the selected Agent are suggested. */
+/** 只提示当前 Agent 实际提供的命令。 */
 fun resolveCommands(catalogState: Loadable<AgentCommandCatalog>): List<AgentCommand> =
     (catalogState as? Loadable.Ready)?.value?.commands.orEmpty()
 
@@ -61,7 +60,7 @@ fun filterCommands(
 /**
  * 斜杠命令补全悬浮窗。
  *
- * 视觉：`surfaceContainerHigh` 浮层 + 16dp 圆角 + 轻 tonal/阴影层级，最大高度
+ * 视觉：`surfaceContainerHigh` 浮层 + 标准菜单圆角，最大高度
  * [Dimensions.CommandMenuHeight]；出现/消失是 M3 淡化 + 4dp 上浮（M11），
  * 过滤结果本身即时更新、不逐项做动画。
  */
@@ -79,10 +78,10 @@ fun CommandAutocompletePopup(
         resolveCommands(catalogState)
     }
     val catalogStatus = when (catalogState) {
-        Loadable.Idle -> "尚未加载 Agent 命令目录"
-        Loadable.Loading -> "正在加载 Agent 命令目录…"
-        Loadable.Empty -> "Agent 尚未提供可用命令，回车可原样发送"
-        is Loadable.Failed -> "无法加载 Agent 命令目录（${catalogState.code}）"
+        Loadable.Idle -> stringResource(UiR.string.conv_command_menu_catalog_idle)
+        Loadable.Loading -> stringResource(UiR.string.conv_command_menu_catalog_loading)
+        Loadable.Empty -> stringResource(UiR.string.conv_command_menu_catalog_empty)
+        is Loadable.Failed -> stringResource(UiR.string.conv_command_menu_catalog_failed, catalogState.code)
         is Loadable.Ready -> null
     }
     val retryAvailable = (catalogState as? Loadable.Failed)?.retryable == true
@@ -130,10 +129,8 @@ fun CommandAutocompletePopup(
         modifier = modifier,
     ) {
         Surface(
-            shape = RoundedCornerShape(AppRadius.Card),
+            shape = MaterialTheme.shapes.extraSmall,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            tonalElevation = 2.dp,
-            shadowElevation = 4.dp,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = Dimensions.SpaceMedium)
@@ -201,7 +198,7 @@ private fun CommandAutocompletePopupContent(
                 contentAlignment = Alignment.CenterStart,
             ) {
                 Text(
-                    text = "Agent 目录中没有匹配命令，回车可原样发送",
+                    text = stringResource(UiR.string.conv_command_menu_no_match),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -238,7 +235,7 @@ private fun CommandCatalogStatusRow(
             modifier = Modifier.weight(1f),
         )
         if (retryAvailable && onRetry != null) {
-            TextButton(onClick = onRetry) { Text("重试") }
+            TextButton(onClick = onRetry) { Text(stringResource(UiR.string.conv_command_menu_catalog_retry)) }
         }
     }
 }
@@ -249,68 +246,27 @@ fun CommandItemRow(
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val reduced = LocalMotionPolicy.current.isReduced
-    val interactionSource = remember { MutableInteractionSource() }
-    val isHovered by interactionSource.collectIsHoveredAsState()
-    val isPressed by interactionSource.collectIsPressedAsState()
-    // 浮层本身已经是 surfaceContainerHigh；列表项默认透明，只在悬停/按压时提亮，
-    // 避免卡片内部再铺一层几乎同色的色块。
-    val targetBackgroundColor = if (isHovered || isPressed) {
-        MaterialTheme.colorScheme.surfaceContainerHighest
-    } else {
-        Color.Transparent
-    }
-    val backgroundColor by animateColorAsState(
-        targetValue = targetBackgroundColor,
-        animationSpec = MotionSpecs.effectsFast(reduced),
-        label = "command-item-background",
-    )
-
-    Surface(
+    ListItem(
         onClick = { onSelect(command.command) },
-        shape = RoundedCornerShape(AppRadius.Small),
-        color = backgroundColor,
-        interactionSource = interactionSource,
-        modifier = modifier
-            .fillMaxWidth()
-            .defaultMinSize(minHeight = Dimensions.MinimumTouchTarget),
+        modifier = modifier.fillMaxWidth().heightIn(min = Dimensions.MinimumTouchTarget)
+            .semantics { role = Role.Button },
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        supportingContent = { Text(command.description) },
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
-            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-            ) {
-                Text(
-                    text = command.command,
-                    style = AppTextStyles.Mono,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                val hint = command.argumentHint
-                if (!hint.isNullOrBlank()) {
-                    Text(
-                        text = hint,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-            Spacer(Modifier.width(Dimensions.SpaceSmall))
             Text(
-                text = command.description,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.End,
-                modifier = Modifier.weight(1f, fill = false),
+                text = command.command,
+                style = AppTextStyles.Mono,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.primary,
             )
+            val hint = command.argumentHint
+            if (!hint.isNullOrBlank()) {
+                Text(hint, style = MaterialTheme.typography.labelSmall)
+            }
         }
     }
 }

@@ -20,21 +20,11 @@ import kotlin.math.abs
 object MotionSpecs {
     private val scheme = MotionScheme.expressive()
 
-    // 旧控件、引导与助理仍依赖固定节拍，统一使用 Compose 自带缓动。
-    const val Instant = 90
-    const val Fast = 150
-    const val Enter = 400
-    const val ReducedMotionCrossfadeDuration = Fast
+    // 减少动态保留短暂淡化，列表错峰只延后起点。
+    const val ReducedMotionCrossfadeDuration = 150
     const val StaggerStep = 40
     const val StaggerMax = 240
-    val LinearOutSlowInEasing = androidx.compose.animation.core.LinearOutSlowInEasing
-    val EmphasizedEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
     val EmphasizedDecelerateEasing = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1f)
-    val EmphasizedAccelerateEasing = CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f)
-
-    // 待旧按压控件退役后移除这两个兼容值。
-    const val PressScaleDefault = 0.97f
-    const val PressScaleCompact = 0.95f
 
     // 保留手势释放的初速度和工具卡片水平揭示的精细收敛阈值。
     val MomentumSpring = scheme.defaultSpatialSpec<Float>()
@@ -116,9 +106,6 @@ object MotionSpecs {
         if (reduced) snap() else scheme.slowEffectsSpec()
 
     fun <T> collapse(reduced: Boolean): FiniteAnimationSpec<T> = morph(reduced)
-
-    fun <T> press(reduced: Boolean, visibilityThreshold: T? = null): FiniteAnimationSpec<T> =
-        spatialFast(reduced, visibilityThreshold = visibilityThreshold)
 
     /** 先限制索引再相乘，避免超长列表的延迟溢出。 */
     fun staggerDelayMillis(index: Int, reduced: Boolean): Int =

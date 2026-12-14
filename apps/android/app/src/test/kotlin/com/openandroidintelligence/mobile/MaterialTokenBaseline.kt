@@ -25,37 +25,4 @@ private fun materialSourceFiles(root: File): Sequence<File> = UI_MODULES.asSeque
     }
 }
 
-internal fun materialBaselineEntries(findings: List<MaterialViolation>): Map<String, MaterialViolation> {
-    val occurrences = mutableMapOf<String, Int>()
-    return findings.sortedWith(compareBy(MaterialViolation::path, MaterialViolation::line, MaterialViolation::rule))
-        .associateBy { finding ->
-            val signature = listOf(finding.rule, finding.path, finding.declaration, finding.snippet).joinToString("\t")
-            val occurrence = occurrences.getOrDefault(signature, 0) + 1
-            occurrences[signature] = occurrence
-            "$signature\t$occurrence"
-        }.toSortedMap()
-}
-
-internal fun materialBaselineReport(lines: List<String>, findings: List<MaterialViolation>): String {
-    val baseline = readBaseline(lines)
-    val actual = materialBaselineEntries(findings)
-    return buildList {
-        actual.filterKeys { it !in baseline }.forEach { (_, finding) ->
-            add("新增违规：${finding.path}:${finding.line} [${finding.rule}] ${finding.declaration} ${finding.snippet}")
-        }
-        (baseline - actual.keys).sorted().forEach { add("删除已失效的存量条目：$it") }
-    }.joinToString("\n")
-}
-
-private fun readBaseline(lines: List<String>): Set<String> {
-    val entries = lines.filter { it.isNotBlank() && !it.startsWith('#') }
-    require(entries.size == entries.toSet().size) { "Material 3 存量清单包含重复条目" }
-    entries.forEach { entry ->
-        val fields = entry.split('\t')
-        require(fields.size == 5 && fields.all(String::isNotBlank)) { "存量条目必须有五列：$entry" }
-        require(fields.last().toIntOrNull()?.let { it > 0 } == true) { "无效的存量序号：$entry" }
-    }
-    return entries.toSet()
-}
-
 private val UI_MODULES = listOf("app", "conversation-ui", "plugin-ui", "assistant-holder", "screen-control", "design-system")

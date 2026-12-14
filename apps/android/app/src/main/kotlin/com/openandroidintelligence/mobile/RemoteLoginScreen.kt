@@ -33,8 +33,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
-import com.openandroidintelligence.conversation.components.M3MorphingButton
-import com.openandroidintelligence.conversation.components.M3MorphingButtonDefaults
+import com.openandroidintelligence.design.components.AppLoadingIndicator
+import com.openandroidintelligence.design.components.PrimaryAction
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.components.SignalStitch
 import com.openandroidintelligence.conversation.motion.MotionSpecs
@@ -218,17 +218,13 @@ internal fun RemoteLoginScreen(
                                     RemoteLoginPhase(busy, error, onRetry)
                                     RemoteLoginPrimaryButton(
                                         onClick = { login() },
-                                        morphed = busy,
                                         enabled = canLogin,
                                         showSpinner = busy,
                                         label = stringResource(if (busy) UiR.string.conn_status_connecting else UiR.string.remote_login_server),
                                         modifier = Modifier.testTag("remote-login-submit"),
                                     )
                                 } else {
-                                    FilledTonalButton(onClick = onScanPairing, enabled = !busy, shape = MaterialTheme.shapes.medium,
-                                        colors = ButtonDefaults.filledTonalButtonColors(
-                                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                            contentColor = MaterialTheme.colorScheme.onSurface),
+                                    FilledTonalButton(onClick = onScanPairing, enabled = !busy, shapes = ButtonDefaults.shapes(),
                                         modifier = Modifier.fillMaxWidth().heightIn(min = Dimensions.MinimumTouchTarget + Dimensions.SpaceSmall)) {
                                         Text(stringResource(UiR.string.remote_login_scan_pairing))
                                     }
@@ -240,22 +236,15 @@ internal fun RemoteLoginScreen(
                                             activeOAuthProvider = "github"
                                             onOAuthLogin("github")
                                         },
-                                        morphed = githubBusy,
                                         enabled = !busy,
                                         showSpinner = githubBusy,
                                         label = stringResource(UiR.string.remote_login_github),
                                     )
-                                    FilledTonalButton(onClick = { onOAuthLogin("zhihu") }, enabled = !busy, shape = MaterialTheme.shapes.medium,
-                                        colors = ButtonDefaults.filledTonalButtonColors(
-                                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                            contentColor = MaterialTheme.colorScheme.onSurface),
+                                    FilledTonalButton(onClick = { onOAuthLogin("zhihu") }, enabled = !busy, shapes = ButtonDefaults.shapes(),
                                         modifier = Modifier.fillMaxWidth().heightIn(min = Dimensions.MinimumTouchTarget + Dimensions.SpaceSmall)) {
                                         Text(stringResource(UiR.string.remote_login_zhihu))
                                     }
-                                    FilledTonalButton(onClick = { onOAuthLogin("google") }, enabled = !busy, shape = MaterialTheme.shapes.medium,
-                                        colors = ButtonDefaults.filledTonalButtonColors(
-                                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                            contentColor = MaterialTheme.colorScheme.onSurface),
+                                    FilledTonalButton(onClick = { onOAuthLogin("google") }, enabled = !busy, shapes = ButtonDefaults.shapes(),
                                         modifier = Modifier.fillMaxWidth().heightIn(min = Dimensions.MinimumTouchTarget + Dimensions.SpaceSmall)) {
                                         Text(stringResource(UiR.string.remote_login_google))
                                     }
@@ -314,12 +303,12 @@ private fun RemoteLoginInput(
         visualTransformation = if (maskPassword) PasswordVisualTransformation() else VisualTransformation.None,
         trailingIcon = when {
             onTogglePassword != null -> ({ LoginPasswordVisibilityButton(passwordVisible, onTogglePassword) })
-            onClear != null && value.isNotEmpty() -> ({ IconButton(onClick = onClear) {
+            onClear != null && value.isNotEmpty() -> ({ IconButton(onClick = onClear, shapes = IconButtonDefaults.shapes()) {
                 Icon(Icons.Default.Close, stringResource(UiR.string.common_accessibility_clear_text))
             } })
             else -> null
         },
-        shape = MaterialTheme.shapes.medium, keyboardOptions = keyboardOptions, keyboardActions = keyboardActions,
+        keyboardOptions = keyboardOptions, keyboardActions = keyboardActions,
         modifier = Modifier
             .fillMaxWidth()
             .then(passwordSemantics)
@@ -329,7 +318,7 @@ private fun RemoteLoginInput(
 /** 密码显隐按钮始终告知用户下一次点击执行的操作。 */
 @Composable
 private fun LoginPasswordVisibilityButton(visible: Boolean, onToggle: () -> Unit) {
-    IconButton(onClick = onToggle) {
+    IconButton(onClick = onToggle, shapes = IconButtonDefaults.shapes()) {
         Icon(
             if (visible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
             stringResource(if (visible) UiR.string.common_accessibility_hide_password else UiR.string.common_accessibility_show_password),
@@ -337,36 +326,30 @@ private fun LoginPasswordVisibilityButton(visible: Boolean, onToggle: () -> Unit
     }
 }
 
-/** 登录页官方/自建共用主操作形变按钮，统一圆角比例、覆盖层层级与加载指示。 */
+/** 两个登录入口共用主操作，保留共享边界和真实连接进度。 */
+@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 private fun RemoteLoginPrimaryButton(
     onClick: () -> Unit,
-    morphed: Boolean,
     enabled: Boolean,
     label: String,
     showSpinner: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    M3MorphingButton(
+    PrimaryAction(
         onClick = onClick,
-        morphed = morphed,
         enabled = enabled,
-        restingCornerPercent = 28f,
-        morphedCornerPercent = 50f,
-        pressedCornerPercent = 20f,
-        colors = M3MorphingButtonDefaults.primaryColors(),
-        sharedBoundsKey = SharedTransitionKeys.morphingButton("remote-login-primary"),
-        sharedBoundsZIndex = 1f,
         modifier = modifier
+            .m3SharedBounds(
+                key = SharedTransitionKeys.morphingButton("remote-login-primary"),
+                clipShape = ButtonDefaults.shape,
+                zIndexInOverlay = 1f,
+            )
             .fillMaxWidth()
             .heightIn(min = Dimensions.MinimumTouchTarget + Dimensions.SpaceSmall),
     ) {
         if (showSpinner) {
-            CircularProgressIndicator(
-                Modifier.size(Dimensions.SmallIcon),
-                strokeWidth = Dimensions.StrokeStitch,
-                color = LocalContentColor.current,
-            )
+            AppLoadingIndicator(Modifier.size(Dimensions.Progress))
             Spacer(Modifier.width(Dimensions.SpaceSmall))
         }
         Text(

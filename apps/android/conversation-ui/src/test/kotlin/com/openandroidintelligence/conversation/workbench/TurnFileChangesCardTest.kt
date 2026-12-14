@@ -6,9 +6,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -17,6 +19,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
 import com.openandroidintelligence.conversation.assistant.AssistantTimelineEntryDto
 import com.openandroidintelligence.conversation.assistant.decodeState
@@ -139,6 +142,7 @@ class TurnFileChangesCardTest {
 
         // 底部显示查看改动与还有 2 个文件
         compose.onNodeWithText("查看改动").assertIsDisplayed()
+        compose.onNodeWithTag(TurnFileChangesCardTags.FOOTER).assertHeightIsAtLeast(48.dp)
         compose.onNodeWithTag(TurnFileChangesCardTags.MORE_COUNT, useUnmergedTree = true)
             .assertTextContains("还有 2 个文件")
 
@@ -186,7 +190,8 @@ class TurnFileChangesCardTest {
         compose.onNodeWithTag(FileDiffSheetTags.MODAL_SHEET).assertIsDisplayed()
         compose.onNodeWithTag(FileDiffSheetTags.SELECTED_PATH).assertTextContains("apps/android/Settings.kt")
         compose.onNodeWithTag(FileDiffSheetTags.DIFF_LIST).assertIsDisplayed()
-        compose.onNodeWithTag(FileDiffSheetTags.COPY_BUTTON).assertIsDisplayed()
+        compose.onNodeWithTag(FileDiffSheetTags.fileChip(1)).assertIsSelected().assertHeightIsAtLeast(48.dp)
+        compose.onNodeWithTag(FileDiffSheetTags.COPY_BUTTON).assertIsDisplayed().assertHeightIsAtLeast(48.dp)
         compose.onNodeWithText("+newLine").assertIsDisplayed()
         compose.onNodeWithText("-oldLine").assertIsDisplayed()
         compose.onNodeWithTag(FileDiffSheetTags.COPY_BUTTON).performClick()
@@ -197,6 +202,7 @@ class TurnFileChangesCardTest {
         compose.onNodeWithTag(FileDiffSheetTags.FILE_CHIP_ROW).performScrollToIndex(4)
         compose.waitForIdle()
         compose.onNodeWithTag(FileDiffSheetTags.fileChip(4)).performClick()
+        compose.onNodeWithTag(FileDiffSheetTags.fileChip(4)).assertIsSelected()
         compose.waitForIdle()
         compose.onNodeWithTag(FileDiffSheetTags.SELECTED_PATH).assertTextContains("apps/android/Opaque.bin")
         compose.onNodeWithTag(FileDiffSheetTags.EMPTY_DIFF).assertIsDisplayed()

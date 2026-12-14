@@ -10,10 +10,16 @@ android {
     }
     testOptions.unitTests.apply {
         isIncludeAndroidResources = true
+        val recordScreenshots = providers.gradleProperty("oai.recordScreenshots").map(String::toBooleanStrict).orElse(false)
         all {
             val testHome = rootProject.layout.projectDirectory.dir(".gradle/robolectric-home").asFile
             it.systemProperty("user.home", testHome.absolutePath)
             it.doFirst { testHome.mkdirs() }
+            // 默认验证，显式录制时不能复用先前结果或把录制任务缓存起来。
+            it.systemProperty("roborazzi.test.record", recordScreenshots.get())
+            it.systemProperty("roborazzi.test.verify", !recordScreenshots.get())
+            it.outputs.upToDateWhen { !recordScreenshots.get() }
+            it.outputs.doNotCacheIf("录制会写回截图基准") { recordScreenshots.get() }
         }
     }
 }
@@ -55,6 +61,7 @@ dependencies {
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
     testImplementation("org.robolectric:robolectric:4.14.1")
     // 助理界面的 Compose 行为回归（输入栏、录音态、无障碍标签）。
+    testImplementation("io.github.takahirom.roborazzi:roborazzi:1.81.0")
     testImplementation("androidx.compose.ui:ui-test-junit4")
     testImplementation("androidx.compose.ui:ui-test-manifest")
 }

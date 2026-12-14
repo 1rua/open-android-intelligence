@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Assistant
@@ -25,7 +24,13 @@ import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Sms
-import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.ListItemShapes
+import androidx.compose.material3.SegmentedListItem
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.FlowRow
+import com.openandroidintelligence.design.components.PrimaryAction
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -38,13 +43,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.mobile.onboarding.components.OnboardingStepHeader
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
@@ -109,16 +109,12 @@ fun PermissionsScreen(
             Text(
                 text = "PERMISSIONS",
                 style = MaterialTheme.typography.labelSmall,
-                letterSpacing = 2.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(modifier = Modifier.height(Dimensions.SpaceSmall))
             Text(
                 text = stringResource(UiR.string.perm_screen_title),
-                fontSize = 30.sp,
-                lineHeight = 34.sp,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = (-0.9).sp,
+                style = MaterialTheme.typography.headlineLarge,
                 color = MaterialTheme.colorScheme.onSurface,
             )
             Spacer(modifier = Modifier.height(Dimensions.SpaceCompact))
@@ -143,14 +139,15 @@ fun PermissionsScreen(
                 Spacer(modifier = Modifier.height(Dimensions.SpaceLarge))
                 PermissionGroupHeader(group)
                 Spacer(modifier = Modifier.height(Dimensions.SpaceSmall))
-                groupEntries.forEach { entry ->
+                groupEntries.forEachIndexed { index, entry ->
                     PermissionCard(
                         entry = entry,
+                        shapes = ListItemDefaults.segmentedShapes(index, groupEntries.size),
                         status = statuses[entry.id] ?: PermissionStatus.UNKNOWN,
                         onRequest = { onRequestPermission(entry.id) },
                         onOpenSettings = { onOpenSystemSettings(entry.id) },
                     )
-                    Spacer(modifier = Modifier.height(Dimensions.SpaceSmall))
+                    if (index < groupEntries.lastIndex) Spacer(Modifier.height(ListItemDefaults.SegmentedGap))
                 }
             }
 
@@ -174,7 +171,6 @@ fun PermissionsScreen(
                     Text(
                         text = stringResource(UiR.string.perm_notice_title),
                         style = MaterialTheme.typography.labelSmall,
-                        letterSpacing = 1.4.sp,
                         color = MaterialTheme.colorScheme.tertiary,
                     )
                     Spacer(modifier = Modifier.height(Dimensions.SpaceTiny))
@@ -199,9 +195,8 @@ fun PermissionsScreen(
                 ),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Button(
+            PrimaryAction(
                 onClick = onNext,
-                shape = MaterialTheme.shapes.medium,
                 modifier = Modifier
                     .widthIn(max = Dimensions.FormWidth)
                     .fillMaxWidth()
@@ -243,14 +238,12 @@ private fun PermissionGroupHeader(group: PermissionGroup) {
                 text = title,
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = 0.5.sp,
                 color = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.weight(1f),
             )
             Text(
                 text = hint,
                 style = MaterialTheme.typography.labelSmall,
-                letterSpacing = 1.2.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
@@ -264,202 +257,119 @@ private fun PermissionGroupHeader(group: PermissionGroup) {
     }
 }
 
-/**
- * 一张权限卡片。
- *
- * 结构：图标容器 + 名称 + 组徽标 + 用途说明 + 状态行 + 授权按钮。
- * 状态变化只改状态点颜色与按钮文案，不改布局，避免授权后卡片高度跳动。
- */
+/** 每张卡片保留独立状态与授权动作，权限只由显式点击申请。 */
 @Composable
 private fun PermissionCard(
     entry: PermissionEntry,
+    shapes: ListItemShapes,
     status: PermissionStatus,
     onRequest: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
-    val stateColors = LocalAppStateColors.current
     val granted = status == PermissionStatus.GRANTED
-    val blocked = status == PermissionStatus.BLOCKED
-    // 设备/系统根本不支持这项能力：只做说明，不给按钮——
-    // 点了不会有任何结果，属于需求禁止的「点了没反应」。
-    val unsupported = status == PermissionStatus.UNSUPPORTED
-    // 系统角色项（默认数字助理）与运行时权限的文案不同：
-    // 它没有「授权」这个概念，只有「是否已设为默认」。
-    val isRoleCard = entry.systemRole != null
-    val isScreenCapture = entry.id == "screen_capture"
-
-    val statusText: String
-    val actionText: String
-    val action: () -> Unit
-    when {
-        unsupported -> {
-            statusText = if (isRoleCard) {
-                stringResource(UiR.string.perm_status_role_unsupported)
-            } else {
-                stringResource(UiR.string.perm_status_device_unsupported)
+    val detail = permissionDetail(entry, status, onRequest, onOpenSettings)
+    val colors = LocalAppStateColors.current
+    val accent = when (status) {
+        PermissionStatus.GRANTED -> colors.success
+        PermissionStatus.BLOCKED -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    SegmentedListItem(
+        modifier = Modifier.fillMaxWidth().testTag("permission-card-${entry.id}"),
+        shapes = shapes,
+        leadingContent = {
+            Icon(entry.icon(), contentDescription = null, tint = accent)
+        },
+        supportingContent = {
+            Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
+                Text(stringResource(entry.purposeRes), style = MaterialTheme.typography.bodySmall)
+                PermissionActionRow(detail, granted, accent)
             }
-            actionText = stringResource(UiR.string.perm_action_unsupported)
-            action = {}
-        }
-        isRoleCard && granted -> {
-            statusText = stringResource(UiR.string.perm_status_role_granted)
-            actionText = stringResource(UiR.string.perm_action_role_set)
-            action = {}
-        }
-        isRoleCard -> {
-            statusText = stringResource(
-                if (status == PermissionStatus.UNKNOWN) UiR.string.common_status_unknown
-                else UiR.string.perm_status_role_not_set,
-            )
-            actionText = stringResource(UiR.string.perm_action_settings)
-            action = onRequest
-        }
-        granted -> {
-            statusText = stringResource(UiR.string.perm_status_granted)
-            actionText = stringResource(UiR.string.perm_action_enabled)
-            action = {}
-        }
-        isScreenCapture -> {
-            statusText = stringResource(UiR.string.perm_status_screen_accessibility_off)
-            actionText = stringResource(UiR.string.perm_action_settings)
-            action = onOpenSettings
-        }
-        blocked -> {
-            statusText = stringResource(UiR.string.perm_status_blocked)
-            actionText = stringResource(UiR.string.perm_action_settings)
-            action = onOpenSettings
-        }
-        else -> {
-            statusText = stringResource(UiR.string.perm_status_not_granted)
-            actionText = stringResource(UiR.string.perm_action_enable)
-            action = onRequest
+        },
+    ) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
+        ) {
+            Text(stringResource(entry.displayNameRes))
+            GroupBadge(entry)
         }
     }
+}
 
-    val entryPurpose = stringResource(entry.purposeRes)
-    val entryDisplayName = stringResource(entry.displayNameRes)
+private data class PermissionDetail(
+    val status: String,
+    val actionText: String,
+    val action: (() -> Unit)? = null,
+)
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(MaterialTheme.shapes.large)
-            .background(MaterialTheme.colorScheme.surfaceContainer)
-            .border(
-                width = Dimensions.StrokeHairline,
-                color = when {
-                    granted -> stateColors.success
-                    blocked -> MaterialTheme.colorScheme.error
-                    else -> MaterialTheme.colorScheme.outlineVariant
-                },
-                shape = MaterialTheme.shapes.large,
-            )
-            .padding(Dimensions.SpaceCompact + Dimensions.SpaceTiny)
-            .semantics(mergeDescendants = true) {
-                contentDescription = "$entryDisplayName，$statusText"
-            }
-            .testTag("permission-card-${entry.id}"),
-    ) {
-        Row(verticalAlignment = Alignment.Top) {
-            Box(
-                modifier = Modifier
-                    .size(Dimensions.LeadingIconContainer + 2.dp)
-                    .clip(MaterialTheme.shapes.small)
-                    .background(
-                        if (granted) stateColors.successContainer
-                        else MaterialTheme.colorScheme.surfaceContainerHigh,
-                    )
-                    .border(
-                        width = Dimensions.StrokeHairline,
-                        color = MaterialTheme.colorScheme.outlineVariant,
-                        shape = MaterialTheme.shapes.small,
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = entry.icon(),
-                    contentDescription = null,
-                    tint = if (granted) stateColors.onSuccessContainer
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(Dimensions.SmallIcon),
-                )
-            }
-            Spacer(modifier = Modifier.width(Dimensions.SpaceCompact))
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = entryDisplayName,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Spacer(modifier = Modifier.width(Dimensions.SpaceSmall))
-                    GroupBadge(entry)
-                }
-                Spacer(modifier = Modifier.height(Dimensions.SpaceTiny))
-                Text(
-                    text = entryPurpose,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(Dimensions.SpaceCompact))
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(Dimensions.StrokeHairline)
-                .background(MaterialTheme.colorScheme.outlineVariant),
+@Composable
+private fun permissionDetail(
+    entry: PermissionEntry,
+    status: PermissionStatus,
+    onRequest: () -> Unit,
+    onOpenSettings: () -> Unit,
+): PermissionDetail {
+    val role = entry.systemRole != null
+    val settings = stringResource(UiR.string.perm_action_settings)
+    return when {
+        status == PermissionStatus.UNSUPPORTED -> PermissionDetail(
+            stringResource(if (role) UiR.string.perm_status_role_unsupported else UiR.string.perm_status_device_unsupported),
+            stringResource(UiR.string.perm_action_unsupported),
         )
-        Spacer(modifier = Modifier.height(Dimensions.SpaceSmall))
+        status == PermissionStatus.GRANTED -> grantedDetail(role)
+        role -> PermissionDetail(
+            stringResource(if (status == PermissionStatus.UNKNOWN) UiR.string.common_status_unknown else UiR.string.perm_status_role_not_set),
+            settings, onRequest,
+        )
+        entry.id == "screen_capture" -> PermissionDetail(
+            stringResource(UiR.string.perm_status_screen_accessibility_off), settings, onOpenSettings,
+        )
+        status == PermissionStatus.BLOCKED -> PermissionDetail(
+            stringResource(UiR.string.perm_status_blocked), settings, onOpenSettings,
+        )
+        else -> PermissionDetail(
+            stringResource(UiR.string.perm_status_not_granted), stringResource(UiR.string.perm_action_enable), onRequest,
+        )
+    }
+}
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            // 颜色不是唯一信号：状态点旁边始终有文字。
-            Box(
-                modifier = Modifier
-                    .size(5.dp)
-                    .clip(CircleShape)
-                    .background(
-                        when {
-                            granted -> stateColors.success
-                            blocked -> MaterialTheme.colorScheme.error
-                            else -> MaterialTheme.colorScheme.outlineVariant
-                        },
-                    ),
-            )
-            Spacer(modifier = Modifier.width(Dimensions.SpaceSmall))
-            Text(
-                text = statusText,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = if (isRoleCard || isScreenCapture) Dimensions.SpaceSmall else 0.dp),
-            )
-            when {
-                unsupported -> Text(
-                    text = actionText,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                !granted -> OutlinedButton(
-                    onClick = action,
-                    shape = MaterialTheme.shapes.small,
-                    modifier = Modifier
-                        .heightIn(min = Dimensions.MinimumTouchTarget)
-                        .semantics { role = Role.Button },
-                ) {
-                    Text(text = actionText, style = MaterialTheme.typography.labelMedium)
-                }
-                else -> Text(
-                    text = actionText,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = stateColors.success,
-                )
+@Composable
+private fun grantedDetail(role: Boolean) = PermissionDetail(
+    stringResource(if (role) UiR.string.perm_status_role_granted else UiR.string.perm_status_granted),
+    stringResource(if (role) UiR.string.perm_action_role_set else UiR.string.perm_action_enabled),
+)
+
+@Composable
+private fun PermissionActionRow(
+    detail: PermissionDetail,
+    granted: Boolean,
+    accent: androidx.compose.ui.graphics.Color,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+    ) {
+        Text(
+            text = detail.status,
+            style = MaterialTheme.typography.labelSmall,
+            color = accent,
+            modifier = Modifier.weight(1f),
+        )
+        if (detail.action != null) {
+            OutlinedButton(
+                onClick = detail.action,
+                shapes = ButtonDefaults.shapes(),
+                modifier = Modifier.heightIn(min = Dimensions.MinimumTouchTarget),
+            ) {
+                Text(detail.actionText)
             }
+        } else {
+            Text(
+                text = detail.actionText,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (granted) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
@@ -486,7 +396,6 @@ private fun GroupBadge(entry: PermissionEntry) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            letterSpacing = 0.8.sp,
             color = color,
         )
     }
@@ -495,7 +404,7 @@ private fun GroupBadge(entry: PermissionEntry) {
 /**
  * 权限 id → 图标。
  *
- * 只做映射，不负责语义：图标是辅助识别，读屏靠卡片整体的 contentDescription。
+ * 只做映射，不负责语义：图标是辅助识别，读屏使用卡片内真实文字。
  */
 private fun PermissionEntry.icon(): ImageVector = when (id) {
     "notifications", "notification_access" -> Icons.Default.Notifications

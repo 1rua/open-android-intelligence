@@ -17,7 +17,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.ui.resources.R as UiR
@@ -44,8 +43,8 @@ import androidx.compose.ui.unit.IntSize
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
+import com.openandroidintelligence.ui.design.isReduced
 import kotlin.math.abs
-import kotlinx.coroutines.delay
 
 /** Compose 测试钩子：手势层与轨迹层分开打标签。 */
 internal object AssistantLiveSelectionTags {
@@ -92,197 +91,161 @@ internal fun AssistantLiveSelectionSurface(
     beginPreparation: (() -> AutoCloseable)? = null,
 ) {
     val source = screenshot.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 } ?: return
-    val image = remember(source) { source.asImageBitmap() }
-    val density = LocalDensity.current
-    val reduceMotion = LocalMotionPolicy.current.reduceMotion
-    val haptics = LocalHapticFeedback.current
-    val scope = rememberCoroutineScope()
-    val primary = MaterialTheme.colorScheme.primary
-    val selectionDescription = stringResource(UiR.string.assistant_selection_surface_desc)
-
-    // 画布尺寸只来自本层的测量（与 overlay 同一来源）；裁剪时按它做坐标换算。
-    var canvasSize by remember(source) { mutableStateOf(IntSize.Zero) }
-    // 点集用不可变列表整体替换：绘制层只在组合期拿到快照，不在绘制阶段读快照状态，
-    // 避免 draw 与状态互相触发反复失效（Robolectric 的 idle 检测会因此一直等不到静止）。
-    var points by remember(source) { mutableStateOf<List<Offset>>(emptyList()) }
-    var pathVersion by remember(source) { mutableIntStateOf(0) }
-    // 松手后轨迹淡出：淡出期间仍可开始下一笔，用户感觉不到被锁住。
-    // 用组合作用域的 `animateFloatAsState` 而不是自行持有 Animatable：
-    // 动画随组合取消，测试与真实宿主都不会留下无人回收的动画协程。
-    var trailVisible by remember(source) { mutableStateOf(true) }
-    val trailAlpha by animateFloatAsState(
-        targetValue = if (trailVisible) 1f else 0f,
-        animationSpec = MotionSpecs.fade(reduceMotion),
-        label = "assistant-live-selection-trail",
+    val trail = remember(source) { SelectionTrail() }
+    val reduced = LocalMotionPolicy.current.isReduced
+    val callback = rememberSelectionConfirmation(
+        trail, source, localKey, previews, beginPreparation, onSelectionReady,
     )
-    var confirming by remember(source) { mutableStateOf(false) }
-    // 本次手势是否因起点落在控件区域而被放弃：放弃后同一手势的后续移动与松手都忽略。
-    // `detectDragGestures` 在 onDragStart 之后仍会继续派发 onDrag/onDragEnd，只用
-    // "点集为空" 兜底是不够的：那样仍会让下层控件收不到这次拖动。
-    var gestureIgnored by remember(source) { mutableStateOf(false) }
-
-    val minimumAreaPx = with(density) { Dimensions.SpaceLarge.toPx() }.let { it * it }
-    val sampleStepPx = with(density) { (Dimensions.SpaceTiny / 2).toPx() }
-    val strokePx = with(density) { Dimensions.StrokeStitch.toPx() }
-
-    val currentOnSelectionReady by rememberUpdatedState(onSelectionReady)
-    val currentOnRejected by rememberUpdatedState(onRejected)
-    val currentPreviews by rememberUpdatedState(previews)
-    val currentExclusions by rememberUpdatedState(exclusionRects)
-    val currentEnabled by rememberUpdatedState(enabled)
-    // 每次成功交付后递增：连续圈选的两条选区必须各有独立本地键，缩略图才不会互相覆盖。
-    var committedCount by remember(source) { mutableIntStateOf(0) }
-
-    fun resetTrail() {
-        points = emptyList()
-        pathVersion++
-    }
-
-    fun showTrail() {
-        trailVisible = true
-    }
-
-    fun discardTrail() {
-        resetTrail()
-        trailVisible = true
-    }
-
-    fun confirm(pointsSnapshot: List<Offset>) {
-        if (confirming) return
-        val width = canvasSize.width.toFloat()
-        val height = canvasSize.height.toFloat()
-        if (width <= 0f || height <= 0f) return
-        val writer = currentPreviews.selectionWriter()
-        val key = liveSelectionLocalKey(localKey, committedCount)
-        confirming = true
-        scope.launchPreparingScreen(beginPreparation) { preparation ->
-            val result = encodeCurrentSelection(writer) {
-                createAssistantFreehandSelection(
-                    source = source,
-                    points = pointsSnapshot,
-                    canvasWidth = width,
-                    canvasHeight = height,
-                    localKey = key,
-                )
-            }
-            confirming = false
-            if (result == null) {
-                // 裁剪判定的退化在采样阶段已经拦下；走到这里说明尺寸/编码异常。
-                // 保持定格态，只清空轨迹：用户可以再画一笔。
-                discardTrail()
-                return@launchPreparingScreen
-            }
-            committedCount++
-            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            currentOnSelectionReady(result)
-            preparation?.close()
-            // 减少动态时轨迹立即消失，不做淡出；否则先淡出再清空点集。
-            if (reduceMotion) {
-                resetTrail()
-            } else {
-                trailVisible = false
-                withFrameNanos { }
-                delay(TRAIL_FADE_MILLIS)
-                resetTrail()
-                trailVisible = true
-            }
-        }
-    }
-
+    val description = stringResource(UiR.string.assistant_selection_surface_desc)
+    val density = LocalDensity.current
+    val stroke = with(density) { Dimensions.StrokeStitch.toPx() }
+    val alpha by animateFloatAsState(
+        targetValue = if (trail.visible) 1f else 0f,
+        animationSpec = MotionSpecs.fade(reduced),
+        label = "assistant-live-selection-trail",
+        finishedListener = { if (!trail.visible && it == 0f) trail.discard() },
+    )
     Box(
-        modifier = modifier
-            .fillMaxSize()
-            .onSizeChanged { canvasSize = it }
-            .semantics { contentDescription = selectionDescription },
+        modifier = modifier.fillMaxSize().onSizeChanged { trail.canvasSize = it }
+            .semantics { contentDescription = description },
     ) {
-        // 底层：定格截图（系统截图，不重新截图），铺满画布。
         Image(
-            bitmap = image,
+            bitmap = remember(source) { source.asImageBitmap() },
             contentDescription = null,
             contentScale = ContentScale.FillBounds,
             modifier = Modifier.fillMaxSize(),
         )
-        // 中层：实时轨迹。绘制只读状态；路径在绘制阶段按点集重建。
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .testTag(AssistantLiveSelectionTags.TRAIL)
-                .drawTrail(
-                    points = points,
-                    pathVersion = pathVersion,
-                    alpha = trailAlpha,
-                    color = primary,
-                    strokePx = strokePx,
-                ),
+            Modifier.fillMaxSize().testTag(AssistantLiveSelectionTags.TRAIL)
+                .drawTrail(trail.points, trail.version, alpha, MaterialTheme.colorScheme.primary, stroke),
         )
-        // 上层：手势。只有起点不在排除区内的按下才进入本次圈选。
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .testTag(AssistantLiveSelectionTags.GESTURE)
-                .then(
-                    if (!currentEnabled) {
-                        // 禁用时仍要吞掉手势：不能把按下漏给下层 App，也不能静默吞掉用户的意图。
-                        Modifier.pointerInput(Unit) {
-                            awaitEachGesture {
-                                awaitFirstDown(requireUnconsumed = false)
-                                do {
-                                    val event = awaitPointerEvent()
-                                    event.changes.forEach { it.consume() }
-                                } while (event.changes.any { it.pressed })
-                                // 手势已被这一层吞掉，但用户仍需要知道为什么没反应。
-                                currentOnRejected()
-                            }
-                        }
-                    } else {
-                        Modifier.pointerInput(source, reduceMotion) {
-                            detectDragGestures(
-                                onDragStart = { start ->
-                                    // 控件区域不参与圈选：双重保险的第一道（层级顺序在界面侧已保证）。
-                                    gestureIgnored = isExcludedPoint(start, currentExclusions())
-                                    if (gestureIgnored) return@detectDragGestures
-                                    resetTrail()
-                                    showTrail()
-                                    points = listOf(start)
-                                    pathVersion++
-                                },
-                                onDrag = { change, _ ->
-                                    if (gestureIgnored) return@detectDragGestures
-                                    val last = points.lastOrNull() ?: return@detectDragGestures
-                                    if (points.size >= MAX_TRACKED_SAMPLES) return@detectDragGestures
-                                    val point = change.position
-                                    // 按采样步长抽稀：不是每个 move 事件都进点集。
-                                    if (abs(point.x - last.x) + abs(point.y - last.y) >= sampleStepPx) {
-                                        points = points + point
-                                        pathVersion++
-                                    }
-                                },
-                                onDragEnd = {
-                                    if (gestureIgnored) {
-                                        gestureIgnored = false
-                                        return@detectDragGestures
-                                    }
-                                    val snapshot = points
-                                    if (snapshot.size < 3) {
-                                        discardTrail()
-                                        return@detectDragGestures
-                                    }
-                                    if (polygonAreaPx(snapshot) < minimumAreaPx) {
-                                        discardTrail()
-                                        return@detectDragGestures
-                                    }
-                                    confirm(snapshot)
-                                },
-                                onDragCancel = {
-                                    gestureIgnored = false
-                                    discardTrail()
-                                },
-                            )
-                        }
-                    },
-                ),
-        )
+        SelectionGestures(enabled, trail, exclusionRects, onRejected, callback)
     }
+}
+
+/** 一笔轨迹对应一份不可变坐标快照。重新起笔应立即与上一笔完成回调脱离。 */
+private class SelectionTrail {
+    var canvasSize = IntSize.Zero
+    var points by mutableStateOf<List<Offset>>(emptyList())
+        private set
+    var version by mutableIntStateOf(0)
+        private set
+    var visible by mutableStateOf(true)
+    var confirming = false
+    var committedCount = 0
+
+    fun discard() {
+        points = emptyList()
+        version++
+        visible = true
+    }
+
+    fun start(point: Offset) {
+        points = listOf(point)
+        version++
+        visible = true
+    }
+
+    fun append(point: Offset, step: Float) {
+        val last = points.lastOrNull() ?: return
+        if (points.size >= MAX_TRACKED_SAMPLES) return
+        if (abs(point.x - last.x) + abs(point.y - last.y) >= step) {
+            points = points + point
+            version++
+        }
+    }
+}
+
+@Composable
+private fun rememberSelectionConfirmation(
+    trail: SelectionTrail,
+    source: Bitmap,
+    localKey: String,
+    previews: AssistantLocalPreviews,
+    beginPreparation: (() -> AutoCloseable)?,
+    onReady: (AssistantSelectionResult) -> Unit,
+): () -> Unit {
+    val haptics = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val currentOnReady by rememberUpdatedState(onReady)
+    val reduced by rememberUpdatedState(LocalMotionPolicy.current.isReduced)
+    return submit@{
+        val size = trail.canvasSize
+        if (trail.confirming || size.width <= 0 || size.height <= 0) return@submit
+        val writer = previews.selectionWriter()
+        val key = liveSelectionLocalKey(localKey, trail.committedCount)
+        val snapshot = trail.points
+        val version = trail.version
+        trail.confirming = true
+        scope.launchPreparingScreen(beginPreparation) { preparation ->
+            val result = encodeCurrentSelection(writer) {
+                createAssistantFreehandSelection(
+                    source = source,
+                    points = snapshot,
+                    canvasWidth = size.width.toFloat(),
+                    canvasHeight = size.height.toFloat(),
+                    localKey = key,
+                )
+            }
+            trail.confirming = false
+            if (result == null) {
+                if (version == trail.version) trail.discard()
+                return@launchPreparingScreen
+            }
+            trail.committedCount++
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            currentOnReady(result)
+            preparation?.close()
+            if (version != trail.version) return@launchPreparingScreen
+            if (reduced) trail.discard() else trail.visible = false
+        }
+    }
+}
+
+@Composable
+private fun SelectionGestures(
+    enabled: Boolean,
+    trail: SelectionTrail,
+    exclusions: () -> List<Rect>,
+    onRejected: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val currentExclusions by rememberUpdatedState(exclusions)
+    val currentConfirm by rememberUpdatedState(onConfirm)
+    val currentReject by rememberUpdatedState(onRejected)
+    val layer = Modifier.fillMaxSize().testTag(AssistantLiveSelectionTags.GESTURE)
+    if (!enabled) {
+        // 禁用时仍须消费全部指针事件，避免落到下层应用。
+        Box(layer.pointerInput(Unit) {
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false)
+                do {
+                    val event = awaitPointerEvent()
+                    event.changes.forEach { it.consume() }
+                } while (event.changes.any { it.pressed })
+                currentReject()
+            }
+        })
+        return
+    }
+    Box(layer.pointerInput(trail, enabled) {
+        val minimumArea = Dimensions.SpaceLarge.toPx().let { it * it }
+        val step = (Dimensions.SpaceTiny / 2).toPx()
+        var ignored = false
+        detectDragGestures(
+            onDragStart = { point ->
+                ignored = isExcludedPoint(point, currentExclusions())
+                if (!ignored) trail.start(point)
+            },
+            onDrag = { change, _ -> if (!ignored) trail.append(change.position, step) },
+            onDragEnd = {
+                if (!ignored) {
+                    if (polygonAreaPx(trail.points) < minimumArea) trail.discard() else currentConfirm()
+                }
+            },
+            onDragCancel = { trail.discard() },
+        )
+    })
 }
 
 /**
@@ -331,9 +294,6 @@ private fun Modifier.drawTrail(
  * 超过这个点数，裁剪路径的 CPU 成本已经明显大于收益；多出来的点直接丢弃。
  */
 internal const val MAX_TRACKED_SAMPLES = 4096
-
-/** 松手后轨迹淡出的时长；与 `MotionSpecs.fade(false)` 的 200ms 一致。 */
-private const val TRAIL_FADE_MILLIS = 200L
 
 /**
  * 手势起点是否落在某个排除区（输入栏、横条等控件自报的矩形）内。

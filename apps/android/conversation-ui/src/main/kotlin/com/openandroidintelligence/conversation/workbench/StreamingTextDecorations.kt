@@ -9,10 +9,9 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -354,6 +353,8 @@ internal fun streamingTextModifier(
     val fadeRanges = state.batches.map { it.sourceStart until it.sourceEnd } +
         if (state.presentation.batchId != current.batchId) listOf(current.sourceRevealStart until current.sourceRevealEnd) else emptyList()
     val needsFadeLayer = !current.reduceMotion && sourceOffsets.any { offset -> fadeRanges.any { offset in it } }
+    // DstOut 只读取掩码的透明度，颜色沿用主题的遮罩角色。
+    val mask = MaterialTheme.colorScheme.scrim
     val decorated = if (!needsFadeLayer) layoutModifier else layoutModifier
         .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
         .drawWithContent {
@@ -373,7 +374,7 @@ internal fun streamingTextModifier(
                         }
                     }
                     paths.forEach { path ->
-                        drawPath(path, Color.Black.copy(alpha = 0.55f * (1f - age)), blendMode = BlendMode.DstOut)
+                        drawPath(path, mask.copy(alpha = 0.55f * (1f - age)), blendMode = BlendMode.DstOut)
                     }
                 }
             }

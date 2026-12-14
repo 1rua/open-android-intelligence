@@ -61,6 +61,8 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
         AppearancePreferences(this)
     }
 
+    override fun prefersReducedOverlayMotion(): Boolean = appearancePreferences.settings.value.reduceMotion
+
     override fun phoneControlOverlayColors(context: Context): PhoneControlOverlayColors {
         val appearance = appearancePreferences.settings.value
         val scheme = resolveAppColorScheme(context, context.appearanceIsDark(appearance), appearance.dynamicColor, appearance.palette)
@@ -72,8 +74,8 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
             onPrimary = scheme.onPrimary.toArgb(),
             secondaryContainer = scheme.secondaryContainer.toArgb(),
             onSecondaryContainer = scheme.onSecondaryContainer.toArgb(),
-            errorContainer = scheme.errorContainer.toArgb(),
-            onErrorContainer = scheme.onErrorContainer.toArgb(),
+            error = scheme.error.toArgb(),
+            onError = scheme.onError.toArgb(),
         )
     }
 

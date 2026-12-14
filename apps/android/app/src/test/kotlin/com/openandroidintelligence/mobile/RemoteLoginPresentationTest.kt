@@ -37,6 +37,41 @@ class RemoteLoginPresentationTest {
     @get:Rule val compose = createComposeRule()
     private val context get() = ApplicationProvider.getApplicationContext<Application>()
 
+    @Test fun pairingFailureIsAnnouncedWithoutExposingTheFailureDetailAndBusyPreventsConfirmation() {
+        val retry = context.getString(com.openandroidintelligence.ui.resources.R.string.remote_pairing_retry_body)
+        val confirm = context.getString(com.openandroidintelligence.ui.resources.R.string.remote_pairing_confirm_origin)
+        var cancelled = 0
+        val state = RemoteLoginEntryState(busy = true, pairingState = "origin", errorCode = "sensitive-detail")
+        compose.setContent {
+            OpenAndroidIntelligenceTheme(reduceMotion = true) {
+                RemotePairingAlertDialog(
+                    state, { cancelled++ }, { error("连接时不可确认") }, { error("不可跳过服务器确认") }, {},
+                )
+            }
+        }
+        compose.onNodeWithText(confirm).assertIsNotEnabled()
+        compose.onNodeWithText("sensitive-detail").assertDoesNotExist()
+        compose.onNodeWithText(retry).assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion))
+        compose.onNodeWithText(context.getString(android.R.string.cancel)).performClick()
+        assertEquals(1, cancelled)
+    }
+
+    @Test fun loginPressKeepsTheTouchRegionStableAndCancelDoesNotSubmit() {
+        var clicks = 0
+        showLogin(onOAuth = { clicks++ })
+        val login = compose.onNodeWithText("使用 GitHub 登录").performScrollTo()
+        val resting = login.fetchSemanticsNode().boundsInRoot
+        compose.mainClock.autoAdvance = false
+        login.performTouchInput { down(center) }
+        compose.mainClock.advanceTimeBy(320)
+        val pressed = login.fetchSemanticsNode().boundsInRoot
+        login.performTouchInput { cancel() }
+        compose.mainClock.autoAdvance = true
+        assertEquals(resting.width, pressed.width, 0.5f)
+        assertEquals(resting.height, pressed.height, 0.5f)
+        assertEquals(0, clicks)
+    }
+
     @Test fun officialEntryKeepsTheOriginalBrandAndOnlyTheRequestedActions() {
         val providers = mutableListOf<String>()
         var scans = 0
@@ -196,7 +231,7 @@ class RemoteLoginPresentationTest {
                 contentView = LocalView.current
                 surface = MaterialTheme.colorScheme.surface
                 card = MaterialTheme.colorScheme.surfaceContainer
-                tonalButton = MaterialTheme.colorScheme.surfaceContainerHigh
+                tonalButton = androidx.compose.material3.ButtonDefaults.filledTonalButtonColors().containerColor
                 primaryButton = MaterialTheme.colorScheme.primary
                 Surface(Modifier.fillMaxSize(), color = surface) {
                     RemoteLoginScreen(false, false, false, "https://remote.example", null, {}, { _, _, _ -> }, {}, {})

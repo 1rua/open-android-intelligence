@@ -1,6 +1,5 @@
 package com.openandroidintelligence.conversation.workbench
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -9,7 +8,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -18,11 +16,17 @@ import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Difference
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.NoteAdd
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -32,14 +36,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.openandroidintelligence.conversation.components.bouncyClickable
 import com.openandroidintelligence.conversation.model.FileChangeEntry
 import com.openandroidintelligence.conversation.model.FileChangeKind
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
@@ -68,28 +73,15 @@ fun TurnFileChangesCard(
     val previewFiles = summary.files.take(MAX_PREVIEW_FILES)
     val remainingCount = (summary.files.size - previewFiles.size).coerceAtLeast(0)
 
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag(TurnFileChangesCardTags.CARD),
-        shape = RoundedCornerShape(AppRadius.Card),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
+    OutlinedCard(
+        modifier = modifier.fillMaxWidth().testTag(TurnFileChangesCardTags.CARD),
+        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            TurnFileChangesCardHeader(summary = summary)
-            TurnFileChangesSectionDivider()
-            TurnFileChangesPreviewList(
-                previewFiles = previewFiles,
-                onClickFile = { index -> onOpenDiff(summary, index) },
-            )
-            TurnFileChangesSectionDivider()
-            TurnFileChangesCardFooter(
-                remainingCount = remainingCount,
-                onClick = { onOpenDiff(summary, 0) },
-            )
-        }
+        TurnFileChangesCardHeader(summary = summary)
+        TurnFileChangesSectionDivider()
+        TurnFileChangesPreviewList(previewFiles) { index -> onOpenDiff(summary, index) }
+        TurnFileChangesSectionDivider()
+        TurnFileChangesCardFooter(remainingCount) { onOpenDiff(summary, 0) }
     }
 }
 
@@ -141,17 +133,14 @@ private fun TurnFileChangesPreviewList(
     previewFiles: List<FileChangeEntry>,
     onClickFile: (Int) -> Unit,
 ) {
-    previewFiles.forEachIndexed { index, entry ->
-        TurnFileChangePreviewRow(
-            entry = entry,
-            onClick = { onClickFile(index) },
-            modifier = Modifier.testTag(TurnFileChangesCardTags.fileRow(index)),
-        )
-        if (index < previewFiles.lastIndex) {
-            HorizontalDivider(
-                modifier = Modifier.padding(horizontal = Dimensions.SpaceMedium),
-                thickness = Dimensions.StrokeHairline,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+    Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
+        previewFiles.forEachIndexed { index, entry ->
+            TurnFileChangePreviewRow(
+                entry = entry,
+                onClick = { onClickFile(index) },
+                index = index,
+                count = previewFiles.size,
+                modifier = Modifier.testTag(TurnFileChangesCardTags.fileRow(index)),
             )
         }
     }
@@ -163,15 +152,12 @@ private fun TurnFileChangesCardFooter(
     onClick: () -> Unit,
 ) {
     val viewChangesLabel = stringResource(UiR.string.conv_file_changes_view_action)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 44.dp)
-            .bouncyClickable(role = Role.Button, onClickLabel = viewChangesLabel, onClick = onClick)
-            .padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceCompact)
-            .testTag(TurnFileChangesCardTags.FOOTER),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
+    TextButton(
+        onClick = onClick,
+        shapes = ButtonDefaults.shapes(),
+        modifier = Modifier.fillMaxWidth().heightIn(min = Dimensions.MinimumTouchTarget)
+            .testTag(TurnFileChangesCardTags.FOOTER)
+            .semantics { onClick(viewChangesLabel, null) },
     ) {
         Text(
             text = viewChangesLabel,
@@ -205,6 +191,8 @@ private fun TurnFileChangesCardFooter(
 @Composable
 private fun TurnFileChangePreviewRow(
     entry: FileChangeEntry,
+    index: Int,
+    count: Int,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -212,28 +200,26 @@ private fun TurnFileChangePreviewRow(
     val parentPath = fileChangeSubtitlePath(entry)
     val openLabel = stringResource(UiR.string.conv_file_changes_open_file_cd, basename)
 
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .heightIn(min = 48.dp)
-            .bouncyClickable(role = Role.Button, onClickLabel = openLabel, onClick = onClick)
-            .padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceSmall),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
+    SegmentedListItem(
+        onClick = onClick,
+        shapes = ListItemDefaults.segmentedShapes(index, count),
+        modifier = modifier.fillMaxWidth().semantics {
+            role = Role.Button
+            onClick(openLabel, null)
+        },
+        leadingContent = {
+            Icon(
+                imageVector = fileChangeKindIcon(entry.kind),
+                contentDescription = null,
+                tint = fileChangeKindTint(entry.kind),
+                modifier = Modifier.size(Dimensions.SmallIcon),
+            )
+        },
+        trailingContent = {
+            FileDiffLineCounts(addedLines = entry.addedLines, removedLines = entry.removedLines)
+        },
     ) {
-        Icon(
-            imageVector = fileChangeKindIcon(entry.kind),
-            contentDescription = null,
-            tint = fileChangeKindTint(entry.kind),
-            modifier = Modifier.size(Dimensions.SmallIcon),
-        )
-        TurnFileChangeRowTitle(
-            basename = basename,
-            kind = entry.kind,
-            parentPath = parentPath,
-            modifier = Modifier.weight(1f),
-        )
-        FileDiffLineCounts(addedLines = entry.addedLines, removedLines = entry.removedLines)
+        TurnFileChangeRowTitle(basename, entry.kind, parentPath)
     }
 }
 
@@ -316,7 +302,7 @@ internal fun FileChangeKindBadge(
     val (labelRes, containerColor, contentColor) = spec
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(AppRadius.ExtraSmall),
+        shape = MaterialTheme.shapes.extraSmall,
         color = containerColor,
         contentColor = contentColor,
     ) {

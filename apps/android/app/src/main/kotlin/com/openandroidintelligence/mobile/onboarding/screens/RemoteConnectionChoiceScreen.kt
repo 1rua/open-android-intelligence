@@ -1,11 +1,8 @@
 package com.openandroidintelligence.mobile.onboarding.screens
 
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.material3.OutlinedCard
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -36,21 +33,13 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.mobile.onboarding.components.OnboardingStepHeader
-import com.openandroidintelligence.ui.design.LocalMotionPolicy
-import com.openandroidintelligence.ui.design.isReduced
-import androidx.compose.foundation.clickable
 import com.openandroidintelligence.mobile.onboarding.motion.RevealOrigin
 import com.openandroidintelligence.ui.resources.R as UiR
 
@@ -61,8 +50,7 @@ import com.openandroidintelligence.ui.resources.R as UiR
  * - A「准备登录」→ 直接触发按钮展开转场，随后进入登录；
  * - B「先看连接指引」→ 进入 Remote 登录与发现指引。
  *
- * 卡片在按下时底部有一条 2dp 强调线从 0 展开到 100%：这是「可点」的
- * 空间反馈，也把视线引向即将发生的转场起点。
+ * 每张卡片由一个官方可点击容器负责反馈和无障碍操作。
  *
  * @param onAlreadyDeployed 回传被点按钮的**几何信息**，供转场以它为起点展开。
  *   几何在这里采集而不是在转场里猜：只有按钮自己知道它在窗口里的真实位置。
@@ -99,16 +87,12 @@ fun RemoteConnectionChoiceScreen(
             Text(
                 text = stringResource(UiR.string.conn_onboarding_connection_heading),
                 style = MaterialTheme.typography.labelSmall,
-                letterSpacing = 2.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(modifier = Modifier.height(Dimensions.SpaceSmall))
             Text(
                 text = stringResource(UiR.string.conn_onboarding_deploy_choice_title),
-                fontSize = 30.sp,
-                lineHeight = 34.sp,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = (-0.9).sp,
+                style = MaterialTheme.typography.headlineLarge,
                 color = MaterialTheme.colorScheme.onSurface,
             )
             Spacer(modifier = Modifier.height(Dimensions.SpaceCompact))
@@ -159,7 +143,6 @@ fun RemoteConnectionChoiceScreen(
                     Text(
                         text = stringResource(UiR.string.conn_onboarding_deploy_choice_notice_label),
                         style = MaterialTheme.typography.labelSmall,
-                        letterSpacing = 1.4.sp,
                         color = MaterialTheme.colorScheme.tertiary,
                     )
                     Spacer(modifier = Modifier.height(Dimensions.SpaceTiny))
@@ -194,79 +177,40 @@ private fun ChoiceCard(
     onReveal: ((RevealOrigin) -> Unit)? = null,
     onClick: (() -> Unit)? = null,
 ) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val reduceMotion = LocalMotionPolicy.current.isReduced
-
-    // 采集卡片在**根窗口中的真实几何**：转场以它为圆心与起始形状。
-    // 采集时机是布局完成与滚动之后，因此长页面滚动过的位置也是准的。
     var origin by remember { mutableStateOf<RevealOrigin?>(null) }
-
-    val containerColor by animateColorAsState(
-        targetValue = if (pressed) MaterialTheme.colorScheme.surfaceContainerHighest
-        else MaterialTheme.colorScheme.surfaceContainer,
-        animationSpec = MotionSpecs.emphasized(reduceMotion),
-        label = "choice-card-bg",
-    )
-    val ruleFraction by animateColorAsState(
-        targetValue = if (pressed) MaterialTheme.colorScheme.tertiary else Color.Transparent,
-        animationSpec = MotionSpecs.emphasized(reduceMotion),
-        label = "choice-card-rule",
-    )
-
-    Box(
+    OutlinedCard(
+        onClick = {
+            if (onReveal != null) {
+                onReveal(origin ?: RevealOrigin(center = Offset.Zero, size = coordsSize()))
+            } else {
+                onClick?.invoke()
+            }
+        },
         modifier = Modifier
             .fillMaxWidth()
-            .clip(MaterialTheme.shapes.extraLarge)
-            .background(containerColor)
-            .border(
-                width = Dimensions.StrokeHairline,
-                color = MaterialTheme.colorScheme.outlineVariant,
-                shape = MaterialTheme.shapes.extraLarge,
-            )
             .onGloballyPositioned { coords ->
                 val bounds = coords.boundsInRoot()
                 origin = RevealOrigin(center = bounds.center, size = bounds.size.toIntSize())
             }
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                role = Role.Button,
-            ) {
-                val captured = origin
-                if (onReveal != null) {
-                    // 几何缺失（极端布局时序）时用卡片默认值兜底，不让点击静默失败。
-                    onReveal(captured ?: RevealOrigin(center = Offset.Zero, size = coordsSize()))
-                } else {
-                    onClick?.invoke()
-                }
-            }
-            .semantics(mergeDescendants = true) {
-                role = Role.Button
-                contentDescription = "$title。$description"
-            }
-            .testTag(testTag)
-            .padding(Dimensions.SpaceMedium),
+            .semantics { role = Role.Button }
+            .testTag(testTag),
     ) {
-        Column {
+        Column(Modifier.padding(Dimensions.SpaceMedium)) {
             Box(modifier = Modifier.fillMaxWidth()) {
                 // 右上角大号索引字母：纯排版元素，不进无障碍树。
                 Text(
                     text = index,
-                    fontSize = 34.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-1).sp,
+                    style = MaterialTheme.typography.headlineLarge,
                     color = MaterialTheme.colorScheme.outlineVariant,
                     modifier = Modifier
+                        .clearAndSetSemantics {}
                         .align(Alignment.TopEnd)
                         .offset(y = (-4).dp),
                 )
                 Column(modifier = Modifier.padding(end = Dimensions.SpaceXLarge)) {
                     Text(
                         text = title,
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = (-0.4).sp,
+                        style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Spacer(modifier = Modifier.height(Dimensions.SpaceSmall))
@@ -282,7 +226,6 @@ private fun ChoiceCard(
                 Text(
                     text = trailing,
                     style = MaterialTheme.typography.labelSmall,
-                    letterSpacing = 1.4.sp,
                     color = if (accent) MaterialTheme.colorScheme.tertiary
                     else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -295,52 +238,11 @@ private fun ChoiceCard(
                 )
             }
         }
-
-        // 按下的强调线：从底部铺开，纯装饰但传达了「即将发生」的方向。
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .fillMaxWidth()
-                .height(2.dp)
-                .background(ruleFraction),
-        )
     }
 }
 
 /** 卡片几何缺失时的兜底尺寸（不影响正确性，只避免转场起点落在 0 尺寸）。 */
 private fun coordsSize() = IntSize(width = 320, height = 120)
-
-/**
- * 四段式步骤刻度：引导流程里各页共用同一套进度语言。
- *
- * @param activeIndex 从 1 开始的当前页；之前的段落为「已完成」。
- */
-@Composable
-internal fun StepRail(activeIndex: Int) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = Dimensions.ScreenHorizontal)
-            .padding(bottom = Dimensions.SpaceCompact),
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
-    ) {
-        repeat(4) { offset ->
-            val index = offset + 1
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(2.dp)
-                    .background(
-                        when {
-                            index == activeIndex -> MaterialTheme.colorScheme.tertiary
-                            index < activeIndex -> MaterialTheme.colorScheme.onSurfaceVariant
-                            else -> MaterialTheme.colorScheme.outlineVariant
-                        },
-                    ),
-            )
-        }
-    }
-}
 
 /** [androidx.compose.ui.geometry.Size] → [IntSize]：RevealOrigin 需要整数尺寸。 */
 private fun androidx.compose.ui.geometry.Size.toIntSize(): IntSize =

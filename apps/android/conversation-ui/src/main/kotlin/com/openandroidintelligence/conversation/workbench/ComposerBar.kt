@@ -3,7 +3,6 @@ package com.openandroidintelligence.conversation.workbench
 import android.net.Uri
 import android.os.Bundle
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -14,50 +13,32 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.HelpOutline
-import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
-import androidx.compose.material.icons.filled.Cancel
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.HourglassTop
-import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.filled.Send
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
+import com.openandroidintelligence.conversation.composer.AttachmentDraftCard
+import com.openandroidintelligence.conversation.composer.BusyDeliveryChoice
 import com.openandroidintelligence.conversation.composer.ComposerModelSelectorState
 import com.openandroidintelligence.conversation.composer.UnifiedComposer
 import com.openandroidintelligence.conversation.composer.UnifiedComposerAppearance
@@ -71,7 +52,6 @@ import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.PendingDelivery
 import com.openandroidintelligence.conversation.ports.PendingDeliveryState
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
@@ -80,12 +60,12 @@ import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
 import com.openandroidintelligence.ui.resources.R as UiR
 
-/** Keep the IME's URI permission token alive until the host has staged the selected images. */
+/** 输入法授予的 URI 读取权限须保留到宿主完成图片暂存。 */
 data class PastedImageContent(val uris: List<Uri>, val permissionOwner: Bundle? = null)
 
 /**
  * 主聊天与悬浮气泡窗口的底部输入栏薄封装，直接委托给 [UnifiedComposer]：
- * 1. 单行紧凑态与展开多行一体态共享统一 `20.dp` 容器；
+ * 1. 单行紧凑态与展开多行一体态共享统一的主题容器；
  * 2. 展开态工具栏内置 `+` 附件入口、按后端能力动态展示的模型/思考强度胶囊与右侧单一动态主按钮；
  * 3. 挂载主 App 专属的待发队列条、附件草稿条、排队/引导切换条、生成状态行与 [ComposerAttachmentSheet]。
  */
@@ -119,9 +99,9 @@ fun ComposerBar(
     onCancelRecording: () -> Unit = {},
     onFinishRecording: () -> Unit = {},
     onPasteImages: ((PastedImageContent) -> Unit)? = null,
-    /** Controller and conversation identity; a change discards selection, IME composition and undo. */
+    /** 切换控制器或会话时清空选区、输入法组合状态与撤销历史。 */
     editorKey: Any? = null,
-    /** Submission callbacks: selecting a mode does not invoke either one. */
+    /** 提交时执行所选方式的回调，选择时不发送。 */
     onQueue: () -> Unit = onSend,
     onSteer: () -> Unit = onSend,
     pendingDeliveries: List<PendingDelivery> = emptyList(),
@@ -363,200 +343,7 @@ fun AttachmentDraftChip(
     modifier: Modifier = Modifier,
     removeEnabled: Boolean = true,
 ) {
-    val reduced = LocalMotionPolicy.current.isReduced
-    val style = rememberAttachmentChipStyle(draft.state)
-    Surface(
-        shape = RoundedCornerShape(AppRadius.Card),
-        color = style.container,
-        contentColor = style.content,
-        modifier = modifier.animateContentSize(MotionSpecs.morph(reduced)),
-    ) {
-        AttachmentDraftChipRow(draft, style, onRemove, onRetry, removeEnabled)
-    }
-}
-
-private data class AttachmentChipStyle(
-    val container: androidx.compose.ui.graphics.Color,
-    val content: androidx.compose.ui.graphics.Color,
-    val stateTint: androidx.compose.ui.graphics.Color,
-    val working: Boolean,
-    val canRetry: Boolean,
-    val unknown: Boolean,
-)
-
-@Composable
-private fun rememberAttachmentChipStyle(state: AttachmentState): AttachmentChipStyle {
-    val failed = state == AttachmentState.RETRYABLE_FAILURE || state == AttachmentState.TERMINAL_FAILURE
-    val unknown = state == AttachmentState.OUTCOME_UNKNOWN
-    val working = isAttachmentStateWorking(state)
-    val (container, content, stateTint) = attachmentChipColors(state, failed, unknown)
-    return AttachmentChipStyle(
-        container = container,
-        content = content,
-        stateTint = stateTint,
-        working = working,
-        canRetry = state == AttachmentState.RETRYABLE_FAILURE || unknown,
-        unknown = unknown,
-    )
-}
-
-private fun isAttachmentStateWorking(state: AttachmentState): Boolean =
-    state == AttachmentState.LOCAL_PREPARING ||
-        state == AttachmentState.CREATE_PENDING ||
-        state == AttachmentState.UPLOADING ||
-        state == AttachmentState.VERIFYING
-
-@Composable
-private fun attachmentChipColors(
-    state: AttachmentState,
-    failed: Boolean,
-    unknown: Boolean,
-): Triple<androidx.compose.ui.graphics.Color, androidx.compose.ui.graphics.Color, androidx.compose.ui.graphics.Color> {
-    val stateColors = LocalAppStateColors.current
-    val container = when {
-        failed -> MaterialTheme.colorScheme.errorContainer
-        unknown -> stateColors.warningContainer
-        else -> MaterialTheme.colorScheme.surfaceContainerHigh
-    }
-    val content = when {
-        failed -> MaterialTheme.colorScheme.onErrorContainer
-        unknown -> stateColors.onWarningContainer
-        else -> MaterialTheme.colorScheme.onSurface
-    }
-    return Triple(container, content, attachmentChipStateTint(state, failed, unknown))
-}
-
-@Composable
-private fun attachmentChipStateTint(
-    state: AttachmentState,
-    failed: Boolean,
-    unknown: Boolean,
-): androidx.compose.ui.graphics.Color {
-    val stateColors = LocalAppStateColors.current
-    return when {
-        failed -> MaterialTheme.colorScheme.error
-        unknown -> stateColors.warning
-        state == AttachmentState.VERIFIED -> stateColors.success
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-}
-
-@Composable
-private fun AttachmentDraftChipRow(
-    draft: AttachmentDraft,
-    style: AttachmentChipStyle,
-    onRemove: () -> Unit,
-    onRetry: () -> Unit,
-    removeEnabled: Boolean,
-) {
-    Row(
-        modifier = Modifier.padding(
-            start = Dimensions.SpaceCompact,
-            end = Dimensions.SpaceTiny,
-            top = Dimensions.SpaceTiny,
-            bottom = Dimensions.SpaceTiny,
-        ),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-    ) {
-        Icon(
-            imageVector = if (draft.mediaType.startsWith("image/")) Icons.Default.Image else Icons.AutoMirrored.Filled.InsertDriveFile,
-            contentDescription = null,
-            tint = style.stateTint,
-            modifier = Modifier.size(Dimensions.SmallIcon),
-        )
-        AttachmentDraftChipLabels(draft, style.content)
-        AttachmentDraftChipStatus(draft.state, style)
-        AttachmentDraftChipActions(style, removeEnabled, onRetry, onRemove)
-    }
-}
-
-@Composable
-private fun AttachmentDraftChipLabels(draft: AttachmentDraft, content: androidx.compose.ui.graphics.Color) {
-    Column(modifier = Modifier.widthIn(max = AttachmentNameWidth)) {
-        Text(
-            text = draft.filename,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            text = attachmentProgressLabel(draft),
-            style = MaterialTheme.typography.labelSmall,
-            color = content.copy(alpha = 0.8f),
-        )
-        draft.errorMessage?.let { code ->
-            Text(
-                text = attachmentErrorLabel(code),
-                style = MaterialTheme.typography.labelSmall,
-                color = content.copy(alpha = 0.9f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-@Composable
-private fun AttachmentDraftChipStatus(state: AttachmentState, style: AttachmentChipStyle) {
-    if (style.working) {
-        CircularProgressIndicator(
-            modifier = Modifier.size(AttachmentProgressSize),
-            strokeWidth = 2.dp,
-            color = style.stateTint,
-        )
-    } else {
-        Icon(
-            imageVector = attachmentStatusIcon(state),
-            contentDescription = null,
-            tint = style.stateTint,
-            modifier = Modifier.size(Dimensions.SmallIcon),
-        )
-    }
-}
-
-@Composable
-private fun AttachmentDraftChipActions(
-    style: AttachmentChipStyle,
-    removeEnabled: Boolean,
-    onRetry: () -> Unit,
-    onRemove: () -> Unit,
-) {
-    if (style.canRetry) {
-        IconButton(onClick = onRetry) {
-            Icon(
-                imageVector = Icons.Default.Refresh,
-                contentDescription = stringResource(
-                    if (style.unknown) UiR.string.conv_composer_cd_verify_upload else UiR.string.conv_composer_cd_retry_upload,
-                ),
-                tint = style.stateTint,
-                modifier = Modifier.size(Dimensions.SmallIcon),
-            )
-        }
-    }
-    IconButton(onClick = onRemove, enabled = removeEnabled) {
-        Icon(
-            imageVector = Icons.Default.Close,
-            contentDescription = stringResource(UiR.string.conv_composer_cd_remove_attachment),
-            tint = style.content.copy(alpha = if (removeEnabled) 0.8f else 0.38f),
-            modifier = Modifier.size(Dimensions.SmallIcon),
-        )
-    }
-}
-
-private fun attachmentStatusIcon(state: AttachmentState): ImageVector = when (state) {
-    AttachmentState.VERIFIED -> Icons.Default.CheckCircle
-    AttachmentState.RETRYABLE_FAILURE,
-    AttachmentState.TERMINAL_FAILURE,
-    -> Icons.Default.ErrorOutline
-    AttachmentState.OUTCOME_UNKNOWN -> Icons.AutoMirrored.Filled.HelpOutline
-    AttachmentState.CANCELLED -> Icons.Default.Cancel
-    AttachmentState.LOCAL_PREPARING,
-    AttachmentState.CREATE_PENDING,
-    AttachmentState.UPLOADING,
-    AttachmentState.VERIFYING,
-    -> Icons.Default.Schedule
+    AttachmentDraftCard(draft, onRemove, onRetry, modifier, removeEnabled)
 }
 
 fun attachmentStateLabel(state: AttachmentState): String = when (state) {
@@ -569,24 +356,6 @@ fun attachmentStateLabel(state: AttachmentState): String = when (state) {
     AttachmentState.TERMINAL_FAILURE -> "无法上传，请移除后重新选择"
     AttachmentState.OUTCOME_UNKNOWN -> "上传结果未确认，请核实"
     AttachmentState.CANCELLED -> "已取消上传"
-}
-
-private fun attachmentProgressLabel(draft: AttachmentDraft): String {
-    val totalBytes = draft.totalBytes
-    return when {
-        draft.state == AttachmentState.LOCAL_PREPARING && draft.transferredBytes > 0L ->
-            "正在准备文件 · 已读 ${formatAttachmentSize(draft.transferredBytes)}"
-        draft.state == AttachmentState.UPLOADING && totalBytes != null ->
-            "正在上传 · ${formatAttachmentSize(draft.transferredBytes)} / ${formatAttachmentSize(totalBytes)}"
-        else -> attachmentStateLabel(draft.state)
-    }
-}
-
-private fun attachmentErrorLabel(code: String): String = when {
-    code.contains("ATTACHMENT_STORAGE_UNAVAILABLE") -> "本机存储空间不足或暂存不可用"
-    code.contains("ATTACHMENT_READ_FAILED") -> "无法读取所选文件"
-    code.contains("ATTACHMENT_DIGEST_MISMATCH") || code.contains("DIGEST_MISMATCH") -> "附件完整性校验失败"
-    else -> "错误代码：${code.take(80)}"
 }
 
 fun generationLabel(state: GenerationState): String? = when (state) {
@@ -603,59 +372,6 @@ fun formatAttachmentSize(bytes: Long): String = when {
     bytes < 1024 -> "$bytes B"
     bytes < 1024 * 1024 -> "${bytes / 1024} KB"
     else -> java.lang.String.format(java.util.Locale.getDefault(), "%.1f MB", bytes.toDouble() / (1024 * 1024))
-}
-
-@Composable
-private fun BusyDeliveryChoice(
-    selectedMode: MessageDeliveryMode,
-    onSelect: (MessageDeliveryMode) -> Unit,
-) {
-    val queueCd = stringResource(UiR.string.conv_composer_queue_cd)
-    val steerCd = stringResource(UiR.string.conv_composer_steer_cd)
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceTiny),
-        verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().selectableGroup(),
-            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            FilterChip(
-                selected = selectedMode == MessageDeliveryMode.QUEUE,
-                onClick = { onSelect(MessageDeliveryMode.QUEUE) },
-                modifier = Modifier.weight(1f).semantics { contentDescription = queueCd },
-                label = { Text(stringResource(UiR.string.conv_composer_queue_label)) },
-                leadingIcon = {
-                    Icon(
-                        if (selectedMode == MessageDeliveryMode.QUEUE) Icons.Default.Check else Icons.Default.Schedule,
-                        contentDescription = null,
-                        modifier = Modifier.size(Dimensions.SmallIcon),
-                    )
-                },
-            )
-            FilterChip(
-                selected = selectedMode == MessageDeliveryMode.STEER,
-                onClick = { onSelect(MessageDeliveryMode.STEER) },
-                modifier = Modifier.weight(1f).semantics { contentDescription = steerCd },
-                label = { Text(stringResource(UiR.string.conv_composer_steer_label)) },
-                leadingIcon = {
-                    Icon(
-                        if (selectedMode == MessageDeliveryMode.STEER) Icons.Default.Check else Icons.Default.Send,
-                        contentDescription = null,
-                        modifier = Modifier.size(Dimensions.SmallIcon),
-                    )
-                },
-            )
-        }
-        Text(
-            text = stringResource(UiR.string.conv_composer_mode_hint),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
 }
 
 @Composable
@@ -680,7 +396,7 @@ fun PendingDeliveryStrip(
 @Composable
 private fun PendingDeliveryItemRow(delivery: PendingDelivery, onRetry: () -> Unit) {
     Surface(
-        shape = RoundedCornerShape(AppRadius.Small),
+        shape = MaterialTheme.shapes.small,
         color = MaterialTheme.colorScheme.secondaryContainer,
         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
         modifier = Modifier.fillMaxWidth(),
@@ -729,9 +445,3 @@ private fun pendingDeliveryStateLabel(delivery: PendingDelivery): String = when 
     }
     PendingDeliveryState.OUTCOME_UNKNOWN -> stringResource(UiR.string.conv_composer_delivery_unknown)
 }
-
-/** 附件卡片文件名区域的最大宽度，避免长文件名把操作按钮挤出屏幕。 */
-private val AttachmentNameWidth = 150.dp
-
-/** 附件卡片上传中的不定进度直径。 */
-private val AttachmentProgressSize = 14.dp

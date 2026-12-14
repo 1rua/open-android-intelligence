@@ -222,6 +222,7 @@ private fun FileDiffOverlayScrim(
             .background(MaterialTheme.colorScheme.scrim.copy(alpha = OverlayScrimAlpha))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
+                // 整屏遮罩只用于关闭文件差异层，避免在背景上绘制全屏按钮波纹。
                 indication = null,
                 onClickLabel = dismissLabel,
                 onClick = onDismiss,

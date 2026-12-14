@@ -122,7 +122,7 @@ class ThreadDrawerSwitcherTest {
             },
         )
 
-        compose.onNodeWithTag("drawer-host-switcher").assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithTag("drawer-host-switcher").assertHeightIsAtLeast(48.dp).assertIsDisplayed().assertIsEnabled()
         compose.onNodeWithTag("drawer-host-chevron", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithText("djbd-cachyos").assertIsDisplayed()
         compose.onNodeWithText("dsh.r2049.cn").assertDoesNotExist()

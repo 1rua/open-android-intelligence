@@ -5,6 +5,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -12,6 +16,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Rule
@@ -25,6 +30,28 @@ import org.robolectric.annotation.Config
 class ScreenControlConfirmationDialogTest {
     @get:Rule val compose = createComposeRule()
     private val capability = "org.openandroidintelligence.sms.query@1.0.0"
+
+    @Test
+    @Config(qualifiers = "w640dp-h320dp-mdpi")
+    fun shortWindowKeepsTheRequestAndAllDecisionsReachable() {
+        var denials = 0
+        compose.setContent {
+            MaterialTheme {
+                ScreenControlConfirmationDialog(
+                    "short", "plugin", capability, "{}", "测试 Agent", "核对短窗口操作", "query",
+                    System.currentTimeMillis() + 300_000, onApprove = { error("浏览时不得授权") }, onDeny = { denials++ },
+                )
+            }
+        }
+        compose.onNodeWithTag("device-confirmation-agent").performScrollTo().assertIsDisplayed()
+        for (duration in listOf(0, 5, 30, 60)) {
+            compose.onNodeWithTag("device-confirmation-allow:$duration")
+                .performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        }
+        compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.PaneTitle)).assertExists()
+        compose.onNodeWithTag("screen-confirmation-deny").assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
+        assertEquals(1, denials)
+    }
 
     @Test fun everyDurationIsPassedUnchangedAndDenialIsASeparateChoice() {
         val approvals = mutableListOf<Int>()

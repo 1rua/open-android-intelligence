@@ -419,11 +419,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
         with:
           cache-read-only: true
-      - name: 禁止增加存量清单
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python3 tools/ci/android_ui_checks.py baseline "$BASE_SHA"
+      - name: 检查源码与 Compose Lint 的豁免清单均为空
+        run: python3 tools/ci/android_ui_checks.py baseline
       - name: 核对全部 Compose 模块的交互规则
         working-directory: apps/android
         run: |
@@ -431,14 +428,23 @@ jobs:
             :assistant-holder:lintDebug :app:lintFullDebug :app:lintPlayDebug --continue
       - name: 验证控件和页面只使用允许的样式
         run: |
-          ./apps/android/gradlew -p apps/android :app:testFullDebugUnitTest --tests '*MaterialTokenGuardTest' --rerun
+          ./apps/android/gradlew -p apps/android :app:testFullDebugUnitTest --tests=MaterialTokenGuardTest --rerun
           python3 tools/ci/android_ui_checks.py report apps/android/app/build/test-results/testFullDebugUnitTest \
             com.openandroidintelligence.mobile.MaterialTokenGuardTest
       - name: 验证静息和按下画面
         run: |
-          ./apps/android/gradlew -p apps/android :conversation-ui:testDebugUnitTest --tests '*ConversationScreenshotTest' --rerun
+          ./apps/android/gradlew -p apps/android :conversation-ui:testDebugUnitTest --tests=ConversationScreenshotTest --rerun
           python3 tools/ci/android_ui_checks.py report apps/android/conversation-ui/build/test-results/testDebugUnitTest \
             com.openandroidintelligence.conversation.visual.ConversationScreenshotTest
+          ./apps/android/gradlew -p apps/android :plugin-ui:testDebugUnitTest --tests=PluginScreenshotTest --rerun
+          python3 tools/ci/android_ui_checks.py report apps/android/plugin-ui/build/test-results/testDebugUnitTest \
+            com.openandroidintelligence.plugin.ui.PluginScreenshotTest
+          ./apps/android/gradlew -p apps/android :assistant-holder:testDebugUnitTest --tests=AssistantScreenshotTest --rerun
+          python3 tools/ci/android_ui_checks.py report apps/android/assistant-holder/build/test-results/testDebugUnitTest \
+            com.openandroidintelligence.assistant.AssistantScreenshotTest
+          ./apps/android/gradlew -p apps/android :app:testFullDebugUnitTest --tests=AppScreenshotTest --rerun
+          python3 tools/ci/android_ui_checks.py report apps/android/app/build/test-results/testFullDebugUnitTest \
+            com.openandroidintelligence.mobile.AppScreenshotTest
       - name: 留存失败报告
         if: failure()
         uses: actions/upload-artifact@v7
@@ -447,8 +453,8 @@ jobs:
           path: |
             apps/android/*/build/reports/lint-results-*.xml
             apps/android/*/build/test-results/*/TEST-*.xml
-            apps/android/conversation-ui/build/test-results/roborazzi/results/*.json
-            apps/android/conversation-ui/build/outputs/roborazzi/
+            apps/android/*/build/test-results/roborazzi/results/*.json
+            apps/android/*/build/outputs/roborazzi/
           retention-days: 5
 
   android-accessibility:

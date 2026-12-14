@@ -7,9 +7,9 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -28,7 +28,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.Tab
+import androidx.compose.material3.OutlinedButton
+import com.openandroidintelligence.design.components.PrimaryAction
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -46,20 +50,12 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.ui.resources.R as UiR
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.animation.core.tween
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.mobile.onboarding.components.OnboardingStepHeader
@@ -108,23 +104,7 @@ fun RemoteGuideScreen(
             onBack = onBack,
         )
 
-        // ===== Gateway 切换 Tab =====
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = Dimensions.ScreenHorizontal)
-                .padding(top = Dimensions.SpaceSmall, bottom = Dimensions.SpaceCompact),
-            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-        ) {
-            RemoteTutorials.all(androidx.compose.ui.platform.LocalContext.current).forEach { item ->
-                GatewayTab(
-                    tutorial = item,
-                    selected = item.id == tutorial.id,
-                    onClick = { onSelectGateway(item.id) },
-                )
-            }
-        }
+        GatewayTabs(tutorial, onSelectGateway)
 
         Column(
             modifier = Modifier
@@ -138,19 +118,13 @@ fun RemoteGuideScreen(
             AnimatedContent(
                 targetState = tutorial,
                 transitionSpec = {
-                    // 切换教程是「同一页内的内容替换」，只做轻微的淡入上浮：
-                    // 用横向滑移会让人误以为换了一整个页面。
-                    val fadeSpec = if (reduceMotion) {
-                        MotionSpecs.fade<Float>(reduceMotion)
-                    } else {
-                        tween<Float>(durationMillis = 220, easing = MotionSpecs.EmphasizedDecelerateEasing)
+                    val fade = MotionSpecs.effectsDefault<Float>(reduceMotion)
+                    val enter = if (reduceMotion) fadeIn(fade) else {
+                        fadeIn(fade) + slideInVertically(MotionSpecs.spatialDefault(false)) { it / 42 }
                     }
-                    val slideSpec = if (reduceMotion) {
-                        MotionSpecs.fade<IntOffset>(reduceMotion)
-                    } else {
-                        tween<IntOffset>(durationMillis = 220, easing = MotionSpecs.EmphasizedDecelerateEasing)
-                    }
-                    (fadeIn(fadeSpec) + slideInVertically(slideSpec) { it / 42 }) togetherWith fadeOut(fadeSpec)
+                    (enter togetherWith fadeOut(fade)).using(
+                        androidx.compose.animation.SizeTransform { _, _ -> MotionSpecs.morph(reduceMotion) },
+                    )
                 },
                 label = "gateway-tutorial",
             ) { active ->
@@ -161,99 +135,70 @@ fun RemoteGuideScreen(
             }
         }
 
-        // ===== 主操作：了解完毕进入登录 =====
-        var doneOrigin by remember { mutableStateOf<RevealOrigin?>(null) }
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(
-                    horizontal = Dimensions.ScreenHorizontal,
-                    vertical = Dimensions.SpaceMedium,
-                ),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Button(
-                onClick = {
-                    val captured = doneOrigin
-                    onDone(captured ?: RevealOrigin(
-                        center = androidx.compose.ui.geometry.Offset.Zero,
-                        size = IntSize(320, 52),
-                    ))
-                },
-                shape = MaterialTheme.shapes.medium,
-                modifier = Modifier
-                    .widthIn(max = Dimensions.FormWidth)
-                    .fillMaxWidth()
-                    .heightIn(min = Dimensions.MinimumTouchTarget + Dimensions.SpaceSmall)
-                    .onGloballyPositioned { coords ->
-                        val bounds = coords.boundsInRoot()
-                        doneOrigin = RevealOrigin(center = bounds.center, size = bounds.size.toIntSize())
-                    }
-                    .testTag("onboarding-guide-done"),
-            ) {
-                Text(text = stringResource(UiR.string.conn_onboarding_guide_btn_deployed), style = MaterialTheme.typography.labelLarge)
-                Spacer(modifier = Modifier.width(Dimensions.SpaceSmall))
-                Text(text = "→", style = MaterialTheme.typography.labelLarge)
-            }
-            Spacer(modifier = Modifier.height(Dimensions.SpaceTiny))
-            Text(
-                text = stringResource(UiR.string.conn_onboarding_guide_hint_incomplete),
-                style = MaterialTheme.typography.labelSmall,
-                letterSpacing = 0.6.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+        GuideCompletion(onDone)
     }
 }
 
-/** 一个 Gateway 的 Tab：选中态实底 + 强调色小圆点。 */
 @Composable
-private fun GatewayTab(
-    tutorial: RemoteTutorial,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    val container = if (selected) MaterialTheme.colorScheme.onSurface
-    else Color.Transparent
-    val content = if (selected) MaterialTheme.colorScheme.surface
-    else MaterialTheme.colorScheme.onSurfaceVariant
-    val borderColor = if (selected) MaterialTheme.colorScheme.onSurface
-    else MaterialTheme.colorScheme.outlineVariant
-    val tutorialDesc = stringResource(UiR.string.conn_onboarding_guide_title_format, tutorial.shortName)
-
-    Row(
+private fun GuideCompletion(onDone: (RevealOrigin) -> Unit) {
+    var doneOrigin by remember { mutableStateOf<RevealOrigin?>(null) }
+    Column(
         modifier = Modifier
-            .heightIn(min = Dimensions.MinimumTouchTarget)
-            .clip(MaterialTheme.shapes.extraLarge)
-            .background(container)
-            .border(Dimensions.StrokeHairline, borderColor, MaterialTheme.shapes.extraLarge)
-            .clickable(role = Role.Tab, onClick = onClick)
-            .semantics {
-                role = Role.Tab
-                this.selected = selected
-                contentDescription = tutorialDesc
-            }
-            .padding(horizontal = Dimensions.SpaceMedium)
-            .testTag("gateway-tab-${tutorial.id}"),
-        verticalAlignment = Alignment.CenterVertically,
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(
+                horizontal = Dimensions.ScreenHorizontal,
+                vertical = Dimensions.SpaceMedium,
+            ),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Box(
+        PrimaryAction(
+            onClick = {
+                val captured = doneOrigin
+                onDone(captured ?: RevealOrigin(
+                    center = androidx.compose.ui.geometry.Offset.Zero,
+                    size = IntSize(320, 52),
+                ))
+            },
             modifier = Modifier
-                .size(5.dp)
-                .clip(CircleShape)
-                .background(
-                    if (selected) MaterialTheme.colorScheme.tertiary
-                    else MaterialTheme.colorScheme.outlineVariant,
-                ),
-        )
-        Spacer(modifier = Modifier.width(Dimensions.SpaceSmall))
+                .widthIn(max = Dimensions.FormWidth)
+                .fillMaxWidth()
+                .heightIn(min = Dimensions.MinimumTouchTarget + Dimensions.SpaceSmall)
+                .onGloballyPositioned { coords ->
+                    val bounds = coords.boundsInRoot()
+                    doneOrigin = RevealOrigin(center = bounds.center, size = bounds.size.toIntSize())
+                }
+                .testTag("onboarding-guide-done"),
+        ) {
+            Text(text = stringResource(UiR.string.conn_onboarding_guide_btn_deployed), style = MaterialTheme.typography.labelLarge)
+            Spacer(modifier = Modifier.width(Dimensions.SpaceSmall))
+            Text(text = "→", style = MaterialTheme.typography.labelLarge)
+        }
+        Spacer(modifier = Modifier.height(Dimensions.SpaceTiny))
         Text(
-            text = tutorial.shortName,
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = content,
+            text = stringResource(UiR.string.conn_onboarding_guide_hint_incomplete),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+    }
+}
+
+/** 使用教程本身的稳定标识，旧偏好可回到当前受支持的入口。 */
+@Composable
+private fun GatewayTabs(current: RemoteTutorial, onSelectGateway: (String) -> Unit) {
+    val tutorials = RemoteTutorials.all(androidx.compose.ui.platform.LocalContext.current)
+    val selected = tutorials.indexOfFirst { it.id == current.id }
+    PrimaryTabRow(selectedTabIndex = selected) {
+        tutorials.forEach { tutorial ->
+            val description = stringResource(UiR.string.conn_onboarding_guide_title_format, tutorial.shortName)
+            Tab(
+                selected = tutorial.id == current.id,
+                onClick = { onSelectGateway(tutorial.id) },
+                text = { Text(tutorial.shortName) },
+                modifier = Modifier.testTag("gateway-tab-${tutorial.id}")
+                    .semantics { contentDescription = description },
+            )
+        }
     }
 }
 
@@ -271,10 +216,7 @@ private fun TutorialBody(
     ) {
         Text(
             text = tutorial.displayName,
-            fontSize = 26.sp,
-            lineHeight = 30.sp,
-            fontWeight = FontWeight.ExtraBold,
-            letterSpacing = (-0.7).sp,
+            style = MaterialTheme.typography.headlineSmall,
             color = MaterialTheme.colorScheme.onSurface,
         )
         Spacer(modifier = Modifier.height(Dimensions.SpaceSmall))
@@ -307,7 +249,6 @@ private fun TutorialBody(
                     Text(
                         text = chip.uppercase(),
                         style = MaterialTheme.typography.labelSmall,
-                        letterSpacing = 0.9.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -326,19 +267,10 @@ private fun TutorialBody(
         // ===== 官方仓库入口 =====
         Spacer(modifier = Modifier.height(Dimensions.SpaceSmall))
         val openRepoDesc = stringResource(UiR.string.conn_onboarding_guide_open_repo_format, tutorial.repoUrl)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(MaterialTheme.shapes.small)
-                .border(
-                    Dimensions.StrokeHairline,
-                    MaterialTheme.colorScheme.outlineVariant,
-                    MaterialTheme.shapes.small,
-                )
-                .clickable(role = Role.Button, onClick = onOpenRepository)
-                .semantics { contentDescription = openRepoDesc }
-                .padding(Dimensions.SpaceCompact),
-            verticalAlignment = Alignment.CenterVertically,
+        OutlinedButton(
+            onClick = onOpenRepository,
+            shapes = ButtonDefaults.shapes(),
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = openRepoDesc },
         ) {
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.OpenInNew,
@@ -387,7 +319,7 @@ private fun TutorialStepRow(
         ) {
             Box(
                 modifier = Modifier
-                    .size(23.dp)
+                    .defaultMinSize(minWidth = Dimensions.Icon, minHeight = Dimensions.Icon)
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.surface)
                     .border(
@@ -400,7 +332,6 @@ private fun TutorialStepRow(
                 Text(
                     text = index.toString().padStart(2, '0'),
                     style = MaterialTheme.typography.labelSmall,
-                    fontSize = 9.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
@@ -454,7 +385,6 @@ private fun TutorialStepRow(
                         Text(
                             text = stringResource(UiR.string.conn_onboarding_guide_verified_preview),
                             style = MaterialTheme.typography.labelSmall,
-                            letterSpacing = 1.2.sp,
                             color = stateColors.success,
                         )
                         Spacer(modifier = Modifier.height(Dimensions.SpaceTiny))

@@ -23,7 +23,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
-import com.openandroidintelligence.conversation.components.bouncyClickable
 import com.openandroidintelligence.conversation.components.noticeText
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.state.Loadable
@@ -572,7 +571,7 @@ private fun ConversationBrowserRow(
     val entranceModifier = rememberDrawerRowEntranceModifier(entranceIndex, entranceVisible, DrawerRowEnterRise)
     val details = buildConversationRowDetails(busy, thread.archived, folder, relativeTime)
     ListItem(
-        headlineContent = { ConversationBrowserRowHeadline(resolveDisplayConversationTitle(thread.title), selected) },
+        onClick = onOpen, content = { ConversationBrowserRowHeadline(resolveDisplayConversationTitle(thread.title), selected) },
         supportingContent = details.takeIf { it.isNotEmpty() }?.let { { ConversationBrowserRowSupporting(it) } },
         leadingContent = if (canManage) { { ConversationBrowserRowDragIcon() } } else null,
         trailingContent = {
@@ -585,7 +584,7 @@ private fun ConversationBrowserRow(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(AppRadius.Card))
-            .bouncyClickable(onClickLabel = "打开会话", onClick = onOpen)
+            .semantics { role = Role.Button; this.selected = selected; onClick(label = "打开会话", action = null) }
             .then(entranceModifier),
     )
 }

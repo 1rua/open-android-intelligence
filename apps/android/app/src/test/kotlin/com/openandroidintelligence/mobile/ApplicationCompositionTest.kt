@@ -3,7 +3,9 @@ package com.openandroidintelligence.mobile
 import android.app.Application
 import android.content.Context
 import android.webkit.WebView
+import androidx.compose.ui.graphics.toArgb
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.conversation.theme.ThemePalette
 import com.openandroidintelligence.kernel.DeveloperTrustMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
@@ -30,6 +32,27 @@ class ApplicationCompositionTest {
     private val app: OpenAndroidIntelligenceApplication
         get() = ApplicationProvider.getApplicationContext()
     private val context: Context get() = ApplicationProvider.getApplicationContext()
+
+    @Test
+    fun nativeOverlayReflectsTheSavedPaletteNightModeAndMotionPreference() {
+        val preferences = app.appearancePreferences
+        val initial = preferences.settings.value
+        try {
+            preferences.selectPalette(ThemePalette.VIOLET)
+            preferences.setTheme(ThemePreference.DARK)
+            preferences.setReduceMotion(true)
+            val colors = app.phoneControlOverlayColors(context)
+            val expected = ThemePalette.VIOLET.darkScheme()
+            assertEquals(expected.primary.toArgb(), colors.primary)
+            assertEquals(expected.error.toArgb(), colors.error)
+            assertEquals(expected.onError.toArgb(), colors.onError)
+            assertTrue(app.prefersReducedOverlayMotion())
+            preferences.setReduceMotion(false)
+            assertEquals(false, app.prefersReducedOverlayMotion())
+        } finally {
+            preferences.applySettings(initial)
+        }
+    }
 
     @Test
     fun enablingTrustModePersistsItThroughTheWiredBackend() {

@@ -1,7 +1,5 @@
 package com.openandroidintelligence.conversation.workbench
 
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.view.View
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
@@ -9,9 +7,6 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.hasTestTag
@@ -23,7 +18,6 @@ import com.openandroidintelligence.conversation.model.StreamPresentationOrigin.L
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin.SNAPSHOT
 import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.state.TimelineEntry
-import kotlin.math.ceil
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -149,24 +143,9 @@ class StreamingReviewPresentationComposeTest {
         if (matches.isEmpty()) return 0
         assertEquals("同一回复气泡必须具有唯一布局节点", 1, matches.size)
         val bounds = matches.single().boundsInRoot
-        val image = compose.runOnIdle {
-            val bitmap = Bitmap.createBitmap(ceil(bounds.width).toInt(), ceil(bounds.height).toInt(), Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bitmap)
-            canvas.translate(-bounds.left, -bounds.top)
-            contentView.draw(canvas)
-            bitmap.asImageBitmap()
-        }.toPixelMap()
-        var count = 0
-        for (y in 0 until image.height) for (x in 0 until image.width) {
-            val color = image[x, y]
-            if (color.red > 0.6f && color.blue > 0.6f && color.green < 0.6f && color.red - color.green > 0.3f &&
-                color.blue - color.green > 0.3f && color.alpha > 0.9f) count++
-        }
-        return count
+        return compose.countCursorPixels(contentView, bounds, assistantBubble = bounds)
     }
 
     private fun reply(text: String, key: String = "reply") = TimelineEntry(key, "assistant", text, false, 1, false, null,
         isStreaming = true, generationId = "gen-$key", presentation = StreamPresentationMetadata(LIVE, 1))
-
-    private companion object { val CursorColor = Color(0xFFFF00FF) }
 }

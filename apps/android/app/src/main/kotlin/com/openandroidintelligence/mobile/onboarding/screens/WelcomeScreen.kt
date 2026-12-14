@@ -28,10 +28,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import com.openandroidintelligence.ui.resources.R as UiR
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.mobile.onboarding.components.OrbitalDiagram
 import com.openandroidintelligence.mobile.onboarding.components.TelemetryRow
@@ -41,9 +39,8 @@ import com.openandroidintelligence.mobile.onboarding.components.halftone
  * 欢迎与应用介绍页。
  *
  * 视觉语言是「复古未来主义航天工程平面设计」：
- * 上方一张工程制图式的轨道示意图（手机 ↔ Gateway 直连），中间超粗几何字标，
- * 下方一张参数表。**装饰全部依附真实信息**——参数表四行分别对应：
- * 支持的宿主、协议版本、凭据存储位置、设备能力默认策略，没有一行是填充文案。
+ * 上方一张工程制图式的轨道示意图（手机 ↔ Gateway 直连），中间品牌字标，
+ * 下方一张参数表。**装饰全部依附真实信息**——参数表说明凭据存储位置和设备能力默认策略。
  *
  * 布局要点：
  * - 内容区可滚动（小屏 + 大字体时参数表会超过一屏），主按钮固定在滚动区之外；
@@ -76,15 +73,16 @@ fun WelcomeScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(WelcomeOrbitHeight),
+                    .heightIn(min = WelcomeOrbitHeight),
                 contentAlignment = Alignment.Center,
             ) {
                 OrbitalDiagram(
                     modifier = Modifier
-                        .fillMaxSize()
+                        .matchParentSize()
                         .halftone(alpha = 0.22f, dotSpacing = 7.dp),
                 )
                 Column(
+                    modifier = Modifier.fillMaxWidth().padding(Dimensions.ScreenHorizontal),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
@@ -94,17 +92,13 @@ fun WelcomeScreen(
                     ) {
                         Text(
                             text = "OA",
-                            fontSize = 54.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = (-2.4).sp,
+                            style = MaterialTheme.typography.displayLarge,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         Box(contentAlignment = Alignment.TopCenter) {
                             Text(
                                 text = "I",
-                                fontSize = 54.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = (-2.4).sp,
+                                style = MaterialTheme.typography.displayLarge,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
                             // 图标同款小橙点：位于 "I" 顶部中央上方
@@ -121,30 +115,17 @@ fun WelcomeScreen(
                     Text(
                         text = "OPEN ANDROID INTELLIGENCE",
                         style = MaterialTheme.typography.labelSmall,
-                        letterSpacing = 3.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    // 两端标注和字标各占一行，大字体下保留完整文字。
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = Dimensions.SpaceMedium),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("DEVICE", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("GATEWAY", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
-
-                // 左右端点标注：说明这条连线两端是什么，而不是纯装饰。
-                Text(
-                    text = "DEVICE",
-                    style = MaterialTheme.typography.labelSmall,
-                    letterSpacing = 1.3.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .padding(start = Dimensions.ScreenHorizontal),
-                )
-                Text(
-                    text = "GATEWAY",
-                    style = MaterialTheme.typography.labelSmall,
-                    letterSpacing = 1.3.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .padding(end = Dimensions.ScreenHorizontal),
-                )
             }
 
             Column(
@@ -162,7 +143,6 @@ fun WelcomeScreen(
                 Text(
                     text = "UNIFIED ANDROID CLIENT",
                     style = MaterialTheme.typography.labelSmall,
-                    letterSpacing = 1.8.sp,
                     color = accent,
                 )
 
@@ -170,10 +150,7 @@ fun WelcomeScreen(
                 Spacer(modifier = Modifier.height(Dimensions.SpaceCompact))
                 Text(
                     text = stringResource(UiR.string.conn_onboarding_welcome_hero_title),
-                    fontSize = 34.sp,
-                    lineHeight = 38.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = (-1.2).sp,
+                    style = MaterialTheme.typography.headlineLarge,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
 

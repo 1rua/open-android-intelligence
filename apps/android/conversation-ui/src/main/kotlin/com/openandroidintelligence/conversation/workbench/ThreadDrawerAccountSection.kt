@@ -2,7 +2,12 @@ package com.openandroidintelligence.conversation.workbench
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.ButtonDefaults
+import com.openandroidintelligence.design.components.AppLoadingIndicator
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,13 +17,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -30,7 +32,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -39,7 +40,6 @@ import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.components.rememberExpandChevronRotation
 import com.openandroidintelligence.conversation.model.RemoteTransportRoute
 import com.openandroidintelligence.conversation.model.StreamHealth
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 import com.openandroidintelligence.ui.resources.R as UiR
@@ -116,15 +116,7 @@ private fun DrawerAccountAvatar(
         if (onChangeAvatar != null) UiR.string.conv_drawer_cd_change_avatar
         else UiR.string.conv_drawer_cd_account_avatar,
     )
-    Box(
-        modifier = Modifier
-            .size(DrawerAvatarSize)
-            .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.primaryContainer)
-            .then(if (onChangeAvatar != null) Modifier.clickable(role = Role.Button, onClick = onChangeAvatar) else Modifier)
-            .semantics { contentDescription = avatarCd },
-        contentAlignment = Alignment.Center,
-    ) {
+    val content: @Composable () -> Unit = {
         if (avatar != null) {
             Image(
                 bitmap = avatar,
@@ -139,6 +131,15 @@ private fun DrawerAccountAvatar(
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onPrimaryContainer,
             )
+        }
+    }
+    val avatarStyle = Modifier.size(DrawerAvatarSize).clip(CircleShape)
+        .background(MaterialTheme.colorScheme.primaryContainer).semantics { contentDescription = avatarCd }
+    if (onChangeAvatar == null) {
+        Box(avatarStyle, contentAlignment = Alignment.Center) { content() }
+    } else {
+        IconButton(onClick = onChangeAvatar, shapes = IconButtonDefaults.shapes()) {
+            Box(avatarStyle, contentAlignment = Alignment.Center) { content() }
         }
     }
 }
@@ -160,13 +161,17 @@ private fun DrawerHostSwitcherTrigger(
     val hasChrome = canExpandHosts || isSwitchingHost
     val containerColor = hostTriggerContainerColor(hostExpanded, hasChrome)
 
-    Surface(
-        shape = RoundedCornerShape(AppRadius.Card),
-        color = containerColor,
-        modifier = Modifier
-            .padding(top = Dimensions.SpaceTiny, end = Dimensions.SpaceCompact)
-            .clip(RoundedCornerShape(AppRadius.Card))
-            .clickable(enabled = canExpandHosts && !isSwitchingHost, role = Role.Button, onClick = onToggleHostMenu)
+    FilledTonalButton(
+        onClick = onToggleHostMenu,
+        enabled = canExpandHosts && !isSwitchingHost,
+        shapes = ButtonDefaults.shapes(),
+        colors = ButtonDefaults.filledTonalButtonColors(
+            containerColor = containerColor,
+            disabledContainerColor = containerColor,
+        ),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = Dimensions.SpaceSmall),
+        modifier = Modifier.padding(top = Dimensions.SpaceTiny, end = Dimensions.SpaceCompact)
+            .heightIn(min = Dimensions.MinimumTouchTarget)
             .semantics { contentDescription = hostSwitcherCd }
             .testTag("drawer-host-switcher"),
     ) {
@@ -197,9 +202,8 @@ private fun DrawerHostSwitcherContent(
         horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
     ) {
         if (isSwitchingHost) {
-            CircularProgressIndicator(
+            AppLoadingIndicator(
                 modifier = Modifier.size(DrawerInlineProgressSize).testTag("drawer-host-switching-indicator"),
-                strokeWidth = Dimensions.StrokeStitch,
             )
         }
         Text(

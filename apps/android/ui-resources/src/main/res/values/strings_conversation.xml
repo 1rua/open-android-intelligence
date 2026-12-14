@@ -271,7 +271,7 @@
 
     <!-- 8. 屏幕圈选交互 (ScreenSelectionOverlay) -->
     <string name="conv_selection_cd_screen">屏幕圈选</string>
-    <string name="conv_selection_current_bounds">当前选区 %1$d × %2$d</string>
+    <string name="conv_selection_current_bounds">当前选区 %1$d × %2$d dp</string>
     <string name="conv_selection_none_selected">尚未选择区域</string>
     <string name="conv_selection_btn_freehand">自由圈选</string>
     <string name="conv_selection_btn_rectangle">切换矩形选区</string>
@@ -289,7 +289,7 @@
     <string name="conv_selection_edge_top">上边界</string>
     <string name="conv_selection_edge_right">右边界</string>
     <string name="conv_selection_edge_bottom">下边界</string>
-    <string name="conv_selection_size_constraint">选区至少需要 %1$d dp，并且必须位于截图范围内。</string>
+    <string name="conv_selection_size_constraint">选区至少需要 %1$ddp，并且必须位于截图范围内。</string>
     <string name="conv_selection_action_confirm">确认选区</string>
     <string name="conv_selection_slider_cd">%1$s，可调节</string>
     <string name="conv_selection_slider_state">%1$d像素</string>

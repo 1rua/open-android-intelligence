@@ -24,7 +24,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
 
@@ -39,9 +38,6 @@ private const val StackedLayoutFontScale = 1.3f
 
 /** 行高下限：低于 44dp 的表格行会显得局促，也保证分隔线之间的呼吸一致。 */
 private val MinRowHeight = 44.dp
-
-/** 键名额外字距：等宽大写字母挤在一起会糊成一团，加一点间隙读得更清楚。 */
-private val KeyLetterSpacing = 0.6.sp
 
 /**
  * 遥测行（Telemetry Row）：欢迎页参数表的一行，左侧等宽键名 + 右侧说明值。
@@ -162,7 +158,6 @@ private fun KeyLabel(
     Text(
         text = text,
         style = AppTextStyles.MonoSmall.copy(
-            letterSpacing = KeyLetterSpacing,
             fontWeight = FontWeight.Medium,
         ),
         color = color,

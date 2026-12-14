@@ -140,7 +140,6 @@ class MotionPhysicsTest {
                 MotionSpecs.entrance(reduced),
                 MotionSpecs.expand(reduced),
                 MotionSpecs.collapse(reduced),
-                MotionSpecs.press(reduced),
                 MotionSpecs.disclosureSize(reduced),
                 MotionSpecs.disclosureRevealProgress(reduced),
                 MotionSpecs.disclosureChevron(reduced),

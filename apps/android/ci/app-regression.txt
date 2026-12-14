@@ -12,6 +12,7 @@
 # 否则规划测试会报错。
 
 [core]
+AppScreenshotTest
 LocalProfileStoreTest
 RemoteLocalEntryPointsTest
 RemoteLoginPresentationTest
@@ -124,6 +125,7 @@ CapabilityTemporaryApprovalsTest
 MessageProcessingSettingsTest
 NotificationScopeOwnershipTest
 OnboardingStateTest
+OnboardingControlsTest
 OnboardingSystemAccessTest
 PermissionCatalogTest
 PushConfigurationSerializationTest

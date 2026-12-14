@@ -38,8 +38,12 @@ def test_ui_checks_are_required_for_android_prs():
         assert name in jobs["gate"]["needs"]
         assert jobs[name]["if"] == jobs["android-preflight"]["if"]
     checks = str(jobs["android-ui"]["steps"])
+    assert "android_ui_checks.py baseline" in checks
     assert "MaterialTokenGuardTest" in checks
     assert "ConversationScreenshotTest" in checks
+    assert "AssistantScreenshotTest" in checks
+    assert "PluginScreenshotTest" in checks
+    assert "AppScreenshotTest" in checks
     assert "-Poai.composeChecks=true" in checks
     assert "oai.recordScreenshots" not in checks
     device = str(jobs["android-accessibility"]["steps"])
@@ -48,15 +52,11 @@ def test_ui_checks_are_required_for_android_prs():
     assert "android_ui_checks.py report" in device
 
 
-def test_ui_exceptions_can_only_shrink(tmp_path):
+def test_ui_exceptions_stay_empty(tmp_path):
     path = tmp_path / "apps/android/ci/material-token-baseline.txt"
     path.parent.mkdir(parents=True)
-    path.write_text("甲\n乙\n", encoding="utf-8")
-    for args in (["init", "-q"], ["add", "."], ["-c", "user.name=ci", "-c", "user.email=ci@example.org",
-                                       "commit", "-qm", "测试: 建立既有违规基线"]):
-        subprocess.run(["git", *args], cwd=tmp_path, check=True)
-    command = [sys.executable, str(REPO_ROOT / "tools/ci/android_ui_checks.py"), "baseline", "HEAD"]
-    for contents, success in [("乙\n", True), ("乙\n丙\n", False), ("甲\n甲\n", False)]:
+    command = [sys.executable, str(REPO_ROOT / "tools/ci/android_ui_checks.py"), "baseline"]
+    for contents, success in [("", True), ("乙\n", False), ("乙\n丙\n", False), ("甲\n甲\n", False)]:
         path.write_text(contents, encoding="utf-8")
         result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
         assert (result.returncode == 0) == success, result
@@ -89,3 +89,20 @@ def test_design_system_rechecks_all_consumers():
     plan = classifier.classify([("M", "apps/android/design-system/src/main/kotlin/Theme.kt")])
     assert not plan["unknown"]
     assert {"android-platform", "android-conversation", "android-plugins"} <= set(active_lanes(plan))
+
+
+def test_first_enrollment_rejects_legacy_exemptions(tmp_path):
+    android = tmp_path / "apps/android"
+    android.mkdir(parents=True)
+    command = [sys.executable, str(REPO_ROOT / "tools/ci/android_ui_checks.py"), "baseline"]
+    source = android / "ci/material-token-baseline.txt"
+    source.parent.mkdir()
+    source.write_text("回退\n", encoding="utf-8")
+    assert subprocess.run(command, cwd=tmp_path, capture_output=True).returncode != 0
+    source.write_text("# 本仓已完成迁移\n", encoding="utf-8")
+    issues = android / "app/compose-baseline.xml"
+    issues.parent.mkdir()
+    issues.write_text('<issues><issue id="ComposeModifierComposed"/></issues>', encoding="utf-8")
+    assert subprocess.run(command, cwd=tmp_path, capture_output=True).returncode != 0
+    issues.write_text("<issues/>", encoding="utf-8")
+    subprocess.run(command, cwd=tmp_path, check=True)

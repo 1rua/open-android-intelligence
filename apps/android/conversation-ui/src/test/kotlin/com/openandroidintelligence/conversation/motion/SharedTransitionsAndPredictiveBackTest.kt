@@ -69,7 +69,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.components.ExpandableRegion
-import com.openandroidintelligence.conversation.components.bouncyClickable
+import com.openandroidintelligence.design.components.PrimaryAction
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
@@ -614,18 +614,13 @@ class SharedTransitionsAndPredictiveBackTest {
     }
 
     @Test
-    fun expandableRegionAndBouncyClickableWorkWithMotionPolicy() {
+    fun expandableRegionAndPrimaryActionWorkWithMotionPolicy() {
         var expanded by mutableStateOf(false)
         var clicks = 0
         compose.setContent {
             OpenAndroidIntelligenceTheme(reduceMotion = false) {
                 Column {
-                    Box(
-                        Modifier
-                            .size(48.dp)
-                            .testTag("bouncy-target")
-                            .bouncyClickable(onClick = { clicks++ }),
-                    ) {
+                    PrimaryAction(onClick = { clicks++ }, modifier = Modifier.testTag("expand-target")) {
                         Text("Trigger")
                     }
                     ExpandableRegion(expanded = expanded) {
@@ -635,7 +630,7 @@ class SharedTransitionsAndPredictiveBackTest {
             }
         }
         compose.onNodeWithText("ExpandedBody").assertDoesNotExist()
-        compose.onNodeWithTag("bouncy-target").performClick()
+        compose.onNodeWithTag("expand-target").performClick()
         assertEquals(1, clicks)
         compose.runOnIdle { expanded = true }
         compose.waitForIdle()

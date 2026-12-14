@@ -195,7 +195,7 @@ class NativePhoneScreen internal constructor(
             try {
                 val rendered = withContext(Dispatchers.Default) {
                     currentCoroutineContext().ensureActive()
-                    SomImageRenderer.render(snapshot, frame, if (frame.overlayExcluded) emptyList() else requireNotNull(protection).maskedRegions)
+                    SomImageRenderer.render(context, snapshot, frame, if (frame.overlayExcluded) emptyList() else requireNotNull(protection).maskedRegions)
                         .also { pendingEncoding.set(it) }
                 }
                 finalGuard()

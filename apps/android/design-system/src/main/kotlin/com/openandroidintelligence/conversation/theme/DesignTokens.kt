@@ -1,11 +1,6 @@
 package com.openandroidintelligence.conversation.theme
 
-import androidx.compose.runtime.compositionLocalOf
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-
-/** 由顶层窗口宿主向下传递的可用最大宽度，避免子宿主重复嵌套 `BoxWithConstraints`。 */
-val LocalWindowMaxWidth = compositionLocalOf<Dp?> { null }
 
 /** 只给需要 Dp 的画布、边缘拼接与原生窗口使用，与官方 Shapes 同源。 */
 object AppRadius {
@@ -93,10 +88,6 @@ object Dimensions {
     val DrawerItemHeight = 48.dp
     /** 命令菜单最大高度。 */
     val CommandMenuHeight = 240.dp
-    /** 中等窗口断点。 */
-    val MediumWindow = 600.dp
-    /** 展开窗口断点。 */
-    val ExpandedWindow = 840.dp
     /** 时间线列表内容边距。 */
     val TimelineHorizontal = 16.dp
     /** 时间线消息之间的垂直间距。 */

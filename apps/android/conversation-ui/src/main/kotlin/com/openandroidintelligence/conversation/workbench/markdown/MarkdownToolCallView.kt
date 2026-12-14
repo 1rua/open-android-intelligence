@@ -1,59 +1,40 @@
 package com.openandroidintelligence.conversation.workbench
 
-import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import com.openandroidintelligence.conversation.components.M3ExpandableExpressiveCard
+import com.openandroidintelligence.conversation.components.DisclosureCard
 import com.openandroidintelligence.conversation.components.rememberExpandChevronRotation
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
-import com.openandroidintelligence.conversation.theme.AppRadius
+import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
 import com.openandroidintelligence.ui.resources.R as UiR
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 /**
  * 工具调用卡片（规格 §4.2）。
@@ -98,16 +79,13 @@ fun MarkdownToolCallView(
         animateEntrance = shouldAnimateEntrance,
         modifier = modifier.fillMaxWidth(),
     ) {
-        M3ExpandableExpressiveCard(
+        DisclosureCard(
             expanded = expanded,
             onExpandedChange = { expanded = it },
             modifier = Modifier.fillMaxWidth(),
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             contentColor = MaterialTheme.colorScheme.onSurface,
             border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
-            collapsedCornerRadius = AppRadius.Card,
-            expandedCornerRadius = AppRadius.Card,
-            pressedCornerRadius = AppRadius.Large,
             toggleClickLabel = stringResource(
                 if (expanded) UiR.string.conv_tool_action_collapse_label else UiR.string.conv_tool_action_expand_label,
             ),
@@ -191,7 +169,7 @@ private fun ToolCallCommand(block: TimelineBlock.ToolCallBlock) {
         )
         CopyCommandAction(command = block.command)
     }
-    CodeSurface(text = block.command, fontSizeSp = 12.5f, lineHeightSp = null, maxHeight = false)
+    CodeSurface(text = block.command, maxHeight = false)
     if (block.command.endsWith("...")) {
         ToolCallDetailLabel(UiR.string.conv_tool_params_truncated)
     }
@@ -216,7 +194,7 @@ private fun ToolCallOutput(block: TimelineBlock.ToolCallBlock, status: ToolCallD
     ToolCallDetailLabel(
         if (block.isSuccess) UiR.string.conv_tool_section_output else UiR.string.conv_tool_section_error_output,
     )
-    CodeSurface(text = output, fontSizeSp = 11.5f, lineHeightSp = 16f, maxHeight = true)
+    CodeSurface(text = output, maxHeight = true)
 }
 
 @Composable
@@ -236,8 +214,6 @@ private fun ToolCallDetailLabel(label: Int, modifier: Modifier = Modifier) {
 @Composable
 private fun CodeSurface(
     text: String,
-    fontSizeSp: Float,
-    lineHeightSp: Float?,
     maxHeight: Boolean,
 ) {
     var surfaceModifier = Modifier.fillMaxWidth()
@@ -245,7 +221,7 @@ private fun CodeSurface(
         surfaceModifier = surfaceModifier.heightIn(max = Dimensions.CommandMenuHeight)
     }
     surfaceModifier = surfaceModifier
-        .clip(RoundedCornerShape(AppRadius.Small))
+        .clip(MaterialTheme.shapes.small)
         .background(MaterialTheme.colorScheme.surfaceContainerLowest)
     if (maxHeight) {
         surfaceModifier = surfaceModifier.verticalScroll(rememberScrollState())
@@ -259,8 +235,7 @@ private fun CodeSurface(
             Text(
                 text = text,
                 fontFamily = FontFamily.Monospace,
-                fontSize = fontSizeSp.sp,
-                lineHeight = (lineHeightSp ?: (fontSizeSp * 1.4f)).sp,
+                style = if (maxHeight) AppTextStyles.Mono else MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface,
             )
         }
@@ -270,45 +245,14 @@ private fun CodeSurface(
 /** 复制命令：1.5 秒「已复制」反馈，同时给读屏与 Toast 一个明确结果。 */
 @Composable
 private fun CopyCommandAction(command: String) {
-    val clipboardManager = LocalClipboardManager.current
-    val context = LocalContext.current
-    val view = LocalView.current
-    val coroutineScope = rememberCoroutineScope()
-    var copied by remember { mutableStateOf(false) }
-
-    val copyCommandLabel = stringResource(UiR.string.conv_tool_action_copy_command)
-    val announcedCopied = stringResource(UiR.string.conv_tool_announced_copied)
-    val toastCopied = stringResource(UiR.string.conv_tool_toast_copied)
-    val label = stringResource(if (copied) UiR.string.conv_tool_btn_copied else UiR.string.conv_tool_btn_copy)
-    val tint = if (copied) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-
-    Row(
-        modifier = Modifier
-            .defaultMinSize(
-                minWidth = Dimensions.MinimumTouchTarget,
-                minHeight = Dimensions.MinimumTouchTarget,
-            )
-            .clip(RoundedCornerShape(AppRadius.ExtraSmall))
-            .clickable(role = Role.Button, onClickLabel = copyCommandLabel) {
-                clipboardManager.setText(AnnotatedString(command))
-                copied = true
-                runCatching { view.announceForAccessibility(announcedCopied) }
-                runCatching { Toast.makeText(context, toastCopied, Toast.LENGTH_SHORT).show() }
-                coroutineScope.launch {
-                    delay(1500)
-                    copied = false
-                }
-            }
-            .padding(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
-    ) {
-        Icon(
-            imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
-            contentDescription = label,
-            tint = tint,
-            modifier = Modifier.size(14.dp),
-        )
-        Text(text = label, style = MaterialTheme.typography.labelSmall, color = tint)
-    }
+    val label = stringResource(UiR.string.conv_tool_btn_copy)
+    ConversationCopyButton(
+        text = command,
+        copyLabel = label,
+        copiedLabel = stringResource(UiR.string.conv_tool_btn_copied),
+        actionLabel = stringResource(UiR.string.conv_tool_action_copy_command),
+        description = label,
+        announcement = stringResource(UiR.string.conv_tool_announced_copied),
+        toast = stringResource(UiR.string.conv_tool_toast_copied),
+    )
 }

@@ -79,9 +79,21 @@ internal fun findLiteralTypographyAndMotion(source: MaterialSourceFile): List<Ma
             !source.isThemeTypographyToken(it)
     }.map { source.finding("HARDCODED_FONT_SIZE", it) }
     val motion = source.calls.filter {
-        source.callName(it) in MOTION_FACTORIES && source.isUiQualifier(it.qualifier())
+        source.callName(it) in MOTION_FACTORIES && source.isUiQualifier(it.qualifier()) && !source.isReducedFade(it)
     }.map { source.finding("HARDCODED_MOTION", it) }
-    return fonts + motion
+    val elevations = source.calls.mapNotNull { call ->
+        call.namedArgument("tonalElevation")?.let { source.finding("TONAL_ELEVATION", it) }
+    }
+    return fonts + motion + elevations
+}
+
+// DESIGN §2.4 要求减少动态时只保留 short3 线性淡化。页面不得另设时长或曲线。
+private fun MaterialSourceFile.isReducedFade(call: KtCallExpression): Boolean {
+    if (path != "design-system/src/main/kotlin/com/openandroidintelligence/conversation/motion/MotionSpecs.kt") return false
+    val function = call.parent as? org.jetbrains.kotlin.psi.KtNamedFunction ?: return false
+    return function.name == "reducedFade" && callName(call) == "TweenSpec" &&
+        call.namedArgument("durationMillis")?.text == "ReducedMotionCrossfadeDuration" &&
+        call.namedArgument("easing")?.text == "LinearEasing" && call.valueArguments.size == 2
 }
 
 private fun MaterialSourceFile.isThemeTypographyToken(size: KtQualifiedExpression): Boolean {
@@ -200,7 +212,7 @@ internal fun PsiElement.ancestors(): Sequence<PsiElement> = generateSequence(par
 
 private val THEME_MODULES = setOf("conversation-ui", "design-system")
 private val TEXT_METRICS = setOf("fontSize", "lineHeight", "letterSpacing")
-private val MOTION_FACTORIES = setOf("tween", "keyframes", "keyframesWithSpline")
+private val MOTION_FACTORIES = setOf("tween", "TweenSpec", "keyframes", "KeyframesSpec", "keyframesWithSpline", "KeyframesWithSplineSpec")
 private val ARGB = Regex("""0[xX](?:[0-9a-fA-F]_*){8}[uUlL]*""")
 private val INTEGER_CONVERSIONS = setOf("toInt", "toLong")
 private val NATIVE_COLOR_FACTORIES = setOf(

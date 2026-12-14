@@ -286,10 +286,13 @@ class MarkdownDetailsComposeTest {
         body.assertDoesNotExist()
         val collapsedTop = followingText.fetchSemanticsNode().boundsInRoot.top
         compose.mainClock.autoAdvance = false
-        val openingTop = try {
+        val openingPositions = try {
             header.performClick()
-            repeat(2) { compose.mainClock.advanceTimeByFrame() }
-            followingText.fetchSemanticsNode().boundsInRoot.top
+            // 每帧读取已完成测量的布局坐标，避免只等时钟而没有刷新 Android 布局。
+            List(2) {
+                compose.mainClock.advanceTimeByFrame()
+                followingText.fetchSemanticsNode().boundsInRoot.top
+            }
         } finally {
             compose.mainClock.autoAdvance = true
         }
@@ -297,7 +300,8 @@ class MarkdownDetailsComposeTest {
         body.assertIsDisplayed()
         val expandedTop = followingText.fetchSemanticsNode().boundsInRoot.top
         assertTrue("展开后应为详情正文腾出空间", expandedTop > collapsedTop)
-        assertEquals("减少动态时后续正文应一步到达最终位置", expandedTop, openingTop, 0.5f)
+        assertTrue("首帧只能是原位置或展开后的最终位置", openingPositions.first() in setOf(collapsedTop, expandedTop))
+        assertEquals("减少动态时后续正文应一步到达最终位置", expandedTop, openingPositions.last(), 0.5f)
         header.performClick()
         body.assertDoesNotExist()
     }

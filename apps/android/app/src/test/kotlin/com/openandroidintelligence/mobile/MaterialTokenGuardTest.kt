@@ -68,7 +68,7 @@ class MaterialTokenGuardTest {
     @Test fun detectsAllOverlayColorArgumentsWithoutTreatingOtherPrimaryValuesAsColors() {
         val roles = listOf(
             "surfaceContainerHigh", "onSurface", "onSurfaceVariant", "primary", "onPrimary",
-            "secondaryContainer", "onSecondaryContainer", "errorContainer", "onErrorContainer",
+            "secondaryContainer", "onSecondaryContainer", "error", "onError",
         )
         val literal = "0xff8c1d18.toInt()"
         val named = roles.joinToString { "$it = $literal" }
@@ -100,6 +100,22 @@ class MaterialTokenGuardTest {
                 val standard = MotionSpecs.spatialFast(false)
                 """,
             ).sorted(),
+        )
+    }
+
+    @Test fun detectsDirectDurationSpecsAndExplicitTonalElevation() {
+        val source = """
+            import androidx.compose.animation.core.TweenSpec as ManualTween
+            fun item() {
+                val first = ManualTween<Float>(120)
+                val second = KeyframesSpec(config)
+                Surface(tonalElevation = 2.dp) { Text("title") }
+                Surface(shadowElevation = 4.dp) { Text("title") }
+            }
+        """
+        assertEquals(
+            listOf("HARDCODED_MOTION", "HARDCODED_MOTION", "TONAL_ELEVATION"),
+            rulesIn(source).sorted(),
         )
     }
 
@@ -374,41 +390,20 @@ class MaterialTokenGuardTest {
         guard.inspect("app/src/main/kotlin/Sample.kt", source.trimIndent())
     }
 
-    @Test fun materialSourcesDoNotAddOrKeepStaleExceptions() {
+    @Test fun materialSourcesMustPassWithoutExceptions() {
         val root = androidRoot()
-        val baseline = root.resolve("ci/material-token-baseline.txt").readLines()
-        val report = materialBaselineReport(baseline, inspectMaterialSources(root))
+        val exceptions = root.resolve("ci/material-token-baseline.txt").readLines()
+            .filter { it.isNotBlank() && !it.startsWith('#') }
+        assertTrue("不允许为界面样式添加豁免：$exceptions", exceptions.isEmpty())
+        val report = inspectMaterialSources(root).joinToString("\n") {
+            "${it.path}:${it.line} [${it.rule}] ${it.declaration} ${it.snippet}"
+        }
         assertTrue("Material 3 源码守卫未通过\n$report", report.isEmpty())
     }
 
-    @Test fun consumesOneExistingExceptionAndReportsNewAndRemovedOccurrences() {
-        val source = """
-            fun old() = Color(0xFF112233)
-            fun moved() = Color(0xFF112233)
-            fun removed() = Color(0xFF112233)
-        """.trimIndent()
-        MaterialTokenSourceGuard().use { guard ->
-            val path = "plugin-ui/src/main/kotlin/Sample.kt"
-            val original = guard.inspect(path, source)
-            val originalEntries = materialBaselineEntries(original).keys
-            val revised = guard.inspect(path, "\n\n" + source.replace("fun removed() = Color(0xFF112233)", "")) +
-                guard.inspect("assistant-holder/src/main/kotlin/Sample.kt", "fun old() = Color(0xFF112233)")
-            assertEquals("", materialBaselineReport(originalEntries.toList(), original))
-            val report = materialBaselineReport(originalEntries.toList(), revised)
-            assertTrue(report.contains("新增违规：assistant-holder/src/main/kotlin/Sample.kt:1"))
-            assertTrue(report.contains("删除已失效的存量条目") && report.contains("\tremoved\t"))
-            assertTrue(!report.contains("新增违规：plugin-ui"))
-        }
-    }
-
-    @Test fun detectsAdditionalOccurrenceInsideAnExistingDeclaration() {
-        MaterialTokenSourceGuard().use { guard ->
-            val path = "app/src/main/kotlin/Sample.kt"
-            val base = guard.inspect(path, "fun item() { Color(0xFF112233) }")
-            val changed = guard.inspect(path, "fun item() { Color(0xFF112233); Color(0xFF112233) }")
-            val report = materialBaselineReport(materialBaselineEntries(base).keys.toList(), changed)
-            assertTrue(report.contains("新增违规：app/src/main/kotlin/Sample.kt:1"))
-        }
+    @Test fun guardReportsEveryOccurrenceWithinTheSameDeclaration() {
+        val source = "fun item() { Color(0xFF112233); Color(0xFF112233) }"
+        assertEquals(List(2) { "HARDCODED_COLOR" }, rulesIn(source))
     }
 
     @Test fun appScreensCornerRadiusWithinSanityBounds() {
@@ -487,12 +482,7 @@ class MaterialTokenGuardTest {
                 Dimensions.LeadingIconContainer <= Dimensions.DockedBall,
         )
 
-        assertTrue(
-            "窗口断点必须在合理区间且满足 Medium < Expanded",
-            Dimensions.MediumWindow in 480.dp..720.dp &&
-                Dimensions.ExpandedWindow in 720.dp..1200.dp &&
-                Dimensions.MediumWindow < Dimensions.ExpandedWindow,
-        )
+        // 五档窗口和铰链分隔通过设计系统的 AdaptiveLayoutTest 逐档验证。
     }
 
     private val HARDCODED_DP_RADIUS = Regex("""RoundedCornerShape\(\s*(\d+)\s*\.dp""")

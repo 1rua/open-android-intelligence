@@ -294,6 +294,7 @@ android {
     }
     testOptions.unitTests.apply {
         isIncludeAndroidResources = true
+        val recordScreenshots = providers.gradleProperty("oai.recordScreenshots").map(String::toBooleanStrict).orElse(false)
         all {
             // Resolve to a plain String: closing over a Project-derived File
             // captured the script/Project object and made the configuration
@@ -301,6 +302,11 @@ android {
             val testHomePath = rootProject.layout.projectDirectory
                 .dir(".gradle/robolectric-home").asFile.absolutePath
             it.systemProperty("user.home", testHomePath)
+            // 常规测试只验证已入库的截图，显式录制时每次执行并禁止缓存写入。
+            it.systemProperty("roborazzi.test.record", recordScreenshots.get())
+            it.systemProperty("roborazzi.test.verify", !recordScreenshots.get())
+            it.outputs.upToDateWhen { !recordScreenshots.get() }
+            it.outputs.doNotCacheIf("录制会写回截图基准") { recordScreenshots.get() }
             // Robolectric downloads its android-all runtime into `user.home`.
             // The directory must exist, or every test fails in
             // MavenDependencyResolver with FileNotFoundException. Only the plain
@@ -423,6 +429,7 @@ dependencies {
     // 应用更新使用独立客户端；Call.cancel 可立即中止正在读取的响应。
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi:1.81.0")
     testImplementation("org.jetbrains.kotlin:kotlin-compiler-embeddable:2.2.10")
     // API 36 tests require JDK 21; application bytecode remains Java 17.
     testImplementation("org.robolectric:robolectric:4.16")

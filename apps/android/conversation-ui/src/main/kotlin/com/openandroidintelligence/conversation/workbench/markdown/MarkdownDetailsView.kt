@@ -32,9 +32,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import com.openandroidintelligence.conversation.components.M3ExpandableExpressiveCard
+import com.openandroidintelligence.conversation.components.DisclosureCard
 import com.openandroidintelligence.conversation.components.rememberExpandChevronRotation
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
@@ -99,7 +98,7 @@ internal fun ProvideMarkdownDetailsState(content: @Composable () -> Unit) {
 
 /**
  * Markdown `<details>` / `<summary>` 折叠卡片视图：
- * 复用 [M3ExpandableExpressiveCard]（内部消费 [ExpandableRegion]）与 [LocalMotionPolicy] 动效策略，
+ * 复用 [DisclosureCard]（内部消费 [ExpandableRegion]）与 [LocalMotionPolicy] 动效策略，
  * 保持与思维链卡、工具卡一致的 MD3 视觉体系。
  */
 @Composable
@@ -122,16 +121,13 @@ fun MarkdownDetailsBlockView(
         MaterialTheme.colorScheme.surfaceContainer
     }
 
-    M3ExpandableExpressiveCard(
+    DisclosureCard(
         expanded = expanded,
         onExpandedChange = onExpandedChange,
         modifier = modifier.fillMaxWidth(),
         containerColor = containerColor,
         contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
-        collapsedCornerRadius = AppRadius.Card,
-        expandedCornerRadius = AppRadius.Card,
-        pressedCornerRadius = AppRadius.Large,
         toggleClickLabel = stringResource(
             if (expanded) UiR.string.conv_md_details_action_collapse else UiR.string.conv_md_details_action_expand,
         ),

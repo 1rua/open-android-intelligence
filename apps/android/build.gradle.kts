@@ -123,8 +123,6 @@ subprojects {
         if (providers.gradleProperty("oai.composeChecks").orNull == "true") {
             val android = extensions.getByType<com.android.build.api.dsl.CommonExtension>()
             android.lint.apply {
-                val existingIssues = project.file("compose-baseline.xml")
-                if (existingIssues.isFile) baseline = existingIssues
                 checkOnly += setOf("ComposeModifierComposed", "ComposeM2Api")
                 error += checkOnly
             }

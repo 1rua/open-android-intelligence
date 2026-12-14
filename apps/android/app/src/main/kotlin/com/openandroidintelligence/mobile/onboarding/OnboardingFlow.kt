@@ -12,17 +12,15 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import com.openandroidintelligence.conversation.theme.Dimensions
-import com.openandroidintelligence.conversation.theme.LocalWindowMaxWidth
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.material3.Text
 import androidx.compose.foundation.layout.Spacer
@@ -40,7 +38,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.res.stringResource
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -54,7 +52,6 @@ import com.openandroidintelligence.mobile.onboarding.screens.AppearanceSetupScre
 import com.openandroidintelligence.mobile.onboarding.motion.ButtonRevealTransition
 import com.openandroidintelligence.mobile.onboarding.motion.RevealOrigin
 import com.openandroidintelligence.mobile.onboarding.motion.RevealPhase
-import com.openandroidintelligence.mobile.onboarding.motion.RevealDurationMillis as RevealDurationMillisOfMotion
 import com.openandroidintelligence.mobile.onboarding.screens.RemoteConnectionChoiceScreen
 import com.openandroidintelligence.mobile.onboarding.screens.RemoteGuideScreen
 import com.openandroidintelligence.mobile.onboarding.screens.PermissionsScreen
@@ -94,148 +91,22 @@ fun OnboardingFlow(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val reduceMotion = LocalMotionPolicy.current.isReduced
-    val lifecycleOwner = LocalLifecycleOwner.current
 
-    // ---- 权限状态：进入页面时查询一次，回到前台时再查（用户可能去系统设置里改过） ----
-    val entries = remember(pluginPrimitives) { buildVisiblePermissions(pluginPrimitives) }
-    val statuses = remember { mutableStateMapOf<String, PermissionStatus>() }
-    fun showSettingsNotice(messageRes: Int) {
-        Toast.makeText(context, messageRes, Toast.LENGTH_LONG).show()
-    }
-
-    var assistantSettingsVisit by rememberSaveable { mutableStateOf(AssistantSettingsVisit.IDLE) }
-    fun refreshPermissions() {
-        entries.forEach { entry ->
-            statuses[entry.id] = resolvePermissionStatus(context, entry)
-        }
-    }
-    DisposableEffect(lifecycleOwner, context, entries) {
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_PAUSE -> {
-                    if (assistantSettingsVisit == AssistantSettingsVisit.LAUNCHED) {
-                        assistantSettingsVisit = AssistantSettingsVisit.PAUSED
-                    }
-                }
-                Lifecycle.Event.ON_RESUME -> {
-                    refreshPermissions()
-                    if (assistantSettingsVisit == AssistantSettingsVisit.PAUSED) {
-                        assistantSettingsVisit = AssistantSettingsVisit.IDLE
-                        if (statuses["assistant_role"] == PermissionStatus.DENIED) {
-                            showSettingsNotice(UiR.string.perm_role_assistant_not_set_hint)
-                        }
-                    }
-                }
-                else -> Unit
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        refreshPermissions()
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    // ---- 运行时权限申请：只由用户点击触发，绝不在进入页面时自动弹 ----
-    // 记录本次申请对应的权限 id，结果回来后只更新那一张卡片。
-    var pendingPermissionId by remember { mutableStateOf<String?>(null) }
-    val singlePermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        pendingPermissionId?.let { id ->
-            statuses[id] = if (granted) PermissionStatus.GRANTED else PermissionStatus.DENIED
-            // 通知权限的申请结果必须同步给既有的 ReplyNotificationSettings：
-            // 它用 permissionRequested 标记避免登录后再次自动弹窗。若只在引导内记录，
-            // 用户刚在这里拒绝，连上网关时又会被弹一次——正是需求禁止的重复弹窗。
-            if (id == "notifications") {
-                (context.applicationContext as? OpenAndroidIntelligenceApplication)
-                    ?.remoteRuntime?.replyNotifications?.markPermissionRequested()
-            }
-        }
-        pendingPermissionId = null
-        refreshPermissions()
-    }
-    val requestDevicePermissions = rememberOnboardingDevicePermissionLauncher { results ->
-        results.forEach { (permission, granted) ->
-            manifestPermissionToEntryId(permission)?.let { id ->
-                statuses[id] = if (granted) PermissionStatus.GRANTED else PermissionStatus.DENIED
-            }
-        }
-        pendingPermissionId = null
-        refreshPermissions()
-    }
-    fun requestSystemRole(role: SystemRole) {
-        val opened = when (role) {
-            SystemRole.ASSISTANT -> AssistantRole.openSettings(context)
-        }
-        // 启动后须观察到引导页离开前台，才在返回时确认用户的选择。
-        if (opened) {
-            assistantSettingsVisit = AssistantSettingsVisit.LAUNCHED
-        } else {
-            assistantSettingsVisit = AssistantSettingsVisit.IDLE
-            showSettingsNotice(UiR.string.perm_role_assistant_settings_unavailable)
-        }
-    }
-
-    fun requestPermission(id: String) {
-        val entry = entries.firstOrNull { it.id == id } ?: return
-        when {
-            entry.systemRole != null -> requestSystemRole(entry.systemRole)
-            // 通知使用权是特殊权限：只能引导用户去系统设置页开启。
-            id == "notification_access" -> openNotificationAccessSettings(context)
-            id == "sms" || id == "call_log" -> {
-                val needed = entry.manifestPermissions
-                    .filter { ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED }
-                if (needed.isEmpty()) {
-                    statuses[id] = PermissionStatus.GRANTED
-                } else {
-                    requestDevicePermissions(needed)
-                }
-            }
-            else -> {
-                val permission = entry.manifestPermissions.firstOrNull() ?: return
-                pendingPermissionId = id
-                notePermissionRequested(listOf(permission))
-                singlePermissionLauncher.launch(permission)
-            }
-        }
-    }
-
+    val permissions = rememberPermissionActions(context, pluginPrimitives)
     // ---- 转场状态 ----
     var revealPhase by remember { mutableStateOf<RevealPhase>(RevealPhase.Idle) }
 
-    /**
-     * 启动「按钮展开」转场。
-     *
-     * 进度必须**回写到 [RevealPhase]**，否则 [ButtonRevealTransition] 拿到的 progress
-     * 会永远停在 0，几何展开一帧都不会动（视觉上只剩一张静止的按钮形状）。
-     * 这里由 `Animatable` 逐帧驱动，并在每一帧把当前值写进 phase。
-     *
-     * 时序：
-     * 1. 先置 Expanding(origin, 0f) 让覆盖层立刻以页面同色出现 —— 不产生空白帧；
-     * 2. 逐帧推进 progress 到 1，再置 Settled；
-     * 3. 最后才通知宿主「引导已完成」，保证 onFinished 收到时画面已经稳定，
-     *    不会出现「登录页闪一下又被引导盖住」的抖动。
-     */
+    // 触摸和无障碍动作都能触发完成，转场期间只接受第一次。
     fun beginReveal(origin: RevealOrigin) {
+        if (revealPhase !is RevealPhase.Idle) return
         revealPhase = RevealPhase.Expanding(origin, 0f)
         scope.launch {
             val progress = Animatable(0f)
-            val spec = if (reduceMotion) {
-                tween<Float>(MotionSpecs.Fast)
-            } else {
-                tween<Float>(
-                    durationMillis = RevealDurationMillis,
-                    easing = MotionSpecs.EmphasizedEasing,
-                )
-            }
-            progress.animateTo(targetValue = 1f, animationSpec = spec) {
-                // 每帧把最新进度写回 phase：这是转场能真正「动起来」的唯一通路。
+            progress.animateTo(1f, MotionSpecs.effectsSlow(reduceMotion)) {
                 revealPhase = RevealPhase.Expanding(origin, value)
             }
             revealPhase = RevealPhase.Settled
             onFinished()
-            // 通知宿主之后立即把覆盖层复位：宿主的 Surface 才是登录页的载体，
-            // 覆盖层若停留在 Settled，会以整页实色盖住刚出现的登录界面。
-            // 复位放在 onFinished 之后，保证切换瞬间不会闪出未覆盖的空白帧。
             revealPhase = RevealPhase.Idle
         }
     }
@@ -253,76 +124,24 @@ fun OnboardingFlow(
         if (previous != null) onStageChange(previous) else onExit()
     }
 
-    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        CompositionLocalProvider(LocalWindowMaxWidth provides maxWidth) {
-            Surface(
-                modifier = Modifier.fillMaxSize(),
-                color = MaterialTheme.colorScheme.surface,
-            ) {
+    Box(modifier.fillMaxSize()) {
+        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
             // 阶段之间用统一的淡入淡出：引导页之间是「同一流程内的连续步骤」，
             // 用位移会让人误以为是层级的跳转；只有最后进入登录才用几何展开。
             AnimatedContent(
                 targetState = state.stage,
                 transitionSpec = {
-                    fadeIn(MotionSpecs.fade(reduceMotion)) togetherWith
-                        fadeOut(MotionSpecs.fade(reduceMotion))
+                    val fade = MotionSpecs.fade<Float>(reduceMotion)
+                    (fadeIn(fade) togetherWith fadeOut(fade)).using(
+                        SizeTransform { _, _ -> MotionSpecs.morph(reduceMotion) },
+                    )
                 },
                 label = "onboarding-stage",
             ) { stage ->
-                when (stage) {
-                    OnboardingStage.WELCOME -> WelcomeScreen(
-                        onStart = { onStageChange(OnboardingStage.APPEARANCE) },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-
-                    OnboardingStage.APPEARANCE -> AppearanceSetupScreen(
-                        settings = appearanceSettings,
-                        onSetTheme = appearancePreferences::setTheme,
-                        onSetDynamicColor = appearancePreferences::setDynamicColor,
-                        onSetPalette = appearancePreferences::selectPalette,
-                        onNext = { onStageChange(OnboardingStage.PERMISSIONS) },
-                        onBack = { onStageChange(OnboardingStage.WELCOME) },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-
-                    OnboardingStage.PERMISSIONS -> PermissionsScreen(
-                        entries = entries,
-                        statuses = statuses.toMap(),
-                        onRequestPermission = ::requestPermission,
-                        onOpenSystemSettings = { id ->
-                            when (id) {
-                                "screen_capture" -> if (!openOnboardingAccessibilitySettings(context)) {
-                                    showSettingsNotice(UiR.string.perm_accessibility_settings_unavailable)
-                                }
-                                "notification_access" -> openNotificationAccessSettings(context)
-                                else -> openAppDetailsSettings(context)
-                            }
-                        },
-                        onNext = { onStageChange(OnboardingStage.DEPLOYMENT) },
-                        onSkipOptional = { onStageChange(OnboardingStage.DEPLOYMENT) },
-                        onBack = { onStageChange(OnboardingStage.APPEARANCE) },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-
-                    OnboardingStage.DEPLOYMENT -> RemoteConnectionChoiceScreen(
-                        onAlreadyDeployed = ::beginReveal,
-                        onNotDeployed = { onStageChange(OnboardingStage.GUIDE) },
-                        onBack = { onStageChange(OnboardingStage.PERMISSIONS) },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-
-                    OnboardingStage.GUIDE -> RemoteGuideScreen(
-                        selectedGatewayId = state.lastGatewayId
-                            ?: "remote",
-                        onSelectGateway = onGatewaySelected,
-                        onDone = ::beginReveal,
-                        onBack = { onStageChange(OnboardingStage.DEPLOYMENT) },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-
-                    // 已完成后不应再渲染任何引导页；宿主会立刻切到登录。
-                    OnboardingStage.COMPLETED -> Unit
-                }
+                OnboardingPage(
+                    stage, state, appearanceSettings, appearancePreferences, permissions,
+                    onStageChange, onGatewaySelected, ::beginReveal,
+                )
             }
         }
 
@@ -340,17 +159,206 @@ fun OnboardingFlow(
                 RevealLandingMark()
             }
         }
+    }
+}
+
+@Composable
+private fun OnboardingPage(
+    stage: OnboardingStage,
+    state: OnboardingState,
+    appearanceSettings: AppearanceSettings,
+    appearancePreferences: AppearancePreferences,
+    permissions: PermissionActions,
+    onStageChange: (OnboardingStage) -> Unit,
+    onGatewaySelected: (String) -> Unit,
+    beginReveal: (RevealOrigin) -> Unit,
+) {
+    val context = LocalContext.current
+    when (stage) {
+        OnboardingStage.WELCOME -> WelcomeScreen(
+            onStart = { onStageChange(OnboardingStage.APPEARANCE) },
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        OnboardingStage.APPEARANCE -> AppearanceSetupScreen(
+            settings = appearanceSettings,
+            onSetTheme = appearancePreferences::setTheme,
+            onSetDynamicColor = appearancePreferences::setDynamicColor,
+            onSetPalette = appearancePreferences::selectPalette,
+            onNext = { onStageChange(OnboardingStage.PERMISSIONS) },
+            onBack = { onStageChange(OnboardingStage.WELCOME) },
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        OnboardingStage.PERMISSIONS -> PermissionsScreen(
+            entries = permissions.entries,
+            statuses = permissions.statuses,
+            onRequestPermission = permissions.requestPermission,
+            onOpenSystemSettings = { id -> openPermissionSettings(context, id) },
+            onNext = { onStageChange(OnboardingStage.DEPLOYMENT) },
+            onSkipOptional = { onStageChange(OnboardingStage.DEPLOYMENT) },
+            onBack = { onStageChange(OnboardingStage.APPEARANCE) },
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        OnboardingStage.DEPLOYMENT -> RemoteConnectionChoiceScreen(
+            onAlreadyDeployed = beginReveal,
+            onNotDeployed = { onStageChange(OnboardingStage.GUIDE) },
+            onBack = { onStageChange(OnboardingStage.PERMISSIONS) },
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        OnboardingStage.GUIDE -> RemoteGuideScreen(
+            selectedGatewayId = state.lastGatewayId
+                ?: "remote",
+            onSelectGateway = onGatewaySelected,
+            onDone = beginReveal,
+            onBack = { onStageChange(OnboardingStage.DEPLOYMENT) },
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        // 已完成后不应再渲染任何引导页；宿主会立刻切到登录。
+        OnboardingStage.COMPLETED -> Unit
+    }
+}
+
+private fun openPermissionSettings(context: Context, id: String) {
+    when (id) {
+        "screen_capture" -> if (!openOnboardingAccessibilitySettings(context)) {
+            Toast.makeText(context, UiR.string.perm_accessibility_settings_unavailable, Toast.LENGTH_LONG).show()
+        }
+        "notification_access" -> openNotificationAccessSettings(context)
+        else -> openAppDetailsSettings(context)
+    }
+}
+
+private data class PermissionActions(
+    val entries: List<PermissionEntry>,
+    val statuses: Map<String, PermissionStatus>,
+    val requestPermission: (String) -> Unit,
+)
+
+/** 回到引导后检查系统授权结果，保留手动操作触发的权限申请和默认助理回访提示。 */
+@Composable
+private fun rememberPermissionActions(context: Context, pluginPrimitives: Set<String>): PermissionActions {
+    val entries = remember(pluginPrimitives) { buildVisiblePermissions(pluginPrimitives) }
+    val statuses = remember { mutableStateMapOf<String, PermissionStatus>() }
+    val visit = rememberSaveable { mutableStateOf(AssistantSettingsVisit.IDLE) }
+    fun refreshPermissions() {
+        entries.forEach { entry ->
+            statuses[entry.id] = resolvePermissionStatus(context, entry)
+        }
+    }
+    ObservePermissionResume(context, entries, statuses, visit, ::refreshPermissions)
+    val requestRuntimePermission = rememberRuntimePermissionRequest(context, statuses, ::refreshPermissions)
+    fun requestPermission(id: String) {
+        val entry = entries.firstOrNull { it.id == id } ?: return
+        when {
+            entry.systemRole != null -> visit.value = requestSystemRole(context, entry.systemRole)
+            // 通知使用权是特殊权限：只能引导用户去系统设置页开启。
+            id == "notification_access" -> openNotificationAccessSettings(context)
+            else -> requestRuntimePermission(entry)
+        }
+    }
+    return PermissionActions(entries, statuses.toMap(), ::requestPermission)
+}
+
+private fun requestSystemRole(context: Context, role: SystemRole): AssistantSettingsVisit {
+    val opened = when (role) {
+        SystemRole.ASSISTANT -> AssistantRole.openSettings(context)
+    }
+    if (opened) return AssistantSettingsVisit.LAUNCHED
+    Toast.makeText(context, UiR.string.perm_role_assistant_settings_unavailable, Toast.LENGTH_LONG).show()
+    return AssistantSettingsVisit.IDLE
+}
+
+@Composable
+private fun ObservePermissionResume(
+    context: Context,
+    entries: List<PermissionEntry>,
+    statuses: Map<String, PermissionStatus>,
+    visit: androidx.compose.runtime.MutableState<AssistantSettingsVisit>,
+    refreshPermissions: () -> Unit,
+) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, context, entries) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    if (visit.value == AssistantSettingsVisit.LAUNCHED) {
+                        visit.value = AssistantSettingsVisit.PAUSED
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    refreshPermissions()
+                    if (visit.value == AssistantSettingsVisit.PAUSED) {
+                        visit.value = AssistantSettingsVisit.IDLE
+                        if (statuses["assistant_role"] == PermissionStatus.DENIED) {
+                            Toast.makeText(context, UiR.string.perm_role_assistant_not_set_hint, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        refreshPermissions()
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+}
+
+@Composable
+private fun rememberRuntimePermissionRequest(
+    context: Context,
+    statuses: MutableMap<String, PermissionStatus>,
+    refreshPermissions: () -> Unit,
+): (PermissionEntry) -> Unit {
+    // 记录本次申请对应的权限 id，结果回来后只更新那一张卡片。
+    var pendingPermissionId by remember { mutableStateOf<String?>(null) }
+    val singlePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        pendingPermissionId?.let { id ->
+            statuses[id] = if (granted) PermissionStatus.GRANTED else PermissionStatus.DENIED
+            // 通知权限的申请结果必须同步给既有的 ReplyNotificationSettings：
+            // 它用 permissionRequested 标记避免登录后再次自动弹窗。若只在引导内记录，
+            // 用户刚在这里拒绝，连上网关时又会被弹一次——正是需求禁止的重复弹窗。
+            if (id == "notifications") {
+                markNotificationRequested(context)
+            }
+        }
+        pendingPermissionId = null
+        refreshPermissions()
+    }
+    val requestDevicePermissions = rememberOnboardingDevicePermissionLauncher { results ->
+        results.forEach { (permission, granted) ->
+            manifestPermissionToEntryId(permission)?.let { id ->
+                statuses[id] = if (granted) PermissionStatus.GRANTED else PermissionStatus.DENIED
+            }
+        }
+        pendingPermissionId = null
+        refreshPermissions()
+    }
+    return request@{ entry ->
+        val id = entry.id
+        if (id in setOf("sms", "call_log")) {
+            val needed = entry.manifestPermissions.filter {
+                ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+            }
+            if (needed.isEmpty()) statuses[id] = PermissionStatus.GRANTED else requestDevicePermissions(needed)
+        } else {
+            val permission = entry.manifestPermissions.firstOrNull() ?: return@request
+            pendingPermissionId = id
+            notePermissionRequested(listOf(permission))
+            singlePermissionLauncher.launch(permission)
         }
     }
 }
 
-/**
- * 页面级转场时长。
- *
- * 直接引用 [RevealDurationMillis]（motion 包内定义）：几何展开与流程驱动的时长
- * 必须是同一个值，两处各写一份迟早会漂移。
- */
-private val RevealDurationMillis = RevealDurationMillisOfMotion
+private fun markNotificationRequested(context: Context) {
+    val app = context.applicationContext as? OpenAndroidIntelligenceApplication ?: return
+    app.remoteRuntime.replyNotifications.markPermissionRequested()
+}
 
 private enum class AssistantSettingsVisit {
     IDLE,

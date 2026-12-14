@@ -5,6 +5,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -79,6 +82,32 @@ class AssistantDragHandleTest {
     }
 
     @Test
+    fun draggingTheHandleKeepsItsWidthThroughoutTheGesture() {
+        render()
+        val handle = compose.onNodeWithTag(AssistantCompactBarTags.HANDLE)
+        val initialWidth = handle.fetchSemanticsNode().boundsInRoot.width
+        compose.mainClock.autoAdvance = false
+        handle.performTouchInput {
+            down(center)
+            moveBy(Offset(0f, 90f))
+        }
+        compose.mainClock.advanceTimeBy(320)
+        assertEquals(initialWidth, handle.fetchSemanticsNode().boundsInRoot.width, 0.01f)
+        handle.performTouchInput { up() }
+        compose.mainClock.autoAdvance = true
+    }
+
+    @Test
+    fun accessibleHandoffWithoutSwipingDispatchesOnce() {
+        var handoffs = 0
+        render(onRequestHandoff = { handoffs++ })
+        val action = compose.onNodeWithTag(AssistantCompactBarTags.HANDLE)
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions].single { it.label == "打开 App" }
+        compose.runOnIdle { assertTrue(action.action()) }
+        assertEquals(1, handoffs)
+    }
+
+    @Test
     fun swipingUpFarEnoughRequestsTheHandoff() {
         var handoffs = 0
         render(onRequestHandoff = { handoffs++ })
@@ -101,6 +130,7 @@ class AssistantDragHandleTest {
 
         val handle = compose.onNodeWithTag(AssistantCompactBarTags.HANDLE)
         handle.assertIsDisplayed().assertIsNotEnabled()
+            .assert(SemanticsMatcher.keyNotDefined(SemanticsActions.CustomActions))
         compose.onNodeWithContentDescription("向上滑动在 App 中打开").assertDoesNotExist()
         handle.performTouchInput {
             val start = center
@@ -130,12 +160,19 @@ class AssistantDragHandleTest {
     }
 
     @Test
-    fun aReducedMotionDragStillRequestsTheHandoffWithoutMovingTheHandle() {
+    fun aReducedMotionDragStillRequestsTheHandoffWithoutMovingTheHandle() =
+        verifyStationaryHandoff(MotionPolicy(reduceMotion = true))
+
+    @Test
+    fun zeroSystemScaleKeepsTheHandoffFunctionalWithoutMovingTheHandle() =
+        verifyStationaryHandoff(MotionPolicy(reduceMotion = false, durationScale = 0f))
+
+    private fun verifyStationaryHandoff(policy: MotionPolicy) {
         var handoffs = 0
         val progress = mutableListOf<Float>()
         compose.setContent {
             CompositionLocalProvider(
-                LocalMotionPolicy provides MotionPolicy(reduceMotion = true),
+                LocalMotionPolicy provides policy,
             ) {
                 MaterialTheme {
                     Box(Modifier.size(360.dp, 640.dp)) {

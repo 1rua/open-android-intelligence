@@ -1,9 +1,24 @@
 package com.openandroidintelligence.plugin.ui
 
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -12,6 +27,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 /**
  * 声明式 UI 宿主渲染器的契约测试。
@@ -117,7 +133,10 @@ class PluginDeclarativeUiTest {
             root = UiComponent.Toggle(id = "g", label = "启用通知", value = false, action = UiActionId.SET_SETTING),
         )
         val sink = renderContribution(contribution)
-        compose.onNodeWithText("启用通知").performClick()
+        val toggle = compose.onNodeWithText("启用通知")
+        toggle.assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Switch))
+            .assertHeightIsAtLeast(48.dp).assertIsOff().performClick()
+        toggle.assertIsOff()
         assertEquals(1, sink.received.size)
         assertEquals("g", sink.received[0].first)
         assertEquals(UiActionId.SET_SETTING, sink.received[0].second)
@@ -125,6 +144,7 @@ class PluginDeclarativeUiTest {
     }
 
     @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun selectSendsChosenOptionThroughInjectedSink() {
         val contribution = UiContribution(
             id = "c",
@@ -141,11 +161,58 @@ class PluginDeclarativeUiTest {
             ),
         )
         val sink = renderContribution(contribution)
-        compose.onNodeWithText("选项乙").performClick()
+        val group = SemanticsMatcher.keyIsDefined(SemanticsProperties.SelectableGroup)
+        val radio = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton)
+        val first = compose.onNodeWithText("选项甲")
+        val second = compose.onNodeWithText("选项乙")
+        first.assertHeightIsAtLeast(48.dp).assert(radio).assert(hasAnyAncestor(group)).assertIsSelected()
+        second.assertHeightIsAtLeast(48.dp).assert(radio).assert(hasAnyAncestor(group)).assertIsNotSelected()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        val firstBounds = first.fetchSemanticsNode().boundsInRoot
+        val secondBounds = second.fetchSemanticsNode().boundsInRoot
+        assertTrue(firstBounds.bottom <= secondBounds.top)
+        // 选择仅提交给宿主，收到新的贡献树之前不篡改当前选中项。
+        first.assertIsSelected()
+        second.assertIsNotSelected()
         assertEquals(1, sink.received.size)
         assertEquals("sel", sink.received[0].first)
         assertEquals(UiActionId.SET_SETTING, sink.received[0].second)
         assertEquals(PluginUiActionValue.ChoiceValue("b"), sink.received[0].third)
+        second.performTouchInput { click() }
+        compose.runOnIdle {
+            assertEquals(2, sink.received.size)
+            assertEquals(sink.received.first(), sink.received.last())
+        }
+    }
+
+    @Test
+    fun selectWithoutAnActionExposesDisabledChoicesWithoutSubmitting() {
+        val readOnly = UiComponent.Select(
+            id = "sel", label = "数据源", value = "a",
+            options = listOf(UiSelectOption("a", "选项甲"), UiSelectOption("b", "选项乙")),
+            action = null,
+        )
+        val sink = renderContribution(UiContribution("c", null, readOnly))
+        compose.onNodeWithText("选项甲").assertIsSelected().assertIsNotEnabled()
+        compose.onNodeWithText("选项乙").assertIsNotEnabled().performTouchInput { click() }
+        compose.onNodeWithText("选项乙").performSemanticsAction(SemanticsActions.OnClick)
+        assertTrue(sink.received.isEmpty())
+    }
+
+    @Test
+    fun readOnlyToggleCannotSubmitFromAccessibilityAction() {
+        val toggle = UiComponent.Toggle("readonly", "仅供查看", true, null)
+        val sink = renderContribution(UiContribution("c", null, toggle))
+        compose.onNodeWithText("仅供查看").assertIsNotEnabled().performSemanticsAction(SemanticsActions.OnClick)
+        assertTrue(sink.received.isEmpty())
+    }
+
+    @Test
+    fun undeclaredActionCannotDispatchEvenFromAPointerTap() {
+        val sink = renderContribution(UiContribution("c", null, UiComponent.Button("b", "只读动作", null)))
+        compose.onNodeWithText("只读动作").assertHeightIsAtLeast(48.dp).assertIsNotEnabled()
+            .performTouchInput { click() }
+        assertTrue(sink.received.isEmpty())
     }
 
     @Test

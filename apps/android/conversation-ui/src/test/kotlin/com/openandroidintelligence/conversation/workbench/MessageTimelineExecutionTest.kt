@@ -5,16 +5,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertCountEquals
-import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.MessageReasoning
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
@@ -22,6 +23,7 @@ import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import kotlin.test.assertTrue
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -29,7 +31,6 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
-import kotlin.test.assertTrue
 
 /**
  * 回合级执行步骤在真实 [MessageTimeline] 中的界面契约（R3）：
@@ -110,7 +111,13 @@ class MessageTimelineExecutionTest {
         compose.setContent { MaterialTheme { MessageTimeline(listOf(entry)) } }
 
         val process = compose.onNodeWithText("1 次工具调用")
-        process.performClick()
+        val width = process.fetchSemanticsNode().boundsInRoot.width
+        compose.mainClock.autoAdvance = false
+        process.performTouchInput { down(center) }
+        compose.mainClock.advanceTimeBy(300)
+        assertEquals(width, process.fetchSemanticsNode().boundsInRoot.width, 0.5f)
+        process.performTouchInput { up() }
+        compose.mainClock.autoAdvance = true
         val tool = compose.onNodeWithText("[bash]", substring = true)
         tool.performClick()
         compose.onNodeWithContentDescription("复制").assertIsDisplayed().performClick()

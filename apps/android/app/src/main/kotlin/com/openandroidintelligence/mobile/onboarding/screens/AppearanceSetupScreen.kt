@@ -14,7 +14,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
+import com.openandroidintelligence.design.components.PrimaryAction
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -22,8 +22,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.sp
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.ThemePalette
 import com.openandroidintelligence.mobile.AppearanceSettings
@@ -50,10 +48,9 @@ fun AppearanceSetupScreen(
                 .padding(horizontal = Dimensions.ScreenHorizontal),
             verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
         ) {
-            Text("PERSONALIZATION", style = MaterialTheme.typography.labelSmall, letterSpacing = 2.sp,
+            Text("PERSONALIZATION", style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(stringResource(UiR.string.common_onboarding_appearance_title), fontSize = 30.sp, lineHeight = 34.sp, fontWeight = FontWeight.ExtraBold,
-                letterSpacing = (-0.9).sp, color = MaterialTheme.colorScheme.onSurface)
+            Text(stringResource(UiR.string.common_onboarding_appearance_title), style = MaterialTheme.typography.headlineLarge, color = MaterialTheme.colorScheme.onSurface)
             Text(stringResource(UiR.string.common_onboarding_appearance_desc), style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(Dimensions.SpaceSmall))
@@ -72,9 +69,8 @@ fun AppearanceSetupScreen(
                 .navigationBarsPadding().padding(horizontal = Dimensions.ScreenHorizontal, vertical = Dimensions.SpaceMedium),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Button(
+            PrimaryAction(
                 onClick = onNext,
-                shape = MaterialTheme.shapes.medium,
                 modifier = Modifier.widthIn(max = Dimensions.FormWidth).fillMaxWidth()
                     .heightIn(min = Dimensions.MinimumTouchTarget + Dimensions.SpaceSmall)
                     .testTag("onboarding-appearance-next"),

@@ -40,7 +40,6 @@ import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.components.noticeText
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
-import com.openandroidintelligence.conversation.theme.LocalWindowMaxWidth
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -762,29 +761,28 @@ class WorkbenchLayoutRegressionTest {
     }
 
     @Test
+    @org.robolectric.annotation.Config(qualifiers = "w1000dp-h850dp-mdpi")
     fun workbenchRespectsOwnNarrowConstraintsAndPreservesStateAcrossOverrideToggle() {
         val controller = sidebarController()
         var widthOverride by mutableStateOf<androidx.compose.ui.unit.Dp?>(null)
         compose.setContent {
             MaterialTheme {
-                // 外层故意提供宽屏 LocalWindowMaxWidth，但自身容器仅 411dp 且未传入 availableWidthOverride
-                CompositionLocalProvider(LocalWindowMaxWidth provides 1000.dp) {
-                    Box(Modifier.size(411.dp, 800.dp)) {
-                        WorkbenchScreen(
-                            controller = controller,
-                            gatewayLabel = "gateway",
-                            onOpenSettings = {},
-                            onPickCamera = {},
-                            onPickGallery = {},
-                            onPickDocument = {},
-                            onVoiceInput = {},
-                            onLogout = {},
-                            settingsOpen = true,
-                            onSettingsOpenChange = {},
-                            settingsPanel = { onClose -> SidebarSettingsFixture(onClose, {}) },
-                            availableWidthOverride = widthOverride,
-                        )
-                    }
+                // 实际运行在宽窗里，容器保持手机宽度。
+                Box(Modifier.size(411.dp, 800.dp)) {
+                    WorkbenchScreen(
+                        controller = controller,
+                        gatewayLabel = "gateway",
+                        onOpenSettings = {},
+                        onPickCamera = {},
+                        onPickGallery = {},
+                        onPickDocument = {},
+                        onVoiceInput = {},
+                        onLogout = {},
+                        settingsOpen = true,
+                        onSettingsOpenChange = {},
+                        settingsPanel = { onClose -> SidebarSettingsFixture(onClose, {}) },
+                        availableWidthOverride = widthOverride,
+                    )
                 }
             }
         }

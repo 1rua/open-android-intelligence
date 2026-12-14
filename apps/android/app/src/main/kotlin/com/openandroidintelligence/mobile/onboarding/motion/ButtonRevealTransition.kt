@@ -43,15 +43,6 @@ import kotlin.math.min
  *    outlineVariant 描边，网格用 outline 低透明度。全部走 MaterialTheme，禁止硬编码色值。
  */
 
-/**
- * 页面级转场时长（毫秒）。
- *
- * 比 [MotionSpecs.Emphasized]（500ms）长：几何展开要横跨整块屏幕，500ms 会让扩散显得
- * 仓促、像「闪一下」；780ms 让视线有时间跟随前沿从按钮走到页面四角。仍然是单次、非循环
- * 的转场，不会拖慢交互（点击后内容从 42% 就开始浮现）。
- */
-internal const val RevealDurationMillis = 780
-
 /** 登录内容开始浮现的进度点：0.42 之前仍是引导页主导，之后覆盖面已推过页面中部。 */
 private const val ContentRevealStart = 0.42f
 
@@ -148,7 +139,7 @@ fun ButtonRevealTransition(
                         // 减少动态：退化为纯 alpha 交叉淡化，不做位移与缩放。
                         alpha = progress
                     } else {
-                        // 内容缓动与展开分离：展开用 Emphasized（先缓后急），内容浮现用
+                        // 覆盖面按主题 Effects 过渡，内容浮现用
                         // EmphasizedDecelerate（先快后缓），避免两者同曲线导致「一起卡住」。
                         val appear = MotionSpecs.EmphasizedDecelerateEasing
                             .transform(contentAlphaAt(progress))

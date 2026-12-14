@@ -16,6 +16,8 @@ android {
 
 dependencies {
     api(project(":control-ports"))
+    // 原生浮窗与设计系统共用 Material Components，无需接入 Compose 运行时。
+    implementation("com.google.android.material:material:1.14.0")
     // 无障碍按需截图的系统壳实现 capability-ports 里的 AccessibilityScreenshotRuntime。
     // 依赖方向是 screen-control → capability-ports，反向不存在，因此不会形成循环。
     implementation(project(":capability-ports"))

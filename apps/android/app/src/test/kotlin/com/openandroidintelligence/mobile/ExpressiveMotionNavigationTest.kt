@@ -179,17 +179,17 @@ class ExpressiveMotionNavigationTest {
     }
 
     @Test
-    fun remoteLoginSharedBoundsAndMorphingButtonsWorkInStandardMode() {
+    fun remoteLoginSharedBoundsAndPrimaryButtonsWorkInStandardMode() {
         assertRemoteLoginMotion(MotionPolicy(reduceMotion = false, durationScale = 1f))
     }
 
     @Test
-    fun remoteLoginSharedBoundsAndMorphingButtonsDegradeWithReduceMotion() {
+    fun remoteLoginSharedBoundsAndPrimaryButtonsDegradeWithReduceMotion() {
         assertRemoteLoginMotion(MotionPolicy(reduceMotion = true, durationScale = 1f))
     }
 
     @Test
-    fun remoteLoginSharedBoundsAndMorphingButtonsDegradeWithZeroDurationScale() {
+    fun remoteLoginSharedBoundsAndPrimaryButtonsDegradeWithZeroDurationScale() {
         assertRemoteLoginMotion(MotionPolicy(reduceMotion = false, durationScale = 0f))
     }
 
@@ -297,7 +297,7 @@ class ExpressiveMotionNavigationTest {
             }
         }
 
-        // 官方模式：GitHub 主按钮复用 M3MorphingButton，保留 Button 语义与 >= 48dp 热区
+        // 官方模式：GitHub 主按钮复用官方组件，保留 Button 语义与 >= 48dp 热区
         val githubLabel = context.getString(UiR.string.remote_login_github)
         compose.onNodeWithTag("remote-official-login").assertIsDisplayed()
         compose.onNodeWithText(githubLabel)

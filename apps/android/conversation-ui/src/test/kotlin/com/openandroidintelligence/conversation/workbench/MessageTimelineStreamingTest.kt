@@ -1,10 +1,16 @@
 package com.openandroidintelligence.conversation.workbench
 
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import com.openandroidintelligence.ui.design.LocalMotionPolicy
+import com.openandroidintelligence.ui.design.MotionPolicy
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -18,13 +24,18 @@ class MessageTimelineStreamingTest {
     val compose = createComposeRule()
 
     @Test
-    fun thinkingIndicatorRendersLabelAndDots() {
+    fun thinkingIndicatorExposesIndeterminateProgressEvenWhenSystemAnimationsAreOff() {
         compose.setContent {
             MaterialTheme {
-                ThinkingIndicator()
+                CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(durationScale = 0f)) {
+                    ThinkingIndicator()
+                }
             }
         }
         compose.onNodeWithText("正在思考").assertIsDisplayed()
+        compose.onNode(
+            SemanticsMatcher.expectValue(SemanticsProperties.ProgressBarRangeInfo, ProgressBarRangeInfo.Indeterminate),
+        ).assertIsDisplayed()
     }
 
     @Test

@@ -35,12 +35,11 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.TextUnit
-import androidx.compose.ui.unit.sp
 import com.openandroidintelligence.conversation.theme.Dimensions
-import kotlinx.coroutines.delay
 import java.util.LinkedHashMap
 import kotlin.math.ceil
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
 /**
  * KaTeX 数学公式渲染入口。
@@ -101,7 +100,6 @@ internal const val MARKDOWN_MATH_FALLBACK_TAG: String = "markdown_math_fallback"
 
 private val MARKDOWN_MATH_MIN_HEIGHT = Dimensions.MathPlaceholderHeight
 private const val STREAMING_MATH_DEBOUNCE_MS = 120L
-private val DEFAULT_MATH_FONT_SIZE = 16.sp
 
 /**
  * 块级公式展示组件：
@@ -112,7 +110,7 @@ private val DEFAULT_MATH_FONT_SIZE = 16.sp
 fun MarkdownMathBlock(
     latex: String,
     modifier: Modifier = Modifier,
-    fontSize: TextUnit = 16.sp,
+    fontSize: TextUnit = MaterialTheme.typography.bodyLarge.fontSize,
     isStreaming: Boolean = false,
     isComplete: Boolean = true,
 ) {
@@ -269,7 +267,7 @@ private fun rememberMathRenderRequest(
     textColor: Color,
     density: Density,
 ): MathRenderRequest {
-    val fontPx = resolveFontSizePx(fontSize, density)
+    val fontPx = resolveFontSizePx(fontSize, density, MaterialTheme.typography.bodyLarge.fontSize)
     val cssFontPx = fontPx / density.density
     val colorArgb = textColor.toArgb()
     val densityPercent = (density.density * 100f).roundToInt().coerceAtLeast(10)
@@ -400,10 +398,10 @@ private fun MarkdownMathFallback(
     )
 }
 
-/** 把 Compose 的 TextUnit 解析成物理像素；Unspecified/非法值回落到 16sp。 */
-private fun resolveFontSizePx(fontSize: TextUnit, density: Density): Float {
-    val resolved = if (fontSize == TextUnit.Unspecified) DEFAULT_MATH_FONT_SIZE else fontSize
+/** 把 Compose 的 TextUnit 解析成物理像素；未指定或非法时使用当前主题的正文字号。 */
+private fun resolveFontSizePx(fontSize: TextUnit, density: Density, fallback: TextUnit): Float {
+    val resolved = if (fontSize == TextUnit.Unspecified) fallback else fontSize
     val pixels = with(density) { resolved.toPx() }
     if (pixels.isFinite() && pixels > 0f) return pixels
-    return with(density) { DEFAULT_MATH_FONT_SIZE.toPx() }
+    return with(density) { fallback.toPx() }
 }

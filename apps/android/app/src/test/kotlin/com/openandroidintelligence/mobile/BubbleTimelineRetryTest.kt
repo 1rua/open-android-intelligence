@@ -4,6 +4,11 @@ import android.app.Application
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -37,6 +42,35 @@ import com.openandroidintelligence.ui.resources.R as UiR
 class BubbleTimelineRetryTest {
     @get:Rule val compose = createComposeRule()
     private val context get() = ApplicationProvider.getApplicationContext<Application>()
+
+    @Test fun compactWindowSeparatesListAndCloseActionsAndExposesTitleAsHeading() {
+        val list = context.getString(UiR.string.conv_bubble_action_session_list)
+        val close = context.getString(UiR.string.common_action_close)
+        var browsed = 0
+        var closed = 0
+        val selected = androidx.compose.runtime.mutableStateOf(true)
+        compose.setContent {
+            OpenAndroidIntelligenceTheme {
+                BubbleFrame(
+                    title = if (selected.value) "测试会话" else "全部会话",
+                    onShowBrowser = if (selected.value) ({ browsed++; selected.value = false }) else null,
+                    onClose = { closed++ },
+                ) {
+                    androidx.compose.material3.Text("正文")
+                }
+            }
+        }
+        compose.onNodeWithText("测试会话")
+            .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading))
+        compose.onNodeWithText(list).assertHeightIsAtLeast(48.dp).performClick()
+        compose.onNodeWithText(list).assertDoesNotExist()
+        compose.onNodeWithText("全部会话").assertIsDisplayed()
+        compose.onNodeWithText("正文").assertIsDisplayed()
+        assertEquals(1, browsed)
+        assertEquals(0, closed)
+        compose.onNodeWithText(close).assertHeightIsAtLeast(48.dp).performClick()
+        assertEquals(1, closed)
+    }
 
     @Test fun `正文可读时只重试当前会话的可恢复事件订阅故障`() {
         val retryLabel = context.getString(UiR.string.common_action_retry)
