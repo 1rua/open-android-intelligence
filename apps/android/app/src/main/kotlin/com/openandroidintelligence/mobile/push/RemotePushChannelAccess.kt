@@ -10,7 +10,9 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcCancellationEvide
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcSendGuard
 import com.openandroidintelligence.gateway.schema.JsonValue
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -28,13 +30,25 @@ internal class RemotePushChannel(
         object : RemoteRpcChannel by channel {
             override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
                 val stage = dispatch?.stage
-                requireCurrentBeforeRequest(beforeRequest, stage)
+                val context = currentCoroutineContext()
+                requireCurrentBeforeRequest(beforeRequest, stage, context)
+                if (dispatch == null) {
+                    val result = channel.invoke(method, params, requestId, timeoutMs)
+                    check(isCurrent()) { "PUSH_SESSION_CHANGED" }
+                    return result
+                }
+                // 每片正文与最终提交都在获得发送权后重新核验，随后由 RPC 在同一把锁下认领。
+                val guard = RemoteRpcSendGuard(context[RemotePushAttempt]?.authorizationLock ?: dispatch) {
+                    requireCurrentBeforeRequest(beforeRequest, stage, context)
+                    true
+                }
                 val result = try {
-                    if (dispatch != null && stage == DispatchStage.SUBMITTING) {
-                        dispatch.submit(channel, method, params, requestId, timeoutMs)
-                    } else channel.invoke(method, params, requestId, timeoutMs)
+                    withContext(guard) {
+                        if (stage == DispatchStage.SUBMITTING) dispatch.submit(channel, method, params, requestId, timeoutMs)
+                        else channel.invoke(method, params, requestId, timeoutMs)
+                    }
                 } catch (failure: RemoteRpcException) {
-                    throw dispatch?.classify(stage, failure) ?: failure
+                    throw dispatch.classify(stage, failure)
                 }
                 if (!isCurrent()) {
                     if (stage == DispatchStage.PREPARING) throw RemotePushNotDispatched("PUSH_SESSION_CHANGED")
@@ -44,8 +58,7 @@ internal class RemotePushChannel(
             }
         }
 
-    private suspend fun requireCurrentBeforeRequest(beforeRequest: () -> Unit, stage: DispatchStage?) {
-        val context = currentCoroutineContext()
+    private fun requireCurrentBeforeRequest(beforeRequest: () -> Unit, stage: DispatchStage?, context: CoroutineContext) {
         try {
             beforeRequest()
             context.ensureActive()
@@ -82,8 +95,8 @@ internal class RemotePushChannel(
                     RemotePushResult.UNKNOWN -> PushOutcome.OUTCOME_UNKNOWN
                 }
             } catch (cancelled: CancellationException) {
-                if (cancelled !is RemotePushNotDispatched && dispatch.definitelyNotSubmitted) {
-                    cancelled.addSuppressed(RemotePushUnsent(requestId))
+                if (cancelled is RemotePushNotDispatched || dispatch.definitelyNotSubmitted) {
+                    currentCoroutineContext()[RemotePushAttempt]?.confirmNotSent()
                 }
                 throw cancelled
             }

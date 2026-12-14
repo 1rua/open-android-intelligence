@@ -6,6 +6,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.currentCoroutineContext
 
 /** 仅向已选会话直发一条完整消息，目录不可用时保留原目标。 */
 class RemotePushTransport(
@@ -22,6 +23,7 @@ class RemotePushTransport(
         beginDispatch: () -> Unit,
     ): PushOutcome {
         val target = delivery.endpoint.remoteTarget
+        val attempt = currentCoroutineContext()[RemotePushAttempt]
         if (!stillAuthorized() || !identityCurrent(target)) return PushOutcome.NOT_SENT
         var dispatchStarted = false
         val outcome = withSession(target) { session ->
@@ -35,11 +37,20 @@ class RemotePushTransport(
                 beforeSend()
                 beginDispatch()
                 dispatchStarted = true
-                // 加密提交期间随时可能撤权，写帧前再次核对。
-                beforeSend()
+                checkAfterPersistence(attempt, ::beforeSend)
             }
         }
         return outcome ?: if (dispatchStarted) PushOutcome.OUTCOME_UNKNOWN else PushOutcome.NOT_SENT
+    }
+
+    // 加密提交期间随时可能撤权，写帧前再次核对。
+    private fun checkAfterPersistence(attempt: RemotePushAttempt?, beforeSend: () -> Unit) {
+        try {
+            beforeSend()
+        } catch (revoked: RemotePushNotDispatched) {
+            attempt?.confirmNotSent()
+            throw revoked
+        }
     }
 }
 

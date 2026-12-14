@@ -4,6 +4,8 @@ import com.openandroidintelligence.control.remote.ControlOrigin
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 
 /** 四级展示名称随队列和选择保存，名称不参与投递身份。 */
@@ -91,8 +93,13 @@ internal class RemotePushNotDispatched(code: String, cause: Throwable? = null) :
     init { if (cause != null) initCause(cause) }
 }
 
-/** 取消证据只属于当前投递。旧重试产生的异常不能证明新请求没有派发。 */
-internal class RemotePushUnsent(val requestId: String) : Throwable(null, null, false, false)
+/** 每次尝试独立创建，发送认领与本机授权变更共用队列锁。 */
+internal class RemotePushAttempt(val authorizationLock: Any) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<RemotePushAttempt>
 
-internal fun CancellationException.provesNotSent(requestId: String): Boolean =
-    this is RemotePushNotDispatched || suppressed.any { it is RemotePushUnsent && it.requestId === requestId }
+    // 整体超时可能替换原始取消异常，未派发证据只存放在本轮尝试内。
+    var confirmedNotSent = false
+        private set
+
+    fun confirmNotSent() { confirmedNotSent = true }
+}

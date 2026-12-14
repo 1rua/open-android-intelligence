@@ -195,6 +195,7 @@ AccessibilityServiceWiringTest
 DeviceAuthorizationCopyTest
 DevicePushCycleTest
 DevicePushInstallationPolicyTest
+DevicePushMessageResourcesTest
 DevicePushRuntimeTest
 InstalledNotificationAppCacheTest
 InstalledNotificationAppsTest

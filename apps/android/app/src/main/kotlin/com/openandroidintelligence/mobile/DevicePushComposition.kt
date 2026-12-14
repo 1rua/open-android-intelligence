@@ -13,6 +13,7 @@ import android.app.job.JobParameters
 import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ComponentName
+import android.content.Context
 import com.openandroidintelligence.mobile.push.*
 import com.openandroidintelligence.capability.DevicePushSourcesRegistry
 import com.openandroidintelligence.capability.DevicePushSources
@@ -68,12 +69,7 @@ class DevicePushComposition(private val app: OpenAndroidIntelligenceApplication,
         null
     }
     private val transport = runtime?.let {
-        val templates = PushMessageTemplates(
-            app.getString(UiR.string.push_message_notification),
-            app.getString(UiR.string.push_message_notification_with_title),
-            app.getString(UiR.string.push_message_sms),
-        )
-        RemotePushTransport(templates, app.backgroundRemoteRuntime.pushDirectory::withSession, identity::isCurrent)
+        RemotePushTransport(loadPushMessageTemplates(app), app.backgroundRemoteRuntime.pushDirectory::withSession, identity::isCurrent)
     }
     private val emergencyObserver=com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry.observeEmergencyStop {
         runtime?.onEmergencyStop()
@@ -184,6 +180,13 @@ class DevicePushComposition(private val app: OpenAndroidIntelligenceApplication,
         const val DELIVERY_JOB = 1874511
     }
 }
+
+/** 收件会话始终使用固定的中文消息格式，应用界面语言不影响推送。 */
+internal fun loadPushMessageTemplates(context: Context) = PushMessageTemplates(
+    notification = context.getString(UiR.string.push_message_notification),
+    titledNotification = context.getString(UiR.string.push_message_notification_with_title),
+    sms = context.getString(UiR.string.push_message_sms),
+)
 
 internal fun capturePushNotification(
     local: DevicePushRuntime,

@@ -168,7 +168,7 @@ data class PushEvent(
 
 data class PushDelivery(val event: PushEvent, val endpoint: PushEndpoint, val requestId: String)
 
-/** 写帧前先将本次请求标记为结果未知，只有确证未发才恢复待发。 */
+/** 最终提交前将本次请求标记为结果未知，只有确证未提交才恢复待发。 */
 internal data class PushDispatch(
     val requestId: String = "push_" + UUID.randomUUID().toString().replace("-", ""),
     val outcomeUnknown: Boolean = false,
@@ -181,7 +181,7 @@ data class PushFailure(val eventId: String, val reason: PushOutcome)
 /** 目标暂不可用时保留本机配置和队列。 */
 enum class EndpointVerification { VALID, UNAVAILABLE }
 
-/** 发送正文前必须执行 beginDispatch，每条出站请求前复核 stillAuthorized。 */
+/** 每条出站请求（含正文分片）前复核 stillAuthorized，仅在最终提交前执行 beginDispatch。 */
 interface PushTransport {
     suspend fun verifyEndpoint(endpoint: PushEndpoint): EndpointVerification
     suspend fun send(delivery: PushDelivery, stillAuthorized: () -> Boolean, beginDispatch: () -> Unit): PushOutcome

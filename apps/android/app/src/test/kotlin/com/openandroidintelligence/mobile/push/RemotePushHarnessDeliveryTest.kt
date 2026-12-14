@@ -15,8 +15,12 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.ByteArrayOutputStream
 import java.util.Base64
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -24,6 +28,107 @@ import org.junit.Test
 /** 外部只替换 Host 字节通道，走生产连接的 RPC 编码、响应关联和双层结果解包。 */
 class RemotePushHarnessDeliveryTest {
     private val target = testPushEndpoint("desktop").remoteTarget
+
+    @Test fun 等待发送锁时撤销系统通知权限不得发出正文且恢复后可重试() = runTest {
+        var granted = true
+        val runtime = enqueue(PushSystemAccess { granted })
+        val wire = Wire(mapOf("accepted" to true), pauseAt = "call")
+        val attempt = async { runtime.deliver(wire.transport(backgroundScope)) }
+        wire.waiting.await()
+        granted = false
+        wire.resume.complete(Unit)
+
+        val result = attempt.await()
+        assertTrue(wire.steps.isEmpty())
+        assertEquals(1, result.pending)
+        assertEquals(0, runtime.snapshot().unknownDeliveries)
+        granted = true
+        val retry = Wire(mapOf("accepted" to true))
+        assertEquals(1, runtime.deliver(retry.transport(backgroundScope)).delivered)
+        assertEquals(1, retry.messages.size)
+    }
+
+    @Test fun 长通知第二片或最终提交等待发送锁时撤权不得发出该帧() = runTest {
+        for (pause in listOf("chunk", "commit")) {
+            var granted = true
+            val runtime = enqueue(PushSystemAccess { granted }, "文".repeat(700_000))
+            val wire = Wire(mapOf("accepted" to true), pauseAt = pause)
+            val attempt = async { runtime.deliver(wire.transport(backgroundScope)) }
+            wire.waiting.await()
+            val previous = wire.steps.toList()
+            assertEquals("chunk", previous.last())
+            granted = false
+            wire.resume.complete(Unit)
+
+            assertEquals(1, attempt.await().pending)
+            assertEquals(previous, wire.steps)
+            assertTrue(wire.messages.isEmpty())
+            assertEquals(0, runtime.snapshot().unknownDeliveries)
+            granted = true
+            val retry = Wire(mapOf("accepted" to true))
+            assertEquals(1, runtime.deliver(retry.transport(backgroundScope)).delivered)
+            assertEquals(1, retry.messages.size)
+        }
+    }
+
+    @Test fun 等待发送锁超时不会迟发或阻止原请求重试() = runTest {
+        val runtime = enqueue(PushSystemAccess { true })
+        val wire = Wire(mapOf("accepted" to true), pauseAt = "call")
+        val attempt = async { runtime.deliver(wire.transport(backgroundScope)) }
+        wire.waiting.await()
+        assertEquals(1, attempt.await().failures)
+        wire.resume.complete(Unit)
+        yield()
+        assertTrue(wire.steps.isEmpty())
+        assertEquals(0, runtime.snapshot().unknownDeliveries)
+
+        val retry = Wire(mapOf("accepted" to true))
+        assertEquals(1, runtime.deliver(retry.transport(backgroundScope)).delivered)
+        assertEquals(1, retry.messages.size)
+    }
+
+    @Test fun 重试已提交后收到上次尝试的取消不能再解封() = runTest {
+        var granted = true
+        val runtime = enqueue(PushSystemAccess { granted })
+        val first = Wire(mapOf("accepted" to true), pauseAt = "call")
+        val retry = Wire(mapOf("accepted" to true))
+        val previous = CompletableDeferred<CancellationException>()
+        val transport = RemotePushTransport(testPushTemplates, { selected, action ->
+            if (previous.isCompleted) {
+                action(retry.bind(selected, backgroundScope))
+                throw previous.await()
+            }
+            try {
+                action(first.bind(selected, backgroundScope))
+            } catch (cancelled: CancellationException) {
+                previous.complete(cancelled)
+                throw cancelled
+            }
+        }) { true }
+
+        val attempt = async { runtime.deliver(transport) }
+        first.waiting.await()
+        granted = false
+        first.resume.complete(Unit)
+        assertEquals(1, attempt.await().pending)
+        assertEquals(0, runtime.snapshot().unknownDeliveries)
+        granted = true
+        assertEquals(1, runtime.deliver(transport).pending)
+        assertEquals(1, runtime.snapshot().unknownDeliveries)
+        assertEquals(0, runtime.deliver(transport).attempted)
+        assertEquals(1, retry.messages.size)
+    }
+
+    private fun enqueue(access: PushSystemAccess, body: String = "正文"): DevicePushRuntime {
+        val store = EncryptedPushStateStore("send-lock", InMemoryOutboxPersistence(), SecretKeySpec(ByteArray(32), "AES"))
+        val clock = TestPushClock()
+        val runtime = DevicePushRuntime(store, access, clock).apply { signInForPush(target.endpoint()) }
+        val settings = NotificationPushSettings(true, NotificationPushScope(setOf("test.app")), setOf(target.endpoint()))
+        runtime.configure(PushConfiguration(notifications = settings))
+        assertEquals(PushCaptureStatus.ENQUEUED,
+            runtime.onNotification(PushNotification("key", "test.app", clock.epoch, "标题", body)).status)
+        return runtime
+    }
 
     @Test fun 单条长文本进入指定收件箱且仅接受布尔真回执() = runTest {
         val text = "【短信】\n发件人：10086\n正文：\n" + "文".repeat(262_144) + "\n末尾 "
@@ -59,13 +164,15 @@ class RemotePushHarnessDeliveryTest {
         val wire = Wire(mapOf("accepted" to true))
         val session = wire.bind(target, backgroundScope)
         val text = "文😀\"\\\n".repeat(360_000)
-        var checks = 0
-        val result = session.sendText("request", text, { checks++ }) { wire.steps += "登记" }
+        val checkedFrames = mutableSetOf<Int>()
+        val result = session.sendText("request", text, {
+            checkedFrames += wire.steps.count { it != "登记" }
+        }) { wire.steps += "登记" }
         assertEquals(PushOutcome.DELIVERED, result)
         assertTrue(wire.totalBytes > RemoteProtocol.MAX_SECURE_MESSAGE_BYTES)
         // 官方 0.6.11 对同一合成文本按 512 KiB 分为九个传输片，最后一次提交。
         assertEquals(listOf("open") + List(9) { "chunk" } + listOf("登记", "commit", "close"), wire.steps)
-        assertEquals(wire.steps.size - 1, checks)
+        assertEquals((0..11).toSet(), checkedFrames)
         val content = JsonFields.array(JsonFields.field(wire.messages.single(), "content"))
         val block = JsonFields.obj(content?.items?.single())
         assertEquals("text", JsonFields.string(block, "type"))
@@ -103,7 +210,10 @@ class RemotePushHarnessDeliveryTest {
     private class Wire(
         private val receipt: Map<String, Any>,
         private val disconnectAt: String? = null,
+        private val pauseAt: String? = null,
     ) : RemoteMessageTransport {
+        val waiting = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
         private var receive: ((ByteArray) -> Unit)? = null
         private var closed: ((String) -> Unit)? = null
         val messages = mutableListOf<JsonValue.JObject>()
@@ -125,13 +235,20 @@ class RemotePushHarnessDeliveryTest {
             return channel.bindSession(target, { true }) { listOf(HarnessSessionCarrier(it)) }
         }
 
-        override suspend fun send(bytes: ByteArray) {
+        override suspend fun send(bytes: ByteArray) = send(bytes) { true }
+
+        override suspend fun send(bytes: ByteArray, canSend: () -> Boolean) {
             val decoded = secure.encode(bytes).mapNotNull(secure::decode).single()
             val request = JsonFields.obj(Json.parse(decoded.decodeToString()))
             val id = checkNotNull(JsonFields.string(request, "id"))
             val payload = JsonFields.obj(JsonFields.field(request, "payload"))
             val method = checkNotNull(JsonFields.string(payload, "method"))
             val call = checkNotNull(JsonFields.obj(JsonFields.field(payload, "params")))
+            if (method.substringAfterLast('.') == pauseAt && (pauseAt != "chunk" || nextIndex == 1L)) {
+                waiting.complete(Unit)
+                resume.await()
+            }
+            if (!canSend()) return
             steps += method.substringAfterLast('.')
             val result = if (method == "harness.remote.call") prompt(call) else transfer(method, call)
             if (steps.last() == disconnectAt) {

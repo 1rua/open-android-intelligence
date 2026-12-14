@@ -11,6 +11,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.IOException
 import java.util.logging.Logger
@@ -246,7 +247,7 @@ class DevicePushRuntime(
         val allowedKinds = PushKind.entries.filter { permittedRevision(it, null) }.toSet()
         state.events.asSequence().filter { it.event.kind in allowedKinds }
             .flatMap { queued -> queued.targets.asSequence().filterNot { it.value.outcomeUnknown }
-                .map { PushDelivery(queued.event, it.key, it.value.requestId.toCharArray().concatToString()) } }
+                .map { PushDelivery(queued.event, it.key, it.value.requestId) } }
             .filter { accountPermits(it.endpoint) }
             .take(limit).toList()
     }
@@ -306,15 +307,18 @@ class DevicePushRuntime(
         if (transport.verifyEndpoint(delivery.endpoint) != EndpointVerification.VALID) return AttemptOutcome.FAILED
         val stillAuthorized = { synchronized(lock) { authorized(delivery, epoch, revision) } }
         if (!stillAuthorized()) return AttemptOutcome.SKIPPED
+        val attempt = RemotePushAttempt(lock)
         val outcome = try {
-            transport.send(delivery, stillAuthorized) {
-                synchronized(lock) {
-                    if (!stillAuthorized()) throw RemotePushNotDispatched("PUSH_AUTHORIZATION_CHANGED")
-                    markDispatchLocked(delivery)
+            withContext(attempt) {
+                transport.send(delivery, stillAuthorized) {
+                    synchronized(lock) {
+                        if (!stillAuthorized()) throw RemotePushNotDispatched("PUSH_AUTHORIZATION_CHANGED")
+                        markDispatchLocked(delivery)
+                    }
                 }
             }
         } catch (cancelled: CancellationException) {
-            if (cancelled.provesNotSent(delivery.requestId)) {
+            if (attempt.confirmedNotSent) {
                 synchronized(lock) { finishLocked(delivery, PushOutcome.NOT_SENT) }
             }
             throw cancelled
