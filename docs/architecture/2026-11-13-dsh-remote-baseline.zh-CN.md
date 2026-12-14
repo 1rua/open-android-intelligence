@@ -1,35 +1,26 @@
 ---
 status: accepted
 date: 2026-11-13
-implementation_status: not_started
+implementation_status: in_progress
 acceptance_status: pending
 issue: 185
-upstream_commit: ea1c0925f8be825a5f5afac32ad2d0b2c699f7f7
+upstream_commit: fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc
+historical_upstream_commit: ea1c0925f8be825a5f5afac32ad2d0b2c699f7f7
 ---
 
 # DSH Remote 固定事实与 OAI 适配边界
 
-本文件为[架构重构规格](../specs/2026-11-13-dsh-remote-architecture-refactor.md)提供可复核的
-上游事实。`accepted` 表示本次目标设计已接受；OAI 新通信、Virtual Host、Bridge 与控制
-能力均 `not_started`，目标平台和真实设备验收均 `pending`。不能把上游已有源码、文档中的
-实验记录或本次文档审查当作 OAI 已完成实现。
+本文件为[架构重构规格](../specs/2026-11-13-dsh-remote-architecture-refactor.md)提供上游证据。2026-11-13 的调查和后续逐项链接保留历史快照，当时对 OAI 是否已实现的判断不能当作当前状态。仓内实现与验收仍按对应提交和场景分别记录。
 
 ## 1. 固定版本与证据层级
 
-核实日期为 2026-11-13，上游固定为
-`liguobao/ds-harness-remote@ea1c0925f8be825a5f5afac32ad2d0b2c699f7f7`，
-提交时间为当日北京时间 17:45:16；插件声明版本为
-[0.6.5](https://github.com/liguobao/ds-harness-remote/blob/ea1c0925f8be825a5f5afac32ad2d0b2c699f7f7/packages/plugin/package.json#L1-L4)。
-这些是固定快照，不能推断未来 main、已发布 npm 包或官方线上服务已经同步。
-仓库一级源码与中文技术规范共同使用；存在历史章节或证据不一致时明确记录差异，
-不因示例类型存在就宣布互操作通过。Context7 检索没有收录该 Remote 仓库，
-因此未用 DeepSeek Harness 主仓库的文档替代 Remote 私有扩展事实。
+当前固定参考为 `liguobao/ds-harness-remote` 发布版 `0.6.11`，提交 `fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc`，核对的 main 为 `980e126f935d21ec1b5c456c24bbe0c40ddbd5a6`。仓库固定源文件和校验记录分别见 [Remote 互通清单](../../tools/remote-interop/fixtures/source.json) 与[发布版清单](../../tools/remote-interop/release-fixtures/source.json)。[上游发布源码](https://github.com/liguobao/ds-harness-remote/tree/fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc)与[已核对的 main](https://github.com/liguobao/ds-harness-remote/tree/980e126f935d21ec1b5c456c24bbe0c40ddbd5a6)是不同快照，不表示当前实际部署已经升级。
 
-本文区分三种结论：**上游已有**指固定提交的实现/规范，**OAI 目标新增**指本次需要实现的
-适配，**待验收**指尚无本项目目标平台证据。旧 OAI Core/Gateway 的现存实现属于迁移前事实，
-不能作为新架构的长期兼容要求；本次已确认不做旧账号、密钥、配对或历史迁移。
+以下第 2 至 6 节保留 2026-11-13 对 `ea1c0925f8be825a5f5afac32ad2d0b2c699f7f7`（插件 `0.6.5`）的历史调查与当时引用。其行号、旧能力描述、目标状态及验收记录只用于追溯，不自动作为 `0.6.11` 的结论。现行行为以[架构重构规格](../specs/2026-11-13-dsh-remote-architecture-refactor.md)、[手机控制契约](../contracts/oai-control-rpc-v1.md)及对应源码为准。
 
-## 2. 身份、账号与通信
+**证据范围**。源码固定、隔离自动化、真实 Host、手机设备和实际部署须分开记录。历史调查或新版源码存在都不证明新版真机、真实网络和各后端已经验收。
+
+## 2. 身份、账号与通信（2026-11-13 历史调查）
 
 | 项目 | 上游固定事实 | OAI 目标与限制 |
 | --- | --- | --- |

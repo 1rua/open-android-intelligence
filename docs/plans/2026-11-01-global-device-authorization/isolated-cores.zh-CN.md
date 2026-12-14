@@ -1,5 +1,7 @@
 # 隔离 Core 运行准备
 
+> 本文为旧 Core 架构的历史计划和证据，不适用于现行 DSH Remote 实现。主动推送及控机以[当前架构规格](../../specs/2026-11-13-dsh-remote-architecture-refactor.md)和[手机控制契约](../../contracts/oai-control-rpc-v1.md)为准。
+
 本目录提供 Android 全局授权验收使用的本地 Core A/B 准备工具。2026-11-01 已启动两个隔离 Core 并验证 HTTPS 和未认证拒绝；**尚未证明 App 可以登录或执行设备请求**。实体手机与模拟器的验收结论分别记录在[Terra 报告](../../reviews/2026-11-01-global-device-authorization-terra.zh-CN.md)。
 
 ## 隔离内容
