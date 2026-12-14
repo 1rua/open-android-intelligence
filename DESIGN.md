@@ -434,10 +434,10 @@ Android 15（API 35）起强制 Edge-to-Edge，所有 Activity 均须遵循以�
 | G8 | 使用系统字体与 Material 3 的 15 档字阶，保留中文正文行高及代码等宽样式。 |
 | G9 | 图标、附件、抽屉和插件选项按至少 48dp 检查。单选组暴露选中状态，助理提供可朗读操作。 |
 | G10 | 页面按表面角色分层。原生急停使用 `error` 和 `onError`、Material 按钮与系统主题回退，保留无焦点和实体触摸限制。 |
-| G11 | 工作台与设置采用 `ListDetailPaneScaffold` 及 `HingePolicy.AvoidSeparating`。气泡通知与普通通知直接进入 [WorkbenchScreen](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/WorkbenchScreen.kt) 的目标会话，切换会话使用同一抽屉，保留气泡独立草稿，使用系统返回关闭。 |
+| G11 | 工作台与设置采用 `ListDetailPaneScaffold` 及 `HingePolicy.AvoidSeparating`。平板会话栏默认展开，标题行末端提供收起按钮，折叠后通过窄栏顶部按钮恢复，保留搜索、滚动位置和草稿。气泡通知与普通通知直接进入 [WorkbenchScreen](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/WorkbenchScreen.kt) 的目标会话，切换会话使用同一抽屉，保留气泡独立草稿，使用系统返回关闭。 |
 | G12 | 源码守卫要求零存量，Compose Lint 不加载豁免。旧手绘控件的私有参数断言已退役，保留业务行为、可访问性和视觉回归。 |
 
-新版引导按功能展示通知、麦克风、扫码相机和跨应用协助等权限。短信发送和 SIM 卡核验仅在对应能力存在时提供，各项可跳过。气泡、实时任务和系统角色沿用系统设置入口。登录页省去凭据说明行，保留密码遮挡、安全存储和配对确认的防截屏要求。
+新版引导按功能展示通知、麦克风、拍照上传图片和跨应用协助等权限。短信发送和 SIM 卡核验仅在对应能力存在时提供，各项可跳过。气泡、实时任务和系统角色沿用系统设置入口。登录页省去凭据说明行，保留密码遮挡、安全存储和配对确认的防截屏要求。
 
 ### 7.3 自动化验证
 

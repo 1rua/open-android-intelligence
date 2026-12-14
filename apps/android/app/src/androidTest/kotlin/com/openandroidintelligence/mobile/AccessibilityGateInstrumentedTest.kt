@@ -229,6 +229,16 @@ class AccessibilityGateInstrumentedTest {
         compose.runOnIdle { assertEquals(1, sends) }
     }
 
+    @Test fun fileChangesOpenSwitchAndCloseTheDiff() {
+        compose.enableAccessibilityChecks()
+        checkFileChangeActions()
+    }
+
+    @Test fun attachmentLibraryExposesPickRetryRemoveAndCloseActions() {
+        compose.enableAccessibilityChecks()
+        checkAttachmentLibraryActions()
+    }
+
     @Test fun bubbleWindowUsesTheWorkbenchAndClosesWithoutAnExtraList() {
         val title = "周末计划"
         val activity = compose.activity
@@ -442,7 +452,7 @@ class AccessibilityGateInstrumentedTest {
     private fun resourceText(@StringRes id: Int): String = compose.activity.getString(id)
 }
 
-private fun SemanticsNodeInteraction.assertAccessibleControl(role: Role): SemanticsNodeInteraction {
+internal fun SemanticsNodeInteraction.assertAccessibleControl(role: Role): SemanticsNodeInteraction {
     assertIsDisplayed().assertHasClickAction().assertIsEnabled()
     assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, role))
     val node = fetchSemanticsNode()

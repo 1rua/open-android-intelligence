@@ -509,6 +509,8 @@ jobs:
               unlabeledIconFailsAtfAndTheSameControlPassesWithALabel \
               pluginChoicesExposeOneSelectionAndDispatchOnlyThroughTheHost \
               composerAnnouncesSendAndAttachmentActionsInDynamicColor \
+              fileChangesOpenSwitchAndCloseTheDiff \
+              attachmentLibraryExposesPickRetryRemoveAndCloseActions \
               bubbleWindowUsesTheWorkbenchAndClosesWithoutAnExtraList \
               remoteLoginExposesProviderAndPairingActions \
               pairingRequiresExplicitConfirmationOrCancellation \

@@ -294,11 +294,14 @@ private fun WorkbenchResponsiveBody(
         },
         onSettingsOpenChange = params.onSettingsOpenChange,
         drawerContent = {
-            WorkbenchThreadDrawerSlot(
-                params = params, expanded = expanded, scope = scope,
-                onSettingsFromConversationsChange = onSettingsFromConversationsChange,
-                onShowAttachmentLibrary = { onShowAttachmentLibraryChange(true) },
-            )
+            // 浏览条件归外层持有。接受外部跳转后只丢弃当前行的菜单和管理弹窗。
+            key(params.controller, LocalWorkbenchNavigationRevision.current) {
+                WorkbenchThreadDrawerSlot(
+                    params = params, expanded = expanded, scope = scope,
+                    onSettingsFromConversationsChange = onSettingsFromConversationsChange,
+                    onShowAttachmentLibrary = { onShowAttachmentLibraryChange(true) },
+                )
+            }
         },
         mainContent = { WorkbenchMainScaffold(mainConfig) },
         settingsPanel = params.settingsPanel,

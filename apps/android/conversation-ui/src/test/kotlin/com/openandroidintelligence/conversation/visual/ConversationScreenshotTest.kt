@@ -28,6 +28,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertWidthIsEqualTo
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
@@ -49,6 +50,10 @@ import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceThe
 import com.openandroidintelligence.conversation.workbench.ComposerBar
 import com.openandroidintelligence.conversation.workbench.MessageTimeline
 import com.openandroidintelligence.conversation.workbench.DrawerAccountRow
+import com.openandroidintelligence.conversation.workbench.ThreadDrawer
+import com.openandroidintelligence.conversation.ports.ConversationSummary
+import com.openandroidintelligence.conversation.model.ConversationId
+import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.workbench.FileDiffDetailContent
 import com.openandroidintelligence.conversation.workbench.DrawerHostMenuState
 import com.openandroidintelligence.conversation.workbench.DrawerHostOption
@@ -183,6 +188,43 @@ class ConversationScreenshotTest {
             )
         }
         captureRestingAndPressed("workbench-dark-wide", "drawer-host-switcher") { toggles }
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w1024dp-h720dp-mdpi")
+    fun tabletSidebarCollapsesToTheSameConversation() {
+        mountSurface(width = 1000.dp, dynamic = true) {
+            WorkbenchResponsiveShell(
+                expanded = true, drawer = rememberDrawerState(DrawerValue.Closed),
+                settingsOpen = false, sidebarPanel = SidebarPanel.CONVERSATIONS, reduceMotion = false,
+                dismissPhoneSettings = {}, onSettingsOpenChange = {},
+                drawerContent = {
+                    ThreadDrawer(
+                        "本地", Loadable.Ready(listOf(ConversationSummary(ConversationId("a"), "周末计划", 0))),
+                        "a", {}, {}, {}, {}, {}, showClose = false, accountName = "小周",
+                        streamHealth = StreamHealth.LIVE, online = true,
+                    )
+                },
+                mainContent = {
+                    Column {
+                        WorkbenchTopBar(
+                            "周末计划", "本地", StreamHealth.LIVE, null, true, true, false,
+                            false, true, {}, {}, {}, {}, {}, {},
+                        )
+                        ConversationRegion(onSend = {})
+                    }
+                },
+                settingsPanel = null,
+            )
+        }
+        val opened = drawSurface()
+        compose.onNodeWithContentDescription("收起会话栏").performClick()
+        compose.onNodeWithContentDescription("展开会话栏").assertIsDisplayed()
+        compose.onNodeWithTag("drawer-header-title-row").assertDoesNotExist()
+        val closed = drawSurface()
+        assertFalse(opened.sameAs(closed))
+        captureScreenshot(opened, "tablet-sidebar-expanded")
+        captureScreenshot(closed, "tablet-sidebar-collapsed")
     }
 
     private fun fileChanges() = TurnFileChangeSummary(

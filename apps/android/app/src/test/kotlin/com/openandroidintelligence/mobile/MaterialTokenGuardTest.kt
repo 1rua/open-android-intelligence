@@ -17,34 +17,26 @@ import org.junit.Test
 class MaterialTokenGuardTest {
 
     @Test fun detectsAliasedComposeColorAndIgnoresCommentsAndStrings() {
-        assertEquals(
-            listOf("HARDCODED_COLOR"),
-            rulesIn(
-                """
-                import androidx.compose.ui.graphics.Color as Tint
-                // Color(0xFFFFFFFF) 只是示例。
-                val label = "Color(0xFF000000)"
-                val background = Tint(0xFF12_3456)
-                """,
-            ),
-        )
+        val source = """
+            import androidx.compose.ui.graphics.Color as Tint
+            // Color(0xFFFFFFFF) 只是示例。
+            val label = "Color(0xFF000000)"
+            val background = Tint(0xFF12_3456)
+        """
+        assertEquals(listOf("HARDCODED_COLOR"), rulesIn(source))
     }
 
     @Test fun detectsNativeColorLiteralsWithoutTreatingPixelMasksAsColors() {
-        assertEquals(
-            List(4) { "HARDCODED_COLOR" },
-            rulesIn(
-                """
-                import android.graphics.Color as NativeColor
-                val errorContainer = 0xff8c1d18.toInt()
-                val hint = NativeColor.parseColor("#00FF00")
-                val background = NativeColor.WHITE
-                val fill = Color(red = 0.9f, green = 0f, blue = 0f)
-                val redChannel = pixels and 0x00ff0000
-                val alphaOnly = NativeColor.TRANSPARENT
-                """,
-            ),
-        )
+        val source = """
+            import android.graphics.Color as NativeColor
+            val errorContainer = 0xff8c1d18.toInt()
+            val hint = NativeColor.parseColor("#00FF00")
+            val background = NativeColor.WHITE
+            val fill = Color(red = 0.9f, green = 0f, blue = 0f)
+            val redChannel = pixels and 0x00ff0000
+            val alphaOnly = NativeColor.TRANSPARENT
+        """
+        assertEquals(List(4) { "HARDCODED_COLOR" }, rulesIn(source))
     }
 
     @Test fun detectsConvertedColorArgumentsButAcceptsResolvedColorsAndChannelMasks() {
@@ -86,21 +78,17 @@ class MaterialTokenGuardTest {
     }
 
     @Test fun detectsLiteralTypographyAndMotionFactoriesIncludingAliases() {
-        assertEquals(
-            listOf("HARDCODED_FONT_SIZE", "HARDCODED_MOTION", "HARDCODED_MOTION"),
-            rulesIn(
-                """
-                import androidx.compose.ui.unit.sp as fontSize
-                import androidx.compose.animation.core.tween as transition
-                import androidx.compose.animation.core.keyframes
-                val titleSize = (21.5).fontSize
-                val fading = transition<Float>(durationMillis = 120)
-                val reveal = keyframes<Float> { durationMillis = 250 }
-                val bodySize = MaterialTheme.typography.bodyMedium.fontSize
-                val standard = MotionSpecs.spatialFast(false)
-                """,
-            ).sorted(),
-        )
+        val source = """
+            import androidx.compose.ui.unit.sp as fontSize
+            import androidx.compose.animation.core.tween as transition
+            import androidx.compose.animation.core.keyframes
+            val titleSize = (21.5).fontSize
+            val fading = transition<Float>(durationMillis = 120)
+            val reveal = keyframes<Float> { durationMillis = 250 }
+            val bodySize = MaterialTheme.typography.bodyMedium.fontSize
+            val standard = MotionSpecs.spatialFast(false)
+        """
+        assertEquals(listOf("HARDCODED_FONT_SIZE", "HARDCODED_MOTION", "HARDCODED_MOTION"), rulesIn(source).sorted())
     }
 
     @Test fun detectsDirectDurationSpecsAndExplicitTonalElevation() {
@@ -175,23 +163,19 @@ class MaterialTokenGuardTest {
     }
 
     @Test fun flagsRawMotionPolicyReadsButAcceptsPreferencesAndResolvedFlags() {
-        assertEquals(
-            List(3) { "RAW_MOTION_PREFERENCE" },
-            rulesIn(
-                """
-                import com.openandroidintelligence.ui.design.LocalMotionPolicy as PolicyLocal
-                import com.openandroidintelligence.ui.design.MotionPolicy as Policy
-                fun render(settings: AppearanceSettings, external: Policy) {
-                    val policy = PolicyLocal.current
-                    val saved = settings.reduceMotion
-                    val a = PolicyLocal.current.reduceMotion
-                    val b = policy.reduceMotion
-                    val c = external.reduceMotion
-                    val reduced = policy.isReduced
-                }
-                """,
-            ),
-        )
+        val source = """
+            import com.openandroidintelligence.ui.design.LocalMotionPolicy as PolicyLocal
+            import com.openandroidintelligence.ui.design.MotionPolicy as Policy
+            fun render(settings: AppearanceSettings, external: Policy) {
+                val policy = PolicyLocal.current
+                val saved = settings.reduceMotion
+                val a = PolicyLocal.current.reduceMotion
+                val b = policy.reduceMotion
+                val c = external.reduceMotion
+                val reduced = policy.isReduced
+            }
+        """
+        assertEquals(List(3) { "RAW_MOTION_PREFERENCE" }, rulesIn(source))
     }
 
     @Test fun flagsMotionPolicyReadsInsideScopeFunctionsWithoutConfusingNestedPreferences() {
@@ -304,6 +288,25 @@ class MaterialTokenGuardTest {
             }
         """
         assertEquals(listOf(5, 6, 7, 8, 9, 10, 11, 13).map { "PRESS_SCALE" to it }, findingsIn(source).map { it.rule to it.line })
+    }
+
+    @Test fun flagsOnlyScalesControlledByPressBranches() {
+        val source = """
+            fun transform(pressed: Boolean, zoom: Float, expanded: Boolean, source: InteractionSource) {
+                val down by source.collectIsPressedAsState()
+                Modifier.graphicsLayer { if (pressed) { scaleX = 0.95f; scaleY = 0.95f } }
+                Modifier.graphicsLayer(block = { if (!down) alpha = 1f else this.scaleY = 0.95f })
+                Modifier.graphicsLayer({ when (down) { true -> scaleX = 0.95f; false -> Unit } })
+                Modifier.graphicsLayer { when { pressed -> scaleY = 0.95f; else -> Unit } }
+                Modifier.graphicsLayer { when { !pressed -> Unit; else -> if (expanded) scaleX = 0.95f } }
+                Modifier.graphicsLayer { if (pressed) alpha = 0.8f; scaleX = zoom }
+                Modifier.graphicsLayer { when (down) { true -> alpha = 0.8f; else -> Unit }; scaleY = zoom }
+                Modifier.graphicsLayer { when { expanded -> scaleX = zoom; down -> alpha = 0.8f } }
+                Modifier.graphicsLayer { if (expanded) { scaleX = zoom; if (down) alpha = 0.9f } }
+                Modifier.graphicsLayer { if (pressed) model.scaleY = 0.95f }
+            }
+        """
+        assertEquals((3..7).map { "PRESS_SCALE" to it }, findingsIn(source).map { it.rule to it.line })
     }
 
     @Test fun detectsExplicitGraphicsLayerReceiverWithoutFlaggingIndependentZoom() {

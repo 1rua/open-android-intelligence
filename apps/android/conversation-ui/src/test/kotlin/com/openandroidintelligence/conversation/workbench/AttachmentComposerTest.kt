@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.view.View
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -121,6 +122,25 @@ class AttachmentComposerTest {
             assertTrue(selected.isEmpty())
             assertEquals(0, dismissals)
         }
+    }
+
+    @Test fun changingConversationDismissesTheOldSourceSheetBeforeAnyPickerCanStart() {
+        val owner = mutableStateOf("first")
+        val picks = mutableListOf<String>()
+        compose.setContent {
+            MaterialTheme {
+                ComposerBar(
+                    "保留的文字", {}, GenerationState.IDLE, true, {}, {},
+                    onPickCamera = { picks += "camera" }, onPickGallery = { picks += "gallery" },
+                    onPickDocument = { picks += "document" }, onVoiceInput = {}, editorKey = owner.value,
+                )
+            }
+        }
+        compose.onNodeWithTag("chat-composer-attach").performClick()
+        compose.onNodeWithTag(ComposerAttachmentSheetTags.SHEET).assertIsDisplayed()
+        compose.runOnIdle { owner.value = "second" }
+        compose.onNodeWithTag(ComposerAttachmentSheetTags.SHEET).assertDoesNotExist()
+        compose.runOnIdle { assertTrue(picks.isEmpty()) }
     }
 
     @Test fun everySystemPickerChoiceReachesTheHostCallback() = selectEverySystemPickerChoice()

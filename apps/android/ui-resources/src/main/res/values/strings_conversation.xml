@@ -249,6 +249,8 @@
     <string name="conv_workbench_start_chat_prompt">发送消息开始对话</string>
     <string name="conv_workbench_title_rename_dialog">重命名对话</string>
     <string name="conv_workbench_title_rename_label">对话标题</string>
+    <string name="conv_sidebar_collapse">收起会话栏</string>
+    <string name="conv_sidebar_expand">展开会话栏</string>
     <string name="conv_workbench_cd_open_drawer">打开会话抽屉</string>
     <string name="conv_workbench_cd_new_conversation">新建对话</string>
     <string name="conv_workbench_cd_more_actions">更多操作</string>

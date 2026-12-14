@@ -6,12 +6,14 @@ import org.jetbrains.kotlin.psi.KtBinaryExpression
 import org.jetbrains.kotlin.psi.KtBlockExpression
 import org.jetbrains.kotlin.psi.KtCallExpression
 import org.jetbrains.kotlin.psi.KtExpression
+import org.jetbrains.kotlin.psi.KtIfExpression
 import org.jetbrains.kotlin.psi.KtLambdaExpression
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.KtNamedFunction
 import org.jetbrains.kotlin.psi.KtQualifiedExpression
 import org.jetbrains.kotlin.psi.KtThisExpression
 import org.jetbrains.kotlin.psi.KtWhenConditionIsPattern
+import org.jetbrains.kotlin.psi.KtWhenConditionWithExpression
 import org.jetbrains.kotlin.psi.KtWhenEntry
 import org.jetbrains.kotlin.psi.KtWhenExpression
 
@@ -23,15 +25,36 @@ internal fun findPressScales(source: MaterialSourceFile): List<MaterialViolation
     }
 
 private fun MaterialSourceFile.scaleValues(call: KtCallExpression): List<KtExpression> {
-    // 代码块里的按压状态还可能只控制透明度或旋转，只跟踪缩放轴右侧的值。
+    // 只追踪缩放赋值本身及控制它的条件，忽略同级透明度和旋转效果。
     val block = lambdaArgument(call, "block")
     if (block != null) return block.elements<KtBinaryExpression>().filter {
         it.operationToken == KtTokens.EQ && isLayerScale(it.left)
-    }.mapNotNull { it.right }
+    }.flatMap { it.scaleInputs(block) }
     val named = SCALE_AXES.mapNotNull(call::namedArgument)
     // scale 和 graphicsLayer 的前两个位置参数都可以表达两个轴的缩放。
     val factors = listOfNotNull(call.namedArgument("scale"), call.positionalArgument(0), call.positionalArgument(1))
     return named + factors
+}
+
+private fun KtBinaryExpression.scaleInputs(block: KtLambdaExpression): List<KtExpression> = buildList {
+    right?.let(::add)
+    for (ancestor in ancestors().takeWhile { it != block }) {
+        when (ancestor) {
+            is KtIfExpression -> ancestor.condition?.let(::add)
+            is KtWhenEntry -> addAll(ancestor.branchConditions())
+        }
+    }
+}
+
+/** 进入某个分支要求前面的条件都未命中，后续条件与本次赋值无关。 */
+private fun KtWhenEntry.branchConditions(): List<KtExpression> = buildList {
+    val expression = parent as? KtWhenExpression ?: return@buildList
+    expression.subjectExpression?.let(::add)
+    for (entry in expression.entries) {
+        entry.conditions.filterIsInstance<KtWhenConditionWithExpression>().mapNotNullTo(this) { it.expression }
+        entry.guard?.getExpression()?.let(::add)
+        if (entry == this@branchConditions) break
+    }
 }
 
 private fun MaterialSourceFile.isLayerScale(target: KtExpression?): Boolean = when (target) {

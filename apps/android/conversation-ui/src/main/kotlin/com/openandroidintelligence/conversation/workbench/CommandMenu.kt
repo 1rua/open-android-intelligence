@@ -15,6 +15,7 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -235,7 +236,7 @@ private fun CommandCatalogStatusRow(
             modifier = Modifier.weight(1f),
         )
         if (retryAvailable && onRetry != null) {
-            TextButton(onClick = onRetry) { Text(stringResource(UiR.string.conv_command_menu_catalog_retry)) }
+            TextButton(onClick = onRetry, shapes = ButtonDefaults.shapes()) { Text(stringResource(UiR.string.conv_command_menu_catalog_retry)) }
         }
     }
 }

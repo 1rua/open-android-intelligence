@@ -18,6 +18,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AssistChip
@@ -96,11 +97,7 @@ internal fun WorkbenchTopBar(
             }
         },
         navigationIcon = {
-            if (!expanded) {
-                IconButton(onClick = onOpenDrawer, shapes = IconButtonDefaults.shapes(), modifier = Modifier.testTag("chat-open-drawer")) {
-                    Icon(Icons.Default.Menu, contentDescription = stringResource(UiR.string.conv_workbench_cd_open_drawer))
-                }
-            }
+            WorkbenchNavigationButton(expanded, onOpenDrawer)
         },
         actions = {
             WorkbenchTopBarActions(
@@ -111,6 +108,15 @@ internal fun WorkbenchTopBar(
             )
         },
     )
+}
+
+@Composable
+private fun WorkbenchNavigationButton(expanded: Boolean, onOpenDrawer: () -> Unit) {
+    if (!expanded) {
+        IconButton(onClick = onOpenDrawer, shapes = IconButtonDefaults.shapes(), modifier = Modifier.testTag("chat-open-drawer")) {
+            Icon(Icons.Default.Menu, contentDescription = stringResource(UiR.string.conv_workbench_cd_open_drawer))
+        }
+    }
 }
 
 @Composable
@@ -274,7 +280,7 @@ internal fun CreatingThreadRow(onCancel: () -> Unit, modifier: Modifier = Modifi
         modifier = modifier.fillMaxWidth(),
         colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
         leadingContent = { AppLoadingIndicator(Modifier.size(Dimensions.Progress)) },
-        trailingContent = { TextButton(onClick = onCancel) { Text(stringResource(UiR.string.common_action_cancel)) } },
+        trailingContent = { TextButton(onClick = onCancel, shapes = ButtonDefaults.shapes()) { Text(stringResource(UiR.string.common_action_cancel)) } },
     ) {
         Text(stringResource(UiR.string.conv_workbench_creating_thread), style = MaterialTheme.typography.bodyMedium)
     }

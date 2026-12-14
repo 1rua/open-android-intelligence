@@ -115,7 +115,7 @@ fun ComposerBar(
     val hasPendingAttachments = attachments.isNotEmpty()
     val showBusyDeliveryChoice = running && (draft.isNotBlank() || hasPendingAttachments)
     var deliveryMode by remember(editorKey, running) { mutableStateOf(MessageDeliveryMode.STEER) }
-    var showAttachmentsSheet by remember { mutableStateOf(false) }
+    var showAttachmentsSheet by remember(editorKey, LocalWorkbenchNavigationRevision.current) { mutableStateOf(false) }
 
     UnifiedComposer(
         state = UnifiedComposerState(

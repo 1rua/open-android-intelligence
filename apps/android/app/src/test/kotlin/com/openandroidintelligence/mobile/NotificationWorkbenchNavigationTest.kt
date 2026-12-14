@@ -1,10 +1,15 @@
 package com.openandroidintelligence.mobile
 
 import android.app.Application
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
@@ -24,7 +29,10 @@ import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.conversation.workbench.WorkspaceConversationGroup
+import com.openandroidintelligence.conversation.workbench.WorkspaceMenuState
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
+import com.openandroidintelligence.conversation.workbench.ComposerAttachmentSheetTags
 import com.openandroidintelligence.conversation.workbench.WorkbenchNavigationHost
 import com.openandroidintelligence.conversation.workbench.WorkbenchScreen
 import kotlinx.coroutines.CoroutineScope
@@ -54,7 +62,7 @@ class NotificationWorkbenchNavigationTest {
     private val controller = WorkbenchController(
         CoroutineScope(job + Dispatchers.Unconfined), history, history,
         { ConversationScope("profile", "workspace", "account", "device") },
-        supportsApprovalCards = true,
+        supportsApprovalCards = true, supportsConversationManagement = true,
         replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false),
     )
 
@@ -137,7 +145,39 @@ class NotificationWorkbenchNavigationTest {
         compose.runOnIdle { assertTrue(pending.value == null) }
     }
 
-    private fun mount() {
+    @Test fun aRepeatedNotificationDismissesAttachmentChoicesAndPreservesTheDraft() {
+        mount()
+        val input = compose.onNodeWithTag("chat-composer-input")
+        input.performTextReplacement("会话甲的草稿")
+        compose.onNodeWithTag("chat-composer-attach").performClick()
+        val sheet = compose.onNodeWithTag(ComposerAttachmentSheetTags.SHEET)
+        sheet.assertIsDisplayed()
+        compose.runOnIdle { pending.value = ReplyNotificationTarget("profile", "foreign", "a") }
+        sheet.assertIsDisplayed()
+        compose.runOnIdle { pending.value = ReplyNotificationTarget("profile", "account", "a") }
+        sheet.assertDoesNotExist()
+        input.assertTextContains("会话甲的草稿")
+    }
+
+    @Test fun acceptedNotificationClosesTheSidebarRenameDialogButKeepsTheSearch() {
+        mount(wide = true)
+        val field = hasSetTextAction() and hasAnyAncestor(hasTestTag("workspace-conversation-browser"))
+        compose.onNode(field).performTextReplacement("甲")
+        val manage = context.getString(UiR.string.conv_browser_item_manage_cd, "会话甲")
+        compose.onNodeWithContentDescription(manage).performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithText(context.getString(UiR.string.conv_browser_menu_rename))
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNode(hasSetTextAction() and hasAnyAncestor(isDialog())).performTextReplacement("草稿标题")
+        compose.runOnIdle { pending.value = ReplyNotificationTarget("profile", "foreign", "b") }
+        compose.onNodeWithText("草稿标题").assertIsDisplayed()
+        compose.runOnIdle { pending.value = ReplyNotificationTarget("profile", "account", "b") }
+        compose.onNode(isDialog()).assertDoesNotExist()
+        compose.onNode(field).assertTextContains("甲")
+        compose.onNodeWithText("正文 b").assertIsDisplayed()
+        compose.runOnIdle { assertTrue(history.renames.isEmpty()) }
+    }
+
+    private fun mount(wide: Boolean = false) {
         controller.openThread("a")
         compose.setContent {
             OpenAndroidIntelligenceTheme(reduceMotion = true) {
@@ -154,7 +194,14 @@ class NotificationWorkbenchNavigationTest {
                         onOpened = onOpened,
                         onHandoffRejected = { error("意外交接失败") },
                     )
-                    WorkbenchScreen(controller, "gateway", {}, {}, {}, {}, {}, onLogout = {})
+                    // 保持系统编辑弹窗在 Robolectric 可测的 320dp，按物理像素给工作台预留双栏宽度。
+                    val density = if (wide) Density(1f) else LocalDensity.current
+                    val menu = if (wide) WorkspaceMenuState(groups = listOf(
+                        WorkspaceConversationGroup("workspace", "工作区", isActive = true, threads = controller.state.value.threads),
+                    )) else null
+                    CompositionLocalProvider(LocalDensity provides density) {
+                        WorkbenchScreen(controller, "gateway", {}, {}, {}, {}, {}, onLogout = {}, workspaceMenu = menu)
+                    }
                 }
             }
         }
@@ -166,6 +213,7 @@ private class NotificationHistory : ConversationRepository, AgentCommandCatalogR
     val renames = mutableListOf<Pair<String, String>>()
 
     override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("local"), emptyList())
+    override suspend fun readOrganization() = ConversationOrganization()
     override suspend fun listConversations(scope: ConversationScope, page: PageRequest) = ConversationPage(
         listOf(ConversationSummary(ConversationId("a"), "会话甲", 1), ConversationSummary(ConversationId("b"), "会话乙", 2)),
         null,

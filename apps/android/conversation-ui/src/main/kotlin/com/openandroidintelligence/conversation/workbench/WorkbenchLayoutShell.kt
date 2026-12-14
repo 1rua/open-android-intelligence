@@ -13,12 +13,14 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -35,6 +37,9 @@ import androidx.compose.material3.adaptive.layout.PaneAdaptedValue
 import androidx.compose.material3.adaptive.layout.ThreePaneScaffoldValue
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -44,6 +49,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.focusProperties
@@ -68,6 +74,9 @@ import com.openandroidintelligence.design.adaptive.currentAdaptiveLayout
 import com.openandroidintelligence.ui.resources.R as UiR
 import kotlinx.coroutines.launch
 
+/** 会话栏的显隐由宿主管理。窄窗抽屉拥有独立开关，设置详情借用侧栏时保持原状态。 */
+internal val LocalConversationSidebar = compositionLocalOf<MutableState<Boolean>?> { null }
+
 /** 响应式容器壳：平板端常驻侧栏原地切换，手机端侧栏抽屉与全屏预测返回设置分层承载。 */
 @Composable
 internal fun WorkbenchResponsiveShell(
@@ -86,6 +95,7 @@ internal fun WorkbenchResponsiveShell(
         .only(WindowInsetsSides.Vertical + WindowInsetsSides.Start)
     val savedSidebarState = rememberSaveableStateHolder()
     val savedDrawer = rememberDrawerContent(drawerContent)
+    val sidebarVisible = rememberSaveable { mutableStateOf(true) }
     val latestMainContent by rememberUpdatedState(mainContent)
     val movableMain = remember { movableContentOf { latestMainContent() } }
     val latestSettingsPanel by rememberUpdatedState(settingsPanel)
@@ -105,7 +115,7 @@ internal fun WorkbenchResponsiveShell(
     )
     if (expanded) {
         WorkbenchTabletLayout(
-            sidebarPanel = sidebarPanel,
+            sidebarPanel = sidebarPanel, visible = sidebarVisible,
             sidebarInsets = sidebarInsets,
             reduceMotion = reduceMotion,
             drawerContent = savedDrawer,
@@ -131,6 +141,7 @@ internal fun WorkbenchResponsiveShell(
 @Composable
 private fun WorkbenchTabletLayout(
     sidebarPanel: SidebarPanel,
+    visible: MutableState<Boolean>,
     sidebarInsets: WindowInsets,
     reduceMotion: Boolean,
     drawerContent: @Composable () -> Unit,
@@ -162,7 +173,7 @@ private fun WorkbenchTabletLayout(
                             .navPageTransitionDecoration(roleProvider = { sidebarTransitionRoles[panel] }, reduced = reduceMotion),
                     ) {
                         when (panel) {
-                            SidebarPanel.CONVERSATIONS -> drawerContent()
+                            SidebarPanel.CONVERSATIONS -> if (visible.value) drawerContent() else CollapsedConversationSidebar()
                             SidebarPanel.SETTINGS -> CompositionLocalProvider(LocalSettingsDetailHost provides update) {
                                 movableSettings(onCloseSettings)
                             }
@@ -174,7 +185,20 @@ private fun WorkbenchTabletLayout(
     }
     val currentSidebar by rememberUpdatedState(sidebar)
     val movableSidebar = remember { movableContentOf { currentSidebar() } }
-    WorkbenchPanes(overlay, movableSidebar, movableMain)
+    val controls = visible.takeIf { sidebarPanel == SidebarPanel.CONVERSATIONS }
+    CompositionLocalProvider(LocalConversationSidebar provides controls) {
+        WorkbenchPanes(overlay, controls?.value != false, movableSidebar, movableMain)
+    }
+}
+
+@Composable
+private fun CollapsedConversationSidebar() {
+    Box(
+        Modifier.fillMaxSize().testTag("chat-collapsed-sidebar").padding(top = Dimensions.SpaceSmall),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        ConversationSidebarToggle()
+    }
 }
 
 /** 官方布局负责分隔铰链和阅读区间距。设置详情覆盖时保留会话和草稿，只公开前景语义。 */
@@ -182,17 +206,19 @@ private fun WorkbenchTabletLayout(
 @Composable
 private fun WorkbenchPanes(
     overlay: Boolean,
+    visible: Boolean,
     sidebar: @Composable () -> Unit,
     main: @Composable () -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val adaptive = currentAdaptiveLayout(maxWidth, maxHeight)
         val expanded = PaneAdaptedValue.Expanded
+        val width = if (visible) Dimensions.DrawerWidth else Dimensions.MinimumTouchTarget + Dimensions.SpaceMedium
         ListDetailPaneScaffold(
             directive = adaptive.directive,
             value = ThreePaneScaffoldValue(expanded, expanded, PaneAdaptedValue.Hidden),
             listPane = {
-                Box(Modifier.preferredWidth(Dimensions.DrawerWidth).fillMaxHeight()) {
+                Box(Modifier.preferredWidth(width).fillMaxHeight()) {
                     if (!overlay) sidebar()
                 }
             },
@@ -354,7 +380,7 @@ private fun WorkbenchRenameThreadDialog(
                 modifier = Modifier.fillMaxWidth(),
             )
         },
-        confirmButton = { TextButton(onClick = onConfirm) { Text(stringResource(UiR.string.common_action_confirm)) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(UiR.string.common_action_cancel)) } },
+        confirmButton = { TextButton(onClick = onConfirm, shapes = ButtonDefaults.shapes()) { Text(stringResource(UiR.string.common_action_confirm)) } },
+        dismissButton = { TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) { Text(stringResource(UiR.string.common_action_cancel)) } },
     )
 }

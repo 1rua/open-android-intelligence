@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.RadioButton
@@ -83,7 +84,7 @@ internal fun SettingsPageScaffold(
                     val focus = if (presentation == SettingsPresentation.SIDEBAR) {
                         Modifier.focusProperties { canFocus = true }
                     } else Modifier
-                    IconButton(onClick = onBack, modifier = focus) {
+                    IconButton(onClick = onBack, modifier = focus, shapes = IconButtonDefaults.shapes()) {
                         if (closeSemantics) Icon(Icons.Default.Close, "关闭设置")
                         else Icon(Icons.AutoMirrored.Filled.ArrowBack, backDescription)
                     }

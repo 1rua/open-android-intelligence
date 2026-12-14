@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertHeightIsEqualTo
 import androidx.compose.ui.test.assertIsDisplayed
@@ -30,13 +31,19 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.width
+import androidx.core.graphics.ColorUtils
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
+import com.openandroidintelligence.conversation.theme.ThemePalette
 import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
+import com.openandroidintelligence.ui.resources.R as UiR
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -82,6 +89,45 @@ class UnifiedComposerTest {
         onCancelRecording = onCancelRecording,
         onFinishRecording = onFinishRecording,
     )
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w360dp-h720dp-mdpi")
+    fun emptyDraftHintIsReadableAgainstTheComposerInEveryPreset() {
+        var palette by mutableStateOf(ThemePalette.EMBER)
+        var dark by mutableStateOf(false)
+        lateinit var view: View
+        compose.setContent {
+            view = LocalView.current
+            OpenAndroidIntelligenceTheme(darkTheme = dark, dynamicColor = false, palette = palette, reduceMotion = true) {
+                UnifiedComposer(
+                    state = UnifiedComposerState(draft = ""),
+                    callbacks = defaultCallbacks(),
+                    appearance = UnifiedComposerAppearance(applyWindowInsets = false),
+                )
+            }
+        }
+        val failures = mutableListOf<String>()
+        for (preset in ThemePalette.entries) {
+            for (night in listOf(false, true)) {
+                compose.runOnIdle { palette = preset; dark = night }
+                val layouts = mutableListOf<TextLayoutResult>()
+                compose.onNodeWithText(view.context.getString(UiR.string.conv_composer_hint), useUnmergedTree = true)
+                    .assertIsDisplayed()
+                    .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+                // 读取文字实际排版颜色与输入区右缘留白像素，包含文字透明度和宿主底色。
+                val foreground = layouts.single().layoutInput.style.color.toArgb()
+                val bounds = compose.onNodeWithTag("chat-composer-input").fetchSemanticsNode().boundsInRoot
+                val background = compose.runOnIdle {
+                    val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+                    view.draw(Canvas(bitmap))
+                    bitmap.getPixel(bounds.right.toInt() - 2, bounds.center.y.toInt())
+                }
+                val contrast = ColorUtils.calculateContrast(foreground, background)
+                if (contrast < 4.5) failures += "$preset 深色=$night 对比度=$contrast"
+            }
+        }
+        assertTrue("输入提示对比度至少 4.5，未通过的配色为 $failures", failures.isEmpty())
+    }
 
     @Test
     @Config(qualifiers = "w360dp-h720dp-mdpi")
