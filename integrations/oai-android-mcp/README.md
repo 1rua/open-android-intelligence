@@ -4,7 +4,7 @@ DSH 原生 Agent 可直接使用 `remote_*` 工具控机，无需安装此插件
 
 该插件只暴露 `android_*` 手机能力，经已安装 DSH Remote 的公开 `runSessionTool` 连接
 `harness / phone-capabilities`。不会选择电脑工作区，不提供跨 Agent 委派或任意 RPC。
-协议基准为 `liguobao/ds-harness-remote@fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc`（发布版 `0.6.11`，核对的 main 为 `980e126f935d21ec1b5c456c24bbe0c40ddbd5a6`）。
+协议基准为 `liguobao/ds-harness-remote@fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc`（发布版 `0.6.11`，核对的 main 为 `266583c2c0d40cf26b303ad27ff0345630802d70`）。
 
 ## 安装
 
@@ -15,7 +15,9 @@ DSH 原生 Agent 可直接使用 `remote_*` 工具控机，无需安装此插件
 仓库路径或任何用户绝对路径。启用后，插件通过 DSH 注入的 `dsHarnessRemoteClient`、`connection`、`webServer` 在登录身份就绪并绑定当前登录代次后，
 签发桥专属随机 bearer、注册已有本机服务的 `/oai-android-mcp/v1` 回环路由，并原子写入私有配置（目录 `0700`、文件 `0600`）。
 OAI 专用回环路由由桥自身执行回环地址、`http:` 有效端口（含默认端口 `80`）、精确 `Host`、跨站头拦截与 bearer 校验；
-DSH 通用路由继续完全由 `Connection.requestRejection` 保护，不受本插件影响。
+在 DSH `0.3.0-rc.1` 上，仅此桥前缀声明 `auth: 'anonymous'`，由 Connection 检查来源，再由桥验证专属令牌。
+DSH 通用受保护路由仍由 WebServer 校验 DSH 登录身份，旧版沿用 `Connection.requestRejection`。
+桥令牌不能登录 DSH，单独的 DSH Cookie 也不能调用手机桥。
 
 把生成的 `mcpServers.oai-android` 放入外部 Agent 的原生 MCP 配置。Stdio 只访问该桥，
 不用复制 Remote token 或私钥。注销、切服务及卸载后旧配置（含尚未首次使用的配置）会立即失效，需要重新生成配置。

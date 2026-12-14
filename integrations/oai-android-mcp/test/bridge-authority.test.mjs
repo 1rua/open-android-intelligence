@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { PhoneMcpBridge, registerPhoneMcpRoute } from '../src/bridge.mjs';
 import { apply, createRuntimeAuthority, inject, name } from '../index.mjs';
+import { startDshWeb } from './dsh-web-fixture.mjs';
 
 function identityStatus(deviceId, overrides = {}) {
   return {
@@ -440,44 +441,33 @@ test('回环 HTTP 使用默认端口 80 时可注册并按精确 Host 放行，�
   }
 });
 
-test('可选真实 DSH 组件：requestRejection 无 Cookie 返回 401，真实 WebServer 上 OAI bearer 仍可走严格回环路由', { skip: !process.env.OAI_DSH_FIXTURES_NODE_MODULES }, async () => {
-  const root = process.env.OAI_DSH_FIXTURES_NODE_MODULES;
-  const cordis = await import(pathToFileURL(join(root, '@deepseek-ai/cordis/lib/index.js')));
-  const dsh = await import(pathToFileURL(join(root, '@deepseek-ai/dsh-client-connection/lib/index.js')));
-  const webServerMod = await import(pathToFileURL(join(root, '@deepseek-ai/dsh-host-webserver/lib/index.js')));
-  const ctx = new cordis.Context();
-  await ctx.plugin(webServerMod.WebServer, { host: '127.0.0.1', port: 0, compression: 'none' });
-  const connection = new dsh.HostConnectionService(ctx, [], { isAuthenticated: () => false, authenticateApi: () => undefined });
-  const webServer = ctx.get('webServer');
-  assert.equal(connection.requestRejection({ headers: { host: `127.0.0.1:${webServer.port}` } }), 401);
-
+test('可选真实 DSH 组件：通用路由与 OAI 回环路由分别验证 DSH 身份和桥令牌', {
+  skip: !process.env.OAI_DSH_FIXTURES_NODE_MODULES,
+}, async t => {
+  const { connection, webServer, cookie } = await startDshWeb(t);
   const bridge = new PhoneMcpBridge(fakeRuntime('client-1'), createRuntimeAuthority());
-  const registration = registerPhoneMcpRoute({ bridge, connection, webServer, bearer: 'auth-test-bearer-0001' });
+  const registration = registerPhoneMcpRoute({ bridge, connection, webServer });
+  const authorization = `Bearer ${registration.bearer}`;
+  const post = (path, headers) => fetch(`${registration.origin}${path}`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers },
+    body: '{}', signal: AbortSignal.timeout(5000),
+  });
+  const status = headers => post('/oai-android-mcp/v1/status', headers);
   try {
-    const ok = await fetch(`${registration.origin}/oai-android-mcp/v1/status`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${registration.bearer}` },
-      body: '{}',
-    });
+    assert.equal((await post('/api/probe', {})).status, 401);
+    assert.equal((await post('/api/probe', { authorization })).status, 401);
+    const ok = await status({ authorization });
     assert.equal(ok.status, 200);
     assert.deepEqual((await ok.json()).value, { available: true, protocol: 1, phoneOnly: true });
-
-    const unauthorized = await fetch(`${registration.origin}/oai-android-mcp/v1/status`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: 'Bearer wrong-bearer-000001' },
-      body: '{}',
-    });
-    assert.equal(unauthorized.status, 401);
-
-    const browserOrigin = await fetch(`${registration.origin}/oai-android-mcp/v1/status`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${registration.bearer}`, origin: 'https://evil.invalid' },
-      body: '{}',
-    });
-    assert.equal(browserOrigin.status, 403);
+    const cookieOnly = await status({ cookie });
+    assert.equal(cookieOnly.status, 401);
+    assert.equal((await cookieOnly.json()).error.code, 'BRIDGE_AUTHORIZATION_REJECTED');
+    assert.equal((await status({ authorization: 'Bearer wrong-bearer-000001' })).status, 401);
+    assert.equal((await status({ authorization, origin: 'https://evil.invalid' })).status, 403);
+    assert.equal((await status({ authorization, origin: registration.origin })).status, 403);
+    assert.equal((await status({ authorization, 'sec-fetch-site': 'same-origin' })).status, 403);
   } finally {
     await registration.close();
-    await ctx.fiber.dispose();
   }
 });
 
@@ -499,15 +489,11 @@ async function assertSettingsReauthorizationRevokesBridge(t, startedBeforeBridge
   assert.equal(manifest.name, 'ds-harness-remote');
   assert.equal(manifest.version, '0.6.11');
   const dsh = await import(entry.href);
-  const fixtures = process.env.OAI_DSH_FIXTURES_NODE_MODULES;
-  const { Context } = await import(pathToFileURL(join(fixtures, '@deepseek-ai/cordis/lib/index.js')));
-  const { WebServer } = await import(pathToFileURL(join(fixtures, '@deepseek-ai/dsh-host-webserver/lib/index.js')));
+  const { ctx, webServer, connection, cookie } = await startDshWeb(t);
   const root = await mkdtemp(join(tmpdir(), 'oai-android-mcp-settings-'));
-  const ctx = new Context();
   const originalFetch = globalThis.fetch;
   t.after(async () => {
     globalThis.fetch = originalFetch;
-    await ctx.fiber.dispose();
     const trash = join(tmpdir(), 'oai-android-mcp-trash');
     await mkdir(trash, { recursive: true });
     await rename(root, join(trash, `settings-${root.split('/').at(-1)}`));
@@ -562,15 +548,11 @@ async function assertSettingsReauthorizationRevokesBridge(t, startedBeforeBridge
     throw new Error('隔离设置保存失败');
   } };
   const control = new dsh.PluginControlRuntime(config, identitiesRoot, settings, client);
-  await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0, compression: 'none' });
-  const webServer = ctx.get('webServer');
-  const connection = { requestRejection: req => req.headers['x-fixture-control'] === 'authorized' ? undefined : 401 };
   const disposeControl = control.register(connection, webServer);
   t.after(disposeControl);
   await ctx.provide('dsHarnessRemoteClient', client);
-  await ctx.provide('connection', connection);
   const rpc = (method, payload, authorized = true) => originalFetch(`${webServer.getOrigin()}/ds-harness-remote/${method}`, {
-    method: 'POST', headers: { 'content-type': 'application/json', ...(authorized ? { 'x-fixture-control': 'authorized' } : {}) },
+    method: 'POST', headers: { 'content-type': 'application/json', ...(authorized ? { cookie } : {}) },
     body: JSON.stringify({ type: 'client-request', rpcId: method, method, payload }), signal: AbortSignal.timeout(5_000),
   });
   const configure = (email, authorized) => rpc('settings.configure', { serverUrl, role: 'client', email, password: 'fixture-password' }, authorized);
