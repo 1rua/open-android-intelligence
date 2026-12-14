@@ -116,18 +116,19 @@ private fun Context.specificFailureText(code: String): String? {
     if (value.startsWith("POST_LOGIN_INITIALIZATION_FAILED:")) {
         return getString(UiR.string.conv_state_init_failed, getString(initializationStage(value.substringAfter(':'))))
     }
-    val id = sessionFailure(value)
-        ?: approvalFailure(value)
-        ?: managementFailure(value)
-        ?: organizationFailure(value)
-        ?: creationFailure(value)
-        ?: protocolFailure(value)
-        ?: attachmentFailure(value)
-        ?: accessFailure(value)
-        ?: syncFailure(value)
-        ?: transportFailure(value)
+    val id = sessionFailure(value) ?: conversationFailure(value) ?: serviceFailure(value)
     return id?.let { getString(it) }
 }
+
+private fun conversationFailure(value: String): Int? =
+    approvalFailure(value) ?: managementFailure(value) ?: organizationFailure(value)
+        ?: creationFailure(value) ?: requestFailure(value)
+
+private fun serviceFailure(value: String): Int? =
+    protocolFailure(value) ?: attachmentFailure(value) ?: accessFailure(value)
+        ?: uploadFailure(value) ?: syncFailure(value) ?: transportFailure(value)
+
+private fun String.includesAny(vararg codes: String): Boolean = codes.any { contains(it) }
 
 private fun initializationStage(stage: String): Int = when (stage) {
     "SESSION_SETUP" -> UiR.string.conv_state_stage_session_setup
@@ -193,11 +194,16 @@ private fun creationFailure(value: String): Int? = when {
     else -> null
 }
 
-private fun protocolFailure(value: String): Int? = when {
+private fun requestFailure(value: String): Int? = when {
     value.contains("RENAME") || value.contains("TITLE_UPDATE") -> UiR.string.conv_state_rename_failed
     value.contains("REQUEST_BODY_INVALID") -> UiR.string.conv_state_request_body_invalid
     value.contains("CURSOR_EXPIRED") -> UiR.string.conv_state_cursor_expired
     value.contains("URL-SCHEME") -> UiR.string.conv_state_url_scheme_unsupported
+    else -> null
+}
+
+// 具体的身份错误优先于同一条消息中的协商失败前缀。
+private fun protocolFailure(value: String): Int? = when {
     value.contains("MISSING-TLS-IDENTITY") -> UiR.string.conv_state_missing_tls_identity
     value.contains("PROTOCOL_INCOMPATIBLE") || STATUS_406.containsMatchIn(value) -> UiR.string.conv_state_protocol_mismatch
     value.contains("HOST_INCOMPATIBLE") -> UiR.string.conv_state_host_incompatible
@@ -216,9 +222,13 @@ private fun attachmentFailure(value: String): Int? = when {
 
 private fun accessFailure(value: String): Int? = when {
     value.contains("IDEMPOTENCY") || value.contains("409") -> UiR.string.conv_state_idempotency_conflict
-    value.contains("UNAUTHORIZED") || value.contains("401") || value.contains("CREDENTIAL") || value.contains("SESSION_EXPIRED") -> UiR.string.conv_state_unauthorized
-    value.contains("403") || value.contains("FORBIDDEN") || value.contains("REVOKED") -> UiR.string.conv_state_forbidden
-    value.contains("SSL") || value.contains("TLS") || value.contains("CERTIFICATE") -> UiR.string.conv_state_ssl_error
+    value.includesAny("UNAUTHORIZED", "401", "CREDENTIAL", "SESSION_EXPIRED") -> UiR.string.conv_state_unauthorized
+    value.includesAny("403", "FORBIDDEN", "REVOKED") -> UiR.string.conv_state_forbidden
+    value.includesAny("SSL", "TLS", "CERTIFICATE") -> UiR.string.conv_state_ssl_error
+    else -> null
+}
+
+private fun uploadFailure(value: String): Int? = when {
     value.contains("ATTACHMENT_STORAGE_UNAVAILABLE") -> UiR.string.conv_state_attachment_storage_unavailable
     value.contains("413") -> UiR.string.conv_state_payload_too_large
     value.contains("429") || value.contains("RATE_LIMIT") -> UiR.string.conv_state_rate_limit
@@ -235,7 +245,7 @@ private fun syncFailure(value: String): Int? = when {
 
 private fun transportFailure(value: String): Int? = when {
     value.contains("TIMEOUT") || value.contains("TIMED OUT") -> UiR.string.conv_state_timeout
-    value.contains("CONNECT") || value.contains("NETWORK") || value.contains("IOEXCEPTION") || value.contains("UNKNOWNHOST") -> UiR.string.conv_state_network_error
+    value.includesAny("CONNECT", "NETWORK", "IOEXCEPTION", "UNKNOWNHOST") -> UiR.string.conv_state_network_error
     else -> null
 }
 

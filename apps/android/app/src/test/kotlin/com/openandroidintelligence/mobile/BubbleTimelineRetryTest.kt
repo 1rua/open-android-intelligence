@@ -8,7 +8,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTouchHeightIsEqualTo
 import androidx.compose.ui.test.assertIsNotDisplayed
-import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.unit.dp
@@ -51,11 +51,18 @@ class BubbleTimelineRetryTest {
 
     private lateinit var activity: ComponentActivity
 
+    // 抽屉中的会话行也会出现同名文本，顶栏须有独立、可见的标题语义。
+    private fun assertCurrentTitle(title: String) {
+        compose.onNode(hasText(title) and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading))
+            .assertIsDisplayed()
+        compose.onNodeWithTag("workbench-drawer").assertIsNotDisplayed()
+    }
+
     @Test fun bubbleShowsTheMainWorkbenchInsteadOfAnIsolatedSessionList() {
         withOpenBubble(Host()) {
             compose.onNodeWithTag("chat-workbench-root").assertIsDisplayed()
             compose.onNodeWithTag("chat-timeline").assertIsDisplayed()
-            compose.onNodeWithText("当前会话").assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading))
+            assertCurrentTitle("当前会话")
             compose.onNodeWithTag("chat-open-drawer").assertTouchHeightIsEqualTo(48.dp)
             compose.onNodeWithText(context.getString(UiR.string.conv_bubble_action_session_list)).assertDoesNotExist()
             compose.onNodeWithText(context.getString(UiR.string.conv_bubble_title_all_sessions)).assertIsNotDisplayed()
@@ -93,7 +100,7 @@ class BubbleTimelineRetryTest {
         val host = Host()
         withOpenBubble(host) {
             compose.onNodeWithTag("chat-new-conversation").performClick()
-            compose.onNodeWithText("新建的会话").assertIsDisplayed()
+            assertCurrentTitle("新建的会话")
             compose.onNodeWithTag("chat-close-window").assertDoesNotExist()
             compose.runOnIdle { activity.onBackPressedDispatcher.onBackPressed() }
             compose.runOnIdle {
