@@ -3,17 +3,10 @@
 本文档是 Open Android Intelligence（OAI）Android 客户端的权威设计系统规范。全篇严格以 **Google Material Design 3（MD3）官方文档**（`m3.material.io`）及 **Jetpack Compose Material 3 官方实现指南**（`developer.android.com`）为准绳，覆盖色彩、动效、交互、排版、形状、海拔、自适应布局与组件选用，并将官方标准映射至本项目的多模块架构与自动化守卫门禁。
 
 > **适用范围与技术基线**
-<<<<<<< HEAD
-> - 目标模块：`apps/android/design-system`（规划拆分）、`apps/android/app`、`apps/android/conversation-ui`、`apps/android/assistant-holder`、`apps/android/plugin-ui`、`apps/android/ui-resources`、`apps/android/screen-control`（原生急停浮窗视觉对齐）。
-> - 当前源码基线：`minSdk 31`（Android 12，原生支持动态取色 Monet）、`targetSdk 35`、`compileSdk 36`（库模块 `35`），当前依赖 `androidx.compose:compose-bom:2024.12.01`（Compose `1.7.6` / Material 3 `1.3.1`）。
-> - 目标演进基线（已定案、待分阶段落地，详见 [MD3 Expressive 全面重构规格](docs/specs/2026-12-13-android-md3-expressive-full-refactor.zh-CN.md)）：升级至最新稳定 Compose BOM（含稳定版 `material3 1.5.0+` Expressive API）、接入 `material3-adaptive` 与官方 `material-color-utilities`（HCT + Color Harmonization），并配备 Roborazzi 截图回归、Compose ATF 无障碍校验与 `compose-lints` / 源码守卫三道防退化门禁。
-> - 核心原则：**一切界面均优先采用 Material 3 Expressive 官方语义令牌与标准组件**；自定义样式仅允许在标准组件无法表达业务安全边界或品牌语义签名（如无障碍无焦点急停浮窗、圈选层、对话信号缝线）时使用，且仍须严格复用官方色彩、动效与交互原语，**严禁手绘假 MD3 控件或非标准按压缩放**。
-=======
 > - `:design-system` 为 `:app`、`:conversation-ui`、`:assistant-holder` 与 `:plugin-ui` 提供主题、动效、窗口信息和公共原语。文案由 `:ui-resources` 维护。原生急停浮窗通过 `:control-ports` 获取主题，`:screen-control` 无需加载 Compose。
 > - Android 客户端以 Android 12 为安装下限（`minSdk 31`），使用 `targetSdk 35`、`compileSdk 37.1`、JDK 21。项目锁定 [Compose BOM 2026.12.00](https://developer.android.com/develop/ui/compose/bom/bom-mapping)、Compose UI 1.13.1、Material 3 1.5.0 和 Adaptive 1.3.0。
 > - [MD3 Expressive 全面重构规格](docs/specs/2026-12-13-android-md3-expressive-full-refactor.zh-CN.md) 记录迁移前的审计、依赖实验和交互契约。第 7 节列出实现与回归入口。
 > - 核心原则：**一切界面均优先采用 Material 3 Expressive 官方语义令牌与标准组件**；自定义样式仅允许在标准组件无法表达业务安全边界或品牌语义签名（如无障碍无焦点急停浮窗、圈选层、应用图标）时使用，且仍须严格复用官方色彩、动效与交互原语，**严禁手绘假 MD3 控件或非标准按压缩放**。
->>>>>>> 4f8e1227a82f0f337825dda409d3b1ee2ba95dc3
 
 ---
 
@@ -174,11 +167,7 @@ MD3 将全部动画属性严格区分为两大类：
 | `expressive.slow.effects` | Effects | `1.0f` | `800f` | `cubic-bezier(0.34, 0.88, 0.34, 1.00)` · `300ms` | 同 Standard（Effects 永不过冲） |
 
 > **布局稳定性约束**：当使用带过冲（`dampingRatio < 1.0f`）的 Expressive Spatial 弹簧时，**优先作用于官方组件内置形变或 `Modifier.graphicsLayer`**；若直接驱动会触发布局重测的高度/宽度属性（如长列表内的 `animateContentSize`），应采用无过冲阻尼（`dampingRatio = 1.0f` 或 `Standard`），避免下方消息列表或按钮发生视觉抖动。
-<<<<<<< HEAD
-> **Compose 版本衔接**：当前源码暂处于 `material3 1.3.1` 历史阶段；重构目标基线将直接升级至最新稳定 Compose BOM（含稳定版 `material3 1.5.0+`），全面切换为原生 `MaterialExpressiveTheme(motionScheme = MotionScheme.expressive())` 并退役手写弹簧冗余定义。
-=======
 > 主题默认使用 `MaterialExpressiveTheme` 与 `MotionScheme.expressive()`。空间过渡、效果和尺寸变化直接读取组件库的运动规格。涉及重测的展开和收起使用无过冲的 Effects。系统或应用关闭动态时，组件内置过渡和尺寸变化直接落位，页面淡化遵循第 2.4 节。
->>>>>>> 4f8e1227a82f0f337825dda409d3b1ee2ba95dc3
 
 ### 2.2 官方 MD3 缓动曲线与时长刻度（Easing & Duration Tokens）
 
@@ -379,11 +368,7 @@ MD3 将**阴影海拔（Z 轴物理高度）**与**表面色调（Surface Contai
 1. **8dp 基准栅格**：所有页面留白、卡片间距、控件尺寸严格落在 `8dp` 步进体系（`8 / 16 / 24 / 32 / 48 / 64 dp`）；`4dp` 仅允许用于图标与文字间的紧凑微调，`12dp` 仅用于卡片内次级元素间距。
 2. **舒适阅读宽度上限**：在 Medium 及以上窗口中，对话时间线正文区约束最大宽度（如 `680dp`），表单区约束最大宽度（如 `480dp`），避免超长单行文本降低扫描效率。
 3. **OAI 工作台与设置自适应规则（官方 `material3-adaptive` 标准）**：
-<<<<<<< HEAD
-   - 统一通过官方 **`currentWindowAdaptiveInfo()`** 获取 `WindowSizeClass` 与折叠屏铰链信息（替代手写 `LocalWindowMaxWidth` 断点），并遵循官方最新 Canonical Layouts 与铰链避让规范；
-=======
    - 使用 Adaptive 1.3.0 的 [currentWindowAdaptiveInfoV2()](https://developer.android.com/reference/kotlin/androidx/compose/material3/adaptive/package-summary) 读取五档窗口和折叠姿态。嵌入式区域以可用宽高重新分级，保留系统铰链信息。
->>>>>>> 4f8e1227a82f0f337825dda409d3b1ee2ba95dc3
    - 设置中心采用官方 **`ListDetailPaneScaffold`**（Compact 单栏推进、Expanded 及以上双窗格联动）；工作台按窗口分级采用标准抽屉/常驻侧栏与多窗格布局。
 
 ### 5.3 全面屏与安全区（Edge-to-Edge & WindowInsets）
@@ -405,11 +390,7 @@ Android 15（API 35）起强制 Edge-to-Edge，所有 Activity 均须遵循以�
 
 | OAI 界面表面 | 所属模块 | 推荐 MD3 组件与表面层级 | 色彩、动效与交互要点 |
 | --- | --- | --- | --- |
-<<<<<<< HEAD
-| **1. 对话工作台（Workbench）** | `:design-system`、`:app`、`:conversation-ui` | `Scaffold` + `TopAppBar`（`surface` / 滚动升 `surfaceContainer`）+ 官方 `material3-adaptive` 侧栏/抽屉（`surfaceContainerLow`）+ 底部输入坞（`surfaceContainerHigh`）+ 官方 M3 Expressive `Button`/`IconButton`/`ButtonGroup`/`FilterChip` | 顶栏收敛高频动作避免截断标题；保留对话助手左侧信号缝线等品牌语义签名；全部按钮与胶囊采用官方 `ButtonShapes` 与 ≥ 48dp 热区；流式生成不强抢用户滚动位置 |
-=======
 | **1. 对话工作台（Workbench）** | `:design-system`、`:app`、`:conversation-ui` | `Scaffold` + `TopAppBar`（`surface` / 滚动升 `surfaceContainer`）+ 官方 `material3-adaptive` 侧栏/抽屉（`surfaceContainerLow`）+ 底部输入坞（`surfaceContainer`）+ 官方 M3 Expressive `Button`/`IconButton`/`ButtonGroup`/`FilterChip` | 顶栏收敛高频动作避免截断标题；助手气泡保留方向尾角和自然留白；全部按钮与胶囊采用官方 `ButtonShapes` 与 ≥ 48dp 热区；流式生成不强抢用户滚动位置 |
->>>>>>> 4f8e1227a82f0f337825dda409d3b1ee2ba95dc3
 | **2. 思考过程与工具调用卡** | `:conversation-ui` | 官方 `OutlinedCard` 或 `Card`（`surfaceContainerLow`、`Medium` `12dp` 圆角） | 默认采用无过冲展开/收起；禁用按压缩放与反向胀大圆角；状态由 Harmonized `LocalAppStateColors` + 文字 + 图标共同表达，严禁仅靠颜色区分成败 |
 | **3. 默认数字助理与圈选层** | `:assistant-holder`、`:design-system`、`:conversation-ui` | 悬浮输入栏 ↔ 停靠球（`surfaceContainerHigh` + Level 3 海拔、`ExtraLarge`/`Full` 形状）+ 全屏圈选覆层 | 复用 `:design-system` 主题与 `LocalMotionPolicy.current.isReduced`（严禁漏判系统动画关闭）；移除硬编码按压缩放；无真实外部截图时明确展示不可用态，松手不自动越权提交 |
 | **4. 设置中心与本机能力管理** | `:app`、`:design-system` | 官方 M3 Expressive **Segmented List**（分组独立圆角列表项 + 2dp 缝隙 + 官方 `ListItem` / `ListItemShapes`）+ 原生 `Switch`（共享交互源）+ `ButtonGroup` / `SegmentedButton` / `RadioButton` | 接入官方 `material3-adaptive` `ListDetailPaneScaffold`；彻底移除 100ms 延时胶囊化与整行缩水；能力独立开关与三级授权模式状态文案清晰无歧义 |
@@ -437,26 +418,6 @@ Android 15（API 35）起强制 Edge-to-Edge，所有 Activity 均须遵循以�
 | 五档窗口和铰链 | [AdaptiveLayout.kt](apps/android/design-system/src/main/kotlin/com/openandroidintelligence/design/adaptive/AdaptiveLayout.kt)、[工作台分栏](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/WorkbenchLayoutShell.kt) | `AdaptiveLayoutTest`、`SettingsResponsiveHostRegressionTest`、`WorkbenchLayoutRegressionTest` |
 | 原生急停和确认 | [PhoneControlOverlayView.kt](apps/android/screen-control/src/main/kotlin/com/openandroidintelligence/screen/PhoneControlOverlayView.kt)、[应用内确认](apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/screen/ScreenControlConfirmationDialog.kt) | `PhoneControlOverlayTest`、`ScreenControlConfirmationDialogTest` |
 
-<<<<<<< HEAD
-### 7.2 现状核对与后续源码对齐清单（Audit Gap，2026-12-13 全仓实测）
-
-对照本文档确立的 Google 官方最新 MD3 Expressive 规范，现行 `dev` 源码存在以下系统性历史偏移，已统一纳入 [2026-12-13-android-md3-expressive-full-refactor.zh-CN.md](docs/specs/2026-12-13-android-md3-expressive-full-refactor.zh-CN.md) 分阶段重构计划统筹收口：
-
-| 编号 | 现行源码实测问题 | Google 官方最新 MD3 Expressive 规范 | 重构收口方向 |
-| :---: | --- | --- | --- |
-| G1 | 依赖停留在 `compose-bom:2024.12.01`（`material3 1.3.1`），主题和组件混在 `:conversation-ui`，`:app` 另建 `SettingsCapsuleComponents.kt` | 独立 `:design-system` 模块 + 最新稳定 Compose BOM（含 `material3 1.5.0+` Expressive API） | Phase 0–1 升级 BOM 并抽离 `:design-system` 模块 |
-| G2 | `Interaction.kt` (`bouncyClickable` + `Modifier.composed`)、`AssistantDragHandle.kt` (`0.98f`) 等全仓多处使用 iOS 式按压缩放 | 官方 **State Layer + `IndicationNodeFactory` Ripple** + 官方 **Shape Morphing**，禁止整块按压缩放 | 彻底移除 `bouncyClickable` 及全部 `PressScale` |
-| G3 | 自绘假 MD3 控件：`M3MorphingButton.kt`（整数百分比圆角+缩水）、`M3ExpressiveCard.kt`（按下圆角反向胀大+缩水）、`UnifiedComposerControls.kt`、及多处 `Row.clickable` 自绘按钮/Tab | 官方 `Button` / `IconButton` / `ToggleButton` / `ButtonGroup` (`ButtonShapes`)、`Card` / `OutlinedCard`、`PrimaryTabRow` | Phase 2–5 逐批替换为官方组件并删除自绘文件 |
-| G4 | `SettingsItemMorph.kt`（394 行）+ `SettingsComponents.kt` 设 `indication = null` 延时约 100ms 伪造波纹并整行缩水变胶囊；`Switch` 丢失原生拇指按压放大；`RemoteConnectionChoiceScreen` 关掉 Ripple；`CommandMenu` 双重叠加按压态 | 官方 M3 Expressive **Segmented List**（分组圆角 `ListItem` + 即时 Ripple）+ 原生 `Switch` 共享交互源 | 彻底移除 `SettingsItemMorph`，修复全部无 Ripple 与双重反馈点 |
-| G5 | `MotionSpecs.kt` 357 行自定义曲线/弹簧（含 `EmphasizedEasing` 误用 `Standard` 曲线等）；多页硬编码 `tween`/`keyframes`；`:assistant-holder` 5 处漏判系统动画关闭（读 `.reduceMotion` 而非 `.isReduced`） | 原生 `MaterialExpressiveTheme(motionScheme = MotionScheme.expressive())` + 统一 `isReduced` | 切换官方 `MotionScheme`，清除散落 `tween` 与 `.reduceMotion` 误读 |
-| G6 | `AppRadius` 改写 `MaterialTheme.shapes` 槽位（`Medium=16dp`、`Large=24dp`）且业务混用 `AppRadius.Card=20dp` | 官方 `Shapes`：`4 / 8 / 12 / 16 / 28dp` 及 Expressive 扩展圆角 | `AppShapes` 回归官方映射，消除双轨圆角 |
-| G7 | `AppearancePreferences` / `Theme.kt` 将 `dynamicColor` 默认写为 `false`（违背 ADR-0049）；`AppPalettes` 手写 CIE LCh、缺 `*Fixed`、浅色 `surface=98.5`；`AppStateColors` 写死未调和 | Android 12+ 默认动态取色；静态色板用官方 **HCT（`material-color-utilities`）** 生成全量角色；扩展状态色接入 **Color Harmonization** | 恢复默认动态取色并升级官方 HCT 与 Harmonization |
-| G8 | `AppTypography` 压缩加粗标题字阶，且 `WelcomeScreen` / `RemoteConnectionChoiceScreen` / `RemoteGuideScreen` / `MessageTimeline` / `MarkdownViews` 存在硬编码 `sp` | 官方 15 档 Type Scale（保留中文正文舒适行高），严禁页面硬编码散值字号 | 校准 `AppTypography` 并清理页面硬编码 `sp` |
-| G9 | 5 处 `<48dp` 触控热区（`32dp`/`36dp`/`44dp` 及无最小高度按钮）；4 处缺失无障碍 `Role`/分组语义（含 `:plugin-ui` `RenderSelect`）；4 处波纹未按形状裁剪 | 全交互热区 `≥ 48dp × 48dp`、完整 TalkBack `Role`/`selectableGroup` 与正确裁剪 | 补齐热区与语义，并由 Compose ATF `enableAccessibilityChecks()` 自动把关 |
-| G10 | `ScreenControlConfirmationDialog` (`tonalElevation=6dp`)、`CommandMenu` (`tonal=2dp, shadow=4dp`) 混用旧式海拔；`PhoneControlOverlayView` 硬编码错误色与 `24dp` 圆角 | 统一使用 `surfaceContainer*` 分层与官方海拔；急停浮窗与主题对齐 | 清理混用海拔与急停浮窗硬编码色值 |
-| G11 | 大屏适配手写 `LocalWindowMaxWidth` 断点，未引入官方 `material3-adaptive`；`BubbleConversationActivity` 未使用标准 `Scaffold`/`TopAppBar` | 官方 **`material3-adaptive`**（`currentWindowAdaptiveInfo()` + `ListDetailPaneScaffold` 等 Canonical Layouts） | 接入官方 `material3-adaptive` 与标准 `Scaffold` |
-| G12 | 全仓零截图回归测试、未启用 Compose ATF 无障碍自动检查、未接入 `compose-lints`，且部分历史单测锁死了 `PressScale` 等非标行为 | Roborazzi 静息/按下态黄金截图 + Compose ATF + `compose-lints` & 扩展源码守卫 | Phase 0 先立三道门禁，随旧组件退场清理过时非标断言 |
-=======
 ### 7.2 迁移现状
 
 下表沿用迁移前的 G1 至 G12 编号，便于从原问题查到当前实现。各项均已在代码中落地。具体提交的验收结果见 [PR #337](https://github.com/1rua/open-android-intelligence/pull/337) 对应的构建与检查。
@@ -483,7 +444,6 @@ Android 15（API 35）起强制 Edge-to-Edge，所有 Activity 均须遵循以�
 - [界面检查](.github/workflows/remote-client.yml) 对六个模块的生产代码执行 [MaterialTokenGuardTest](apps/android/app/src/test/kotlin/com/openandroidintelligence/mobile/MaterialTokenGuardTest.kt)，涵盖 Full 与 Play 源集。Compose 模块另用 Slack Compose Lint 检查 `Modifier.composed` 与 Material 2 API。
 - Roborazzi 在 API 34 的 Robolectric 原生渲染模式下比对四个 Compose 模块的 `src/test/resources/screenshots`。组合覆盖浅色、深色、动态取色、1.5 倍字体、窄屏、宽屏、静息和按住。只有本地明确传入 `-Poai.recordScreenshots=true` 才更新基准。
 - [设备无障碍检查](apps/android/app/src/androidTest/kotlin/com/openandroidintelligence/mobile/AccessibilityGateInstrumentedTest.kt) 在 API 35 模拟器上执行 ATF，并核对焦点、朗读标签、选中状态、触控尺寸和代表性对比度。同一隔离环境运行聊天和故障演练。真机握持手感、实际壁纸和实体折叠屏仍需安装 APK 体验。
->>>>>>> 4f8e1227a82f0f337825dda409d3b1ee2ba95dc3
 
 ---
 
