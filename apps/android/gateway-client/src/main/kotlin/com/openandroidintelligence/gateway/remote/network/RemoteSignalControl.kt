@@ -1,7 +1,13 @@
 package com.openandroidintelligence.gateway.remote.network
 
 import android.os.SystemClock
+import android.util.Log
+import com.openandroidintelligence.gateway.remote.auth.safeRoleErrorCode
+import com.openandroidintelligence.gateway.remote.identity.RemoteRole
+import com.openandroidintelligence.gateway.remote.protocol.RemoteBase64Url
 import com.openandroidintelligence.gateway.remote.protocol.RemoteControlFrame
+import com.openandroidintelligence.gateway.remote.runtime.RemoteHostControl
+import com.openandroidintelligence.gateway.remote.runtime.obj
 import com.openandroidintelligence.gateway.remote.runtime.requiredText
 import com.openandroidintelligence.gateway.remote.runtime.value
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
@@ -9,13 +15,57 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.IOException
 import java.security.GeneralSecurityException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 internal val transportPreference = listOf("lan", "p2p", "turn", "relay")
+
+// 与上游 v0.6.11 gateway.ts 的设备对候选数和链接总数保持一致。
+internal const val MAX_HOST_CANDIDATES_PER_CLIENT = 3
+internal const val MAX_HOST_LINKS = 256
+
+// 尚未收到选路或握手帧时，隧道内的局部超时尚未启动。按上游建链期限回收。
+internal fun CoroutineScope.startHostCandidateTimeout(expire: suspend () -> Unit) = launch {
+    delay(30_000)
+    runSignalOperation(onFailure = { logRtcFailure("CONNECTION_CLEANUP_FAILED", it) }) { expire() }
+}
+
+internal suspend fun acceptHostCandidate(
+    payload: JsonValue.JObject,
+    authorizePeer: suspend (String, RemoteRole) -> RemoteAuthorizedPeer,
+    sendControl: (String, JsonValue.JObject) -> Unit,
+    create: (String, RemoteAuthorizedPeer) -> Unit,
+) {
+    val connectionId = payload.requiredText("connectionId")
+    runSignalOperation(onFailure = {
+        sendControl("connect.rejected", obj("connectionId" to connectionId, "code" to rejectionCode(it)))
+    }) {
+        val peer = authorizePeer(payload.requiredText("clientDeviceId"), RemoteRole.CLIENT)
+        val key = payload.requiredText("clientIdentityKey")
+        if (payload.requiredText("authorization") != "account" || !peer.publicKey.contentEquals(RemoteBase64Url.decode(key))) {
+            throw RemoteRpcException("PEER_IDENTITY_MISMATCH")
+        }
+        create(connectionId, peer)
+        sendControl("connect.accepted", obj("connectionId" to connectionId))
+    }
+}
+
+private fun rejectionCode(failure: Exception): String {
+    val code = (failure as? RemoteRpcException)?.let { safeRoleErrorCode(it.code, "PEER_AUTHORIZATION_FAILED") }
+        ?: "PEER_AUTHORIZATION_FAILED"
+    Log.w(RemoteHostControl.TAG, "PEER_AUTHORIZATION $code")
+    // 对端只接收可采取行动的固定分类，手机的凭据错误不离开本机。
+    return when (code) {
+        "PEER_IDENTITY_MISMATCH", "MEMBERSHIP_REQUIRED" -> code
+        "DEVICE_NOT_FOUND", "PERMISSION_DENIED", "DEVICE_OWNERSHIP_REQUIRED" -> "MEMBERSHIP_REQUIRED"
+        else -> "CONNECTION_FAILED"
+    }
+}
 
 internal fun readSignalCapabilities(payload: JsonValue.JObject, offered: Set<String>): Set<String> {
     val capabilities = payload.fields.firstOrNull { it.first == "capabilities" }?.second as? JsonValue.JArray

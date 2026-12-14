@@ -16,15 +16,19 @@ import com.openandroidintelligence.gateway.remote.protocol.RemoteBase64Url
 import com.openandroidintelligence.gateway.remote.protocol.RemoteConnectionBinding
 import com.openandroidintelligence.gateway.remote.protocol.RemoteControlCodec
 import com.openandroidintelligence.gateway.remote.protocol.RemoteControlFrame
+import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcHostHandler
 import com.openandroidintelligence.gateway.remote.rpc.RemoteTransportType
 import com.openandroidintelligence.gateway.remote.runtime.obj
+import com.openandroidintelligence.gateway.remote.runtime.objectValue
 import com.openandroidintelligence.gateway.remote.runtime.requiredText
+import com.openandroidintelligence.gateway.remote.runtime.value
 import com.openandroidintelligence.gateway.remote.transport.RtcChannelIdentity
 import com.openandroidintelligence.gateway.remote.transport.RtcDataChannelTransport
+import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
@@ -229,7 +233,13 @@ private class HostRouteFixture {
     }
 }
 
-private class HostRtcAnnouncementFixture(scope: CoroutineScope, private val measuredPath: String?) {
+internal class HostRtcAnnouncementFixture(
+    scope: CoroutineScope,
+    private val measuredPath: String?,
+    private val handler: RemoteRpcHostHandler = hostHandler,
+    private val register: (RemoteRpcConnectionScope) -> Unit = {},
+    private val unregister: (RemoteRpcConnectionScope) -> Unit = {},
+) {
     private val host = RemoteStaticIdentityFactory.generate(RemoteDeviceId(UUID.randomUUID().toString()))
     private val client = RemoteStaticIdentityFactory.generate(RemoteDeviceId(UUID.randomUUID().toString()))
     private val binding = RemoteConnectionBinding("connection-lan", host.deviceId.value, client.deviceId.value)
@@ -241,6 +251,9 @@ private class HostRtcAnnouncementFixture(scope: CoroutineScope, private val meas
     private val openObserved = CompletableDeferred<() -> Unit>()
     private val statsRequested = CompletableDeferred<Unit>()
     private val authenticated = CompletableDeferred<AuthenticatedRemotePeer>()
+    private val candidateClosed = CompletableDeferred<String>()
+    var firstCloseCode: String? = null
+        private set
     private val localObservedTransport = MutableStateFlow<RemoteTransportType?>(null)
     // 信令处理和测试共用一个调度线程，心跳屏障之间可推进已投递的协程。
     private val parent = CoroutineScope(scope.coroutineContext + SupervisorJob())
@@ -253,7 +266,8 @@ private class HostRtcAnnouncementFixture(scope: CoroutineScope, private val meas
         override fun onMessage(webSocket: WebSocket, text: String) {
             val frame = RemoteControlCodec.decode(text.encodeToByteArray())
             if (frame.type == "hello") {
-                webSocket.send(text(ack(listOf("transport.lan", "transport.p2p", "transport.relay"), webRtcEnabled = true)))
+                val capabilities = listOf("transport.lan", "transport.p2p", "transport.turn", "transport.relay")
+                webSocket.send(text(ack(capabilities, webRtcEnabled = true)))
                 webSocket.send(text(binding.incoming(client.publicKey, listOf("lan", "p2p", "relay"))))
             } else {
                 outgoing.trySend(frame)
@@ -274,8 +288,12 @@ private class HostRtcAnnouncementFixture(scope: CoroutineScope, private val meas
             credential = RemoteRoleCredential(host, token()),
             requireCurrent = {},
             authorizePeer = { _, _ -> peer },
-            hostHandler = hostHandler,
-            onAuthenticatedPeer = { authenticated.complete(it) },
+            hostHandler = handler,
+            onAuthenticatedPeer = { register(it.scope); authenticated.complete(it) },
+            onPeerClosed = { scope, code ->
+                if (scope.connectionId == binding.connectionId) firstCloseCode = code else candidateClosed.complete(code)
+                unregister(scope)
+            },
             iceServers = { emptyList() },
             rtcPeerFactory = { rtcBinding, generation, _, _, signal ->
                 createPeer(RtcChannelIdentity(rtcBinding, generation), signal)
@@ -305,10 +323,20 @@ private class HostRtcAnnouncementFixture(scope: CoroutineScope, private val meas
         }
     }
 
-    suspend fun start(): () -> Unit {
+    private suspend fun startControl() {
         service.startHost()
         webSocket = withTimeout(5_000) { socket.await() }
         assertEquals("connect.accepted", nextFrame().type)
+    }
+
+    suspend fun startRelay() {
+        startControl()
+        sendClientChoiceAndNoise("relay")
+        assertNoiseHandshakeAndAuthentication()
+    }
+
+    suspend fun start(): () -> Unit {
+        startControl()
         send(control("signal.offer", binding.toHost("sdp" to "v=0\r\n")))
         assertEquals("signal.answer", nextFrame().type)
         return checkNotNull(withTimeoutOrNull(5_000) { openObserved.await() }) {
@@ -317,6 +345,58 @@ private class HostRtcAnnouncementFixture(scope: CoroutineScope, private val meas
     }
 
     fun activeTransport() = requireNotNull(service.activeTransport(binding.connectionId))
+
+    fun hasTunnel(candidate: RemoteConnectionBinding) = service.activeTransport(candidate.connectionId) != null
+
+    suspend fun turnCandidate(id: String = "connection-turn", expected: String = "connect.accepted"): RemoteConnectionBinding {
+        val turn = binding.copy(connectionId = id)
+        send(turn.incoming(client.publicKey, listOf("turn", "relay")))
+        val frame = nextFrame()
+        assertEquals(expected, frame.type)
+        assertEquals(turn.connectionId, frame.payload.requiredText("connectionId"))
+        return turn
+    }
+
+    suspend fun authenticateOverRelay(reconnect: RemoteConnectionBinding, expectFailure: Boolean = false) {
+        send(control("transport.selected", reconnect.toHost("transport" to "relay")))
+        val noise = NoiseIkChannel.create(NoiseRole.CLIENT_INITIATOR, reconnect, client.privateKeyCopy(), host.publicKey)
+        RemoteSecureChannel(noise).use { channel ->
+            send(channel.writeHandshakeFrame(UUID.randomUUID().toString(), System.currentTimeMillis()))
+            if (expectFailure) {
+                withTimeout(5_000) { candidateClosed.await() }
+                expectPong("candidate-failed")
+                assertFalse("登记失败的连接须清理", hasTunnel(reconnect))
+                return
+            }
+            channel.readHandshakeFrame(nextFrame())
+            assertTrue("同一设备新连接须独立完成握手", channel.complete)
+            // 固定上游在新通道提交后按旧连接号发送替换通知。
+            send(control("error", obj("connectionId" to binding.connectionId, "code" to "CONNECTION_REPLACED",
+                "message" to "CONNECTION_REPLACED", "retryable" to true)))
+            expectPong("old-replaced")
+            sendRequest(reconnect, channel)
+            assertResponse(reconnect, channel)
+        }
+    }
+
+    fun sendRequest(owner: RemoteConnectionBinding = binding, channel: RemoteSecureChannel = secure) {
+        val request = obj("v" to 1, "id" to "first", "type" to "rpc.request", "timestamp" to 1,
+            "payload" to obj("method" to "harness.transport.describe", "params" to obj()))
+        val ciphertext = channel.encryptMessage(Json.canonical(request).encodeToByteArray()).single()
+        send(control("relay", owner.toHost("counter" to 0L, "ciphertext" to RemoteBase64Url.encode(ciphertext))))
+    }
+
+    suspend fun assertResponse(owner: RemoteConnectionBinding = binding, channel: RemoteSecureChannel = secure) {
+        val reply = nextFrame()
+        assertEquals("relay", reply.type)
+        assertEquals(owner.connectionId, reply.payload.requiredText("connectionId"))
+        val cipher = RemoteBase64Url.decode(reply.payload.requiredText("ciphertext"))
+        val plain = RemoteWireJson.decode(requireNotNull(channel.decryptMessage(cipher))).objectValue()
+        assertEquals("rpc.response", plain.requiredText("type"))
+        val payload = plain.value("payload").objectValue()
+        assertEquals("first", payload.requiredText("requestId"))
+        assertEquals(JsonValue.JBool(true), payload.value("result").objectValue().value("ok"))
+    }
 
     suspend fun assertWaitingForClientChoice() {
         withTimeout(5_000) { statsRequested.await() }
