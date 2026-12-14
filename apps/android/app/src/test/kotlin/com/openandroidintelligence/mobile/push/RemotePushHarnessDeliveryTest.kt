@@ -18,7 +18,10 @@ import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
@@ -69,6 +72,26 @@ class RemotePushHarnessDeliveryTest {
             assertEquals(1, runtime.deliver(retry.transport(backgroundScope)).delivered)
             assertEquals(1, retry.messages.size)
         }
+    }
+
+    @Test fun 最后一片确认后在提交前取消只清理传输且原队列可重试() = runTest {
+        val first = Wire(mapOf("accepted" to true))
+        lateinit var delivery: Job
+        val runtime = enqueue(PushSystemAccess {
+            // 最后一片应答后的首次复核发生在提交请求前，清理传输仍获授权。
+            if (first.allChunksReceived && delivery.isActive) delivery.cancel()
+            true
+        }, "文".repeat(700_000))
+        delivery = launch(start = CoroutineStart.LAZY) { runtime.deliver(first.transport(backgroundScope)) }
+        delivery.join()
+
+        assertTrue(delivery.isCancelled)
+        assertEquals(listOf("open") + List(5) { "chunk" } + "close", first.steps)
+        assertTrue(first.messages.isEmpty())
+        assertEquals(0, runtime.snapshot().unknownDeliveries)
+        val retry = Wire(mapOf("accepted" to true))
+        assertEquals(1, runtime.deliver(retry.transport(backgroundScope)).delivered)
+        assertEquals(1, retry.messages.size)
     }
 
     @Test fun 等待发送锁超时不会迟发或阻止原请求重试() = runTest {
@@ -222,6 +245,7 @@ class RemotePushHarnessDeliveryTest {
             private set
         private val chunkBytes = 512 * 1024
         private val transfer = ByteArrayOutputStream()
+        val allChunksReceived get() = totalBytes > 0 && transfer.size().toLong() == totalBytes
         private val secure = SecureMessageCodec()
         private var transferId: String? = null
         private var nextIndex = 0L

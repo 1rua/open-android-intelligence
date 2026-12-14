@@ -72,19 +72,52 @@ class DevicePushInstallationPolicyTest {
         }
     }
 
-    @Test fun 急停后立即恢复仍拦截已经准备的投递和采集回调() = runBlocking {
+    @Test fun 急停后立即恢复仍拦截已经准备的投递() = runBlocking {
         for (kind in PushKind.entries) {
             val fixture = Fixture()
-            fixture.capture(kind)
-            val original = fixture.runtime.collectionRevision(kind)
+            assertEquals(PushCaptureStatus.ENQUEUED, fixture.capture(kind).status)
             fixture.session.beforeDispatch = fixture.runtime::onEmergencyStop
             assertEquals(0, fixture.runtime.deliver(fixture.transport).delivered)
             assertTrue(fixture.session.messages.isEmpty())
             assertEquals(1, fixture.runtime.snapshot().queuedEvents)
-            assertFalse(original == fixture.runtime.collectionRevision(kind))
             fixture.session.beforeDispatch = null
             assertEquals(1, fixture.runtime.deliver(fixture.transport).delivered)
         }
+    }
+
+    @Test fun 读取通知正文时急停只拦截本次采集() {
+        val fixture = Fixture()
+        val result = capturePushNotification(fixture.runtime, "test.app", { true }) {
+            fixture.runtime.onEmergencyStop()
+            fixture.notification()
+        }
+        assertEquals(PushCaptureStatus.DISABLED, result?.status)
+        assertEquals(0, fixture.runtime.snapshot().queuedEvents)
+        val retry = capturePushNotification(fixture.runtime, "test.app", { true }, fixture::notification)
+        assertEquals(PushCaptureStatus.ENQUEUED, retry?.status)
+    }
+
+    @Test fun 查询短信时急停使本页回调无法入队或推进已有游标() {
+        val fixture = Fixture()
+        val cursor = PushSmsCursor(1, fixture.now)
+        assertTrue(fixture.runtime.advanceSmsCursor(cursor, fixture.configuration.sms.scope))
+        val row = DevicePushSms(3, fixture.now, "sender", "测试正文", null, null)
+        val interrupted = SmsPageSource { isCurrent, advanceSkippedCursor, enqueueDurably ->
+            assertTrue(isCurrent())
+            fixture.runtime.onEmergencyStop()
+            assertFalse(isCurrent())
+            assertFalse(advanceSkippedCursor(2, fixture.now))
+            assertFalse(enqueueDurably(row))
+        }
+        captureSmsPage(fixture.runtime, interrupted) { true }
+        assertEquals(1, interrupted.reads)
+        assertEquals(0, fixture.runtime.snapshot().queuedEvents)
+        assertEquals(cursor, fixture.runtime.smsCursor())
+
+        val retry = SmsPageSource { _, _, enqueueDurably -> assertTrue(enqueueDurably(row)) }
+        captureSmsPage(fixture.runtime, retry) { true }
+        assertEquals(1, fixture.runtime.snapshot().queuedEvents)
+        assertEquals(PushSmsCursor(3, fixture.now), fixture.runtime.smsCursor())
     }
 
     @Test fun 通知采集在关闭时不读取系统正文且关闭再开启也不接收旧回调() {

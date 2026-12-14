@@ -385,7 +385,9 @@ class DevicePushRuntime(
         val expiry = minOf(now + ttl, sourceAt + ttl)
         val event = QueuedPushEvent(PushEvent(id, kind, now, expiry, payload), endpoints.associateWith { PushDispatch() },
             smsMatchedKeywords = smsMatchedKeywords.toSet())
-        val next = state.copy(events = state.events + event, seen = state.seen + (id to expiry), smsCursor = nextCursor)
+        // 正文按用户选择到期。去重哈希留到源事件超出最长采集范围，防止延长期限后重发。
+        val seenUntil = sourceAt + MAX_PUSH_RETENTION_HOURS * PUSH_HOUR_MS
+        val next = state.copy(events = state.events + event, seen = state.seen + (id to seenUntil), smsCursor = nextCursor)
         if (!hasQueueCapacity(next)) {
             return rejectCapacity(next, event)
         }
@@ -396,7 +398,7 @@ class DevicePushRuntime(
     private fun rejectCapacity(next: PushStoredState, event: QueuedPushEvent): PushCaptureResult {
         val id = event.event.eventId
         val rejected = state.copy(capacityRejections = state.capacityRejections + 1)
-        val alone = next.copy(events = listOf(event), seen = mapOf(id to event.event.expiresAtEpochMs))
+        val alone = next.copy(events = listOf(event), seen = mapOf(id to next.seen.getValue(id)))
         if (hasQueueCapacity(alone)) {
             // 临时满队等待已有正文出队，不能越过此条短信。
             commit(rejected)

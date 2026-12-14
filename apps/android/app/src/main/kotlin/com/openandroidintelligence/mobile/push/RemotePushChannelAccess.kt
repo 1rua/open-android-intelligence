@@ -29,7 +29,7 @@ internal class RemotePushChannel(
     private fun guarded(beforeRequest: () -> Unit, dispatch: TextDispatch?): RemoteRpcChannel =
         object : RemoteRpcChannel by channel {
             override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
-                val stage = dispatch?.stage
+                val stage = dispatch?.stageFor(method)
                 val context = currentCoroutineContext()
                 requireCurrentBeforeRequest(beforeRequest, stage, context)
                 if (dispatch == null) {
@@ -109,8 +109,7 @@ private enum class DispatchStage { PREPARING, SUBMITTING, AFTER_SUBMISSION }
 /** 只有载体指明的提交请求会将正文送入目标会话。准备和后续读取独立校验授权。 */
 private class TextDispatch(private val beginDispatch: () -> Unit) {
     var isAcp = false
-    var stage = DispatchStage.PREPARING
-        private set
+    private var stage = DispatchStage.PREPARING
     private var submission: RemoteRpcCancellationEvidence? = null
     val definitelyNotSubmitted: Boolean
         get() = stage != DispatchStage.AFTER_SUBMISSION || submission?.retiredBeforeSend == true
@@ -118,6 +117,13 @@ private class TextDispatch(private val beginDispatch: () -> Unit) {
     fun beforeSubmission() {
         check(stage == DispatchStage.PREPARING)
         stage = DispatchStage.SUBMITTING
+    }
+
+    // 三种载体都只通过直接调用或分片提交派发正文。提交前取消仍会单独关闭传输。
+    fun stageFor(method: String): DispatchStage = when {
+        stage != DispatchStage.SUBMITTING -> stage
+        method.endsWith(".call") || method.endsWith(".transfer.commit") -> DispatchStage.SUBMITTING
+        else -> DispatchStage.PREPARING
     }
 
     suspend fun submit(

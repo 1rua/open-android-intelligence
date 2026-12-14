@@ -84,7 +84,7 @@ data class PushConfiguration(
     val maxQueueBytes: Int = 4 * 1_024 * 1_024,
 ) {
     init {
-        require(retentionHours in 1..168) { "PUSH_RETENTION_INVALID" }
+        require(retentionHours in 1..MAX_PUSH_RETENTION_HOURS) { "PUSH_RETENTION_INVALID" }
         require(maxEvents in 1..4_096) { "PUSH_CAPACITY_INVALID" }
         require(maxQueueBytes in 4_096..8 * 1_024 * 1_024) { "PUSH_BYTE_CAPACITY_INVALID" }
     }
@@ -238,6 +238,7 @@ internal const val MAX_SMS_PUSH_FILTER_ENTRY_LENGTH = 256
 internal const val MAX_PUSH_ENDPOINTS = 32
 internal const val MAX_PUSH_SEEN_EVENTS = 16_384
 internal const val MAX_PUSH_EVENT_BYTES = 8 * 1_024 * 1_024
+internal const val MAX_PUSH_RETENTION_HOURS = 168
 internal const val PUSH_HOUR_MS = 3_600_000L
 internal const val MAX_PUSH_STATE_BYTES = 12 * 1_024 * 1_024
 
