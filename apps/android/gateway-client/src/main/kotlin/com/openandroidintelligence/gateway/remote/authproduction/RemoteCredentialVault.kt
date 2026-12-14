@@ -229,10 +229,11 @@ class RemoteCredentialVault internal constructor(
         check(state.epoch == expectedEpoch) { "REMOTE_AUTHORIZATION_SUPERSEDED" }
         loginAttemptId?.let(loginFence::requirePending)
         val account = RemoteActiveAccount(origin, accountId, expectedEpoch, loginAttemptId)
-        // 工作台可独立登录成功。同步移除旧主机票据，避免前台恢复优先使用残留记录。
-        val records = if (hostRegistrationError == "DEVICE_REVOKED") {
-            state.records - RemoteIdentityScope(origin, accountId, RemoteRole.HOST).storageKey
-        } else state.records
+        // 角色登记失败时同步清除该角色的旧票据，避免上次取消登录的凭据随另一角色激活。
+        val records = state.records - listOfNotNull(
+            clientRegistrationError?.let { RemoteIdentityScope(origin, accountId, RemoteRole.CLIENT).storageKey },
+            hostRegistrationError?.let { RemoteIdentityScope(origin, accountId, RemoteRole.HOST).storageKey },
+        )
         save(state.copy(active = account, records = records, failures = RoleFailures(clientRegistrationError, hostRegistrationError)))
         try { loginAttemptId?.let(loginFence::complete) }
         catch (failure: Exception) {

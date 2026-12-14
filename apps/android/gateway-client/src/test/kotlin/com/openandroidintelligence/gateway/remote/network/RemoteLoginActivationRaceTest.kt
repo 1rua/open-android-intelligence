@@ -109,6 +109,13 @@ class RemoteLoginActivationRaceTest {
         } finally { fixture.scope.cancel() }
     }
     @Test fun 撤销后重登记在激活写盘时取消不能替换安装身份() = runBlocking {
+        verifyCancelledLogin(RemoteRole.HOST)
+    }
+    @Test fun 取消登录后同账号仅主机登记成功不能恢复已拒绝的工作台() = runBlocking {
+        verifyCancelledLogin(RemoteRole.CLIENT)
+    }
+
+    private suspend fun verifyCancelledLogin(denied: RemoteRole) = coroutineScope {
         val fixture = Fixture()
         val installation = fixture.vault.installationIdentityStore { "测试手机" }
         val before = installation.loadOrCreate()
@@ -119,8 +126,9 @@ class RemoteLoginActivationRaceTest {
                 "accessToken" to fixture.tokens.accessToken, "accessTokenExpiresAt" to fixture.tokens.accessTokenExpiresAt,
                 "refreshToken" to fixture.tokens.refreshToken, "refreshTokenExpiresAt" to fixture.tokens.refreshTokenExpiresAt,
             ))
-            server.enqueue(MockResponse().setBody(Json.canonical(obj("account" to "owner", "token" to "w".repeat(32),
-                "expiresAt" to System.currentTimeMillis() + 600000))))
+            val account = Json.canonical(obj("account" to "owner", "token" to "w".repeat(32),
+                "expiresAt" to System.currentTimeMillis() + 600000))
+            server.enqueue(MockResponse().setBody(account))
             server.enqueue(MockResponse().setBody(tokens))
             server.enqueue(MockResponse().setResponseCode(403).setBody(Json.canonical(obj("error" to obj("code" to "DEVICE_REVOKED")))))
             server.enqueue(MockResponse().setBody(tokens))
@@ -134,12 +142,38 @@ class RemoteLoginActivationRaceTest {
                 val after = RemoteInstallationIdentityStore(fixture.directory, fixture.protector) { "手机" }.loadOrCreate()
                 assertTrue(before.host.sameIdentity(after.host))
                 assertTrue(before.client.sameIdentity(after.client))
+                // 同账号再次登录只有一侧登记成功，重启后仍须保留另一侧的拒绝结果。
+                server.enqueue(MockResponse().setBody(account))
+                val accepted = MockResponse().setBody(tokens)
+                val rejected = MockResponse().setResponseCode(403).setBody(Json.canonical(obj("error" to obj("code" to "PERMISSION_DENIED"))))
+                server.enqueue(if (denied == RemoteRole.CLIENT) rejected else accepted)
+                server.enqueue(if (denied == RemoteRole.HOST) rejected else accepted)
+                val next = fixture.runtime.login(origin, "owner", "password")
+                fixture.verifyPartialLogin(next, denied)
             } finally {
                 fixture.release.countDown()
                 login.cancelAndJoin()
                 fixture.scope.cancel()
             }
         }
+    }
+
+    private suspend fun Fixture.verifyPartialLogin(next: RemoteLoginResult, denied: RemoteRole) {
+        val active = requireNotNull(runtime.account.value)
+        val restarted = restarted()
+        assertEquals(active, restarted.restore())
+        if (denied == RemoteRole.HOST) {
+            assertEquals(RemoteRoleRegistrationState.REGISTERED, next.client.state)
+            assertEquals("PERMISSION_DENIED", next.host.errorCode)
+            assertEquals("PERMISSION_DENIED", restarted.hostFailure.value?.code)
+            assertEquals(RemoteHostConnectionState.FAILED, restarted.hostState.value)
+            assertFalse(restarted.hostStandby.value)
+        } else {
+            assertEquals(RemoteRoleRegistrationState.REGISTERED, next.host.state)
+            assertEquals("PERMISSION_DENIED", next.client.errorCode)
+            assertEquals("PERMISSION_DENIED", restarted.clientFailureSnapshot.value?.code)
+        }
+        assertNull(RemoteIdentityStore(vault, protector).load(RemoteIdentityScope(active.origin, active.accountId, denied)))
     }
 
     @Test fun 邮箱与OAuth最终激活使用相同持久撤销边界() = runBlocking {
