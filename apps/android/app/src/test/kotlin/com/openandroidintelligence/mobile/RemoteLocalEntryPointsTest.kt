@@ -7,6 +7,17 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -15,6 +26,11 @@ import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.capability.RemoteScreenCaptureRegistry
 import com.openandroidintelligence.capability.ScreenCaptureSource
+import com.openandroidintelligence.conversation.composer.ComposerModelSelectorState
+import com.openandroidintelligence.conversation.composer.UnifiedComposer
+import com.openandroidintelligence.conversation.composer.UnifiedComposerCallbacks
+import com.openandroidintelligence.conversation.composer.UnifiedComposerState
+import com.openandroidintelligence.conversation.composer.UnifiedComposerTags
 import com.openandroidintelligence.conversation.data.remote.RemoteModelCatalog
 import com.openandroidintelligence.conversation.data.remote.RemoteModelSelection
 import com.openandroidintelligence.conversation.remote.ModelKey
@@ -166,6 +182,56 @@ class RemoteLocalEntryPointsTest {
         assertTrue(noEffortState.efforts.isEmpty())
         assertEquals("custom_raw", noEffortState.currentEffortLabel)
         assertNull(buildComposerModelSelectorState(RemoteModelCatalog(emptyList(), emptyMap(), null), false) {})
+    }
+
+    @Test @Config(qualifiers = "w411dp-h891dp-mdpi")
+    fun `模型菜单把交错的提供商选项分组并按原身份提交`() {
+        val first = ModelKey("shared", "provider-a")
+        val second = ModelKey("shared", "provider-b")
+        val last = ModelKey("more", "provider-a")
+        val models = listOf(
+            SessionModelOption(first, "Alpha", "提供商甲"),
+            SessionModelOption(second, "Beta"),
+            SessionModelOption(last, "Extra", "提供商甲"),
+        )
+        val chosen = mutableListOf<RemoteModelSelection>()
+        val selector = buildComposerModelSelectorState(RemoteModelCatalog(models, emptyMap()), false, chosen::add)
+        openModels(selector)
+        val heading = SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
+        compose.onNodeWithText("提供商甲").assertIsDisplayed().assert(heading)
+        compose.onNodeWithText("provider-b").assertIsDisplayed().assert(heading)
+        val order = listOf("提供商甲", "Alpha", "Extra", "provider-b", "Beta")
+            .map { compose.onNodeWithText(it).getUnclippedBoundsInRoot().top }
+        assertTrue(order.zipWithNext().all { (top, next) -> top < next })
+        compose.onNodeWithText("Beta").performClick()
+        assertEquals(listOf(RemoteModelSelection(second)), chosen)
+    }
+
+    @Test @Config(qualifiers = "w411dp-h891dp-mdpi")
+    fun `同名模型只选中当前提供商且切换后提交准确模型`() {
+        val first = ModelKey("same", "provider-a")
+        val second = ModelKey("same", "provider-b")
+        val models = listOf(SessionModelOption(first, "Shared"), SessionModelOption(second, "Shared"))
+        val chosen = mutableListOf<RemoteModelSelection>()
+        val catalog = RemoteModelCatalog(models, emptyMap(), RemoteModelSelection(second))
+        openModels(buildComposerModelSelectorState(catalog, false, chosen::add))
+        val entries = compose.onAllNodes(hasText("Shared") and hasAnyAncestor(isPopup()))
+        entries[1].assertIsSelected()
+        entries[0].assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton))
+            .assertIsNotSelected().performClick()
+        assertEquals(listOf(RemoteModelSelection(first)), chosen)
+    }
+
+    private fun openModels(selector: ComposerModelSelectorState?) {
+        compose.setContent {
+            MaterialTheme {
+                UnifiedComposer(
+                    UnifiedComposerState("草稿", modelSelector = selector),
+                    UnifiedComposerCallbacks(onDraftChange = {}, onSend = {}, onStop = {}, onAttachClick = {}, onVoiceClick = {}),
+                )
+            }
+        }
+        compose.onNodeWithTag(UnifiedComposerTags.MODEL_SELECTOR).performClick()
     }
 
     @Test fun `Remote原生全屏插件展示且仍能打开设置或恢复宿主`() {

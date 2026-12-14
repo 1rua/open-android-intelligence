@@ -116,6 +116,8 @@ private fun WorkbenchNavigationButton(expanded: Boolean, onOpenDrawer: () -> Uni
         IconButton(onClick = onOpenDrawer, shapes = IconButtonDefaults.shapes(), modifier = Modifier.testTag("chat-open-drawer")) {
             Icon(Icons.Default.Menu, contentDescription = stringResource(UiR.string.conv_workbench_cd_open_drawer))
         }
+    } else if (LocalConversationSidebar.current?.value == false) {
+        ConversationSidebarToggle()
     }
 }
 

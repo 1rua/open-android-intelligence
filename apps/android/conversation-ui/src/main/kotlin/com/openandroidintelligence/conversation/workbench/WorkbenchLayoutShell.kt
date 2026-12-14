@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
@@ -32,7 +31,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
+import androidx.compose.material3.adaptive.layout.AnimatedPane
 import androidx.compose.material3.adaptive.layout.ListDetailPaneScaffold
+import androidx.compose.material3.adaptive.layout.MutableThreePaneScaffoldState
 import androidx.compose.material3.adaptive.layout.PaneAdaptedValue
 import androidx.compose.material3.adaptive.layout.ThreePaneScaffoldValue
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -49,7 +50,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.focusProperties
@@ -60,6 +60,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import com.openandroidintelligence.conversation.motion.AppTransitions
 import com.openandroidintelligence.conversation.motion.FullscreenPredictiveSlideOverlay
+import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.motion.NavPageTransitionRole
 import com.openandroidintelligence.conversation.motion.PredictiveOverlayBackController
 import com.openandroidintelligence.conversation.motion.ProvideSharedVisibilityScope
@@ -173,7 +174,7 @@ private fun WorkbenchTabletLayout(
                             .navPageTransitionDecoration(roleProvider = { sidebarTransitionRoles[panel] }, reduced = reduceMotion),
                     ) {
                         when (panel) {
-                            SidebarPanel.CONVERSATIONS -> if (visible.value) drawerContent() else CollapsedConversationSidebar()
+                            SidebarPanel.CONVERSATIONS -> drawerContent()
                             SidebarPanel.SETTINGS -> CompositionLocalProvider(LocalSettingsDetailHost provides update) {
                                 movableSettings(onCloseSettings)
                             }
@@ -187,17 +188,7 @@ private fun WorkbenchTabletLayout(
     val movableSidebar = remember { movableContentOf { currentSidebar() } }
     val controls = visible.takeIf { sidebarPanel == SidebarPanel.CONVERSATIONS }
     CompositionLocalProvider(LocalConversationSidebar provides controls) {
-        WorkbenchPanes(overlay, controls?.value != false, movableSidebar, movableMain)
-    }
-}
-
-@Composable
-private fun CollapsedConversationSidebar() {
-    Box(
-        Modifier.fillMaxSize().testTag("chat-collapsed-sidebar").padding(top = Dimensions.SpaceSmall),
-        contentAlignment = Alignment.TopCenter,
-    ) {
-        ConversationSidebarToggle()
+        WorkbenchPanes(overlay, controls?.value != false, reduceMotion, movableSidebar, movableMain)
     }
 }
 
@@ -207,23 +198,31 @@ private fun CollapsedConversationSidebar() {
 private fun WorkbenchPanes(
     overlay: Boolean,
     visible: Boolean,
+    reduced: Boolean,
     sidebar: @Composable () -> Unit,
     main: @Composable () -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val adaptive = currentAdaptiveLayout(maxWidth, maxHeight)
         val expanded = PaneAdaptedValue.Expanded
-        val width = if (visible) Dimensions.DrawerWidth else Dimensions.MinimumTouchTarget + Dimensions.SpaceMedium
+        val list = if (visible) expanded else PaneAdaptedValue.Hidden
+        val target = ThreePaneScaffoldValue(expanded, list, PaneAdaptedValue.Hidden)
+        val panes = remember { MutableThreePaneScaffoldState(target) }
+        LaunchedEffect(target, reduced) {
+            if (reduced) panes.snapTo(target) else panes.animateTo(target)
+        }
         ListDetailPaneScaffold(
             directive = adaptive.directive,
-            value = ThreePaneScaffoldValue(expanded, expanded, PaneAdaptedValue.Hidden),
+            scaffoldState = panes,
             listPane = {
-                Box(Modifier.preferredWidth(width).fillMaxHeight()) {
+                AnimatedPane(Modifier.preferredWidth(Dimensions.DrawerWidth).fillMaxHeight()) {
                     if (!overlay) sidebar()
                 }
             },
             detailPane = {
-                WorkbenchConversationPane(overlay, main)
+                AnimatedPane(boundsAnimationSpec = MotionSpecs.morph(reduced)) {
+                    WorkbenchConversationPane(overlay, main)
+                }
             },
         )
         if (overlay) sidebar()
@@ -287,6 +286,7 @@ private fun WorkbenchPhoneLayout(
                 gesturesEnabled = !settingsOpen,
                 drawerContent = {
                     val modifier = Modifier.width(Dimensions.DrawerWidth).testTag("workbench-drawer")
+                        .releaseDrawerFocusWhenClosed(drawer)
                     if (reduceMotion) {
                         val scope = rememberCoroutineScope()
                         BackHandler(enabled = !settingsOpen && drawer.targetValue == DrawerValue.Open) {

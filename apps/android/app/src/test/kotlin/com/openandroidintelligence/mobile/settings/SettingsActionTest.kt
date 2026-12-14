@@ -2,9 +2,9 @@ package com.openandroidintelligence.mobile.settings
 
 import android.app.Application
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroupDefaults
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.InputChipDefaults
 import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.Typography
@@ -31,6 +31,8 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.mobile.push.PushFilterEditor
+import com.openandroidintelligence.mobile.push.SmsPushScope
+import com.openandroidintelligence.mobile.sms.SmsScopeSelector
 import com.openandroidintelligence.ui.resources.R as UiR
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -119,21 +121,37 @@ class SettingsActionTest {
         button.assertHeightIsAtLeast(48.dp)
     }
 
-    @Test fun filterHasOfficialRestAndSelectedShapes() {
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun smsFilterUsesConnectedChoicesAndKeepsItsKeywords() {
+        val scope = mutableStateOf(SmsPushScope(keywords = setOf("快递")))
         lateinit var rest: Shape
         lateinit var active: Shape
-        val chosen = mutableStateOf(false)
         compose.setContent {
             MaterialExpressiveTheme {
-                val shapes = FilterChipDefaults.shapes()
+                val shapes = ButtonGroupDefaults.connectedMiddleButtonShapes()
                 rest = shapes.shape
-                active = shapes.selectedShape
-                SettingsFilterPill("关键词", chosen.value, enabled = true, { chosen.value = true }, Modifier.testTag("filter"))
+                active = shapes.checkedShape
+                Column(Modifier.width(300.dp)) {
+                    SmsScopeSelector(scope.value, enabled = true) { scope.value = it }
+                }
             }
         }
-        assertShape("filter", rest)
-        compose.onNodeWithTag("filter").performClick().assertIsSelected()
-        assertShape("filter", active)
+        val tag = "push-sms-mode-keywords"
+        val first = compose.onNodeWithTag("push-sms-mode-all")
+        val last = compose.onNodeWithTag("push-sms-mode-phone_numbers")
+        fun top(node: androidx.compose.ui.test.SemanticsNodeInteraction) = node.fetchSemanticsNode().boundsInRoot.top
+        assertEquals("常规手机宽度下筛选项应保持一行", top(first), top(last), 0.5f)
+        assertShape(tag, rest)
+        compose.onNodeWithTag(tag).assertHeightIsAtLeast(48.dp).performClick().assertIsSelected()
+        assertShape(tag, active)
+        compose.onNodeWithTag("push-sms-chip-快递").assertExists()
+        last.performClick().assertIsSelected()
+        val labels = mutableListOf<TextLayoutResult>()
+        last.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(labels) }
+        assertEquals(1, labels.single().lineCount)
+        first.performClick()
+        assertEquals(setOf("快递"), scope.value.keywords)
     }
 
     @Test fun populatedFilterFieldKeepsItsPurposeAndUsesOfficialBodyScale() {

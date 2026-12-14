@@ -19,6 +19,8 @@ import com.openandroidintelligence.conversation.workbench.PastedImageContent
 data class ComposerModelOption(
     val key: String,
     val label: String,
+    val providerId: String? = null,
+    val providerName: String? = null,
 )
 
 /** 思考强度可选项的纯 UI 描述。 */
@@ -38,6 +40,8 @@ data class ComposerModelSelectorState(
     val busy: Boolean = false,
     val onSelectModel: (String) -> Unit,
     val onSelectEffort: (String) -> Unit,
+    val currentModelKey: String? = models.singleOrNull { it.label == currentModelLabel }?.key,
+    val currentEffortId: String? = efforts.singleOrNull { it.label == currentEffortLabel }?.id,
 )
 
 /** 右侧单一动态主操作按钮的三态。 */

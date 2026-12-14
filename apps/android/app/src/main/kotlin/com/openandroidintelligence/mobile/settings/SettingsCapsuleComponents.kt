@@ -6,8 +6,6 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -89,25 +87,6 @@ internal fun SettingsTonalPillButton(
             shapes = ButtonDefaults.shapes(),
         ) { content() }
     }
-}
-
-/** 选中、按下及禁用反馈都由筛选芯片提供。 */
-@Composable
-internal fun SettingsFilterPill(
-    label: String,
-    selected: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    FilterChip(
-        selected = selected,
-        onClick = onClick,
-        enabled = enabled,
-        shapes = FilterChipDefaults.shapes(),
-        label = { Text(label) },
-        modifier = modifier,
-    )
 }
 
 /** 权限就绪和只读状态使用官方徽章，保持文本标签与读屏节点一致。 */

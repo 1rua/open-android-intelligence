@@ -119,6 +119,7 @@ CapabilityCatalogTest
 CapabilityEntryNavigationTest
 BuiltInCapabilityNavigationTest
 BuiltInCapabilityPagesTest
+BuiltInCapabilityTransitionTest
 BuiltInCapabilitySystemPermissionsTest
 BuiltInPushStartupTest
 CapabilityAuthorizationModeCardTest

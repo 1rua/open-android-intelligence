@@ -7,8 +7,8 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.role
-import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -70,7 +70,9 @@ private fun InlineAppPickerEntrySurface(
     ListItem(
         onClick = onClick,
         enabled = enabled,
-        colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surface),
+        shapes = ListItemDefaults.segmentedShapes(0, 1),
+        leadingContent = { Icon(Icons.Outlined.Apps, null, tint = MaterialTheme.colorScheme.primary) },
         modifier = Modifier.testTag("notification-select-apps").semantics {
             role = Role.Button
             if (saveFailed) liveRegion = LiveRegionMode.Polite

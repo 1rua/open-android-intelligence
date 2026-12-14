@@ -229,6 +229,11 @@ class AccessibilityGateInstrumentedTest {
         compose.runOnIdle { assertEquals(1, sends) }
     }
 
+    @Test fun smsAuthorizationModesKeepOneSelection() {
+        compose.enableAccessibilityChecks()
+        checkSmsAuthorizationChoices()
+    }
+
     @Test fun fileChangesOpenSwitchAndCloseTheDiff() {
         compose.enableAccessibilityChecks()
         checkFileChangeActions()

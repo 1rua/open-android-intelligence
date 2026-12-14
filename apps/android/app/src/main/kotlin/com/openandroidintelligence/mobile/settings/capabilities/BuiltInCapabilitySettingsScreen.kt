@@ -21,6 +21,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -36,6 +37,7 @@ import com.openandroidintelligence.control.ScreenHostRegistry
 import com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.theme.Dimensions
+import com.openandroidintelligence.design.components.AppLoadingIndicator
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
 import com.openandroidintelligence.kernel.CapabilityPolicy
 import com.openandroidintelligence.mobile.LocalSettingsRuntime
@@ -53,7 +55,9 @@ import com.openandroidintelligence.mobile.settings.SettingsPageScaffold
 import com.openandroidintelligence.ui.resources.R as UiR
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -64,41 +68,29 @@ internal fun BuiltInCapabilitySettingsScreen(
     runtime: LocalSettingsRuntime?,
     presentation: SettingsPresentation,
     onBack: () -> Unit,
+    host: ProductionPluginHost? = capabilityHost(LocalContext.current, environment),
 ) {
-    val context = LocalContext.current
-    val host = capabilityHost(context, environment)
-    val grant by environment.pairingGrants.state.collectAsState()
-    val policy = remember(host, grant, group) {
-        host?.deviceCapabilityPolicy(group) ?: group.normalize(CapabilityPolicy(enabled = false))
+    val grant = rememberCommittedGrant(environment.pairingGrants)
+    if (host != null && grant == null) {
+        SettingsPageScaffold(stringResource(group.titleRes()), presentation, onBack) { padding ->
+            SettingsPageColumn(padding) { AppLoadingIndicator() }
+        }
+        return
     }
+    val editor = remember(host, group, environment.pairingGrants) { CapabilityPolicyEditor() }
+    val saved = grant?.takeIf { host != null }?.capabilityPolicy(group.policyKey)
+    val policy = editor.requested ?: group.normalize(saved ?: CapabilityPolicy(enabled = false))
     var permissionRevision by remember { mutableIntStateOf(0) }
-    val status = rememberDeviceCapabilityReadiness(group, host, policy, permissionRevision)
+    val status = rememberDeviceCapabilityReadiness(group, host, policy, permissionRevision, editor.requested != null)
     val scope = rememberCoroutineScope()
-    var saving by remember(host, group) { mutableStateOf(false) }
-    var saveFailed by remember(host, group) { mutableStateOf(false) }
     fun update(next: CapabilityPolicy) {
-        if (host == null || saving || next == policy) return
-        saving = true
-        saveFailed = false
-        scope.launch {
-            try {
-                withContext(Dispatchers.IO) { host.setDeviceCapabilityPolicy(group, next, expectedPolicy = policy) }
-                runtime?.refreshCapabilities?.invoke()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: IOException) {
-                saveFailed = true
-                Log.w("DeviceCapabilitySettings", "本机能力策略写入失败", failure)
-            } catch (failure: IllegalStateException) {
-                saveFailed = true
-                Log.w("DeviceCapabilitySettings", "本机能力策略写入失败", failure)
-            } finally {
-                saving = false
-            }
+        if (host == null || !editor.enqueue(policy, next)) return
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            if (editor.save(host, group, policy)) runtime?.refreshCapabilities?.invoke()
         }
     }
-    CapabilityDetailLayout(group, policy, status, host != null && !saving, presentation, onBack, ::update,
-        saveFailed = saveFailed,
+    CapabilityDetailLayout(group, policy, status, host != null, presentation, onBack, ::update,
+        saveFailed = editor.failed,
         onPermissionResult = {
             permissionRevision++
             host?.notifyCapabilityStateChanged()
@@ -106,6 +98,64 @@ internal fun BuiltInCapabilitySettingsScreen(
         },
         coreFooter = { BuiltInCapabilityCoreFooter(group, presentation) },
     ) { BuiltInCapabilityConfiguration(group, presentation, environment.devicePush) }
+}
+
+/** 选择立即反馈。每次写入以先前确认的策略为前提，遇到外部修改或失败即停止。 */
+private class CapabilityPolicyEditor {
+    var requested by mutableStateOf<CapabilityPolicy?>(null)
+        private set
+    var failed by mutableStateOf(false)
+        private set
+
+    fun enqueue(displayed: CapabilityPolicy, next: CapabilityPolicy): Boolean {
+        val pending = requested
+        // 同一帧的两次点击可能来自同一份旧布局，仅应用各控件负责的字段。
+        val latest = pending ?: displayed
+        val updated = if (next.enabled != displayed.enabled) latest.copy(enabled = next.enabled) else latest.copy(mode = next.mode)
+        if (updated == latest) return false
+        requested = updated
+        return pending == null
+    }
+
+    suspend fun save(host: ProductionPluginHost, group: BuiltInDeviceCapability, previous: CapabilityPolicy): Boolean {
+        failed = false
+        try {
+            persistChanges(host, group, previous)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: IOException) {
+            recordFailure(failure)
+        } catch (failure: IllegalStateException) {
+            recordFailure(failure)
+        } finally {
+            requested = null
+        }
+        return !failed
+    }
+
+    private suspend fun persistChanges(host: ProductionPluginHost, group: BuiltInDeviceCapability, previous: CapabilityPolicy) {
+        var expected = previous
+        while (requested != expected) {
+            try {
+                // 每一笔都合并当前帧的选择，上一笔写入期间的追加操作也不例外。
+                withFrameNanos { }
+            } finally {
+                // 离开页面时仍保存最后的决定，已撤回的中间授权不写入。
+                val next = checkNotNull(requested)
+                if (next != expected) {
+                    withContext(NonCancellable) {
+                        withContext(Dispatchers.IO) { host.setDeviceCapabilityPolicy(group, next, expectedPolicy = expected) }
+                    }
+                    expected = next
+                }
+            }
+        }
+    }
+
+    private fun recordFailure(failure: Exception) {
+        failed = true
+        Log.w("DeviceCapabilitySettings", "本机能力策略写入失败", failure)
+    }
 }
 
 @Composable
@@ -132,6 +182,7 @@ internal fun CapabilityDetailLayout(
         SettingsPageColumn(padding, modifier = Modifier.testTag("capability-detail-menu")) {
             SettingsSectionCard(
                 modifier = Modifier.testTag("capability-core-card:${group.routeKey}"),
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                 contentPadding = PaddingValues(Dimensions.SpaceMedium),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact)) {
@@ -143,7 +194,10 @@ internal fun CapabilityDetailLayout(
             if (group == BuiltInDeviceCapability.NOTIFICATION || group == BuiltInDeviceCapability.SMS) {
                 configuration()
             }
-            BuiltInCapabilitySystemPermissions(group, policy.mode, readiness.permissions, onPermissionResult)
+            // 降为只读时立即移除写权限入口。升为可写时等新权限核实后再显示。
+            val permissionsMode = if (policy.mode == CapabilityAuthorizationMode.READ_ONLY) policy.mode
+                else readiness.checkedMode ?: policy.mode
+            BuiltInCapabilitySystemPermissions(group, permissionsMode, readiness.permissions, onPermissionResult)
         }
     }
 }
@@ -159,9 +213,14 @@ private fun CapabilityOverviewRow(
     onPolicyChange: (CapabilityPolicy) -> Unit,
 ) {
     val saveError = if (saveFailed) stringResource(UiR.string.settings_audit_failed) else null
-    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny)) {
-            Text(title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.testTag("capability-detail-title"))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CapabilitySymbol(group)
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.testTag("capability-detail-title"))
             CapabilityStatusText(policy.enabled && available, Modifier.testTag("capability-effective-status:${group.routeKey}"))
         }
         Switch(
@@ -181,7 +240,7 @@ private fun CapabilityStatusText(effective: Boolean, modifier: Modifier = Modifi
     Text(
         text = stringResource(if (effective) UiR.string.capability_status_enabled else UiR.string.capability_status_disabled),
         color = if (effective) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
-        style = MaterialTheme.typography.bodyMedium,
+        style = MaterialTheme.typography.bodySmall,
         modifier = modifier,
     )
 }
@@ -192,7 +251,11 @@ private fun needsSmsConfirmation(group: BuiltInDeviceCapability, mode: Capabilit
 internal fun manualSmsConfirmationReady(context: Context): Boolean =
     accessibilityServiceReady(context) && PhoneLocalControlUiRegistry.current != null
 
-internal data class DeviceCapabilityReadiness(val available: Boolean, val permissions: Set<String>)
+internal data class DeviceCapabilityReadiness(
+    val available: Boolean,
+    val permissions: Set<String>,
+    val checkedMode: CapabilityAuthorizationMode? = null,
+)
 
 internal fun pageIsReady(
     group: BuiltInDeviceCapability,
@@ -210,6 +273,7 @@ private fun rememberDeviceCapabilityReadiness(
     host: ProductionPluginHost?,
     policy: CapabilityPolicy,
     permissionRevision: Int,
+    saving: Boolean,
 ): DeviceCapabilityReadiness {
     val context = LocalContext.current
     val refreshKey = rememberCapabilityResume(context) to permissionRevision
@@ -219,9 +283,15 @@ private fun rememberDeviceCapabilityReadiness(
     val confirmationRevision = if (needsSmsConfirmation(group, policy.mode)) {
         PhoneLocalControlUiRegistry.changes.collectAsState().value
     } else null
-    return key(group, host, policy.mode, policy.enabled, confirmationRevision) {
-        val facts by produceState(DeviceCapabilityReadiness(false, emptySet()), hostRevision, refreshKey, accessibility, listenerConnected) {
-            value = withContext(Dispatchers.IO) { readDeviceCapabilityReadiness(context, group, host, policy.mode) }
+    // 写入期间内核临时拒绝操作。页面保留上次核实的结果，待新模式和权限全部查完后一起发布。
+    return key(group, host) {
+        val facts by produceState(
+            DeviceCapabilityReadiness(false, emptySet()), policy, saving, hostRevision, refreshKey,
+            accessibility, listenerConnected, confirmationRevision,
+        ) {
+            if (!saving) {
+                value = withContext(Dispatchers.IO) { readDeviceCapabilityReadiness(context, group, host, policy.mode) }
+            }
         }
         facts
     }
@@ -255,5 +325,5 @@ internal fun readDeviceCapabilityReadiness(
     if (group == BuiltInDeviceCapability.NOTIFICATION) host?.reconcileNotificationPolicyGrant()
     val ready = host?.readyDeviceOperations(group, mode).orEmpty()
     val confirmationReady = needsSmsConfirmation(group, mode) && manualSmsConfirmationReady(context)
-    return DeviceCapabilityReadiness(pageIsReady(group, mode, ready, permissions, confirmationReady), permissions)
+    return DeviceCapabilityReadiness(pageIsReady(group, mode, ready, permissions, confirmationReady), permissions, mode)
 }

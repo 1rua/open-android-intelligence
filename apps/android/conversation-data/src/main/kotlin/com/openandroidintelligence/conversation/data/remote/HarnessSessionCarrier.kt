@@ -492,7 +492,7 @@ internal fun parseModelCatalog(value: JsonValue): RemoteModelCatalog {
             efforts[key] = model.at("reasoning")?.array("efforts")?.map { effort ->
                 ReasoningEffortOption(effort.requiredText("id"), effort.text("name") ?: effort.requiredText("id"))
             }.orEmpty()
-            SessionModelOption(key, model.text("name") ?: key.modelId)
+            SessionModelOption(key, model.text("name") ?: key.modelId, group.nonBlankText("name"))
         }
     }
     return RemoteModelCatalog(models, efforts, (value.at("current") ?: value.at("default"))?.let(::parseSelection))

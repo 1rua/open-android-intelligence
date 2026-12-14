@@ -2,13 +2,18 @@ package com.openandroidintelligence.conversation.workbench
 
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.DrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
 
 /** 抽屉和常驻侧栏只共享浏览状态。搜索和筛选按工作区目录与普通会话目录分开。 */
 internal class DrawerSearchState(
@@ -41,4 +46,15 @@ internal fun rememberDrawerContent(drawerContent: @Composable () -> Unit): @Comp
             LocalConversationSearch provides conversations,
         ) { drawerContent() }
     }
+}
+
+/** 抽屉隐藏时仍保留搜索词，只结束抽屉内的输入，避免关闭主会话的键盘。 */
+@Composable
+internal fun Modifier.releaseDrawerFocusWhenClosed(drawer: DrawerState): Modifier {
+    val manager = LocalFocusManager.current
+    val focused = remember { mutableStateOf(false) }
+    LaunchedEffect(drawer.isClosed) {
+        if (drawer.isClosed && focused.value) manager.clearFocus()
+    }
+    return onFocusChanged { focused.value = it.hasFocus }
 }

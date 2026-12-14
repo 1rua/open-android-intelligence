@@ -274,7 +274,12 @@ internal fun buildComposerModelSelectorState(
     val modelEntries = catalog.models.map { option -> encodeComposerModelKey(option.key) to option }
     val modelByEncodedKey = modelEntries.toMap()
     val modelOptions = modelEntries.map { (encodedKey, option) ->
-        ComposerModelOption(key = encodedKey, label = option.displayName.ifBlank { option.key.modelId })
+        ComposerModelOption(
+            key = encodedKey,
+            label = option.displayName.ifBlank { option.key.modelId },
+            providerId = option.key.providerId,
+            providerName = option.providerName,
+        )
     }
     val activeEfforts = selected?.let { catalog.efforts[it.key].orEmpty() }.orEmpty()
     val effortOptions = activeEfforts.map { effort ->
@@ -283,8 +288,10 @@ internal fun buildComposerModelSelectorState(
     if (modelOptions.isEmpty() && effortOptions.isEmpty()) return null
     return ComposerModelSelectorState(
         currentModelLabel = resolveSelectedModelLabel(catalog, selected),
+        currentModelKey = selected?.key?.let(::encodeComposerModelKey),
         models = modelOptions,
         currentEffortLabel = resolveSelectedEffortLabel(activeEfforts, selected),
+        currentEffortId = selected?.effortId,
         efforts = effortOptions,
         busy = busy,
         onSelectModel = { encodedKey ->

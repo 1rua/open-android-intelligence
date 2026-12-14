@@ -1,5 +1,12 @@
 package com.openandroidintelligence.mobile.settings
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -50,11 +57,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Dp
+import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.theme.Dimensions
+import com.openandroidintelligence.ui.design.LocalMotionPolicy
+import com.openandroidintelligence.ui.design.isReduced
 import com.openandroidintelligence.design.adaptive.currentAdaptiveLayout
 import com.openandroidintelligence.mobile.SettingsPresentation
 
@@ -143,9 +154,10 @@ internal fun <T> SettingsAdaptiveSingleChoiceSelector(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     itemModifier: (T) -> Modifier = { Modifier },
+    selectionIcon: ((T) -> ImageVector)? = null,
 ) {
     val labels = options.map { labelOf(it) }
-    val required = segmentedRowWidth(labels)
+    val required = segmentedRowWidth(labels, selectionIcon != null)
     BoxWithConstraints(modifier.fillMaxWidth()) {
         // 系统栏、卡片与折叠铰链的边距已由父级扣除。无界插槽才需采用官方建议的面板宽度。
         val available = if (constraints.hasBoundedWidth) maxWidth else currentAdaptiveLayout().directive.defaultPanePreferredWidth
@@ -168,9 +180,11 @@ internal fun <T> SettingsAdaptiveSingleChoiceSelector(
                 horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
             ) {
                 options.forEachIndexed { index, option ->
+                    val active = selected == option
+                    val weight = if (selectionIcon == null) 1f else choiceWeight(active, available, options.size)
                     ConnectedChoice(
-                        labels[index], index, options.lastIndex, selected == option, enabled,
-                        itemModifier(option).weight(1f), onSelect = { onSelect(option) },
+                        labels[index], index, options.lastIndex, active, enabled, selectionIcon?.invoke(option),
+                        itemModifier(option).weight(weight), onSelect = { onSelect(option) },
                     )
                 }
             }
@@ -178,10 +192,22 @@ internal fun <T> SettingsAdaptiveSingleChoiceSelector(
     }
 }
 
-/** 使用官方连接式按钮的首、中、末形状，按住和选中时保持目标区域不变。 */
+/** 选中项为图标让出宽度。只在同一行内分配剩余空间，按钮组总尺寸保持不变。 */
+@Composable
+private fun choiceWeight(active: Boolean, available: Dp, count: Int): Float {
+    val height = ToggleButtonDefaults.size.height
+    val icon = ButtonDefaults.iconSizeFor(height) + ButtonDefaults.iconSpacingFor(height)
+    val gaps = ButtonGroupDefaults.ConnectedSpaceBetween * (count - 1)
+    val textSlot = (available - gaps - icon) / count
+    val target = if (active) 1f + icon / textSlot else 1f
+    val reduced = LocalMotionPolicy.current.isReduced
+    return animateFloatAsState(target, MotionSpecs.spatialFast(reduced), label = "selected-option-width").value
+}
+
+/** 首、中、末形状与按压回弹由官方连接式按钮处理。 */
 @Composable
 private fun ConnectedChoice(
-    label: String, index: Int, last: Int, active: Boolean, enabled: Boolean,
+    label: String, index: Int, last: Int, active: Boolean, enabled: Boolean, icon: ImageVector?,
     modifier: Modifier, onSelect: () -> Unit,
 ) {
     val shapes = when (index) {
@@ -198,13 +224,36 @@ private fun ConnectedChoice(
         },
         enabled = enabled,
         shapes = shapes,
-        icon = if (active) { { Icon(Icons.Default.Check, contentDescription = null) } } else null,
-    ) { Text(label) }
+        colors = if (icon == null) ToggleButtonDefaults.colors() else ToggleButtonDefaults.colors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        ),
+        contentPadding = if (icon == null) ToggleButtonDefaults.contentPaddingFor(ToggleButtonDefaults.size, hasStartIcon = active)
+            else PaddingValues(horizontal = Dimensions.SpaceSmall),
+        icon = if (icon == null && active) { { Icon(Icons.Default.Check, contentDescription = null) } } else null,
+    ) {
+        if (icon != null) ChoiceIcon(icon, active)
+        Text(label)
+    }
+}
+
+/** 图标与所在分段同步进出，避免切换瞬间挤压长标签。 */
+@Composable
+private fun ChoiceIcon(icon: ImageVector, active: Boolean) {
+    val reduced = LocalMotionPolicy.current.isReduced
+    val height = ToggleButtonDefaults.size.height
+    AnimatedVisibility(
+        visible = active,
+        enter = expandHorizontally(MotionSpecs.spatialFast(reduced)) + fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()),
+        exit = shrinkHorizontally(MotionSpecs.spatialFast(reduced)) + fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
+    ) {
+        Icon(icon, null, Modifier.padding(end = ButtonDefaults.iconSpacingFor(height)).size(ButtonDefaults.iconSizeFor(height)))
+    }
 }
 
 /** 预留选中图标和官方间隙，避免大字或长标签挤出面板。 */
 @Composable
-private fun segmentedRowWidth(labels: List<String>): Dp {
+private fun segmentedRowWidth(labels: List<String>, flexible: Boolean): Dp {
     val density = LocalDensity.current
     val direction = LocalLayoutDirection.current
     val size = ToggleButtonDefaults.size
@@ -214,9 +263,14 @@ private fun segmentedRowWidth(labels: List<String>): Dp {
     val style = MaterialTheme.typography.labelLarge
     val textWidth = labels.maxOfOrNull { measure.measure(it, style, softWrap = false).size.width } ?: 0
     val label = with(density) { textWidth.toDp() }
-    val required = edges + ButtonDefaults.iconSizeFor(size.height) + ButtonDefaults.iconSpacingFor(size.height) + label
+    val icon = ButtonDefaults.iconSizeFor(size.height) + ButtonDefaults.iconSpacingFor(size.height)
     val gaps = ButtonGroupDefaults.ConnectedSpaceBetween * (labels.size - 1).coerceAtLeast(0)
-    return maxOf(required, Dimensions.MinimumTouchTarget) * labels.size + gaps
+    // 选中项借用行内空间，图标只占一份。等宽组则要为每个位置都预留图标。
+    if (flexible) {
+        val slot = maxOf(label, Dimensions.MinimumTouchTarget) + Dimensions.SpaceSmall * 2
+        return slot * labels.size + icon + gaps
+    }
+    return maxOf(label + edges + icon, Dimensions.MinimumTouchTarget) * labels.size + gaps
 }
 
 @Composable

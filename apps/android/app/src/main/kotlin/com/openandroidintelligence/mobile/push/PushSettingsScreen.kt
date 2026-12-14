@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -252,7 +253,10 @@ private fun PushSection(
             )
         }
         if (enabled) {
-            SettingsSectionCard(contentPadding = PaddingValues(Dimensions.SpaceMedium)) {
+            SettingsSectionCard(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                contentPadding = PaddingValues(Dimensions.SpaceMedium),
+            ) {
                 Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact)) { content() }
             }
         }
