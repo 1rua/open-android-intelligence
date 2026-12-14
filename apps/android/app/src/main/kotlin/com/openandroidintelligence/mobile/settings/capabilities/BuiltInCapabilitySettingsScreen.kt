@@ -120,13 +120,7 @@ private class CapabilityPolicyEditor {
     suspend fun save(host: ProductionPluginHost, group: BuiltInDeviceCapability, previous: CapabilityPolicy): Boolean {
         failed = false
         try {
-            try {
-                // 一帧内只提交最后的选择，尤其不能先写入已经撤回的自动授权。
-                withFrameNanos { }
-            } finally {
-                // 即使页面在下一帧之前退出，也要保存用户的最终决定。
-                withContext(NonCancellable) { persistChanges(host, group, previous) }
-            }
+            persistChanges(host, group, previous)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: IOException) {
@@ -142,9 +136,19 @@ private class CapabilityPolicyEditor {
     private suspend fun persistChanges(host: ProductionPluginHost, group: BuiltInDeviceCapability, previous: CapabilityPolicy) {
         var expected = previous
         while (requested != expected) {
-            val next = checkNotNull(requested)
-            withContext(Dispatchers.IO) { host.setDeviceCapabilityPolicy(group, next, expectedPolicy = expected) }
-            expected = next
+            try {
+                // 每一笔都合并当前帧的选择，上一笔写入期间的追加操作也不例外。
+                withFrameNanos { }
+            } finally {
+                // 离开页面时仍保存最后的决定，已撤回的中间授权不写入。
+                val next = checkNotNull(requested)
+                if (next != expected) {
+                    withContext(NonCancellable) {
+                        withContext(Dispatchers.IO) { host.setDeviceCapabilityPolicy(group, next, expectedPolicy = expected) }
+                    }
+                    expected = next
+                }
+            }
         }
     }
 

@@ -172,6 +172,47 @@ class BuiltInCapabilityTransitionTest {
         assertEquals(READ_ONLY, app.pluginHost.deviceCapabilityPolicy(SMS).mode)
     }
 
+    @Test fun `首笔仍在写入时追加又撤回自动模式也不能发布中间授权`() {
+        assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
+        val app = ApplicationProvider.getApplicationContext<OpenAndroidIntelligenceApplication>()
+        app.pluginHost.setDeviceCapabilityPolicy(SMS, CapabilityPolicy(mode = MANUAL))
+        val environment = app.platformSettingsEnvironment().copy(devicePush = null)
+        val grants = environment.pairingGrants
+        val start = checkNotNull(grants.state.value)
+        var completed = false
+        val runtime = LocalSettingsRuntime(ReplyNotificationSettings(app), {}, {}, {}, refreshCapabilities = { completed = true })
+        compose.setContent {
+            MaterialTheme { BuiltInCapabilitySettingsScreen(SMS, environment, runtime, SettingsPresentation.SCREEN, {}) }
+        }
+        val read = compose.onNodeWithTag("capability-mode:sms:READ_ONLY")
+        fun choose(tag: String) {
+            val select = compose.onNodeWithTag("capability-mode:sms:$tag").fetchSemanticsNode()
+            compose.runOnIdle { assertTrue(checkNotNull(select.config[SemanticsActions.OnClick].action).invoke()) }
+        }
+        try {
+            checkNotNull(grants.withCurrentGrantSnapshot(start) {
+                read.performClick().assertIsSelected()
+                // 保持画面停在只读，旧写入完成与新的两次操作在同一帧内交错。
+                compose.mainClock.autoAdvance = false
+                choose("AUTOMATIC")
+            })
+            val frame = compose.mainClock.currentTime
+            compose.waitUntil("首笔只读已写入", 5_000) {
+                val state = grants.state.value
+                state != null && state.localError == null && state.revision > start.revision
+            }
+            compose.waitForIdle()
+            choose("READ_ONLY")
+            assertEquals("追加与撤回必须在同一帧", frame, compose.mainClock.currentTime)
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+        compose.waitUntil("最后一次选择已处理", 5_000) { completed }
+        read.assertIsSelected()
+        assertEquals(READ_ONLY, app.pluginHost.deviceCapabilityPolicy(SMS).mode)
+        assertEquals("只允许提交首笔只读", start.revision + 1, grants.state.value?.revision)
+    }
+
     @Test fun `同帧关闭短信并调整模式后立即返回也不得重新开启能力`() {
         assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
         val app = ApplicationProvider.getApplicationContext<OpenAndroidIntelligenceApplication>()
