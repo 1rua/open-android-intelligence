@@ -69,7 +69,8 @@ class RemoteIdentityStore(
     fun commitRegistration(ticket: RemoteRegistrationTicket, scope: RemoteIdentityScope, credential: RemoteRoleCredential): RemoteRoleCredential {
         requireRegistrationCurrent(ticket)
         if (scope.origin != ticket.origin || scope.accountId != ticket.accountId) throw RemoteRegistrationSupersededException()
-        val current = load(scope)
+        // 未激活账号可能残留上次注册的记录。只有相同设备、密钥和代次才能沿用原信任。
+        val current = load(scope)?.takeIf { it.identity.sameIdentity(credential.identity) }
         var merged = credential.copy(peers = current?.peers ?: emptyList())
         credential.peers.forEach { peer ->
             val known = merged.peers.firstOrNull { it.peerRole == peer.peerRole && it.peerDeviceId == peer.peerDeviceId }

@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.provider.Settings
 import android.util.AtomicFile
+import com.openandroidintelligence.gateway.remote.auth.RemoteHostReauthorization
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityCorruptedException
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityLockedException
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityProtector
@@ -24,6 +25,8 @@ import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 class RemoteInstallationIdentities(val client: RemoteStaticIdentity, val host: RemoteStaticIdentity) {
     init {
@@ -45,6 +48,7 @@ class RemoteInstallationIdentityStore(
     private val initialized = AtomicFile(File(directory, "remote-installation-initialized.bin"))
     private val lockFile = File(directory, "remote-installation.lock")
     private val monitor = monitors.computeIfAbsent(lockFile.canonicalPath) { Any() }
+    private val loginFence = RemoteLoginAttemptFence(directory)
 
     constructor(context: Context, protector: RemoteIdentityProtector = AndroidRemoteIdentityProtector()) : this(File(context.noBackupFilesDir, "remote"), protector,
         { defaultDeviceName(context) })
@@ -59,6 +63,29 @@ class RemoteInstallationIdentityStore(
         save(Record(identities, normalizeName(defaultName())))
         identities
     }
+
+    /** 仅替换已撤销的 Host，保留同一次安装的工作台和最新设备名。 */
+    internal fun reauthorizeHost(
+        expected: RemoteInstallationIdentities, vault: RemoteCredentialVault, epoch: Long, loginAttemptId: String,
+    ) = RemoteHostReauthorization(
+        requireCurrent = {
+            currentCoroutineContext().ensureActive()
+            vault.requireEpoch(epoch)
+            vault.requireLoginAttempt(loginAttemptId)
+        },
+        persist = { replacement ->
+            locked {
+                val record = load() ?: throw RemoteIdentityCorruptedException()
+                val current = record.identities
+                check(current.client.sameIdentity(expected.client) && current.host.sameIdentity(expected.host)) {
+                    "REMOTE_AUTHORIZATION_SUPERSEDED"
+                }
+                // 凭据已写入但登录仍可取消。只有该登录完成后才能使用新主机。
+                loginFence.requirePending(loginAttemptId)
+                save(record.copy(pendingHost = PendingHost(loginAttemptId, replacement)))
+            }
+        },
+    )
 
     fun migrateActiveAccount(vault: RemoteCredentialVault, protector: RemoteIdentityProtector): RemoteInstallationIdentities {
         val active = vault.activeAccount()
@@ -77,7 +104,25 @@ class RemoteInstallationIdentityStore(
         save(existing.copy(name = normalized))
     }
 
-    private data class Record(val identities: RemoteInstallationIdentities, val name: String)
+    private data class PendingHost(val attemptId: String, val identity: RemoteStaticIdentity)
+    private data class Record(
+        val identities: RemoteInstallationIdentities,
+        val name: String,
+        val pendingHost: PendingHost? = null,
+    )
+
+    /** 安装身份与账号共享登录的完成记录。并发改名也要保留尚未完成的登记。 */
+    private fun decodeRecord(row: JsonValue.JObject): Record {
+        val current = RemoteInstallationIdentities(identity(row.value("client")), identity(row.value("host")))
+        val name = normalizeName(row.requiredText("name"))
+        val attempt = row.optionalText("hostLoginAttempt") ?: return Record(current, name)
+        val candidate = identity(row.value("pendingHost"))
+        return if (loginFence.authorized(attempt)) {
+            Record(RemoteInstallationIdentities(current.client, candidate), name)
+        } else {
+            Record(current, name, PendingHost(attempt, candidate))
+        }
+    }
 
     private fun load(): Record? {
         val encrypted = try { atomic.openRead().use { it.readBytes() } }
@@ -93,8 +138,7 @@ class RemoteInstallationIdentityStore(
         return try {
             val row = RemoteWireJson.decode(plain).objectValue()
             check(row.longValue("v") == 1L)
-            Record(RemoteInstallationIdentities(identity(row.value("client")), identity(row.value("host"))),
-                normalizeName(row.requiredText("name")))
+            decodeRecord(row)
         } catch (_: Exception) { throw RemoteIdentityCorruptedException() }
         finally { plain.fill(0) }
     }
@@ -118,6 +162,8 @@ class RemoteInstallationIdentityStore(
     private fun save(record: Record) {
         markInitializationStarted()
         val plain = Json.canonical(Json.of(mapOf("v" to 1, "name" to record.name,
+            "hostLoginAttempt" to record.pendingHost?.attemptId,
+            "pendingHost" to record.pendingHost?.identity?.let(::identityValue),
             "client" to identityValue(record.identities.client), "host" to identityValue(record.identities.host)))).encodeToByteArray()
         val encrypted = try { protector.seal(KEY, plain, AAD) } finally { plain.fill(0) }
         val stream = atomic.startWrite()

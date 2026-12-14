@@ -114,16 +114,16 @@ class RemoteAccountRuntime(
             lifecycle.withLock {
                 vault.requireLoginAttempt(loginAttemptId)
                 cancelPrefetchAndRevokeLocal()
-                val installation = installationIdentities()
+                val identities = installationIdentities()
                 val server = server(origin)
                 val epoch = vault.revokeActive()
                 val login = authorize(server)
                 ensureActiveAuthorization(epoch)
-                val clientIdentity = installation.client
-                val hostIdentity = installation.host
                 val result = vault.credentialTransaction {
                     ensureActiveAuthorization(epoch)
-                    RemoteLoginCoordinator(store, server).registerRoles(server.origin, login.accountId, login.token, clientIdentity, hostIdentity)
+                    val recovery = installation.reauthorizeHost(identities, vault, epoch, loginAttemptId)
+                    RemoteLoginCoordinator(store, server).registerRoles(server.origin, login.accountId, login.token,
+                        identities.client, identities.host, recovery)
                 }
                 currentCoroutineContext().ensureActive()
                 ensureActiveAuthorization(epoch)
