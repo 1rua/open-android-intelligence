@@ -14,7 +14,7 @@ historical_upstream_commit: ea1c0925f8be825a5f5afac32ad2d0b2c699f7f7
 
 ## 1. 固定版本与证据层级
 
-当前固定参考为 `liguobao/ds-harness-remote` 发布版 `0.6.11`，提交 `fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc`，核对的 main 为 `980e126f935d21ec1b5c456c24bbe0c40ddbd5a6`。仓库固定源文件和校验记录分别见 [Remote 互通清单](../../tools/remote-interop/fixtures/source.json) 与[发布版清单](../../tools/remote-interop/release-fixtures/source.json)。[上游发布源码](https://github.com/liguobao/ds-harness-remote/tree/fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc)与[已核对的 main](https://github.com/liguobao/ds-harness-remote/tree/980e126f935d21ec1b5c456c24bbe0c40ddbd5a6)是不同快照，不表示当前实际部署已经升级。
+当前固定参考为 `liguobao/ds-harness-remote` 发布版 `0.6.11`，提交 `fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc`，核对的 main 为 `266583c2c0d40cf26b303ad27ff0345630802d70`。仓库固定源文件和校验记录分别见 [Remote 互通清单](../../tools/remote-interop/fixtures/source.json) 与[发布版清单](../../tools/remote-interop/release-fixtures/source.json)。[上游发布源码](https://github.com/liguobao/ds-harness-remote/tree/fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc)与[已核对的 main](https://github.com/liguobao/ds-harness-remote/tree/266583c2c0d40cf26b303ad27ff0345630802d70)有 4 份登记原文不同，详见[源码和协议样本比对](../../tools/remote/README.md#版本核对与互通范围)。此次核对不涉及部署。
 
 以下第 2 至 6 节保留 2026-11-13 对 `ea1c0925f8be825a5f5afac32ad2d0b2c699f7f7`（插件 `0.6.5`）的历史调查与当时引用。其行号、旧能力描述、目标状态及验收记录只用于追溯，不自动作为 `0.6.11` 的结论。现行行为以[架构重构规格](../specs/2026-11-13-dsh-remote-architecture-refactor.md)、[手机控制契约](../contracts/oai-control-rpc-v1.md)及对应源码为准。
 

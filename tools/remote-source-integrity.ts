@@ -51,7 +51,7 @@ function verifySourceBytes(entry: SourceEntry, path: string | undefined, bytes: 
 }
 
 const release = 'v0.6.11';
-const checkedMain = '980e126f935d21ec1b5c456c24bbe0c40ddbd5a6';
+const checkedMain = '266583c2c0d40cf26b303ad27ff0345630802d70';
 const npmIntegrity = 'sha512-WBwP+SpYZGESsQrFNYSvRJKViGHhOIuFwTWY1pVaiep0DOFncc1zW/wLqsJ4K6OW9al6vsloY6IHXD2pFFpdqA==';
 const licenseSha256 = '6e41a78bbbe0c3ed54d085b661eb5af5a7836f4d40460d54f1469f43b386285d';
 

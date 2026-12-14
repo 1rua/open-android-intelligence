@@ -88,6 +88,10 @@ test('Remote 0.6.11 原生传输拒绝混入其他版本或未登记文件', asy
   assert.equal(await verifyInteropReleaseSources(base), 18);
   for (const changed of [
     { ...source, release: 'v0.6.5' },
+    // 旧主线曾与正式包原文一致，仍须阻止回退或混用两个提交的身份。
+    { ...source, checkedMain: '980e126f935d21ec1b5c456c24bbe0c40ddbd5a6' },
+    { ...source, checkedMain: source.commit },
+    { ...source, commit: source.checkedMain },
     { ...source, checkedMain: '0'.repeat(40) },
     { ...source, npmIntegrity: 'sha512-invalid' },
     { ...source, files: source.files.slice(1) },

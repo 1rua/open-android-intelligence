@@ -18,7 +18,7 @@ upstream_commit: fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc
 
 ## 已批准边界
 
-- 固定上游发布版 `0.6.11`（`fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc`，核对的 main 为 `980e126f935d21ec1b5c456c24bbe0c40ddbd5a6`）；不 fork、不依赖 private hooks，不新开 HTTP/WS 监听端口。
+- 固定上游发布版 `0.6.11`（`fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc`，核对的 main 为 `266583c2c0d40cf26b303ad27ff0345630802d70`）；不 fork、不依赖 private hooks，不新开 HTTP/WS 监听端口。
 - 单活动账号自动建立独立 Client/Virtual Host 身份；手机权限只由本机内核裁决，不由账号或 Noise 通道授予。
 - `control-bus` 可单步调用；独立多步任务真实 create。控制消息、树、截图和结果正文仅内存，重启不恢复、不回放、不续做。
 - 最小持久账本仅 owner/request/task/op/参数摘要/execution/state/取消关联；旧任务 owner/失效标记仅防重与查询，不恢复业务 Session。
@@ -85,7 +85,7 @@ Android API 34 窗口截图与较低 API/MediaProjection 分别验收，不能�
 
 ## 主动推送适配边界
 
-2026-11-14 的连接约束和旧路线属于历史调查。当前按 `ds-harness-remote` 发布版 `0.6.11`（`fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc`）与核对的 main `980e126f935d21ec1b5c456c24bbe0c40ddbd5a6` 验证。具体部署、真实手机和各后端的验收结果须独立记录。
+2026-11-14 的连接约束和旧路线属于历史调查。当前按 `ds-harness-remote` 发布版 `0.6.11`（`fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc`）验证。main `266583c2c0d40cf26b303ad27ff0345630802d70` 仅用于源码比对。具体部署、真实手机和各后端的验收结果须独立记录。
 
 手机复用独立推送开关、范围和白名单，将完整中文通知或短信作为单个文本块提交到用户已选的原会话。消息包含来源或发件人、可选标题、当地时间与数字偏移以及完整正文；超限按目标明确失败，不分块。提交前核对账号、目标身份、系统权限与本机授权，结果未知不得自动重发。离线目标保留选择及有效队列，不转投其他会话。
 

@@ -36,7 +36,7 @@ upstream_commit: fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc
 - 手机只保留一个活动 Remote 账号，同账号设备互相发现。默认官方完整服务，允许兼容自托管地址；
   服务实际缺少的登录、配对、TURN 或其他能力必须明确不可用，不伪造等价支持。
 - 登录即自动建立逻辑独立的主动客户端与被控虚拟主机身份；虚拟主机默认“仅被控”，主动客户端可独立休眠。
-- 固定参考 `liguobao/ds-harness-remote@fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc`（发布版 `0.6.11`，核对的 main 为 `980e126f935d21ec1b5c456c24bbe0c40ddbd5a6`），
+- 固定参考 `liguobao/ds-harness-remote@fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc`（发布版 `0.6.11`，核对的 main 为 `266583c2c0d40cf26b303ad27ff0345630802d70`），
   在本仓库补适配，不维护上游分叉，不新增 OAI 中心鉴权、穿透或 Relay 服务。
 - 保留现有聊天组件结构，以 AgentEndpoint 屏蔽多主机、多 Agent 工作区层级，
   模型与思考强度绑定当前会话的真实目录，不假定不同后端功能相同。

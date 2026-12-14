@@ -12,7 +12,18 @@ JavaScript 探针则由实际 Node 测试执行。
 
 固定 `liguobao/ds-harness-remote` 正式版 `v0.6.11`，发布提交为
 `fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc`。本次核对的主线提交为
-`980e126f935d21ec1b5c456c24bbe0c40ddbd5a6`，已登记原文与所用向量在两个提交上字节相同。
+`266583c2c0d40cf26b303ad27ff0345630802d70`。仓内 108 份登记原文中，104 份与主线逐字节相同。
+另外 4 份仍保留正式版原文，主线差异如下。
+
+- `packages/plugin/src/acp/virtual-harness.ts` 将会话、历史、提示词和远程调用路由拆到独立模块。
+- `packages/client-core/src/codex-client.ts` 与同目录 `index.ts` 增加 Codex 子代理活动信息及相关导出。
+- `packages/p2p/src/rtc-data-channel.ts` 在 P2P 路径及两端候选类型已确认时停止重试连接统计。
+
+两份快照的[协议样本清单](../../apps/android/gateway-client/src/test/resources/dsh-remote/SHA256SUMS)中，26 个文件（含许可）逐字节相同。
+设备和工作区发现入口、原生会话工具及账号授权接口的源码未变。手机主动推送沿用原会话的
+Harness、ACP `session/prompt` 和 Codex `turn/start`。上游 `push-target-client.ts` 负责注册推送唤醒令牌。
+主线另有配对失败提示、后端可用性复查和子代理通知标题等调整。互通测试仍以正式版为准。
+
 `../remote-interop/release-fixtures/source.json` 保存 npm 包完整性摘要与主线核对点。
 `npm run lock:check` 核对各来源清单、协议样本、Git 对象和分发许可。
 
