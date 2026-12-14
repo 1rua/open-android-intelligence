@@ -6,6 +6,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -33,6 +35,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.conversation.components.SettingsNavigationItem
@@ -62,7 +65,8 @@ internal fun capabilityHost(context: Context, environment: PlatformSettingsEnvir
 internal fun rememberCommittedGrant(grants: PairingGrantStateHolder): PairingGrantState? {
     return key(grants) {
         val current = grants.state.collectAsState().value
-        val confirmed = produceState(current, current) {
+        // 首次打开可能恰好遇到写入中的保护状态，确认前不把它当成已关闭。
+        val confirmed = produceState(current?.takeIf { it.localError == null }, current) {
             if (current?.localError == null) {
                 value = current
             } else {
@@ -86,7 +90,9 @@ internal fun DeviceCapabilitiesScreen(
     val host = capabilityHost(LocalContext.current, environment)
     val grant = rememberCommittedGrant(environment.pairingGrants)
     val capabilities = remember(host, grant) {
-        BuiltInDeviceCapability.entries.associateWith { host != null && grant?.capabilityPolicy(it.policyKey)?.enabled == true }
+        BuiltInDeviceCapability.entries.associateWith { group ->
+            if (host == null) false else grant?.capabilityPolicy(group.policyKey)?.enabled
+        }
     }
     SettingsPageScaffold(stringResource(UiR.string.capability_settings_title), presentation, onBack) { padding ->
         SettingsPageColumn(padding) {
@@ -111,8 +117,7 @@ internal fun DeviceCapabilitiesScreen(
 }
 
 @Composable
-private fun CapabilityRow(group: BuiltInDeviceCapability, enabled: Boolean, onClick: () -> Unit) {
-    val state = if (enabled) UiR.string.capability_status_enabled else UiR.string.capability_switch_off
+private fun CapabilityRow(group: BuiltInDeviceCapability, enabled: Boolean?, onClick: () -> Unit) {
     SegmentedListItem(
         onClick = onClick,
         shapes = ListItemDefaults.segmentedShapes(group.ordinal, BuiltInDeviceCapability.entries.size),
@@ -120,11 +125,15 @@ private fun CapabilityRow(group: BuiltInDeviceCapability, enabled: Boolean, onCl
         verticalAlignment = Alignment.CenterVertically,
         leadingContent = { CapabilitySymbol(group) },
         supportingContent = {
-            Text(
-                stringResource(state),
-                color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodySmall,
-            )
+            if (enabled == null) {
+                Spacer(Modifier.height(with(LocalDensity.current) { MaterialTheme.typography.bodySmall.lineHeight.toDp() }))
+            } else {
+                Text(
+                    stringResource(if (enabled) UiR.string.capability_status_enabled else UiR.string.capability_switch_off),
+                    color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
         },
         trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null) },
     ) { Text(stringResource(group.titleRes()), style = MaterialTheme.typography.titleMedium) }

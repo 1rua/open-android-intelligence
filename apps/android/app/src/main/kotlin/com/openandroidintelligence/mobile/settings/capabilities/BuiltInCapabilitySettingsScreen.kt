@@ -36,6 +36,7 @@ import com.openandroidintelligence.control.ScreenHostRegistry
 import com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.theme.Dimensions
+import com.openandroidintelligence.design.components.AppLoadingIndicator
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
 import com.openandroidintelligence.kernel.CapabilityPolicy
 import com.openandroidintelligence.mobile.LocalSettingsRuntime
@@ -69,6 +70,12 @@ internal fun BuiltInCapabilitySettingsScreen(
     host: ProductionPluginHost? = capabilityHost(LocalContext.current, environment),
 ) {
     val grant = rememberCommittedGrant(environment.pairingGrants)
+    if (host != null && grant == null) {
+        SettingsPageScaffold(stringResource(group.titleRes()), presentation, onBack) { padding ->
+            SettingsPageColumn(padding) { AppLoadingIndicator() }
+        }
+        return
+    }
     val editor = remember(host, group, environment.pairingGrants) { CapabilityPolicyEditor() }
     val saved = grant?.takeIf { host != null }?.capabilityPolicy(group.policyKey)
     val policy = editor.requested ?: group.normalize(saved ?: CapabilityPolicy(enabled = false))
@@ -100,11 +107,12 @@ private class CapabilityPolicyEditor {
         private set
 
     fun enqueue(displayed: CapabilityPolicy, next: CapabilityPolicy): Boolean {
-        if (displayed == next) return false
         val pending = requested
         // 同一帧的两次点击可能来自同一份旧布局，仅应用各控件负责的字段。
         val latest = pending ?: displayed
-        requested = if (next.enabled != displayed.enabled) latest.copy(enabled = next.enabled) else latest.copy(mode = next.mode)
+        val updated = if (next.enabled != displayed.enabled) latest.copy(enabled = next.enabled) else latest.copy(mode = next.mode)
+        if (updated == latest) return false
+        requested = updated
         return pending == null
     }
 
@@ -174,7 +182,10 @@ internal fun CapabilityDetailLayout(
             if (group == BuiltInDeviceCapability.NOTIFICATION || group == BuiltInDeviceCapability.SMS) {
                 configuration()
             }
-            BuiltInCapabilitySystemPermissions(group, readiness.checkedMode ?: policy.mode, readiness.permissions, onPermissionResult)
+            // 降为只读时立即移除写权限入口。升为可写时等新权限核实后再显示。
+            val permissionsMode = if (policy.mode == CapabilityAuthorizationMode.READ_ONLY) policy.mode
+                else readiness.checkedMode ?: policy.mode
+            BuiltInCapabilitySystemPermissions(group, permissionsMode, readiness.permissions, onPermissionResult)
         }
     }
 }

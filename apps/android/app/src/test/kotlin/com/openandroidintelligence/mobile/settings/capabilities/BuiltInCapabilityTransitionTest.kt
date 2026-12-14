@@ -115,6 +115,34 @@ class BuiltInCapabilityTransitionTest {
         compose.onNodeWithTag("capability-effective-status:sms").assertTextEquals("已开启")
     }
 
+    @Test fun `同帧点自动再撤回只读时保留最后一次决定`() {
+        assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
+        val app = ApplicationProvider.getApplicationContext<OpenAndroidIntelligenceApplication>()
+        app.pluginHost.setDeviceCapabilityPolicy(SMS, CapabilityPolicy(mode = READ_ONLY))
+        val environment = app.platformSettingsEnvironment().copy(devicePush = null)
+        compose.setContent {
+            MaterialTheme { BuiltInCapabilitySettingsScreen(SMS, environment, null, SettingsPresentation.SCREEN, {}) }
+        }
+        val grants = environment.pairingGrants
+        val start = checkNotNull(grants.state.value)
+        val read = compose.onNodeWithTag("capability-mode:sms:READ_ONLY")
+        val auto = compose.onNodeWithTag("capability-mode:sms:AUTOMATIC")
+        checkNotNull(grants.withCurrentGrantSnapshot(start) {
+            val enable = checkNotNull(auto.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+            val revert = checkNotNull(read.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+            compose.runOnIdle {
+                assertTrue(enable())
+                assertTrue(revert())
+            }
+            read.assertIsSelected()
+        })
+        compose.waitUntil("已保存撤回的选择", 5_000) {
+            val result = grants.state.value
+            result != null && result.revision > start.revision && result.localError == null &&
+                app.pluginHost.deviceCapabilityPolicy(SMS) == CapabilityPolicy(mode = READ_ONLY)
+        }
+    }
+
     @Test fun `同帧关闭短信并调整模式后立即返回也不得重新开启能力`() {
         assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
         val app = ApplicationProvider.getApplicationContext<OpenAndroidIntelligenceApplication>()
@@ -143,18 +171,27 @@ class BuiltInCapabilityTransitionTest {
         assertTrue("变更模式不能取消关闭决定", !app.pluginHost.deviceCapabilityPolicy(SMS).enabled)
     }
 
-    @Test fun `能力列表不把保存期间的保护状态当成各项全部关闭`() {
+    @Test fun `能力列表不把保存期间的保护状态当成各项全部关闭`() = checkListDuringSave(openDuringWrite = false)
+
+    @Test fun `保存中首次返回列表也不闪现所有能力已关闭`() = checkListDuringSave(openDuringWrite = true)
+
+    private fun checkListDuringSave(openDuringWrite: Boolean) {
         assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
         val app = ApplicationProvider.getApplicationContext<OpenAndroidIntelligenceApplication>()
         val environment = app.platformSettingsEnvironment()
         app.pluginHost.setDeviceCapabilityPolicy(SMS, CapabilityPolicy(mode = READ_ONLY))
+        val visible = mutableStateOf(!openDuringWrite)
         compose.setContent {
-            MaterialTheme { DeviceCapabilitiesScreen(environment, SettingsPresentation.SCREEN, {}, {}, {}) }
+            if (visible.value) MaterialTheme {
+                DeviceCapabilitiesScreen(environment, SettingsPresentation.SCREEN, {}, {}, {})
+            }
         }
         val notifications = compose.onNodeWithTag("capability-entry:notification")
         val sms = compose.onNodeWithTag("capability-entry:sms")
-        notifications.assertTextContains("已开启")
-        sms.assertTextContains("已开启")
+        if (!openDuringWrite) {
+            notifications.assertTextContains("已开启")
+            sms.assertTextContains("已开启")
+        }
         // 用同步观察者暂停审计前的中间状态。底层继续拒绝操作，界面按提交结果更新。
         val grants = environment.pairingGrants
         val started = CountDownLatch(1)
@@ -170,8 +207,14 @@ class BuiltInCapabilityTransitionTest {
         try {
             compose.waitUntil("正在保存", 5_000) { started.count == 0L }
             assertTrue("内核在保存中仍会拒绝操作", !app.pluginHost.deviceCapabilityPolicy(SMS).enabled)
-            notifications.assertTextContains("已开启")
-            sms.assertTextContains("已开启")
+            if (openDuringWrite) {
+                compose.runOnIdle { visible.value = true }
+                notifications.assertExists()
+                compose.onNode(hasText("已关闭")).assertDoesNotExist()
+            } else {
+                notifications.assertTextContains("已开启")
+                sms.assertTextContains("已开启")
+            }
         } finally {
             release.countDown()
             compose.waitUntil("本机保存完成", 5_000) { write.isCompleted && observer.isCompleted }
@@ -196,7 +239,11 @@ class BuiltInCapabilityTransitionTest {
         compose.waitForCapabilityStatus("capability-effective-status:sms", "未开启")
         compose.onNodeWithTag("grant-status:sms", true).assertTextEquals("已就绪")
         compose.onNodeWithTag("grant-action:sms-send").assertExists()
-        compose.onNodeWithTag("capability-mode:sms:READ_ONLY").performClick()
+        checkNotNull(grants.withCurrentGrantSnapshot(checkNotNull(grants.state.value)) {
+            compose.onNodeWithTag("capability-mode:sms:READ_ONLY").performClick().assertIsSelected()
+            compose.onNodeWithTag("grant-action:sms-send").assertDoesNotExist()
+            compose.onNodeWithTag("grant-status:sms", true).assertTextEquals("已就绪")
+        })
         compose.waitForCapabilityStatus("capability-effective-status:sms", "已开启")
         compose.onNodeWithTag("grant-action:sms-send").assertDoesNotExist()
     }

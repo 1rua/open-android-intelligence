@@ -48,7 +48,7 @@ internal fun CapabilityAuthorizationModeCard(
             enabled = enabled,
             labelOf = { stringResource(it.labelRes()) },
             selectionIcon = { it.selectionIcon() },
-            onSelect = { mode -> if (mode != policy.mode) onPolicyChange(policy.copy(mode = mode)) },
+            onSelect = { mode -> onPolicyChange(policy.copy(mode = mode)) },
             modifier = Modifier.testTag("capability-mode-options:${group.routeKey}"),
             itemModifier = { mode -> Modifier.testTag("capability-mode:${group.routeKey}:${mode.name}") },
         )
