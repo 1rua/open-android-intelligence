@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
+import com.openandroidintelligence.gateway.diagnostics.ConnectionDelivery.Stage as WaitStage
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
@@ -123,11 +124,13 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
                         val value = data.at(valueField) ?: data.at("transfer")?.let { descriptor ->
                             try { diagnostics.readTransfer { readTransfer(descriptor) } } finally {
                                 withContext(NonCancellable) { runCatching {
-                                    rpc.invoke("$prefix.transfer.close", obj("transferId" to descriptor.requiredText("transferId")), timeoutMs = 5_000)
+                                    diagnostics.observeWait(WaitStage.TRANSFER_CLOSE) {
+                                        rpc.invoke("$prefix.transfer.close", obj("transferId" to descriptor.requiredText("transferId")), timeoutMs = 5_000)
+                                    }
                                 } }
                             }
                         } ?: throw RemoteSessionException("REMOTE_INVALID_STREAM_FRAME")
-                        diagnostics.observeWait(RemoteStreamDiagnostics.WaitStage.CARRIER_SEND) { send(value) }
+                        diagnostics.observeWait(WaitStage.CARRIER_SEND) { send(value) }
                     }
                     "$prefix.stream.closed" -> {
                         val reason = data.requiredText("reason")

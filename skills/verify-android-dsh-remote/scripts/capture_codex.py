@@ -44,6 +44,7 @@ CLOSE_CODES = frozenset("""
     SERVER_SHUTDOWN REMOTE_REFRESH_FAILED REMOTE_REFRESH_CONFLICT REMOTE_REFRESH_PERSISTENCE_FAILED
     REMOTE_CREDENTIAL_PERSISTENCE_FAILED REMOTE_CREDENTIAL_MISSING REMOTE_IDENTITY_LOCKED REMOTE_IDENTITY_CORRUPTED
     REMOTE_HOST_REGISTRATION_CONFLICT EVENT_DELIVERY_FAILED EVENT_SEQUENCE_INVALID RPC_REQUEST_REPLAYED CLIENT_CLOSED
+    RTC_ADOPTION_FAILED RTC_FAILED RTC_ABORTED RTC_INVALID_STATE RTC_CONNECT_TIMEOUT
     RTC_CLOSED RTC_CHUNK_INVALID RTC_MESSAGE_HANDLER_FAILED RTC_SEND_REJECTED RTC_OWNER_CANCELLED RTC_SEND_FAILED
     RTC_SEND_CANCELLED RTC_SEND_TIMEOUT OTHER
 """.split())
@@ -54,7 +55,7 @@ ANDROID_REASONS = CLOSE_CODES | ROUTES | frozenset("""
     DNS CONNECT TIMEOUT TLS PROTOCOL EOF SOCKET IO SOCKET_TERMINAL SOCKET_REFUSED FRAME_TOO_LARGE UNEXPECTED_BINARY
     QUEUE_CLOSED QUEUE_FULL CONSUMER_DELAY ICE_FAILED ICE_CLOSED PEER_CLOSE NEW CHECKING CONNECTED COMPLETED
     FAILED DISCONNECTED CLOSED NATIVE_CALLBACK INCOMING SUBSCRIBER CHUNKED_FRAME CARRIER_SEND REPOSITORY_SEND
-    REPOSITORY_CONSUME REPOSITORY_ON_EVENT NETWORK_LOST MANUAL_RECONNECT AUTOMATIC_RECONNECT CLIENT_ROLE_REVOKED
+    REPOSITORY_CONSUME REPOSITORY_ON_EVENT TRANSFER_CLOSE NETWORK_LOST MANUAL_RECONNECT AUTOMATIC_RECONNECT CLIENT_ROLE_REVOKED
     ACCOUNT_REPLACED LOGOUT WORKSPACE_SELECTION HOST_SWITCH HOST_DISCOVERY RUNTIME_STOPPED MANUAL_RETRY MANUAL_REFRESH
     NETWORK_AVAILABLE NETWORK_ROUTE_CHANGED HOST_ONLINE CLIENT_CONTROL_READY DATA_CHANNEL_CLOSED STARTUP_RECOVERY
     BACKGROUND_RETRY ACTIVE_TRANSPORT DIRECTORY HEARTBEAT_OR_HELLO EXPLICIT STARTED
@@ -66,6 +67,7 @@ RESULTS = frozenset("""
     observed closed failed rejected
 """.split())
 NUMBERS = """
+    repositorySend repositoryConsume carrierSend transferClose repositoryCallback
     generation controlEpoch networkSequence sequence elapsedMs monotonicMs attempt intervalMs lateMs sinceArrivalMs
     sinceProcessedMs tunnels closeCode httpStatus capacity waitMs subscriber depth queuedBytes peakBytes peakDepth
     maxWaitMs pending sent subscribers operation durationMs devices online sentBytes receivedBytes
@@ -87,7 +89,7 @@ HOST_TYPES = {
     "Replaying buffered Codex frames": "HOST_CODEX_REPLAY",
 }
 HOST_CLOSE_EVENTS = frozenset(("HOST_PEER_DISCONNECTED", "HOST_SERVER_CLOSED", "HOST_RTC_FAILED"))
-ALIASES = {"bootId": "boot", "connectionId": "connection", "peerDeviceId": "peer", "threadId": "thread"}
+ALIASES = {"bootId": "boot", "peerDeviceId": "peer", "threadId": "thread"}
 
 
 class CaptureError(Exception):
@@ -167,6 +169,9 @@ class EventFilter:
                 # 隧道终止来源与采集来源是两个不同字段。
                 event["endSource" if name == "source" else name] = fields[name]
         event.update(self.aliases(fields))
+        digest = fields.get("linkDigest")
+        if isinstance(digest, str) and re.fullmatch("[0-9a-f]{24}", digest):
+            event["connection"] = self.alias("connection", digest)
         return event
 
     def host(self, line, since_ms):
@@ -197,8 +202,9 @@ class EventFilter:
         if kind in HOST_CLOSE_EVENTS:
             reason = "RTC_CLOSED" if reason == "WebRTC data channel closed." else reason
             if not fixed(reason, CLOSE_CODES):
-                return None
+                reason = "OTHER"
         event = {"type": kind, **self.aliases(fields)}
+        self.host_link(event, fields)
         if fixed(route, ROUTES):
             event["route"] = route
         if kind in HOST_CLOSE_EVENTS:
@@ -208,6 +214,17 @@ class EventFilter:
             if type(fields.get("retryable")) is bool:
                 event["retryable"] = fields["retryable"]
         return self.host_counts(event, fields)
+
+    def host_link(self, event, fields):
+        link = fields.get("connectionId")
+        if isinstance(link, str) and 0 < len(link) <= 200:
+            short = link if len(link) <= 12 else link[:8] + "…" + link[-4:]
+            digest = hashlib.sha256(short.encode("utf-8", "replace")).hexdigest()[:24]
+            event["connection"] = self.alias("connection", digest)
+        for name in ("rtcIceConnectionState", "rtcConnectionState"):
+            if fixed(fields.get(name), {"new", "checking", "connecting", "connected", "completed",
+                                        "disconnected", "failed", "closed"}):
+                event[name] = fields[name]
 
     @staticmethod
     def host_counts(event, fields):

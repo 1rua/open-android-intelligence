@@ -53,7 +53,7 @@ elif command[:1] == ["logcat"]:
     if mode != "empty":
         stamp = max(marker + 0.0001, time.time())
         allowed = dict(type="TUNNEL_READY", reason="NOISE", result="AUTHENTICATED", route="LAN", generation=7,
-                       connectionId="secret-link", bootId="secret-boot", token="private-token",
+                       linkDigest="b6d47614d3c1b085be8619e8", bootId="secret-boot", token="private-token",
                        body="private-prompt-192.0.2.44", nested={"password": "private-password"})
         for timestamp, pid, tag, payload in (
             (marker - 5, 303, "OaiConnection", {**allowed, "generation": 144}),
@@ -79,12 +79,12 @@ elif command[:1] == ["logcat"]:
     host_path = fixture / "web.log"
     if host_path.exists() and mode != "empty_host":
         events = [
-            ('webrtc data channel ready', {"connectionId": "secret-link", "transport": "LAN"}),
-            ('peer connection accepted', {"connectionId": "secret-link", "mode": "LAN"}),
-            ('authenticated peer channel ready', {"connectionId": "secret-link", "transport": "LAN", "token": "secret-host"}),
-            ('webrtc data channel failed; disconnecting peer', {"connectionId": "secret-link", "reasonCode": "RTC_CLOSED", "address": "192.0.2.44"}),
-            ('peer connection disconnected', {"connectionId": "secret-link", "code": "CONNECTION_FAILED", "closedBy": "host"}),
-            ('server closed a remote connection', {"connectionId": "secret-link", "code": "CONNECTION_REPLACED", "detail": "secret-error"}),
+            ('webrtc data channel ready', {"connectionId": "secret-l…link", "transport": "LAN"}),
+            ('peer connection accepted', {"connectionId": "secret-l…link", "mode": "LAN"}),
+            ('authenticated peer channel ready', {"connectionId": "secret-l…link", "transport": "LAN", "token": "secret-host"}),
+            ('webrtc data channel failed; disconnecting peer', {"connectionId": "secret-l…link", "reasonCode": "RTC_CLOSED", "address": "192.0.2.44"}),
+            ('peer connection disconnected', {"connectionId": "secret-l…link", "code": "CONNECTION_FAILED", "closedBy": "host"}),
+            ('server closed a remote connection', {"connectionId": "secret-l…link", "code": "CONNECTION_REPLACED", "detail": "secret-error"}),
             ('Replaying buffered Codex frames', {"threadId": "secret-thread", "count": 3, "truncated": False, "message": "secret-frame"}),
             ('unknown Host event', {"prompt": "PRIVATE_PROMPT", "count": 99}),
         ]

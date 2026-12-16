@@ -1,7 +1,7 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
-import com.openandroidintelligence.conversation.data.remote.RemoteStreamDiagnostics.WaitStage
+import com.openandroidintelligence.gateway.diagnostics.ConnectionDelivery.Stage as WaitStage
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred

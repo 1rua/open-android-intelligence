@@ -588,7 +588,7 @@ internal class RemoteSignalService(
                 synchronized(clientPublication) {
                     synchronized(callbacksLock) {
                         requireCurrentSelection()
-                        trace.tunnelReady(connectionScope.generation, activeTransport.value)
+                        trace.tunnelReady(connectionScope, activeTransport.value)
                         rpc = session
                         selectionResult?.complete(session)
                     }
@@ -660,7 +660,7 @@ internal class RemoteSignalService(
                 messages.clear()
                 closures.toList().also { closures.clear() }
             }
-            trace.ended(connectionScope.generation, activeTransport.value, source, code)
+            trace.ended(connectionScope, activeTransport.value, source, code)
             val (closingRtc, cancellingInit, cancellingObserver) = invalidateRtc()
             tunnels.remove(id, this)
             candidateTimeout?.cancel()

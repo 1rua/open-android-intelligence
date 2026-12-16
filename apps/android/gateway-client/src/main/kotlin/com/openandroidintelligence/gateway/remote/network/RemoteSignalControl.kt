@@ -146,13 +146,15 @@ internal suspend fun dispatchControlFrame(
     closeTunnel: (String, String) -> Unit,
 ) {
     runCatching { handle(frame) }.onFailure { failure ->
-        if (failure !is Exception || failure is CancellationException) throw failure
+        if (failure !is Exception) throw failure
+        currentCoroutineContext().ensureActive()
         val id = frame.payload.optionalText("connectionId")
         if (role != RemoteRole.HOST || id == null) throw failure
         // 已认证客户端的坏隧道不能终止其他客户端，迟到旧连接也只丢弃自身。
         runCatching { closeTunnel(id, (failure as? RemoteRpcException)?.code ?: "INVALID_MESSAGE") }
             .onFailure { error ->
-                if (error !is Exception || error is CancellationException) throw error
+                if (error !is Exception) throw error
+                currentCoroutineContext().ensureActive()
                 Log.e("RemoteSignalService", "CONNECTION_CLEANUP_FAILED")
             }
     }

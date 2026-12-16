@@ -1,5 +1,6 @@
 package com.openandroidintelligence.gateway.remote.rpc
 
+import com.openandroidintelligence.gateway.diagnostics.ConnectionDelivery
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.auth.safeRoleErrorCode
 import kotlinx.coroutines.channels.Channel
@@ -54,7 +55,7 @@ internal class RpcReceiveQueue<T>(
 
     private fun report(result: String) = GatewayLog.connectionEvent(
         "RPC_QUEUE", generation, stage.name, result = result,
-        fields = mapOf("subscriber" to subscriber, "depth" to depth.get(), "queuedBytes" to bytes.get(),
+        fields = ConnectionDelivery.snapshot(generation) + mapOf("subscriber" to subscriber, "depth" to depth.get(), "queuedBytes" to bytes.get(),
             "peakBytes" to peakBytes.get(), "peakDepth" to highWater.get(), "maxWaitMs" to maxWaitMs.get()),
     )
 

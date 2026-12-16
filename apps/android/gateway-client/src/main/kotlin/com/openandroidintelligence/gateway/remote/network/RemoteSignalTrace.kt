@@ -3,7 +3,9 @@ package com.openandroidintelligence.gateway.remote.network
 import android.os.SystemClock
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.identity.RemoteRole
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteTransportType
+import java.security.MessageDigest
 import com.openandroidintelligence.gateway.remote.rpc.rpcCloseReason
 import java.util.concurrent.atomic.AtomicLong
 
@@ -47,14 +49,23 @@ internal class RemoteSignalTrace(role: RemoteRole, push: Boolean, prefetch: Bool
             fields = common + ("tunnels" to tunnels))
     }
 
-    fun tunnelReady(generation: Long, route: RemoteTransportType?) {
-        GatewayLog.connectionEvent("TUNNEL_READY", generation, "NOISE", result = "AUTHENTICATED",
-            fields = common + ("route" to (route?.name ?: "UNKNOWN")))
+    fun tunnelReady(scope: RemoteRpcConnectionScope, route: RemoteTransportType?) {
+        GatewayLog.connectionEvent("TUNNEL_READY", scope.generation, "NOISE", result = "AUTHENTICATED",
+            fields = link(scope, route))
     }
 
-    fun ended(generation: Long, route: RemoteTransportType?, source: TunnelEnd, code: String) {
-        GatewayLog.connectionEvent("TUNNEL_END", generation, rpcCloseReason(code, null), result = "CLOSED",
-            fields = common + mapOf("route" to (route?.name ?: "UNKNOWN"), "source" to source.name))
+    fun ended(scope: RemoteRpcConnectionScope, route: RemoteTransportType?, source: TunnelEnd, code: String) {
+        GatewayLog.connectionEvent("TUNNEL_END", scope.generation, rpcCloseReason(code, null), result = "CLOSED",
+            fields = link(scope, route) + ("source" to source.name))
+    }
+
+    // 电脑日志只保留前八和后四字符。对同一表示取摘要，禁止输出原始连接标识。
+    private fun link(scope: RemoteRpcConnectionScope, route: RemoteTransportType?): Map<String, Any> {
+        val id = scope.connectionId
+        val shortened = if (id.length <= 12) id else id.take(8) + "…" + id.takeLast(4)
+        val digest = MessageDigest.getInstance("SHA-256").digest(shortened.encodeToByteArray())
+        val token = digest.take(12).joinToString("") { "%02x".format(it) }
+        return common + mapOf("linkDigest" to token, "route" to (route?.name ?: "UNKNOWN"))
     }
 
     private companion object { val nextEpoch = AtomicLong() }

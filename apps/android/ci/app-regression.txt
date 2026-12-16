@@ -23,6 +23,7 @@ RemoteDeviceNameSettingTest
 RemoteRootInteractionTest
 RemoteRuntimeTest
 RemoteRuntimeDiagnosticsTest
+RemoteRuntimeConnectionTraceTest
 RemoteRuntimeRedesignTest
 RemoteRuntimeRedesignBackgroundJobTest
 RemoteRuntimeRedesignQuickControlTest

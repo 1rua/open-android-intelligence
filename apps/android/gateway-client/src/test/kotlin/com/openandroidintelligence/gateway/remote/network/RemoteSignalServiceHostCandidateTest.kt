@@ -28,6 +28,22 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [35])
 class RemoteSignalServiceHostCandidateTest {
+    @Test fun Host单个候选清理取消不应切断已认证通道() = runBlocking {
+        val fixture = HostRtcAnnouncementFixture(this, null, unregister = { scope ->
+            if (scope.connectionId == "candidate-cancel") throw kotlinx.coroutines.CancellationException("候选已取消")
+        })
+        try {
+            fixture.startRelay()
+            fixture.rejectCandidate(fixture.turnCandidate("candidate-cancel"))
+            fixture.expectPong("still-online")
+            fixture.sendRequest()
+            fixture.assertResponse()
+            assertNull(fixture.firstCloseCode)
+        } finally {
+            fixture.shutdown()
+        }
+    }
+
     @Test fun Host旧连接清理回调失败和迟到错误不影响新连接的首次请求() = runBlocking {
         val registered = mutableSetOf<RemoteRpcConnectionScope>()
         val fixture = HostRtcAnnouncementFixture(this, null, register = { registered += it }, unregister = { scope ->

@@ -348,6 +348,11 @@ internal class HostRtcAnnouncementFixture(
 
     fun hasTunnel(candidate: RemoteConnectionBinding) = service.activeTransport(candidate.connectionId) != null
 
+    fun rejectCandidate(owner: RemoteConnectionBinding) {
+        send(control("error", obj("connectionId" to owner.connectionId, "code" to "CONNECTION_FAILED",
+            "message" to "CONNECTION_FAILED", "retryable" to true)))
+    }
+
     suspend fun turnCandidate(id: String = "connection-turn", expected: String = "connect.accepted"): RemoteConnectionBinding {
         val turn = binding.copy(connectionId = id)
         send(turn.incoming(client.publicKey, listOf("turn", "relay")))

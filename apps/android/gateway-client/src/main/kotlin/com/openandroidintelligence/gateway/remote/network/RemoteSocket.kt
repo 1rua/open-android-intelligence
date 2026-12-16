@@ -124,9 +124,9 @@ internal class RemoteSocket(
     }
 
     /** 主动关闭与网络回调争用同一个原子终态，并沿用先确定的原因。 */
-    fun claimCloseReason(code: String): String {
+    fun claimCloseReason(code: String): String = synchronized(terminal) {
         terminal.compareAndSet(null, code)
-        return checkNotNull(terminal.get())
+        checkNotNull(terminal.get())
     }
     fun close() {
         val code = claimCloseReason("CLIENT_CLOSED")
@@ -151,9 +151,11 @@ internal class RemoteSocket(
     }
 
     private fun fail(code: String, closeTransport: () -> Unit, record: () -> Unit = {}) {
-        if (!terminal.compareAndSet(null, code)) return
-        // 在唤醒消费者之前记录，避免协程先传播关闭而造成因果顺序倒置。
-        record()
+        synchronized(terminal) {
+            if (!terminal.compareAndSet(null, code)) return
+            // 仅将首次事件的序号分配与终态认领放在同一边界，通知和资源回收均在锁外。
+            record()
+        }
         val failure = RemoteRpcException(code)
         opened.completeExceptionally(failure)
         frames.close(failure)

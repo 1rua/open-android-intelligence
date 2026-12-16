@@ -177,6 +177,9 @@ class RemoteSignalServiceClientTransportTest {
             fun entry(name: String) = parsed.single { it.requiredText("type") == name }
             val control = entry("CONTROL_END")
             val end = entry("TUNNEL_END")
+            // 固定测试连接在主机日志会显示前八、后四字符及中间省略号。
+            assertEquals("c236df8b16bd6cf9cecf13e7", JsonFields.string(end, "linkDigest"))
+            assertEquals(JsonFields.string(end, "linkDigest"), JsonFields.string(entry("TUNNEL_READY"), "linkDigest"))
             assertEquals("CONTROL", end.requiredText("source"))
             assertEquals("LAN", end.requiredText("route"))
             assertEquals("CLIENT", end.requiredText("role"))

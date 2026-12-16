@@ -1,5 +1,7 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.gateway.diagnostics.ConnectionDelivery
+import com.openandroidintelligence.gateway.diagnostics.ConnectionDelivery.Stage as WaitStage
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
@@ -11,7 +13,6 @@ import kotlinx.coroutines.launch
 
 /** 只记录本机连接代次、操作编号和耗时。操作编号不取自远端或会话数据。 */
 internal class RemoteStreamDiagnostics(private val generation: Long, private val scope: CoroutineScope) {
-    enum class WaitStage { CARRIER_SEND, REPOSITORY_SEND, REPOSITORY_CONSUME, REPOSITORY_ON_EVENT }
     private enum class Result { STARTED, WAITING, COMPLETED, FAILED, CANCELLED }
 
     private class Wait(val stage: WaitStage) {
@@ -38,7 +39,7 @@ internal class RemoteStreamDiagnostics(private val generation: Long, private val
     suspend fun <T> observeWait(stage: WaitStage, block: suspend () -> T): T {
         if (GatewayLog.sink == null) return block()
         val wait = register(stage) ?: return block()
-        return recordOutcome(block) { finish(wait, it) }
+        return ConnectionDelivery.observe(generation, stage) { recordOutcome(block) { finish(wait, it) } }
     }
 
     private fun register(stage: WaitStage): Wait? {

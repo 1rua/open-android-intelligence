@@ -223,6 +223,68 @@ class RemoteStreamDiagnosticsTest {
         }
     }
 
+    @Test fun 回放在慢日志阈值前压满队列也能关联界面和仓储阻塞() = runTest {
+        val host = StreamHost()
+        val rpc = RemoteRpcSession(identity, emptySet(), host, backgroundScope)
+        val carrier = CodexSessionCarrier(rpc)
+        val local = RemoteLocalIds.encode("fixture-thread")
+        val repository = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { local })
+        val blocked = CompletableDeferred<Unit>()
+        val scope = ConversationScope("fixture-profile", "fixture-endpoint", "fixture-account", "fixture-install")
+        withConnectionLogs { logs ->
+            val collector = backgroundScope.launch {
+                repository.observeEvents(scope).collect { blocked.await() }
+            }
+            try {
+                repository.timeline(local, PageRequest())
+                // 现场第二次重连回放 197 帧，逐帧让出 RPC 调度权，保持界面暂停。
+                repeat(197) {
+                    host.offerReply("fixture-reply-$it")
+                    runCurrent()
+                }
+                val full = logs.events("RPC_QUEUE").single { it.text("result") == "FULL" }
+                assertEquals("SUBSCRIBER", full.text("reason"))
+                assertEquals(1L, full.number("repositoryConsume"))
+                assertEquals(1L, full.number("repositorySend"))
+                assertEquals(1L, full.number("carrierSend"))
+                assertTrue(logs.raw.none { "fixture-" in it })
+            } finally {
+                blocked.complete(Unit)
+                collector.cancel()
+                repository.close()
+                rpc.close()
+            }
+        }
+    }
+
+    @Test fun 分片读取完成后关闭应答迟到也能在队列满时观察() = runTest {
+        val host = StreamHost(holdClose = true)
+        val rpc = RemoteRpcSession(identity, emptySet(), host, backgroundScope)
+        val value = obj("method" to "fixture-message")
+        withConnectionLogs { logs ->
+            val received = backgroundScope.async { CodexSessionCarrier(rpc).follow("fixture-thread").first { it == value } }
+            try {
+                runCurrent()
+                host.offerTransfer(value)
+                runCurrent()
+                host.completeTransfer(value)
+                runCurrent()
+                assertEquals("COMPLETED", logs.events("STREAM_TRANSFER_READ").last().text("result"))
+                assertFalse(received.isCompleted)
+                repeat(151) {
+                    host.offerReply("fixture-reply-$it")
+                    runCurrent()
+                }
+                val full = logs.events("RPC_QUEUE").single { it.text("result") == "FULL" }
+                assertEquals("SUBSCRIBER", full.text("reason"))
+                assertEquals(1L, full.number("transferClose"))
+            } finally {
+                received.cancel()
+                rpc.close()
+            }
+        }
+    }
+
     private suspend fun withConnectionLogs(block: suspend (ConnectionLogs) -> Unit) {
         val logs = ConnectionLogs()
         val previous = GatewayLog.sink
@@ -240,7 +302,7 @@ class RemoteStreamDiagnosticsTest {
         fun waits(reason: String) = events("STREAM_BACKPRESSURE").filter { it.text("reason") == reason }
     }
 
-    private class StreamHost : RemoteMessageTransport {
+    private class StreamHost(private val holdClose: Boolean = false) : RemoteMessageTransport {
         private var onMessage: ((ByteArray) -> Unit)? = null
         private var eventSequence = 0L
         val opened = CompletableDeferred<String>()
@@ -252,10 +314,7 @@ class RemoteStreamDiagnosticsTest {
             val payload = requireNotNull(request.at("payload"))
             val params = requireNotNull(payload.at("params"))
             when (payload.requiredText("method")) {
-                "codex.app.call" -> respond(id, when (params.requiredText("method")) {
-                    "project/list" -> obj("data" to listOf(obj("id" to "fixture-project", "roots" to listOf(obj("path" to "/fixture-dir")))))
-                    else -> error("收到超出工作区协议的请求")
-                })
+                "codex.app.call" -> respond(id, workspaceResult(params))
                 "codex.app.transfer.open", "codex.app.transfer.chunk" -> respond(id, obj())
                 "codex.app.transfer.commit" -> respond(id, obj("kind" to "inline",
                     "response" to obj("records" to emptyList<JsonValue>(), "cursor" to 0L)))
@@ -264,9 +323,16 @@ class RemoteStreamDiagnosticsTest {
                     opened.complete(params.requiredText("streamId"))
                 }
                 "codex.app.transfer.read" -> readRequest.complete(id)
-                "codex.app.transfer.close", "codex.app.stream.close" -> respond(id, obj())
+                "codex.app.transfer.close" -> if (!holdClose) respond(id, obj())
+                "codex.app.stream.close" -> respond(id, obj())
                 else -> error("收到超出订阅协议的请求")
             }
+        }
+
+        private fun workspaceResult(params: JsonValue): JsonValue {
+            require(params.requiredText("method") == "project/list") { "收到超出工作区协议的请求" }
+            val project = obj("id" to "fixture-project", "roots" to listOf(obj("path" to "/fixture-dir")))
+            return obj("data" to listOf(project))
         }
 
         suspend fun offerFrame(value: JsonValue) =
