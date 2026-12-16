@@ -20,6 +20,8 @@ import com.openandroidintelligence.conversation.components.SettingsListItem
 import com.openandroidintelligence.conversation.components.SettingsNavigationItem
 import com.openandroidintelligence.conversation.components.SettingsSegmentedList
 import com.openandroidintelligence.conversation.components.SettingsTone
+import com.openandroidintelligence.conversation.components.SettingsSwitchItem
+import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
 import com.openandroidintelligence.gateway.remote.runtime.RemoteHostConnectionState
 import com.openandroidintelligence.gateway.remote.authproduction.AndroidRemoteIdentityProtector
@@ -188,7 +190,7 @@ internal fun RemoteConnectionSettingsScreen(
                         modifier = Modifier.testTag("remote-client-status"), supporting = remoteClientLabel(client),
                     )
                 },
-                { SettingsListItem(stringResource(UiR.string.remote_host_role), supporting = remoteHostLabel(host)) },
+                { RemoteHostStandbySetting(runtime.accountRuntime, agentConn.account) },
                 {
                     RemoteDeviceNameSetting(deviceName) { name ->
                         withContext(Dispatchers.IO) {
@@ -212,6 +214,36 @@ internal fun RemoteConnectionSettingsScreen(
             onDismiss = { confirmLogout = false },
         )
     }
+}
+
+/** 开关只写入本次账号授权，设备能力和插件后台权限继续独立校验。 */
+@Composable
+internal fun RemoteHostStandbySetting(connection: RemoteAccountConnection, account: RemoteActiveAccount?) {
+    val active by connection.account.collectAsState()
+    val registered by connection.hostStandby.collectAsState()
+    val standby by connection.hostStandbyEnabled.collectAsState()
+    val scope = rememberCoroutineScope()
+    var pending by remember(account) { mutableStateOf(false) }
+    var failed by remember(account) { mutableStateOf(false) }
+    val current = account != null && account == active
+    val checked = current && standby
+    val description = stringResource(if (checked) UiR.string.remote_control_enabled else UiR.string.remote_control_disabled)
+    SettingsSwitchItem(
+        headline = stringResource(UiR.string.remote_allow_background),
+        supporting = if (failed) description + "\n" + stringResource(UiR.string.common_status_failed) else description,
+        checked = checked,
+        enabled = current && (registered || checked) && !pending,
+        onCheckedChange = { requested ->
+            if (account != null && !pending) {
+                pending = true
+                failed = false
+                scope.launch {
+                    try { failed = !connection.setHostStandbyEnabled(account, requested) }
+                    finally { pending = false }
+                }
+            }
+        },
+    )
 }
 
 @Composable

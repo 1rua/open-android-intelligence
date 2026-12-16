@@ -15,10 +15,10 @@ import com.openandroidintelligence.gateway.remote.runtime.RemoteDataConnectionCl
 import com.openandroidintelligence.gateway.remote.runtime.RemoteHostConnectionState
 import com.openandroidintelligence.gateway.remote.runtime.RemotePushPeerChannel
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.Flow
 
 private val NO_HOST_STANDBY = MutableStateFlow(false)
@@ -30,6 +30,9 @@ interface RemoteAccountConnection {
     val account: StateFlow<RemoteActiveAccount?>
     val state: StateFlow<RemoteAccountConnectionState>
     val hostStandby: StateFlow<Boolean> get() = NO_HOST_STANDBY
+    /** 当前授权允许后台待命；前台在线状态由 hostState 单独报告。 */
+    val hostStandbyEnabled: StateFlow<Boolean> get() = NO_HOST_STANDBY
+    suspend fun setHostStandbyEnabled(account: RemoteActiveAccount, enabled: Boolean): Boolean = false
     val hostState: StateFlow<RemoteHostConnectionState>
     val hosts: Flow<List<RemoteHostDevice>> get() = kotlinx.coroutines.flow.emptyFlow()
     /** Client 控制面每完成一次 hello.ack 递增；用于唤醒已失效的数据面。 */
@@ -53,29 +56,15 @@ interface RemoteAccountConnection {
     suspend fun logout()
     /** 网络恢复或前台恢复时打断退避；实施方负责合并重复唤醒。 */
     fun refreshControlConnection() = Unit
+    /** 工作台不可见且无在途会话时，允许聊天 Client 休眠。 */
+    val clientWorkEnabled: Boolean get() = true
+    fun setClientWorkEnabled(enabled: Boolean) = Unit
     /** 手动刷新专用：只重建 Client 控制面及依赖它的数据面，不重启 Virtual Host。 */
     fun forceClientControlReconnect() = Unit
 }
 
-/** 本机登录还在注册时先保留可见的服务启动机会。服务等待所有在途尝试收束后读取最终授权。 */
-internal class HostRegistrationStandby(private val reserve: () -> Unit) {
-    private val pending = MutableStateFlow(0)
-
-    suspend fun <T> duringRegistration(register: suspend () -> T): T {
-        pending.update { it + 1 }
-        try {
-            reserve()
-            return register()
-        } finally {
-            pending.update { it - 1 }
-        }
-    }
-
-    suspend fun awaitRegistration() { pending.first { it == 0 } }
-}
-
 internal class ProductionRemoteAccountConnection(context: Context, scope: CoroutineScope, host: RemoteRpcHostHandler) : RemoteAccountConnection {
-    private val runtime = RemoteAccountRuntime(context, scope, host)
+    private val runtime = RemoteAccountRuntime(context, scope, host).apply { setHostForegroundVisible(false) }
     val hasHistoryPrefetchLease get() = runtime.hasHistoryPrefetchLease
     fun cancelHistoryPrefetch() = runtime.cancelHistoryPrefetch()
     fun currentHistoryPrefetchAccount() = runtime.currentHistoryPrefetchAccount()
@@ -83,11 +72,12 @@ internal class ProductionRemoteAccountConnection(context: Context, scope: Corout
         account: RemoteActiveAccount, hostId: String, network: RemotePrefetchNetwork,
         stillCurrent: () -> Boolean, read: suspend (RemoteRpcChannel, () -> Boolean) -> Unit,
     ) = runtime.withHistoryPrefetchClient(account, hostId, network, stillCurrent, read)
-    private val registration = HostRegistrationStandby {
-        if (androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
-            RemoteHostStandbyService.requestStart(context)
-        }
-    }
+    override val hostStandbyEnabled get() = runtime.hostStandbyEnabled
+    override suspend fun setHostStandbyEnabled(account: RemoteActiveAccount, enabled: Boolean) =
+        withContext(Dispatchers.IO) { runtime.setHostStandbyEnabled(account, enabled) }
+    fun canRestoreHostStandby() = runtime.canRestoreHostStandby()
+    fun stopHostStandby() = runtime.stopHostStandby()
+    fun setHostForegroundVisible(visible: Boolean) = runtime.setHostForegroundVisible(visible)
     override val account = runtime.account
     override val state = runtime.state
     override val hostStandby = runtime.hostStandby
@@ -97,15 +87,12 @@ internal class ProductionRemoteAccountConnection(context: Context, scope: Corout
     override val clientFailureSnapshot = runtime.clientFailureSnapshot
     override val dataConnectionClosures = runtime.dataConnectionClosures
     override suspend fun login(origin: String, email: String, password: String) =
-        registration.duringRegistration { runtime.login(origin, email, password) }
+        runtime.login(origin, email, password)
     override suspend fun loginAccountToken(origin: String, token: String, loginAttemptId: String) =
-        registration.duringRegistration { runtime.loginAccountToken(origin, token, loginAttemptId) }
+        runtime.loginAccountToken(origin, token, loginAttemptId)
     override suspend fun importPairing(value: com.openandroidintelligence.gateway.remote.auth.RemotePairingImport) = runtime.importPairing(value)
     override fun peekRestorableAccount(): RemoteActiveAccount? = runtime.peekRestorableAccount()
-    override suspend fun restoreForStandby(): RemoteActiveAccount? {
-        registration.awaitRegistration()
-        return runtime.restoreForStandby()
-    }
+    override suspend fun restoreForStandby() = runtime.restoreForStandby()
     override suspend fun restore() = runtime.restore()
     override suspend fun listHosts() = runtime.listHosts()
     override suspend fun connect(hostDeviceId: String) = runtime.connect(hostDeviceId)
@@ -114,5 +101,7 @@ internal class ProductionRemoteAccountConnection(context: Context, scope: Corout
     override fun authenticatedPeer(connectionId: String) = runtime.authenticatedPeer(connectionId)
     override suspend fun logout() = runtime.logout()
     override fun refreshControlConnection() = runtime.refreshControlConnection()
+    override val clientWorkEnabled get() = runtime.clientWorkEnabled
+    override fun setClientWorkEnabled(enabled: Boolean) = runtime.setClientWorkEnabled(enabled)
     override fun forceClientControlReconnect() = runtime.forceClientControlReconnect()
 }

@@ -91,6 +91,7 @@ class RemoteHistoryPrefetchJobTest {
         val online = AgentConnectionState(account = account, activeAgent = agent)
 
         assertTrue(permitsHistoryPrefetchTarget(online, target))
+        assertFalse(permitsHistoryPrefetchTarget(online.copy(phase = AgentConnectionPhase.CONNECTED), target))
         assertFalse(permitsHistoryPrefetchTarget(online.copy(activeAgent = agent.copy(backendId = BackendId("harness"))), target))
         assertFalse(permitsHistoryPrefetchTarget(online.copy(hosts = listOf(RemoteHostDevice(agent.hostId, "Host", "linux", "member", false))), target))
         assertFalse(permitsHistoryPrefetchTarget(online.copy(account = account.copy(epoch = 2)), target))

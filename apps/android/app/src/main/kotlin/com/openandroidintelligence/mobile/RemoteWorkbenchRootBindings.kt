@@ -31,6 +31,7 @@ internal data class WorkbenchBannerUiState(
     val offlineBannerVisible: Boolean,
     val sessionReady: Boolean,
     val bannerError: String?,
+    val connectionHealth: StreamHealth?,
 )
 
 /** 将运行时快捷控制状态映射为纯 UI 状态，透传任务停止错误与防连点集合。 */
@@ -235,8 +236,10 @@ internal fun rememberWorkbenchBannerState(
     workspaceCtx: WorkspaceContextState,
     workbenchThreads: Loadable<List<ConversationSummary>>,
     dismissedError: Boolean,
+    recovering: Boolean,
 ): WorkbenchBannerUiState {
-    val offlineBannerVisible = agentConn.offlineConfirmed &&
+    val weak = recovering && agentConn.phase != AgentConnectionPhase.AUTH_REVOKED
+    val offlineBannerVisible = !weak && agentConn.offlineConfirmed &&
         (agentConn.phase == AgentConnectionPhase.OFFLINE || agentConn.phase == AgentConnectionPhase.RECONNECTING)
     val hasWorkspaceSessions = workspaceCtx.activeWorkspace?.let {
         workspaceCtx.sessionsByWorkspace[it] is Loadable.Ready
@@ -246,10 +249,11 @@ internal fun rememberWorkbenchBannerState(
     val bannerError = resolveWorkbenchBannerError(
         agentConn = agentConn,
         offlineBannerVisible = offlineBannerVisible,
-        dismissedError = dismissedError,
+        dismissedError = dismissedError || weak,
         sessionReady = sessionReady,
     )
-    return WorkbenchBannerUiState(offlineBannerVisible, sessionReady, bannerError)
+    val health = if (weak) StreamHealth.RECONNECTING else mapConnectionHealth(agentConn.phase)
+    return WorkbenchBannerUiState(offlineBannerVisible, sessionReady, bannerError, health)
 }
 
 internal fun mapConnectionHealth(phase: AgentConnectionPhase): StreamHealth? = when (phase) {

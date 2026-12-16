@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasAnyAncestor
@@ -72,8 +73,8 @@ class SettingsNavigationTest {
                     // 主动连接与当前账号都可合法显示“未登录”，断言须绑定具体角色行。
                     compose.onNode(hasText(context.getString(UiR.string.remote_role_signed_out)) and
                         hasAnyAncestor(hasTestTag("remote-client-status")), useUnmergedTree = true).assertIsDisplayed()
-                    compose.onNodeWithText(context.getString(UiR.string.remote_host_role)).assertIsDisplayed()
-                    compose.onNodeWithText(context.getString(UiR.string.remote_role_stopped)).assertIsDisplayed()
+                    compose.onNodeWithText("允许后台任务").assertIsDisplayed().assertIsOff().assertIsNotEnabled()
+                    compose.onNodeWithText("手机控制 已关闭").assertIsDisplayed()
                 }
                 compose.runOnIdle { dispatcher.onBackPressed() }
                 compose.onNodeWithText("设置").assertIsDisplayed()

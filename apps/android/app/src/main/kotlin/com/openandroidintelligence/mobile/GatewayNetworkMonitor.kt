@@ -17,6 +17,7 @@ internal class GatewayNetworkMonitor(
     private val register: (ConnectivityManager.NetworkCallback) -> Unit,
     private val onLost: () -> Unit = {},
     private val onRouteChanged: () -> Unit = onAvailable,
+    private val onDefaultChanged: () -> Unit = onRouteChanged,
 ) {
     constructor(context: Context, onAvailable: () -> Unit) : this(
         context, onAvailable, {}, onAvailable,
@@ -27,12 +28,14 @@ internal class GatewayNetworkMonitor(
         onAvailable: () -> Unit,
         onLost: () -> Unit,
         onRouteChanged: () -> Unit,
+        onDefaultChanged: () -> Unit = onRouteChanged,
     ) : this(
         onAvailable,
         { callback -> context.applicationContext.getSystemService(ConnectivityManager::class.java)
             .registerDefaultNetworkCallback(callback) },
         onLost,
         onRouteChanged,
+        onDefaultChanged,
     )
 
     private var registered = false
@@ -64,7 +67,7 @@ internal class GatewayNetworkMonitor(
                 previouslyObserved to ++networkSequence
             }
             AndroidConnectionTrace.networkCallback(NetworkCallback.AVAILABLE, sequence)
-            if (changed) onRouteChanged() else this@GatewayNetworkMonitor.onAvailable()
+            if (changed) onDefaultChanged() else this@GatewayNetworkMonitor.onAvailable()
         }
 
         override fun onLost(network: Network) {
@@ -122,10 +125,15 @@ internal class GatewayNetworkMonitor(
         try {
             register(callback)
             registered = true
-        } catch (_: SecurityException) {
-            // A later visible lifecycle transition may retry registration.
-        } catch (_: IllegalStateException) {
-            // ConnectivityService startup races must not prevent login.
+        } catch (failure: SecurityException) {
+            reportFailure(failure)
+        } catch (failure: IllegalStateException) {
+            reportFailure(failure)
         }
+    }
+
+    private fun reportFailure(failure: RuntimeException) {
+        val code = if (failure is SecurityException) "NETWORK_CALLBACK_DENIED" else "NETWORK_CALLBACK_UNAVAILABLE"
+        android.util.Log.w("GatewayNetworkMonitor", code)
     }
 }

@@ -272,6 +272,9 @@ class RemoteRuntime(
     private var workObserver: Job? = null
     private var reconcileObserver: Job? = null
     @Volatile private var foreground = false
+    private val clientActivity by lazy { RemoteClientActivity(accountRuntime, ::hasForegroundConversationWork) {
+        listOfNotNull(activeOperationJob, startupRecoveryJob)
+    } }
 
     private val publisher = AndroidReplyNotificationPublisher(context, replyNotifications) { target ->
         assistantControllers.any { (token, controller) ->
@@ -335,7 +338,7 @@ class RemoteRuntime(
                 nativeConversationNotifications.sessions,
                 replyNotifications.enabled,
                 replyNotifications.allowed,
-            ) { _, _, _ -> Unit }.collect { refreshBackgroundWork() }
+            ) { _, _, _ -> Unit }.collect { onConversationWorkChanged() }
         }
         if (coldStartOnInit) prepareForUi()
     }
@@ -738,6 +741,7 @@ class RemoteRuntime(
     }
 
     private fun onConversationWorkChanged() {
+        clientActivity.refresh()
         if (historyPrefetchLease && hasForegroundConversationWork()) historyPrefetch?.yieldToForeground()
         refreshBackgroundWork()
     }
@@ -1694,14 +1698,6 @@ class RemoteRuntime(
         return true
     }
 
-    private fun AgentConnectionState.withConnectedWorkspace(busy: Boolean = this.busy): AgentConnectionState = copy(
-        phase = AgentConnectionPhase.CONNECTED,
-        offlineConfirmed = false,
-        reconnectingInPlace = false,
-        busy = busy,
-        errorCode = null,
-    )
-
     /** 自动拉取当前 Agent 下的工作区与会话列表。 */
     fun hydrateWorkspaces(force: Boolean = false): Job = workspaceHydration.hydrate(force)
 
@@ -1808,10 +1804,10 @@ class RemoteRuntime(
         }
     }
 
-    private fun dataRecoveryAvailable() = networkConnected && !historyPrefetchLease
+    private fun dataRecoveryAvailable() = networkConnected && !historyPrefetchLease && accountRuntime.clientWorkEnabled
 
     private fun reconnectAfterNetworkEvent(generation: Long, reason: ReconnectReason) {
-        if (!historyPrefetchLease) reconnectInPlaceInternal(reason, forceClientControl = false, automaticGeneration = generation)
+        if (dataRecoveryAvailable()) reconnectInPlaceInternal(reason, forceClientControl = false, automaticGeneration = generation)
     }
 
     /** Presence、控制面代际或前台恢复只触发一次即时恢复；连接健康时保持幂等。 */
@@ -1832,6 +1828,7 @@ class RemoteRuntime(
     private fun handleDataConnectionClosure(closure: RemoteDataConnectionClosure) {
         val closing = channel?.takeIf { it.scope == closure.scope } ?: return
         connectionTrace.closeObserved(closing, closure.code)
+        controller.value?.setRemoteConversationOnline(false, recoveryWindow(closure.code, foreground))
         clearChannelTransport(closing)
         reconnectWorker.scope().launch { selection.withLock { recoverClosedDataConnection(closure) } }
     }
@@ -1891,6 +1888,7 @@ class RemoteRuntime(
 
     private suspend fun reopenClientControl() {
         // 先退出旧数据通道，再重建 Client 控制连接。
+        controller.value?.setRemoteConversationOnline(false, 0L)
         connectionTrace.closeRequested(channel, CloseReason.MANUAL_RECONNECT)
         logManualReconnectCleanupFailure("MANUAL_RECONNECT_DATA_DETACH_FAILED") { detachOnlineWorkspaceInPlace(StreamHealth.RECONNECTING) }
         logManualReconnectCleanupFailure("MANUAL_RECONNECT_CHANNEL_CLOSE_FAILED") { closeChannelOnly() }
@@ -1940,7 +1938,8 @@ class RemoteRuntime(
     )
 
     private fun isOfflineWorkspace(target: RemoteWorkspace) =
-        agentConnection.value.phase == AgentConnectionPhase.OFFLINE && workspaceContext.value.activeWorkspace == target.endpoint.key
+        accountRuntime.clientWorkEnabled && agentConnection.value.phase == AgentConnectionPhase.OFFLINE &&
+            workspaceContext.value.activeWorkspace == target.endpoint.key
 
     private suspend fun attemptBackgroundReconnect(
         target: RemoteWorkspace, ticket: Long, lossEpoch: Long, reason: ReconnectReason,
@@ -2712,7 +2711,7 @@ class RemoteRuntime(
             }
         }
         mutableAssistantVersion.update { it + 1 }
-        main?.setRemoteConversationOnline(false)
+        main?.setRemoteConversationOnline(false, 0L)
         assistantControllers.values.forEach { it.setRemoteConversationOnline(false) }
         hotRepository?.detachOnline(StreamHealth.IDLE)
         hotAttachments?.detach()
@@ -3189,6 +3188,7 @@ class RemoteRuntime(
     fun onAppForegrounded() {
         AndroidConnectionTrace.lifecycle(Lifecycle.APP_FOREGROUND, channel?.scope?.generation ?: 0)
         onAppStarting()
+        clientActivity.visible()
         // 系统待命可在后台创建本运行时；只有真正进入前台后才允许执行通用冷启动恢复。
         prepareForUi()
         accountRuntime.refreshControlConnection()
@@ -3209,6 +3209,7 @@ class RemoteRuntime(
         historyPrefetch?.appVisible = false
         refreshBackgroundWork()
         synchronized(backgroundOwnership) { foreground = false }
+        clientActivity.idle()
         replyNotifications.refreshPermission()
         nativeConversationNotifications.refreshActive()
     }
@@ -3354,6 +3355,12 @@ class RemoteRuntime(
         controller.value?.updateDebouncePolicy(policy)
         assistantControllers.values.forEach { it.updateDebouncePolicy(policy) }
     }
+
+    internal fun monitorDefaultNetwork() = RemoteNetworkContinuity(
+        scope, delayFn, { channel?.takeIf { agentConnection.value.phase == AgentConnectionPhase.CONNECTED && !hasPendingNetworkLoss() } },
+        { controller.value }, ::onNetworkLost, ::onNetworkAvailable,
+    ).monitor(context)
+
     fun onNetworkAvailable(routeChanged: Boolean = false) {
         pushDirectoryNetwork.update { it.copy(online = true) }
         networkConnected = true
@@ -3362,7 +3369,8 @@ class RemoteRuntime(
         val activeKey = workspaceContext.value.activeWorkspace ?: return
         val phase = agentConnection.value.phase
         if (phase == AgentConnectionPhase.AUTH_REVOKED || phase == AgentConnectionPhase.DISCONNECTED) return
-        if (needsReconnectOnNetworkEvent(phase)) {
+        if (agentConnection.value.shouldRecoverAfterNetworkChange(hasPendingNetworkLoss(), hotRepository?.isOnline == true,
+                startupRecoveryJob?.isActive == true || activeOperationJob?.isActive == true)) {
             reconnectAfterNetworkEvent(generation, networkReconnectReason(routeChanged))
         } else {
             refreshBackgroundWork()
@@ -3372,18 +3380,6 @@ class RemoteRuntime(
         }
     }
 
-    private fun needsReconnectOnNetworkEvent(phase: AgentConnectionPhase): Boolean = when (phase) {
-        // 冷启动的建链和宽限期重试由原任务继续处理。
-        AgentConnectionPhase.CONNECTING -> startupRecoveryJob?.isActive != true &&
-            activeOperationJob?.isActive != true && isDataChannelOffline()
-        AgentConnectionPhase.CONNECTED -> isDataChannelOffline()
-        AgentConnectionPhase.OFFLINE -> true
-        AgentConnectionPhase.RECONNECTING -> hasPendingNetworkLoss() || !agentConnection.value.reconnectingInPlace
-        AgentConnectionPhase.AUTH_REVOKED, AgentConnectionPhase.DISCONNECTED -> false
-    }
-
-    private fun isDataChannelOffline() = hasPendingNetworkLoss() || hotRepository?.isOnline != true
-
     fun onNetworkLost() {
         pushDirectoryNetwork.update { PushDirectoryNetwork(online = false, generation = it.generation + 1) }
         disconnectWorkbenchForNetworkLoss(CloseReason.NETWORK_LOST)
@@ -3391,6 +3387,7 @@ class RemoteRuntime(
 
     private fun disconnectWorkbenchForNetworkLoss(reason: CloseReason) {
         connectionTrace.closeRequested(channel, reason)
+        controller.value?.setRemoteConversationOnline(false, recoveryWindow(reason.name, foreground))
         networkConnected = false
         val lossEpoch = networkLossEpoch.incrementAndGet()
         clearChannelTransport()
@@ -3429,7 +3426,7 @@ class RemoteRuntime(
         }
         if (switchGeneration.get() != ticket) return NetworkLossResult.Handled()
         updateLayerStates(agentTransform = {
-            it.copy(phase = AgentConnectionPhase.RECONNECTING, offlineConfirmed = false, reconnectingInPlace = false, errorCode = null)
+            it.copy(phase = AgentConnectionPhase.RECONNECTING, offlineConfirmed = true, reconnectingInPlace = false, errorCode = null)
         })
         return NetworkLossResult.Handled(currentWorkspace(agentConnection.value.account ?: accountRuntime.account.value))
     }
