@@ -14,7 +14,6 @@ internal const val MAX_HANDLED_EVENT_IDS = 2048
 
 /** 创建命令作为普通消息发送，回执由原会话保留。 */
 internal const val NEW_CONVERSATION_COMMAND = "/new"
-internal const val NEW_CONVERSATION_NOTICE = "已创建新对话"
 internal const val NEW_CONVERSATION_TIMEOUT_MILLIS = 60_000L
 internal const val COMMAND_RESULT_GRACE_MILLIS = 5_000L
 internal const val MAX_SETTLED_CREATIONS = 8

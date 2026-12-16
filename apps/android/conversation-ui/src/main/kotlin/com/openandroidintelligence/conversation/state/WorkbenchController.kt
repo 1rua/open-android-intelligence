@@ -2591,13 +2591,14 @@ class WorkbenchController(
         }
     }
 
-    /** The navigation row a thread shows when a `/new` sent from it succeeded. */
+    /** 既有新对话回执与通知共用同一句话。 */
+    private val newConversationNotice = "已创建新对话"
     private fun creationReceiptRow(threadId: String): TimelineEntry? {
         val receipt = creationReceipts[threadId] ?: return null
         return TimelineEntry(
             key = "system_new_created_${receipt.threadId}",
             sender = "system",
-            text = NEW_CONVERSATION_NOTICE,
+            text = newConversationNotice,
             isUser = false,
             timestamp = receipt.createdAt,
             pendingAcceptance = false,
@@ -3017,7 +3018,7 @@ class WorkbenchController(
                 pendingCreation = null
                 disarmCreationWatchdog()
                 if (activeThreadId != waiting.sourceThreadId) {
-                    update { it.copy(creatingThread = false, creationSourceThreadId = null, notice = NEW_CONVERSATION_NOTICE) }
+                    update { it.copy(creatingThread = false, creationSourceThreadId = null, notice = newConversationNotice) }
                     refreshThreads()
                     return
                 }
@@ -3075,7 +3076,7 @@ class WorkbenchController(
             it.copy(
                 creatingThread = false,
                 creationSourceThreadId = null,
-                notice = NEW_CONVERSATION_NOTICE,
+                notice = newConversationNotice,
             )
         }
     }
@@ -5878,7 +5879,7 @@ class WorkbenchController(
             }
         } else {
             event.conversationId?.let { rememberCreationReceipt(source, it.value) }
-            update { it.copy(notice = NEW_CONVERSATION_NOTICE) }
+            update { it.copy(notice = newConversationNotice) }
             refreshThreads()
         }
     }
@@ -7139,7 +7140,7 @@ class WorkbenchController(
             recentLiveTurnFileChangeGenerationIds = recentLiveDiffs,
             isOnline = allowSending && remoteConversationOnline,
             sendSupported = remoteSendSupported,
-            localSendRecoveryActive = localSendRecoveryActive(),
+            localSendRecoveryActive = !remoteConversationOnline && localSendRecovery.isActive,
             recoveryFailures = localSendRecovery.failures(scopeFactory(), transformed.activeThreadId),
             pendingFolderAssignments = nextPendingFolders,
             hasRecoverableSubmissions = recoverable,
@@ -7155,8 +7156,6 @@ class WorkbenchController(
         )
         return next.withApprovalSupport(supportsApprovalCards)
     }
-
-    private fun localSendRecoveryActive(): Boolean = !remoteConversationOnline && localSendRecovery.isActive
 
     private fun WorkbenchUiState.withHistoryWindowPublication(): WorkbenchUiState = copy(
         timelineDataSource = publishedTimelineSource(),
