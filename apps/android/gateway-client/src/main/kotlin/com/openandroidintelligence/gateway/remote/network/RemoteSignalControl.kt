@@ -1,6 +1,5 @@
 package com.openandroidintelligence.gateway.remote.network
 
-import android.os.SystemClock
 import android.util.Log
 import com.openandroidintelligence.gateway.remote.auth.safeRoleErrorCode
 import com.openandroidintelligence.gateway.remote.identity.RemoteRole
@@ -21,7 +20,6 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 internal val transportPreference = listOf("lan", "p2p", "turn", "relay")
@@ -77,29 +75,6 @@ internal fun readSignalCapabilities(payload: JsonValue.JObject, offered: Set<Str
         throw RemoteRpcException("UNSUPPORTED_VERSION")
     }
     return negotiated
-}
-
-internal suspend fun runSignalHeartbeat(
-    interval: Long,
-    lastReceived: () -> Long,
-    isOpen: () -> Boolean,
-    fail: (String) -> Unit,
-    observe: (Boolean) -> Unit,
-    ping: () -> Unit,
-) = runSignalOperation(onFailure = { failure ->
-    logRtcFailure("CONTROL_HEARTBEAT_FAILED", failure)
-    fail((failure as? RemoteRpcException)?.code ?: "TRANSPORT_CLOSED")
-}) {
-    while (currentCoroutineContext().isActive && isOpen()) {
-        delay(interval)
-        val timedOut = SystemClock.elapsedRealtime() - lastReceived() >= maxOf(15_000L, interval * 3)
-        observe(timedOut)
-        if (timedOut) {
-            fail("HEARTBEAT_TIMEOUT")
-            break
-        }
-        ping()
-    }
 }
 
 internal suspend inline fun runSignalOperation(onFailure: (Exception) -> Unit, operation: () -> Unit) {

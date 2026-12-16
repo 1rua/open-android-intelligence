@@ -1,7 +1,6 @@
 package com.openandroidintelligence.gateway.remote.network
 
 import android.content.Context
-import android.os.SystemClock
 import android.util.Log
 import com.openandroidintelligence.gateway.remote.auth.safeRoleErrorCode
 import com.openandroidintelligence.gateway.remote.crypto.*
@@ -64,7 +63,8 @@ internal class RemoteSignalService(
     private val cleanupDone = CompletableDeferred<Unit>()
     @Volatile private var limits = RemoteFrameLimits()
     @Volatile private var negotiated = emptySet<String>()
-    @Volatile private var lastReceived = SystemClock.elapsedRealtime()
+    private val heartbeat = RemoteSignalHeartbeat(trace, { socket?.lastArrivalMs ?: 0L }, { connected },
+        { sendControl("ping", obj("nonce" to it)) }, onHeartbeat, ::fail)
     private var heartbeatObserved = false
     private val offered = transportPreference.map { "transport.$it" }.toSet() + "transport.relay.attach"
 
@@ -126,8 +126,8 @@ internal class RemoteSignalService(
         }
     }
     private suspend fun handleControlFrame(frame: RemoteControlFrame) {
-        lastReceived = SystemClock.elapsedRealtime()
         requireCurrent()
+        heartbeat.frameProcessed()
         dispatchControlFrame(frame, identityScope.role, ::handle) { id, reason -> tunnels[id]?.fail(reason) }
     }
     private suspend fun handle(frame: RemoteControlFrame) {
@@ -138,7 +138,10 @@ internal class RemoteSignalService(
             "connect.incoming" -> handleConnectIncoming(payload)
             "connect.rejected", "error" -> handleConnectionError(frame)
             "ping" -> { sendControl("pong", payload); observeHeartbeat(true) }
-            "pong" -> observeHeartbeat(false)
+            "pong" -> {
+                heartbeat.pong(payload.requiredText("nonce"))
+                observeHeartbeat(false)
+            }
             else -> handleTunnelControl(frame)
         }
     }
@@ -149,14 +152,7 @@ internal class RemoteSignalService(
         socket?.limits = limits; ready.complete(Unit)
         val heartbeatInterval = payload.longValue("heartbeatIntervalMs")
         trace.ready(heartbeatInterval, negotiated)
-        worker.launch {
-            runSignalHeartbeat(heartbeatInterval, { lastReceived }, { !closed }, ::fail, { timeout ->
-                trace.heartbeat(heartbeatInterval, socket?.lastArrivalMs ?: lastReceived, lastReceived, timeout)
-            }) {
-                sendControl("ping", obj("nonce" to UUID.randomUUID().toString()))
-                onHeartbeat()
-            }
-        }
+        worker.launch(start = CoroutineStart.UNDISPATCHED) { heartbeat.run(heartbeatInterval) }
     }
     private fun handleConnectAccepted(payload: JsonValue.JObject) {
         if (identityScope.role != RemoteRole.CLIENT || !ready.isCompleted) throw RemoteRpcException("INVALID_MESSAGE")

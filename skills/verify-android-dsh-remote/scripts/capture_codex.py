@@ -51,7 +51,7 @@ CLOSE_CODES = frozenset("""
 ROUTES = frozenset("LAN P2P TURN RELAY UNKNOWN".split())
 ANDROID_REASONS = CLOSE_CODES | ROUTES | frozenset("""
     AVAILABLE LOST CAPABILITIES_CHANGED LINK_PROPERTIES_CHANGED APP_FOREGROUND APP_BACKGROUND
-    FOREGROUND_SERVICE_RESTARTED FOREGROUND_SERVICE_STOPPED HELLO_ACK TIMER PING PONG NOISE
+    FOREGROUND_SERVICE_RESTARTED FOREGROUND_SERVICE_STOPPED HELLO_ACK PROBE_GRACE TIMER PING PONG NOISE
     DNS CONNECT TIMEOUT TLS PROTOCOL EOF SOCKET IO SOCKET_TERMINAL SOCKET_REFUSED FRAME_TOO_LARGE UNEXPECTED_BINARY
     QUEUE_CLOSED QUEUE_FULL CONSUMER_DELAY ICE_FAILED ICE_CLOSED PEER_CLOSE NEW CHECKING CONNECTED COMPLETED
     FAILED DISCONNECTED CLOSED NATIVE_CALLBACK INCOMING SUBSCRIBER CHUNKED_FRAME CARRIER_SEND REPOSITORY_SEND
@@ -69,7 +69,7 @@ RESULTS = frozenset("""
 NUMBERS = """
     repositorySend repositoryConsume carrierSend transferClose repositoryCallback
     generation controlEpoch networkSequence sequence elapsedMs monotonicMs attempt intervalMs lateMs sinceArrivalMs
-    sinceProcessedMs tunnels closeCode httpStatus capacity waitMs subscriber depth queuedBytes peakBytes peakDepth
+    sinceProcessedMs tunnels closeCode httpStatus capacity graceMs waitMs subscriber depth queuedBytes peakBytes peakDepth
     maxWaitMs pending sent subscribers operation durationMs devices online sentBytes receivedBytes
 """.split()
 ANDROID_CATEGORIES = {
