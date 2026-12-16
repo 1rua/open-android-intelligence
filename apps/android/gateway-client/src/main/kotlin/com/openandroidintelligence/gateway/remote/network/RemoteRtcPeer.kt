@@ -50,6 +50,7 @@ internal class RemoteRtcPeer(
     private var ownedPort: NativeDataChannelPort? = null
     private var transport: RtcDataChannelTransport? = null
     private val nativeReady = java.util.concurrent.CountDownLatch(1)
+    private val diagnostics = RemoteRtcDiagnostics(generation)
     private val boundary = RemoteRtcCallbackBoundary(
         cleanup = ::cleanupNative, onClosing = ::onClosing, executor = channelTasks,
     )
@@ -101,6 +102,7 @@ internal class RemoteRtcPeer(
     private fun nativeObserver(): PeerConnection.Observer = object : PeerConnection.Observer {
         override fun onSignalingChange(state: PeerConnection.SignalingState) = Unit
         override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
+            diagnostics.observeIce(state)
             when (state) {
                 PeerConnection.IceConnectionState.FAILED, PeerConnection.IceConnectionState.CLOSED -> close()
                 PeerConnection.IceConnectionState.CONNECTED, PeerConnection.IceConnectionState.COMPLETED ->
@@ -111,6 +113,7 @@ internal class RemoteRtcPeer(
         override fun onSelectedCandidatePairChanged(event: CandidatePairChangeEvent) {
             prefetchRoute?.invalidate()
             transportObserver.requestRefresh()
+            diagnostics.observeSelectedPairChange()
         }
         override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
         override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) = Unit
@@ -161,7 +164,9 @@ internal class RemoteRtcPeer(
             ?: super.sendPrefetchCiphertext(carrier, bytes)
 
     private suspend fun readSelectedTransport(): String =
-        prefetchRoute?.measure(::readStats) ?: readSelectedIceTransport(readStats())
+        (prefetchRoute?.measure(::readStats) ?: readSelectedIceTransport(readStats())).also {
+            if (!boundary.isClosed) diagnostics.observeRoute(it)
+        }
 
     private suspend fun readStats(): RTCStatsReport = suspendCancellableCoroutine { continuation ->
         boundary.native(closeOnFailure = false) {
@@ -283,6 +288,7 @@ internal class RemoteRtcPeer(
     }
 
     private fun onClosing() {
+        diagnostics.onClosing()
         prefetchRoute?.close()
         transportObserver.close()
         opened.completeExceptionally(RemoteRpcException("RTC_CLOSED"))

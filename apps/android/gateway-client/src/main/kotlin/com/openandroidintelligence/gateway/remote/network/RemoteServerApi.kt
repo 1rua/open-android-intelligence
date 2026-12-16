@@ -134,9 +134,9 @@ class RemoteServerApi(origin: String, internal val http: OkHttpClient = defaultH
         if (callerCheckRequired.get()) request("GET", "/api/v1/me", accessToken).objectValue()
         return devices
     }
-    suspend fun presence(accessToken: String, deviceId: String): Boolean {
+    suspend fun presence(accessToken: String, deviceId: String): Boolean = RemotePresenceTrace.check {
         val value = request("GET", "/api/v1/devices/${encode(deviceId)}/presence", accessToken).objectValue()
-        return value.booleanValue("online")
+        value.booleanValue("online")
     }
     suspend fun peer(accessToken: String, deviceId: String): RemoteAuthorizedPeer {
         val value = request("GET", "/api/v1/devices/${encode(deviceId)}", accessToken).objectValue()

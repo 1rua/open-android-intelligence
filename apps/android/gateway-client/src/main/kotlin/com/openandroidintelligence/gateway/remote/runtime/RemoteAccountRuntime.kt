@@ -654,20 +654,20 @@ class RemoteAccountRuntime(
         fun isCurrent() = mutableAccount.value == active && mutableClientControlGeneration.value == generation &&
             (source == null || client === source && source.connected)
         if (!isCurrent()) return
-        try {
-            // 排队而不是在锁占用时丢弃；新控制连接的成功刷新不能被旧请求吞掉。
-            presenceRefresh.withLock {
-                if (isCurrent()) listHostsLocked(active, ::isCurrent)
+        runCatching {
+            RemotePresenceTrace.refresh(source, client) {
+                presenceRefresh.withLock { if (isCurrent()) listHostsLocked(active, ::isCurrent) else null }
             }
+        }.onFailure { failure ->
+            if (failure !is Exception || failure is CancellationException) throw failure
+            publishPresenceFailure(failure, ::isCurrent)
         }
-        catch (cancelled: CancellationException) { throw cancelled }
-        catch (failure: Exception) {
-            android.util.Log.w("RemoteAccountRuntime", "PRESENCE_REFRESH_FAILED:${safeRoleErrorCode((failure as? RemoteRpcException)?.code.orEmpty(), "CONNECTION_FAILED")}")
-            synchronized(selectionLock) {
-                if (isCurrent()) {
-                    mutableHosts.value = mutableHosts.value.map { it.copy(online = false) }
-                }
-            }
+    }
+    private fun publishPresenceFailure(failure: Exception, isCurrent: () -> Boolean) {
+        val code = safeRoleErrorCode((failure as? RemoteRpcException)?.code.orEmpty(), "CONNECTION_FAILED")
+        android.util.Log.w("RemoteAccountRuntime", "PRESENCE_REFRESH_FAILED:$code")
+        synchronized(selectionLock) {
+            if (isCurrent()) mutableHosts.value = mutableHosts.value.map { it.copy(online = false) }
         }
     }
     private fun shouldRefreshClientControl(active: RemoteActiveAccount) =

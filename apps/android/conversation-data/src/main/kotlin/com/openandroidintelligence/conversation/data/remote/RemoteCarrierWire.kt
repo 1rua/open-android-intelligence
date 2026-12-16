@@ -111,6 +111,7 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
     fun stream(open: (String) -> JsonValue.JObject, valueField: String = "frame",
         acceptsSessionId: String? = null): Flow<JsonValue> = channelFlow {
         val streamId = UUID.randomUUID().toString()
+        val diagnostics = RemoteStreamDiagnostics(rpc.scope.generation, this)
         val listener = launch(start = CoroutineStart.UNDISPATCHED) {
             rpc.events.collect { event ->
                 val data = event.data
@@ -120,13 +121,13 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
                 when (event.event) {
                     "$prefix.frame" -> {
                         val value = data.at(valueField) ?: data.at("transfer")?.let { descriptor ->
-                            try { readTransfer(descriptor) } finally {
+                            try { diagnostics.readTransfer { readTransfer(descriptor) } } finally {
                                 withContext(NonCancellable) { runCatching {
                                     rpc.invoke("$prefix.transfer.close", obj("transferId" to descriptor.requiredText("transferId")), timeoutMs = 5_000)
                                 } }
                             }
                         } ?: throw RemoteSessionException("REMOTE_INVALID_STREAM_FRAME")
-                        send(value)
+                        diagnostics.observeWait(RemoteStreamDiagnostics.WaitStage.CARRIER_SEND) { send(value) }
                     }
                     "$prefix.stream.closed" -> {
                         val reason = data.requiredText("reason")
@@ -150,6 +151,7 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
             awaitClose { listener.cancel() }
         } finally {
             listener.cancel()
+            diagnostics.close()
             withContext(NonCancellable) { runCatching {
                 rpc.invoke("$prefix.stream.close", obj("streamId" to streamId), timeoutMs = 5_000)
             } }

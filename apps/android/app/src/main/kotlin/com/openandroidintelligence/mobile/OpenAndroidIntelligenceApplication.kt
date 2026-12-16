@@ -177,14 +177,19 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
         devicePush = devicePush,
     )
 
+    private fun installGatewayDiagnostics() {
+        GatewayLog.protocolEvidenceEnabled = BuildConfig.DEBUG
+        // 原有调试出口和本地结构化日志独立，调试文本不进入查看与导出。
+        GatewayLog.elapsedTime = android.os.SystemClock::elapsedRealtime
+        GatewayLog.sink = { tag, message -> android.util.Log.d(tag, message) }
+        GatewayLog.rtcWarningSink = runtimeDiagnostics?.let { it::rtc }
+    }
+
     override fun onCreate() {
         super.onCreate()
         val process = installRuntimeLogs()
         if (process != RuntimeLogProcess.MAIN) return
-        GatewayLog.protocolEvidenceEnabled = BuildConfig.DEBUG
-        // 原有调试出口和本地结构化日志独立，调试文本不进入查看与导出。
-        GatewayLog.sink = { tag, message -> android.util.Log.d(tag, message) }
-        GatewayLog.rtcWarningSink = runtimeDiagnostics?.let { it::rtc }
+        installGatewayDiagnostics()
         trustMode = DeveloperTrustMode(SharedPreferencesTrustModePersistence.from(this))
         auditSink = PersistentAuditSink(File(filesDir, "platform-kernel/audit-events.log"))
         auditStore = AndroidAuditStore(sink = auditSink)

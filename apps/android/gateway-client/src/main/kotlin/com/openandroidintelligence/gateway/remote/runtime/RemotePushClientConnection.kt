@@ -124,6 +124,7 @@ internal class RemotePushClientConnection(
         context, this, api, RemotePushClientCredentialStore.scope(account), local,
         requireCurrent = { coroutineContext.ensureActive(); vault.requireCurrent(account) },
         authorizePeer = { _, _ -> throw RemoteRpcException("REMOTE_PUSH_UNEXPECTED_INCOMING") },
+        push = true,
         onAuthenticatedPeer = authenticated::set,
         onPeerClosed = { _, _ -> authenticated.set(null) },
         iceServers = { id -> api.iceServers(local.tokens.accessToken, id) },

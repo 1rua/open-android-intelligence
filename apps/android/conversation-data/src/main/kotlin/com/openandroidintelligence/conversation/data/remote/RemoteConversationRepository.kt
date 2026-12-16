@@ -12,8 +12,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -96,10 +94,9 @@ class RemoteConversationRepository(
         }
     }
 
-    private data class DispatchedEvent(val event: VerifiedConversationEvent, val ack: CompletableDeferred<Unit>)
-    private val eventSubscribers = CopyOnWriteArrayList<Channel<DispatchedEvent>>()
     // 统一计数：包含会话发布临界区及已派发待订阅方处理完毕的在途事件，避免跨调度器短暂全零穿透。
     private val inFlightEventBarriers = MutableStateFlow(0)
+    private val eventSubscribers = RemoteConversationEventSubscribers(scope, connectionScope.generation, inFlightEventBarriers)
     private val sharedStreamHealth = MutableStateFlow(StreamHealth.IDLE)
     private val streamFailures = ConcurrentHashMap<String, ConversationStreamFailure>()
     private val sharedEventFailures = ConcurrentHashMap<String, ConversationStreamFailure>()
@@ -527,7 +524,9 @@ class RemoteConversationRepository(
         val terminal = synchronized(target) { target.terminal(generation) } ?: return
         current()
         val event = terminal.toRemoteTurnEvent(id) ?: return
-        if (publishedTurnTerminals.add(id to terminal.generationId)) onEvent(workspace.endpoint.key, event)
+        if (publishedTurnTerminals.add(id to terminal.generationId)) {
+            eventSubscribers.observeOnEvent { onEvent(workspace.endpoint.key, event) }
+        }
     }
 
     private fun projectFollowFrame(
@@ -590,41 +589,13 @@ class RemoteConversationRepository(
                     event.message.id, clientId.value, ConversationId(id)))
             }
         }
-        onEvent(workspace.endpoint.key, event)
+        eventSubscribers.observeOnEvent { onEvent(workspace.endpoint.key, event) }
         current()
-        for (channel in eventSubscribers.toList()) {
-            val ack = CompletableDeferred<Unit>()
-            inFlightEventBarriers.update { it + 1 }
-            ack.invokeOnCompletion { inFlightEventBarriers.update { count -> (count - 1).coerceAtLeast(0) } }
-            try {
-                channel.send(DispatchedEvent(event, ack))
-            } catch (_: ClosedSendChannelException) {
-                ack.complete(Unit)
-            } catch (cancelled: CancellationException) {
-                ack.complete(Unit)
-                currentCoroutineContext().ensureActive()
-            }
-        }
+        eventSubscribers.publish(event)
     }
-    override fun observeEvents(scope: ConversationScope): Flow<VerifiedConversationEvent> = flow {
-        val channel = Channel<DispatchedEvent>(
-            capacity = Channel.RENDEZVOUS,
-            onUndeliveredElement = { it.ack.complete(Unit) },
-        )
-        eventSubscribers.add(channel)
-        try {
-            for (item in channel) {
-                try {
-                    emit(item.event)
-                } finally {
-                    item.ack.complete(Unit)
-                }
-            }
-        } finally {
-            eventSubscribers.remove(channel)
-            channel.cancel()
-        }
-    }
+
+    override fun observeEvents(scope: ConversationScope): Flow<VerifiedConversationEvent> = eventSubscribers.observe()
+
     override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance =
         submitMessage(activeConversationId() ?: throw RemoteSessionException("CONVERSATION_REQUIRED"), message)
     override suspend fun submitMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance {
@@ -986,8 +957,7 @@ class RemoteConversationRepository(
         generation.close()
         activeStreamFailure.value = null
         surfaces.forEach(Surface::close)
-        eventSubscribers.toList().forEach { it.cancel() }
-        eventSubscribers.clear()
+        eventSubscribers.close()
         lifetime.cancelAndJoin()
         streamFailures.clear()
         sharedEventFailures.clear()

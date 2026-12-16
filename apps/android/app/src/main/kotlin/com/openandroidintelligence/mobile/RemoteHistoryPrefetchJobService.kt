@@ -18,6 +18,9 @@ import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityLockedExcep
 import com.openandroidintelligence.gateway.remote.network.RemotePrefetchNetwork
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.conversation.data.remote.RemoteSessionException
+import com.openandroidintelligence.mobile.diagnostics.AndroidConnectionTrace
+import com.openandroidintelligence.mobile.diagnostics.AndroidConnectionTrace.HistoryPrefetch
+import com.openandroidintelligence.mobile.diagnostics.AndroidConnectionTrace.PrefetchEnd
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -32,7 +35,13 @@ import kotlinx.coroutines.withContext
 /** 回调只登记执行实例，数据库和网络操作交由后台协程。 */
 class RemoteHistoryPrefetchJobService : JobService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private data class Run(val params: JobParameters, val network: Network, val version: String, val job: Job) {
+    private data class Run(
+        val params: JobParameters,
+        val network: Network,
+        val version: String,
+        val job: Job,
+        val trace: HistoryPrefetch,
+    ) {
         fun matches(other: JobParameters) = params.jobId == other.jobId &&
             version == other.extras.getString(RemoteHistoryPrefetchSelection.VERSION)
     }
@@ -44,24 +53,37 @@ class RemoteHistoryPrefetchJobService : JobService() {
         val network = params.network ?: return false
         val conditions = PrefetchJobConditions(this, network)
         if (!conditions.isAvailable()) return false
-        active?.job?.cancel()
+        active?.let {
+            it.trace.finish(PrefetchEnd.REPLACED)
+            it.job.cancel()
+        }
+        val trace = AndroidConnectionTrace.startHistoryPrefetch()
         val task = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                runBatch(app, version, conditions)
+                runBatch(app, version, conditions, trace)
             } finally {
+                trace.finish(PrefetchEnd.WORKER_EXITED)
                 finishCurrent(params, coroutineContext[Job])
             }
         }
-        active = Run(params, network, version, task)
+        active = Run(params, network, version, task, trace)
         task.start()
         return true
     }
 
-    private suspend fun runBatch(app: OpenAndroidIntelligenceApplication, version: String, conditions: PrefetchJobConditions) {
+    private suspend fun runBatch(
+        app: OpenAndroidIntelligenceApplication,
+        version: String,
+        conditions: PrefetchJobConditions,
+        trace: HistoryPrefetch,
+    ) {
         try {
             withContext(Dispatchers.IO) {
                 val worker = requireNotNull(coroutineContext[Job])
-                conditions.watch(onLost = { worker.cancel() }) {
+                conditions.watch(onLost = {
+                    trace.finish(PrefetchEnd.CONDITIONS_LOST)
+                    worker.cancel()
+                }) {
                     app.backgroundRemoteRuntime.runHistoryPrefetch(version, conditions.wifi, conditions::isAvailable)
                 }
             }
@@ -95,16 +117,21 @@ class RemoteHistoryPrefetchJobService : JobService() {
     override fun onStopJob(params: JobParameters): Boolean {
         val run = active?.takeIf { it.matches(params) } ?: return false
         active = null
+        run.trace.finish(PrefetchEnd.SYSTEM_STOP)
         run.job.cancel()
         return false
     }
 
     override fun onNetworkChanged(params: JobParameters) {
         val run = active?.takeIf { it.matches(params) } ?: return
-        if (params.network != run.network) run.job.cancel()
+        if (params.network != run.network) {
+            run.trace.finish(PrefetchEnd.NETWORK_CHANGED)
+            run.job.cancel()
+        }
     }
 
     override fun onDestroy() {
+        active?.trace?.finish(PrefetchEnd.SERVICE_DESTROYED)
         active = null
         scope.cancel()
         super.onDestroy()

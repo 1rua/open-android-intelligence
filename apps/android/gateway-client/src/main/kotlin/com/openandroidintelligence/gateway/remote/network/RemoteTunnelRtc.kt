@@ -11,6 +11,8 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.IOException
 import java.util.logging.Level
 import java.util.logging.Logger
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -225,4 +227,18 @@ internal fun logRtcFailure(event: String, failure: Throwable) {
     val kind = if (failure is RemoteRpcException) safeRoleErrorCode(failure.code, "REMOTE_RPC_FAILED")
         else failure.javaClass.simpleName
     rtcLogger.log(Level.WARNING, "{0}: {1}", arrayOf(event, kind))
+}
+
+internal fun CoroutineScope.cleanupRtcAsync(closingPeer: RemoteRtcPeerSession?, cancellingInit: Job?) {
+    if (closingPeer == null && cancellingInit == null) return
+    val dispatched = isActive && runCatching {
+        launch(NonCancellable) {
+            cancellingInit?.cancel()
+            runCatching { closingPeer?.close() }
+        }
+    }.isSuccess
+    if (!dispatched) {
+        cancellingInit?.cancel()
+        runCatching { closingPeer?.close() }
+    }
 }

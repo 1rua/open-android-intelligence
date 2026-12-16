@@ -1,56 +1,128 @@
 package com.openandroidintelligence.gateway.remote.network
 
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
-import com.openandroidintelligence.gateway.remote.protocol.RemoteControlFrame
+import android.os.SystemClock
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.protocol.RemoteControlCodec
+import com.openandroidintelligence.gateway.remote.protocol.RemoteControlFrame
 import com.openandroidintelligence.gateway.remote.protocol.RemoteFrameLimits
+import com.openandroidintelligence.gateway.remote.protocol.RemoteProtocolException
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.runtime.obj
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
+import java.io.EOFException
+import java.io.IOException
+import java.net.ConnectException
+import java.net.ProtocolException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.channels.Channel
 import okhttp3.*
 import okio.ByteString
 
-/** WebSocket 回调只投递复制后的帧；解析和状态变更由单个协程顺序消费。 */
+/** WebSocket 回调校验线格式后入队，业务状态由单个协程顺序处理。 */
 internal class RemoteSocket(
     http: OkHttpClient,
     url: String,
     private val relayData: Boolean = false,
+    private val controlEpoch: Long = 0L,
+    private val generation: Long = 0L,
     private val onFailure: (String) -> Unit,
 ) {
-    val frames = Channel<RemoteControlFrame>(128)
+    val frames = RemoteSocketFrames(::recordReceiveDelay)
     private val opened = CompletableDeferred<Unit>()
     private val terminal = AtomicReference<String?>(null)
+    private val terminalSendLogged = AtomicBoolean()
+    private val lastReceiveDelayLoggedMs = AtomicLong(Long.MIN_VALUE)
+    @Volatile private var latestArrivalMs = 0L
+    val lastArrivalMs: Long get() = latestArrivalMs
     @Volatile var limits = RemoteFrameLimits()
     private val socket = http.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) { if (terminal.get() != null) webSocket.cancel() else opened.complete(Unit) }
         override fun onMessage(webSocket: WebSocket, text: String) {
-            try {
-                val bytes = text.encodeToByteArray()
-                val frame = if (relayData) RemoteControlCodec.decodeRelayData(bytes, limits) else RemoteControlCodec.decode(bytes, limits)
-                if (terminal.get() == null && !frames.trySend(frame).isSuccess) fail("TRANSPORT_CLOSED", webSocket::cancel)
-            } catch (_: Exception) { fail("INVALID_MESSAGE", webSocket::cancel) }
+            receiveText(webSocket, text)
         }
-        override fun onMessage(webSocket: WebSocket, bytes: ByteString) { fail("INVALID_MESSAGE", webSocket::cancel) }
-        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { fail("TRANSPORT_CLOSED", webSocket::cancel) }
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            latestArrivalMs = SystemClock.elapsedRealtime()
+            failInvalid(webSocket, "UNEXPECTED_BINARY")
+        }
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            fail("TRANSPORT_CLOSED", webSocket::cancel) {
+                val fields = response?.let { mapOf("httpStatus" to it.code) }.orEmpty()
+                connectionEvent("WS_FAILURE", webSocketFailureKind(t), "failed", fields)
+            }
+        }
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
             // 先公布服务端的原因。确认关闭后并发心跳可能立即发送失败，必须沿用同一终态。
-            fail(remoteSocketCloseCode(code, reason)) { webSocket.close(code, null) }
+            onPeerClose(code, reason) { webSocket.close(code, null) }
         }
-        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { fail(remoteSocketCloseCode(code, reason), webSocket::cancel) }
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            onPeerClose(code, reason, webSocket::cancel)
+        }
     })
     suspend fun awaitOpen() = opened.await()
+
     fun send(frame: RemoteControlFrame) {
-        terminal.get()?.let { throw RemoteRpcException(it) }
+        terminal.get()?.let { code ->
+            if (terminalSendLogged.compareAndSet(false, true)) {
+                connectionEvent("WS_SEND_REJECTED", "SOCKET_TERMINAL", "rejected")
+            }
+            throw RemoteRpcException(code)
+        }
         val bytes = if (relayData) RemoteControlCodec.encodeRelayData(frame, limits) else RemoteControlCodec.encode(frame, limits)
         if (!socket.send(bytes.toString(Charsets.UTF_8))) {
-            fail("TRANSPORT_CLOSED", socket::cancel)
+            fail("TRANSPORT_CLOSED", socket::cancel) {
+                connectionEvent("WS_SEND_REJECTED", "SOCKET_REFUSED", "rejected")
+            }
             throw RemoteRpcException(requireNotNull(terminal.get()))
         }
     }
+
+    private fun receiveText(webSocket: WebSocket, text: String) {
+        val arrivalMs = SystemClock.elapsedRealtime()
+        latestArrivalMs = arrivalMs
+        val frame = try {
+            val bytes = text.encodeToByteArray()
+            if (relayData) RemoteControlCodec.decodeRelayData(bytes, limits) else RemoteControlCodec.decode(bytes, limits)
+        } catch (failure: RemoteProtocolException) {
+            val reason = if (failure.code == "FRAME_TOO_LARGE") "FRAME_TOO_LARGE" else "INVALID_MESSAGE"
+            failInvalid(webSocket, reason)
+            return
+        }
+        if (terminal.get() != null) return
+        val offered = frames.trySend(frame, arrivalMs)
+        if (!offered.isSuccess) {
+            val reason = if (offered.isClosed) "QUEUE_CLOSED" else "QUEUE_FULL"
+            fail("TRANSPORT_CLOSED", webSocket::cancel) {
+                connectionEvent("WS_RECEIVE_QUEUE", reason, "closed", mapOf("capacity" to RemoteSocketFrames.CAPACITY))
+            }
+        }
+    }
+
+    private fun failInvalid(webSocket: WebSocket, reason: String) {
+        fail("INVALID_MESSAGE", webSocket::cancel) {
+            connectionEvent("WS_FAILURE", reason, "failed")
+        }
+    }
+
+    private fun recordReceiveDelay(arrivalMs: Long) {
+        if (GatewayLog.sink == null) return
+        val now = SystemClock.elapsedRealtime()
+        val waitMs = now - arrivalMs
+        if (waitMs < RECEIVE_DELAY_THRESHOLD_MS) return
+        val previous = lastReceiveDelayLoggedMs.get()
+        if (previous != Long.MIN_VALUE && now - previous < RECEIVE_DELAY_LOG_INTERVAL_MS) return
+        if (lastReceiveDelayLoggedMs.compareAndSet(previous, now)) {
+            connectionEvent("WS_RECEIVE_QUEUE", "CONSUMER_DELAY", "observed", mapOf("waitMs" to waitMs))
+        }
+    }
+
     /** 主动关闭与网络回调争用同一个原子终态，并沿用先确定的原因。 */
     fun claimCloseReason(code: String): String {
         terminal.compareAndSet(null, code)
@@ -65,13 +137,46 @@ internal class RemoteSocket(
             socket.cancel()
         }
     }
-    private fun fail(code: String, closeTransport: () -> Unit) {
+    private fun onPeerClose(code: Int, reason: String, closeTransport: () -> Unit) {
+        val closeReason = remoteSocketCloseCode(code, reason)
+        fail(closeReason, closeTransport) {
+            connectionEvent("WS_CLOSED", closeReason, "closed", mapOf("closeCode" to code))
+        }
+    }
+
+    private fun connectionEvent(type: String, reason: String, result: String, fields: Map<String, Any?> = emptyMap()) {
+        val channel = if (relayData) "relay" else "control"
+        GatewayLog.connectionEvent(type, generation, reason, result = result,
+            fields = fields + mapOf("channel" to channel, "controlEpoch" to controlEpoch))
+    }
+
+    private fun fail(code: String, closeTransport: () -> Unit, record: () -> Unit = {}) {
         if (!terminal.compareAndSet(null, code)) return
+        // 在唤醒消费者之前记录，避免协程先传播关闭而造成因果顺序倒置。
+        record()
         val failure = RemoteRpcException(code)
         opened.completeExceptionally(failure)
         frames.close(failure)
         try { closeTransport() } finally { onFailure(code) }
     }
+
+    private companion object {
+        const val RECEIVE_DELAY_THRESHOLD_MS = 250L
+        const val RECEIVE_DELAY_LOG_INTERVAL_MS = 5_000L
+    }
+}
+
+/** 将网络异常归到固定类别，避免异常类型、消息和请求内容随日志输出。 */
+private fun webSocketFailureKind(failure: Throwable): String = when (failure) {
+    is UnknownHostException -> "DNS"
+    is ConnectException -> "CONNECT"
+    is SocketTimeoutException -> "TIMEOUT"
+    is SSLException -> "TLS"
+    is ProtocolException -> "PROTOCOL"
+    is EOFException -> "EOF"
+    is SocketException -> "SOCKET"
+    is IOException -> "IO"
+    else -> "OTHER"
 }
 
 /** 按独立 Relay 数据通道的线格式和大小限制编码。 */

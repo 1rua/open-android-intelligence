@@ -14,6 +14,36 @@ import com.openandroidintelligence.conversation.remote.SessionQuickControlSnapsh
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.network.RemoteHostDevice
+import com.openandroidintelligence.gateway.remote.rpc.RemoteTransportType
+
+data class RemoteWorkspaceState(
+    val account: RemoteActiveAccount? = null,
+    val hosts: List<RemoteHostDevice> = emptyList(),
+    val endpoints: List<RemoteWorkspace> = emptyList(),
+    val selected: EndpointKey? = null,
+    val busy: Boolean = false,
+    val errorCode: String? = null,
+    val models: RemoteModelCatalog? = null,
+    val modelBusy: Boolean = false,
+    val accountAvatarBase64: String? = null,
+    val backendFailures: Map<String, String> = emptyMap(),
+)
+
+internal fun RemoteTransportType.toDomainRoute(): RemoteTransportRoute = when (this) {
+    RemoteTransportType.LAN -> RemoteTransportRoute.LAN
+    RemoteTransportType.P2P -> RemoteTransportRoute.P2P
+    RemoteTransportType.TURN -> RemoteTransportRoute.TURN
+    RemoteTransportType.RELAY -> RemoteTransportRoute.RELAY
+}
+
+internal fun AgentConnectionState.finishInPlaceReconnect(): AgentConnectionState {
+    val recoveredPhase = if (reconnectingInPlace && phase == AgentConnectionPhase.RECONNECTING && activeAgent != null) {
+        AgentConnectionPhase.OFFLINE
+    } else {
+        phase
+    }
+    return copy(phase = recoveredPhase, reconnectingInPlace = false)
+}
 
 /**
  * 扁平 Agent 身份标识（Host + 后端），与工作区选择严格分层。

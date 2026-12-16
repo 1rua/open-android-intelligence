@@ -7,6 +7,7 @@ import com.openandroidintelligence.gateway.remote.identity.RemoteRole
 import com.openandroidintelligence.gateway.remote.protocol.RemoteBase64Url
 import com.openandroidintelligence.gateway.remote.protocol.RemoteControlFrame
 import com.openandroidintelligence.gateway.remote.runtime.RemoteHostControl
+import com.openandroidintelligence.gateway.remote.runtime.optionalText
 import com.openandroidintelligence.gateway.remote.runtime.obj
 import com.openandroidintelligence.gateway.remote.runtime.requiredText
 import com.openandroidintelligence.gateway.remote.runtime.value
@@ -83,6 +84,7 @@ internal suspend fun runSignalHeartbeat(
     lastReceived: () -> Long,
     isOpen: () -> Boolean,
     fail: (String) -> Unit,
+    observe: (Boolean) -> Unit,
     ping: () -> Unit,
 ) = runSignalOperation(onFailure = { failure ->
     logRtcFailure("CONTROL_HEARTBEAT_FAILED", failure)
@@ -90,7 +92,9 @@ internal suspend fun runSignalHeartbeat(
 }) {
     while (currentCoroutineContext().isActive && isOpen()) {
         delay(interval)
-        if (SystemClock.elapsedRealtime() - lastReceived() >= maxOf(15_000L, interval * 3)) {
+        val timedOut = SystemClock.elapsedRealtime() - lastReceived() >= maxOf(15_000L, interval * 3)
+        observe(timedOut)
+        if (timedOut) {
             fail("HEARTBEAT_TIMEOUT")
             break
         }
@@ -128,5 +132,28 @@ internal fun validateRelayReady(frame: RemoteControlFrame, id: String, assignmen
     if (frame.type != "relay.ready" || frame.payload.requiredText("connectionId") != id ||
         assignment.fields.firstOrNull { it.first == "relayEpoch" }?.second?.let { frame.payload.value("epoch") != it } == true) {
         throw RemoteRpcException("RELAY_BINDING_MISMATCH")
+    }
+}
+
+internal fun JsonValue.JObject.preferredTransports(): List<String> =
+    (fields.firstOrNull { it.first == "preferredTransports" }?.second as? JsonValue.JArray)
+        ?.items?.mapNotNull { (it as? JsonValue.JString)?.value } ?: transportPreference
+
+internal suspend fun dispatchControlFrame(
+    frame: RemoteControlFrame,
+    role: RemoteRole,
+    handle: suspend (RemoteControlFrame) -> Unit,
+    closeTunnel: (String, String) -> Unit,
+) {
+    runCatching { handle(frame) }.onFailure { failure ->
+        if (failure !is Exception || failure is CancellationException) throw failure
+        val id = frame.payload.optionalText("connectionId")
+        if (role != RemoteRole.HOST || id == null) throw failure
+        // 已认证客户端的坏隧道不能终止其他客户端，迟到旧连接也只丢弃自身。
+        runCatching { closeTunnel(id, (failure as? RemoteRpcException)?.code ?: "INVALID_MESSAGE") }
+            .onFailure { error ->
+                if (error !is Exception || error is CancellationException) throw error
+                Log.e("RemoteSignalService", "CONNECTION_CLEANUP_FAILED")
+            }
     }
 }

@@ -211,6 +211,8 @@ class RtcDataChannelTransport(
             messageHandlers.clear()
             closeHandlers.toList().also { closeHandlers.clear() }
         }
+        GatewayLog.connectionEvent("RTC_CHANNEL_END", identity.generation, code, result = "CLOSED",
+            fields = mapOf("sentBytes" to sentBytes, "receivedBytes" to receivedBytes))
         sends.close()
         // native 清理不在载体锁内进行，注销 observer 后再关闭并释放 native channel。
         val notifications = callbacks.map { callback ->

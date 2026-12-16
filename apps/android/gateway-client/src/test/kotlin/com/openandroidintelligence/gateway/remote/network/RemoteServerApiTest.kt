@@ -1,5 +1,6 @@
 package com.openandroidintelligence.gateway.remote.network
 
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.identity.*
 import com.openandroidintelligence.gateway.remote.protocol.RemoteBase64Url
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
@@ -135,6 +136,31 @@ class RemoteServerApiTest {
             assertTrue(fixture.requests.all { it.second == "Bearer $token" })
         }
     }
+    @Test fun 在线探测日志区分明确离线和请求失败且不带设备或票据() = runBlocking {
+        val previous = GatewayLog.sink
+        val records = CopyOnWriteArrayList<String>()
+        GatewayLog.sink = { tag, message -> if (tag == "OaiConnection") records += message }
+        try {
+            Server().use { fixture ->
+                val api = RemoteServerApi(fixture.origin)
+                fixture.route("/api/v1/devices/private-host/presence") { obj("online" to false) }
+                assertFalse(api.presence("private-token", "private-host"))
+                fixture.route("/api/v1/devices/private-host/presence", 503) {
+                    obj("error" to obj("code" to "CONNECTION_FAILED", "message" to "private-body"))
+                }
+                val error = runCatching { api.presence("private-token", "private-host") }.exceptionOrNull()
+                assertEquals("INTERNAL_ERROR", (error as? RemoteRpcException)?.code)
+                val results = records.map { Json.parse(it).objectValue() }
+                    .filter { it.requiredText("type") == "PRESENCE_CHECK" }
+                    .map { it.requiredText("result") }
+                assertEquals(listOf("OFFLINE", "FAILED"), results)
+                assertFalse(records.any { "private-" in it })
+            }
+        } finally {
+            GatewayLog.sink = previous
+        }
+    }
+
     @Test fun presence拒绝账号票时目录返回可续期的错误() = runBlocking {
         Server().use { fixture ->
             fixture.route("/api/v1/devices") { obj("items" to listOf(obj("deviceId" to "host-0", "name" to "Host 0",
