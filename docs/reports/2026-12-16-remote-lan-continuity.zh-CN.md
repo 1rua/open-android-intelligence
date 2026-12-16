@@ -96,3 +96,5 @@ python3 skills/verify-android-dsh-remote/scripts/capture_codex.py --host-log "$H
 `tools/remote-interop/control-lease.test.mjs` 以支持恢复的本地信令端运行固定上游的 RemoteClientCore、AdaptiveTransport、ControlLease 与 Noise，模拟有序 RTC 端口。虚拟失联 1、3、5、30、299 秒，338/338 次双向加密 RPC 成功，各组仅一次 connect.request 和一次 Noise 握手。未协商、无票、无首次确认三组全部立即失效。29999 毫秒确认只剩 270001 毫秒，30000 毫秒的迟到确认无效。单调时钟或墙钟任一到达 300000 毫秒即失效。撤销、连接替换、要求重新发现网关均无额外宽限。丢弃已收 Codex 写入的应答，原请求超时，恢复后可查询，Host 仅收到一次写入。
 
 失联期间无法即时得知对端在公网的撤销操作，最坏剩余授权时间为距最近一次有效确认对应请求的发送时刻五分钟。实际部署能力、原生 RTC 和 Android 系统休眠仍需在同一真机记录中复核。
+
+Android 双端的 `RemoteControlLeaseInteropTest` 用本地 WebSocket、真实 Noise 和 RPC 加上可控有序 RTC 端口验证。两端断信令后沿用原 LAN 加密通道，恢复只发送续租请求，分别记录到 1 次建链和原握手的 2 帧。已送达但应答超时的写入标为 UNKNOWN，Host 只执行 1 次。模拟休眠至 299999 毫秒仍能读写，300000 毫秒的首次写入在到达 Host 前被拦截。无有效首次确认、设备撤销、连接被替换、要求重新发现网关及未知关闭码均不续接。此结果只适用于支持恢复的信令端。

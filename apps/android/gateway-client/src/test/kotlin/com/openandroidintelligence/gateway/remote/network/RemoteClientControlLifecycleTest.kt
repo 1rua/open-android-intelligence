@@ -638,11 +638,11 @@ class RemoteClientControlLifecycleTest {
                 pumpUntil(scheduler) { fixture.runtime.clientControlGeneration.value == 1L }
                 val active = requireNotNull(fixture.runtime.account.value)
                 val service = requireNotNull(privateField(fixture.runtime, "client")) as RemoteSignalService
-                val socket = requireNotNull(privateField(service, "socket")) as RemoteSocket
+                val control = requireNotNull(privateField(service, "control"))
+                val socket = privateField(requireNotNull(privateField(control, "current")), "socket") as RemoteSocket
                 val socketRecordedTerminal = CompletableDeferred<Unit>()
                 val releaseCallback = CountDownLatch(1)
                 socket.frames.invokeOnClose {
-                    // 卡在 Socket 原子记录之后、通知信号服务之前。
                     socketRecordedTerminal.complete(Unit)
                     check(releaseCallback.await(15, TimeUnit.SECONDS)) { "测试未释放关闭回调" }
                 }

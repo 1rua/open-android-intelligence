@@ -21,14 +21,17 @@ internal class RemotePresenceRefresh(
     private val lookup: suspend (RemoteActiveAccount, () -> Boolean) -> List<RemoteHostDevice>?,
 ) {
     private val requestLock = Mutex()
-    private val pending = mutableSetOf<RemoteSignalService>()
+    private data class Owner(val source: RemoteSignalService, val attempt: Long)
+    private val pending = mutableSetOf<Owner>()
 
     suspend fun list(active: RemoteActiveAccount): List<RemoteHostDevice> {
         while (true) {
             val devices = requestLock.withLock {
                 val source = control()
                 val epoch = generation()
-                lookup(active) { generation() == epoch && control() === source }
+                val attempt = source?.controlAttempt
+                // 用户显式读取走独立 HTTP，换代才丢弃旧响应。
+                lookup(active) { generation() == epoch && control() === source && source?.controlAttempt == attempt }
             }
             // 旧代际应答不发布也不返回，显式查询重新读取当前控制代际的目录。
             if (devices != null) return devices
@@ -36,18 +39,21 @@ internal class RemotePresenceRefresh(
     }
 
     fun request(active: RemoteActiveAccount, source: RemoteSignalService, explicit: Boolean = false) {
-        if (!source.connected || !synchronized(pending) { pending.add(source) }) return
+        val owner = Owner(source, source.controlAttempt)
+        if (!source.controlReady || !synchronized(pending) { pending.add(owner) }) return
         val epoch = generation()
-        scope.launch { refresh(active, source, epoch, explicit) }.invokeOnCompletion {
-            synchronized(pending) { pending.remove(source) }
+        scope.launch { refresh(active, owner, epoch, explicit) }.invokeOnCompletion {
+            synchronized(pending) { pending.remove(owner) }
         }
     }
 
-    private suspend fun refresh(active: RemoteActiveAccount, source: RemoteSignalService, epoch: Long, explicit: Boolean) {
-        fun isCurrent() = account() == active && generation() == epoch && control() === source && source.connected
+    private suspend fun refresh(active: RemoteActiveAccount, owner: Owner, epoch: Long, explicit: Boolean) {
+        val source = owner.source
+        fun isCurrent() = account() == active && generation() == epoch && control() === source &&
+            source.controlReady && source.controlAttempt == owner.attempt
         if (!isCurrent()) return
         runCatching {
-            RemotePresenceTrace.refresh(source.takeUnless { explicit }, source) {
+            RemotePresenceTrace.refresh(source.controlEpoch, owner.attempt, explicit) {
                 requestLock.withLock { if (isCurrent()) lookup(active, ::isCurrent) else null }
             }
         }.onFailure { failure ->

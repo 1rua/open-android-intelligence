@@ -33,11 +33,17 @@ internal class RemoteSocket(
     private val relayData: Boolean = false,
     private val controlEpoch: Long = 0L,
     private val generation: Long = 0L,
+    private val attempt: Long = 0L,
     private val onFailure: (String) -> Unit,
 ) {
     val frames = RemoteSocketFrames(::recordReceiveDelay)
     private val opened = CompletableDeferred<Unit>()
     private val terminal = AtomicReference<String?>(null)
+    @Volatile private var transient = false
+    fun canRecover(reason: String) = synchronized(terminal) {
+        if (terminal.get() == null) reason == "HEARTBEAT_TIMEOUT" || reason == "HELLO_TIMEOUT"
+        else transient && terminal.get() == reason
+    }
     private val terminalSendLogged = AtomicBoolean()
     private val lastReceiveDelayLoggedMs = AtomicLong(Long.MIN_VALUE)
     @Volatile private var latestArrivalMs = 0L
@@ -54,6 +60,7 @@ internal class RemoteSocket(
         }
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             fail("TRANSPORT_CLOSED", webSocket::cancel) {
+                transient = t is IOException && t !is SSLException && response?.code !in setOf(401, 403)
                 val fields = response?.let { mapOf("httpStatus" to it.code) }.orEmpty()
                 connectionEvent("WS_FAILURE", webSocketFailureKind(t), "failed", fields)
             }
@@ -140,13 +147,14 @@ internal class RemoteSocket(
     private fun onPeerClose(code: Int, reason: String, closeTransport: () -> Unit) {
         val closeReason = remoteSocketCloseCode(code, reason)
         fail(closeReason, closeTransport) {
+            transient = retryableControlClose(code, reason)
             connectionEvent("WS_CLOSED", closeReason, "closed", mapOf("closeCode" to code))
         }
     }
 
     private fun connectionEvent(type: String, reason: String, result: String, fields: Map<String, Any?> = emptyMap()) {
         val channel = if (relayData) "relay" else "control"
-        GatewayLog.connectionEvent(type, generation, reason, result = result,
+        GatewayLog.connectionEvent(type, generation, reason, attempt, result = result,
             fields = fields + mapOf("channel" to channel, "controlEpoch" to controlEpoch))
     }
 
@@ -197,4 +205,15 @@ internal fun remoteSocketCloseCode(code: Int, reason: String): String = when {
     code == 4009 && reason.trim() == "heartbeat timeout" || code == 4001 && reason.trim() == "CONNECTION_FAILED" -> "HEARTBEAT_TIMEOUT"
     code == 4001 -> com.openandroidintelligence.gateway.remote.auth.safeRoleErrorCode(reason.trim(), "TRANSPORT_CLOSED")
     else -> "TRANSPORT_CLOSED"
+}
+
+/** 限于固定上游明确允许恢复的关闭原因，网关重定向不继承凭据。 */
+internal fun retryableControlClose(code: Int, reason: String): Boolean {
+    if (code == 1013 && reason.trim() == "rediscover gateway") return false
+    if (code in setOf(1000, 1001, 1006, 1011, 1012, 1013)) return true
+    return when (code) {
+        4001 -> reason.trim() in setOf("server shutdown", "CONNECTION_FAILED")
+        4009 -> reason.trim() in setOf("server shutdown", "heartbeat timeout")
+        else -> false
+    }
 }

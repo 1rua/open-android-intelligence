@@ -18,6 +18,8 @@ import kotlinx.coroutines.flow.flow
 
 /** 已认证的字节通道；每个实例只能拥有一个 Noise/连接代际。 */
 interface RemoteMessageTransport {
+    /** 服务端授权到期后，已入队的请求也必须在交付前拦截。 */
+    val authorized: Boolean get() = true
     val activeTransport: StateFlow<RemoteTransportType?> get() = EmptyActiveTransport
 
     suspend fun send(bytes: ByteArray)
@@ -199,6 +201,7 @@ class RemoteRpcSession(
         return RemoteDeliveryOutcome.NOT_SENT
     }
     private fun handle(bytes: ByteArray) {
+        if (!transport.authorized) return
         val message = RemoteWireJson.decode(bytes).objectValue()
         if (message.longValue("v") != 1L || message.longValue("timestamp") <= 0) throw RemoteRpcException("INVALID_MESSAGE")
         val payload = message.value("payload").objectValue()
@@ -256,6 +259,7 @@ class RemoteRpcSession(
         val requestLifetime = SupervisorJob(lifetime)
         val request = CoroutineScope(worker.coroutineContext + requestLifetime).launch(start = CoroutineStart.LAZY) {
             val response = runCatching {
+                if (!transport.authorized) return@launch
                 val handler = host ?: throw RemoteRpcException("METHOD_NOT_ALLOWED")
                 val method = payload.requiredText("method")
                 val result = handler.invoke(scope, method, payload.value("params").objectValue())

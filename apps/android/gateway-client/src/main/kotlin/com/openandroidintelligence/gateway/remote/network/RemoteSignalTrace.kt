@@ -19,8 +19,8 @@ internal class RemoteSignalTrace(role: RemoteRole, push: Boolean, prefetch: Bool
     }
     private val common = mapOf("controlEpoch" to epoch, "role" to owner)
 
-    fun ready(interval: Long, negotiated: Set<String>) {
-        GatewayLog.connectionEvent("CONTROL_READY", 0, "HELLO_ACK", result = "READY",
+    fun ready(interval: Long, negotiated: Set<String>, attempt: Long) {
+        GatewayLog.connectionEvent("CONTROL_READY", 0, "HELLO_ACK", attempt, result = "READY",
             fields = common + mapOf("intervalMs" to interval,
                 "rtcResume" to ("transport.webrtc.resume.v1" in negotiated),
                 "relayAttach" to ("transport.relay.attach" in negotiated)))
@@ -36,6 +36,10 @@ internal class RemoteSignalTrace(role: RemoteRole, push: Boolean, prefetch: Bool
     fun inbound(ping: Boolean) {
         GatewayLog.connectionEvent("CONTROL_HEARTBEAT", 0, if (ping) "PING" else "PONG",
             result = "RECEIVED", fields = common)
+    }
+
+    fun lease(scope: RemoteRpcConnectionScope, attempt: Long, result: String) {
+        GatewayLog.connectionEvent("CONTROL_LEASE", scope.generation, "WEBRTC", attempt, result, common)
     }
 
     fun closed(code: String, tunnels: Int) {

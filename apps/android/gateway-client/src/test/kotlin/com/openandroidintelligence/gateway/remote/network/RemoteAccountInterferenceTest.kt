@@ -14,6 +14,7 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcHostHandler
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountRuntime
 import com.openandroidintelligence.gateway.remote.runtime.RemoteDataConnectionClosure
+import com.openandroidintelligence.gateway.remote.runtime.longValue
 import com.openandroidintelligence.gateway.remote.runtime.obj
 import com.openandroidintelligence.gateway.remote.runtime.objectValue
 import com.openandroidintelligence.gateway.remote.runtime.requiredText
@@ -106,13 +107,13 @@ class RemoteAccountInterferenceTest {
                     .body("""{"error":{"code":"INTERNAL_ERROR"}}""".toResponseBody()).build()
             }
         }
-        val finished = CompletableDeferred<Unit>()
+        val finished = CompletableDeferred<Long>()
         val original = GatewayLog.sink
         GatewayLog.sink = { tag, message ->
             if (tag == "OaiConnection") {
                 val event = Json.parse(message).objectValue()
                 if (event.requiredText("type") == "PRESENCE_REFRESH" && event.requiredText("result") == "FAILED") {
-                    finished.complete(Unit)
+                    finished.complete(event.longValue("attempt"))
                 }
             }
         }
@@ -122,7 +123,7 @@ class RemoteAccountInterferenceTest {
                 fixture.awaitOnline()
                 failing.set(true)
                 fixture.runtime.refreshControlConnection()
-                withTimeout(5_000) { finished.await() }
+                assertTrue(withTimeout(5_000) { finished.await() } > 0)
                 fixture.assertRpc(channel)
                 assertTrue(fixture.runtime.hosts.value.single().online)
                 assertTrue(fixture.closures.isEmpty())

@@ -3,7 +3,6 @@ package com.openandroidintelligence.gateway.remote.runtime
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.auth.safeRoleErrorCode
 import com.openandroidintelligence.gateway.remote.network.RemoteHostDevice
-import com.openandroidintelligence.gateway.remote.network.RemoteSignalService
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
@@ -16,6 +15,7 @@ import kotlinx.coroutines.withContext
 internal class RemotePresenceTrace private constructor(
     val epoch: Long,
     val operation: Long,
+    val attempt: Long,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<RemotePresenceTrace> {
         private val operations = AtomicLong()
@@ -34,20 +34,19 @@ internal class RemotePresenceTrace private constructor(
                 result = "CANCELLED"
                 throw cancelled
             } finally {
-                GatewayLog.connectionEvent("PRESENCE_CHECK", 0, reason, result = result, fields = mapOf(
+                GatewayLog.connectionEvent("PRESENCE_CHECK", 0, reason, context?.attempt ?: 0, result = result, fields = mapOf(
                     "controlEpoch" to (context?.epoch ?: 0), "operation" to (context?.operation ?: 0),
                     "durationMs" to (System.nanoTime() - start) / 1_000_000))
             }
         }
 
         suspend fun refresh(
-            source: RemoteSignalService?, client: RemoteSignalService?, load: suspend () -> List<RemoteHostDevice>?,
+            epoch: Long, attempt: Long, explicit: Boolean, load: suspend () -> List<RemoteHostDevice>?,
         ) {
-            val epoch = (source ?: client)?.controlEpoch ?: 0L
-            val context = RemotePresenceTrace(epoch, operations.incrementAndGet())
-            val reason = if (source == null) "EXPLICIT" else "HEARTBEAT_OR_HELLO"
+            val context = RemotePresenceTrace(epoch, operations.incrementAndGet(), attempt)
+            val reason = if (explicit) "EXPLICIT" else "HEARTBEAT_OR_HELLO"
             val fields = mapOf("controlEpoch" to epoch, "operation" to context.operation)
-            GatewayLog.connectionEvent("PRESENCE_REFRESH", 0, reason, result = "STARTED", fields = fields)
+            GatewayLog.connectionEvent("PRESENCE_REFRESH", 0, reason, attempt, result = "STARTED", fields = fields)
             val start = System.nanoTime()
             var result = "FAILED"
             var devices: List<RemoteHostDevice>? = null
@@ -58,7 +57,7 @@ internal class RemotePresenceTrace private constructor(
                 result = "CANCELLED"
                 throw cancelled
             } finally {
-                GatewayLog.connectionEvent("PRESENCE_REFRESH", 0, reason, result = result,
+                GatewayLog.connectionEvent("PRESENCE_REFRESH", 0, reason, attempt, result = result,
                     fields = fields + mapOf("durationMs" to (System.nanoTime() - start) / 1_000_000,
                         "devices" to devices?.size, "online" to devices?.count { it.online }))
             }
