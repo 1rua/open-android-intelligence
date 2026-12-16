@@ -16,12 +16,12 @@ import time
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
-from tempfile import mkdtemp
+
+from capture_window import CaptureError, CaptureWindow
 
 PACKAGE = "com.openandroidintelligence.mobile"
 ARTIFACTS = Path("artifacts/e2e/dsh-lan")
 MAX_LINE_BYTES = 16_384
-MAX_EVENTS = 8_192
 CHUNK_BYTES = 32_768
 MAX_FIELD = 2**53 - 1
 ANDROID_PREFIX = re.compile(r"\s*(\d{1,11}\.\d{1,9})\s+(\d{1,10})\s+\d+\s+[VDIWEF]\s+OaiConnection\s*:\s*(.+)")
@@ -34,7 +34,7 @@ ANDROID_EVENTS = frozenset("""
     WS_CLOSED WS_FAILURE WS_SEND_REJECTED WS_RECEIVE_QUEUE RTC_CLOSED RTC_ICE_STATE RTC_ROUTE_OBSERVED
     RTC_SELECTED_PAIR_CHANGED RTC_CHANNEL_END RPC_QUEUE RPC_END STREAM_TRANSFER_READ STREAM_BACKPRESSURE
     WORKBENCH_CLOSE_REQUESTED WORKBENCH_CLOSE_OBSERVED WORKBENCH_RECONNECT_TRIGGERED WORKBENCH_RECONNECT_FINISHED
-    WORKBENCH_ROUTE_CHANGED PRESENCE_CHECK PRESENCE_REFRESH HISTORY_PREFETCH_JOB
+    WORKBENCH_ROUTE_CHANGED CONTROL_LEASE NETWORK_CONFIRMATION PRESENCE_CHECK PRESENCE_REFRESH HISTORY_PREFETCH_JOB
 """.split())
 CLOSE_CODES = frozenset("""
     ACCOUNT_AUTH_REQUIRED AUTH_INVALID AUTH_REQUIRED TOKEN_EXPIRED TOKEN_REUSED DEVICE_REVOKED DEVICE_NOT_FOUND
@@ -51,7 +51,7 @@ CLOSE_CODES = frozenset("""
 ROUTES = frozenset("LAN P2P TURN RELAY UNKNOWN".split())
 ANDROID_REASONS = CLOSE_CODES | ROUTES | frozenset("""
     AVAILABLE LOST CAPABILITIES_CHANGED LINK_PROPERTIES_CHANGED APP_FOREGROUND APP_BACKGROUND
-    FOREGROUND_SERVICE_RESTARTED FOREGROUND_SERVICE_STOPPED HELLO_ACK PROBE_GRACE TIMER PING PONG NOISE
+    FOREGROUND_SERVICE_RESTARTED FOREGROUND_SERVICE_STOPPED HELLO_ACK WEBRTC PROBE_GRACE TIMER PING PONG NOISE
     DNS CONNECT TIMEOUT TLS PROTOCOL EOF SOCKET IO SOCKET_TERMINAL SOCKET_REFUSED FRAME_TOO_LARGE UNEXPECTED_BINARY
     QUEUE_CLOSED QUEUE_FULL CONSUMER_DELAY ICE_FAILED ICE_CLOSED PEER_CLOSE NEW CHECKING CONNECTED COMPLETED
     FAILED DISCONNECTED CLOSED NATIVE_CALLBACK INCOMING SUBSCRIBER CHUNKED_FRAME CARRIER_SEND REPOSITORY_SEND
@@ -90,10 +90,6 @@ HOST_TYPES = {
 }
 HOST_CLOSE_EVENTS = frozenset(("HOST_PEER_DISCONNECTED", "HOST_SERVER_CLOSED", "HOST_RTC_FAILED"))
 ALIASES = {"bootId": "boot", "peerDeviceId": "peer", "threadId": "thread"}
-
-
-class CaptureError(Exception):
-    """只携带固定的失败状态。"""
 
 
 def fixed(value, choices):
@@ -354,10 +350,18 @@ def verify_foreground(device):
 
 
 def read_start(device):
+    before = time.time_ns()
     marker = adb([*device, "shell", "date", "+%s.%N"], "DEVICE_TIME_UNAVAILABLE").strip()
+    after = time.time_ns()
     if re.fullmatch(r"\d{1,11}\.\d{1,9}", marker) is None:
         raise CaptureError("DEVICE_TIME_UNAVAILABLE")
-    return marker
+    if after < before:
+        raise CaptureError("HOST_CLOCK_CHANGED")
+    offset = epoch_ns(marker) - (before + after) // 2
+    # 按 ADB 往返中点估算手机与主机时差，误差包含半个往返和毫秒取整。
+    timing = {"deviceMinusHostMs": round(offset / 1_000_000),
+              "clockUncertaintyMs": 1 + (after - before) // 2_000_000}
+    return marker, timing
 
 
 @contextmanager
@@ -380,19 +384,9 @@ def start_logcat(device, pid, marker):
                 process.wait()
 
 
-def record_events(target, events):
-    for event in events:
-        if event is not None:
-            if len(target) >= MAX_EVENTS:
-                raise CaptureError("EVENT_LIMIT")
-            target.append(event)
-
-
-def collect_logcat(process, host, redactor, duration):
+def collect_logcat(process, host, redactor, duration, window):
     fd = process.stdout.fileno()
     lines = Lines()
-    android_events = []
-    host_events = []
     until = time.monotonic() + duration
     with selectors.DefaultSelector() as reader:
         reader.register(fd, selectors.EVENT_READ)
@@ -401,32 +395,11 @@ def collect_logcat(process, host, redactor, duration):
                 chunk = os.read(fd, CHUNK_BYTES)
                 if not chunk:
                     raise CaptureError("LOGCAT_STOPPED")
-                record_events(android_events, (redactor.android(line) for line in lines.feed(chunk)))
+                window.collect(redactor.android(line) for line in lines.feed(chunk))
             if host is not None:
-                record_events(host_events, (redactor.host(line, host.since_ms) for line in host.read()))
+                window.collect(redactor.host(line, host.since_ms) for line in host.read())
     if process.poll() is not None:
         raise CaptureError("LOGCAT_STOPPED")
-    return android_events, host_events
-
-
-def save_capture(metadata, android_events, host_events):
-    ARTIFACTS.mkdir(parents=True, exist_ok=True)
-    directory = Path(mkdtemp(prefix="codex-", dir=ARTIFACTS))
-    path = directory / "events.jsonl"
-    with path.open("x", encoding="utf-8") as output:
-        print(json.dumps(metadata), file=output)
-        for event in sorted(android_events + host_events, key=lambda event: event["atMs"]):
-            print(json.dumps(event), file=output)
-    return path
-
-
-def require_evidence(device, pid, host, android_events, host_events):
-    if read_pid(device) != pid:
-        raise CaptureError("APP_PID_CHANGED")
-    if not android_events:
-        raise CaptureError("NO_ANDROID_EVIDENCE")
-    if host is not None and not host_events:
-        raise CaptureError("NO_HOST_EVIDENCE")
 
 
 def capture(args):
@@ -435,27 +408,28 @@ def capture(args):
     verify_foreground(device)
     pid = read_pid(device)
     with host_input(args.host_log) if args.host_log is not None else nullcontext() as host:
-        marker = read_start(device)
+        marker, timing = read_start(device)
         redactor = EventFilter(pid, epoch_ns(marker))
-        with start_logcat(device, pid, marker) as process:
-            android_events, host_events = collect_logcat(process, host, redactor, args.seconds)
-        require_evidence(device, pid, host, android_events, host_events)
-    metadata = {
-        "type": "CAPTURE", "process": redactor.alias("process", pid), "durationSeconds": args.seconds,
-        "androidEvents": len(android_events), "hostEvents": len(host_events), **version,
-        "invalidJsonLines": redactor.invalid_json_lines, "invalidHostTimestamps": redactor.invalid_host_timestamps,
-    }
-    return save_capture(metadata, android_events, host_events)
+        metadata = {"process": redactor.alias("process", pid), "durationSeconds": args.seconds, **version, **timing}
+        with CaptureWindow(ARTIFACTS, metadata, args.soak) as window:
+            with start_logcat(device, pid, marker) as process:
+                collect_logcat(process, host, redactor, args.seconds, window)
+            if read_pid(device) != pid:
+                raise CaptureError("APP_PID_CHANGED")
+            return window.finish(host is not None, redactor)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", help="ADB 设备序列号，缺省时只允许唯一已授权设备")
     parser.add_argument("--host-log", type=Path, help="可选，本地 Host 正在追加的 web.log")
-    parser.add_argument("--seconds", type=int, default=60, help="采集时间，范围 1 到 60 秒")
+    parser.add_argument("--seconds", type=int, help="默认 60 秒，连续浸泡默认 3600 秒")
+    parser.add_argument("--soak", action="store_true", help="持续写入同一份脱敏证据，保留采集完整性标记")
     args = parser.parse_args()
-    if not 1 <= args.seconds <= 60:
-        parser.error("采集时间必须在 1 到 60 秒之间")
+    if args.seconds is None:
+        args.seconds = 3600 if args.soak else 60
+    if args.seconds < 1 or (not args.soak and args.seconds > 60):
+        parser.error("采集时间必须为正数，超过 60 秒请使用 --soak")
     try:
         path = capture(args)
     except CaptureError as error:
