@@ -190,3 +190,12 @@ internal fun WorkbenchUiState.withQuestionAnchors(cards: List<AgentQuestionCard>
         if (anchor == null || card.anchorMessageId != null) card else card.copy(anchorMessageId = anchor)
     })
 }
+
+internal fun List<TimelineEntry>.approvalPosition(card: TimelineEntry): Int {
+    val anchor = card.approval?.request?.anchorMessageId
+    if (anchor != null) {
+        val index = indexOfLast { it.key == anchor || it.approval?.request?.anchorMessageId == anchor }
+        if (index >= 0) return index + 1
+    }
+    return indexOfFirst { it.timestamp > 0L && it.timestamp > card.timestamp }.takeIf { it >= 0 } ?: size
+}

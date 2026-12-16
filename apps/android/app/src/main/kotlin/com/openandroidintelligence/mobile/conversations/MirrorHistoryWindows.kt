@@ -292,3 +292,11 @@ private fun MirrorHistoryWindow.continuationFor(page: TimelinePage, firstId: Str
 private fun TimelinePage.reachesStart() = hasCompleteHistory && nextCursor == null
 
 private fun TimelinePage.messageIds() = messages.inTimelineOrder().map { it.id }.distinct()
+
+/** 只采信实际读取过的会话历史，窗口缺失不代表会话为空。 */
+internal fun SqliteConversationRecords.submissionBoundary(id: String, window: MirrorHistoryWindow?): Long? {
+    if (window == null || !window.hasRecentHistory) return null
+    val last = window.recentIds.lastOrNull()
+    if (last == null) return (-1L).takeIf { window.hasCompleteHistory }
+    return readTimelineRow(id, last)?.historySequence
+}

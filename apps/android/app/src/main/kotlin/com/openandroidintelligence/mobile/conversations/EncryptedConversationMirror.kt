@@ -332,19 +332,8 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
             check(JsonFields.int(doc,"version") == 1) { "MIRROR_VERSION_UNSUPPORTED" }
             JsonFields.objects(doc,"atoms").map(::decodeSendAtom).also { atoms ->
                 check(atoms.all { it.conversationId.value == conversationId } && atoms.map { it.clientMessageId }.distinct().size == atoms.size) { "MIRROR_CORRUPTED" }
-            }.map { withDeletionBarrier(conversationId,it) }.withGenerationFacts(conversationId)
+            }.map { withDeletionBarrier(conversationId,it) }.withGenerationFacts(conversationId) { read("generation-facts")?.let(::messageGenerations).orEmpty() }
         }.orEmpty()
-
-    private fun List<LocalSendAtom>.withGenerationFacts(id: String): List<LocalSendAtom> {
-        if (isEmpty()) return this
-        val generations = read("generation-facts")?.let(::messageGenerations).orEmpty()
-            .filter { it.conversationId == id }.associateBy { it.messageId }
-        return map { atom ->
-            val link = listOfNotNull(generations[atom.messageId], generations[atom.clientMessageId.value])
-                .maxByOrNull { it.revision }
-            atom.copy(generationId = link?.generationId ?: atom.generationId)
-        }
-    }
 
     /** 磁盘上先到的事件修订优先，较晚的 HTTP 回执不能倒退 Agent 状态或撤销删除。 */
     @Synchronized override fun saveSendAtoms(conversationId: String, atoms: List<LocalSendAtom>): Unit = documents.transaction {
@@ -352,7 +341,11 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         require(atoms.all { it.conversationId.value == conversationId }) { "MESSAGE_CONVERSATION_CONFLICT" }
         require(atoms.map { it.clientMessageId }.distinct().size == atoms.size) { "MESSAGE_ID_CONFLICT" }
         val merged=loadSendAtoms(conversationId).associateByTo(linkedMapOf()) { it.clientMessageId }
-        atoms.forEach { incoming -> merged[incoming.clientMessageId]=merged[incoming.clientMessageId]?.let { mergeMirrorSendAtom(it,incoming) } ?: incoming }
+        val baseline by lazy { documents.submissionBoundary(conversationId, historyWindows.read(conversationId)) }
+        atoms.forEach { incoming ->
+            merged[incoming.clientMessageId] = merged[incoming.clientMessageId]?.let { mergeMirrorSendAtom(it, incoming) }
+                ?: incoming.copy(sentAfterSequence = incoming.sentAfterSequence ?: baseline)
+        }
         merged.replaceAll { _,atom -> withDeletionBarrier(conversationId,atom) }
         val serverIds=merged.values.mapNotNull { it.messageId }
         check(serverIds.all { it.isNotBlank() } && serverIds.distinct().size == serverIds.size) { "MESSAGE_ID_CONFLICT" }

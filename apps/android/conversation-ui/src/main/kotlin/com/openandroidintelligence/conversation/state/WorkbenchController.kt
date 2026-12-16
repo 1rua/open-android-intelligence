@@ -2656,6 +2656,7 @@ class WorkbenchController(
             options = emptyList(),
             timeoutSeconds = 0L,
             requestedAt = event.occurredAt,
+            anchorMessageId = event.anchorMessageId,
             expiresAt = Long.MAX_VALUE,
         )
         approvalFallbacks[safeId] = ApprovalCardState.TextOnly(
@@ -6488,12 +6489,9 @@ class WorkbenchController(
             withTurnFailures(threadId, bodyRows + rawList.filter { it.failureDiagnostic }, submissionClients)
         } ?: bodyRows
         if (submissionClients != null) return ensureUniqueKeys(rendered)
-        // Inserted after the message rules: an approval is a request, not
-        // content, so the folding and pruning above must never touch it. Each
-        // card still takes the place its own timestamp earned, so it reads where
-        // it happened rather than trailing the whole conversation.
+        // 审批独立于正文去重，优先按协议给出的决策位置插入。
         val withCards = insertApprovalRows(insertNativeExecutionRows(rendered), approvalRowsForActiveThread())
-        // A receipt is navigation, not content, for the same reason.
+        // 新建会话回执保持独立导航。
         val receiptRow = activeThreadId?.let(::creationReceiptRow) ?: return ensureUniqueKeys(withCards)
         return ensureUniqueKeys(withCards + receiptRow)
     }
@@ -6908,10 +6906,7 @@ class WorkbenchController(
         if (cards.isEmpty()) return rendered
         val result = rendered.toMutableList()
         for (card in cards) {
-            val index = result.indexOfFirst { existing ->
-                existing.timestamp > 0L && existing.timestamp > card.timestamp
-            }
-            if (index < 0) result.add(card) else result.add(index, card)
+            result.add(result.approvalPosition(card), card)
         }
         return result
     }

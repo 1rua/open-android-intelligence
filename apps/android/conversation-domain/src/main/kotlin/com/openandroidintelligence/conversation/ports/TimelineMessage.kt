@@ -18,7 +18,7 @@ data class TimelineMessage(
     val parts: List<MessagePart>,
     val timestamp: Long,
     val state: String = "CONFIRMED",
-    /** The conversation carried by an SSE event, when the Gateway provides it. */
+    /** 事件声明的原始会话。 */
     val conversationId: ConversationId? = null,
     val errorCode: String? = null,
     val batchId:String?=null,
@@ -26,7 +26,7 @@ data class TimelineMessage(
     val localSubmissionFailure: String? = null,
     /** 宿主明确发布的单条正文版本；缺少时沿用既有兼容路径。 */
     val contentRevision: Long? = null,
-    /** Gateway generation identity, when supplied by a live event. */
+    /** 实时或历史事件确认的轮次。 */
     val generationId: String? = null,
     val executionSteps: List<NativeExecutionStep> = emptyList(),
     /** 仅端侧临时流式行设为 true；不能从真实 ID 的字符串形式猜测。 */

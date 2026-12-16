@@ -52,6 +52,27 @@ class CodexHistoryRequestSettlementTest {
         }
     }
 
+    @Test fun `Codex 完整归档的不同同文用户只接受明确条目回执`() = runTest {
+        for (receiptId in listOf(null, "own-item")) {
+            val history = CodexHistoryChannel { repeatedUserHistory() }
+            val host = Host(history) {
+                if (receiptId == null) promptReceipt()
+                else obj("turn" to obj("id" to nativeTurn, "items" to listOf(userItem(receiptId))))
+            }
+            val repository = repository(host, mutableListOf())
+            val request = ClientMessageId("same-text")
+            try {
+                repository.submitMessage(local, OutgoingMessage(request, "继续"))
+                runCurrent()
+                val users = repository.timeline(local, PageRequest()).messages.filter { it.sender == "user" }
+                assertEquals(listOf("own-item", "another-item"), users.map { it.id })
+                assertEquals(listOf(request.takeIf { receiptId != null }, null), users.map { it.clientMessageId })
+            } finally {
+                repository.close()
+            }
+        }
+    }
+
     @Test fun `只有轮次的 Codex 回执认领首条用户回显并保留同文插话`() = runTest {
         val history = CodexHistoryChannel { activePage() }
         val repository = repository(Host(history), mutableListOf())
@@ -298,6 +319,17 @@ class CodexHistoryRequestSettlementTest {
         )
 
         fun promptReceipt() = obj("turn" to obj("id" to nativeTurn))
+
+        fun repeatedUserHistory() = obj("cursor" to 3, "nextTurn" to 1, "header" to obj("id" to "codex:$CODEX_HISTORY_TEST_THREAD"),
+            "records" to listOf(
+                numberedEvent(0, "turn/start", "nativeTurnId" to nativeTurn),
+                numberedEvent(1, "user/message", "message" to archivedUser("own-item")),
+                numberedEvent(2, "user/message", "message" to archivedUser("another-item")),
+                completedTurn(3, 1),
+            ))
+
+        fun archivedUser(id: String) = obj("id" to id, "role" to "user", "source" to obj("kind" to "user"),
+            "content" to listOf(obj("type" to "text", "text" to "继续", "source" to obj("kind" to "user"))))
 
         fun activePage(activeId: String = nativeTurn) = obj("cursor" to 1, "nextTurn" to 1, "activeTurnId" to activeId, "records" to listOf(
             numberedEvent(0, "turn/start"), numberedEvent(1, "step/start", "step" to 1),

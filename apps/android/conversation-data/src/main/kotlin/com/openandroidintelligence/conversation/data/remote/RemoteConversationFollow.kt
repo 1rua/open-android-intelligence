@@ -3,8 +3,10 @@ package com.openandroidintelligence.conversation.data.remote
 import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.model.ConversationFailureException
 import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
+import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.gateway.remote.question.RemoteQuestionUpdate
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
@@ -82,6 +84,50 @@ internal data class RemoteFollowTurnEnd(
     val newTerminal: Boolean,
 )
 
+internal fun RemoteTimelineProjection.projectFollowFrame(
+    id: String, frame: JsonValue, approvals: List<VerifiedConversationEvent>, questions: RemoteQuestionInbox?,
+): Pair<List<VerifiedConversationEvent>, RemoteFollowTurnEnd?> {
+    val (decoded, ended) = applyFollowFrame(frame, approvals)
+    if (questions != null && ended == null && generationState == GenerationState.RUNNING) {
+        questionTurn()?.let { questions.bindTurn(id, it) }
+    }
+    return (decoded + placeApprovalEvents(approvals)) to ended
+}
+
+internal data class FollowQuestionProjection(val started: Boolean, val events: List<VerifiedConversationEvent>)
+
+internal fun RemoteTimelineProjection.projectFollowQuestion(
+    id: String, update: RemoteQuestionUpdate, questions: RemoteQuestionInbox, clock: () -> Long, isCursor: Boolean,
+): FollowQuestionProjection {
+    val turn = questionTurn()
+    var events = emptyList<VerifiedConversationEvent>()
+    val offered = questions.accept(id, update, turn) {
+        val anchor = acpDecisionAnchor()
+        if (isCursor) events = freezeAcpExecutionSegment(clock())
+        anchor
+    }
+    // 接管时问卷可能是当前轮次的第一帧，后续终态再确认轮次身份。
+    val started = offered && turn == null && isCursor
+    if (started) questions.bindTurn(id, markAcpQuestionRequested())
+    return FollowQuestionProjection(started, events)
+}
+
+private fun RemoteTimelineProjection.placeApprovalEvents(events: List<VerifiedConversationEvent>): List<VerifiedConversationEvent> {
+    val decision = events.firstOrNull(VerifiedConversationEvent::isApprovalDecision) ?: return events
+    val anchor = acpDecisionAnchor() ?: return events
+    val previous = freezeAcpExecutionSegment(decision.occurredAt)
+    return previous + events.map { event ->
+        when (event) {
+            is VerifiedConversationEvent.ApprovalRequested -> event.copy(request = event.request.copy(anchorMessageId = anchor))
+            is VerifiedConversationEvent.ApprovalTextFallback -> event.copy(anchorMessageId = anchor)
+            else -> event
+        }
+    }
+}
+
+private fun VerifiedConversationEvent.isApprovalDecision(): Boolean =
+    this is VerifiedConversationEvent.ApprovalRequested || this is VerifiedConversationEvent.ApprovalTextFallback
+
 internal fun RemoteTimelineProjection.applyFollowFrame(
     frame: JsonValue,
     approvals: List<VerifiedConversationEvent>,
@@ -89,7 +135,7 @@ internal fun RemoteTimelineProjection.applyFollowFrame(
     val previous = generationId
     val wasTerminal = previous?.let(::terminal) != null
     val decoded = accept(frame)
-    if (approvals.any { it is VerifiedConversationEvent.ApprovalRequested || it is VerifiedConversationEvent.ApprovalTextFallback }) {
+    if (approvals.any(VerifiedConversationEvent::isApprovalDecision)) {
         markApprovalRequested()
     }
     val ended = terminalGeneration?.first?.takeIf { it == generationId }?.let { id ->

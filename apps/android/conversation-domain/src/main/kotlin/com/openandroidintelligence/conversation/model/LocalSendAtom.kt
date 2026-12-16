@@ -33,6 +33,8 @@ data class LocalSendAtom(
     val failure: ConversationFailure? = null,
     /** 当前会话已核验的派发轮次，旧记录可从投递回执恢复。 */
     val generationId: String? = null,
+    /** 首次提交前已核验的会话归档尾序，空历史为 -1，旧记录未知为 null。 */
+    val sentAfterSequence: Long? = null,
 ) {
     val isDeleted: Boolean get() = snapshotDeleted || tombstoneRevision != null
 
@@ -148,10 +150,9 @@ private fun localPlaceholderId(rows: Map<String, TimelineMessage>, atom: LocalSe
 
 /** 仅凭明确身份回并发送事实；空快照和无正文的受理查询不能抹掉本地内容。 */
 fun mergeLocalSendAtoms(remote: List<TimelineMessage>, atoms: List<LocalSendAtom>): List<TimelineMessage> {
-    val rows = remote.claimUserEchoes(atoms).reconcileArchivedTurns(atoms).associateByTo(linkedMapOf()) { it.id }
+    val rows = remote.claimUserEchoes(atoms).associateByTo(linkedMapOf()) { it.id }
     atoms.forEach { rows.mergeSendAtom(it) }
-    return rows.values.filterNot { it.isDeleted }
-        .inTimelineOrder()
+    return rows.values.filterNot { it.isDeleted }.reconcileArchivedTurns(atoms).inTimelineOrder()
 }
 
 private fun MutableMap<String, TimelineMessage>.mergeSendAtom(atom: LocalSendAtom) {

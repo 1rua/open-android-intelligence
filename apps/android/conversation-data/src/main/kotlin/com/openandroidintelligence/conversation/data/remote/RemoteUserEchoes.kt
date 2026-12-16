@@ -16,7 +16,10 @@ internal class RemoteUserEchoes(private val backend: String) {
         val acpUsers = linkedMapOf<String, EchoContent?>()
     }
 
-    private class Position(var first: String? = null, var content: EchoContent? = null)
+    private class Position {
+        val users = linkedMapOf<String, EchoContent?>()
+        val first: String? get() = users.keys.firstOrNull()
+    }
     private val dispatched = linkedMapOf<String, Dispatch>()
     private val liveCodexPositions = mutableMapOf<String, Position>()
     private val historyCodexPositions = mutableMapOf<String, Position>()
@@ -38,9 +41,8 @@ internal class RemoteUserEchoes(private val backend: String) {
 
     fun observeCodex(turn: String?, id: String, blocks: List<JsonValue>?, historical: Boolean) {
         val position = codexPositions(historical)[turn] ?: return
-        if (position.first != null && position.first != id) return
-        position.first = id
-        position.content = blocks?.let(EchoContent::from)
+        if (!historical && position.first != null && position.first != id) return
+        position.users[id] = blocks?.let(EchoContent::from)
     }
 
     fun observeAcp(turn: String?, id: String, blocks: List<JsonValue>) {
@@ -71,11 +73,15 @@ internal class RemoteUserEchoes(private val backend: String) {
             val (id, request) = candidates.singleOrNull() ?: return@mapNotNull null
             val position = agreedCodexPosition(turn) ?: return@mapNotNull null
             val item = position.first ?: return@mapNotNull null
-            if (request.content?.matches(position.content, rows[item]) != true) return@mapNotNull null
+            val content = request.content ?: return@mapNotNull null
+            if (!content.matches(position.users[item], rows[item]) || hasAmbiguousArchive(turn, item, content)) return@mapNotNull null
             discard(id)
             item to request.clientId
         }
     }
+
+    private fun hasAmbiguousArchive(turn: String, candidate: String, content: EchoContent): Boolean =
+        historyCodexPositions[turn]?.users?.any { (id, archived) -> id != candidate && archived == content } == true
 
     private fun agreedCodexPosition(turn: String): Position? {
         val live = liveCodexPositions[turn]?.takeIf { it.first != null }

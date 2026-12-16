@@ -397,13 +397,7 @@ sealed interface VerifiedConversationEvent {
         val conversationId: ConversationId? = null,
     ) : VerifiedConversationEvent
 
-    /**
-     * Readable fallback for an approval that cannot be drawn as a card.
-     *
-     * The command is preserved so the user can inspect exactly what is waiting
-     * and answer through the host's typed command path. This is a pending
-     * question, never an automatic denial.
-     */
+    /** 保留无法显示为审批卡的操作，供用户通过宿主入口处理。 */
     data class ApprovalTextFallback(
         override val eventId: String,
         override val occurredAt: Long,
@@ -413,6 +407,7 @@ sealed interface VerifiedConversationEvent {
         val reason: String = "",
         val commands: List<String> = emptyList(),
         val diagnosticCode: String? = null,
+        val anchorMessageId: String? = null,
     ) : VerifiedConversationEvent
 
     /** A phone-held queue item changed state without becoming a new Agent turn yet. */

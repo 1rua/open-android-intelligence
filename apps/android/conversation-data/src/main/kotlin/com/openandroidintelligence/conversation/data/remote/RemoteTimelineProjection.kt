@@ -394,6 +394,27 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         acpTurnHadContent = false
     }
 
+    /** 决策前已可见的消息可作为卡片锚点，连续多个决策共用同一个位置。 */
+    fun acpDecisionAnchor(): String? {
+        if (backend == "harness" || backend == "codex") return null
+        return rows.values.filter { hasLiveTimelineRow(it.id) }.maxByOrNull { it.orderSequence ?: Long.MIN_VALUE }?.id
+    }
+
+    /** 关闭正文追加入口，已创建的工具仍可按原消息身份接收结果。 */
+    fun freezeAcpExecutionSegment(occurredAt: Long): List<VerifiedConversationEvent> {
+        val id = acpMessageId?.takeIf { it.startsWith("remote-acp-stream:") } ?: return emptyList()
+        val row = rows[id]
+        val content = acpContent
+        resetAcpTurnContent()
+        if (row == null || !row.hasExecutionSteps && !row.hasReasoningSteps) return emptyList()
+        content.finish()
+        return upsertContent(
+            id, content, Source(false, occurredAt), messageTimestamp = row.timestamp, explicitOrder = row.orderSequence,
+            explicitGeneration = row.generationId, presentationOrigin = StreamPresentationOrigin.SNAPSHOT,
+            phase = row.replyPhase.withArchiveEvidence(ReplyPhase.PROGRESS),
+        )
+    }
+
     private fun flushTrailingHistoricalAcpTurn(source: Source): List<VerifiedConversationEvent> {
         val previousId = acpMessageId?.takeIf { it.startsWith("history-acp:") } ?: return emptyList()
         return finishAcpContent(previousId, source)
@@ -1662,8 +1683,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
 
     private fun projectAcpUserChunk(params: JsonValue, update: JsonValue, source: Source): List<VerifiedConversationEvent> {
         val messageId = update.text("messageId")?.takeIf { it.isNotBlank() }
+        val chunk = visibleAcpUserBlock(params, update) ?: return emptyList()
         val finalized = beforeAcpUserChunk(messageId, source)
-        val chunk = visibleAcpUserBlock(params, update) ?: return finalized
         // 缺少明确的消息 ID 时不能猜测分片的消息边界。
         val id = messageId?.let { "remote-acp-user:message:$it" } ?: nextAcpId("remote-acp-user")
         // 迟到的同 ID 用户分片不能重开上一轮。
@@ -1674,7 +1695,19 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val content = if (messageId != null) acpUserContent.getOrPut(id) { mutableListOf() }.apply { add(chunk) }
             else listOf(chunk)
         if (!source.historical) userEchoes.observeAcp(toolTurn, id, content)
-        return finalized + upsertAcpUserContent(id, content, source)
+        val newUser = id !in rows
+        val events = upsertAcpUserContent(id, content, source)
+        val split = splitAcpOnUserMessage(newUser, events, explicitNativeFrameTurn(params, update), source)
+        return finalized + split + events
+    }
+
+    private fun splitAcpOnUserMessage(
+        newUser: Boolean, events: List<VerifiedConversationEvent>, turn: String?, source: Source,
+    ): List<VerifiedConversationEvent> {
+        if (!newUser || source.quickControlReplay || events.none { it is VerifiedConversationEvent.TimelineUpsert }) return emptyList()
+        val currentRow = rows[acpMessageId] ?: return emptyList()
+        if (turn != null && !matchesTurnIdentity(currentRow.generationId, turn)) return emptyList()
+        return freezeAcpExecutionSegment(source.time)
     }
 
     private fun beforeAcpUserChunk(messageId: String?, source: Source): List<VerifiedConversationEvent> {
@@ -1695,9 +1728,9 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     private fun projectAcpTool(update: JsonValue, source: Source, isUpdate: Boolean): List<VerifiedConversationEvent> {
         val id = extractToolCallId(update, allowRecordIdFallback = true) ?: return emptyList()
         val completed = isToolBlockCompleted(update)
+        val existing = knownTools[id]
+        if (existing != null) return projectKnownAcpToolUpdate(id, update, existing, completed, source)
         if (isUpdate) {
-            val existing = knownTools[id]
-            if (existing != null) return projectKnownAcpToolUpdate(id, update, existing, completed, source)
             if (ToolCallPairing.isPlaceholderToolName(extractToolName(update, allowGenericFallback = false))) {
                 // 缺少对应开始帧和真实工具定义的更新先按 ID 缓冲。
                 bufferAcpToolUpdate(update, id, source)
@@ -2019,11 +2052,15 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             flushTrailingHistoricalAcpTurn(Source(historical = true, time = acpMessageTimestamp))
         } else emptyList()
         val users = collectAcpUserChunks(frames)
-        val recoverOtherContent = !acpTurnHadContent
+        val recoverOtherContent = !acpTurnHadContent && !hasLiveAcpExecutionSegment()
         if (recoverOtherContent && frames.isNotEmpty()) resetAcpTurnContent()
         // 补帧沿用原事件投影，只把展示来源标为快照。
         val catchUpSource = source.copy(catchUpReplay = true)
         return flushedHistory + frames.flatMap { replayAcpCatchUpFrame(it, users, recoverOtherContent, catchUpSource) }
+    }
+
+    private fun hasLiveAcpExecutionSegment(): Boolean = liveContent.keys.any { id ->
+        id.startsWith("remote-acp-stream:") && matchesTurnIdentity(rows[id]?.generationId, generationId)
     }
 
     private fun collectAcpUserChunks(frames: List<JsonValue>): MutableMap<String, MutableList<JsonValue>> {
@@ -2161,6 +2198,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         explicitGeneration: String? = null,
         presentationOrigin: StreamPresentationOrigin =
             if (streaming) source.presentationOrigin else StreamPresentationOrigin.SNAPSHOT,
+        phase: ReplyPhase? = null,
     ): List<VerifiedConversationEvent> {
         if (streaming) liveContent[id] = content else liveContent.remove(id)
         val previous = rows[id]
@@ -2204,7 +2242,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             timelineSteps = timelineSteps,
             orderSequence = rowOrder,
             historySequence = source.archiveSequenceFor(previous),
-            replyPhase = previous?.replyPhase ?: ReplyPhase.UNKNOWN,
+            replyPhase = phase ?: previous?.replyPhase ?: ReplyPhase.UNKNOWN,
         )
         rows[id] = row
         rowHistorical[id] = source.historical
@@ -2939,83 +2977,4 @@ private val DURABLE_TOOL_CALL_TYPES = setOf("tool/call", "tool_start", "tool_cal
 
 private val ASSISTANT_BODY_DELTA_TYPES = setOf("text-delta", "reasoning-delta", "thinking-delta", "thought-delta")
 
-internal val TOOL_USE_BLOCK_TYPES = setOf(
-    "tool_use",
-    "tool_call",
-    "toolCall",
-    "tool-call",
-    "function_call",
-    "functionCall",
-)
-
 private val HARNESS_TODO_TOOLS = setOf("todo_write", "todowrite")
-
-internal val TOOL_RESULT_BLOCK_TYPES = setOf(
-    "tool_result",
-    "toolResult",
-    "tool-result",
-    "function_response",
-    "functionResponse",
-)
-
-/**
- * 全后端唯一的工具调用 ID 提取器（DSH / Claude Code / Codex / OpenCode / Hermes ACP / OpenAI 兼容格式）：
- * - 按显式调用 ID 键优先级读取并跳过空白串（修复 `text(key)` 空串短路 `?:` 的漏配缺陷）；
- * - 递归读取嵌套 `toolCall`/`tool_call`/`call`/`toolUse`/`result`/`item`/`data` 节点；
- * - 仅非独立结果帧（[allowRecordIdFallback] 为 true）才允许回退到顶层 `id` / `item.id`。
- */
-internal fun extractToolCallId(value: JsonValue, allowRecordIdFallback: Boolean = true): String? {
-    fun pickDirect(node: JsonValue): String? =
-        ToolCallPairing.normalizeCallId(node.nonBlankText("callId"))
-            ?: ToolCallPairing.normalizeCallId(node.nonBlankText("callID"))
-            ?: ToolCallPairing.normalizeCallId(node.nonBlankText("toolCallId"))
-            ?: ToolCallPairing.normalizeCallId(node.nonBlankText("tool_call_id"))
-            ?: ToolCallPairing.normalizeCallId(node.nonBlankText("call_id"))
-            ?: ToolCallPairing.normalizeCallId(node.nonBlankText("tool_use_id"))
-            ?: ToolCallPairing.normalizeCallId(node.nonBlankText("toolUseId"))
-
-    pickDirect(value)?.let { return it }
-
-    val nestedKeys = arrayOf("toolCall", "tool_call", "call", "toolUse", "tool_use", "result", "item", "data")
-    for (nestedKey in nestedKeys) {
-        val nested = value.at(nestedKey) ?: continue
-        pickDirect(nested)?.let { return it }
-        ToolCallPairing.normalizeCallId(nested.nonBlankText("stepId"))?.let { return it }
-        if (nestedKey in setOf("toolCall", "tool_call", "call", "toolUse", "tool_use")) {
-            ToolCallPairing.normalizeCallId(nested.nonBlankText("id"))?.let { return it }
-        }
-    }
-
-    ToolCallPairing.normalizeCallId(value.nonBlankText("stepId"))?.let { return it }
-
-    if (allowRecordIdFallback) {
-        ToolCallPairing.normalizeCallId(value.nonBlankText("id"))?.let { return it }
-        value.at("item")?.nonBlankText("id")?.let { ToolCallPairing.normalizeCallId(it) }?.let { return it }
-    }
-    return null
-}
-
-/**
- * 提取持久事件 `tool/call` / `tool/result` 中关联的全部工具调用 ID（支持 Codex `dsh/sessionHistory`
- * 将 `tool-result` 块写入 `data.message.content` 的信封形态），供历史分页收集归属消息行复用。
- */
-internal fun extractToolCallIdsForDurableEvent(eventType: String?, data: JsonValue): List<String> {
-    if (eventType == "tool/call") {
-        return listOfNotNull(extractToolCallId(data, allowRecordIdFallback = true))
-    }
-    if (eventType == "tool/result") {
-        val messageNode = data.at("message")
-        val blocks = (messageNode?.array("content") ?: data.array("content")).orEmpty()
-            .filter { it.text("type") in TOOL_RESULT_BLOCK_TYPES }
-        val outer = extractToolCallId(data, allowRecordIdFallback = false)
-            ?: messageNode?.let { extractToolCallId(it, allowRecordIdFallback = false) }
-        if (blocks.isNotEmpty()) {
-            val ids = blocks.mapNotNull { block ->
-                extractToolCallId(block, allowRecordIdFallback = false) ?: outer.takeIf { blocks.size == 1 }
-            }.distinct()
-            if (ids.isNotEmpty()) return ids
-        }
-        return listOfNotNull(outer)
-    }
-    return emptyList()
-}

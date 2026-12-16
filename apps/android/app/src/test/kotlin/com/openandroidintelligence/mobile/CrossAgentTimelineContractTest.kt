@@ -48,7 +48,15 @@ class CrossAgentTimelineContractTest(private val backend: String) {
     }
 
     @Test fun `发送回显和两次重开均保留唯一输入有序过程与外置终答`() = runBlocking {
-        val rpc = TimelineContractRpc(backend, archived = false)
+        verifyRound(plain = false)
+    }
+
+    @Test fun `只有空思考的普通问答在归档和重开后仍为一问一答`() = runBlocking {
+        verifyRound(plain = true)
+    }
+
+    private suspend fun verifyRound(plain: Boolean) {
+        val rpc = TimelineContractRpc(backend, archived = false, plain = plain)
         val live = open(rpc) { controller, repository ->
             controller.editDraft("question")
             controller.sendDraft()
@@ -61,13 +69,18 @@ class CrossAgentTimelineContractTest(private val backend: String) {
             }
             controller.display()
         }
-        assertEquals("实时", listOf("user:question", "card:2", "thought:inspect", "text:progress",
-            "call:one", "call:two", "final:answer"), live)
+        val expected = if (plain) listOf("user:question", "final:answer") else listOf("user:question", "card:2", "thought:inspect", "text:progress",
+            "call:one", "call:two", "final:answer")
+        assertEquals("实时", expected, live)
         assertEquals("离线", live, open(null) { controller, _ -> controller.display() })
-        val history = TimelineContractRpc(backend, archived = true, older = true).also { it.requestId = rpc.requestId }
+        val history = TimelineContractRpc(backend, archived = true, older = true, plain = plain).also { it.requestId = rpc.requestId }
         for (channel in listOf(history, null)) {
             open(channel) { controller, _ ->
                 assertEquals("归档", live, controller.display())
+                if (!plain) {
+                    val calls = controller.rows().flatMap { it.executionSteps }.associateBy { it.stepId }
+                    assertEquals("归档补全工具结果", listOf("ok", "ok"), listOf("one", "two").map { calls[it]?.output })
+                }
                 controller.loadOlderHistory()
                 withTimeout(5000) { controller.state.first { it.historyWindow.prependVersion > 0 } }
                 val expanded = controller.display()

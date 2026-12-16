@@ -1,6 +1,7 @@
 package com.openandroidintelligence.mobile.conversations
 
 import com.openandroidintelligence.conversation.model.ConversationFailure
+import com.openandroidintelligence.conversation.state.SavedMessageGeneration
 import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.LocalSubmissionState
@@ -27,6 +28,7 @@ internal fun mergeMirrorSendAtom(existing: LocalSendAtom, incoming: LocalSendAto
         parts = if (deleted) emptyList() else mirrorSendParts(existing, content),
         bodyOrigin = content.bodyOrigin,
         generationId = incoming.generationId ?: existing.generationId,
+        sentAfterSequence = existing.sentAfterSequence ?: incoming.sentAfterSequence,
         contentRevision = contentRevision,
         tombstoneRevision = tombstone,
         snapshotDeleted = snapshotDeleted,
@@ -120,3 +122,14 @@ internal fun preserveFailure(incoming: ConversationFailure?, previous: Conversat
 
 private fun sameMirrorFailure(incoming: ConversationFailure, previous: ConversationFailure): Boolean =
     incoming.origin == previous.origin && (incoming.code == null || previous.code == null || incoming.code == previous.code)
+
+/** 消息身份升级后，同时核对本机请求与宿主消息的最新轮次回执。 */
+internal fun List<LocalSendAtom>.withGenerationFacts(id: String, read: () -> List<SavedMessageGeneration>): List<LocalSendAtom> {
+    if (isEmpty()) return this
+    val generations = read().filter { it.conversationId == id }.associateBy { it.messageId }
+    return map { atom ->
+        val link = listOfNotNull(generations[atom.messageId], generations[atom.clientMessageId.value])
+            .maxByOrNull { it.revision }
+        atom.copy(generationId = link?.generationId ?: atom.generationId)
+    }
+}

@@ -18,7 +18,7 @@ internal fun encodeSendAtom(a: LocalSendAtom): Map<String,Any?> = mapOf("convers
     "statusRevision" to a.statusRevision,"errorCode" to a.errorCode?.wireValue,"submissionErrorCode" to a.submissionErrorCode,
     "contentRevision" to a.contentRevision,"tombstoneRevision" to a.tombstoneRevision,"snapshotDeleted" to a.snapshotDeleted,
     "delivery" to a.delivery.wireValue,"bodyOrigin" to a.bodyOrigin.name,"failure" to a.failure?.let(::encodeFailure),
-    "generationId" to a.generationId)
+    "generationId" to a.generationId, "sentAfterSequence" to a.sentAfterSequence)
 
 internal fun decodeSendAtom(o: JsonValue.JObject) = LocalSendAtom(ConversationId(str(o,"conversationId")),
     ClientMessageId(str(o,"clientMessageId")),decodeParts(o),JsonFields.long(o,"timestamp") ?: 0L,
@@ -29,7 +29,7 @@ internal fun decodeSendAtom(o: JsonValue.JObject) = LocalSendAtom(ConversationId
     JsonFields.string(o,"delivery")?.let { wire ->
         MessageDeliveryMode.entries.firstOrNull { it.wireValue == wire } ?: error("MIRROR_CORRUPTED")
     } ?: MessageDeliveryMode.NORMAL,bodyOrigin=bodyOrigin(o),failure=decodeFailure(o),
-    generationId=JsonFields.string(o,"generationId"))
+    generationId=JsonFields.string(o,"generationId"), sentAfterSequence=JsonFields.long(o,"sentAfterSequence"))
 
 internal fun decodeStatus(value: String?) = value?.let { text -> AgentMessageStatus.entries.firstOrNull { it.wireValue == text }
     ?: error("MIRROR_CORRUPTED") }

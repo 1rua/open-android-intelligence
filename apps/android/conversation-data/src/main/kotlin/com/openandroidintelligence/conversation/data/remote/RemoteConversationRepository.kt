@@ -477,16 +477,11 @@ class RemoteConversationRepository(
         return true
     }
 
-    private fun acceptFollowQuestion(id: String, update: RemoteQuestionUpdate): Boolean {
+    private suspend fun acceptFollowQuestion(id: String, update: RemoteQuestionUpdate): Boolean {
         val target = projection(id)
-        return synchronized(target) {
-            val turn = target.questionTurn()
-            val offered = questions.accept(id, update, turn)
-            // 接管时问卷可能是当前轮次的第一帧，后续终态再确认轮次身份。
-            if (!offered || turn != null || carrier.backend != "cursor") return@synchronized false
-            questions.bindTurn(id, target.markAcpQuestionRequested())
-            true
-        }
+        val result = synchronized(target) { target.projectFollowQuestion(id, update, questions, clock, carrier.backend == "cursor") }
+        result.events.forEach { publish(id, it) }
+        return result.started
     }
 
     private fun acceptSessionNotice(id: String, args: List<JsonValue>) {
@@ -504,11 +499,12 @@ class RemoteConversationRepository(
         val approvalEvents = if (SessionCapability.APPROVAL in carrier.capabilities) {
             approvals.accept(id, sessionId, frame)
         } else emptyList()
-        val (decoded, ended) = projectFollowFrame(id, target, frame.value, approvalEvents)
+        val (decoded, ended) = synchronized(target) {
+            target.projectFollowFrame(id, frame.value, approvalEvents, questions.takeIf { carrier.supportsAgentQuestions })
+        }
         if (ended != null) recordTurnEnd(id, target, ended)
         updatePendingGeneration(id, target)
         decoded.forEach { publish(id, it) }
-        approvalEvents.forEach { publish(id, it) }
         settleFollowTurnEnd(id, target, ended)
         activeConversationChanged()
     }
@@ -525,16 +521,6 @@ class RemoteConversationRepository(
         if (publishedTurnTerminals.add(id to terminal.generationId)) {
             eventSubscribers.observeOnEvent { onEvent(workspace.endpoint.key, event) }
         }
-    }
-
-    private fun projectFollowFrame(
-        id: String, target: RemoteTimelineProjection, frame: JsonValue, approvals: List<VerifiedConversationEvent>,
-    ): Pair<List<VerifiedConversationEvent>, RemoteFollowTurnEnd?> = synchronized(target) {
-        val result = target.applyFollowFrame(frame, approvals)
-        if (carrier.supportsAgentQuestions && result.second == null && target.generationState == GenerationState.RUNNING) {
-            target.questionTurn()?.let { questions.bindTurn(id, it) }
-        }
-        result
     }
 
     // 预加载只接收会话级待办，旧轮的正文和工具仍由历史读取处理。

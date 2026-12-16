@@ -16,7 +16,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableSharedFlow
 
 /** 用固定 Host 的 RPC 外形驱动真实协议载体，所有消息均为合成数据。 */
-internal class TimelineContractRpc(val backend: String, val archived: Boolean, private val older: Boolean = false) : RemoteRpcChannel {
+internal class TimelineContractRpc(val backend: String, val archived: Boolean, private val older: Boolean = false,
+    private val plain: Boolean = false,
+) : RemoteRpcChannel {
     val session = "history"
     override val scope = RemoteRpcConnectionScope("https://timeline.example", "account", "host", "client", "c", 1)
     override val events = MutableSharedFlow<RemoteRpcEvent>()
@@ -103,11 +105,13 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
         }
         update("user_message_chunk", "messageId" to "u", "content" to text("question", "user"))
         update("agent_thought_chunk", "content" to text(" "))
-        update("agent_thought_chunk", "content" to text("inspect"))
-        update("agent_message_chunk", "content" to text("progress"))
-        for (id in listOf("one", "two")) {
-            update("tool_call", "toolCallId" to id, "title" to "read", "status" to "in_progress")
-            update("tool_call_update", "toolCallId" to id, "status" to "completed")
+        if (!plain) {
+            update("agent_thought_chunk", "content" to text("inspect"))
+            update("agent_message_chunk", "content" to text("progress"))
+            for (id in listOf("one", "two")) {
+                update("tool_call", "toolCallId" to id, "title" to "read", "status" to "in_progress")
+                update("tool_call_update", "toolCallId" to id, "status" to "completed")
+            }
         }
         update("agent_message_chunk", "content" to text("answer"))
         update("prompt_completed", "stopReason" to "end_turn")
@@ -123,12 +127,14 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
         notice("item/started", "item" to obj("id" to "u", "type" to "userMessage", "content" to listOf(obj("type" to "text", "text" to "question"))))
         receipt.complete(obj("turn" to obj("id" to "native", "status" to "inProgress", "items" to emptyList<String>())))
         notice("item/completed", "item" to obj("type" to "reasoning", "id" to "empty", "summary" to listOf("")))
-        notice("item/completed", "item" to obj("type" to "reasoning", "id" to "r", "summary" to listOf("inspect")))
-        notice("item/completed", "item" to obj("type" to "agentMessage", "id" to "p",
-            "text" to "progress", "phase" to "commentary"))
-        for (id in listOf("one", "two")) {
-            notice("item/completed", "item" to obj("type" to "commandExecution", "id" to id,
-                "command" to "read", "status" to "completed", "exitCode" to 0))
+        if (!plain) {
+            notice("item/completed", "item" to obj("type" to "reasoning", "id" to "r", "summary" to listOf("inspect")))
+            notice("item/completed", "item" to obj("type" to "agentMessage", "id" to "p",
+                "text" to "progress", "phase" to "commentary"))
+            for (id in listOf("one", "two")) {
+                notice("item/completed", "item" to obj("type" to "commandExecution", "id" to id,
+                    "command" to "read", "status" to "completed", "exitCode" to 0))
+            }
         }
         notice("item/agentMessage/delta", "itemId" to "a", "delta" to "ans")
         notice("item/completed", "item" to obj("type" to "agentMessage", "id" to "a",
@@ -170,11 +176,13 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
         record("turn/start", obj("turn" to 1, "nativeTurnId" to "native"))
         record("user/message", obj("id" to identity("u"), "role" to "user", "source" to
             obj("kind" to "user", "rpcId" to requestId), "content" to listOf(text("question", "user"))))
-        assistant("r", obj("type" to "reasoning", "text" to "inspect"))
-        assistant("p", text("progress"))
-        for (id in listOf("one", "two")) {
-            record("tool/call", obj("turn" to 1, "step" to 1, "name" to "read", "callId" to id, "arguments" to "{}"))
-            record("tool/result", obj("turn" to 1, "step" to 1, "callId" to id, "output" to "ok"))
+        if (!plain) {
+            assistant("r", obj("type" to "reasoning", "text" to "inspect"))
+            assistant("p", text("progress"))
+            for (id in listOf("one", "two")) {
+                record("tool/call", obj("turn" to 1, "step" to 1, "name" to "read", "callId" to id, "arguments" to "{}"))
+                record("tool/result", obj("turn" to 1, "step" to 1, "callId" to id, "output" to "ok"))
+            }
         }
         assistant("a", text("answer"))
         record("turn/end", obj("turn" to 1, "nativeTurnId" to "native", "reason" to obj("kind" to "completed")))
