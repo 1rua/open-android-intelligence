@@ -60,12 +60,12 @@ class RemoteClientControlLifecycleTest {
         }
         override fun open(scopeKey: String, ciphertext: ByteArray, associatedData: ByteArray) = ciphertext.copyOf()
     }
-    private class EmptyHostHandler : RemoteRpcHostHandler {
+    internal class EmptyHostHandler : RemoteRpcHostHandler {
         override fun events(scope: com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope) = emptyFlow<RemoteRpcEvent>()
         override suspend fun invoke(scope: com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope,
             method: String, params: JsonValue.JObject) = obj()
     }
-    private data class Hello(val socket: WebSocket, val payload: JsonValue.JObject) {
+    internal data class Hello(val socket: WebSocket, val payload: JsonValue.JObject) {
         val role: String get() = payload.requiredText("role")
     }
     /** 只挂起第一个任务（Client 账号循环）的首次恢复，收包协程仍能处理服务端关闭。 */
@@ -84,7 +84,7 @@ class RemoteClientControlLifecycleTest {
             worker.dispatch(context, block)
         }
     }
-    private class Fixture(private val hostHandler: RemoteRpcHostHandler? = null,
+    internal class Fixture(private val hostHandler: RemoteRpcHostHandler? = null,
         dispatcher: CoroutineDispatcher = Dispatchers.Default, private val beforeClientAck: () -> Unit = {},
         private val reconnectPolicy: RemoteReconnectPolicy = RemoteReconnectPolicy(),
         private val reconnectRandom: () -> Double = { 0.5 },
@@ -93,6 +93,7 @@ class RemoteClientControlLifecycleTest {
         val server = MockWebServer()
         val parent = CoroutineScope(SupervisorJob() + dispatcher)
         val sockets = CopyOnWriteArrayList<WebSocket>()
+        val closedSockets = CopyOnWriteArrayList<WebSocket>()
         val registrations = CopyOnWriteArrayList<JsonValue.JObject>()
         val registrationAuthorizations = CopyOnWriteArrayList<String>()
         val registrationTokens = CopyOnWriteArrayList<Pair<String, String>>()
@@ -147,28 +148,8 @@ class RemoteClientControlLifecycleTest {
                         accountTokenRequests += request.getHeader("Authorization").orEmpty()
                         json(obj("account" to "owner"))
                     }
-                    request.path == "/api/v1/auth/refresh" -> {
-                        val body = com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson.parse(request.body.readUtf8()).objectValue()
-                        refreshRequests += body
-                        if (rejectRefreshAsReused) json(obj("error" to obj("code" to "TOKEN_REUSED"))).setResponseCode(401)
-                        else json(obj("accessToken" to refreshedHostAccessToken, "accessTokenExpiresAt" to System.currentTimeMillis() + 600_000,
-                            "refreshToken" to "refreshed-host-refresh-token", "refreshTokenExpiresAt" to System.currentTimeMillis() + 1_200_000))
-                    }
-                    request.path == "/api/v1/devices/register" -> {
-                        val device = com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson.parse(request.body.readUtf8()).objectValue().value("device").objectValue()
-                        val role = device.requiredText("role")
-                        registrations += device
-                        registrationAuthorizations += request.getHeader("Authorization").orEmpty()
-                        if (role == "host" && rejectHostRegistration || role == "client" && rejectClientRegistration) {
-                            rejectedRegistrationRoles += role
-                            json(obj("error" to obj("code" to registrationRejectionCode))).setResponseCode(registrationRejectionStatus)
-                        } else {
-                            val accessToken = registrationAccessToken(role)
-                            registrationTokens += role to accessToken
-                            json(obj("accessToken" to accessToken, "accessTokenExpiresAt" to System.currentTimeMillis() + 600_000,
-                                "refreshToken" to "refresh-$role-token-0001", "refreshTokenExpiresAt" to System.currentTimeMillis() + 1_200_000))
-                        }
-                    }
+                    request.path == "/api/v1/auth/refresh" -> refresh(request)
+                    request.path == "/api/v1/devices/register" -> register(request)
                     request.path?.startsWith("/api/v1/devices?") == true -> {
                         val items = if (includeRegisteredHost.get()) {
                             registrations.filter { it.requiredText("role") == "host" }.map { device ->
@@ -232,7 +213,13 @@ class RemoteClientControlLifecycleTest {
                                 "connect.accepted", "connect.rejected" -> peerReplies += frame.type to frame.payload.optionalText("code")
                             }
                         }
-                        override fun onClosing(socket: WebSocket, code: Int, reason: String) { socket.close(code, reason) }
+                        override fun onClosing(socket: WebSocket, code: Int, reason: String) {
+                            closedSockets += socket
+                            socket.close(code, reason)
+                        }
+                        override fun onFailure(socket: WebSocket, failure: Throwable, response: Response?) {
+                            closedSockets += socket
+                        }
                     })
                     else -> MockResponse().setResponseCode(404)
                 }
@@ -250,6 +237,28 @@ class RemoteClientControlLifecycleTest {
                 },
                 { atomic, stream -> atomic.finishWrite(stream) })
             runtime = newRuntime()
+        }
+        private fun refresh(request: RecordedRequest): MockResponse {
+            val body = com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson.parse(request.body.readUtf8()).objectValue()
+            refreshRequests += body
+            return if (rejectRefreshAsReused) json(obj("error" to obj("code" to "TOKEN_REUSED"))).setResponseCode(401)
+            else json(obj("accessToken" to refreshedHostAccessToken, "accessTokenExpiresAt" to System.currentTimeMillis() + 600_000,
+                "refreshToken" to "refreshed-host-refresh-token", "refreshTokenExpiresAt" to System.currentTimeMillis() + 1_200_000))
+        }
+        private fun register(request: RecordedRequest): MockResponse {
+            val device = com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson.parse(request.body.readUtf8()).objectValue().value("device").objectValue()
+            val role = device.requiredText("role")
+            registrations += device
+            registrationAuthorizations += request.getHeader("Authorization").orEmpty()
+            return if (role == "host" && rejectHostRegistration || role == "client" && rejectClientRegistration) {
+                rejectedRegistrationRoles += role
+                json(obj("error" to obj("code" to registrationRejectionCode))).setResponseCode(registrationRejectionStatus)
+            } else {
+                val accessToken = registrationAccessToken(role)
+                registrationTokens += role to accessToken
+                json(obj("accessToken" to accessToken, "accessTokenExpiresAt" to System.currentTimeMillis() + 600_000,
+                    "refreshToken" to "refresh-$role-token-0001", "refreshTokenExpiresAt" to System.currentTimeMillis() + 1_200_000))
+            }
         }
         fun acknowledge(hello: Hello) {
             val role = hello.role
@@ -307,21 +316,15 @@ class RemoteClientControlLifecycleTest {
         fun pingCount(socket: WebSocket): Int = pingsBySocket[socket]?.get() ?: 0
         fun pongCount(role: String): Int = pongsByRole[role]?.get() ?: 0
         fun pongCount(socket: WebSocket): Int = pongsBySocket[socket]?.get() ?: 0
-        fun expireHostAccessToken() {
+        fun expireHostAccessToken() = expireAccessToken(RemoteRole.HOST)
+        fun expireClientAccessToken() = expireAccessToken(RemoteRole.CLIENT)
+        private fun expireAccessToken(role: RemoteRole) {
             val active = requireNotNull(runtime.account.value)
             val store = RemoteIdentityStore(vault, protector)
-            val scope = RemoteIdentityScope(active.origin, active.accountId, RemoteRole.HOST)
+            val scope = RemoteIdentityScope(active.origin, active.accountId, role)
             val current = requireNotNull(store.load(scope))
             val aged = current.copy(tokens = current.tokens.copy(accessTokenExpiresAt = System.currentTimeMillis() + 1_000))
-            assertNotNull("HOST 凭据过期时间更新失败", store.rotateTokens(scope, current, aged))
-        }
-        fun expireClientAccessToken() {
-            val active = requireNotNull(runtime.account.value)
-            val store = RemoteIdentityStore(vault, protector)
-            val scope = RemoteIdentityScope(active.origin, active.accountId, RemoteRole.CLIENT)
-            val current = requireNotNull(store.load(scope))
-            val aged = current.copy(tokens = current.tokens.copy(accessTokenExpiresAt = System.currentTimeMillis() + 1_000))
-            assertNotNull("CLIENT 凭据过期时间更新失败", store.rotateTokens(scope, current, aged))
+            assertNotNull("角色凭据过期时间更新失败", store.rotateTokens(scope, current, aged))
         }
         fun failNextCredentialSeal() = protector.failNextSeal()
         fun failedCredentialSeals(): Int = protector.failedSeals.get()
@@ -329,20 +332,11 @@ class RemoteClientControlLifecycleTest {
         fun failedRoleTerminalWrites(): Int = failedRoleTerminals.get()
         override fun close() { runBlocking { runtime.logout() }; parent.cancel(); server.shutdown() }
         private fun json(value: JsonValue) = MockResponse().setHeader("Content-Type", "application/json").setBody(Json.canonical(value))
-
         companion object {
             const val passwordAccountToken = "password-account-token"
             const val clientAccessToken = "client-access-token-0001"
             const val hostAccessToken = "host-access-token-0001"
             const val refreshedHostAccessToken = "refreshed-host-access-token-0001"
-        }
-    }
-    private suspend fun await(condition: () -> Boolean) = withTimeout(5_000) { while (!condition()) delay(5) }
-    private suspend fun await(description: String, detail: () -> String, condition: () -> Boolean) {
-        try {
-            await(condition)
-        } catch (timeout: TimeoutCancellationException) {
-            throw AssertionError("$description：${detail()}", timeout)
         }
     }
     private suspend fun pumpUntil(scheduler: TestCoroutineScheduler, condition: () -> Boolean) = await {
@@ -1148,6 +1142,7 @@ class RemoteClientControlLifecycleTest {
     @Test fun 双角色后台待命后进入前台只补Client且不重复Host(): Unit = runBlocking {
         Fixture(EmptyHostHandler()).use { fixture ->
             fixture.login()
+            assertTrue(fixture.runtime.setHostStandbyEnabled(requireNotNull(fixture.runtime.account.value), true))
             await {
                 fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED &&
                     fixture.runtime.hostState.value == RemoteHostConnectionState.ONLINE &&
@@ -1188,6 +1183,7 @@ class RemoteClientControlLifecycleTest {
     @Test fun Host凭据暂锁时待命保持在线门闩且解锁后只重读Host(): Unit = runBlocking {
         Fixture(EmptyHostHandler()).use { fixture ->
             fixture.login()
+            assertTrue(fixture.runtime.setHostStandbyEnabled(requireNotNull(fixture.runtime.account.value), true))
             await {
                 fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED &&
                     fixture.runtime.hostState.value == RemoteHostConnectionState.ONLINE &&

@@ -67,6 +67,8 @@ class AndroidRemoteIdentityProtector : RemoteIdentityProtector {
 
 data class RemoteActiveAccount(val origin: String, val accountId: String, val epoch: Long, val loginAttemptId: String? = null)
 
+internal const val REMOTE_HOST_STANDBY_RECORD = "remote-host-standby-v1"
+
 /**
  * 两个角色与活动账号/撤销代际位于同一个加密 AtomicFile 信封，所有读改写受文件锁保护。
  * 退出先提交 inactive 与更高代际；角色清理失败或进程重启都不能重新恢复旧活动账号。
@@ -218,7 +220,7 @@ class RemoteCredentialVault internal constructor(
         saveRevocation(true)
         val state = load(); val next = Math.addExact(state.epoch, 1)
         val records = state.active?.let { state.records - RemotePushClientCredentialStore.credentialKey(it) } ?: state.records
-        save(state.copy(epoch = next, active = null, records = records, failures = RoleFailures()))
+        save(state.copy(epoch = next, active = null, records = records - REMOTE_HOST_STANDBY_RECORD, failures = RoleFailures()))
         saveRevocation(false)
         return next
     }
