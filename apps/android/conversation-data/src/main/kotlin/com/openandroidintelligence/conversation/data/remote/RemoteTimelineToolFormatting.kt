@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.model.ToolCallPairing
 import com.openandroidintelligence.conversation.model.FileChangeEntry
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.logging.Level
 import java.util.logging.Logger
@@ -356,4 +357,25 @@ internal fun extractToolCallIdsForDurableEvent(eventType: String?, data: JsonVal
         return listOfNotNull(outer)
     }
     return emptyList()
+}
+
+/** 统一判定 Codex / 原生协议的内部条目（如 `contextCompaction`、`codex.compaction`、`hookPrompt`），实时与历史入口共用。 */
+internal fun isHiddenProtocolToolPayload(value: JsonValue): Boolean {
+    val candidates = listOfNotNull(
+        value.nonBlankText("type"),
+        value.nonBlankText("kind"),
+        value.nonBlankText("itemType"),
+        value.nonBlankText("item_type"),
+        value.nonBlankText("name"),
+        value.nonBlankText("toolName"),
+        value.nonBlankText("tool_name"),
+        value.nonBlankText("tool"),
+        value.at("item")?.nonBlankText("type"),
+        value.at("item")?.nonBlankText("name"),
+        value.at("toolCall")?.nonBlankText("name"),
+        value.at("toolCall")?.nonBlankText("type"),
+        value.at("tool_call")?.nonBlankText("name"),
+        value.at("function")?.nonBlankText("name"),
+    )
+    return candidates.any { ContextInjectionFilter.isHiddenProtocolItemType(it) }
 }

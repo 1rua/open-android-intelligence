@@ -2,6 +2,7 @@ package com.openandroidintelligence.mobile
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.conversation.model.CatalogVersion
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.LocalSendAtom
@@ -10,6 +11,8 @@ import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.ReplyPhase
+import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
+import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
@@ -17,14 +20,28 @@ import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.conversation.state.Loadable
+import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.conversation.state.WorkbenchUiState
+import com.openandroidintelligence.conversation.workbench.ExecutionStep
+import com.openandroidintelligence.conversation.workbench.TimelineDisplayItem
+import com.openandroidintelligence.conversation.workbench.TimelineDisplayModel
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
 import com.openandroidintelligence.mobile.conversations.OfflineMirrorRepository
 import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -73,9 +90,104 @@ class NativeTimelineMirrorFactsTest {
             assertEquals(listOf(3L, 5L), recovered.steps.map { it.orderSequence })
             assertEquals(NativeExecutionStatus.COMPLETED, recovered.steps.first().status)
             assertEquals("result", recovered.steps.first().output)
+            withOfflineWorkbench(reopened) { _, opened ->
+                val items = opened.displayItems()
+                assertEquals("纯工具轮应展示为一张过程卡", 1, items.size)
+                val run = (items.single() as TimelineDisplayItem.Execution).run
+                val tools = run.steps.filterIsInstance<ExecutionStep.ToolCall>()
+                assertEquals(listOf("scan", "write"), tools.map { it.nativeStepId })
+                assertEquals("result", tools.first().block.output)
+                assertFalse(run.hasFinalAnswer)
+            }
         } finally {
             reopened.wipe()
         }
+    }
+
+    @Test fun `同页未展开的旧提示只在展开后展示关联工具`() = runTest {
+        val oldPrompt = oldPrompt().copy(clientMessageId = client)
+        val event = oldExecution().copy(clientMessageId = client.value)
+        assertUnfoldedTool(listOf(oldPrompt), event)
+    }
+
+    @Test fun `仅由工具编号关联的旧执行事实随对应旧页展开`() = runTest {
+        val event = oldExecution()
+        val archivedTool = TimelineMessage("archived-tool", "assistant", emptyList(), 20,
+            conversationId = conversation, bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE, executionSteps = event.steps)
+        assertUnfoldedTool(listOf(oldPrompt(), archivedTool), event)
+    }
+
+    private fun oldPrompt() = TimelineMessage("old-prompt", "user", listOf(MessagePart.Text("旧提示")), 10,
+        conversationId = conversation, bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE)
+
+    private fun oldExecution(): VerifiedConversationEvent.ExecutionStepsUpdated {
+        val oldTool = NativeExecutionStep("old-scan", "call", "read", "older.txt",
+            occurredAt = 20, status = NativeExecutionStatus.COMPLETED)
+        return VerifiedConversationEvent.ExecutionStepsUpdated("older-tools", 20, conversation, "old-turn", 1, listOf(oldTool))
+    }
+
+    private suspend fun assertUnfoldedTool(earlierRows: List<TimelineMessage>, oldEvent: VerifiedConversationEvent.ExecutionStepsUpdated) {
+        val oldPrompt = earlierRows.first()
+        val newPrompt = oldPrompt.copy(id = "new-prompt", parts = listOf(MessagePart.Text("新提示")), timestamp = 100,
+            clientMessageId = null, generationId = "new-turn")
+        val page = TimelinePage(earlierRows + newPrompt, null, recentTurnStartId = newPrompt.id,
+            earlierTurnStartIds = listOf(oldPrompt.id), executionEvents = listOf(oldEvent))
+        val writer = openMirror()
+        try {
+            val read = writer.progressiveHistory.beginRecentWindow(conversation.value) { true }
+            writer.progressiveHistory.commitRecentWindow(conversation.value, read, page, allowCodexRecovery = false) { true }
+        } finally {
+            writer.closeStore()
+        }
+        val reopened = openMirror()
+        try {
+            assertEquals(listOf(oldEvent), OfflineMirrorRepository(reopened).readRecentHistory(conversation.value).executionEvents)
+            withOfflineWorkbench(reopened) { controller, opened ->
+                assertEquals(listOf(newPrompt.id), opened.displayItems().map { it.key })
+                controller.loadOlderHistory()
+                val expanded = withTimeout(5000) { controller.state.first { it.historyWindow.prependVersion == 1L } }
+                val items = expanded.displayItems()
+                assertEquals(listOf(oldPrompt.id, newPrompt.id), items.filterIsInstance<TimelineDisplayItem.Single>().map { it.key })
+                val run = items.filterIsInstance<TimelineDisplayItem.Execution>().single().run
+                assertEquals(oldEvent.steps.single().stepId, run.steps.filterIsInstance<ExecutionStep.ToolCall>().single().nativeStepId)
+            }
+        } finally {
+            reopened.wipe()
+        }
+    }
+
+    private suspend fun withOfflineWorkbench(
+        mirror: EncryptedConversationMirror,
+        verify: suspend (WorkbenchController, WorkbenchUiState) -> Unit,
+    ) = withContext(Dispatchers.Default) {
+        val lifetime = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = WorkbenchController(
+            scope = lifetime,
+            repository = OfflineMirrorRepository(mirror),
+            catalogRepository = object : AgentCommandCatalogRepository {
+                override suspend fun get(gatewayId: String, languageCode: String) =
+                    AgentCommandCatalog(CatalogVersion("1"), emptyList())
+            },
+            scopeFactory = { scope },
+            persistence = mirror,
+            initialOnline = false,
+            allowSending = false,
+        )
+        try {
+            controller.openThread(conversation.value)
+            val opened = withTimeout(5000) {
+                controller.state.first { it.activeThreadId == conversation.value && it.timeline !is Loadable.Loading }
+            }
+            verify(controller, opened)
+        } finally {
+            controller.closeAndAwait()
+            lifetime.cancel()
+        }
+    }
+
+    private fun WorkbenchUiState.displayItems(): List<TimelineDisplayItem> {
+        val rows = (displayedTimeline as? Loadable.Ready)?.value.orEmpty()
+        return TimelineDisplayModel().build(rows, generation, generationId)
     }
 
     @Test fun `真实旧版加密行读取后可补证且迟到旧快照不能降级`() = runTest {

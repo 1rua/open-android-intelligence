@@ -182,7 +182,7 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
             assistant("p", text("progress"))
             for (id in listOf("one", "two")) {
                 record("tool/call", obj("turn" to 1, "step" to 1, "name" to "read", "callId" to id, "arguments" to "{}"))
-                record("tool/result", obj("turn" to 1, "step" to 1, "callId" to id, "output" to "ok"))
+                record("tool/result", obj("turn" to 1, "step" to 1, "callId" to id, "output" to "$id-result"))
             }
         }
         assistant("a", text("answer"))

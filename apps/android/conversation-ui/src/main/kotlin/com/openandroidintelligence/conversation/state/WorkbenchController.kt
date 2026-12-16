@@ -298,16 +298,6 @@ class WorkbenchController(
     private val frozenBatches=LinkedHashMap<String,SavedBatch>()
     private val collectingUnits=LinkedHashMap<String,Pair<String,OutgoingMessage>>()
     private val mirrored = LinkedHashMap<String, TimelineMessage>()
-    private data class NativeExecutionFacts(
-        val revision: Long,
-        val occurredAt: Long,
-        val steps: List<NativeExecutionStep>,
-        val presentationOrigins: Map<String, StreamPresentationOrigin>,
-        val clientMessageId: String?,
-        val userMessageId: String?,
-    )
-    // Native tool observations are view facts, not Assistant messages. They must
-    // never enter mirrored history or its message/content revision domain.
     private val executionFacts = LinkedHashMap<Pair<String, String>, NativeExecutionFacts>()
     private val turnFileChanges = WorkbenchTurnFileChanges(MAX_TURN_FILE_CHANGES)
     private val provisionalGenerationAliases = LinkedHashMap<Pair<String, String>, String>()
@@ -344,7 +334,7 @@ class WorkbenchController(
         timelineEvents.retractProjection(messageId, revision) { streamPresentations.remove(it) }
 
     private fun snapshotProjectionRows(threadId: String, page: TimelinePage, older: Boolean = false): List<TimelineMessage> {
-        page.executionEvents.filter { it.conversationId.value == threadId }.forEach(::recordExecutionFacts)
+        page.executionEvents.filter { it.conversationId.value == threadId }.forEach { recordExecutionFacts(it, fromHistory = true) }
         page.projectionRetractions.forEach { (id, revision) ->
             if (id !in page.deletedMessageIds && snapshotDeletedIdsByThread[threadId]?.contains(id) != true) {
                 retractMirroredProjection(id, revision)
@@ -404,18 +394,11 @@ class WorkbenchController(
 
     private fun canonicalStepId(stepId: String): String = workbenchCanonicalStepId(stepId)
 
-    private data class ExecutionRecordPlan(
-        val event: VerifiedConversationEvent.ExecutionStepsUpdated,
-        val targetKey: Pair<String, String>,
-        val incomingStepIds: Set<String>,
-        val merge: WorkbenchExecutionMerge,
-    )
-
-    private fun recordExecutionFacts(event: VerifiedConversationEvent.ExecutionStepsUpdated) {
+    private fun recordExecutionFacts(event: VerifiedConversationEvent.ExecutionStepsUpdated, fromHistory: Boolean = false) {
         if (!workbenchValidExecutionEvent(event)) return
         val key = event.conversationId.value to event.generationId
         val previous = executionFacts[key]
-        if (!acceptExecutionFacts(event, previous)) return
+        if (!acceptExecutionFacts(event, previous, fromHistory)) return
         val incomingStepIds = event.steps.mapTo(hashSetOf()) { canonicalStepId(it.stepId) }
         val provisional = ToolCallPairing.isProvisionalGenerationId(event.generationId)
         val overlaps = overlappingExecutionFacts(event, incomingStepIds, provisional)
@@ -426,6 +409,7 @@ class WorkbenchController(
         if (!provisional) {
             overlaps.forEach { (provisionalKey, facts) -> mergeProvisionalExecutionFacts(plan, provisionalKey, facts) }
         } else if (targetKey != key) {
+            historyWindow.moveExecutionSteps(key, targetKey, incomingStepIds)
             rememberProvisionalGenerationAlias(event.conversationId.value, event.generationId, targetKey.second)
         }
         targetPrevious?.steps?.forEach { merge.addCanonicalStep(workbenchCanonicalStep(it)) }
@@ -450,11 +434,12 @@ class WorkbenchController(
     private fun acceptExecutionFacts(
         event: VerifiedConversationEvent.ExecutionStepsUpdated,
         previous: NativeExecutionFacts?,
+        fromHistory: Boolean,
     ): Boolean {
-        if (previous == null) return true
-        if (!workbenchAcceptsExecutionRevision(event, previous.revision, previous.steps)) return false
-        if (workbenchExecutionPromptConflicts(previous.clientMessageId, event.clientMessageId)) return false
-        return !workbenchExecutionPromptConflicts(previous.userMessageId, event.userMessageId)
+        if (workbenchExecutionPromptConflicts(previous?.clientMessageId, event.clientMessageId)) return false
+        if (workbenchExecutionPromptConflicts(previous?.userMessageId, event.userMessageId)) return false
+        if (fromHistory) historyWindow.includeExecutionSteps(event)
+        return previous == null || workbenchAcceptsExecutionRevision(event, previous.revision, previous.steps)
     }
 
     private fun overlappingExecutionFacts(
@@ -484,6 +469,7 @@ class WorkbenchController(
         facts: NativeExecutionFacts,
     ) {
         val remaining = mergeProvisionalExecutionSteps(plan, provisionalKey, facts)
+        historyWindow.moveExecutionSteps(provisionalKey, plan.targetKey, plan.incomingStepIds)
         plan.merge.mergeMetadata(facts.occurredAt, facts.clientMessageId, facts.userMessageId)
         if (remaining.isEmpty()) {
             executionFacts.remove(provisionalKey)
@@ -6762,8 +6748,7 @@ class WorkbenchController(
                     ),
                 )
             }
-            // 无 sourceMessageId 的步骤（含 Codex/Harness 实时工具事件）：
-            // 按步骤自身的协议 orderSequence、到达序或发生时间精确穿插在同回合思考与正文之间，禁止整包插队到思考上方。
+            // 按同轮顺序穿插没有来源消息的步骤。
             val legacy = missing.filter { it.sourceMessageId.isNullOrBlank() }
             if (legacy.isEmpty()) return@forEach
             val refreshedAnchors = result.withIndex().filter { (_, entry) ->
@@ -6774,12 +6759,11 @@ class WorkbenchController(
             val anchor = refreshedAnchors.singleOrNull()
             val messageIndex = result.indexOfFirst { !it.executionFact && !it.isUser && it.generationId == generationId }
             val hasExplicitOrdering = legacy.any { it.orderSequence != null || (it.occurredAt ?: 0L) > 0L }
-            // 无消息锚点的活动轮也可展示已排序的调用。旧轮必须有自己的消息锚点。
             val activeTail = tracker?.generationId?.value == generationId &&
                 taskState(generationId) in setOf(GenerationState.RUNNING, GenerationState.QUEUED, GenerationState.CANCEL_REQUESTED)
             val minIndex = anchor?.index?.plus(1) ?: messageIndex.takeIf { it >= 0 }
                 ?: (result.indexOfLast { it.generationId != generationId } + 1).takeIf { activeTail && hasExplicitOrdering }
-                ?: return@forEach
+                ?: return@forEach historyWindow.insertStandaloneExecution(result, identity, legacy, facts, terminal, ::buildFactEntry)
             val maxIndex = ((minIndex until result.size).firstOrNull { idx ->
                 result[idx].isUser && result[idx].generationId != generationId
             }) ?: result.size

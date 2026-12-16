@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.state
 
+import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.model.ToolCallPairing
@@ -40,6 +41,44 @@ internal fun workbenchAcceptsExecutionRevision(
 
 internal fun workbenchExecutionPromptConflicts(previous: String?, incoming: String?): Boolean =
     previous != null && !incoming.isNullOrBlank() && previous != incoming
+
+/** 无可用消息锚点时保留独立工具轮，跨轮只能用时间寻找下一条用户分界。 */
+internal fun WorkbenchHistoryWindow.insertStandaloneExecution(
+    entries: MutableList<TimelineEntry>,
+    identity: Pair<String, String>,
+    candidates: List<NativeExecutionStep>,
+    facts: NativeExecutionFacts,
+    terminal: Boolean,
+    buildEntry: (String, String, List<NativeExecutionStep>, NativeExecutionFacts, Long, Boolean, ClientMessageId?) -> TimelineEntry,
+) {
+    val steps = executionStepsInWindow(identity, candidates)
+    if (steps.isEmpty()) return
+    val ordered = steps.sortedBy { it.orderSequence ?: Long.MAX_VALUE }
+    val first = ordered.first()
+    val generationId = identity.second
+    val timestamp = first.occurredAt?.takeIf { it > 0L } ?: facts.occurredAt
+    val key = "execution-fact:$generationId:${first.stepId}"
+    val row = buildEntry(key, generationId, ordered, facts, timestamp, terminal, null)
+    val nextTurn = entries.indexOfFirst { it.isUser && timestamp > 0L && it.timestamp > timestamp }
+    entries.add(if (nextTurn >= 0) nextTurn else entries.size, row)
+}
+
+/** 原生工具是独立的展示事实，版本号与正文版本各自维护。 */
+internal data class NativeExecutionFacts(
+    val revision: Long,
+    val occurredAt: Long,
+    val steps: List<NativeExecutionStep>,
+    val presentationOrigins: Map<String, StreamPresentationOrigin>,
+    val clientMessageId: String?,
+    val userMessageId: String?,
+)
+
+internal data class ExecutionRecordPlan(
+    val event: VerifiedConversationEvent.ExecutionStepsUpdated,
+    val targetKey: Pair<String, String>,
+    val incomingStepIds: Set<String>,
+    val merge: WorkbenchExecutionMerge,
+)
 
 /** 仅保存一次投影的中间结果，不持有控制器中的状态。 */
 internal class WorkbenchExecutionMerge(
