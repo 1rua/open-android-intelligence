@@ -195,6 +195,7 @@ private fun creationFailure(value: String): Int? = when {
 }
 
 private fun requestFailure(value: String): Int? = when {
+    value == com.openandroidintelligence.conversation.state.LOCAL_RECOVERY_SEND_FAILED -> UiR.string.conv_composer_delivery_failed
     value.contains("RENAME") || value.contains("TITLE_UPDATE") -> UiR.string.conv_state_rename_failed
     value.contains("REQUEST_BODY_INVALID") -> UiR.string.conv_state_request_body_invalid
     value.contains("CURSOR_EXPIRED") -> UiR.string.conv_state_cursor_expired

@@ -36,6 +36,7 @@ internal fun decodeWorkbenchCheckpoint(
         draftVersion = JsonFields.long(doc, "draftVersion") ?: checkpoint.draftRevision,
         composerDrafts = JsonFields.objects(doc, "composerDrafts").map(::decodeDraft),
         pendingSubmissions = JsonFields.objects(doc, "pendingSubmissions").map(::decodeSubmission),
+        localRecoveryDrafts = JsonFields.objects(doc, "localRecoveryDrafts").map(::decodeLocalRecoveryDraft),
     )
 }
 
@@ -51,11 +52,27 @@ internal fun messageGenerations(doc: JsonValue.JObject) = JsonFields.objects(doc
 private fun decodeRevisions(doc: JsonValue.JObject) = JsonFields.obj(JsonFields.field(doc, "revisions"))?.fields.orEmpty()
     .associate { (id, value) -> id to ((value as? JsonValue.JNumber)?.raw?.toLongOrNull() ?: error("MIRROR_CORRUPTED")) }
 
+internal fun encodeSavedSubmission(item: SavedSubmission) = mapOf("text" to item.text,
+    "ids" to item.attachmentIds, "revision" to item.revision, "conversationId" to item.conversationId,
+    "clientMessageId" to item.clientMessageId, "delivery" to item.delivery.wireValue, "generationId" to item.generationId)
+
+internal fun encodeLocalRecoveryDraft(draft: SavedLocalRecoveryDraft) = mapOf("conversationId" to draft.conversationId,
+    "clientMessageId" to draft.clientMessageId, "text" to draft.text, "revision" to draft.revision,
+    "attachments" to draft.attachments.map(::encodeCheckpointAttachment))
+
+internal fun encodeCheckpointAttachment(a: AttachmentDraft) = mapOf("id" to a.id.value, "name" to a.filename, "mediaType" to a.mediaType,
+    "size" to a.sizeBytes, "sha256" to a.sha256, "state" to a.state.name)
+
 private fun decodeSubmission(doc: JsonValue.JObject) = SavedSubmission(
     required(doc, "text"), JsonFields.strings(doc, "ids"), JsonFields.long(doc, "revision") ?: 0L,
     JsonFields.string(doc, "conversationId"), required(doc, "clientMessageId"),
     MessageDeliveryMode.entries.firstOrNull { it.wireValue == JsonFields.string(doc, "delivery") } ?: MessageDeliveryMode.NORMAL,
     JsonFields.string(doc, "generationId"),
+)
+
+private fun decodeLocalRecoveryDraft(doc: JsonValue.JObject) = SavedLocalRecoveryDraft(
+    required(doc, "conversationId"), required(doc, "clientMessageId"), required(doc, "text"),
+    JsonFields.long(doc, "revision") ?: 0L, JsonFields.objects(doc, "attachments").map(::decodeCheckpointAttachment),
 )
 
 private fun decodeBatch(doc: JsonValue.JObject) = SavedBatch(

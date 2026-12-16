@@ -50,6 +50,26 @@ class EncryptedMirrorRecoveryTest {
         assertEquals("旧草稿", legacy.draft)
     }
 
+    @Test fun `加密镜像重开后独立保留恢复期原稿及附件顺序`() {
+        val owner = scope.copy(profileId = "local_recovery")
+        val first = AttachmentDraft(AttachmentDraftId("first"), "一.png", "image/png", 1L, "sha256:" + "a".repeat(64),
+            AttachmentState.VERIFIED)
+        val second = first.copy(id = AttachmentDraftId("second"), filename = "二.png")
+        val failed = SavedLocalRecoveryDraft("conv_a", "cm_unsent", "整条原稿", 7L, listOf(first, second))
+        val next = SavedComposerDraft("conv_a", "继续编辑", 8L, emptyList())
+        val initial = WorkbenchCheckpoint(emptyList(), "conv_a", "", emptyList(), emptyMap(), next.text, next.revision,
+            emptyList(), null, emptySet(), emptySet(), composerDrafts = listOf(next), draftExplicit = true)
+        EncryptedConversationMirror(context, owner, key).save(initial)
+        assertTrue(EncryptedConversationMirror(context, owner, key).load()!!.localRecoveryDrafts.isEmpty())
+
+        EncryptedConversationMirror(context, owner, key).save(initial.copy(localRecoveryDrafts = listOf(failed)))
+        val reopened = EncryptedConversationMirror(context, owner, key).load()!!
+        assertEquals(listOf(failed), reopened.localRecoveryDrafts)
+        assertEquals(listOf(next), reopened.composerDrafts)
+        assertNull(reopened.submission)
+        assertTrue(reopened.pendingSubmissions.isEmpty())
+    }
+
     @Test fun aCrashAfterCursorCommitBeforeControllerDeliveryRetainsCancellationAndRevisionedAssociations() = runTest {
         val testScope=scope.copy(profileId="cursor_cancel_crash")
         val dispatcher=StandardTestDispatcher(testScheduler)

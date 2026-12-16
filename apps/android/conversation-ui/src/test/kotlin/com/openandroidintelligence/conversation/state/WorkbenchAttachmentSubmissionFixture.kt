@@ -43,11 +43,15 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 
 @OptIn(ExperimentalCoroutinesApi::class)
-internal fun TestScope.openAttachmentWorkbench(withMedia: Boolean = false): AttachmentSubmissionFixture {
+internal fun TestScope.openAttachmentWorkbench(
+    withMedia: Boolean = false,
+    localSendRecoveryClock: () -> Long = { testScheduler.currentTime },
+    checkpoint: WorkbenchCheckpoint? = null,
+): AttachmentSubmissionFixture {
     val host = AttachmentSubmissionHost()
     val fixtureMedia = if (withMedia) AttachmentRecoveryMedia() else null
     val uploads = AttachmentSubmissionUploads()
-    val persistence = AttachmentSubmissionPersistence()
+    val persistence = AttachmentSubmissionPersistence(checkpoint)
     val catalog = object : AgentCommandCatalogRepository {
         override suspend fun get(gatewayId: String, languageCode: String) =
             AgentCommandCatalog(CatalogVersion("v1"), emptyList())
@@ -55,7 +59,9 @@ internal fun TestScope.openAttachmentWorkbench(withMedia: Boolean = false): Atta
     val workbench = WorkbenchController(workbenchTestScope(), host, catalog,
         { ConversationScope("profile", "gateway", "account", "install") }, attachmentCoordinator = uploads,
         media = fixtureMedia, persistence = persistence, persistenceDispatcher = StandardTestDispatcher(testScheduler),
-        replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false))
+        replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false)).apply {
+        this.localSendRecoveryClock = localSendRecoveryClock
+    }
     runCurrent()
     workbench.openThread(ATTACHMENT_THREAD)
     runCurrent()
@@ -184,10 +190,11 @@ internal class AttachmentSubmissionUploads : AttachmentDraftCoordinator {
     }
 }
 
-private class AttachmentSubmissionPersistence : WorkbenchPersistence {
+private class AttachmentSubmissionPersistence(initial: WorkbenchCheckpoint?) : WorkbenchPersistence {
     private val atoms = mutableMapOf<String, List<LocalSendAtom>>()
-    override fun load(): WorkbenchCheckpoint? = null
-    override fun save(checkpoint: WorkbenchCheckpoint) = Unit
+    private var checkpoint = initial
+    override fun load(): WorkbenchCheckpoint? = checkpoint
+    override fun save(checkpoint: WorkbenchCheckpoint) { this.checkpoint = checkpoint }
     override fun loadSendAtoms(conversationId: String) = atoms[conversationId].orEmpty()
     override fun saveSendAtoms(conversationId: String, atoms: List<LocalSendAtom>) {
         this.atoms[conversationId] = atoms

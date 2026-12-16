@@ -12,6 +12,19 @@ data class SavedSubmission(val text: String, val attachmentIds: List<String>, va
     val delivery: com.openandroidintelligence.conversation.ports.MessageDeliveryMode = com.openandroidintelligence.conversation.ports.MessageDeliveryMode.NORMAL,
     val generationId: String? = null)
 
+/** 本地等待结束后，仅由用户主动重试的正文和有序附件。 */
+data class SavedLocalRecoveryDraft(
+    val conversationId: String, val clientMessageId: String, val text: String, val revision: Long,
+    val attachments: List<AttachmentDraft>,
+)
+
+internal fun DraftSubmission.toSavedSubmission(): SavedSubmission? = takeIf { it.recoveryTarget == null }?.let {
+    SavedSubmission(it.text, it.attachmentIds, it.revision, it.conversationId, it.clientMessageId, it.delivery, it.expectedGenerationId)
+}
+
+internal fun SavedSubmission.toDraftSubmission(): DraftSubmission =
+    DraftSubmission(text, attachmentIds, revision, conversationId, clientMessageId, delivery = delivery, expectedGenerationId = generationId)
+
 data class SavedComposerDraft(val threadId: String?, val text: String, val revision: Long,
     val attachments: List<AttachmentDraft>, val explicit: Boolean = true)
 
@@ -58,6 +71,7 @@ data class WorkbenchCheckpoint(
     val draftVersion: Long = draftRevision,
     /** 读取时由当前会话的完整镜像确定，草稿检查点本身不能证明历史完整。 */
     val hasCompleteHistory: Boolean = false,
+    val localRecoveryDrafts: List<SavedLocalRecoveryDraft> = emptyList(),
 )
 
 interface WorkbenchPersistence {

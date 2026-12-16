@@ -112,10 +112,12 @@ fun ComposerBar(
     onDraftEdit: ((String, Long) -> Unit)? = null,
     onSubmitDraft: ((String, Long, MessageDeliveryMode) -> Long?)? = null,
     modelSelector: ComposerModelSelectorState? = null,
+    localSendRecoveryActive: Boolean = false,
+    recoveryContent: (@Composable () -> Unit)? = null,
 ) {
     val running = generation == GenerationState.RUNNING || generation == GenerationState.QUEUED
     val hasPendingAttachments = attachments.isNotEmpty()
-    val showBusyDeliveryChoice = running && (draft.isNotBlank() || hasPendingAttachments)
+    val showBusyDeliveryChoice = !localSendRecoveryActive && running && (draft.isNotBlank() || hasPendingAttachments)
     var deliveryMode by remember(editorKey, running) { mutableStateOf(MessageDeliveryMode.STEER) }
     var showAttachmentsSheet by remember(editorKey, LocalWorkbenchNavigationRevision.current) { mutableStateOf(false) }
 
@@ -145,6 +147,7 @@ fun ComposerBar(
         appearance = composerBarAppearance(applyImePadding),
         modifier = modifier,
         topSlot = {
+            recoveryContent?.invoke()
             ComposerBarTopSlot(
                 pendingDeliveries, onRetryPendingDelivery, attachments,
                 onRemoveAttachment, onRetryAttachment, showBusyDeliveryChoice, deliveryMode,
@@ -382,6 +385,16 @@ fun PendingDeliveryStrip(
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    DeliveryRows(deliveries, { onRetry() }, modifier)
+}
+
+@Composable
+internal fun DeliveryRows(
+    deliveries: List<PendingDelivery>,
+    onRetry: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    canRetry: Boolean = true,
+) {
     if (deliveries.isEmpty()) return
     Column(
         modifier = modifier
@@ -390,13 +403,13 @@ fun PendingDeliveryStrip(
         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
     ) {
         deliveries.forEach { delivery ->
-            PendingDeliveryItemRow(delivery = delivery, onRetry = onRetry)
+            PendingDeliveryItemRow(delivery, canRetry) { onRetry(delivery.clientMessageId.value) }
         }
     }
 }
 
 @Composable
-private fun PendingDeliveryItemRow(delivery: PendingDelivery, onRetry: () -> Unit) {
+private fun PendingDeliveryItemRow(delivery: PendingDelivery, canRetry: Boolean, onRetry: () -> Unit) {
     Surface(
         shape = MaterialTheme.shapes.small,
         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -430,7 +443,9 @@ private fun PendingDeliveryItemRow(delivery: PendingDelivery, onRetry: () -> Uni
                 }
             }
             if (delivery.state == PendingDeliveryState.FAILED) {
-                TextButton(onClick = onRetry) { Text(stringResource(UiR.string.conv_composer_delivery_retry)) }
+                TextButton(onClick = onRetry, enabled = canRetry) {
+                    Text(stringResource(UiR.string.conv_composer_delivery_retry))
+                }
             }
         }
     }
