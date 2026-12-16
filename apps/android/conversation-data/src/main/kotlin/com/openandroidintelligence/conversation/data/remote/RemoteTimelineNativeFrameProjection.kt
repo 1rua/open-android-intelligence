@@ -236,3 +236,19 @@ internal val CODEX_FUNCTION_CALL_TYPES = setOf("functionCall", "function_call")
 internal val CODEX_FUNCTION_RESULT_TYPES = setOf("functionCallOutput", "function_call_output")
 internal val CODEX_TOOL_ITEM_TYPES = CODEX_EXECUTION_ITEM_TYPES + CODEX_FUNCTION_CALL_TYPES + CODEX_FUNCTION_RESULT_TYPES
 internal val CODEX_TEAM_ITEM_TYPES = setOf("collabAgentToolCall", "subAgentActivity")
+
+internal fun identifiedAcpUserChunk(frame: JsonValue, nativeSessionId: String): Pair<String, JsonValue>? {
+    if (frame.text("method") != "session/update") return null
+    val params = frame.at("params") ?: return null
+    if (!matchesTimelineNativeSession(params, nativeSessionId)) return null
+    val update = params.at("update") ?: params
+    if (acpTimelineUpdateKind(update) != "user_message_chunk") return null
+    val messageId = update.text("messageId")?.takeIf { it.isNotBlank() } ?: return null
+    val content = visibleAcpUserBlock(params, update) ?: return null
+    return "remote-acp-user:message:$messageId" to content
+}
+
+internal fun visibleAcpUserBlock(params: JsonValue, update: JsonValue): JsonValue? {
+    if (isHiddenAcpTimelineUpdate(params, update)) return null
+    return update.at("content")?.takeIf { RemoteBodyVisibility.allowsUserBlock(it, inheritsHumanSource = false) }
+}

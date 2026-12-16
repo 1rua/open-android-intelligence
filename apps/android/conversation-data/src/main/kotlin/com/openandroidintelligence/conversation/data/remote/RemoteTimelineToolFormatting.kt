@@ -379,3 +379,9 @@ internal fun isHiddenProtocolToolPayload(value: JsonValue): Boolean {
     )
     return candidates.any { ContextInjectionFilter.isHiddenProtocolItemType(it) }
 }
+
+internal fun codexFileChangeSummary(changes: JsonValue.JArray): String? = changes.items.mapNotNull { change ->
+    val path = change.nonBlankText("path") ?: return@mapNotNull null
+    val kind = change.nonBlankText("kind") ?: change.at("kind")?.nonBlankText("type")
+    listOfNotNull(kind, path).joinToString(" ")
+}.joinToString("\n").takeIf { it.isNotEmpty() }

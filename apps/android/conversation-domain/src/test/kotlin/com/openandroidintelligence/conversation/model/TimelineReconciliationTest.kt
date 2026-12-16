@@ -59,6 +59,41 @@ class TimelineReconciliationTest {
         assertEquals(2, unknown.count { it.sender == "user" })
     }
 
+    @Test fun `两次本机同文同答之间保留另一设备的真实插话`() {
+        val first = reply("same", "a", 1)
+        val second = first.copy(id = "same-again", generationId = "b")
+        val archive = listOf(
+            archivedUser(1), first.saved(2),
+            archivedUser(3, "other").copy(parts = listOf(MessagePart.Text("Another question"))),
+            reply("interruption", "other", 4).saved(4, "other"),
+            archivedUser(5, "next"), second.saved(6, "next"),
+        )
+        val rows = mergeLocalSendAtoms(listOf(first, second) + archive, listOf(atom("a"), atom("b")))
+        assertEquals(listOf("a", "same", "user-3", "archive-4", "b", "same-again"), rows.map { it.id })
+    }
+
+    @Test fun `聚合播报工具终答遇到只含七次工具的归档仍保留九次与终答附件`() {
+        val tools = (1..9).map { read.copy(stepId = "call-$it") }
+        val live = reply("progressanswer", "a", 1).copy(
+            executionSteps = tools,
+            timelineSteps = tools.mapIndexed { i, tool -> ExecutionTimelineStep.ToolCallStep(tool, 8, i) },
+        )
+        val attachment = MessagePart.Attachment(AttachmentDraftId("photo"), "photo.png", "image/png")
+        val answer = reply("answer", "saved", 4)
+        val archive = listOf(
+            archivedUser(1), reply("progress", "saved", 2).saved(2),
+            reply("calls", "saved", 3).copy(parts = emptyList(),
+                executionSteps = tools.takeLast(7).map { it.copy(output = "ok") }).saved(3),
+            answer.saved(4).copy(parts = answer.parts + attachment, replyPhase = ReplyPhase.FINAL),
+        )
+        val rows = mergeLocalSendAtoms(listOf(live) + archive, listOf(atom("a")))
+        assertEquals(listOf("a", live.id), rows.map { it.id })
+        assertEquals(live.parts + attachment, rows.last().parts)
+        assertEquals(ReplyPhase.UNKNOWN, rows.last().replyPhase)
+        assertEquals(tools.map { it.stepId }, rows.last().executionSteps.map { it.stepId })
+        assertEquals(7, rows.last().executionSteps.count { it.output == "ok" })
+    }
+
     private fun atom(turn: String) = LocalSendAtom(
         thread, ClientMessageId(turn), question, 100, messageId = turn, generationId = turn,
         status = AgentMessageStatus.COMPLETED, sentAfterSequence = -1L, bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION,

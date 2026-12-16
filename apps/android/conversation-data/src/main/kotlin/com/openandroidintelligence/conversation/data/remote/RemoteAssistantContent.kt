@@ -264,6 +264,24 @@ internal class AssistantContent {
             }
         }
     }
+    /** 用块身份切分同一次尝试。各段仍共享原分片与工具快照。 */
+    fun bySection(sectionFor: (String) -> String): Map<String, AssistantContent> {
+        val result = linkedMapOf<String, AssistantContent>()
+        blocks.forEach { (key, block) ->
+            result.getOrPut(sectionFor(key), ::AssistantContent).blocks[key] = block
+        }
+        return result
+    }
+
+    fun blockKeys(): Set<String> = blocks.keys
+
+    fun hasBlocks(): Boolean = blocks.isNotEmpty()
+
+    fun bindToolSource(rowId: String): List<NativeExecutionStep> =
+        blocks.values.filterIsInstance<ContentBlock.Tool>().map { block ->
+            block.step.copy(sourceMessageId = rowId).also { block.step = it }
+        }
+
     fun toRawParts(): List<MessagePart> = blocks.values.mapNotNull { block ->
         if (block is ContentBlock.Text) MessagePart.Text(block.text.toString()) else null
     }

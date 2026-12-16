@@ -76,3 +76,14 @@ internal fun JsonValue.hasDurableHumanSource(message: JsonValue): Boolean =
 
 internal fun RemoteTimelineSource.archiveSequenceFor(previous: TimelineMessage?): Long? =
     previous?.historySequence ?: historySequence
+
+internal fun JsonValue.matchesAcpArchiveMessage(role: String, sourceKind: String, backend: String, nativeSessionId: String): Boolean {
+    val source = at("source") ?: return false
+    if (text("role") != role || source.text("kind") != sourceKind || array("content") == null) return false
+    if (role == "assistant" && source.text("provider") != backend) return false
+    val archiveSessionId = nativeSessionId.removePrefix("$backend:")
+    val prefix = "$backend-history:$archiveSessionId:"
+    val id = text("id") ?: return false
+    // Host 截断旧轮次时会重排事件序号，但仍保留原归档消息 ID。
+    return id.startsWith(prefix) && id.substring(prefix.length).toLongOrNull()?.let { it >= 0L } == true
+}

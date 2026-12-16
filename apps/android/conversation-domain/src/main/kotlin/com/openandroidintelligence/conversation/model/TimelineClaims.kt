@@ -41,31 +41,41 @@ fun List<TimelineMessage>.reconcileArchivedTurns(atoms: List<LocalSendAtom>): Li
     val archived = records.filter { it.historySequence != null }.groupBy { it.generationId }
         .values.map { it.sortedBy(TimelineMessage::historySequence) }
     val live = liveRows.groupBy { it.generationId }
-    val window = SubmissionWindow(atoms, archived)
-    val turns = live.values.mapNotNull { it.completedTurn(window) }
-    val matches = turns.mapNotNull { turn -> turn.match(archived)?.let { it.first().id to (turn to it) } }
-        .groupBy({ it.first }, { it.second })
-    return mergeReplays(matches.values.mapNotNull { it.singleOrNull() })
+    val byClient = atoms.associateBy { it.clientMessageId }
+    val turns = live.values.mapNotNull { it.completedTurn(byClient) }.associateBy { it.atom.clientMessageId }
+    val ordered = atoms.mapNotNull { turns[it.clientMessageId] }
+    val window = SubmissionWindow(archived)
+    val matches = ordered.groupBy { it.atom.sentAfterSequence }.values.flatMap(window::match)
+    return mergeReplays(matches.groupBy { it.second.first().id }.values.mapNotNull { it.singleOrNull() })
 }
 
 private fun TimelineMessage.isProjectionOf(turns: Set<String>): Boolean =
     generationId in turns && (historySequence == null || localPlaceholder || sender == "user" && clientMessageId != null)
 
-/** 发送记录按首次持久化顺序追加。没有新历史的连续发送各占一个位置。 */
-private class SubmissionWindow(atoms: List<LocalSendAtom>, archived: List<List<TimelineMessage>>) {
-    private val byClient = atoms.associateBy { it.clientMessageId }
-    private val submissions = atoms.filter { !it.isDeleted && it.status == AgentMessageStatus.COMPLETED }
-        .groupBy { it.sentAfterSequence }
-    private val visible = archived.flatten().mapNotNullTo(hashSetOf()) { it.historySequence }
-    private val users = archived.flatten().filter { it.sender == "user" }.mapNotNull { it.historySequence }.sorted()
+/** 归档允许夹杂其他终端的消息。只有从发送窗口两端核对得到同一位置时才认领。 */
+private class SubmissionWindow(archives: List<List<TimelineMessage>>) {
+    private val visible = archives.flatten().mapNotNullTo(hashSetOf()) { it.historySequence }
+    private val prompts = archives.filter { it.first().sender == "user" }.sortedBy { it.first().historySequence }
 
-    fun confirmed(user: TimelineMessage): LocalSendAtom? = byClient[user.clientMessageId]?.takeIf { it.confirms(user) }
+    fun match(turns: List<CompletedTurn>): List<Pair<CompletedTurn, List<TimelineMessage>>> {
+        val start = turns.first().atom.sentAfterSequence
+        val known = start != null && (start < 0 || start in visible)
+        val candidates = turns.map { turn -> turn.candidates(prompts, known) }
+        val earliest = align(candidates, prompts.indices)
+        val latest = align(candidates.asReversed(), prompts.indices.reversed()).asReversed()
+        return turns.mapIndexedNotNull { index, turn ->
+            val position = earliest[index]?.takeIf { it == latest[index] } ?: return@mapIndexedNotNull null
+            turn to prompts[position]
+        }
+    }
 
-    fun expectedPosition(atom: LocalSendAtom): Long? {
-        val start = atom.sentAfterSequence ?: return null
-        if (start >= 0 && start !in visible) return null
-        val index = submissions[start]?.indexOf(atom) ?: return null
-        return users.asSequence().filter { it > start }.elementAtOrNull(index)
+    private fun align(options: List<Set<Int>>, order: IntProgression): List<Int?> {
+        var next = order.first
+        return options.map { indices ->
+            val available = if (order.step > 0) indices.firstOrNull { it >= next } else indices.lastOrNull { it <= next }
+            if (available != null) next = available + order.step
+            available
+        }
     }
 }
 
@@ -84,20 +94,18 @@ private fun List<TimelineMessage>.mergeReplays(
 private class CompletedTurn(
     private val user: TimelineMessage,
     private val replies: List<TimelineMessage>,
-    private val sentAfter: Long?,
-    private val expected: Long?,
+    val atom: LocalSendAtom,
 ) {
-    fun match(archives: List<List<TimelineMessage>>): List<TimelineMessage>? {
-        val eligible = archives.filter { samePrompt(it.first()) }
-        val identified = eligible.filter { hasIdentity(it.first()) }
-        if (identified.isNotEmpty()) return identified.singleOrNull()?.takeIf(::covers)
-        if (user.historySequence != null) {
-            return eligible.singleOrNull { it.first().historySequence == user.historySequence }?.takeIf(::covers)
+    fun candidates(archives: List<List<TimelineMessage>>, known: Boolean): Set<Int> {
+        val same = archives.indices.filter { samePrompt(archives[it].first()) }
+        val identified = same.filter { hasIdentity(archives[it].first()) }
+        val positions = when {
+            identified.isNotEmpty() -> identified
+            user.historySequence != null -> same.filter { archives[it].first().historySequence == user.historySequence }
+            known -> same.filter { requireNotNull(archives[it].first().historySequence) > requireNotNull(atom.sentAfterSequence) }
+            else -> emptyList()
         }
-        if (sentAfter == null || expected == null) return null
-        // 其他设备可能也发出了相同请求。正文和调用相同但位置不唯一时保留各自身份。
-        return eligible.singleOrNull { requireNotNull(it.first().historySequence) > sentAfter && covers(it) }
-            ?.takeIf { it.first().historySequence == expected }
+        return positions.filterTo(linkedSetOf()) { covers(archives[it]) }
     }
 
     private fun samePrompt(first: TimelineMessage) = first.sender == "user" && first.parts == user.parts &&
@@ -110,7 +118,7 @@ private class CompletedTurn(
     private fun covers(archive: List<TimelineMessage>): Boolean {
         val body = archive.drop(1)
         if (body.isEmpty() || body.any { !it.isReplayBody() }) return false
-        if (replies.callIds() != body.callIds() || !canMergeAttachments(body)) return false
+        if (!replies.coversCalls(body) || !canMergeAttachments(body)) return false
         val thoughts = body.thoughts()
         if (thoughts.isNotEmpty() && thoughts != replies.thoughts()) return false
         return body.joinToString("") { it.bodyText() } == replies.joinToString("") { it.bodyText() }
@@ -122,7 +130,7 @@ private class CompletedTurn(
         if (saved.isEmpty() || saved == original) return true
         val last = body.last()
         return original.isEmpty() && saved == last.attachments() && last.replyPhase == ReplyPhase.FINAL &&
-            last.bodyText() == replies.last().bodyText()
+            replies.last().hasFinalTail(last)
     }
 
     /** 同轮已核对整段顺序。按正文与工具首次出现的位置对齐，保留决策前后的消息边界。 */
@@ -140,9 +148,28 @@ private class CompletedTurn(
 }
 
 private fun TimelineMessage.withFinalEvidence(last: TimelineMessage): TimelineMessage {
-    if (last.replyPhase != ReplyPhase.FINAL || last.bodyText() != bodyText()) return this
+    if (last.replyPhase != ReplyPhase.FINAL || !hasFinalTail(last)) return this
     val additions = last.attachments().filterNot { it in parts }
-    return copy(replyPhase = ReplyPhase.FINAL, parts = parts + additions)
+    // 只有末段包含终答时，前面的播报仍按工具偏移归入过程卡。
+    val phase = if (last.bodyText() == bodyText()) ReplyPhase.FINAL else replyPhase
+    return copy(replyPhase = phase, parts = parts + additions)
+}
+
+private fun TimelineMessage.hasFinalTail(last: TimelineMessage): Boolean {
+    val text = bodyText()
+    if (last.bodyText() == text) return true
+    val offset = timelineSteps.maxOfOrNull { it.bodyOffset } ?: return false
+    return offset in 1..text.length && text.substring(offset) == last.bodyText()
+}
+
+/** 部分归档可补已知调用的结果，不能引入未知调用或改变顺序。 */
+private fun List<TimelineMessage>.coversCalls(body: List<TimelineMessage>): Boolean {
+    val live = callIds()
+    val saved = body.callIds()
+    if (saved == live) return true
+    if (saved.isEmpty() || saved.size >= live.size) return false
+    val included = saved.toSet()
+    return saved.size == included.size && live.filter { it in included } == saved
 }
 
 /** 跨越多条归档记录的实时回复以首个可比位置落位，后一段不能倒退到前一段之前。 */
@@ -185,17 +212,17 @@ private fun List<TimelineMessage>.thoughts() = flatMap { row -> row.reasoning.ma
 private fun List<TimelineMessage>.callIds() = flatMap { row -> row.executionSteps.map { it.stepId } }
 
 private fun TimelineMessage.isReplayBody() =
-    sender == "assistant" && !isDeleted && failure == null && !hasUnverifiedBody &&
+    sender == "assistant" && !isDeleted && failure == null && (!hasUnverifiedBody || parts.isEmpty()) &&
         parts.all { it is MessagePart.Text || it is MessagePart.Attachment }
 
 private fun TimelineMessage.bodyText(): String = parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value }
 
-private fun List<TimelineMessage>.completedTurn(window: SubmissionWindow): CompletedTurn? {
+private fun List<TimelineMessage>.completedTurn(atoms: Map<ClientMessageId, LocalSendAtom>): CompletedTurn? {
     val user = singleOrNull { it.sender == "user" && it.clientMessageId != null } ?: return null
     val replies = filterNot { it === user }.sortedBy { it.orderSequence }
     if (replies.isEmpty() || replies.any { !it.isCompleteProjection() }) return null
-    val atom = window.confirmed(user) ?: return null
-    return CompletedTurn(user, replies, atom.sentAfterSequence, window.expectedPosition(atom))
+    val atom = atoms[user.clientMessageId]?.takeIf { it.confirms(user) } ?: return null
+    return CompletedTurn(user, replies, atom)
 }
 
 private fun TimelineMessage.isCompleteProjection() =

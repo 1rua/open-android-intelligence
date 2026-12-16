@@ -101,3 +101,7 @@ internal fun isAcpArchivedTimelineEvent(
         seq != null && seq >= 0L && event.text("surfaceOp") == "append" &&
         !RemoteBodyVisibility.declaresBodySource(envelope) && !RemoteBodyVisibility.declaresBodySource(event)
 }
+
+internal fun contentText(value: JsonValue): String = value.array("content").orEmpty().mapNotNull {
+    if (it.text("type") == "text" && RemoteBodyVisibility.allowsAssistantBody(it)) it.text("text") else null
+}.joinToString("")

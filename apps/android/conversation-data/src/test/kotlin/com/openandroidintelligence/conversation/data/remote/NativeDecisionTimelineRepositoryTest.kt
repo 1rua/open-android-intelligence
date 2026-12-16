@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.model.AgentQuestionAction
 import com.openandroidintelligence.conversation.model.AgentQuestionAnswer
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.ApprovalOutcome
+import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
@@ -121,6 +122,120 @@ class NativeDecisionTimelineRepositoryTest {
         }
     }
 
+    @Test fun `Harness 同一次尝试的决策分隔工具且归档确认后每个调用只出现一次`() = runTest {
+        withRepository("harness") { repository, host, events ->
+            host.harnessStart()
+            host.harnessAttemptStart()
+            host.harnessAttemptText(0, 0, "先核对。")
+            host.harnessAttemptTool(1, 1, "before", """{"path":""")
+            runCurrent()
+            val original = events.toolRow("before")
+            host.harnessQuestion()
+            runCurrent()
+            val question = repository.observeAgentQuestions(localThread).first().single()
+            assertEquals(original.id, question.anchorMessageId)
+
+            host.harnessAttemptTool(2, 2, "after")
+            host.harnessAttemptTool(3, 1, "before", """"a.txt"}""")
+            host.harnessTool(2, "before", completed = true)
+            runCurrent()
+            assertAttemptDecisionRows(events.currentTimelineRows(), original)
+            val updated = events.toolRow("before").executionSteps.single()
+            assertEquals("""{"path":"a.txt"}""", updated.arguments)
+            assertEquals("完成", updated.output)
+
+            host.harnessAttemptArchive(3)
+            host.harnessAttemptEnd(3)
+            host.harnessTurnEnd(4)
+            runCurrent()
+
+            val rows = events.currentTimelineRows()
+            assertAttemptDecisionRows(rows, original)
+            val retained = rows.single { it.id == original.id }
+            assertEquals("完成", retained.executionSteps.single().output)
+            assertEquals(listOf(MessagePart.Text("先核对。")), retained.parts)
+            assertEquals(listOf(MessagePart.Text("最终答复")), rows.single { it.id == "joined-reply" }.parts)
+            assertTrue(rows.none { it.state == "STREAMING" })
+
+            host.history = listOf(attemptArchive(3))
+            val replayed = repository.timeline(localThread, PageRequest()).messages.single { it.id == "joined-reply" }
+            assertEquals(listOf(MessagePart.Text("最终答复")), replayed.parts)
+            assertEquals(listOf("after"), replayed.executionSteps.map { it.stepId })
+        }
+    }
+
+    @Test fun `Harness 先收到尝试结束回执时归档仍发布旧段的工具结果`() = runTest {
+        withRepository("harness") { _, host, events ->
+            host.harnessStart()
+            host.harnessAttemptStart()
+            host.harnessAttemptText(0, 0, "先核对。")
+            host.harnessAttemptTool(1, 1, "before")
+            runCurrent()
+            val original = events.toolRow("before")
+            host.harnessQuestion()
+            runCurrent()
+            host.harnessAttemptTool(2, 2, "after")
+            host.harnessAttemptEnd(2, index = 3)
+            host.harnessAttemptArchive(2)
+            runCurrent()
+
+            assertAttemptDecisionRows(events.currentTimelineRows(), original)
+            assertEquals("完成", events.toolRow("before").executionSteps.single().output)
+        }
+    }
+
+    @Test fun `Harness 冷重开保留被后续独立调用隔开的原工具位置`() = runTest {
+        withRepository("harness") { repository, host, events ->
+            host.history = listOf(
+                durableFrame(1, "turn/start", "turn" to 1),
+                durableFrame(2, "tool/call", "turn" to 1, "callId" to "before", "name" to "read"),
+                durableFrame(3, "tool/call", "turn" to 1, "callId" to "after", "name" to "read"),
+                durableFrame(4, "tool/result", "turn" to 1, "callId" to "before", "output" to "完成"),
+                durableFrame(5, "assistant/message", "turn" to 1, "message" to obj(
+                    "id" to "reopened-reply", "role" to "assistant", "content" to listOf(
+                        obj("type" to "tool_use", "id" to "before", "name" to "read"),
+                        obj("type" to "text", "text" to "最终答复"),
+                    ),
+                )),
+                durableFrame(6, "turn/end", "turn" to 1),
+            )
+            val rows = repository.timeline(localThread, PageRequest()).messages
+            val before = rows.single { it.id == "history-tool:before" }
+            val after = rows.single { it.id == "history-tool:after" }
+            assertTrue(requireNotNull(before.orderSequence) < requireNotNull(after.orderSequence))
+            assertEquals("完成", before.executionSteps.single().output)
+            assertEquals(listOf("before", "after"), rows.flatMap { it.executionSteps }.map { it.stepId })
+            assertTrue(events.none { it is VerifiedConversationEvent.TimelineTombstoned && it.messageId == before.id })
+        }
+    }
+
+    private fun assertAttemptDecisionRows(rows: List<TimelineMessage>, original: TimelineMessage) {
+        val before = rows.single { row -> row.executionSteps.any { it.stepId == "before" } }
+        val after = rows.single { row -> row.executionSteps.any { it.stepId == "after" } }
+        assertEquals(listOf("before"), before.executionSteps.map { it.stepId })
+        assertEquals(listOf("after"), after.executionSteps.map { it.stepId })
+        assertEquals(original.id, before.id)
+        assertNotEquals(before.id, after.id)
+        assertEquals(before.generationId, after.generationId)
+        assertTrue(before.endsExecutionSegment)
+        assertTrue(requireNotNull(before.orderSequence) < requireNotNull(after.orderSequence))
+    }
+
+    private fun List<VerifiedConversationEvent>.currentTimelineRows(): List<TimelineMessage> {
+        val rows = linkedMapOf<String, TimelineMessage>()
+        forEach { event ->
+            when (event) {
+                is VerifiedConversationEvent.TimelineUpsert -> {
+                    event.projectionRetractions.keys.forEach(rows::remove)
+                    rows[event.message.id] = event.message
+                }
+                is VerifiedConversationEvent.TimelineTombstoned -> rows.remove(event.messageId)
+                else -> Unit
+            }
+        }
+        return rows.values.toList()
+    }
+
     private fun List<VerifiedConversationEvent>.toolRow(callId: String): TimelineMessage =
         filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().last { event ->
             event.message.executionSteps.any { it.stepId == callId }
@@ -157,6 +272,7 @@ class NativeDecisionTimelineRepositoryTest {
         override val capabilities = setOf("codex.appserver.v1", "harness.remote.v3")
         override val events = MutableSharedFlow<RemoteRpcEvent>()
         private val streams = mutableMapOf<String, String>()
+        var history = emptyList<JsonValue>()
 
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue =
             when (method) {
@@ -165,7 +281,8 @@ class NativeDecisionTimelineRepositoryTest {
                     streams[params.requiredText("endpoint")] = params.requiredText("streamId")
                 }
                 "harness.remote.call" -> if (params.text("endpoint") == "session/page") {
-                    obj("ok" to true, "value" to obj("cursor" to 0, "records" to emptyList<JsonValue>()))
+                    val cursor = history.lastOrNull()?.at("event")?.number("seq") ?: 0L
+                    obj("ok" to true, "value" to obj("cursor" to cursor, "records" to history))
                 } else JsonValue.JNull
                 "codex.app.respond" -> obj("resolved" to true)
                 else -> obj()
@@ -196,15 +313,38 @@ class NativeDecisionTimelineRepositoryTest {
                     obj("type" to "text", "text" to "后续正文")),
             ))
 
+        suspend fun harnessAttemptStart() = harnessStream("type" to "start", "startedAfterSeq" to 1)
+
+        suspend fun harnessAttemptTool(frameIndex: Int, blockIndex: Int, id: String, delta: String = "{}") = harnessStream(
+            "type" to "chunk", "index" to frameIndex,
+            "chunk" to obj("type" to "tool-call-delta", "index" to blockIndex, "id" to id, "name" to "read", "delta" to delta),
+        )
+
+        suspend fun harnessAttemptText(frameIndex: Int, blockIndex: Int, text: String) = harnessStream(
+            "type" to "chunk", "index" to frameIndex,
+            "chunk" to obj("type" to "text-delta", "index" to blockIndex, "text" to text),
+        )
+
+        suspend fun harnessAttemptArchive(sequence: Int) = harness("session/follow", attemptArchive(sequence))
+
+        suspend fun harnessAttemptEnd(sequence: Int, index: Int = 4) = harnessStream(
+            "type" to "end", "index" to index,
+            "outcome" to obj("kind" to "committed", "eventType" to "assistant/message", "seq" to sequence),
+        )
+
+        suspend fun harnessTurnEnd(sequence: Int) = harnessDurable(sequence, "turn/end", "turn" to 1)
+
+        private suspend fun harnessStream(vararg fields: Pair<String, Any?>) = harness("session/follow", obj(
+            "type" to "assistant-stream", "frame" to obj("attemptId" to "decision-attempt", "turn" to 1, "step" to 1, *fields),
+        ))
+
         suspend fun harnessQuestion() = harness("\$events", obj(
             "type" to "waterfall", "event" to "user-questions/request", "agentId" to nativeThread, "eventId" to "question",
             "request" to obj("questions" to listOf(obj("id" to "continue", "question" to "继续执行吗？",
                 "options" to listOf(obj("label" to "继续")))))))
 
         private suspend fun harnessDurable(sequence: Int, kind: String, vararg data: Pair<String, Any?>) =
-            harness("session/follow", obj("type" to "event", "event" to obj(
-                "seq" to sequence, "time" to 10, "type" to kind, "data" to obj(*data),
-            )))
+            harness("session/follow", durableFrame(sequence, kind, *data))
 
         suspend fun codexTool(id: String, completed: Boolean = false) {
             val status = if (completed) "completed" else "inProgress"
@@ -219,5 +359,22 @@ class NativeDecisionTimelineRepositoryTest {
         const val nativeThread = "decision-thread"
         const val nativeTurn = "decision-turn"
         val localThread = RemoteLocalIds.encode(nativeThread)
+
+        fun attemptArchive(sequence: Int) = durableFrame(
+            sequence, "assistant/message", "turn" to 1, "step" to 1, "message" to obj(
+                "id" to "joined-reply", "role" to "assistant", "content" to listOf(
+                    obj("type" to "text", "text" to "先核对。"),
+                    obj("type" to "tool_use", "id" to "before", "name" to "read"),
+                    obj("type" to "tool_result", "callId" to "before", "output" to "完成"),
+                    obj("type" to "tool_use", "id" to "after", "name" to "read"),
+                    obj("type" to "text", "text" to "最终答复"),
+                ),
+            ),
+        )
+
+        fun durableFrame(sequence: Int, kind: String, vararg data: Pair<String, Any?>) =
+            obj("type" to "event", "event" to obj(
+                "seq" to sequence, "time" to 10, "type" to kind, "data" to obj(*data),
+            ))
     }
 }

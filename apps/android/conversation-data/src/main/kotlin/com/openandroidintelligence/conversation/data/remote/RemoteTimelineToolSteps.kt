@@ -131,3 +131,15 @@ internal fun isAuthoritativeStandaloneToolTurn(turn: String): Boolean =
 
 internal fun standaloneToolRowToReplace(newOwner: String, oldOwner: String?): String? =
     oldOwner?.takeIf { !newOwner.startsWith("history-tool:") && it.startsWith("history-tool:") }
+
+internal fun Collection<TimelineMessage>.hasIndependentToolBetween(
+first: TimelineMessage, archiveSequence: Long, sameTurn: (String?, String?) -> Boolean,
+): Boolean {
+val firstSequence = first.historySequence ?: return false
+// 汇总消息晚于多个独立调用时，首个调用仍属于它原来的归档位置。
+return any { candidate ->
+    val sequence = candidate.historySequence ?: return@any false
+    sequence > firstSequence && sequence < archiveSequence && candidate.id.startsWith("history-tool:") &&
+        sameTurn(candidate.generationId, first.generationId)
+}
+}
