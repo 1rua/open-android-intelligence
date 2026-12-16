@@ -116,3 +116,10 @@ internal fun logRecoverableWorkspaceCleanupFailure(code: String, failure: Throwa
     if (failure is CancellationException) throw failure
     Log.w("RemoteRuntime", code, failure)
 }
+
+internal inline fun logManualReconnectCleanupFailure(code: String, action: () -> Unit) {
+    runCatching(action).onFailure {
+        if (it is CancellationException) throw it
+        Log.w("RemoteRuntime", code)
+    }
+}

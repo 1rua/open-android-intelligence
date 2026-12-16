@@ -1,6 +1,10 @@
 package com.openandroidintelligence.mobile
 
+import com.openandroidintelligence.conversation.data.remote.RemoteWorkspace
+import com.openandroidintelligence.conversation.remote.EndpointKey
+import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.runtime.RemoteReconnectPolicy
+import com.openandroidintelligence.mobile.diagnostics.WorkbenchConnectionTrace.ReconnectReason
 import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -18,6 +22,7 @@ internal class RemoteRuntimeReconnectWorker(
     private val ownership = Any()
     @Volatile private var supervisor: CompletableJob? = null
     @Volatile private var worker: CoroutineScope? = null
+    @Volatile private var backgroundConnection: BackgroundConnectionKey? = null
     var loop: Job? = null
         private set
     private val policy by lazy {
@@ -48,6 +53,23 @@ internal class RemoteRuntimeReconnectWorker(
         }
     }
 
+    /** 已开始的数据面恢复可以接住例行唤醒，换路和控制面变更仍走即时恢复入口。 */
+    fun canContinueBackgroundConnection(reason: ReconnectReason, current: () -> BackgroundConnectionKey): Boolean = when (reason) {
+        ReconnectReason.NETWORK_AVAILABLE, ReconnectReason.HOST_ONLINE, ReconnectReason.APP_FOREGROUND ->
+            backgroundConnection?.let { it == current() } == true
+        else -> false
+    }
+
+    /** 调用方持有工作区选择锁，此处只登记建连和挂回会话的阶段。 */
+    suspend fun connectInBackground(key: BackgroundConnectionKey, connect: suspend () -> Unit) {
+        backgroundConnection = key
+        try {
+            connect()
+        } finally {
+            backgroundConnection = null
+        }
+    }
+
     fun stop(): CompletableJob? {
         val (job, active) = synchronized(ownership) {
             val heldJob = loop.also { loop = null }
@@ -58,4 +80,25 @@ internal class RemoteRuntimeReconnectWorker(
         active?.cancel()
         return active
     }
+}
+
+internal data class BackgroundConnectionKey(
+    val selectionGeneration: Long,
+    val networkLossEpoch: Long,
+    val controlGeneration: Long,
+    val account: RemoteActiveAccount?,
+    val workspace: EndpointKey?,
+    val threadId: String?,
+)
+
+internal sealed interface NetworkLossResult {
+    data object Superseded : NetworkLossResult
+    data class Handled(val graceTarget: RemoteWorkspace? = null) : NetworkLossResult
+}
+
+internal fun AgentConnectionState.permitsImmediateReconnect(startupActive: Boolean, repositoryOnline: Boolean) = when (phase) {
+    AgentConnectionPhase.AUTH_REVOKED, AgentConnectionPhase.DISCONNECTED -> false
+    AgentConnectionPhase.CONNECTING -> !busy && !startupActive
+    AgentConnectionPhase.CONNECTED -> !repositoryOnline
+    AgentConnectionPhase.RECONNECTING, AgentConnectionPhase.OFFLINE -> true
 }

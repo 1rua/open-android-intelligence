@@ -1730,7 +1730,7 @@ class RemoteRuntime(
         reason: ReconnectReason, forceClientControl: Boolean, automaticGeneration: Long? = null,
     ): Job = synchronized(selectionRequestLock) {
         val currentAgentState = agentConnection.value
-        if (automaticGeneration != null && !allowsAutomaticReconnect(automaticGeneration, currentAgentState)) {
+        if (automaticGeneration != null && !allowsAutomaticReconnect(automaticGeneration, currentAgentState, reason)) {
             return CompletableDeferred(Unit)
         }
         val previousOp = activeOperationJob
@@ -1747,8 +1747,15 @@ class RemoteRuntime(
         scheduleInPlaceReconnect(expectedAccount, targetWorkspace, reason, forceClientControl, previousOp)
     }.also { it.start() }
 
-    private fun allowsAutomaticReconnect(generation: Long, state: AgentConnectionState) =
-        switchGeneration.get() == generation && state.phase != AgentConnectionPhase.AUTH_REVOKED
+    private fun allowsAutomaticReconnect(generation: Long, state: AgentConnectionState, reason: ReconnectReason) =
+        switchGeneration.get() == generation && state.phase != AgentConnectionPhase.AUTH_REVOKED &&
+            !reconnectWorker.canContinueBackgroundConnection(reason) {
+                backgroundConnectionKey(generation, networkLossEpoch.get(), accountRuntime.account.value, workspaceContext.value.activeWorkspace)
+            }
+
+    private fun backgroundConnectionKey(ticket: Long, lossEpoch: Long, account: RemoteActiveAccount?, workspace: EndpointKey?) =
+        BackgroundConnectionKey(ticket, lossEpoch, accountRuntime.clientControlGeneration.value, account, workspace,
+            controller.value?.state?.value?.activeThreadId)
 
     private fun canReuseReconnect(previous: Job?, state: AgentConnectionState, force: Boolean, automatic: Boolean): Boolean {
         if (previous == null || previous.isCompleted) return false
@@ -1817,15 +1824,8 @@ class RemoteRuntime(
 
     private fun canStartImmediateReconnect(state: AgentConnectionState): Boolean {
         if (state.activeAgent == null || workspaceContext.value.activeWorkspace == null) return false
-        if (!phaseAllowsImmediateReconnect(state)) return false
+        if (!state.permitsImmediateReconnect(startupRecoveryJob?.isActive == true, hotRepository?.isOnline == true)) return false
         return !state.reconnectingInPlace || activeOperationJob?.isActive != true
-    }
-
-    private fun phaseAllowsImmediateReconnect(state: AgentConnectionState) = when (state.phase) {
-        AgentConnectionPhase.AUTH_REVOKED, AgentConnectionPhase.DISCONNECTED -> false
-        AgentConnectionPhase.CONNECTING -> !state.busy && startupRecoveryJob?.isActive != true
-        AgentConnectionPhase.CONNECTED -> hotRepository?.isOnline != true
-        AgentConnectionPhase.RECONNECTING, AgentConnectionPhase.OFFLINE -> true
     }
 
     /** 只处理当前数据通道的终止；迟到旧连接或主动拆线不得覆盖新工作区。 */
@@ -1873,7 +1873,8 @@ class RemoteRuntime(
         try {
             runCatching {
                 if (forceClientControl) reopenClientControl()
-                reconnectWorkspace(expectedAccount, targetWorkspace, reason.closeReason)
+                val account = prepareWorkspaceReconnect(expectedAccount)
+                connectAndUpgradeCurrentWorkspaceLocked(account, targetWorkspace, forceFreshChannel = true, closeReason = reason.closeReason)
                 if (switchGeneration.get() == ticket) {
                     hydrateWorkspaces(force = true)
                     refreshModels()
@@ -1891,22 +1892,18 @@ class RemoteRuntime(
     private suspend fun reopenClientControl() {
         // 先退出旧数据通道，再重建 Client 控制连接。
         connectionTrace.closeRequested(channel, CloseReason.MANUAL_RECONNECT)
-        runCatching { detachOnlineWorkspaceInPlace(StreamHealth.RECONNECTING) }.onFailure {
-            android.util.Log.w("RemoteRuntime", "MANUAL_RECONNECT_DATA_DETACH_FAILED")
-        }
-        runCatching { closeChannelOnly() }.onFailure {
-            android.util.Log.w("RemoteRuntime", "MANUAL_RECONNECT_CHANNEL_CLOSE_FAILED")
-        }
+        logManualReconnectCleanupFailure("MANUAL_RECONNECT_DATA_DETACH_FAILED") { detachOnlineWorkspaceInPlace(StreamHealth.RECONNECTING) }
+        logManualReconnectCleanupFailure("MANUAL_RECONNECT_CHANNEL_CLOSE_FAILED") { closeChannelOnly() }
         accountRuntime.forceClientControlReconnect()
     }
 
-    private suspend fun reconnectWorkspace(account: RemoteActiveAccount?, target: RemoteWorkspace, reason: CloseReason) {
+    private suspend fun prepareWorkspaceReconnect(account: RemoteActiveAccount?): RemoteActiveAccount {
         val restored = accountRuntime.restore() ?: throw RemoteRpcException("ACCOUNT_AUTH_REQUIRED")
         if (account != null && restored != account && accountRuntime.account.value != restored) {
             throw RemoteRpcException("ACCOUNT_AUTH_REQUIRED")
         }
         runCatching { refreshHostsInternal() }.onFailure { if (it.isTrueCancellation()) throw it }
-        connectAndUpgradeCurrentWorkspaceLocked(restored, target, forceFreshChannel = true, closeReason = reason)
+        return restored
     }
 
     private suspend fun handleInPlaceReconnectFailure(failure: Exception, target: RemoteWorkspace, ticket: Long): ReconnectResult {
@@ -1952,7 +1949,13 @@ class RemoteRuntime(
         val attempt = connectionTrace.reconnecting(reason, channel)
         var result = ReconnectResult.CANCELLED
         try {
-            runCatching { reconnectWorkspace(null, target, reason.closeReason) }.onFailure { failure ->
+            runCatching {
+                val account = prepareWorkspaceReconnect(null)
+                val key = backgroundConnectionKey(ticket, lossEpoch, account, target.endpoint.key)
+                reconnectWorker.connectInBackground(key) {
+                    connectAndUpgradeCurrentWorkspaceLocked(account, target, forceFreshChannel = true, closeReason = reason.closeReason)
+                }
+            }.onFailure { failure ->
                 if (failure !is Exception || failure.isTrueCancellation()) throw failure
                 if (switchGeneration.get() != ticket) return AttemptResult.CANCELLED
                 val terminal = workspaceAuthorizationFailure(errorCodeOf(failure))
@@ -3400,11 +3403,6 @@ class RemoteRuntime(
         // 先推进断网代际再读取选择代际，保证后续选择能在锁内看到本次断网。
         val ticket = switchGeneration.get()
         scope.launch { handleNetworkLoss(lossEpoch, ticket) }
-    }
-
-    private sealed interface NetworkLossResult {
-        data object Superseded : NetworkLossResult
-        data class Handled(val graceTarget: RemoteWorkspace? = null) : NetworkLossResult
     }
 
     private suspend fun handleNetworkLoss(lossEpoch: Long, ticket: Long) {

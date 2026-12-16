@@ -1,0 +1,366 @@
+package com.openandroidintelligence.mobile
+
+import android.app.Application
+import android.net.ConnectivityManager
+import com.openandroidintelligence.conversation.model.RemoteTransportRoute
+import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.gateway.remote.network.RemoteHostDevice
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.CODEX_SESSION
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.PRIMARY
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.TEST_TIMEOUT
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.local
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.text
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowNetwork
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
+class RemoteRuntimeRecoveryExperimentTest : RemoteRuntimeRedesignTestSupport() {
+    private val clock = RecoveryClock()
+    private val directory = MutableStateFlow<List<RemoteHostDevice>>(emptyList())
+    private val forcedControlAttempts = AtomicInteger()
+
+    override fun accountBoundary(): RemoteAccountConnection = object : RemoteAccountConnection by connection {
+        override val hosts = directory
+        override suspend fun listHosts() = directory.value.ifEmpty { connection.listHosts() }
+        override fun forceClientControlReconnect() {
+            forcedControlAttempts.incrementAndGet()
+        }
+    }
+
+    override fun reconnectRandomSample(): Double = 0.5
+
+    override suspend fun awaitRuntimeDelay(millis: Long) = clock.awaitBackoff(millis)
+
+    @Test
+    fun `实验 E 记录一次意外终止后的正常恢复`() = measure("单次正常恢复") { probe ->
+        listOf(recover(probe, disconnect(probe)))
+    }
+
+    @Test
+    fun `实验 E 测量短暂恢复后再次关闭的重连间隔`() = measure("短暂恢复后再次关闭") { probe ->
+        buildList {
+            add(recover(probe, disconnect(probe)))
+            for (onlineMillis in listOf(500L, 1_000L, 1_500L, 2_000L, 2_500L)) {
+                clock.advanceTo(last().restoredAt + onlineMillis)
+                add(recover(probe, disconnect(probe)))
+            }
+        }
+    }
+
+    @Test
+    fun `实验 E 测量退避期间的同时唤醒`() = measure("退避期间同时唤醒") { probe ->
+        listOf(recoverWithWakeups(probe, whileConnecting = false))
+    }
+
+    @Test
+    fun `后台建连期间默认网络改变仍重建连接`() =
+        measure("后台建连期间默认网络切换", verify = { assertEquals(2, it.connectTimes.value.size) }) { probe ->
+            val callback = seedDefaultNetwork()
+            val closed = disconnect(probe)
+            startBackgroundConnect(probe, closed)
+            callback.onAvailable(ShadowNetwork.newInstance(202))
+            probe.connectTimes.awaitEntry(closed.connectIndex + 1)
+            listOf(finishRecovery(probe, closed))
+        }
+
+    @Test
+    fun `后台建连期间同一路由网络目录和前台同时刷新只建连一次`() =
+        measure("后台建连期间同一路由同时刷新", verify = { assertEquals(1, it.connectTimes.value.size) }) { probe ->
+            listOf(recoverWithWakeups(probe, whileConnecting = true, routeChanged = false))
+        }
+
+    @Test
+    fun `手动强刷仍接管正在建连的后台恢复`() =
+        measure("后台建连期间手动强刷", verify = { assertEquals(1, forcedControlAttempts.get()) }) { probe ->
+            val closed = disconnect(probe)
+            startBackgroundConnect(probe, closed)
+            val forced = runtime.forceRefreshActiveConnection()
+            probe.connectTimes.awaitEntry(closed.connectIndex + 1)
+            listOf(finishRecovery(probe, closed)).also { forced.finish() }
+        }
+
+    @Test
+    fun `手动强刷清理通道取消时不重启控制面`() = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary(backend = "codex", session = CODEX_SESSION)
+        val old = connection.channel(PRIMARY).also { it.awaitSelectedCodexStream() }
+        connection.closeHook = { if (it === old) throw CancellationException("通道清理被取消") }
+        try {
+            val forced = runtime.forceRefreshActiveConnection()
+            forced.finish()
+            assertTrue(forced.isCancelled)
+            assertEquals(0, forcedControlAttempts.get())
+        } finally {
+            connection.closeHook = {}
+        }
+    }
+
+    private fun measure(
+        name: String,
+        verify: (RecoveryProbe) -> Unit = {},
+        experiment: suspend (RecoveryProbe) -> List<RecoveredCycle>,
+    ): Unit = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary(backend = "codex", session = CODEX_SESSION)
+        connection.channel(PRIMARY).awaitSelectedCodexStream()
+        val workbench = requireNotNull(runtime.controller.value)
+        clock.advanceTo(30_000)
+        val probe = RecoveryProbe(clock, workbench)
+        val previousSink = GatewayLog.sink
+        GatewayLog.sink = probe::record
+        connection.connectHook = { probe.connect() }
+        try {
+            val cycles = experiment(probe)
+            val current = connection.channel(PRIMARY)
+            clock.advanceTo(clock.now + 5_000)
+            assertTrue(probe.workbench.state.value.isOnline)
+            assertSame(current, connection.channel(PRIMARY))
+            probe.report(name, cycles)
+            verify(probe)
+        } finally {
+            connection.connectHook = {}
+            GatewayLog.sink = previousSink
+        }
+    }
+
+    private suspend fun disconnect(probe: RecoveryProbe): ClosedCycle {
+        probe.holdConnections()
+        val old = connection.channel(PRIMARY)
+        val closureTime = clock.now
+        val connectIndex = probe.connectTimes.value.size
+        val waitIndex = clock.backoffs.value.size
+        old.close()
+        connection.emitClosure(old)
+        awaitAgent { it.phase == AgentConnectionPhase.OFFLINE }
+        val backoff = clock.backoffs.awaitEntry(waitIndex)
+        return ClosedCycle(closureTime, old.scope.generation, backoff, connectIndex)
+    }
+
+    private suspend fun recover(probe: RecoveryProbe, cycle: ClosedCycle): RecoveredCycle {
+        clock.advanceTo(cycle.backoff.deadline)
+        return finishRecovery(probe, cycle)
+    }
+
+    private suspend fun finishRecovery(probe: RecoveryProbe, cycle: ClosedCycle): RecoveredCycle {
+        val started = probe.connectTimes.awaitEntry(cycle.connectIndex)
+        clock.advanceTo(started + CONNECT_MILLIS)
+        probe.releaseConnections()
+        awaitAgent { it.phase == AgentConnectionPhase.CONNECTED && it.activeTransport == RemoteTransportRoute.LAN }
+        assertSame(probe.workbench, runtime.controller.value)
+        withTimeout(TEST_TIMEOUT) {
+            probe.workbench.state.first { it.isOnline && it.activeThreadId == local(CODEX_SESSION) }
+        }
+        val new = connection.channel(PRIMARY)
+        assertNotEquals(cycle.generation, new.scope.generation)
+        new.awaitSelectedCodexStream()
+        val restored = probe.awaitRestored(new.scope.generation)
+        return RecoveredCycle(cycle.closedAt, restored.at, restored.generation)
+    }
+
+    private suspend fun FakeChannel.awaitSelectedCodexStream() =
+        awaitStream("codex.app") { it.args.text("threadId") == CODEX_SESSION }
+
+    private suspend fun recoverWithWakeups(
+        probe: RecoveryProbe,
+        whileConnecting: Boolean,
+        routeChanged: Boolean = true,
+    ): RecoveredCycle {
+        val callback = seedDefaultNetwork()
+        runtime.onAppBackgrounded()
+        publishPrimaryPresence(online = false)
+        val closed = disconnect(probe)
+        if (whileConnecting) {
+            startBackgroundConnect(probe, closed)
+        } else {
+            clock.advanceTo(closed.closedAt + closed.backoff.duration / 2)
+        }
+        wakeTogether {
+            if (routeChanged) callback.onAvailable(ShadowNetwork.newInstance(202)) else runtime.onNetworkAvailable()
+        }
+        return finishRecovery(probe, closed)
+    }
+
+    private suspend fun startBackgroundConnect(probe: RecoveryProbe, closed: ClosedCycle) {
+        clock.advanceTo(closed.backoff.deadline)
+        probe.connectTimes.awaitEntry(closed.connectIndex)
+    }
+
+    private fun seedDefaultNetwork(): ConnectivityManager.NetworkCallback =
+        registerNetworkCallback().also { it.onAvailable(ShadowNetwork.newInstance(201)) }
+
+    private fun registerNetworkCallback(): ConnectivityManager.NetworkCallback {
+        GatewayNetworkMonitor(
+            context = context,
+            onAvailable = { runtime.onNetworkAvailable() },
+            onLost = { runtime.onNetworkLost() },
+            onRouteChanged = { runtime.onNetworkAvailable(routeChanged = true) },
+        ).start()
+        return shadowOf(context.getSystemService(ConnectivityManager::class.java)).networkCallbacks.single()
+    }
+
+    private suspend fun wakeTogether(networkRefresh: () -> Unit): Unit = coroutineScope {
+        val ready = CompletableDeferred<Unit>()
+        launch(Dispatchers.Default) {
+            ready.await()
+            networkRefresh()
+        }
+        launch(Dispatchers.Default) {
+            ready.await()
+            publishPrimaryPresence(online = true)
+        }
+        launch {
+            ready.await()
+            runtime.onAppForegrounded()
+        }
+        ready.complete(Unit)
+    }
+
+    private suspend fun publishPrimaryPresence(online: Boolean) {
+        directory.value = connection.listHosts().map { host ->
+            if (host.deviceId == PRIMARY) host.copy(online = online) else host
+        }
+        awaitAgent { state -> state.hosts.any { it.deviceId == PRIMARY && it.online == online } }
+    }
+}
+
+private const val CONNECT_MILLIS = 100L
+
+private data class ClosedCycle(
+    val closedAt: Long,
+    val generation: Long,
+    val backoff: Backoff,
+    val connectIndex: Int,
+)
+
+private data class RecoveredCycle(val closedAt: Long, val restoredAt: Long, val generation: Long)
+
+private data class Backoff(val startedAt: Long, val duration: Long) {
+    val deadline get() = startedAt + duration
+}
+
+/** 用公开状态等待工作台完成真实磁盘操作，只推进注入的重连时间。 */
+private class RecoveryClock {
+    private val time = MutableStateFlow(0L)
+    val backoffs = MutableStateFlow<List<Backoff>>(emptyList())
+    val now get() = time.value
+
+    fun advanceTo(target: Long) {
+        require(target >= now)
+        time.value = target
+    }
+
+    suspend fun awaitBackoff(millis: Long) {
+        val backoff = Backoff(now, millis)
+        backoffs.update { it + backoff }
+        awaitUntil(backoff.deadline)
+    }
+
+    suspend fun awaitUntil(deadline: Long) {
+        time.first { it >= deadline }
+    }
+}
+
+private data class RecoveryEvent(
+    val at: Long,
+    val sequence: Long,
+    val started: Boolean,
+    val attempt: Long,
+    val generation: Long,
+    val reason: String,
+    val result: String,
+)
+
+private class RecoveryProbe(private val clock: RecoveryClock, val workbench: WorkbenchController) {
+    private val events = MutableStateFlow<List<RecoveryEvent>>(emptyList())
+    private val activeConnects = AtomicInteger()
+    private val maxConnects = AtomicInteger()
+    private val connectionReleased = MutableStateFlow(false)
+    val connectTimes = MutableStateFlow<List<Long>>(emptyList())
+
+    suspend fun connect() {
+        val started = clock.now
+        val active = activeConnects.incrementAndGet()
+        maxConnects.updateAndGet { maxOf(it, active) }
+        try {
+            connectTimes.update { it + started }
+            connectionReleased.first { it }
+        } finally {
+            activeConnects.decrementAndGet()
+        }
+    }
+
+    fun holdConnections() {
+        connectionReleased.value = false
+    }
+
+    fun releaseConnections() {
+        connectionReleased.value = true
+    }
+
+    fun record(tag: String, body: String) {
+        if (tag != "OaiConnection") return
+        val json = JSONObject(body)
+        val type = json.getString("type")
+        if (type != "WORKBENCH_RECONNECT_TRIGGERED" && type != "WORKBENCH_RECONNECT_FINISHED") return
+        val event = RecoveryEvent(
+            clock.now, json.getLong("sequence"), type == "WORKBENCH_RECONNECT_TRIGGERED", json.getLong("attempt"),
+            json.getLong("generation"), json.getString("reason"), json.getString("result"),
+        )
+        events.update { it + event }
+    }
+
+    suspend fun awaitRestored(generation: Long): RecoveryEvent = withTimeout(TEST_TIMEOUT) {
+        fun restored(event: RecoveryEvent) = event.generation == generation && event.result == "RESTORED"
+        events.first { it.any(::restored) }.first(::restored)
+    }
+
+    fun report(name: String, cycles: List<RecoveredCycle>) {
+        val traces = events.value.sortedBy { it.sequence }
+        val firstClosed = cycles.first().closedAt
+        val attempts = traces.filter { it.started }
+        val results = traces.filterNot { it.started }.map { it.result }
+        val online = cycles.zipWithNext { current, next -> next.closedAt - current.restoredAt }
+        val recovery = cycles.map { it.restoredAt - it.closedAt }
+        println("OAI_EXPERIMENT_E $name 中断=${cycles.map { it.closedAt - firstClosed }} " +
+            "退避请求=${clock.backoffs.value.map { it.duration }} 建连=${connectTimes.value.map { it - firstClosed }} " +
+            "恢复用时=$recovery 中断前在线=$online 代际=${cycles.map { it.generation }} " +
+            "尝试次数=${attempts.size} 来源=${attempts.map { it.reason }} 结果=$results " +
+            "建连并发峰值=${maxConnects.get()} 恢复并发峰值=${peakAttempts(traces)}")
+    }
+
+    private fun peakAttempts(traces: List<RecoveryEvent>): Int {
+        val active = mutableSetOf<Long>()
+        var peak = 0
+        for (event in traces) {
+            if (event.started) active.add(event.attempt) else active.remove(event.attempt)
+            peak = maxOf(peak, active.size)
+        }
+        return peak
+    }
+}
+
+private suspend fun <T> StateFlow<List<T>>.awaitEntry(index: Int): T =
+    withTimeout(TEST_TIMEOUT) { first { it.size > index }[index] }
