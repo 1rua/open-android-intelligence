@@ -161,18 +161,25 @@ internal fun computeLastMessageIndexByTurn(
 ): Map<String, Int> {
     val result = mutableMapOf<String, Int>()
     val nativeSourceIndices = stepIndex.nativeStepSources.values.toHashSet()
-    entries.forEachIndexed { index, entry ->
-        val hasOwnContent = entry.text.isNotBlank() || entry.attachments.isNotEmpty() ||
-            entry.hasReasoningSteps || index in nativeSourceIndices
-        if (entry.isUser || (isExecutionEligible(entry) && hasOwnContent)) {
-            stepIndex.effectiveGenerationId(entry.generationId)?.let { result[it] = index }
-        }
+    for (index in entries.indices.reversed()) {
+        val entry = entries[index]
+        val turn = stepIndex.effectiveGenerationId(entry.generationId) ?: continue
+        if (turn !in result && entry.canAnchorLastMessage(index in nativeSourceIndices)) result[turn] = index
     }
     return result
 }
 
-/** 判断同一回合在当前条目之后是否仍有执行事实、原生步骤或思考/标记正文。 */
-internal fun hasTrailingExecutionInSameGeneration(
+private fun TimelineEntry.canAnchorLastMessage(ownsNativeSteps: Boolean): Boolean {
+    if (isUser) return true
+    if (!isExecutionEligible(this)) return false
+    if (ownsNativeSteps || attachments.isNotEmpty()) return true
+    if (text.isNotBlank() && !mayContainExecutionMarkup(text)) return true
+    if (!hasReasoningSteps && text.isBlank()) return false
+    return orderedAssistantBlocks().any { block -> isExecutionBlock(block.block) || block.block.hasVisibleContent() }
+}
+
+/** 同轮内只要后续仍有正文或执行内容，先保留当前条目供整段判断。 */
+internal fun hasTrailingContentInSameGeneration(
     entries: List<TimelineEntry>,
     fromIndex: Int,
     resolvedGenerationId: String?,
@@ -184,10 +191,8 @@ internal fun hasTrailingExecutionInSameGeneration(
         if (!isExecutionEligible(next) || stepIndex.effectiveGenerationId(next.generationId) != resolvedGenerationId) {
             return false
         }
-        val hasPayload = next.executionFact ||
-            next.allNativeSteps().isNotEmpty() ||
-            next.hasReasoningSteps ||
-            mayContainExecutionMarkup(next.text)
+        val hasPayload = next.text.isNotBlank() || next.attachments.isNotEmpty() ||
+            next.hasReasoningSteps || next.hasExecutionSteps
         if (hasPayload) return true
     }
     return false

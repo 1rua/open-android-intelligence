@@ -31,6 +31,8 @@ data class LocalSendAtom(
     val delivery: MessageDeliveryMode = MessageDeliveryMode.NORMAL,
     val bodyOrigin: MessageBodyOrigin = MessageBodyOrigin.LEGACY_COMPAT,
     val failure: ConversationFailure? = null,
+    /** 当前会话已核验的派发轮次，旧记录可从投递回执恢复。 */
+    val generationId: String? = null,
 ) {
     val isDeleted: Boolean get() = snapshotDeleted || tombstoneRevision != null
 
@@ -72,29 +74,42 @@ data class LocalSendAtom(
     fun reconcileTimelineBody(row: TimelineMessage, revision: Long? = row.contentRevision): LocalSendAtom {
         if (!matchesTimelineIdentity(row) || snapshotDeleted) return this
         if (row.isDeleted) return identified(row.id, row.batchId ?: batchId).copy(parts = emptyList(), snapshotDeleted = true)
-        if (row.localPlaceholder) return this
-        if (tombstoneRevision != null && (revision == null || revision <= tombstoneRevision)) return this
+        if (row.localPlaceholder || blocksTimelineBody(revision)) return this
         val updated = identified(row.id, row.batchId ?: batchId)
-        if (row.bodyOrigin == MessageBodyOrigin.UNVERIFIED ||
-            (bodyOrigin == MessageBodyOrigin.LOCAL_SUBMISSION && row.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE)
-        ) {
-            // 已修订删除后的重新出现可以恢复展示，正文取自新验证的行。
-            if (tombstoneRevision == null || row.bodyOrigin != MessageBodyOrigin.REMOTE_VISIBLE) return updated
-        }
-        if (bodyOrigin != MessageBodyOrigin.UNVERIFIED && contentRevision >= (revision ?: 0L)) return updated
+        if (keepsTimelineBody(row) || hasCurrentContentRevision(revision)) return updated
+        return replaceTimelineBody(row, revision, updated)
+    }
+
+    private fun blocksTimelineBody(revision: Long?): Boolean =
+        tombstoneRevision != null && (revision == null || revision <= tombstoneRevision)
+
+    private fun keepsTimelineBody(row: TimelineMessage): Boolean = when (row.bodyOrigin) {
+        MessageBodyOrigin.UNVERIFIED -> true
+        // 已修订删除后的重新出现可以恢复展示，正文取自新验证的行。
+        MessageBodyOrigin.REMOTE_VISIBLE -> bodyOrigin == MessageBodyOrigin.LOCAL_SUBMISSION && tombstoneRevision == null
+        else -> false
+    }
+
+    private fun hasCurrentContentRevision(revision: Long?): Boolean =
+        bodyOrigin != MessageBodyOrigin.UNVERIFIED && contentRevision >= (revision ?: 0L)
+
+    private fun replaceTimelineBody(row: TimelineMessage, revision: Long?, updated: LocalSendAtom): LocalSendAtom {
         val versioned = if (row.contentRevision == null && revision != null) row.copy(contentRevision = revision) else row
         val projected = ContextInjectionFilter.projectMessage(versioned) ?: return updated
         if (revision == null && projected.parts.isEmpty()) return updated
-        val unchangedLegacyBody = bodyOrigin != MessageBodyOrigin.UNVERIFIED && row.bodyOrigin == MessageBodyOrigin.LEGACY_COMPAT &&
-            (parts == (row.rawParts ?: row.parts) || projected.parts == ContextInjectionFilter.sanitizeParts(
-                parts, ContextInjectionFilter.SenderRole.USER,
-            ).parts)
+        val unchangedLegacyBody = hasUnchangedLegacyBody(row, projected)
         return updated.copy(
             parts = if (unchangedLegacyBody) parts else projected.parts,
             bodyOrigin = if (unchangedLegacyBody) bodyOrigin else projected.bodyOrigin,
             contentRevision = revision ?: contentRevision,
             tombstoneRevision = null,
         )
+    }
+
+    private fun hasUnchangedLegacyBody(row: TimelineMessage, projected: TimelineMessage): Boolean {
+        if (bodyOrigin == MessageBodyOrigin.UNVERIFIED || row.bodyOrigin != MessageBodyOrigin.LEGACY_COMPAT) return false
+        if (parts == (row.rawParts ?: row.parts)) return true
+        return projected.parts == ContextInjectionFilter.sanitizeParts(parts, ContextInjectionFilter.SenderRole.USER).parts
     }
 
     companion object {
@@ -133,57 +148,71 @@ private fun localPlaceholderId(rows: Map<String, TimelineMessage>, atom: LocalSe
 
 /** 仅凭明确身份回并发送事实；空快照和无正文的受理查询不能抹掉本地内容。 */
 fun mergeLocalSendAtoms(remote: List<TimelineMessage>, atoms: List<LocalSendAtom>): List<TimelineMessage> {
-    val rows = remote.associateByTo(linkedMapOf()) { it.id }
-    atoms.forEach { atom ->
-        val matching = findMatchingRemoteRow(rows.values, atom)
-        if (atom.isDeleted || matching?.isDeleted == true) {
-            matching?.let { rows.remove(it.id) }
-            return@forEach
-        }
-        val isSyntheticSteerId = atom.delivery == MessageDeliveryMode.STEER &&
-            LocalSendAtom.isLegacySyntheticSteerId(atom.messageId, atom.clientMessageId)
-        val proposedId = matching?.id ?: (if (isSyntheticSteerId) null else atom.messageId) ?: "local_${atom.clientMessageId.value}"
-        val idConflict = matching == null && proposedId in rows
-        val id = if (idConflict) localPlaceholderId(rows, atom) else proposedId
-        // Core 历史中的真实 user 行可以证明消息存在，但不等于 Agent 已接收。
-        // 只有显式 Agent 状态可覆盖它；本地占位行没有这项权威。
-        val authoritativeRemoteState = matching
-            ?.takeUnless { it.localPlaceholder }
-            ?.state
-            ?.takeIf(String::isNotBlank)
-        val matchingBody = matching?.takeIf {
-            it.bodyOrigin != MessageBodyOrigin.UNVERIFIED && atom.bodyOrigin != MessageBodyOrigin.LOCAL_SUBMISSION &&
-                (atom.bodyOrigin == MessageBodyOrigin.UNVERIFIED || atom.contentRevision < 0L && it.parts.isNotEmpty())
-        }?.let { ContextInjectionFilter.projectMessage(it) }
-        rows[id] = TimelineMessage(
-            id = id,
-            sender = "user",
-            parts = matchingBody?.parts ?: atom.parts,
-            bodyOrigin = matchingBody?.bodyOrigin ?: atom.bodyOrigin,
-            rawParts = matchingBody?.rawParts,
-            timestamp = atom.timestamp.takeIf { it > 0L } ?: matching?.timestamp ?: 0L,
-            state = atom.status?.wireValue ?: authoritativeRemoteState ?: when (atom.submissionState) {
-                LocalSubmissionState.ACCEPTED -> "queued"
-                LocalSubmissionState.FAILED -> "FAILED"
-                else -> "PENDING"
-            },
-            conversationId = atom.conversationId,
-            errorCode = atom.errorCode?.wireValue,
-            failure = atom.failure ?: matching?.failure,
-            batchId = atom.batchId ?: matching?.batchId,
-            clientMessageId = atom.clientMessageId,
-            // 本地投递终态不等于取得权威消息 ID；保留来源，避免占位行被当成另一条原生输入。
-            localPlaceholder = matching?.localPlaceholder ?:
-                (atom.messageId == null ||
-                 atom.messageId == atom.clientMessageId.value ||
-                 isSyntheticSteerId ||
-                 idConflict),
-            generationId = matching?.generationId,
-            localSubmissionFailure = atom.submissionErrorCode.takeIf { atom.submissionState == LocalSubmissionState.FAILED },
-            contentRevision = atom.contentRevision.takeIf { it >= 0L } ?: matching?.contentRevision,
-            orderSequence = matching?.orderSequence,
-        )
-    }
+    val rows = remote.claimUserEchoes(atoms).reconcileArchivedTurns(atoms).associateByTo(linkedMapOf()) { it.id }
+    atoms.forEach { rows.mergeSendAtom(it) }
     return rows.values.filterNot { it.isDeleted }
-        .sortedBy { it.timestamp }
+        .inTimelineOrder()
+}
+
+private fun MutableMap<String, TimelineMessage>.mergeSendAtom(atom: LocalSendAtom) {
+    val matching = findMatchingRemoteRow(values, atom)
+    if (atom.isDeleted || matching?.isDeleted == true) {
+        matching?.let { remove(it.id) }
+        return
+    }
+    val syntheticSteer = atom.delivery == MessageDeliveryMode.STEER &&
+        LocalSendAtom.isLegacySyntheticSteerId(atom.messageId, atom.clientMessageId)
+    val proposedId = matching?.id ?: atom.messageId.takeUnless { syntheticSteer } ?: "local_${atom.clientMessageId.value}"
+    val idConflict = matching == null && proposedId in this
+    val id = if (idConflict) localPlaceholderId(this, atom) else proposedId
+    val isPlaceholder = matching?.localPlaceholder ?: atom.isTimelinePlaceholder(syntheticSteer, idConflict)
+    this[id] = atom.toMergedTimelineMessage(id, matching, isPlaceholder)
+}
+
+/** 本地投递终态不能作为取得权威消息编号的证据。 */
+private fun LocalSendAtom.isTimelinePlaceholder(syntheticSteer: Boolean, idConflict: Boolean): Boolean =
+    messageId == null || messageId == clientMessageId.value || syntheticSteer || idConflict
+
+private fun LocalSendAtom.toMergedTimelineMessage(
+    id: String, matching: TimelineMessage?, isPlaceholder: Boolean,
+): TimelineMessage {
+    val matchingBody = matching?.let(::verifiedTimelineBody)
+    return TimelineMessage(
+        id = id,
+        sender = "user",
+        parts = matchingBody?.parts ?: parts,
+        bodyOrigin = matchingBody?.bodyOrigin ?: bodyOrigin,
+        rawParts = matchingBody?.rawParts,
+        timestamp = matching?.timestamp?.takeIf { it > 0L } ?: timestamp,
+        state = mergedTimelineState(matching),
+        conversationId = conversationId,
+        errorCode = errorCode?.wireValue,
+        failure = failure ?: matching?.failure,
+        batchId = batchId ?: matching?.batchId,
+        clientMessageId = clientMessageId,
+        localPlaceholder = isPlaceholder,
+        generationId = matching?.generationId ?: generationId,
+        historySequence = matching?.historySequence,
+        localSubmissionFailure = submissionErrorCode.takeIf { submissionState == LocalSubmissionState.FAILED },
+        contentRevision = contentRevision.takeIf { it >= 0L } ?: matching?.contentRevision,
+        orderSequence = matching?.orderSequence,
+    )
+}
+
+private fun LocalSendAtom.verifiedTimelineBody(row: TimelineMessage): TimelineMessage? {
+    if (row.bodyOrigin == MessageBodyOrigin.UNVERIFIED || bodyOrigin == MessageBodyOrigin.LOCAL_SUBMISSION) return null
+    if (bodyOrigin == MessageBodyOrigin.UNVERIFIED || contentRevision < 0L && row.parts.isNotEmpty()) {
+        return ContextInjectionFilter.projectMessage(row)
+    }
+    return null
+}
+
+/** 真实用户行确认消息存在。投递状态优先使用明确的 Agent 回执。 */
+private fun LocalSendAtom.mergedTimelineState(matching: TimelineMessage?): String {
+    val remote = matching?.takeUnless { it.localPlaceholder }?.state?.takeIf(String::isNotBlank)
+    return status?.wireValue ?: remote ?: when (submissionState) {
+        LocalSubmissionState.ACCEPTED -> "queued"
+        LocalSubmissionState.FAILED -> "FAILED"
+        else -> "PENDING"
+    }
 }

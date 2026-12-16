@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.ReplyPhase
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PageRequest
@@ -26,6 +27,51 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CodexHistoryRequestSettlementTest {
+    @Test fun `数字历史把先到的实时终答归入原生轮并恢复原始顺序`() = runTest {
+        var records = emptyList<JsonValue>()
+        val history = CodexHistoryChannel { obj("cursor" to 5, "nextTurn" to 1, "records" to records,
+            "header" to obj("id" to "codex:$CODEX_HISTORY_TEST_THREAD")) }
+        withCodexRepository(history) { repository ->
+            repository.timeline(local, PageRequest())
+            history.emitItem(obj("id" to "final", "type" to "agentMessage", "text" to "读取完成。",
+                "turnId" to nativeTurn, "phase" to "final_answer"))
+            runCurrent()
+
+            records = listOf(
+                numberedEvent(0, "turn/start", "nativeTurnId" to nativeTurn),
+                numberedEvent(1, "user/message", "message" to archiveUser()),
+                numberedEvent(2, "assistant/message", "message" to archiveReply("commentary", "先读取文件。")),
+                numberedEvent(3, "tool/call", "callId" to "cmd", "name" to "read"),
+                numberedEvent(4, "assistant/message", "message" to archiveReply("final", "读取完成。")),
+                numberedEvent(5, "turn/end", "nativeTurnId" to nativeTurn, "reason" to obj("kind" to "completed")),
+            )
+            val rows = repository.timeline(local, PageRequest()).messages
+            assertEquals(listOf("prompt", "commentary", "history-tool:cmd", "final"), rows.map { it.id })
+            assertEquals(setOf(nativeTurn), rows.map { it.generationId }.toSet())
+            assertEquals(ReplyPhase.FINAL, rows.last().replyPhase)
+        }
+    }
+
+    @Test fun `只有轮次的 Codex 回执认领首条用户回显并保留同文插话`() = runTest {
+        val history = CodexHistoryChannel { activePage() }
+        val repository = repository(Host(history), mutableListOf())
+        val request = ClientMessageId("own-request")
+        try {
+            repository.submitMessage(local, OutgoingMessage(request, "继续"))
+            runCurrent()
+            history.emitTurnStarted(nativeTurn)
+            history.emitItem(userItem("initial"), turnId = nativeTurn)
+            history.emitItem(userItem("steer"), turnId = nativeTurn)
+            runCurrent()
+
+            assertEquals("initial", repository.queryMessage(local, request)?.id)
+            val external = repository.fetchReconciliationSnapshot(local).messages.single { it.id == "steer" }
+            assertEquals(null, external.clientMessageId)
+        } finally {
+            repository.close()
+        }
+    }
+
     @Test fun `匹配的历史终态只向已受理的本机请求补发一次完成回执`() = runTest {
         var history = activePage()
         val host = Host(CodexHistoryChannel { history })
@@ -239,6 +285,17 @@ class CodexHistoryRequestSettlementTest {
     private companion object {
         const val nativeTurn = "native-turn"
         val local = RemoteLocalIds.encode(CODEX_HISTORY_TEST_THREAD)
+
+        fun archiveUser() = obj("id" to "prompt", "role" to "user",
+            "content" to listOf(obj("type" to "text", "text" to "先检查", "source" to obj("kind" to "user"))))
+
+        fun archiveReply(id: String, text: String) = obj("id" to id, "role" to "assistant",
+            "content" to listOf(obj("type" to "text", "text" to text, "source" to obj("kind" to "model"))))
+
+        fun userItem(id: String) = obj(
+            "type" to "userMessage", "id" to id,
+            "content" to listOf(obj("type" to "text", "text" to "继续", "source" to obj("kind" to "user"))),
+        )
 
         fun promptReceipt() = obj("turn" to obj("id" to nativeTurn))
 

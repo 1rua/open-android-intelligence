@@ -193,7 +193,9 @@ private fun deferredHistory(
     val starts = hidden.mapTo(hashSetOf()) { it.id }
     val generations = messages.mapNotNullTo(hashSetOf()) { it.generationId }
     val diffs = previous?.page?.turnFileChanges.orEmpty() + page.turnFileChanges
+    val events = previous?.page?.executionEvents.orEmpty() + page.executionEvents
     val history = TimelinePage(messages, null, turnFileChanges = diffs.filterKeys { it in generations },
+        executionEvents = events.filter { it.generationId in generations }.distinctBy { it.eventId },
         earlierTurnStartIds = page.earlierTurnStartIds.filter { it in starts })
     return HistoryBatch(history, minOf(diffVersion, previous?.diffVersion ?: diffVersion))
 }
@@ -202,7 +204,9 @@ private fun TimelinePage.withHistoryRows(visible: List<TimelineMessage>, hidden:
     if (hidden.isEmpty()) return copy(messages = visible)
     val hiddenGenerations = hidden.mapNotNullTo(hashSetOf()) { it.generationId }
     val visibleGenerations = visible.mapNotNullTo(hashSetOf()) { it.generationId }
-    return copy(messages = visible, turnFileChanges = turnFileChanges.filterKeys { it !in hiddenGenerations || it in visibleGenerations })
+    return copy(messages = visible,
+        executionEvents = executionEvents.filter { it.generationId !in hiddenGenerations || it.generationId in visibleGenerations },
+        turnFileChanges = turnFileChanges.filterKeys { it !in hiddenGenerations || it in visibleGenerations })
 }
 
 
@@ -229,8 +233,3 @@ internal data class RecentHistoryRead(
 )
 
 internal data class OlderHistoryTarget(val threadId: String, val epoch: Long, val scope: ConversationScope)
-
-internal val timelineMessageOrderComparator = compareBy<TimelineMessage>(
-    { if (it.timestamp > 0L) it.timestamp else Long.MAX_VALUE },
-    { it.orderSequence ?: Long.MAX_VALUE },
-)

@@ -37,6 +37,7 @@ private fun conversationIdForLifecycleEvent(event: VerifiedConversationEvent): S
     is VerifiedConversationEvent.TitleUpdated -> event.conversationId.value
     is VerifiedConversationEvent.GenerationCancelled -> event.conversationId?.value
     is VerifiedConversationEvent.TurnFileChangesUpdated -> event.conversationId.value
+    is VerifiedConversationEvent.ExecutionStepsUpdated -> event.conversationId.value
     is VerifiedConversationEvent.ConversationsChanged -> event.conversationId?.value
     is VerifiedConversationEvent.ApprovalTextFallback -> event.conversationId.value
     else -> null

@@ -579,152 +579,126 @@ object ContextInjectionFilter {
         reasoning: List<MessageReasoning> = emptyList(),
         timelineSteps: List<ExecutionTimelineStep> = emptyList(),
     ): SanitizedPartsResult {
-        if (parts.isEmpty()) {
-            return SanitizedPartsResult(
-                parts = emptyList(),
-                rawParts = null,
-                hadOriginalText = false,
-                hadExplicitEmptyTextPart = false,
-                reasoning = if (reasoning.isEmpty()) emptyList() else reasoning.map { it.copy(bodyOffset = 0) },
-                timelineSteps = if (timelineSteps.isEmpty()) emptyList() else timelineSteps.map { it.withBodyOffset(0) },
-            )
+        val sanitizer = PartSanitizer(role, streaming, parts.count { it is MessagePart.Text } > 1)
+        parts.forEach(sanitizer::append)
+        val output = sanitizer.finish()
+        return SanitizedPartsResult(
+            parts = output,
+            rawParts = parts.takeIf { it != output },
+            hadOriginalText = parts.any { it is MessagePart.Text && it.value.isNotEmpty() },
+            hadExplicitEmptyTextPart = parts.any { it is MessagePart.Text && it.value.isEmpty() },
+            reasoning = reasoning.rebaseReadableReasoning(sanitizer::rebaseOffset),
+            timelineSteps = timelineSteps.rebaseReadableSteps(sanitizer::rebaseOffset),
+        )
+    }
+
+    /** 相邻文本先拼接再净化，并记录每段原始位置到可见位置的映射。 */
+    private class PartSanitizer(
+        private val role: SenderRole, private val streaming: Boolean, private val hasMultipleTextParts: Boolean,
+    ) {
+        private val output = mutableListOf<MessagePart>()
+        private val pendingText = StringBuilder()
+        private val segmentMaps = mutableListOf<TextSegmentMap>()
+        private var rawCursor = 0
+        private var cleanCursor = 0
+        private var hasEmittedText = false
+        private var lastTextEndedWithNewline = false
+        private var strippedInjectionSinceLastText = false
+        private var pendingSeparatorNewline = false
+
+        fun append(part: MessagePart) {
+            when (part) {
+                is MessagePart.Text -> appendText(part.value)
+                is MessagePart.Attachment, is MessagePart.Command -> appendNonText(part)
+            }
         }
 
-        val hadExplicitEmptyTextPart = parts.any { it is MessagePart.Text && it.value.isEmpty() }
-        val originalText = parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value }
-        val hadOriginalText = originalText.isNotEmpty()
-        val textPartCount = parts.count { it is MessagePart.Text }
+        fun finish(): List<MessagePart> {
+            flushPendingText()
+            return output
+        }
 
-        // 合并相邻连续文本分段再做净化，防止注入信封跨 content block 切分导致漏网；
-        // 若存在多个文本分块且其中某分块本身已是完整独立注入信封，先记录其空映射并剔除。
-        val output = mutableListOf<MessagePart>()
-        val pendingText = StringBuilder()
-        val segmentMaps = mutableListOf<TextSegmentMap>()
-        var rawCursor = 0
-        var cleanCursor = 0
-        var hasEmittedText = false
-        var lastTextEndedWithNewline = false
-        var strippedInjectionSinceLastText = false
-        var pendingSeparatorNewline = false
+        private fun appendText(text: String) {
+            if (hasMultipleTextParts && !hasUnclosedCodeFence(pendingText) && isStandaloneCompleteInjectionPart(text)) {
+                discardStandaloneText(text)
+                return
+            }
+            if (pendingText.isEmpty() && strippedInjectionSinceLastText) {
+                if (text.startsWith('\n') || text.startsWith('\r')) pendingSeparatorNewline = true
+                strippedInjectionSinceLastText = false
+            }
+            pendingText.append(text)
+        }
 
-        fun flushPendingText() {
+        private fun discardStandaloneText(text: String) {
+            val trailingNewline = if (pendingText.isEmpty()) lastTextEndedWithNewline else pendingText.endsWithNewline()
+            flushPendingText()
+            recordSegment(text.length, cleanCursor, IndexedText("", IntArray(0)))
+            if (!hasEmittedText) return
+            strippedInjectionSinceLastText = true
+            if (trailingNewline) pendingSeparatorNewline = true
+        }
+
+        private fun appendNonText(part: MessagePart) {
+            flushPendingText()
+            pendingSeparatorNewline = false
+            strippedInjectionSinceLastText = false
+            hasEmittedText = false
+            lastTextEndedWithNewline = false
+            output += part
+        }
+
+        private fun flushPendingText() {
             if (pendingText.isEmpty()) return
             val rawChunk = pendingText.toString()
             pendingText.clear()
             val indexed = sanitizeTextIndexed(rawChunk, role = role, streaming = streaming)
-            val segRawStart = rawCursor
-            val segRawEnd = rawCursor + rawChunk.length
-            rawCursor = segRawEnd
-            val segCleanStart = if (indexed.text.isNotEmpty() && pendingSeparatorNewline && hasEmittedText) {
-                val previousText = output.lastOrNull() as? MessagePart.Text
-                if (previousText != null) {
-                    output[output.lastIndex] = MessagePart.Text(previousText.value + "\n" + indexed.text)
-                } else {
-                    output += MessagePart.Text("\n" + indexed.text)
-                }
-                val startAfterNewline = cleanCursor + 1
-                cleanCursor += 1 + indexed.text.length
-                pendingSeparatorNewline = false
-                strippedInjectionSinceLastText = false
-                hasEmittedText = true
-                lastTextEndedWithNewline = rawChunk.endsWith('\n') || rawChunk.endsWith('\r')
-                startAfterNewline
-            } else {
-                val start = cleanCursor
-                if (indexed.text.isNotEmpty()) {
-                    output += MessagePart.Text(indexed.text)
-                    cleanCursor += indexed.text.length
-                    pendingSeparatorNewline = false
-                    strippedInjectionSinceLastText = false
-                    hasEmittedText = true
-                    lastTextEndedWithNewline = rawChunk.endsWith('\n') || rawChunk.endsWith('\r')
-                }
-                start
-            }
-            segmentMaps += TextSegmentMap(segRawStart, segRawEnd, segCleanStart, indexed)
+            val cleanStart = emitText(indexed.text, rawChunk)
+            recordSegment(rawChunk.length, cleanStart, indexed)
         }
 
-        for (part in parts) {
-            when (part) {
-                is MessagePart.Text -> {
-                    if (textPartCount > 1 && !hasUnclosedCodeFence(pendingText) && isStandaloneCompleteInjectionPart(part.value)) {
-                        val hadTrailingNewlineBefore = if (pendingText.isNotEmpty()) {
-                            pendingText.endsWith('\n') || pendingText.endsWith('\r')
-                        } else {
-                            lastTextEndedWithNewline
-                        }
-                        flushPendingText()
-                        val segRawStart = rawCursor
-                        val segRawEnd = rawCursor + part.value.length
-                        rawCursor = segRawEnd
-                        segmentMaps += TextSegmentMap(segRawStart, segRawEnd, cleanCursor, IndexedText("", IntArray(0)))
-                        if (hasEmittedText) {
-                            strippedInjectionSinceLastText = true
-                            if (hadTrailingNewlineBefore) {
-                                pendingSeparatorNewline = true
-                            }
-                        }
-                    } else {
-                        if (pendingText.isEmpty() && strippedInjectionSinceLastText) {
-                            if (part.value.startsWith('\n') || part.value.startsWith('\r')) {
-                                pendingSeparatorNewline = true
-                            }
-                            strippedInjectionSinceLastText = false
-                        }
-                        pendingText.append(part.value)
-                    }
-                }
-                is MessagePart.Attachment, is MessagePart.Command -> {
-                    flushPendingText()
-                    pendingSeparatorNewline = false
-                    strippedInjectionSinceLastText = false
-                    hasEmittedText = false
-                    lastTextEndedWithNewline = false
-                    output += part
-                }
+        private fun recordSegment(rawLength: Int, cleanStart: Int, indexed: IndexedText) {
+            val rawEnd = rawCursor + rawLength
+            segmentMaps += TextSegmentMap(rawCursor, rawEnd, cleanStart, indexed)
+            rawCursor = rawEnd
+        }
+
+        private fun emitText(text: String, rawChunk: String): Int {
+            if (text.isEmpty()) return cleanCursor
+            val hasSeparator = pendingSeparatorNewline && hasEmittedText
+            if (hasSeparator) appendTextWithNewline(text) else output += MessagePart.Text(text)
+            val start = cleanCursor + if (hasSeparator) 1 else 0
+            cleanCursor = start + text.length
+            pendingSeparatorNewline = false
+            strippedInjectionSinceLastText = false
+            hasEmittedText = true
+            lastTextEndedWithNewline = rawChunk.endsWithNewline()
+            return start
+        }
+
+        private fun appendTextWithNewline(text: String) {
+            val previous = output.lastOrNull() as? MessagePart.Text
+            if (previous == null) {
+                output += MessagePart.Text("\n" + text)
+            } else {
+                output[output.lastIndex] = MessagePart.Text(previous.value + "\n" + text)
             }
         }
-        flushPendingText()
 
         fun rebaseOffset(rawOffset: Int): Int {
             if (rawOffset <= 0 || segmentMaps.isEmpty()) return 0
             var rebased = 0
-            for (seg in segmentMaps) {
+            for (segment in segmentMaps) {
                 when {
-                    rawOffset >= seg.rawEnd -> rebased = seg.cleanStart + seg.indexed.text.length
-                    rawOffset <= seg.rawStart -> return rebased
-                    else -> return seg.cleanStart + seg.indexed.rebasedOffset(rawOffset - seg.rawStart)
+                    rawOffset >= segment.rawEnd -> rebased = segment.cleanStart + segment.indexed.text.length
+                    rawOffset <= segment.rawStart -> return rebased
+                    else -> return segment.cleanStart + segment.indexed.rebasedOffset(rawOffset - segment.rawStart)
                 }
             }
             return rebased
         }
 
-        val rebasedReasoning = if (reasoning.isEmpty()) {
-            emptyList()
-        } else {
-            reasoning.map { item ->
-                val mapped = rebaseOffset(item.bodyOffset)
-                if (mapped == item.bodyOffset) item else item.copy(bodyOffset = mapped)
-            }
-        }
-        val rebasedTimelineSteps = if (timelineSteps.isEmpty()) {
-            emptyList()
-        } else {
-            timelineSteps.map { step ->
-                val mapped = rebaseOffset(step.bodyOffset)
-                step.withBodyOffset(mapped)
-            }
-        }
-
-        val rawPartsIfChanged = if (output != parts) parts else null
-        return SanitizedPartsResult(
-            parts = output,
-            rawParts = rawPartsIfChanged,
-            hadOriginalText = hadOriginalText,
-            hadExplicitEmptyTextPart = hadExplicitEmptyTextPart,
-            reasoning = rebasedReasoning,
-            timelineSteps = rebasedTimelineSteps,
-        )
+        private fun CharSequence.endsWithNewline(): Boolean = endsWith('\n') || endsWith('\r')
     }
 
     private fun rebaseProjectedExecution(
@@ -778,7 +752,6 @@ object ContextInjectionFilter {
         isLocalSyntheticHint: Boolean = false,
     ): TimelineMessage? {
         if (message.isDeleted) return message
-
         if (isNonConversationalMessage(
                 sender = message.sender,
                 isMeta = message.isMeta,
@@ -791,14 +764,15 @@ object ContextInjectionFilter {
         }
 
         val sender = canonicalSender(message.sender)
+        val visible = message.withReadableReasoning()
         val role = classifySender(message.sender)
         return when (message.bodyOrigin) {
             MessageBodyOrigin.LOCAL_SUBMISSION -> {
-                if (role != SenderRole.USER) null else ContextMessageProjection.trustedBody(message, sender)
+                if (role != SenderRole.USER) null else ContextMessageProjection.trustedBody(visible, sender)
             }
-            MessageBodyOrigin.REMOTE_VISIBLE -> ContextMessageProjection.trustedBody(message, sender)
-            MessageBodyOrigin.UNVERIFIED -> ContextMessageProjection.unverifiedBody(message, sender)
-            MessageBodyOrigin.LEGACY_COMPAT -> projectLegacyMessage(message, sender, role, isLocalSyntheticHint)
+            MessageBodyOrigin.REMOTE_VISIBLE -> ContextMessageProjection.trustedBody(visible, sender)
+            MessageBodyOrigin.UNVERIFIED -> ContextMessageProjection.unverifiedBody(visible, sender)
+            MessageBodyOrigin.LEGACY_COMPAT -> projectLegacyMessage(visible, sender, role, isLocalSyntheticHint)
         }
     }
 

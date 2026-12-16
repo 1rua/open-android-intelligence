@@ -31,17 +31,17 @@ internal fun decodeParts(o: JsonValue.JObject, key: String = "parts") = JsonFiel
     "command" -> MessagePart.Command(str(p,"text"),JsonFields.string(p,"catalogVersion")?.let(::CatalogVersion))
     else -> error("MIRROR_CORRUPTED")
 } }
-private fun encodeExecutionStep(step: com.openandroidintelligence.conversation.model.NativeExecutionStep): Map<String, Any?> = mapOf(
+internal fun encodeExecutionStep(step: NativeExecutionStep): Map<String, Any?> = mapOf(
     "stepId" to step.stepId, "eventId" to step.eventId, "toolName" to step.toolName,
     "arguments" to step.arguments, "output" to step.output, "status" to step.status.name,
     "revision" to step.revision, "sourceMessageId" to step.sourceMessageId,
     "occurredAt" to step.occurredAt, "orderSequence" to step.orderSequence,
     "fileChanges" to step.fileChanges.map(::encodeFileChange),
 )
-private fun decodeExecutionStep(step: JsonValue.JObject) = com.openandroidintelligence.conversation.model.NativeExecutionStep(
+internal fun decodeExecutionStep(step: JsonValue.JObject) = NativeExecutionStep(
     str(step, "stepId"), str(step, "eventId"), str(step, "toolName"), str(step, "arguments"),
     JsonFields.string(step, "output"),
-    com.openandroidintelligence.conversation.model.NativeExecutionStatus.valueOf(str(step, "status")),
+    NativeExecutionStatus.valueOf(str(step, "status")),
     JsonFields.long(step, "revision") ?: 0L,
     JsonFields.string(step, "sourceMessageId"),
     JsonFields.long(step, "occurredAt"),
@@ -67,7 +67,8 @@ internal fun message(m: TimelineMessage): Map<String,Any?> = mapOf("id" to m.id,
         )
     } },
     "orderSequence" to m.orderSequence,"bodyOrigin" to m.bodyOrigin.name,"hasUnverifiedBody" to m.hasUnverifiedBody,
-    "verifiedBodyRevision" to m.verifiedBodyRevision,"failure" to m.failure?.let(::encodeFailure))
+    "verifiedBodyRevision" to m.verifiedBodyRevision,"failure" to m.failure?.let(::encodeFailure),
+    "replyPhase" to m.replyPhase.name, "historySequence" to m.historySequence)
 internal fun decodeMessage(o: JsonValue.JObject) = TimelineMessage(str(o,"id"),str(o,"sender"),decodeParts(o),
     JsonFields.long(o,"timestamp") ?: 0L,str(o,"state"),JsonFields.string(o,"conversationId")?.let(::ConversationId),
     JsonFields.string(o,"errorCode"),JsonFields.string(o,"batchId"),JsonFields.string(o,"clientMessageId")?.let(::ClientMessageId),
@@ -82,7 +83,9 @@ internal fun decodeMessage(o: JsonValue.JObject) = TimelineMessage(str(o,"id"),s
     timelineSteps=JsonFields.objects(o,"timelineSteps").mapNotNull(::decodeTimelineStep),
     orderSequence=JsonFields.long(o,"orderSequence"),bodyOrigin=bodyOrigin(o),
     hasUnverifiedBody=JsonFields.bool(o,"hasUnverifiedBody") == true,
-    verifiedBodyRevision=JsonFields.long(o,"verifiedBodyRevision"),failure=decodeFailure(o))
+    verifiedBodyRevision=JsonFields.long(o,"verifiedBodyRevision"),failure=decodeFailure(o),
+    replyPhase=ReplyPhase.entries.firstOrNull { it.name == JsonFields.string(o,"replyPhase") } ?: ReplyPhase.UNKNOWN,
+    historySequence=JsonFields.long(o,"historySequence"))
 
 private fun decodeReasoning(block: JsonValue.JObject) = MessageReasoning(
     str(block,"id"), str(block,"text"), JsonFields.int(block,"bodyOffset") ?: error("MIRROR_CORRUPTED"),
@@ -128,13 +131,31 @@ internal fun SqliteConversationRecords.readTimelineRow(id: String, messageId: St
         }
     }
 
-internal fun SqliteConversationRecords.liveRowsAfter(id: String, liveIds: List<String>, page: TimelinePage): List<String> {
+internal fun SqliteConversationRecords.retainLiveRows(id: String, liveIds: List<String>, page: TimelinePage): List<String> {
     val included = page.messages.mapTo(hashSetOf()) { it.id }
-    val tail = page.messages.maxWithOrNull(timelineOrderComparator)
-    return liveIds.filterNot(included::contains).filter { messageId ->
-        val row = readTimelineRow(id, messageId) ?: return@filter false
-        tail == null || timelineOrderComparator.compare(row, tail) > 0
-    }
+    return liveIds.filterNot { it in included || it in page.deletedMessageIds }.filter { readTimelineRow(id, it) != null }
+}
+
+/** 同一行的已确认终答和归档顺序在旧格式快照缺省时继续有效。 */
+internal fun TimelineMessage.retainingTimelineEvidence(previous: TimelineMessage?): TimelineMessage {
+    if (previous == null) return this
+    return copy(replyPhase = replyPhase.retainingReplyPhase(previous.replyPhase),
+        historySequence = historySequence ?: previous.historySequence,
+        orderSequence = previous.orderSequence ?: orderSequence)
+}
+
+internal fun TimelineMessage.addingOlderTimelineEvidence(previous: TimelineMessage): TimelineMessage =
+    copy(replyPhase = previous.replyPhase.retainingReplyPhase(replyPhase),
+        historySequence = historySequence ?: previous.historySequence, orderSequence = orderSequence ?: previous.orderSequence)
+
+internal fun TimelineMessage.cannotReplaceFinalReply(previous: TimelineMessage?): Boolean =
+    previous?.replyPhase == ReplyPhase.FINAL &&
+        (replyPhase == ReplyPhase.PROGRESS || replyPhase == ReplyPhase.UNKNOWN && state.equals("STREAMING", true))
+
+private fun ReplyPhase.retainingReplyPhase(previous: ReplyPhase): ReplyPhase = when {
+    previous == ReplyPhase.FINAL -> previous
+    this == ReplyPhase.UNKNOWN -> previous
+    else -> this
 }
 
 private fun decodeTimelineRow(bytes: ByteArray): TimelineMessage =

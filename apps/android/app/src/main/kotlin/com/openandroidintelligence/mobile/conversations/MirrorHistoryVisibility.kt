@@ -1,5 +1,6 @@
 package com.openandroidintelligence.mobile.conversations
 
+import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
@@ -22,3 +23,26 @@ internal fun TimelineMessage.codexArchiveBaseline(conversationId: String): Timel
     if (this.conversationId?.value != conversationId || bodyOrigin != MessageBodyOrigin.REMOTE_VISIBLE || isDeleted) return null
     return ContextInjectionFilter.projectMessage(this)
 }
+
+internal data class ContentRevision(
+    val revision: Long,
+    val tombstoned: Boolean,
+    val deletedAttachmentIds: List<String> = emptyList(),
+    val snapshotDeleted: Boolean = false,
+) {
+    fun suppresses(incoming: Long): Boolean = incoming < revision || incoming == revision && tombstoned
+}
+
+internal fun retainedSnapshotRow(
+    row: TimelineMessage, previous: TimelineMessage?, content: ContentRevision, atom: LocalSendAtom?, verifiesOldBody: Boolean,
+): TimelineMessage? {
+    val revision = row.contentRevision
+    if (revision == null) return previous?.takeIf(::isVersionedSnapshotBody)?.addingOlderTimelineEvidence(row)
+    if (verifiesOldBody || !content.suppresses(revision)) return null
+    if (previous != null) return previous
+    return atom?.let { row.copy(parts = it.parts, rawParts = null, bodyOrigin = it.bodyOrigin,
+        contentRevision = it.contentRevision) } ?: row
+}
+
+private fun isVersionedSnapshotBody(row: TimelineMessage): Boolean =
+    row.bodyOrigin != MessageBodyOrigin.UNVERIFIED && (row.contentRevision ?: -1L) >= 0L && row.state != "STREAMING"

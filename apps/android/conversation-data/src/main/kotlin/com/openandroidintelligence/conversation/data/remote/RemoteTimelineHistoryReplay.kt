@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.inTimelineOrder
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
@@ -19,7 +20,7 @@ data class RemoteReconciliationSnapshot(
 internal data class ReplayedRemoteTimeline(
     val page: TimelinePage, val messages: List<TimelineMessage>, val recovered: RecoveredGeneration? = null,
     val harnessQuestionTurn: String? = null,
-    val replyReplacements: List<VerifiedConversationEvent.TimelineUpsert> = emptyList(),
+    val replyReplacements: List<VerifiedConversationEvent> = emptyList(),
 ) {
     fun eventsForPublication(): List<VerifiedConversationEvent> =
         replyReplacements + recovered?.takeIf { it.outsideRecentWindow }?.events.orEmpty()
@@ -107,6 +108,7 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     val retractions = linkedMapOf<String, Long>()
     val firstPage = requestCursor == null
     val archiveCompletion = codexArchivePagination.completion(history, requestCursor)
+    verifyArchiveTurns(history)
     val croppedReplacements = replayCroppedHarnessArchives(history, mediaRead)
     val replacements = replayHistoryRecords(history, mediaRead, firstPage, archiveEvidence, archiveCompletion, acceptedPageIds, retractions)
     // 同一次首屏校验约束轮次对账与空闲发布。
@@ -124,6 +126,9 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     val pageIds = acceptedPageIds + history.records.flatMap { durableMessageIds(it) }
     harnessReplyAttempts.observeCursor(history.revision)
     retractions.putAll(harnessReplyAttempts.retractionsFor(pageIds))
+    val matchedEchoes = matchCodexUserEcho()
+    val acpReplacements = if (history.origin == RemoteHistoryOrigin.ACP_SESSION_HISTORY) replaceAcpStreams(pageIds) else emptyList()
+    acpReplacements.forEach { recordPageVisibility(it, acceptedPageIds, retractions) }
     val visibleRows = visibleHistoryRows(retractions)
     return ReplayedRemoteTimeline(
         TimelinePage(visibleRows.filter { it.id in pageIds }, history.nextCursor, history.revision,
@@ -134,7 +139,7 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
         visibleRows,
         recovered,
         history.explicitActiveGenerationId?.takeIf { reconcileActivity && acceptsQuestionTurn(it) },
-        (croppedReplacements + replacements).mapNotNull { it.currentHarnessArchive(rows) },
+        (croppedReplacements + replacements).mapNotNull { it.currentHarnessArchive(rows) } + matchedEchoes + acpReplacements,
     )
 }
 
@@ -158,6 +163,7 @@ private fun RemoteTimelineProjection.visibleHistoryRows(retractions: MutableMap<
     retractions.entries.removeAll { (id, revision) -> rows[id]?.let { it.bodyVisibilityRevision > revision } == true }
     val waiting = harnessReplyAttempts.waitingArchiveIds()
     return rows.values.filterNot { it.id in retractions || it.id in waiting || hiddenCodexItems.hidesArchiveRow(it) }
+        .inTimelineOrder()
 }
 
 private fun RemoteTimelineProjection.recoverReplayedGeneration(
@@ -178,6 +184,7 @@ private fun RemoteTimelineProjection.replayHistoryRecords(
         val replay: (JsonValue) -> List<VerifiedConversationEvent> = { value ->
             accept(value, history = true, historyRead = mediaRead, historyOrigin = history.origin, projectQuickControl = firstPage)
         }
+        if (history.origin == RemoteHistoryOrigin.CODEX_SESSION_HISTORY) observeArchivedUserEcho(record)
         val events = if (id == null) replay(record) else {
             replayCodexArchiveFallback(
                 id, record, history.codexArchiveFallbackRecords[index], mediaRead, archiveEvidence, retractions, archiveCompletion, replay,
@@ -281,7 +288,8 @@ private fun RemoteTimelineProjection.applyCodexArchiveRecord(
         return replayCodexArchiveBody(previous) { replay(sourceRecord) }
     }
     val completed = completeCodexArchiveStream(previous, sourceRecord, archiveCompletion)
-    rows[previous.id] = mergeCodexArchiveAttachments(completed ?: previous, sourceRecord, mediaRead)
+    val merged = mergeCodexArchiveAttachments(completed ?: previous, sourceRecord, mediaRead)
+    rows[previous.id] = archiveTimelineFacts(merged, sourceRecord)
     return emptyList()
 }
 

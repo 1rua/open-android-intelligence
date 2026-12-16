@@ -76,14 +76,16 @@ internal class MirrorProgressiveHistory(
         checkHistoryTarget(id)
         val previous = windows.load(id)
         val window = if ((previous?.lastRecentReadVersion ?: 0L) > read.version) checkNotNull(previous) else {
-            val liveIds = documents.liveRowsAfter(id, previous?.liveIds.orEmpty(), page)
+            val liveIds = documents.retainLiveRows(id, previous?.liveIds.orEmpty(), page)
             val updated = previous.replaceRecent(page, read.version, read.updatedAt.takeIf { liveIds.isEmpty() }).copy(liveIds = liveIds)
             mirror.patchHistoryPage(id, page, updated, read.version)
             updated
         }
         val slice = windows.recentSlice(id, window, online = true)
         val accepted = window.lastRecentReadVersion == read.version
-        val checked = if (accepted) slice.copy(metadata = slice.metadata.copy(projectionRetractions = page.projectionRetractions)) else slice
+        val checked = if (accepted) slice.copy(metadata = slice.metadata.copy(
+            projectionRetractions = page.projectionRetractions, executionEvents = page.executionEvents,
+        )) else slice
         val visible = mirror.projectHistorySlice(id, checked, recent = true)
         // 空闲回执只属于本次远端读取，不能从磁盘读回或用于较旧结果。
         return visible.copy(idleGenerationRevision = page.idleGenerationRevision.takeIf { accepted })
@@ -129,7 +131,7 @@ internal class MirrorProgressiveHistory(
         val background = page.forMirrorPrefetch()
         val kept = previous?.prefetchedIds.orEmpty()
         val rows = background.messages.filter { row -> isPrefetchWritable(id, row, kept) }
-        val liveIds = documents.liveRowsAfter(id, previous?.liveIds.orEmpty(), background)
+        val liveIds = documents.retainLiveRows(id, previous?.liveIds.orEmpty(), background)
         if (liveIds.isNotEmpty()) return false
         val readVersion = turnFileChanges.reserveVersion()
         val window = previous.replaceRecent(background, readVersion, summary.updatedAt).copy(prefetchedIds = rows.mapTo(hashSetOf()) { it.id })

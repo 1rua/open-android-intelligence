@@ -1,6 +1,9 @@
 package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.CatalogVersion
+import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
+import com.openandroidintelligence.conversation.model.MessageReasoning
+import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
@@ -274,6 +277,27 @@ class TimelineTurnDedupTest {
         )
 
         assertEquals(1, entries.count { it.text == REPLY })
+    }
+
+    @Test
+    fun `本机时钟领先仍按同轮序号排列提问进展和终答`() = runTest {
+        val question = user("查一下", 9_000L).copy(generationId = "turn", orderSequence = 10)
+        val progress = assistant("正在核对", "a", 3_000L).copy(generationId = "turn", orderSequence = 11)
+        val answer = assistant("核对完成", "b", 1_000L).copy(generationId = "turn", orderSequence = 12)
+        val rows = rendered(question, progress, answer, authoritativeMessageIds = true)
+        assertEquals(listOf(question.id, "a", "b"), rows.map { it.key })
+    }
+
+    @Test
+    fun `空思考的旧消息与独立空行不参与时间线`() = runTest {
+        val reply = assistant("核对完成", "reply", 2L).copy(
+            reasoning = listOf(MessageReasoning("old", "  ", 0, true)),
+            timelineSteps = listOf(ExecutionTimelineStep.ThinkingStep("empty", "\n")),
+            bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE,
+        )
+        val rows = rendered(reply.copy(id = "empty", parts = emptyList()), reply, authoritativeMessageIds = true)
+        assertEquals(listOf("reply"), rows.map { it.key })
+        assertEquals(false, rows.single().hasReasoningSteps)
     }
 
     private fun TestScope.controller(

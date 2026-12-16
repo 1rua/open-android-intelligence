@@ -16,11 +16,15 @@ import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.model.AttachmentState
 import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.AttachmentDraftId
+import com.openandroidintelligence.conversation.model.AttachmentLocalState
+import com.openandroidintelligence.conversation.model.MessagePart
+import com.openandroidintelligence.conversation.model.TimelineAttachment
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.LocalSubmissionState
 import com.openandroidintelligence.conversation.model.LocalTimelineFailure
 import com.openandroidintelligence.conversation.model.mergeLocalSendAtoms
+import com.openandroidintelligence.conversation.model.inTimelineOrder
 import com.openandroidintelligence.conversation.model.reconcileSnapshotDeletions
 import com.openandroidintelligence.conversation.model.OriginalImageState
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
@@ -322,14 +326,8 @@ class WorkbenchController(
         }
     }
 
-    private fun preserveOrderSequence(incoming: TimelineMessage): TimelineMessage {
-        val existingOrder = mirrored[incoming.id]?.orderSequence
-        return if (incoming.orderSequence == null && existingOrder != null) {
-            incoming.copy(orderSequence = existingOrder)
-        } else {
-            incoming
-        }
-    }
+    private fun preserveOrderSequence(incoming: TimelineMessage): TimelineMessage =
+        incoming.withExistingTimelinePosition(mirrored[incoming.id])
 
     /**
      * 控制器镜像写入的单一权威投影闸门：
@@ -346,6 +344,7 @@ class WorkbenchController(
         timelineEvents.retractProjection(messageId, revision) { streamPresentations.remove(it) }
 
     private fun snapshotProjectionRows(threadId: String, page: TimelinePage, older: Boolean = false): List<TimelineMessage> {
+        page.executionEvents.filter { it.conversationId.value == threadId }.forEach(::recordExecutionFacts)
         page.projectionRetractions.forEach { (id, revision) ->
             if (id !in page.deletedMessageIds && snapshotDeletedIdsByThread[threadId]?.contains(id) != true) {
                 retractMirroredProjection(id, revision)
@@ -2726,7 +2725,7 @@ class WorkbenchController(
                     .collect { cards ->
                         val currentCards = cards.filter { it.conversationId == target.conversationId }.distinctBy { it.id }
                         _state.update { state ->
-                            if (ownsQuestionTarget(target, state)) state.copy(agentQuestions = currentCards) else state
+                            if (ownsQuestionTarget(target, state)) state.withQuestionAnchors(currentCards) else state
                         }
                     }
             }
@@ -6045,7 +6044,7 @@ class WorkbenchController(
         scheduleHistoricalMedia(threadId,rows)
         removeDeletedHistoricalAttachments(threadId, deletedIds)
         var receivedConfirmedAssistantForCurrentTurn = false
-        rows.sortedWith(timelineMessageOrderComparator).forEach { rawMessage ->
+        rows.inTimelineOrder().forEach { rawMessage ->
             if (applyReloadedHistoryMessage(threadId, rawMessage)) receivedConfirmedAssistantForCurrentTurn = true
         }
         recordTurnFileChangesSnapshot(threadId, page.turnFileChanges, read.diffVersion)
@@ -6274,107 +6273,68 @@ class WorkbenchController(
      * 流式期间只有末尾消息被替换，历史行按消息实例复用即可，不必每帧重建；
      * 带附件的行依赖多张外部展示状态 map，宁可重建也不能读到过期的附件视图。
      */
-    private fun renderedTimelineEntry(
-        message: com.openandroidintelligence.conversation.ports.TimelineMessage,
-    ): TimelineEntry {
+    private fun renderedTimelineEntry(message: TimelineMessage): TimelineEntry {
         val cancelled = isCancelledMessage(activeThreadId, message.generationId, message.id, message.clientMessageId?.value)
-        val cacheable = message.parts.none {
-            it is com.openandroidintelligence.conversation.model.MessagePart.Attachment
-        }
-        if (cacheable) {
+        val attachmentParts = message.parts.filterIsInstance<MessagePart.Attachment>()
+        val presentation = presentationOf(message)
+        if (attachmentParts.isEmpty()) {
             renderedEntryCache[message.id]
-                ?.takeIf { it.message === message && it.cancelled == cancelled && it.entry.presentation == presentationOf(message) }
+                ?.takeIf { it.message === message && it.cancelled == cancelled && it.entry.presentation == presentation }
                 ?.let { return it.entry }
         }
-        val senderRole = ContextInjectionFilter.classifySender(message.sender)
-        val isUserRole = senderRole == ContextInjectionFilter.SenderRole.USER
-        val messageAttachments = message.parts.filterIsInstance<com.openandroidintelligence.conversation.model.MessagePart.Attachment>()
-            .map { att ->
-                val id = att.draftId.value
-                val visible = activeThreadId?.let { historicalAttachments[historicalAttachmentKey(it, id)]?.attachment }?.let { cached ->
-                    cached.copy(filename = att.filename.ifBlank { cached.filename }, mediaType = att.mediaType.ifBlank { cached.mediaType })
-                } ?: run {
-                    val d = _state.value.attachments.firstOrNull { it.id.value == id }
-                    com.openandroidintelligence.conversation.model.TimelineAttachment(
-                        draftId = id,
-                        filename = d?.filename?.takeUnless { it.isBlank() } ?: att.filename,
-                        mediaType = d?.mediaType?.takeUnless { it.isBlank() } ?: att.mediaType,
-                        previewBytes = attachmentPreviews[id],
-                    )
-                }
-                val presentation = activeThreadId?.let { mediaPresentation[historicalAttachmentKey(it,id)] }
-                // 原图字节只在缓存里存在：缓存淘汰后必须回到 IDLE，
-                // 不能让一条 READY 记录指向已经被清零的数组。
-                val originalBytes = activeThreadId?.let { originalImages[historicalAttachmentKey(it, id)] }
-                val originalState = when {
-                    originalBytes != null -> OriginalImageState.READY
-                    presentation?.originalState == OriginalImageState.LOADING ||
-                        presentation?.originalState == OriginalImageState.FAILED -> presentation.originalState
-                    else -> OriginalImageState.IDLE
-                }
-                val withOriginal = visible.copy(
-                    originalBytes = originalBytes,
-                    originalState = originalState,
-                    originalError = presentation?.originalError,
-                )
-                if (presentation == null) withOriginal else withOriginal.copy(
-                    savedOffline=presentation.localState == com.openandroidintelligence.conversation.model.AttachmentLocalState.SAVED,
-                    localState=presentation.localState,localError=presentation.localError,
-                    downloadState=presentation.downloadState,downloadError=presentation.downloadError)
-            }
-        val displayText = message.parts.joinToString("") { part ->
-            when (part) {
-                is com.openandroidintelligence.conversation.model.MessagePart.Text -> part.value
-                is com.openandroidintelligence.conversation.model.MessagePart.Command -> part.rawText
-                is com.openandroidintelligence.conversation.model.MessagePart.Attachment -> ""
-            }
-        }
-        val isInternalOrHidden = ContextInjectionFilter.isNonConversationalMessage(
-            sender = message.sender,
-            isMeta = message.isMeta,
-            visibility = message.visibility,
-            messageType = message.messageType,
-        )
-        val entry = TimelineEntry(
-            key = message.id,
-            sender = ContextInjectionFilter.canonicalSender(message.sender),
-            text = displayText,
-            isUser = isUserRole,
-            timestamp = message.timestamp,
-            pendingAcceptance = message.state == "PENDING",
-            batchGroupId = message.batchId,
-            attachments = messageAttachments,
-            isStreaming = message.state == "STREAMING",
-            messageStatus = com.openandroidintelligence.conversation.ports.AgentMessageStatus.entries
-                .firstOrNull { it.wireValue == message.state }
-                ?.takeUnless { cancelled && it == com.openandroidintelligence.conversation.ports.AgentMessageStatus.FAILED },
-            messageStatusErrorCode = message.errorCode?.takeUnless { cancelled }?.let { code ->
-                com.openandroidintelligence.conversation.ports.AgentMessageErrorCode.entries
-                    .firstOrNull { it.wireValue == code }
-            },
-            submissionFailureCode = message.localSubmissionFailure,
-            clientMessageId = message.clientMessageId,
-            generationId = message.generationId ?: activeThreadId?.let { tid ->
-                messageGenerations[tid to message.id]?.id
-                    ?: message.clientMessageId?.value?.let { cid -> messageGenerations[tid to cid]?.id }
-            },
-            executionSteps = message.executionSteps,
-            localPlaceholder = message.localPlaceholder,
-            presentation = presentationOf(message),
-            reasoning = message.reasoning,
-            timelineSteps = message.timelineSteps,
-            orderSequence = message.orderSequence,
-            isMeta = isInternalOrHidden,
-            failure = message.failure.takeUnless { cancelled },
-            failureDiagnostic = message.isFailureDiagnostic(),
-        )
-        if (cacheable) {
+        val entry = message.toWorkbenchEntry(cancelled, renderedGenerationId(message), presentation, attachmentParts.map(::renderedAttachment))
+        if (attachmentParts.isEmpty()) {
             renderedEntryCache[message.id] = RenderedTimelineEntry(message, cancelled, entry)
             while (renderedEntryCache.size > renderedEntryCacheLimit) {
                 renderedEntryCache.remove(renderedEntryCache.keys.first())
             }
         }
         return entry
+    }
+
+    private fun renderedGenerationId(message: TimelineMessage): String? {
+        if (message.generationId != null) return message.generationId
+        val threadId = activeThreadId ?: return null
+        return messageGenerations[threadId to message.id]?.id
+            ?: message.clientMessageId?.value?.let { messageGenerations[threadId to it]?.id }
+    }
+
+    private fun renderedAttachment(part: MessagePart.Attachment): TimelineAttachment {
+        val attachmentId = part.draftId.value
+        val key = activeThreadId?.let { historicalAttachmentKey(it, attachmentId) }
+        val cached = key?.let { historicalAttachments[it]?.attachment }
+        val visible = cached?.copy(
+            filename = part.filename.ifBlank { cached.filename },
+            mediaType = part.mediaType.ifBlank { cached.mediaType },
+        ) ?: localRenderedAttachment(part)
+        val presentation = key?.let(mediaPresentation::get)
+        val originalBytes = key?.let { originalImages[it] }
+        // 原图缓存淘汰后，只有尚在加载或已经失败的状态需要保留。
+        val originalState = when {
+            originalBytes != null -> OriginalImageState.READY
+            presentation?.originalState == OriginalImageState.LOADING ||
+                presentation?.originalState == OriginalImageState.FAILED -> presentation.originalState
+            else -> OriginalImageState.IDLE
+        }
+        val withOriginal = visible.copy(
+            originalBytes = originalBytes, originalState = originalState, originalError = presentation?.originalError,
+        )
+        return if (presentation == null) withOriginal else withOriginal.copy(
+            savedOffline = presentation.localState == AttachmentLocalState.SAVED,
+            localState = presentation.localState, localError = presentation.localError,
+            downloadState = presentation.downloadState, downloadError = presentation.downloadError,
+        )
+    }
+
+    private fun localRenderedAttachment(part: MessagePart.Attachment): TimelineAttachment {
+        val id = part.draftId.value
+        val draft = _state.value.attachments.firstOrNull { it.id.value == id }
+        return TimelineAttachment(
+            draftId = id,
+            filename = draft?.filename?.takeUnless(String::isBlank) ?: part.filename,
+            mediaType = draft?.mediaType?.takeUnless(String::isBlank) ?: part.mediaType,
+            previewBytes = attachmentPreviews[id],
+        )
     }
 
     private fun failureRowIdentity(threadId: String, entry: TimelineEntry): String {
@@ -6511,8 +6471,35 @@ class WorkbenchController(
         submissionClients: Set<String>? = null,
     ): List<TimelineEntry> {
         val atoms = activeThreadId?.let(::atomsFor).orEmpty()
-        val activeAtoms = submissionClients?.mapNotNull(atoms::get) ?: atoms.values.toList()
-        val messageFacts = if (submissionClients == null) {
+        val activeAtoms = (submissionClients?.mapNotNull(atoms::get) ?: atoms.values.toList()).map { atom ->
+            val key = atom.conversationId.value to atom.clientMessageId.value
+            messageGenerations[key]?.let { atom.copy(generationId = it.id) } ?: atom
+        }
+        val messageFacts = renderingFacts(submissionClients, activeAtoms)
+        val mergedMessages = ContextInjectionFilter.projectTimeline(mergeLocalSendAtoms(messageFacts, activeAtoms))
+            .map { it.withoutReturnedAttachments(atoms[it.clientMessageId?.value]) }
+        val mirroredEntries = visibleEntries(mergedMessages, pendingDeliveries)
+        val settled = settledClientIds(activeThreadId, messages = messageFacts, atoms = activeAtoms)
+        val unconfirmedPending = remainingSubmissions(pendingBatch, mergedMessages, submissionClients, settled)
+        val rawList = mirroredEntries + unconfirmedPending
+        // 诊断不参加正文去重或助手执行段合并。
+        val bodyRows = deduplicateTimelineEntries(rawList.filterNot { it.failureDiagnostic }, authoritativeMessageIds)
+        val rendered = activeThreadId?.let { threadId ->
+            withTurnFailures(threadId, bodyRows + rawList.filter { it.failureDiagnostic }, submissionClients)
+        } ?: bodyRows
+        if (submissionClients != null) return ensureUniqueKeys(rendered)
+        // Inserted after the message rules: an approval is a request, not
+        // content, so the folding and pruning above must never touch it. Each
+        // card still takes the place its own timestamp earned, so it reads where
+        // it happened rather than trailing the whole conversation.
+        val withCards = insertApprovalRows(insertNativeExecutionRows(rendered), approvalRowsForActiveThread())
+        // A receipt is navigation, not content, for the same reason.
+        val receiptRow = activeThreadId?.let(::creationReceiptRow) ?: return ensureUniqueKeys(withCards)
+        return ensureUniqueKeys(withCards + receiptRow)
+    }
+
+    private fun renderingFacts(submissionClients: Set<String>?, activeAtoms: List<LocalSendAtom>): List<TimelineMessage> {
+        return if (submissionClients == null) {
             streamPresentations.keys.retainAll(mirrored.keys)
             mirrored.values.toList()
         } else {
@@ -6520,10 +6507,14 @@ class WorkbenchController(
                 .filter { it.sender == "user" && it.clientMessageId?.value in submissionClients } +
                 openingLiveFailureMessageIds.mapNotNull(mirrored::get).filter { it.isFailureDiagnostic() }
         }
-        val mergedMessages = ContextInjectionFilter.projectTimeline(mergeLocalSendAtoms(messageFacts, activeAtoms))
-            .map { it.withoutReturnedAttachments(atoms[it.clientMessageId?.value]) }
+    }
+
+    private fun visibleEntries(
+        mergedMessages: List<TimelineMessage>,
+        pendingDeliveries: List<com.openandroidintelligence.conversation.ports.PendingDelivery>,
+    ): List<TimelineEntry> {
         val queuedClientIds = pendingDeliveries.map { it.clientMessageId.value }.toSet()
-        val mirroredEntries = mergedMessages.filterNot {
+        return mergedMessages.filterNot {
             it.isDeleted || (it.clientMessageId?.value in queuedClientIds && !it.isFailureDiagnostic())
         }.map(::renderedTimelineEntry).filterNot { entry ->
             if (entry.failureDiagnostic) return@filterNot false
@@ -6539,11 +6530,12 @@ class WorkbenchController(
                 isLocalSyntheticHint = entry.approval != null || entry.systemThreadId != null || entry.executionFact,
             )
         }
+    }
 
-        val mirroredKeys = mergedMessages.map { it.id }.toSet()
-        val mirroredClientIds = mergedMessages.mapNotNull { it.clientMessageId?.value }.toSet()
-        val settledAndDeletedClientIds = settledClientIds(activeThreadId, messages = messageFacts, atoms = activeAtoms)
-        val recoveredRows = recoveredAttachmentSubmissions[activeThreadId]?.takeIf {
+    private fun recoveredRows(
+        submissionClients: Set<String>?, mirroredClientIds: Set<String>, settledAndDeletedClientIds: Set<String>,
+    ): List<TimelineEntry> {
+        return recoveredAttachmentSubmissions[activeThreadId]?.takeIf {
             submissionClients == null || it.clientMessageId in submissionClients
         }?.let { submission ->
             if (submission.clientMessageId in mirroredClientIds || submission.clientMessageId in settledAndDeletedClientIds) emptyList()
@@ -6557,37 +6549,23 @@ class WorkbenchController(
                         draft?.mediaType.orEmpty(),previewBytes=attachmentPreviews[id])
                 }))
         }.orEmpty()
+    }
+
+    private fun remainingSubmissions(
+        pendingBatch: List<TimelineEntry>, mergedMessages: List<TimelineMessage>,
+        submissionClients: Set<String>?, settledAndDeletedClientIds: Set<String>,
+    ): List<TimelineEntry> {
+        val mirroredKeys = mergedMessages.map { it.id }.toSet()
+        val mirroredClientIds = mergedMessages.mapNotNull { it.clientMessageId?.value }.toSet()
+        val recoveredRows = recoveredRows(submissionClients, mirroredClientIds, settledAndDeletedClientIds)
         val pending = submissionClients?.let { clients -> pendingBatch.filter { it.clientMessageId?.value in clients } } ?: pendingBatch
-        val unconfirmedPending = (pending + recoveredRows).distinctBy { it.key }.filterNot { entry ->
+        return (pending + recoveredRows).distinctBy { it.key }.filterNot { entry ->
             val rawClientId = entry.key.removePrefix("local_")
             mirroredKeys.contains(entry.key) ||
                 mirroredKeys.contains(rawClientId) ||
                 mirroredClientIds.contains(rawClientId) ||
                 rawClientId in settledAndDeletedClientIds
         }
-
-        val rawList = stabilizeTurnOrder(
-            (mirroredEntries + unconfirmedPending).sortedWith(
-                compareBy<TimelineEntry>(
-                    { entry -> if (entry.timestamp > 0L) entry.timestamp else Long.MAX_VALUE },
-                    { entry -> entry.orderSequence ?: Long.MAX_VALUE },
-                ),
-            ),
-        )
-        // 诊断不参加正文去重或助手执行段合并。
-        val bodyRows = deduplicateTimelineEntries(rawList.filterNot { it.failureDiagnostic }, authoritativeMessageIds)
-        val rendered = activeThreadId?.let { threadId ->
-            withTurnFailures(threadId, bodyRows + rawList.filter { it.failureDiagnostic }, submissionClients)
-        } ?: bodyRows
-        if (submissionClients != null) return ensureUniqueKeys(rendered)
-        // Inserted after the message rules: an approval is a request, not
-        // content, so the folding and pruning above must never touch it. Each
-        // card still takes the place its own timestamp earned, so it reads where
-        // it happened rather than trailing the whole conversation.
-        val withCards = insertApprovalRows(insertNativeExecutionRows(rendered), approvalRowsForActiveThread())
-        // A receipt is navigation, not content, for the same reason.
-        val receiptRow = activeThreadId?.let(::creationReceiptRow) ?: return ensureUniqueKeys(withCards)
-        return ensureUniqueKeys(withCards + receiptRow)
     }
 
     private fun insertNativeExecutionRows(entries: List<TimelineEntry>): List<TimelineEntry> {

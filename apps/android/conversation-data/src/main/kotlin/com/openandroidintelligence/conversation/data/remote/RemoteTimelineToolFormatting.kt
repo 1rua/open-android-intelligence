@@ -289,3 +289,5 @@ internal fun keepConfirmedFileEvidence(previous: List<FileChangeEntry>, incoming
 
 private fun FileChangeEntry.hasFileDiffEvidence(): Boolean =
     unifiedDiff != null || oldText != null || newText != null || addedLines != null || removedLines != null
+
+internal fun String.asToolDisplayName(): String = takeUnless(ToolCallPairing::isPlaceholderToolName).orEmpty()

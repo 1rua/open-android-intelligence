@@ -1,0 +1,109 @@
+package com.openandroidintelligence.conversation.workbench
+
+import com.openandroidintelligence.conversation.model.MessageReasoning
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
+import com.openandroidintelligence.conversation.model.AgentQuestionForm
+import com.openandroidintelligence.conversation.model.AgentQuestionId
+import com.openandroidintelligence.conversation.model.AgentQuestionItem
+import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.ReplyPhase
+import com.openandroidintelligence.conversation.state.TimelineEntry
+import com.openandroidintelligence.conversation.model.TimelineAttachment
+import org.junit.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+
+class TimelineContractDisplayTest {
+    @Test
+    fun `旧格式与结构化空思考不会生成过程卡`() {
+        val legacy = assistantRow("legacy", "<think>   </think>\n\nHere is the result.")
+        val native = assistantRow("native", "").copy(
+            reasoning = listOf(MessageReasoning("hidden", "<system-reminder>private</system-reminder>", 0, false)),
+            isStreaming = true,
+        )
+        val items = TimelineDisplayModel().build(
+            listOf(legacy, native),
+        )
+
+        assertEquals("legacy", assertIs<TimelineDisplayItem.Single>(items.single()).entry.key)
+    }
+
+    @Test
+    fun `同轮播报遇到执行步骤后归入过程卡且无终答占位`() {
+        val model = TimelineDisplayModel()
+        val note = assistantRow("note", "I will check the source.").copy(isStreaming = true)
+        val reading = assistantRow("tool", "<tool_call name=\"read\"><command>read source</command></tool_call>")
+
+        assertEquals(note.text, assertIs<TimelineDisplayItem.Single>(model.build(listOf(note)).single()).entry.text)
+        val after = model.build(listOf(note.copy(isStreaming = false), reading), GenerationState.COMPLETED, "turn")
+        val run = assertIs<TimelineDisplayItem.Execution>(after.single()).run
+        assertTrue(run.steps[0] is ExecutionStep.Narrative)
+        assertTrue(run.steps[1] is ExecutionStep.ToolCall)
+        assertFalse(run.hasFinalAnswer)
+    }
+
+    @Test
+    fun `明确播报和终答各自保留归属`() {
+        val model = TimelineDisplayModel()
+        val note = assistantRow("note", "Checking the source.").copy(replyPhase = ReplyPhase.PROGRESS)
+        val final = assistantRow("final", "The source is intact.").copy(replyPhase = ReplyPhase.FINAL)
+        val thought = assistantRow("thought", "<think>Verify seal.</think>")
+        val after = model.build(listOf(note, final, thought), GenerationState.COMPLETED, "turn")
+
+        val run = assertIs<TimelineDisplayItem.Execution>(after.single()).run
+        val narrative = assertIs<ExecutionStep.Narrative>(run.steps[0])
+        assertEquals(note.text, assertIs<TimelineBlock.Paragraph>(narrative.block).text)
+        assertIs<ExecutionStep.Thought>(run.steps[1])
+        assertEquals(final.text, assertIs<TimelineBlock.Paragraph>(run.finalBlocks.single()).text)
+    }
+
+    @Test
+    fun `提问锚点把同一轮的两段工具按原位置隔开`() {
+        val first = assistantRow("tool-a", "<tool_call name=\"read\"><command>first</command></tool_call>")
+        val second = assistantRow("tool-b", "<tool_call name=\"write\"><command>second</command></tool_call>")
+        val form = AgentQuestionForm(questions = listOf(AgentQuestionItem("q", "Which file?")))
+        val question = AgentQuestionCard(AgentQuestionId("question"), "thread", form, 1L, anchorMessageId = first.key)
+
+        val after = TimelineDisplayModel().build(
+            entries = listOf(first, second), threadId = "thread", agentQuestions = listOf(question),
+        )
+
+        assertEquals(3, after.size)
+        assertEquals("read", assertIs<TimelineDisplayItem.Execution>(after[0]).run.steps.single().let {
+            (it as ExecutionStep.ToolCall).block.toolName
+        })
+        assertEquals(question, assertIs<TimelineDisplayItem.Question>(after[1]).card)
+        assertEquals("write", assertIs<TimelineDisplayItem.Execution>(after[2]).run.steps.single().let {
+            (it as ExecutionStep.ToolCall).block.toolName
+        })
+    }
+
+    @Test
+    fun `末尾的空思考不改变终答附件归属`() {
+        val first = assistantRow("tool", "<think>Prepare the report.</think>")
+        val attachment = TimelineAttachment(draftId = "report", filename = "report.png", mediaType = "image/png")
+        val lastReply = assistantRow("report", "").copy(attachments = listOf(attachment))
+        val silent = assistantRow("empty", "<think> </think>")
+        val items = TimelineDisplayModel().build(
+            listOf(first, lastReply, silent), GenerationState.COMPLETED, "turn",
+        )
+
+        val process = assertIs<TimelineDisplayItem.Execution>(items.single()).run
+        assertTrue(process.hasFinalAnswer)
+        assertEquals(lastReply.attachments, process.finalEntry.attachments)
+        assertTrue(process.steps.filterIsInstance<ExecutionStep.Attachments>().isEmpty())
+    }
+}
+
+private fun assistantRow(key: String, text: String) = TimelineEntry(
+    key = key,
+    sender = "assistant",
+    text = text,
+    isUser = false,
+    timestamp = 1L,
+    pendingAcceptance = false,
+    batchGroupId = null,
+    generationId = "turn",
+)

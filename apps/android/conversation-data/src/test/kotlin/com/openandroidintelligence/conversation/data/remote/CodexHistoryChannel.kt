@@ -25,9 +25,9 @@ internal class CodexHistoryChannel(generation: Long = 1L, private val history: s
     private var request: JsonValue? = null
     private lateinit var streamId: String
 
-    suspend fun emitItem(item: JsonValue, completed: Boolean = true) {
+    suspend fun emitItem(item: JsonValue, completed: Boolean = true, turnId: String? = null) {
         val method = if (completed) "item/completed" else "item/started"
-        val frame = obj("method" to method, "params" to obj("threadId" to CODEX_HISTORY_TEST_THREAD, "item" to item))
+        val frame = obj("method" to method, "params" to obj("threadId" to CODEX_HISTORY_TEST_THREAD, "item" to item, "turnId" to turnId))
         events.emit(RemoteRpcEvent("codex.app.frame", obj("streamId" to streamId, "frame" to frame)))
     }
 

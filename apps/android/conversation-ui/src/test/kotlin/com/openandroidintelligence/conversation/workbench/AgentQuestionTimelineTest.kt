@@ -10,7 +10,6 @@ import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -25,13 +24,19 @@ class AgentQuestionTimelineTest {
         val form = AgentQuestionForm(questions = listOf(AgentQuestionItem("q", "请回答")))
         val question = AgentQuestionCard(AgentQuestionId("question"), "current", form, requestedAt = 2L)
         val other = question.copy(conversationId = "other")
-        val output = insertAgentQuestions(messages, "current", listOf(question, other))
+        val model = TimelineDisplayModel()
+        val output = model.build(
+            listOf(user, live), GenerationState.RUNNING, "turn", threadId = "current", agentQuestions = listOf(question, other),
+        )
         assertTrue(messages.any { it is TimelineDisplayItem.Execution && it.run.isStreaming })
         assertEquals(messages, output.filterNot { it is TimelineDisplayItem.Question })
         assertEquals(1, output.count { it is TimelineDisplayItem.Question })
         assertEquals(question, (output[1] as TimelineDisplayItem.Question).card)
-        val settled = insertAgentQuestions(messages, "current", listOf(question.copy(state = AgentQuestionState.ANSWERED)))
+        val settled = model.build(
+            listOf(user, live), GenerationState.RUNNING, "turn", threadId = "current",
+            agentQuestions = listOf(question.copy(state = AgentQuestionState.ANSWERED)),
+        )
         assertEquals(output[1].key, settled[1].key)
-        assertSame(messages, insertAgentQuestions(messages, null, listOf(question)))
+        assertEquals(messages, model.build(listOf(user, live), GenerationState.RUNNING, "turn", agentQuestions = listOf(question)))
     }
 }

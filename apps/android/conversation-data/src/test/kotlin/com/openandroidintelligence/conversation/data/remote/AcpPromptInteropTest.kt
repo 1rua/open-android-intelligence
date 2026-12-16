@@ -38,6 +38,47 @@ class AcpPromptInteropTest {
     private val scope = ConversationScope("profile", "host", "account", "install")
     private val resumed = RemoteLocalIds.encode("history")
 
+    @Test fun `ACP 归档的两段正文接管同轮聚合流并保留独立的用户回显`() = runTest {
+        val host = Host("hermes").apply {
+            promptEchoes = listOf(
+                messageChunk("user_message_chunk", "user", "先检查", "u"),
+                messageChunk("agent_message_chunk", "model", "正在检查。"),
+                messageChunk("agent_message_chunk", "model", "已检查。"),
+            )
+        }
+        val repository = repository(host)
+        val request = ClientMessageId("acp-local")
+        try {
+            repository.submitMessage(resumed, OutgoingMessage(request, "先检查"))
+            runCurrent()
+            assertEquals("remote-acp-user:message:u", repository.queryMessage(resumed, request)?.id)
+
+            host.historyRecords = listOf(
+                archiveMessage(0, "user", "remote-acp-user:message:u", "先检查"),
+                archiveMessage(1, "assistant", "archive-progress", "正在检查。"),
+                archiveMessage(2, "assistant", "archive-final", "已检查。"),
+            )
+            val rows = repository.fetchReconciliationSnapshot(resumed).messages
+            assertEquals(listOf("remote-acp-user:message:u", "archive-progress", "archive-final"), rows.map { it.id })
+        } finally {
+            repository.close()
+        }
+    }
+
+    private fun messageChunk(kind: String, source: String, text: String, id: String? = null) = obj(
+        "sessionUpdate" to kind, "messageId" to id,
+        "content" to obj("type" to "text", "text" to text, "source" to obj("kind" to source)),
+    )
+
+    private fun archiveMessage(seq: Int, role: String, id: String, text: String): JsonValue {
+        val source = if (role == "user") "user" else "model"
+        return obj("type" to "event", "event" to obj("seq" to seq, "type" to "$role/message", "data" to obj(
+            "turnId" to "request:acp-local",
+            "message" to obj("id" to id, "role" to role, "source" to obj("kind" to source),
+                "content" to listOf(obj("type" to "text", "text" to text, "source" to obj("kind" to source)))),
+        )))
+    }
+
     @Test fun `新建 ACP 会话通过严格 Host 校验且先到的终态只结算一次`() = runTest {
         for (backend in listOf("opencode", "hermes")) {
             val receiptReady = CompletableDeferred<Unit>()
@@ -258,6 +299,8 @@ class AcpPromptInteropTest {
         var stopReason = "end_turn"
         var sessionLoadReady: CompletableDeferred<Unit>? = null
         var transferChunkReady: CompletableDeferred<Unit>? = null
+        var promptEchoes: List<JsonValue> = emptyList()
+        var historyRecords: List<JsonValue> = emptyList()
         var promptReceiptReady: CompletableDeferred<Unit>? = null
 
         override suspend fun close() = Unit
@@ -298,7 +341,7 @@ class AcpPromptInteropTest {
                 }
                 "dsh/sessionHistory" -> {
                     assertEquals(obj("sessionId" to "history", "backend" to backend).fields.toMap(), params.fields.toMap())
-                    obj("events" to emptyList<JsonValue>())
+                    obj("events" to historyRecords)
                 }
                 "session/load" -> {
                     assertEquals(obj("sessionId" to "history", "backend" to backend).fields.toMap(), params.fields.toMap())
@@ -309,24 +352,27 @@ class AcpPromptInteropTest {
                     // ACP v1 的加载响应允许没有 sessionId。
                     obj()
                 }
-                "session/prompt" -> {
-                    if (params.fields.map { it.first }.toSet() != setOf("sessionId", "backend", "prompt")) {
-                        throw reject("INVALID_MESSAGE", "The ACP parameters are invalid.")
-                    }
-                    assertEquals(backend, params.text("backend"))
-                    val native = params.requiredText("sessionId")
-                    if (supportsLoad && native !in liveSessions) throw reject("ACP_SESSION_NOT_LOADED", "会话尚未加载。")
-                    assertTrue(params.requiredArray("prompt").isNotEmpty())
-                    prompts += params
-                    events.emit(RemoteRpcEvent("agent.acp.frame", obj("streamId" to "session:$native", "frame" to obj(
-                        "method" to "session/update", "params" to obj("sessionId" to native,
-                            "update" to obj("sessionUpdate" to "prompt_completed", "stopReason" to stopReason)),
-                    ))))
-                    promptReceiptReady?.await()
-                    obj("accepted" to true, "stopReason" to "in_progress")
-                }
+                "session/prompt" -> handlePrompt(params)
                 else -> error("意外的 ACP 方法 $method")
             }
+        }
+
+        private suspend fun handlePrompt(params: JsonValue.JObject): JsonValue {
+            if (params.fields.map { it.first }.toSet() != setOf("sessionId", "backend", "prompt")) {
+                throw reject("INVALID_MESSAGE", "The ACP parameters are invalid.")
+            }
+            assertEquals(backend, params.text("backend"))
+            val native = params.requiredText("sessionId")
+            if (supportsLoad && native !in liveSessions) throw reject("ACP_SESSION_NOT_LOADED", "会话尚未加载。")
+            assertTrue(params.requiredArray("prompt").isNotEmpty())
+            prompts += params
+            promptEchoes.forEach { update(native, it) }
+            events.emit(RemoteRpcEvent("agent.acp.frame", obj("streamId" to "session:$native", "frame" to obj(
+                "method" to "session/update", "params" to obj("sessionId" to native,
+                    "update" to obj("sessionUpdate" to "prompt_completed", "stopReason" to stopReason)),
+            ))))
+            promptReceiptReady?.await()
+            return obj("accepted" to true, "stopReason" to "in_progress")
         }
 
         suspend fun update(native: String, update: JsonValue) {

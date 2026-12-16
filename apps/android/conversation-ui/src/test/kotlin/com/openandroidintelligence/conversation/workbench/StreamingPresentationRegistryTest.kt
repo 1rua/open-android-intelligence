@@ -212,6 +212,21 @@ class StreamingPresentationRegistryTest {
         assertTrue(registry.frameFor(next)!!.text.length > before.length)
     }
 
+    @Test fun 正文原键补齐真实轮次时沿用已经显示的字() {
+        val registry = StreamingPresentationRegistry(emptyList())
+        val provisional = reply(text = "字".repeat(150)).copy(generationId = "request:one")
+        registry.accept(listOf(provisional), true, 0)
+        registry.advance(34_000_000)
+        val before = registry.frameFor(provisional)
+
+        val confirmed = provisional.copy(generationId = "host-turn", isStreaming = false)
+        registry.prepare(listOf(confirmed), true)
+        assertEquals(before, registry.frameFor(confirmed))
+        registry.accept(listOf(confirmed), true, 35_000_000)
+        assertEquals(before?.text, registry.frameFor(confirmed)?.text)
+        assertTrue(registry.hasPending)
+    }
+
     @Test fun 两个真实消息即使generation和正文相同也不继承进度() {
         val registry = StreamingPresentationRegistry(emptyList())
         val first = reply(key = "real_first", text = "字".repeat(150))

@@ -66,6 +66,9 @@ data class TimelineEntry(
     val failure: ConversationFailure? = null,
     /** 独立错误行，不参与正文及执行过程分组。 */
     val failureDiagnostic: Boolean = false,
+    val replyPhase: com.openandroidintelligence.conversation.model.ReplyPhase =
+        com.openandroidintelligence.conversation.model.ReplyPhase.UNKNOWN,
+    val historySequence: Long? = null,
 ) {
     /** 是否包含原生或统一时间线中的工具调用步骤。 */
     val hasExecutionSteps: Boolean

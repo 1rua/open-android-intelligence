@@ -26,6 +26,7 @@ private class TimelineSnapshot {
     private val messages = linkedMapOf<String, TimelineMessage>()
     private val deletedMessageIds = linkedSetOf<String>()
     private val projectionRetractions = linkedMapOf<String, Long>()
+    private val executionEvents = linkedMapOf<String, VerifiedConversationEvent.ExecutionStepsUpdated>()
     private val turnFileChanges = linkedMapOf<String, TurnFileChangeSummary>()
     private var revision: Long? = null
     private var idleGenerationRevision: Long? = null
@@ -41,6 +42,7 @@ private class TimelineSnapshot {
         page.projectionRetractions.forEach { (id, hiddenRevision) ->
             projectionRetractions[id] = maxOf(projectionRetractions[id] ?: -1L, hiddenRevision)
         }
+        page.executionEvents.forEach { executionEvents[it.eventId] = it }
         mergeTurnFileChanges(page.turnFileChanges)
         page.messages.filter { it.isDeleted }.forEach { deletedMessageIds.add(it.id) }
     }
@@ -75,6 +77,7 @@ private class TimelineSnapshot {
             projectionRetractions = retainedRetractions,
             hasCompleteHistory = hasCompleteHistory,
             turnFileChanges = turnFileChanges,
+            executionEvents = executionEvents.values.toList(),
         )
     }
 }
