@@ -400,18 +400,19 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         return rows.values.filter { hasLiveTimelineRow(it.id) }.maxByOrNull { it.orderSequence ?: Long.MIN_VALUE }?.id
     }
 
-    /** 关闭正文追加入口，已创建的工具仍可按原消息身份接收结果。 */
+    /** 关闭正文追加入口，纯正文与终态同时发布边界，工具结果仍更新原消息。 */
     fun freezeAcpExecutionSegment(occurredAt: Long): List<VerifiedConversationEvent> {
         val id = acpMessageId?.takeIf { it.startsWith("remote-acp-stream:") } ?: return emptyList()
         val row = rows[id]
         val content = acpContent
         resetAcpTurnContent()
-        if (row == null || !row.hasExecutionSteps && !row.hasReasoningSteps) return emptyList()
+        if (row == null) return emptyList()
+        rows[id] = row.copy(replyPhase = row.replyPhase.withArchiveEvidence(ReplyPhase.PROGRESS), endsExecutionSegment = true)
+        if (!row.hasExecutionSteps && !row.hasReasoningSteps) return emptyList()
         content.finish()
         return upsertContent(
             id, content, Source(false, occurredAt), messageTimestamp = row.timestamp, explicitOrder = row.orderSequence,
             explicitGeneration = row.generationId, presentationOrigin = StreamPresentationOrigin.SNAPSHOT,
-            phase = row.replyPhase.withArchiveEvidence(ReplyPhase.PROGRESS),
         )
     }
 
@@ -803,15 +804,13 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         if (kind == "tool_call" || kind == "tool_call_update") {
             return acceptNativeAcpToolFrame(params, update, source, explicit, active, isUpdate = kind == "tool_call_update")
         }
-        return inToolTurn(turn) { nativeFrame(method, params, source) }
+        val frameTurn = nativeFrameProjectionTurn(turn, explicit != null, kind, source.historical) { terminal(it) != null }
+        return inToolTurn(frameTurn) { nativeFrame(method, params, source) }
     }
-
-    private fun explicitNativeFrameTurn(params: JsonValue, update: JsonValue): String? =
-        explicitTurn(params) ?: params.at("item")?.let(::explicitTurn) ?: explicitTurn(update)
 
     private fun dropsFailedNativeContent(method: String, acpKind: String?, turn: String?, source: Source): Boolean =
         !source.historical && turn?.let(::terminal)?.state == GenerationState.FAILED &&
-            (method.endsWith("/delta") || acpKind in ACP_CONTENT_AFTER_FAILURE_KINDS)
+            isFailedNativeContentKind(method, acpKind)
 
     private fun acceptNativeAcpToolFrame(
         params: JsonValue,
@@ -854,9 +853,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val turn = if (isUpdate) prior ?: active else ensureAcpLiveGeneration()
         return inToolTurn(turn) { nativeFrame("session/update", params, source) }
     }
-
-    private fun explicitTurn(value: JsonValue): String? =
-        value.nonBlankText("turnId") ?: value.number("turn")?.toString() ?: value.at("turn")?.nonBlankText("id")
 
     private fun bufferAcpToolUpdate(update: JsonValue, callId: String, source: Source, unclaimed: Boolean = false) {
         val failed = isToolResultFailed(update)
@@ -1592,19 +1588,22 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         turn: String?,
     ): List<VerifiedConversationEvent> = when (item.text("type")) {
         "agentMessage" -> projectCodexAgentItem(params, item, source, completed, turn)
-        "userMessage" -> projectCodexUserItem(item, turn, source, completed)
+        "userMessage" -> projectCodexUserItem(params, item, turn, source, completed)
         "reasoning", "plan" -> projectCodexReasoningItem(params, item, source, completed, turn)
         in CODEX_TOOL_ITEM_TYPES -> codexToolItem(item, completed, source, explicitTurn(params) ?: turn, params)
         else -> emptyList()
     }
 
-    private fun projectCodexUserItem(item: JsonValue, turn: String?, source: Source, completed: Boolean): List<VerifiedConversationEvent> {
-        val trustedNativeContent = backend == "codex" && !source.historical && item.array("content") != null
-        val events = upsert(item, "user", false, null, source, turn, inheritsHumanSource = trustedNativeContent)
+    private fun projectCodexUserItem(
+        params: JsonValue, item: JsonValue, turn: String?, source: Source, completed: Boolean,
+    ): List<VerifiedConversationEvent> {
+        val events = upsert(item, "user", false, null, source, turn)
         val id = item.nonBlankText("id") ?: return events
-        val blocks = item.array("content") ?: item.array("input").orEmpty()
-        userEchoes.observeCodex(turn, id, blocks, source.historical)
-        return if (completed && !source.historical) events + matchCodexUserEcho() else events
+        val nativeBlocks = item.array("content")
+        val canLinkLocalBody = !source.historical && nativeBlocks != null && item.canLinkLocalCodexBody(params, nativeBlocks)
+        val blocks = nativeBlocks ?: item.array("input").orEmpty()
+        userEchoes.observeCodex(turn, id, blocks, source.historical, canLinkLocalBody)
+        return if (!source.historical && (completed || canLinkLocalBody)) events + matchCodexUserEcho() else events
     }
 
     private fun projectCodexAgentItem(
@@ -2217,10 +2216,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val parts = sanitizedResult.parts
         val timelineSteps = sanitizedResult.timelineSteps
         val reasoningList = sanitizedResult.reasoning
-        val previouslyDerivedIds = previous?.timelineSteps.orEmpty()
-            .filterIsInstance<ExecutionTimelineStep.ToolCallStep>().mapTo(hashSetOf()) { it.stepId }
-        val executionSteps = mergeDerivedExecutionSteps(timelineSteps,
-            previous?.executionSteps.orEmpty().filterNot { it.stepId in previouslyDerivedIds })
+        val executionSteps = mergeDerivedExecutionSteps(timelineSteps, previous?.standaloneExecutionSteps().orEmpty())
         if (assistantContentIsEmpty(parts, timelineSteps, executionSteps, reasoningList)) {
             return retractEmptyContent(id, source)
         }
@@ -2243,7 +2239,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             orderSequence = rowOrder,
             historySequence = source.archiveSequenceFor(previous),
             replyPhase = phase ?: previous?.replyPhase ?: ReplyPhase.UNKNOWN,
-        )
+        ).retainingExecutionBoundary(previous)
         rows[id] = row
         rowHistorical[id] = source.historical
         return listOf(VerifiedConversationEvent.TimelineUpsert(
@@ -2970,9 +2966,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     }
 }
 
-private val ACP_CONTENT_AFTER_FAILURE_KINDS = setOf(
-    "agent_message_chunk", "agent_message", "agent_thought_chunk", "agent_thought", "tool_call",
-)
 private val DURABLE_TOOL_CALL_TYPES = setOf("tool/call", "tool_start", "tool_call")
 
 private val ASSISTANT_BODY_DELTA_TYPES = setOf("text-delta", "reasoning-delta", "thinking-delta", "thought-delta")

@@ -56,12 +56,12 @@ class CrossAgentTimelineContractTest(private val backend: String) {
     }
 
     private suspend fun verifyRound(plain: Boolean) {
-        val rpc = TimelineContractRpc(backend, archived = false, plain = plain)
+        val rpc = TimelineContractRpc(backend, archived = false, older = true, plain = plain)
         val live = open(rpc) { controller, repository ->
             controller.editDraft("question")
             controller.sendDraft()
             withTimeout(5000) { rpc.sent.await() }
-            assertEquals(listOf("question"), controller.rows().filter { it.isUser }.map { it.text })
+            assertEquals(listOf("old", "question"), controller.rows().filter { it.isUser }.map { it.text })
             rpc.emitTurn()
             withTimeout(5000) {
                 controller.state.first { it.generation == GenerationState.COMPLETED }
@@ -71,12 +71,13 @@ class CrossAgentTimelineContractTest(private val backend: String) {
         }
         val expected = if (plain) listOf("user:question", "final:answer") else listOf("user:question", "card:2", "thought:inspect", "text:progress",
             "call:one", "call:two", "final:answer")
-        assertEquals("实时", expected, live)
+        val all = listOf("user:old", "final:before") + expected
+        assertEquals("实时", all, live)
         assertEquals("离线", live, open(null) { controller, _ -> controller.display() })
         val history = TimelineContractRpc(backend, archived = true, older = true, plain = plain).also { it.requestId = rpc.requestId }
         for (channel in listOf(history, null)) {
             open(channel) { controller, _ ->
-                assertEquals("归档", live, controller.display())
+                assertEquals("归档", expected, controller.display())
                 if (!plain) {
                     val calls = controller.rows().flatMap { it.executionSteps }.associateBy { it.stepId }
                     assertEquals("归档补全工具结果", listOf("ok", "ok"), listOf("one", "two").map { calls[it]?.output })
@@ -84,7 +85,7 @@ class CrossAgentTimelineContractTest(private val backend: String) {
                 controller.loadOlderHistory()
                 withTimeout(5000) { controller.state.first { it.historyWindow.prependVersion > 0 } }
                 val expanded = controller.display()
-                assertEquals("补页", listOf("user:old", "final:before") + live, expanded)
+                assertEquals("补页", live, expanded)
                 expanded
             }
         }

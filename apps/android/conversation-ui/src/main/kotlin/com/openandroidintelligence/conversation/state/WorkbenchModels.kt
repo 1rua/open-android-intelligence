@@ -69,6 +69,7 @@ data class TimelineEntry(
     val replyPhase: com.openandroidintelligence.conversation.model.ReplyPhase =
         com.openandroidintelligence.conversation.model.ReplyPhase.UNKNOWN,
     val historySequence: Long? = null,
+    val endsExecutionSegment: Boolean = false,
 ) {
     /** 是否包含原生或统一时间线中的工具调用步骤。 */
     val hasExecutionSteps: Boolean

@@ -93,6 +93,33 @@ class CodexHistoryRequestSettlementTest {
         }
     }
 
+    @Test fun `无来源的 Codex 首个同文条目只确认本机发送身份`() = runTest {
+        val receipt = CompletableDeferred<JsonValue>()
+        val history = CodexHistoryChannel { activePage() }
+        val host = Host(history) { receipt.await() }
+        val statuses = mutableListOf<VerifiedConversationEvent.MessageStatus>()
+        val repository = repository(host, statuses)
+        try {
+            repository.submitMessage(local, OutgoingMessage(ClientMessageId("own-request"), "继续"))
+            host.promptRequested.await()
+            history.emitTurnStarted(nativeTurn)
+            for (id in listOf("own-echo", "cross-device")) {
+                val item = obj("type" to "userMessage", "id" to id,
+                    "content" to listOf(obj("type" to "text", "text" to "继续")))
+                history.emitItem(item, completed = false, turnId = nativeTurn)
+            }
+            assertEquals(emptyList<AgentMessageStatus>(), statuses.map { it.status })
+            receipt.complete(promptReceipt())
+            runCurrent()
+
+            assertEquals("own-echo", statuses.single { it.status == AgentMessageStatus.DELIVERED }.messageId)
+            val users = repository.fetchReconciliationSnapshot(local).messages.filter { it.sender == "user" }
+            assertEquals(emptyList<String>(), users.map { it.id })
+        } finally {
+            repository.close()
+        }
+    }
+
     @Test fun `匹配的历史终态只向已受理的本机请求补发一次完成回执`() = runTest {
         var history = activePage()
         val host = Host(CodexHistoryChannel { history })

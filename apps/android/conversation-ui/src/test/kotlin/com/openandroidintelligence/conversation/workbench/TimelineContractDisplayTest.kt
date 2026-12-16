@@ -1,14 +1,15 @@
 package com.openandroidintelligence.conversation.workbench
 
-import com.openandroidintelligence.conversation.model.MessageReasoning
 import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.AgentQuestionForm
 import com.openandroidintelligence.conversation.model.AgentQuestionId
 import com.openandroidintelligence.conversation.model.AgentQuestionItem
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.MessageReasoning
+import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.ReplyPhase
-import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.model.TimelineAttachment
+import com.openandroidintelligence.conversation.state.TimelineEntry
 import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -16,6 +17,26 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class TimelineContractDisplayTest {
+    @Test
+    fun `实时九次归档七次或实时五次归档五次均只保留原调用及外置终答`() {
+        for ((count, overlap) in listOf(9 to 7, 5 to 5)) {
+            val calls = (1..count).map { NativeExecutionStep("call-$it", "start-$it", "read", "file-$it") }
+            val live = assistantRow("stream", "").copy(executionSteps = calls)
+            val archive = assistantRow("archive", "").copy(
+                generationId = "history-turn:4",
+                executionSteps = calls.takeLast(overlap).map { it.copy(eventId = "saved-${it.stepId}", output = "ok") },
+            )
+            val answer = assistantRow("answer", "Report.").copy(replyPhase = ReplyPhase.FINAL)
+            val items = TimelineDisplayModel().build(listOf(live, archive, answer), GenerationState.COMPLETED, "turn")
+
+            assertEquals(2, items.size)
+            val run = assertIs<TimelineDisplayItem.Execution>(items.first()).run
+            assertEquals(count, run.toolCallCount)
+            assertEquals(calls.map { it.stepId }, run.steps.map { assertIs<ExecutionStep.ToolCall>(it).nativeStepId })
+            assertEquals(answer.text, assertIs<TimelineDisplayItem.Single>(items.last()).entry.text)
+        }
+    }
+
     @Test
     fun `旧格式与结构化空思考不会生成过程卡`() {
         val legacy = assistantRow("legacy", "<think>   </think>\n\nHere is the result.")
@@ -77,6 +98,20 @@ class TimelineContractDisplayTest {
         assertEquals(question, assertIs<TimelineDisplayItem.Question>(after[1]).card)
         assertEquals("write", assertIs<TimelineDisplayItem.Execution>(after[2]).run.steps.single().let {
             (it as ExecutionStep.ToolCall).block.toolName
+        })
+    }
+
+    @Test
+    fun `离线缺少提问卡时已保存的边界仍分开同轮工具`() {
+        val first = assistantRow("tool-a", "<tool_call name=\"read\"><command>first</command></tool_call>")
+            .copy(endsExecutionSegment = true)
+        val second = assistantRow("tool-b", "<tool_call name=\"write\"><command>second</command></tool_call>")
+
+        val items = TimelineDisplayModel().build(listOf(first, second), GenerationState.COMPLETED, "turn")
+
+        assertEquals(listOf("read", "write"), items.map { item ->
+            val run = assertIs<TimelineDisplayItem.Execution>(item).run
+            assertIs<ExecutionStep.ToolCall>(run.steps.single()).block.toolName
         })
     }
 

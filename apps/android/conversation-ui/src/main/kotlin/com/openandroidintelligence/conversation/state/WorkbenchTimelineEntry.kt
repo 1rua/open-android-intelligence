@@ -35,6 +35,7 @@ internal fun TimelineMessage.toWorkbenchEntry(
     timelineSteps = timelineSteps,
     orderSequence = orderSequence,
     historySequence = historySequence,
+    endsExecutionSegment = endsExecutionSegment,
     replyPhase = replyPhase,
     isMeta = ContextInjectionFilter.isNonConversationalMessage(sender, isMeta, visibility, messageType),
     failure = failure.takeUnless { cancelled },

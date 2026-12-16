@@ -96,6 +96,11 @@ internal class RemoteMessageFrame(
 private fun JsonValue.isStructuredAttachment(): Boolean =
     text("type") in ATTACHMENT_BLOCK_TYPES && at("attachment")?.nonBlankText("attachmentId") != null
 
+internal fun JsonValue.canLinkLocalCodexBody(envelope: JsonValue, blocks: List<JsonValue>): Boolean =
+    RemoteBodyVisibility.allowsUserBlock(envelope, inheritsHumanSource = true) &&
+        RemoteBodyVisibility.allowsUserBlock(this, inheritsHumanSource = true) &&
+        blocks.all { RemoteBodyVisibility.allowsUserBlock(it, inheritsHumanSource = true) }
+
 /** Host 聚合的普通文本块只有类型与正文，有扩展字段的块继续独立核对来源。 */
 private fun JsonValue.isPlainAcpArchiveText(): Boolean =
     this is JsonValue.JObject && fields.size == 2 && text("type") == "text" && text("text") != null

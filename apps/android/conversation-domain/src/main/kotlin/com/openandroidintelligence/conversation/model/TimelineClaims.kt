@@ -37,7 +37,9 @@ fun List<TimelineMessage>.reconcileArchivedTurns(atoms: List<LocalSendAtom>): Li
     if (none { it.historySequence != null } || none { it.localPlaceholder && it.sender == "assistant" }) return this
     val archived = filter { it.historySequence != null }.groupBy { it.generationId }
     val live = filter { it.historySequence == null && it.generationId != null }.groupBy { it.generationId }
-    val turns = live.values.mapNotNull { it.completedTurn(atoms) }
+    val positions = archived.values.mapNotNull { it.firstOrNull { row -> row.sender == "user" }?.historySequence }
+    val visiblePositions = mapNotNullTo(hashSetOf()) { it.historySequence }
+    val turns = live.values.mapNotNull { it.completedTurn(atoms, positions, visiblePositions) }
     if (turns.isEmpty()) return this
     val matches = archived.values.mapNotNull { group ->
         val ordered = group.sortedBy { it.historySequence }
@@ -61,9 +63,9 @@ private fun List<TimelineMessage>.mergeReplays(
 }
 
 private class CompletedTurn(
-    val user: TimelineMessage,
-    val reply: TimelineMessage,
-    private val boundary: Long?,
+    private val user: TimelineMessage,
+    private val replies: List<TimelineMessage>,
+    private val firstAfterSend: Long?,
 ) {
     private fun samePrompt(first: TimelineMessage) = first.sender == "user" && first.parts == user.parts &&
         first.conversationId == user.conversationId && !first.isDeleted &&
@@ -74,55 +76,68 @@ private class CompletedTurn(
         if (!samePrompt(first) || !hasPosition(first)) return false
         val body = archive.drop(1)
         if (body.any { !it.isReplayBody() }) return false
-        val calls = reply.executionSteps.map { it.stepId }
-        if (calls != body.flatMap { row -> row.executionSteps.map { it.stepId } }) return false
-        val thoughts = body.flatMap { row -> row.reasoning.map { it.text.trim() } }
-        if (thoughts.isNotEmpty() && thoughts != reply.reasoning.map { it.text.trim() }) return false
-        return body.joinToString("") { it.bodyText() } == reply.bodyText()
+        if (replies.callIds() != body.callIds()) return false
+        val thoughts = body.thoughts()
+        if (thoughts.isNotEmpty() && thoughts != replies.thoughts()) return false
+        return body.joinToString("") { it.bodyText() } == replies.joinToString("") { it.bodyText() }
     }
 
     private fun hasPosition(first: TimelineMessage): Boolean {
         if (first.clientMessageId == user.clientMessageId || first.generationId == user.generationId) return true
-        val position = first.historySequence ?: return false
-        // 无轮次关联的普通问答只能认领本机发送前已读取边界之后唯一完整的一轮。
-        return if (boundary != null) position > boundary else reply.executionSteps.isNotEmpty()
+        return firstAfterSend != null && first.historySequence == firstAfterSend
     }
 
-    /** 以原始流为展示锚点，补进归档中较新的工具结果和终答阶段。 */
+    /** 按各实时段补入归档结果。阶段只作用于相同正文，不能把前面的播报一起升级为终答。 */
     fun merge(archive: List<TimelineMessage>): List<TimelineMessage> {
-        val prompt = archive.first()
-        val last = archive.last()
         val results = archive.flatMap { it.executionSteps }.associateBy { it.stepId }
-        val updated = reply.executionSteps.map { it.applyNewerSnapshot(results[it.stepId]) }
-        val byId = updated.associateBy { it.stepId }
-        val steps = reply.timelineSteps.map { step ->
-            if (step is ExecutionTimelineStep.ToolCallStep) step.copy(step = byId[step.stepId] ?: step.step) else step
+        val prompt = user.copy(historySequence = archive.first().historySequence)
+        return listOf(prompt) + replies.map { reply ->
+            val anchored = reply.executionSteps.firstOrNull()?.stepId?.let { id ->
+                archive.firstOrNull { row -> row.executionSteps.any { it.stepId == id } }
+            }
+            val position = anchored?.historySequence ?: archive.last().historySequence
+            val last = archive.last()
+            val phase = if (reply == replies.last() && last.replyPhase == ReplyPhase.FINAL &&
+                last.bodyText() == reply.bodyText()) ReplyPhase.FINAL else reply.replyPhase
+            reply.mergeResults(results).copy(historySequence = position, replyPhase = phase)
         }
-        val phase = last.replyPhase.takeIf { it == ReplyPhase.FINAL } ?: reply.replyPhase
-        return listOf(
-            user.copy(historySequence = prompt.historySequence),
-            reply.copy(historySequence = last.historySequence, replyPhase = phase, executionSteps = updated, timelineSteps = steps),
-        )
     }
 }
+
+private fun TimelineMessage.mergeResults(results: Map<String, NativeExecutionStep>): TimelineMessage {
+    val updated = executionSteps.map { it.applyNewerSnapshot(results[it.stepId]) }
+    val byId = updated.associateBy { it.stepId }
+    val steps = timelineSteps.map { step ->
+        if (step is ExecutionTimelineStep.ToolCallStep) step.copy(step = byId[step.stepId] ?: step.step) else step
+    }
+    return copy(executionSteps = updated, timelineSteps = steps)
+}
+
+private fun List<TimelineMessage>.thoughts() = flatMap { row -> row.reasoning.map { it.text.trim() } }
+private fun List<TimelineMessage>.callIds() = flatMap { row -> row.executionSteps.map { it.stepId } }
 
 private fun TimelineMessage.isReplayBody() =
     sender == "assistant" && !isDeleted && failure == null && parts.all { it is MessagePart.Text }
 
 private fun TimelineMessage.bodyText(): String = parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value }
 
-private fun List<TimelineMessage>.completedTurn(atoms: List<LocalSendAtom>): CompletedTurn? {
-    if (size != 2) return null
+private fun List<TimelineMessage>.completedTurn(atoms: List<LocalSendAtom>, positions: List<Long>, visible: Set<Long>): CompletedTurn? {
     val user = singleOrNull { it.sender == "user" && it.clientMessageId != null } ?: return null
-    val reply = singleOrNull { it.sender == "assistant" && it.localPlaceholder } ?: return null
-    if (!reply.isCompleteProjection()) return null
+    val replies = filterNot { it === user }.sortedBy { it.orderSequence }
+    if (replies.isEmpty() || replies.any { !it.isCompleteProjection() }) return null
     val atom = atoms.singleOrNull { it.clientMessageId == user.clientMessageId } ?: return null
     if (!atom.confirms(user)) return null
-    return CompletedTurn(user, reply, atom.sentAfterSequence)
+    return CompletedTurn(user, replies, atom.nextUserPosition(positions, visible))
+}
+
+private fun LocalSendAtom.nextUserPosition(positions: List<Long>, visible: Set<Long>): Long? {
+    val start = sentAfterSequence ?: return null
+    if (start >= 0 && start !in visible) return null
+    return positions.filter { it > start }.minOrNull()
 }
 
 private fun TimelineMessage.isCompleteProjection() =
-    state == "CONFIRMED" && failure == null && bodyText().isNotBlank() && !isDeleted
+    localPlaceholder && state == "CONFIRMED" && isReplayBody()
 
 private fun LocalSendAtom.confirms(user: TimelineMessage) =
     !isDeleted && messageId == user.id && status == AgentMessageStatus.COMPLETED

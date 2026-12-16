@@ -246,12 +246,10 @@ class TimelineDisplayModel(
         threadId: String? = null,
         agentQuestions: List<AgentQuestionCard> = emptyList(),
     ): List<TimelineDisplayItem> {
-        val hasStandaloneTurnDiff = turnFileChangesByGeneration.values.any { it.files.isNotEmpty() }
-        if (entries.isEmpty() && !hasStandaloneTurnDiff) {
-            resetTrackingState()
+        if (entries.isEmpty()) resetTrackingState()
+        if (entries.isEmpty() && turnFileChangesByGeneration.values.none { it.files.isNotEmpty() }) {
             return timelineQuestionPositions(entries, threadId, agentQuestions)[0].orEmpty().map { TimelineDisplayItem.Question(it) }
         }
-        if (entries.isEmpty()) resetTrackingState()
         val stepIndex = collectTimelineNativeStepIndex(entries)
         val currentTurnKeys = resolveCurrentTurnKeys(entries, generation, generationId, stepIndex)
         val lastMessageIndexByTurn = computeLastMessageIndexByTurn(entries, stepIndex)
@@ -314,6 +312,7 @@ class TimelineDisplayModel(
                     entries, index, rawEntry, generation, stepIndex, currentTurnKeys,
                     lastMessageIndexByTurn, items, turnSegment, ::flush,
                 )
+                if (rawEntry.endsExecutionSegment) flush()
             }
         }
         flush()

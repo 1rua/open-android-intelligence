@@ -5,7 +5,9 @@ import com.openandroidintelligence.conversation.model.AgentQuestionAnswer
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.ApprovalOutcome
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
+import com.openandroidintelligence.conversation.model.ReplyPhase
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
@@ -47,6 +49,7 @@ class AcpDecisionTimelineRepositoryTest {
             val answer = AgentQuestionAction.Answer(listOf(AgentQuestionAnswer("q-1", emptyList(), customText = "继续")))
             assertTrue(repository.submitQuestionAction(localThread, card.id, answer))
             assertSeparatedTools(events, earlier)
+            assertEquals(GenerationState.RUNNING, repository.generationState.value)
         }
     }
 
@@ -71,6 +74,33 @@ class AcpDecisionTimelineRepositoryTest {
                 event is VerifiedConversationEvent.TimelineUpsert && event.message.executionSteps.any { it.stepId == "after" }
             })
             assertSeparatedTools(events, earlier)
+            assertEquals(GenerationState.RUNNING, repository.generationState.value)
+        }
+    }
+
+    @Test fun `Cursor 纯正文决策只在终态补发布可持久化的切段边界`() = runTest {
+        withRepository("cursor") { repository, host, events ->
+            host.text("Checking preferences.")
+            runCurrent()
+            host.request("cursor/ask_question", "question", "question" to "Continue?")
+            runCurrent()
+            val before = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+            assertEquals("STREAMING", before.state)
+            val card = repository.observeAgentQuestions(localThread).first().single()
+            assertEquals(before.id, card.anchorMessageId)
+
+            host.text("The preferences are saved.")
+            host.complete()
+            runCurrent()
+
+            assertEquals(GenerationState.COMPLETED, repository.generationState.value)
+            val rows = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
+                .map { it.message }.associateBy { it.id }.values.toList()
+            assertEquals(listOf("CONFIRMED", "CONFIRMED"), rows.map { it.state })
+            assertEquals(listOf(true, false), rows.map { it.endsExecutionSegment })
+            assertEquals(before.orderSequence, rows.first().orderSequence)
+            assertEquals(ReplyPhase.PROGRESS, rows.first().replyPhase)
+            assertEquals(listOf(MessagePart.Text("The preferences are saved.")), rows.last().parts)
         }
     }
 
@@ -83,6 +113,7 @@ class AcpDecisionTimelineRepositoryTest {
         assertEquals(before.generationId, after.generationId)
         assertTrue(requireNotNull(before.orderSequence) < requireNotNull(after.orderSequence))
         assertEquals(listOf("before"), before.executionSteps.map { it.stepId })
+        assertEquals(listOf(true, false), listOf(before, after).map { it.endsExecutionSegment })
         assertEquals(NativeExecutionStatus.COMPLETED, before.executionSteps.single().status)
         assertEquals(NativeExecutionStatus.RUNNING, after.executionSteps.single().status)
     }
@@ -110,7 +141,6 @@ class AcpDecisionTimelineRepositoryTest {
             repository.timeline(localThread, PageRequest())
             runCurrent()
             test(repository, host, events)
-            assertEquals(GenerationState.RUNNING, repository.generationState.value)
         } finally {
             repository.close()
         }
@@ -134,6 +164,13 @@ class AcpDecisionTimelineRepositoryTest {
             frame(method, "requestHandle" to handle, *fields)
 
         suspend fun toolCall(id: String) = update("tool_call", id, "in_progress", "title" to "读取样例")
+
+        suspend fun text(text: String) =
+            frame("session/update", "update" to obj("sessionUpdate" to "agent_message_chunk",
+                "content" to obj("type" to "text", "text" to text)))
+
+        suspend fun complete() =
+            frame("session/update", "update" to obj("sessionUpdate" to "prompt_completed", "stopReason" to "end_turn"))
 
         suspend fun finishTool(id: String) = update("tool_call_update", id, "completed",
             "content" to listOf(obj("type" to "content", "content" to obj("type" to "text", "text" to "已读取"))))

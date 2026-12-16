@@ -87,7 +87,7 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
             "codex" -> codexTurn()
             "harness" -> {
                 receipt.complete(obj("accepted" to true))
-                for (record in records()) emit("harness.remote.frame", "value", record)
+                for (record in records().drop(if (older) 4 else 0)) emit("harness.remote.frame", "value", record)
             }
             else -> acpTurn()
         }
@@ -143,7 +143,7 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
     }
 
     private fun history(): JsonValue {
-        val records = if (archived) records() else emptyList()
+        val records = if (archived) records() else if (older) records().take(4) else emptyList()
         if (backend != "harness" && backend != "codex") return obj("events" to records, "running" to false)
         return obj("header" to obj("version" to 3, "id" to "codex:$session", "createdAt" to 1000),
             "cursor" to records.lastIndex.coerceAtLeast(0), "hasMore" to false, "records" to records,
@@ -161,6 +161,7 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
         }
         fun assistant(id: String, block: JsonValue) {
             val message = obj("id" to identity(id), "role" to "assistant", "content" to listOf(block),
+                "phase" to "final_answer".takeIf { id == "a" },
                 "source" to obj("kind" to "model", "provider" to backend))
             record("assistant/message", obj("turn" to 1, "step" to 1, "message" to message))
         }

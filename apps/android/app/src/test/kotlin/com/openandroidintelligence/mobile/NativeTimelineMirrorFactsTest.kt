@@ -87,6 +87,7 @@ class NativeTimelineMirrorFactsTest {
             assertEquals(original.parts, upgraded.parts)
             assertEquals(ReplyPhase.UNKNOWN, upgraded.replyPhase)
             assertNull(upgraded.historySequence)
+            assertEquals(false, upgraded.endsExecutionSegment)
             val final = original.copy(replyPhase = ReplyPhase.FINAL, historySequence = 12, orderSequence = 4)
             writer.commitNativeEvents(listOf(VerifiedConversationEvent.TimelineUpsert("final", 1, 20, final)))
             writer.saveTimeline(conversation.value, TimelinePage(listOf(original.copy(parts = listOf(MessagePart.Text("旧快照")))), null))
@@ -103,6 +104,29 @@ class NativeTimelineMirrorFactsTest {
             assertEquals(ReplyPhase.FINAL, row.replyPhase)
             assertEquals(12L, row.historySequence)
             assertEquals(4L, row.orderSequence)
+        } finally {
+            reopened.wipe()
+        }
+    }
+
+    @Test fun `决策边界经过同一消息后续快照和加密镜像重开仍保留`() = runTest {
+        val row = TimelineMessage("progress", "assistant", listOf(MessagePart.Text("Current progress")), 1,
+            conversationId = conversation, generationId = "turn", bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE)
+        val writer = openMirror()
+        try {
+            val marked = row.copy(endsExecutionSegment = true, contentRevision = 20)
+            writer.applyAndCommit(VerifiedConversationEvent.TimelineUpsert("decision", 2, 20, marked))
+            val later = row.copy(parts = listOf(MessagePart.Text("Updated progress")), contentRevision = 21)
+            writer.applyAndCommit(VerifiedConversationEvent.TimelineUpsert("update", 3, 21, later))
+            writer.saveTimeline(conversation.value, TimelinePage(listOf(later), null))
+        } finally {
+            writer.closeStore()
+        }
+        val reopened = openMirror()
+        try {
+            val recovered = OfflineMirrorRepository(reopened).timeline(conversation.value, PageRequest()).messages.single()
+            assertEquals(listOf(MessagePart.Text("Updated progress")), recovered.parts)
+            assertTrue(recovered.endsExecutionSegment)
         } finally {
             reopened.wipe()
         }

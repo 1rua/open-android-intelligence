@@ -53,6 +53,8 @@ data class TimelineMessage(
     val replyPhase: ReplyPhase = ReplyPhase.UNKNOWN,
     /** 同一会话的归档位置，独立于本机接收序与内容修订。 */
     val historySequence: Long? = null,
+    /** 此消息之后有独立决策点。即使决策卡不可恢复，执行过程也从此分段。 */
+    val endsExecutionSegment: Boolean = false,
 ) {
     val bodyVisibilityRevision: Long get() = when {
         bodyOrigin == MessageBodyOrigin.UNVERIFIED -> 0L
@@ -71,8 +73,27 @@ data class TimelineMessage(
     val hasReasoningSteps: Boolean
         get() = reasoning.isNotEmpty() || timelineSteps.any { it is ExecutionTimelineStep.ThinkingStep }
 
-    /** 在同一助手消息内沿用已验证的正文和思考，并独立合并附件和工具事实。 */
-    fun retainingVerifiedBody(previous: TimelineMessage?): TimelineMessage {
+    /** 同一消息后续快照继承已知边界，再独立核对正文、附件和工具。 */
+    fun retainingVerifiedBody(previous: TimelineMessage?): TimelineMessage =
+        retainingExecutionBoundary(previous).retainingAssistantBody(previous)
+
+    /** 只在同一会话的同一条消息补证，避免把决策边界赋给别的轮次。 */
+    fun retainingExecutionBoundary(previous: TimelineMessage?): TimelineMessage {
+        if (endsExecutionSegment || previous?.endsExecutionSegment != true) return this
+        if (id != previous.id || hasConflictingConversation(previous)) return this
+        return copy(endsExecutionSegment = true)
+    }
+
+    private fun hasConflictingConversation(previous: TimelineMessage): Boolean =
+        conversationId != null && previous.conversationId != null && conversationId != previous.conversationId
+
+    /** 工具块更新重建内嵌步骤，独立工具沿用已有事实。 */
+    fun standaloneExecutionSteps(): List<NativeExecutionStep> {
+        val derivedIds = timelineSteps.filterIsInstance<ExecutionTimelineStep.ToolCallStep>().mapTo(hashSetOf()) { it.stepId }
+        return executionSteps.filterNot { it.stepId in derivedIds }
+    }
+
+    private fun retainingAssistantBody(previous: TimelineMessage?): TimelineMessage {
         if (previous == null || !canRetainBodyFrom(previous)) return this
 
         val previousBodyLength = previous.parts.filterIsInstance<MessagePart.Text>().sumOf { it.value.length }

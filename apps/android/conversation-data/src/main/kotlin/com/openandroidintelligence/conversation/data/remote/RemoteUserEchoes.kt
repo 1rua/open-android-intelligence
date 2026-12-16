@@ -16,8 +16,10 @@ internal class RemoteUserEchoes(private val backend: String) {
         val acpUsers = linkedMapOf<String, EchoContent?>()
     }
 
+    private data class CodexUser(val content: EchoContent?, val canLinkLocalBody: Boolean)
+
     private class Position {
-        val users = linkedMapOf<String, EchoContent?>()
+        val users = linkedMapOf<String, CodexUser>()
         val first: String? get() = users.keys.firstOrNull()
     }
     private val dispatched = linkedMapOf<String, Dispatch>()
@@ -39,10 +41,12 @@ internal class RemoteUserEchoes(private val backend: String) {
         codexPositions(historical).putIfAbsent(turn, Position())
     }
 
-    fun observeCodex(turn: String?, id: String, blocks: List<JsonValue>?, historical: Boolean) {
+    fun observeCodex(
+        turn: String?, id: String, blocks: List<JsonValue>?, historical: Boolean, canLinkLocalBody: Boolean = false,
+    ) {
         val position = codexPositions(historical)[turn] ?: return
         if (!historical && position.first != null && position.first != id) return
-        position.users[id] = blocks?.let(EchoContent::from)
+        position.users[id] = CodexUser(blocks?.let(EchoContent::from), canLinkLocalBody)
     }
 
     fun observeAcp(turn: String?, id: String, blocks: List<JsonValue>) {
@@ -74,14 +78,22 @@ internal class RemoteUserEchoes(private val backend: String) {
             val position = agreedCodexPosition(turn) ?: return@mapNotNull null
             val item = position.first ?: return@mapNotNull null
             val content = request.content ?: return@mapNotNull null
-            if (!content.matches(position.users[item], rows[item]) || hasAmbiguousArchive(turn, item, content)) return@mapNotNull null
+            val observed = position.users.getValue(item)
+            if (!observed.matches(content, rows[item]) || hasAmbiguousArchive(turn, item, content)) return@mapNotNull null
             discard(id)
             item to request.clientId
         }
     }
 
+    private fun CodexUser.matches(outgoing: EchoContent, row: TimelineMessage?): Boolean {
+        if (content != outgoing) return false
+        // 没有独立正文来源的原生条目只用于关联本机副本。
+        if (row == null) return canLinkLocalBody && (outgoing.text.isNotBlank() || outgoing.attachments.isNotEmpty())
+        return outgoing.matchesVisibleBody(row)
+    }
+
     private fun hasAmbiguousArchive(turn: String, candidate: String, content: EchoContent): Boolean =
-        historyCodexPositions[turn]?.users?.any { (id, archived) -> id != candidate && archived == content } == true
+        historyCodexPositions[turn]?.users?.any { (id, archived) -> id != candidate && archived.content == content } == true
 
     private fun agreedCodexPosition(turn: String): Position? {
         val live = liveCodexPositions[turn]?.takeIf { it.first != null }
@@ -94,9 +106,8 @@ internal class RemoteUserEchoes(private val backend: String) {
 }
 
 private data class EchoContent(val text: String, val attachments: List<String>) {
-    fun matches(candidate: EchoContent?, row: TimelineMessage?): Boolean {
-        if (row?.sender != "user" || row.isDeleted || candidate == null || candidate.text != text) return false
-        if (candidate.attachments != attachments) return false
+    fun matchesVisibleBody(row: TimelineMessage): Boolean {
+        if (row.sender != "user" || row.isDeleted) return false
         val visibleText = row.parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value }
         return visibleText == text
     }

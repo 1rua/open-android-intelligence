@@ -129,6 +129,27 @@ internal fun matchesTimelineNativeSession(params: JsonValue, nativeSessionId: St
     params.text("threadId")?.let { it != nativeSessionId } != true &&
         params.text("sessionId")?.let { it != nativeSessionId } != true
 
+internal fun explicitNativeFrameTurn(params: JsonValue, update: JsonValue): String? =
+    explicitTurn(params) ?: params.at("item")?.let(::explicitTurn) ?: explicitTurn(update)
+
+internal fun explicitTurn(value: JsonValue): String? =
+    value.nonBlankText("turnId") ?: value.number("turn")?.toString() ?: value.at("turn")?.nonBlankText("id")
+
+/** 无轮次的实时 ACP 正文可开启新轮，只有活跃轮次可供继承。 */
+internal fun nativeFrameProjectionTurn(
+    turn: String?, hasExplicitTurn: Boolean, acpKind: String?, historical: Boolean, isTerminal: (String) -> Boolean,
+): String? {
+    if (hasExplicitTurn || historical || acpKind !in ACP_ASSISTANT_CONTENT_KINDS) return turn
+    return turn?.takeUnless(isTerminal)
+}
+
+internal fun isFailedNativeContentKind(method: String, acpKind: String?): Boolean =
+    method.endsWith("/delta") || acpKind == "tool_call" || acpKind in ACP_ASSISTANT_CONTENT_KINDS
+
+private val ACP_ASSISTANT_CONTENT_KINDS = setOf(
+    "agent_message_chunk", "agent_message", "agent_thought_chunk", "agent_thought",
+)
+
 internal fun acpTimelineUpdateKind(update: JsonValue): String? = update.text("sessionUpdate") ?: update.text("type")
 
 internal fun isHiddenAcpTimelineUpdate(params: JsonValue, update: JsonValue): Boolean =

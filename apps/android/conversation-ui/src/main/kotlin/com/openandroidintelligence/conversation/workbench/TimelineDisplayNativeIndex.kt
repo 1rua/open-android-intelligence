@@ -185,18 +185,20 @@ internal fun hasTrailingContentInSameGeneration(
     resolvedGenerationId: String?,
     stepIndex: TimelineNativeStepIndex,
 ): Boolean {
-    if (resolvedGenerationId.isNullOrBlank()) return false
+    if (resolvedGenerationId.isNullOrBlank() || entries[fromIndex].endsExecutionSegment) return false
     for (nextIdx in (fromIndex + 1) until entries.size) {
         val next = entries[nextIdx]
         if (!isExecutionEligible(next) || stepIndex.effectiveGenerationId(next.generationId) != resolvedGenerationId) {
             return false
         }
-        val hasPayload = next.text.isNotBlank() || next.attachments.isNotEmpty() ||
-            next.hasReasoningSteps || next.hasExecutionSteps
-        if (hasPayload) return true
+        if (next.hasProcessPayload()) return true
+        if (next.endsExecutionSegment) return false
     }
     return false
 }
+
+private fun TimelineEntry.hasProcessPayload(): Boolean =
+    text.isNotBlank() || attachments.isNotEmpty() || hasReasoningSteps || hasExecutionSteps
 
 /** 将原生步骤最新快照映射回单条消息的有序 timelineSteps。 */
 internal fun filterEntryTimelineSteps(

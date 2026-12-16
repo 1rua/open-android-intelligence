@@ -68,7 +68,7 @@ internal fun message(m: TimelineMessage): Map<String,Any?> = mapOf("id" to m.id,
     } },
     "orderSequence" to m.orderSequence,"bodyOrigin" to m.bodyOrigin.name,"hasUnverifiedBody" to m.hasUnverifiedBody,
     "verifiedBodyRevision" to m.verifiedBodyRevision,"failure" to m.failure?.let(::encodeFailure),
-    "replyPhase" to m.replyPhase.name, "historySequence" to m.historySequence)
+    "replyPhase" to m.replyPhase.name, "historySequence" to m.historySequence, "endsExecutionSegment" to m.endsExecutionSegment)
 internal fun decodeMessage(o: JsonValue.JObject) = TimelineMessage(str(o,"id"),str(o,"sender"),decodeParts(o),
     JsonFields.long(o,"timestamp") ?: 0L,str(o,"state"),JsonFields.string(o,"conversationId")?.let(::ConversationId),
     JsonFields.string(o,"errorCode"),JsonFields.string(o,"batchId"),JsonFields.string(o,"clientMessageId")?.let(::ClientMessageId),
@@ -85,7 +85,7 @@ internal fun decodeMessage(o: JsonValue.JObject) = TimelineMessage(str(o,"id"),s
     hasUnverifiedBody=JsonFields.bool(o,"hasUnverifiedBody") == true,
     verifiedBodyRevision=JsonFields.long(o,"verifiedBodyRevision"),failure=decodeFailure(o),
     replyPhase=ReplyPhase.entries.firstOrNull { it.name == JsonFields.string(o,"replyPhase") } ?: ReplyPhase.UNKNOWN,
-    historySequence=JsonFields.long(o,"historySequence"))
+    historySequence=JsonFields.long(o,"historySequence"), endsExecutionSegment=JsonFields.bool(o,"endsExecutionSegment") == true)
 
 private fun decodeReasoning(block: JsonValue.JObject) = MessageReasoning(
     str(block,"id"), str(block,"text"), JsonFields.int(block,"bodyOffset") ?: error("MIRROR_CORRUPTED"),
@@ -147,6 +147,7 @@ internal fun TimelineMessage.retainingTimelineEvidence(previous: TimelineMessage
 internal fun TimelineMessage.addingOlderTimelineEvidence(previous: TimelineMessage): TimelineMessage =
     copy(replyPhase = previous.replyPhase.retainingReplyPhase(replyPhase),
         historySequence = historySequence ?: previous.historySequence, orderSequence = orderSequence ?: previous.orderSequence)
+        .retainingExecutionBoundary(previous)
 
 internal fun TimelineMessage.cannotReplaceFinalReply(previous: TimelineMessage?): Boolean =
     previous?.replyPhase == ReplyPhase.FINAL &&
