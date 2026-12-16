@@ -454,8 +454,9 @@ class AssistantBridgeService : Service() {
     }
 
     private fun updatePresence(client: Client) {
-        val visible = client.visible && controllerFor(client) != null
-        runtime.setAssistantPresence(client.token, client.sessionToken, visible)
+        // 已鉴权的窗口可先唤醒连接，只有已挂接的会话才能抑制对应通知。
+        val attached = client.sessionToken?.takeIf { client.visible && controllerFor(client) != null }
+        runtime.setAssistantPresence(client.token, attached, client.visible)
     }
 
     private fun releaseSession(client: Client) {
@@ -470,7 +471,6 @@ class AssistantBridgeService : Service() {
         client.clearAttachmentImportResult()
         client.sendReceipt = null
         client.sendNotice = null
-        runtime.setAssistantPresence(client.token, null, false)
         client.sessionToken?.let(runtime::releaseAssistantSession)
         client.sessionToken = null
         client.controller = null

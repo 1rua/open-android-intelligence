@@ -2970,12 +2970,12 @@ class RemoteRuntime(
     }
 
     internal fun setAssistantPresence(clientToken: String, sessionToken: String?, visible: Boolean) {
-        assistantPresence[clientToken] = sessionToken to visible
-        if (visible && historyPrefetchLease) historyPrefetch?.yieldToForeground()
+        if (visible == (assistantPresence.put(clientToken, sessionToken to visible)?.second ?: false)) return
+        onConversationWorkChanged()
+        if (visible) requestImmediateDataReconnect(ReconnectReason.ASSISTANT_VISIBLE)
     }
-
     internal fun releaseAssistantClient(token: String) {
-        assistantPresence.remove(token)
+        if (assistantPresence.remove(token)?.second == true) onConversationWorkChanged()
     }
 
     internal suspend fun prepareAssistantHandoff(

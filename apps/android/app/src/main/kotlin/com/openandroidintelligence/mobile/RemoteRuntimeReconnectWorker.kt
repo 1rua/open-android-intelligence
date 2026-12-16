@@ -55,7 +55,8 @@ internal class RemoteRuntimeReconnectWorker(
 
     /** 已开始的数据面恢复可以接住例行唤醒，换路和控制面变更仍走即时恢复入口。 */
     fun canContinueBackgroundConnection(reason: ReconnectReason, current: () -> BackgroundConnectionKey): Boolean = when (reason) {
-        ReconnectReason.NETWORK_AVAILABLE, ReconnectReason.HOST_ONLINE, ReconnectReason.APP_FOREGROUND ->
+        ReconnectReason.NETWORK_AVAILABLE, ReconnectReason.HOST_ONLINE,
+        ReconnectReason.APP_FOREGROUND, ReconnectReason.ASSISTANT_VISIBLE ->
             backgroundConnection?.let { it == current() } == true
         else -> false
     }

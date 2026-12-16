@@ -1,20 +1,26 @@
 package com.openandroidintelligence.mobile
 
 import android.app.Application
+import android.content.Intent
+import android.os.Messenger
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.mobile.conversations.nativeNotificationInput
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.PRIMARY
+import com.openandroidintelligence.mobile.assistant.AssistantBridgeService
+import com.openandroidintelligence.mobile.assistant.AssistantScreenImportBridgeFixture.Bridge
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.android.controller.ServiceController
 import org.robolectric.annotation.Config
 
 /** 经工作台和账号边界检查主动聊天的休眠资格。 */
@@ -48,6 +54,49 @@ class RemoteClientWorkEligibilityTest : RemoteRuntimeRedesignTestSupport() {
         assertTrue(enabled.value)
         assertSame(workbench, runtime.controller.value)
         assertTrue(workbench.state.value.isOnline)
+    }
+
+    @Test
+    @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
+    fun 后台唤起已鉴权助理可接回原工作区且关闭后重新休眠() = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary()
+        val main = requireNotNull(runtime.controller.value)
+        val old = connection.channel(PRIMARY)
+        runtime.onAppBackgrounded()
+        old.close()
+        connection.emitClosure(old)
+        awaitAgent { it.phase == AgentConnectionPhase.OFFLINE }
+
+        val intent = Intent(context, AssistantBridgeService::class.java)
+        val instance = AssistantBridgeService().also { it.runtimeForTest = runtime }
+        val service = ServiceController.of(instance, intent).create()
+        try {
+            val bridge = Bridge(Messenger(service.get().onBind(intent)), context.cacheDir, runtime::reattachAssistantSession)
+            bridge.send("connect")
+            val session = requireNotNull(bridge.state.sessionId)
+            assertFalse(bridge.state.sessionReady)
+            bridge.send("presence") {
+                putString("token", "invalid")
+                putBoolean("visible", true)
+            }
+            assertFalse("未鉴权的可见消息不能唤醒连接", enabled.value)
+
+            bridge.send("presence") { putBoolean("visible", true) }
+            assertTrue("可见助理应能在会话挂接前唤醒连接", enabled.value)
+            bridge.await { bridge.state.connected && bridge.state.sessionReady }
+            assertEquals(session, bridge.state.sessionId)
+            assertSame(main, runtime.controller.value)
+            // 会话可用后，重连任务仍可能在同步目录。等它完成再检验最后一个窗口退出后的休眠。
+            bridge.send("presence") { putBoolean("visible", false) }
+            bridge.await { !enabled.value }
+            bridge.send("presence") { putBoolean("visible", true) }
+            assertTrue(enabled.value)
+            bridge.send("disconnect")
+            assertFalse("最后一个助理退出后空闲连接应重新休眠", enabled.value)
+        } finally {
+            service.destroy()
+        }
     }
 
     @Test
