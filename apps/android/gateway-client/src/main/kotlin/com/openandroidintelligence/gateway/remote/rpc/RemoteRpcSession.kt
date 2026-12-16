@@ -83,7 +83,7 @@ class RemoteRpcSession(
     init {
         lifetime.invokeOnCompletion { terminate("CLIENT_CLOSED") }
         val receive = transport.onMessage { bytes ->
-            if (!incoming.offer(bytes.copyOf(), bytes.size).isSuccess) terminate("TRANSPORT_CLOSED")
+            if (incoming.offer(bytes.copyOf(), bytes.size) == RpcReceiveQueue.Admission.EXHAUSTED) terminate("TRANSPORT_CLOSED")
         }
         messageSubscription = receive
         val closed = transport.onClose(::terminate)
@@ -244,7 +244,11 @@ class RemoteRpcSession(
         // 订阅者可能在投递线程直接运行并更新会话投影，不能持有 RPC 锁唤醒它。
         recipients.forEach { recipient ->
             val result = recipient.offer(event, size)
-            if (result.isFailure && !result.isClosed) throw RemoteRpcException("EVENT_DELIVERY_FAILED")
+            if (result == RpcReceiveQueue.Admission.EXHAUSTED) {
+                // 仅终止已经发生缺口的订阅。收包协程继续接收其他流以及分片读取的响应。
+                synchronized(lock) { subscribers.remove(recipient) }
+                recipient.close(channelFailure("EVENT_DELIVERY_FAILED", RemoteDeliveryOutcome.UNKNOWN))
+            }
         }
     }
 

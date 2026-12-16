@@ -6,13 +6,10 @@ import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
-import com.openandroidintelligence.gateway.remote.rpc.RemoteMessageTransport
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcSession
-import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
-import java.util.Base64
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -25,7 +22,9 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -36,7 +35,7 @@ class RemoteStreamDiagnosticsTest {
     )
 
     @Test fun `订阅仍在等待分片时日志可定位并与取回完成对应`() = runTest {
-        val host = StreamHost()
+        val host = RemoteStreamTestHost()
         val rpc = RemoteRpcSession(identity, emptySet(), host, backgroundScope)
         val reply = obj("method" to "fixture-message")
         withConnectionLogs { logs ->
@@ -71,7 +70,7 @@ class RemoteStreamDiagnosticsTest {
     }
 
     @Test fun `下游仍未接收时记录流发送等待并在恢复后结束`() = runTest {
-        val host = StreamHost()
+        val host = RemoteStreamTestHost()
         val rpc = RemoteRpcSession(identity, emptySet(), host, backgroundScope)
         val first = obj("method" to "fixture-first")
         val second = obj("method" to "fixture-second")
@@ -113,29 +112,30 @@ class RemoteStreamDiagnosticsTest {
     }
 
     @Test fun `仓储订阅卡住时能区分消费者耗时和发送等待并保持投递顺序`() = runTest {
-        val host = StreamHost()
+        val host = RemoteStreamTestHost()
         val rpc = RemoteRpcSession(identity, emptySet(), host, backgroundScope)
         val carrier = CodexSessionCarrier(rpc)
         val local = RemoteLocalIds.encode("fixture-thread")
         val repository = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { local })
         val holdCollector = CompletableDeferred<Unit>()
         val received = mutableListOf<String>()
+        val expected = List(11) { "fixture-reply-$it" }
         val scope = ConversationScope("fixture-profile", "fixture-endpoint", "fixture-account", "fixture-install")
         withConnectionLogs { logs ->
             val collector = backgroundScope.launch {
                 repository.observeEvents(scope).collect { event ->
                     val id = (event as? VerifiedConversationEvent.TimelineUpsert)?.message?.id ?: return@collect
                     received += id
-                    if (id == "fixture-first") holdCollector.await()
+                    if (id == expected.first()) holdCollector.await()
                 }
             }
             try {
                 repository.timeline(local, PageRequest())
-                host.offerReply("fixture-first")
-                runCurrent()
-                host.offerReply("fixture-second")
-                runCurrent()
-                assertEquals(listOf("fixture-first"), received)
+                expected.forEach {
+                    host.offerReply(it)
+                    runCurrent()
+                }
+                assertEquals(expected.take(1), received)
 
                 advanceTimeBy(500)
                 runCurrent()
@@ -145,7 +145,7 @@ class RemoteStreamDiagnosticsTest {
 
                 holdCollector.complete(Unit)
                 runCurrent()
-                assertEquals(listOf("fixture-first", "fixture-second"), received)
+                assertEquals(expected, received)
                 stages.zip(waiting).forEach { (stage, start) ->
                     val completed = logs.waits(stage).last()
                     assertEquals("COMPLETED", completed.text("result"))
@@ -161,7 +161,7 @@ class RemoteStreamDiagnosticsTest {
     }
 
     @Test fun `仓储事件回调挂起时记录等待并在恢复后发布给订阅方`() = runTest {
-        val host = StreamHost()
+        val host = RemoteStreamTestHost()
         val rpc = RemoteRpcSession(identity, emptySet(), host, backgroundScope)
         val carrier = CodexSessionCarrier(rpc)
         val local = RemoteLocalIds.encode("fixture-thread")
@@ -197,7 +197,7 @@ class RemoteStreamDiagnosticsTest {
     }
 
     @Test fun `分片被宿主拒绝时保留错误并且连接日志自动脱敏`() = runTest {
-        val host = StreamHost()
+        val host = RemoteStreamTestHost()
         val rpc = RemoteRpcSession(identity, emptySet(), host, backgroundScope)
         withConnectionLogs { logs ->
             val received = backgroundScope.async {
@@ -224,21 +224,26 @@ class RemoteStreamDiagnosticsTest {
     }
 
     @Test fun 回放在慢日志阈值前压满队列也能关联界面和仓储阻塞() = runTest {
-        val host = StreamHost()
+        val host = RemoteStreamTestHost()
         val rpc = RemoteRpcSession(identity, emptySet(), host, backgroundScope)
         val carrier = CodexSessionCarrier(rpc)
         val local = RemoteLocalIds.encode("fixture-thread")
         val repository = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { local })
         val blocked = CompletableDeferred<Unit>()
+        val resumed = CompletableDeferred<Unit>()
         val scope = ConversationScope("fixture-profile", "fixture-endpoint", "fixture-account", "fixture-install")
         withConnectionLogs { logs ->
             val collector = backgroundScope.launch {
-                repository.observeEvents(scope).collect { blocked.await() }
+                repository.observeEvents(scope).collect { event ->
+                    blocked.await()
+                    if ((event as? VerifiedConversationEvent.TimelineUpsert)?.message?.id == "fixture-resumed") resumed.complete(Unit)
+                }
             }
             try {
                 repository.timeline(local, PageRequest())
-                // 现场第二次重连回放 197 帧，逐帧让出 RPC 调度权，保持界面暂停。
-                repeat(197) {
+                val originalStream = host.streamId("fixture-thread")
+                // 逐帧调度并保持界面暂停，超过订阅与各级缓冲的总容量。
+                repeat(420) {
                     host.offerReply("fixture-reply-$it")
                     runCurrent()
                 }
@@ -248,6 +253,19 @@ class RemoteStreamDiagnosticsTest {
                 assertEquals(1L, full.number("repositorySend"))
                 assertEquals(1L, full.number("carrierSend"))
                 assertTrue(logs.raw.none { "fixture-" in it })
+                assertEquals(1, carrier.workspaces().size)
+
+                blocked.complete(Unit)
+                runCurrent()
+                val failure = requireNotNull(repository.streamFailureDetail.first())
+                assertEquals("EVENT_DELIVERY_FAILED", failure.failure.code)
+                assertTrue("同一连接上的历史请求可以重建订阅", failure.canRetry)
+                repository.timeline(local, PageRequest())
+                assertNotEquals(originalStream, host.streamId("fixture-thread"))
+                assertNull(repository.streamFailureDetail.first())
+                host.offerFrame(host.replyFrame("fixture-resumed"), "fixture-thread")
+                runCurrent()
+                assertTrue(resumed.isCompleted)
             } finally {
                 blocked.complete(Unit)
                 collector.cancel()
@@ -258,7 +276,7 @@ class RemoteStreamDiagnosticsTest {
     }
 
     @Test fun 分片读取完成后关闭应答迟到也能在队列满时观察() = runTest {
-        val host = StreamHost(holdClose = true)
+        val host = RemoteStreamTestHost(holdClose = true)
         val rpc = RemoteRpcSession(identity, emptySet(), host, backgroundScope)
         val value = obj("method" to "fixture-message")
         withConnectionLogs { logs ->
@@ -271,13 +289,14 @@ class RemoteStreamDiagnosticsTest {
                 runCurrent()
                 assertEquals("COMPLETED", logs.events("STREAM_TRANSFER_READ").last().text("result"))
                 assertFalse(received.isCompleted)
-                repeat(151) {
+                repeat(300) {
                     host.offerReply("fixture-reply-$it")
                     runCurrent()
                 }
                 val full = logs.events("RPC_QUEUE").single { it.text("result") == "FULL" }
                 assertEquals("SUBSCRIBER", full.text("reason"))
                 assertEquals(1L, full.number("transferClose"))
+                assertEquals(1, CodexSessionCarrier(rpc).workspaces().size)
             } finally {
                 received.cancel()
                 rpc.close()
@@ -300,83 +319,5 @@ class RemoteStreamDiagnosticsTest {
         val raw = ConcurrentLinkedQueue<String>()
         fun events(type: String) = raw.map(RemoteWireJson::parse).filter { it.text("type") == type }
         fun waits(reason: String) = events("STREAM_BACKPRESSURE").filter { it.text("reason") == reason }
-    }
-
-    private class StreamHost(private val holdClose: Boolean = false) : RemoteMessageTransport {
-        private var onMessage: ((ByteArray) -> Unit)? = null
-        private var eventSequence = 0L
-        val opened = CompletableDeferred<String>()
-        val readRequest = CompletableDeferred<String>()
-
-        override suspend fun send(bytes: ByteArray) {
-            val request = RemoteWireJson.decode(bytes)
-            val id = request.requiredText("id")
-            val payload = requireNotNull(request.at("payload"))
-            val params = requireNotNull(payload.at("params"))
-            when (payload.requiredText("method")) {
-                "codex.app.call" -> respond(id, workspaceResult(params))
-                "codex.app.transfer.open", "codex.app.transfer.chunk" -> respond(id, obj())
-                "codex.app.transfer.commit" -> respond(id, obj("kind" to "inline",
-                    "response" to obj("records" to emptyList<JsonValue>(), "cursor" to 0L)))
-                "codex.app.stream.open" -> {
-                    respond(id, obj())
-                    opened.complete(params.requiredText("streamId"))
-                }
-                "codex.app.transfer.read" -> readRequest.complete(id)
-                "codex.app.transfer.close" -> if (!holdClose) respond(id, obj())
-                "codex.app.stream.close" -> respond(id, obj())
-                else -> error("收到超出订阅协议的请求")
-            }
-        }
-
-        private fun workspaceResult(params: JsonValue): JsonValue {
-            require(params.requiredText("method") == "project/list") { "收到超出工作区协议的请求" }
-            val project = obj("id" to "fixture-project", "roots" to listOf(obj("path" to "/fixture-dir")))
-            return obj("data" to listOf(project))
-        }
-
-        suspend fun offerFrame(value: JsonValue) =
-            deliver("event", obj("seq" to ++eventSequence, "event" to "codex.app.frame",
-                "data" to obj("streamId" to opened.await(), "frame" to value)))
-
-        suspend fun offerReply(id: String) = offerFrame(obj(
-            "method" to "item/completed",
-            "params" to obj("threadId" to "fixture-thread", "turnId" to "fixture-turn",
-                "item" to obj("id" to id, "type" to "agentMessage", "text" to "fixture-text")),
-        ))
-
-        suspend fun offerTransfer(value: JsonValue) {
-            val descriptor = obj(
-                "kind" to "chunked", "transferId" to "fixture-transfer",
-                "totalBytes" to Json.canonical(value).encodeToByteArray().size, "totalChunks" to 1,
-            )
-            deliver("event", obj("seq" to ++eventSequence, "event" to "codex.app.frame",
-                "data" to obj("streamId" to opened.await(), "transfer" to descriptor)))
-        }
-
-        suspend fun completeTransfer(value: JsonValue) {
-            val data = Base64.getEncoder().encodeToString(Json.canonical(value).encodeToByteArray())
-            respond(readRequest.await(), obj("transferId" to "fixture-transfer", "index" to 0, "data" to data))
-        }
-
-        suspend fun rejectTransfer() =
-            deliver("rpc.error", obj("requestId" to readRequest.await(),
-                "code" to "FIXTURE_PRIVATE_ERROR", "message" to "fixture-error-message"))
-
-        private fun respond(id: String, result: JsonValue) =
-            deliver("rpc.response", obj("requestId" to id, "result" to result))
-
-        private fun deliver(type: String, payload: JsonValue) {
-            onMessage?.invoke(Json.canonical(obj("v" to 1, "id" to "fixture-envelope", "timestamp" to 1,
-                "type" to type, "payload" to payload)).encodeToByteArray())
-        }
-
-        override fun onMessage(handler: (ByteArray) -> Unit): AutoCloseable {
-            onMessage = handler
-            return AutoCloseable { onMessage = null }
-        }
-
-        override fun onClose(handler: (String) -> Unit) = AutoCloseable {}
-        override suspend fun close() = Unit
     }
 }

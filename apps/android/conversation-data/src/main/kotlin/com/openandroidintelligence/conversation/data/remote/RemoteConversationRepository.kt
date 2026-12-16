@@ -428,19 +428,18 @@ class RemoteConversationRepository(
         questions.disconnect(id)
         // 先释放旧绑定，再唤醒等待开流的调用方；重试可接收 Host 重发的待答请求。
         if (carrier.supportsAgentQuestions) follows.release(id, follow)
-        val ownershipDenied = failure is FollowOwnershipDenied
+        val canReopen = failure.canReopenFollow()
         val outcome = when (failure) {
             null -> RemoteSessionException("REMOTE_STREAM_CLOSED")
             is CancellationException -> failure
             else -> {
                 val detail = failure.followFailure()
-                streamFailures[id] = ConversationStreamFailure(id, detail, canRetry = carrier.supportsAgentQuestions || ownershipDenied)
+                streamFailures[id] = ConversationStreamFailure(id, detail, canRetry = carrier.supportsAgentQuestions || canReopen)
+                if (canReopen) follows.release(id, follow)
                 activeConversationChanged()
                 ConversationFailureException(detail).apply { initCause(failure) }
             }
         }
-        // 先发布真实断流状态，再让后续历史请求竞争新的订阅。
-        if (ownershipDenied) follows.release(id, follow)
         follow.ready.completeExceptionally(outcome)
     }
 

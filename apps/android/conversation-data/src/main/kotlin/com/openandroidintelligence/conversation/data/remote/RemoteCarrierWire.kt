@@ -6,6 +6,7 @@ import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.diagnostics.ConnectionDelivery.Stage as WaitStage
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import kotlinx.coroutines.CancellationException
@@ -13,11 +14,17 @@ import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.Base64
 import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ProducerScope
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -113,47 +120,21 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
         acceptsSessionId: String? = null): Flow<JsonValue> = channelFlow {
         val streamId = UUID.randomUUID().toString()
         val diagnostics = RemoteStreamDiagnostics(rpc.scope.generation, this)
+        val queued = Channel<RemoteRpcEvent>(STREAM_QUEUE_CAPACITY)
+        val ready = CompletableDeferred<Unit>()
         val listener = launch(start = CoroutineStart.UNDISPATCHED) {
-            rpc.events.collect { event ->
-                val data = event.data
-                val matches = data.text("streamId") == streamId ||
-                    (acceptsSessionId != null && data.text("streamId") == "session:$acceptsSessionId")
-                if (!matches) return@collect
-                when (event.event) {
-                    "$prefix.frame" -> {
-                        val value = data.at(valueField) ?: data.at("transfer")?.let { descriptor ->
-                            try { diagnostics.readTransfer { readTransfer(descriptor) } } finally {
-                                withContext(NonCancellable) { runCatching {
-                                    diagnostics.observeWait(WaitStage.TRANSFER_CLOSE) {
-                                        rpc.invoke("$prefix.transfer.close", obj("transferId" to descriptor.requiredText("transferId")), timeoutMs = 5_000)
-                                    }
-                                } }
-                            }
-                        } ?: throw RemoteSessionException("REMOTE_INVALID_STREAM_FRAME")
-                        diagnostics.observeWait(WaitStage.CARRIER_SEND) { send(value) }
-                    }
-                    "$prefix.stream.closed" -> {
-                        val reason = data.requiredText("reason")
-                        if (reason == "completed" || reason == "cancelled") {
-                            send(obj("type" to "remote-stream-closed", "reason" to reason))
-                            close()
-                        } else {
-                            val code = data.at("failure")?.text("code") ?: "REMOTE_STREAM_CLOSED"
-                            val failure = if (reason == "failed") remoteConversationFailure(data, code)
-                                else ConversationFailure(ConversationFailureOrigin.UNKNOWN, code, reason = reason)
-                            close(RemoteSessionException(code, failure))
-                        }
-                    }
-                }
-            }
-            close(RemoteSessionException("REMOTE_CHANNEL_CLOSED"))
+            collectMatchingFrames(queued, streamId, acceptsSessionId?.let { "session:$it" })
         }
+        val delivery = launch { forwardFrames(queued, valueField, diagnostics, ready) }
         try {
             rpc.invoke("$prefix.stream.open", open(streamId))
             send(obj("type" to "remote-stream-ready"))
-            awaitClose { listener.cancel() }
+            ready.complete(Unit)
+            awaitClose()
         } finally {
             listener.cancel()
+            delivery.cancel()
+            queued.cancel()
             diagnostics.close()
             withContext(NonCancellable) { runCatching {
                 rpc.invoke("$prefix.stream.close", obj("streamId" to streamId), timeoutMs = 5_000)
@@ -161,7 +142,75 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
         }
     }
 
+    private suspend fun collectMatchingFrames(
+        queued: Channel<RemoteRpcEvent>, streamId: String, sessionStreamId: String?,
+    ) {
+        val frameEvent = "$prefix.frame"
+        val endEvent = "$prefix.stream.closed"
+        try {
+            // 只保留匹配流的事件引用，实际分片取回由下游串行完成。
+            rpc.events.catch { queued.close(it) }.firstOrNull { event ->
+                if (event.event != frameEvent && event.event != endEvent) return@firstOrNull false
+                val receivedId = event.data.text("streamId")
+                if (receivedId == null || (receivedId != streamId && receivedId != sessionStreamId)) return@firstOrNull false
+                queued.send(event)
+                event.event == endEvent
+            }
+        } finally {
+            queued.close()
+        }
+    }
+
+    private suspend fun ProducerScope<JsonValue>.forwardFrames(
+        queued: ReceiveChannel<RemoteRpcEvent>, valueField: String, diagnostics: RemoteStreamDiagnostics,
+        ready: CompletableDeferred<Unit>,
+    ) {
+        val endEvent = "$prefix.stream.closed"
+        while (true) {
+            val next = queued.receiveCatching()
+            val event = next.getOrNull()
+            if (event == null) {
+                close(next.exceptionOrNull() ?: RemoteSessionException("REMOTE_CHANNEL_CLOSED"))
+                return
+            }
+            if (event.event == endEvent) {
+                ready.await()
+                forwardStreamEnd(event.data)
+                return
+            }
+            val data = event.data
+            val value = data.at(valueField) ?: data.at("transfer")?.let { readStreamTransfer(it, diagnostics) }
+                ?: throw RemoteSessionException("REMOTE_INVALID_STREAM_FRAME")
+            diagnostics.observeWait(WaitStage.CARRIER_SEND) { send(value) }
+        }
+    }
+
+    private suspend fun readStreamTransfer(descriptor: JsonValue, diagnostics: RemoteStreamDiagnostics): JsonValue =
+        try {
+            diagnostics.readTransfer { readTransfer(descriptor) }
+        } finally {
+            withContext(NonCancellable) { runCatching {
+                diagnostics.observeWait(WaitStage.TRANSFER_CLOSE) {
+                    rpc.invoke("$prefix.transfer.close", obj("transferId" to descriptor.requiredText("transferId")), timeoutMs = 5_000)
+                }
+            } }
+        }
+
+    private suspend fun ProducerScope<JsonValue>.forwardStreamEnd(data: JsonValue) {
+        val reason = data.requiredText("reason")
+        if (reason == "completed" || reason == "cancelled") {
+            send(obj("type" to "remote-stream-closed", "reason" to reason))
+            close()
+        } else {
+            val code = data.at("failure")?.text("code") ?: "REMOTE_STREAM_CLOSED"
+            val failure = if (reason == "failed") remoteConversationFailure(data, code)
+                else ConversationFailure(ConversationFailureOrigin.UNKNOWN, code, reason = reason)
+            close(RemoteSessionException(code, failure))
+        }
+    }
+
     companion object {
+        private const val STREAM_QUEUE_CAPACITY = 16
         private const val DIRECT_BYTES = 2 * 1024 * 1024
         private const val CHUNK_BYTES = 512 * 1024
         internal const val MAX_BYTES = 288 * 1024 * 1024

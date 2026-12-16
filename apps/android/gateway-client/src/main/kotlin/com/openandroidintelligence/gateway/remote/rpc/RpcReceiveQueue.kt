@@ -4,7 +4,6 @@ import com.openandroidintelligence.gateway.diagnostics.ConnectionDelivery
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.auth.safeRoleErrorCode
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.ChannelResult
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -16,27 +15,36 @@ internal class RpcReceiveQueue<T>(
 ) {
     enum class Stage { INCOMING, SUBSCRIBER }
     private class Entry<T>(val value: T, val size: Int, val at: Long)
-    private val channel = Channel<Entry<T>>(128)
+    // 沿用 SerialSend 的预算，条数覆盖最大 197 帧回放叠加实时增量。
+    private val channel = Channel<Entry<T>>(MAX_FRAMES)
     private val depth = AtomicInteger()
     private val bytes = AtomicLong()
     private val highWater = AtomicInteger()
     private val peakBytes = AtomicLong()
     private val maxWaitMs = AtomicLong()
 
-    fun offer(value: T, size: Int): ChannelResult<Unit> {
+    enum class Admission { ACCEPTED, CLOSED, EXHAUSTED }
+
+    fun offer(value: T, size: Int): Admission {
         val entry = Entry(value, size, System.nanoTime())
         val count = depth.incrementAndGet()
         val amount = bytes.addAndGet(size.toLong())
+        if (amount > MAX_BYTES) {
+            release(entry)
+            report("BYTE_LIMIT")
+            return Admission.EXHAUSTED
+        }
         val result = channel.trySend(entry)
         if (result.isFailure) {
             release(entry)
-            if (!result.isClosed) report("FULL")
-        } else {
-            peakBytes.updateAndGet { maxOf(it, amount) }
-            val previous = highWater.getAndUpdate { maxOf(it, count) }
-            if (count >= 64 && previous < 64) report("BACKLOG")
+            if (result.isClosed) return Admission.CLOSED
+            report("FULL")
+            return Admission.EXHAUSTED
         }
-        return result
+        peakBytes.updateAndGet { maxOf(it, amount) }
+        val previous = highWater.getAndUpdate { maxOf(it, count) }
+        if (count >= 64 && previous < 64) report("BACKLOG")
+        return Admission.ACCEPTED
     }
 
     suspend fun consume(deliver: suspend (T) -> Unit) {
@@ -64,6 +72,11 @@ internal class RpcReceiveQueue<T>(
     }
 
     fun cancel() = channel.cancel()
+
+    private companion object {
+        const val MAX_FRAMES = 256
+        const val MAX_BYTES = 8L * 1024 * 1024
+    }
 }
 
 // 对外保持原错误码，诊断保留本地投递阶段的特定原因。
