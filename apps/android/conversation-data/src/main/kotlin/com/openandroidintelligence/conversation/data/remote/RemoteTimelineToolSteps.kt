@@ -44,7 +44,7 @@ internal fun Collection<TimelineMessage>.latestVisibleDecisionRow(
 internal fun TimelineMessage.atDecisionBoundary(revision: Long? = contentRevision): TimelineMessage = copy(
     contentRevision = revision,
     endsExecutionSegment = true,
-    replyPhase = if (sender == "assistant") replyPhase.withArchiveEvidence(ReplyPhase.PROGRESS) else replyPhase,
+    replyPhase = if (sender == "assistant") replyPhase.mergeEvidence(ReplyPhase.PROGRESS) else replyPhase,
 )
 
 internal fun standaloneToolRowId(

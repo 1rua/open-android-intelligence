@@ -139,25 +139,18 @@ internal fun SqliteConversationRecords.retainLiveRows(id: String, liveIds: List<
 /** 同一行的已确认终答和归档顺序在旧格式快照缺省时继续有效。 */
 internal fun TimelineMessage.retainingTimelineEvidence(previous: TimelineMessage?): TimelineMessage {
     if (previous == null) return this
-    return copy(replyPhase = replyPhase.retainingReplyPhase(previous.replyPhase),
+    return copy(replyPhase = replyPhase.mergeEvidence(previous.replyPhase),
         historySequence = historySequence ?: previous.historySequence,
         orderSequence = previous.orderSequence ?: orderSequence)
 }
 
 internal fun TimelineMessage.addingOlderTimelineEvidence(previous: TimelineMessage): TimelineMessage =
-    copy(replyPhase = previous.replyPhase.retainingReplyPhase(replyPhase),
+    copy(replyPhase = previous.replyPhase.mergeEvidence(replyPhase),
         historySequence = historySequence ?: previous.historySequence, orderSequence = orderSequence ?: previous.orderSequence)
         .retainingExecutionBoundary(previous)
 
 internal fun TimelineMessage.cannotReplaceFinalReply(previous: TimelineMessage?): Boolean =
-    previous?.replyPhase == ReplyPhase.FINAL &&
-        (replyPhase == ReplyPhase.PROGRESS || replyPhase == ReplyPhase.UNKNOWN && state.equals("STREAMING", true))
-
-private fun ReplyPhase.retainingReplyPhase(previous: ReplyPhase): ReplyPhase = when {
-    previous == ReplyPhase.FINAL -> previous
-    this == ReplyPhase.UNKNOWN -> previous
-    else -> this
-}
+    previous?.replyPhase?.rejectsEarlierBody(replyPhase, state.equals("STREAMING", true)) == true
 
 private fun decodeTimelineRow(bytes: ByteArray): TimelineMessage =
     decodeMessage(JsonFields.obj(Json.parse(bytes.decodeToString())) ?: throw MirrorRecordCorruptionException())

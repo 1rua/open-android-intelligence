@@ -40,9 +40,6 @@ internal fun JsonValue.timelineReplyPhase(): ReplyPhase = when (nonBlankText("ph
     else -> ReplyPhase.UNKNOWN
 }
 
-internal fun ReplyPhase.withArchiveEvidence(incoming: ReplyPhase): ReplyPhase =
-    if (this == ReplyPhase.UNKNOWN) incoming else this
-
 /** 同一原生条目的归档可以补齐顺序和阶段，保留原先已经核验的正文。 */
 internal fun TimelineMessage.withArchiveTimelineFacts(record: JsonValue, generation: String?): TimelineMessage {
     val event = record.historyEvent()
@@ -52,7 +49,7 @@ internal fun TimelineMessage.withArchiveTimelineFacts(record: JsonValue, generat
         ?: data?.timelineReplyPhase() ?: ReplyPhase.UNKNOWN
     return copy(
         generationId = generation ?: generationId,
-        replyPhase = replyPhase.withArchiveEvidence(phase),
+        replyPhase = replyPhase.mergeEvidence(phase),
         historySequence = minOf(
             historySequence ?: Long.MAX_VALUE,
             event.number("seq")?.takeIf { it >= 0 } ?: Long.MAX_VALUE,
@@ -60,16 +57,21 @@ internal fun TimelineMessage.withArchiveTimelineFacts(record: JsonValue, generat
     )
 }
 
+internal fun TimelineMessage.rejectsEarlierBody(incoming: ReplyPhase, streaming: Boolean): Boolean =
+    state == "CONFIRMED" && replyPhase.rejectsEarlierBody(incoming, streaming)
+
 internal fun ReplyPhase.wirePhase(): String? = when (this) {
     ReplyPhase.UNKNOWN -> null
     ReplyPhase.PROGRESS -> "commentary"
     ReplyPhase.FINAL -> "final_answer"
 }
 
-internal fun TimelineMessage?.mergedReplyPhase(message: JsonValue, envelope: JsonValue): ReplyPhase {
-    val incoming = message.timelineReplyPhase().takeUnless { it == ReplyPhase.UNKNOWN } ?: envelope.timelineReplyPhase()
-    return (this?.replyPhase ?: ReplyPhase.UNKNOWN).withArchiveEvidence(incoming)
-}
+internal fun RemoteMessageFrame.replyPhase(): ReplyPhase =
+    body.timelineReplyPhase().takeUnless { it == ReplyPhase.UNKNOWN } ?: envelope.timelineReplyPhase()
+
+/** 归档可补充原轮次和位置。迟到播报不得改写已经确认的正文，显式撤回仍走可见性校验。 */
+internal fun RemoteMessageFrame.retainsFinalBody(previous: TimelineMessage, streaming: Boolean): Boolean =
+    role == "assistant" && !hasExplicitlyHiddenBody() && previous.rejectsEarlierBody(replyPhase(), streaming)
 
 internal fun JsonValue.hasDurableHumanSource(message: JsonValue): Boolean =
     (RemoteBodyVisibility.sourceKind(message) ?: RemoteBodyVisibility.sourceKind(this)) == "user"

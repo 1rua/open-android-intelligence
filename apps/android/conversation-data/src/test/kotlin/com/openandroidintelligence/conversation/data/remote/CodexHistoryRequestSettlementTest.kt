@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.ReplyPhase
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
@@ -27,6 +28,53 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CodexHistoryRequestSettlementTest {
+    @Test fun `同条实时播报可由完成帧升级为终答且迟到帧不能降级`() = runTest {
+        val history = CodexHistoryChannel { activePage() }
+        val updates = mutableListOf<VerifiedConversationEvent.TimelineUpsert>()
+        withCodexRepository(history, onEvent = { if (it is VerifiedConversationEvent.TimelineUpsert) updates += it }) { repository ->
+            repository.timeline(local, PageRequest())
+            suspend fun send(phase: String?, text: String, completed: Boolean = true) {
+                val item = obj("id" to "same", "type" to "agentMessage", "text" to text, "phase" to phase)
+                history.emitItem(item, completed = completed, turnId = nativeTurn)
+                runCurrent()
+            }
+            send("commentary", "正在读取。", completed = false)
+            assertEquals(ReplyPhase.PROGRESS, updates.last().message.replyPhase)
+            send("final_answer", "读取完成。")
+            assertEquals(ReplyPhase.FINAL, updates.last().message.replyPhase)
+            send("commentary", "正在读取。")
+            send(null, "正在读取。", completed = false)
+            assertEquals(setOf("same"), updates.map { it.message.id }.toSet())
+            assertEquals(setOf(ReplyPhase.FINAL), updates.drop(1).map { it.message.replyPhase }.toSet())
+            assertEquals(listOf(MessagePart.Text("读取完成。")), updates.last().message.parts)
+            assertEquals("CONFIRMED", updates.last().message.state)
+        }
+    }
+
+    @Test fun `同条实时播报可由归档升级为终答且旧归档不能降级`() = runTest {
+        var records = emptyList<JsonValue>()
+        val history = CodexHistoryChannel { obj("cursor" to 2, "nextTurn" to 1, "records" to records,
+            "header" to obj("id" to "codex:$CODEX_HISTORY_TEST_THREAD")) }
+        withCodexRepository(history) { repository ->
+            repository.timeline(local, PageRequest())
+            history.emitItem(obj("id" to "same", "type" to "agentMessage", "text" to "读取完成。",
+                "phase" to "commentary"), turnId = nativeTurn)
+            runCurrent()
+            for (phase in listOf("final_answer", "commentary", null)) {
+                val text = if (phase == "commentary") "正在读取。" else "读取完成。"
+                records = listOf(
+                    numberedEvent(0, "turn/start", "nativeTurnId" to nativeTurn),
+                    numberedEvent(1, "assistant/message", "message" to archiveReply("same", text, phase)),
+                    numberedEvent(2, "turn/end", "nativeTurnId" to nativeTurn, "reason" to obj("kind" to "completed")),
+                )
+                val reply = repository.timeline(local, PageRequest()).messages.single()
+                assertEquals("same", reply.id)
+                assertEquals(ReplyPhase.FINAL, reply.replyPhase)
+                assertEquals(listOf(MessagePart.Text("读取完成。")), reply.parts)
+            }
+        }
+    }
+
     @Test fun `数字历史把先到的实时终答归入原生轮并恢复原始顺序`() = runTest {
         var records = emptyList<JsonValue>()
         val history = CodexHistoryChannel { obj("cursor" to 5, "nextTurn" to 1, "records" to records,
@@ -337,7 +385,7 @@ class CodexHistoryRequestSettlementTest {
         fun archiveUser() = obj("id" to "prompt", "role" to "user",
             "content" to listOf(obj("type" to "text", "text" to "先检查", "source" to obj("kind" to "user"))))
 
-        fun archiveReply(id: String, text: String) = obj("id" to id, "role" to "assistant",
+        fun archiveReply(id: String, text: String, phase: String? = null) = obj("id" to id, "role" to "assistant", "phase" to phase,
             "content" to listOf(obj("type" to "text", "text" to text, "source" to obj("kind" to "model"))))
 
         fun userItem(id: String) = obj(

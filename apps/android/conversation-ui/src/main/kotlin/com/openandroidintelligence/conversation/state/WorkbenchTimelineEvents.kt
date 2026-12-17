@@ -1,7 +1,6 @@
 package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.AgentQuestionCard
-import com.openandroidintelligence.conversation.model.ReplyPhase
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
@@ -171,7 +170,7 @@ internal fun GenerationState.isTurnProgress(): Boolean =
 /** 归档缺少阶段标记时保留已经证实的实时阶段。 */
 internal fun TimelineMessage.withExistingTimelinePosition(previous: TimelineMessage?): TimelineMessage {
     if (previous == null) return this
-    val phase = replyPhase.takeUnless { it == ReplyPhase.UNKNOWN } ?: previous.replyPhase
+    val phase = replyPhase.mergeEvidence(previous.replyPhase)
     val order = orderSequence ?: previous.orderSequence
     val sequence = historySequence ?: previous.historySequence
     if (phase == replyPhase && order == orderSequence && sequence == historySequence) return this

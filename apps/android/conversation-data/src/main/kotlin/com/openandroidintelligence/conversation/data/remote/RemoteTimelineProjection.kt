@@ -1360,7 +1360,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             }
             val previous = rows[id]
             if (previous == null && !section.hasBlocks()) return@flatMap emptyList()
-            val phase = previous?.replyPhase?.withArchiveEvidence(ReplyPhase.PROGRESS).takeIf { id != tail }
+            val phase = ReplyPhase.PROGRESS.takeIf { id != tail }
             val events = upsertContent(id, section, source, explicitGeneration = turn, phase = phase)
             if (sections.size == 1) events else events.withoutUnchangedHarnessSegment(previous)
         }
@@ -1537,7 +1537,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     private fun projectCodexAgentDelta(params: JsonValue, source: Source): List<VerifiedConversationEvent> {
         if (!RemoteBodyVisibility.allowsAssistantBody(params)) return emptyList()
         val id = params.requiredText("itemId")
-        if (id in hiddenCodexItems) return emptyList()
+        if (id in hiddenCodexItems || rows[id]?.rejectsEarlierBody(ReplyPhase.UNKNOWN, true) == true) return emptyList()
         val buffer = codexAgentMessages.getOrPut(id) { StringBuilder() }
         buffer.append(params.text("delta").orEmpty())
         val turn = params.text("turnId") ?: currentTurn(source)
@@ -1611,17 +1611,12 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     }
 
     private fun projectCodexAgentItem(
-        params: JsonValue,
-        item: JsonValue,
-        source: Source,
-        completed: Boolean,
-        turn: String?,
+        params: JsonValue, item: JsonValue, source: Source, completed: Boolean, turn: String?,
     ): List<VerifiedConversationEvent> {
         val id = item.requiredText("id")
         if (!allowsCodexItemBody(params, item)) return hideCodexItem(item, source)
         if (completed) codexAgentMessages.remove(id)
-        return upsertCodexAgentText(id, item.text("text").orEmpty(), source, turn, streaming = !completed,
-            phase = item.timelineReplyPhase())
+        return upsertCodexAgentText(id, item.text("text").orEmpty(), source, turn, !completed, item.timelineReplyPhase())
     }
 
     private fun upsertCodexAgentText(
@@ -2212,7 +2207,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             timelineSteps = timelineSteps,
             orderSequence = rowOrder,
             historySequence = source.archiveSequenceFor(previous),
-            replyPhase = phase ?: previous?.replyPhase ?: ReplyPhase.UNKNOWN,
+            replyPhase = (previous?.replyPhase ?: ReplyPhase.UNKNOWN).mergeEvidence(phase ?: ReplyPhase.UNKNOWN),
         ).retainingExecutionBoundary(previous)
         rows[id] = row
         rowHistorical[id] = source.historical
@@ -2478,6 +2473,10 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         frame: RemoteMessageFrame, placement: MessagePlacement, extracted: ExtractedMessageContent,
         previous: TimelineMessage?, clientId: ClientMessageId?,
     ): TimelineMessage {
+        val generation = rowGeneration(placement.id, placement.generation, previous)
+        if (previous != null && frame.retainsFinalBody(previous, placement.streaming)) {
+            return previous.copy(generationId = generation, historySequence = placement.source.archiveSequenceFor(previous))
+        }
         val rawParts = frame.rawParts(extracted.parts)
         val steps = extracted.timelineSteps
         val sanitized = ContextInjectionFilter.sanitizeParts(
@@ -2491,7 +2490,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             placement.id, frame.role, sanitized.parts, previous?.timestamp?.takeIf { it > 0L } ?: placement.timestamp,
             if (placement.streaming) "STREAMING" else "CONFIRMED", ConversationId(sessionId),
             clientMessageId = clientId,
-            generationId = rowGeneration(placement.id, placement.generation, previous),
+            generationId = generation,
             executionSteps = mergeDerivedExecutionSteps(sanitized.timelineSteps, previous?.executionSteps.orEmpty()),
             localPlaceholder = placement.id.isTimelinePlaceholder(),
             reasoning = sanitized.reasoning,
@@ -2502,7 +2501,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE,
             hasUnverifiedBody = frame.hasUnverifiedBody(rawParts),
             historySequence = placement.source.archiveSequenceFor(previous),
-            replyPhase = previous.mergedReplyPhase(frame.body, frame.envelope),
+            replyPhase = frame.replyPhase().mergeEvidence(previous?.replyPhase ?: ReplyPhase.UNKNOWN),
         ).retainingVerifiedBody(previous)
     }
 
