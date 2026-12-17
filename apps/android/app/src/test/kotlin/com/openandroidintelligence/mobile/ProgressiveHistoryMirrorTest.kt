@@ -34,6 +34,41 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 class ProgressiveHistoryMirrorTest {
+    @Test fun `重开后整条汇总归档不能重复决策前播报或把工具移到决策后`() = runBlocking {
+        val before = NativeExecutionStep("first", "started", "read", "file")
+        val after = NativeExecutionStep("second", "next", "read", "next")
+        val notice = row("before", 2).copy(
+            generationId = "turn", orderSequence = 2, replyPhase = ReplyPhase.PROGRESS, endsExecutionSegment = true,
+            parts = listOf(MessagePart.Text("Checking.")), executionSteps = listOf(before), localPlaceholder = true,
+            timelineSteps = listOf(ExecutionTimelineStep.ToolCallStep(before, 9)),
+        )
+        val answer = row("answer", 3).copy(
+            generationId = "turn", orderSequence = 3, parts = listOf(MessagePart.Text("Done.")), executionSteps = listOf(after),
+            timelineSteps = listOf(ExecutionTimelineStep.ToolCallStep(after)),
+        )
+        withMirror("decision") { mirror ->
+            mirror.commitNativeEvents(listOf(notice, answer).mapIndexed { i, message ->
+                VerifiedConversationEvent.TimelineUpsert(message.id, message.timestamp, i.toLong() + 1, message)
+            })
+        }
+        val archive = answer.copy(contentRevision = 30, historySequence = 6, parts = listOf(MessagePart.Text("Checking.Done.")),
+            executionSteps = listOf(before, after), timelineSteps = listOf(
+                ExecutionTimelineStep.ToolCallStep(before, 9), ExecutionTimelineStep.ToolCallStep(after, 9, 1),
+            ))
+        val host = HistoryHost(recent = { TimelinePage(listOf(archive), null, 30) })
+        repeat(2) { pass ->
+            withMirror("decision") { mirror ->
+                val repository = if (pass == 0) MirroredConversationRepository(host, mirror) else OfflineMirrorRepository(mirror)
+                val rows = repository.readRecentHistory(SESSION).messages
+                assertEquals(listOf(notice.id, answer.id), rows.map { it.id })
+                assertEquals(listOf(notice.parts, answer.parts), rows.map { it.parts })
+                assertEquals(listOf(true, false), rows.map { it.endsExecutionSegment })
+                assertEquals(listOf("first", "second"), rows.map { it.executionSteps.single().stepId })
+                assertEquals(0, rows.last().timelineSteps.single().bodyOffset)
+            }
+        }
+    }
+
     @Test fun recentAndOlderPagesSurviveReopenWithoutReadingTheGenericTimeline() = runBlocking {
         val host = HistoryHost()
         withMirror("reopen") { mirror ->
@@ -278,6 +313,57 @@ class ProgressiveHistoryMirrorTest {
             assertEquals("CONFIRMED", result.messages.last().state)
         }
     }
+
+    @Test fun `时钟偏移的实时消息在联网补页和离线重开后仍保留原窗口`() = runBlocking {
+        val recent = recentPage()
+        val live = row("live-reply", 0).copy(generationId = "active-turn", orderSequence = 5)
+        val older = earlierPage().copy(messages = earlierPage().messages + recent.messages.first())
+        withMirror("persistent-live-anchor") { mirror ->
+            val repository = MirroredConversationRepository(HistoryHost(older = { older }), mirror)
+            val event = VerifiedConversationEvent.TimelineUpsert("live", 15, 25, live, StreamPresentationOrigin.LIVE)
+            mirror.commitNativeEvents(listOf(event))
+            val initial = repository.readRecentHistory(SESSION)
+            assertTrue(initial.ids().contains(live.id))
+            assertNull(OfflineMirrorRepository(mirror).readRecentHistory(SESSION).nextCursor)
+            mirror.applyAndCommit(event)
+            val refreshed = repository.readRecentHistory(SESSION)
+            assertTrue(refreshed.ids().contains(live.id))
+            repository.readOlderHistory(SESSION, requireNotNull(refreshed.nextCursor))
+        }
+        withMirror("persistent-live-anchor") { mirror ->
+            val offline = OfflineMirrorRepository(mirror)
+            val window = offline.readRecentHistory(SESSION)
+            assertEquals(recent.ids() + live.id, window.ids())
+            val olderWindow = offline.readOlderHistory(SESSION, requireNotNull(window.nextCursor))
+            assertEquals(earlierPage().ids(), olderWindow.ids())
+        }
+    }
+
+    @Test fun `独立执行步骤跟随所属用户消息进入不同页面`() = runBlocking {
+        val recent = executionFor("recent-question", "current-turn")
+        val earlier = executionFor("older-question", "earlier-turn")
+        val olderPage = earlierPage().copy(executionEvents = listOf(earlier))
+        withMirror("execution-window") { mirror ->
+            val online = MirroredConversationRepository(HistoryHost(older = { olderPage }), mirror)
+            val page = online.readRecentHistory(SESSION)
+            mirror.commitNativeEvents(listOf(recent))
+            val older = online.readOlderHistory(SESSION, requireNotNull(page.nextCursor))
+            assertEquals(listOf(earlier.generationId), older.executionEvents.map { it.generationId })
+        }
+        withMirror("execution-window") { mirror ->
+            val offline = OfflineMirrorRepository(mirror)
+            val page = offline.readRecentHistory(SESSION)
+            assertEquals(listOf(recent.generationId), page.executionEvents.map { it.generationId })
+            val older = offline.readOlderHistory(SESSION, requireNotNull(page.nextCursor))
+            assertEquals(listOf(earlier.generationId), older.executionEvents.map { it.generationId })
+        }
+    }
+
+    private fun executionFor(userMessageId: String, generationId: String) = VerifiedConversationEvent.ExecutionStepsUpdated(
+        "event-$generationId", 0, ConversationId(SESSION), generationId, 1,
+        listOf(NativeExecutionStep("call-$generationId", "step-$generationId", "read", "file")),
+        userMessageId = userMessageId,
+    )
 
     @Test fun prefetchLocalRevisionsCannotOverrideForegroundBodyOrSendOriginal() = runBlocking {
         withMirror("prefetch-versions") { mirror ->

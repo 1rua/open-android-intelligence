@@ -68,19 +68,14 @@ fun AssistantExecutionTurnBody(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
     ) {
-        if (run.stepCount > 0) {
+        if (run.steps.isNotEmpty()) {
             ObserveRunStepTimings(run)
-            val lastShowsLiveIndicator = when (val last = run.steps.lastOrNull()) {
-                is ExecutionStep.Thought -> run.isStreaming && last.entryIsStreaming && !last.block.isComplete
-                is ExecutionStep.ToolCall -> last.hasVisibleCard && last.block.isRunningForDisplay(run.isStreaming && last.entryIsStreaming)
-                else -> false
-            }
             TurnProcessCollapseCard(
                 segmentKey = run.segmentKey,
                 toolCallCount = run.toolCallCount,
                 hasFailure = run.failedStepCount > 0 || run.interrupted,
                 streamingWithoutFinalAnswer = run.isStreaming && !run.hasFinalAnswer,
-                lastShowsLiveIndicator = lastShowsLiveIndicator,
+                lastShowsLiveIndicator = run.lastStepShowsLiveIndicator(),
             ) { allowChildEntrance ->
                 ExecutionStepsList(
                     run = run,
@@ -89,24 +84,20 @@ fun AssistantExecutionTurnBody(
                     processAttachmentsSlot = processAttachmentsSlot,
                 )
             }
-        } else {
-            ExecutionStepsList(
-                run = run,
-                presentations = presentations,
-                allowChildEntrance = true,
-                processAttachmentsSlot = processAttachmentsSlot,
-            )
-            if (run.isStreaming && !run.hasFinalAnswer && run.steps.isNotEmpty()) {
-                StreamingCursor(modifier = Modifier.padding(top = Dimensions.SpaceTiny))
-            }
         }
 
-        if (run.hasFinalAnswer && run.finalBlocks.isNotEmpty()) {
+        if (run.hasFinalAnswer && !run.answerShownSeparately && run.finalBlocks.isNotEmpty()) {
             // 最终回答是真正的回答，保持普通（非紧凑）Markdown 渲染；
             // 只有整轮仍在流式时才把光标交给正文。
             finalAnswerSlot(run.finalBlocks, run.finalEntryIsStreaming)
         }
     }
+}
+
+private fun AssistantExecutionRun.lastStepShowsLiveIndicator(): Boolean = when (val last = steps.lastOrNull()) {
+    is ExecutionStep.Thought -> isStreaming && last.entryIsStreaming && !last.block.isComplete
+    is ExecutionStep.ToolCall -> last.hasVisibleCard && last.block.isRunningForDisplay(isStreaming && last.entryIsStreaming)
+    else -> false
 }
 
 /**

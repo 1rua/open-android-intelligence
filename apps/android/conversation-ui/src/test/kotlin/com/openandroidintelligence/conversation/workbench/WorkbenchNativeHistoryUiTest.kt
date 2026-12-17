@@ -19,6 +19,7 @@ import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.LocalTimelineCorruptionException
 import com.openandroidintelligence.conversation.model.LocalTimelineReadException
 import com.openandroidintelligence.conversation.model.MessagePart
+import com.openandroidintelligence.conversation.model.ReplyPhase
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
@@ -77,6 +78,22 @@ class WorkbenchNativeHistoryUiTest {
         open(HISTORY)
 
         assertHistoryVisible()
+    }
+
+    @Test
+    fun `过程行与宿主消息编号撞名时工作台仍可展开过程卡`() {
+        val (prompt, answer) = historyPage().messages
+        val progress = answer.copy(id = "prepare", parts = listOf(MessagePart.Text("正在核对历史")),
+            generationId = "turn", replyPhase = ReplyPhase.PROGRESS)
+        val final = answer.copy(id = "turn-process-row:prepare", timestamp = 3L,
+            generationId = "turn", replyPhase = ReplyPhase.FINAL)
+        repository.replies[HISTORY] = Result.success(TimelinePage(listOf(prompt, progress, final), null))
+        showWorkbench()
+        open(HISTORY)
+
+        compose.onNodeWithTag(processRevealKey("prepare")).performClick()
+        compose.onNodeWithText("正在核对历史").assertIsDisplayed()
+        compose.onNodeWithText(ANSWER).assertIsDisplayed()
     }
 
     @Test

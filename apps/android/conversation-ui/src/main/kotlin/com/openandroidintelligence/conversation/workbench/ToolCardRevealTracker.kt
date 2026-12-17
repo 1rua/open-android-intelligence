@@ -116,13 +116,13 @@ class ToolCardRevealTracker(
             when (item) {
                 is TimelineDisplayItem.Question -> Unit
                 is TimelineDisplayItem.Execution -> addExecutionRevealKeys(item.run)
-                is TimelineDisplayItem.Single -> addSingleRevealKeys(item.entry)
+                is TimelineDisplayItem.Single -> if (!item.finalOnly) addSingleRevealKeys(item.entry)
             }
         }
     }
 
     private fun MutableList<ObservedReveal>.addExecutionRevealKeys(run: AssistantExecutionRun) {
-        if (run.stepCount > 0) {
+        if (run.steps.isNotEmpty()) {
             add(ObservedReveal(processRevealKey(run.segmentKey), run.processOrigin))
         }
         run.steps.forEach { step ->

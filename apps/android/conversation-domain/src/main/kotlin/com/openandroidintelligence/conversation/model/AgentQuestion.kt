@@ -64,6 +64,8 @@ data class AgentQuestionCard(
     val retryableError: Boolean = false,
     val deadlineAtMillis: Long? = null,
     val replyUnsupported: Boolean = false,
+    /** 实时提问到达时已呈现的末行，供同秒及跨时钟调用分段。 */
+    val anchorMessageId: String? = null,
 ) {
     val canEditAnswers: Boolean get() = canSubmit &&
         (state == AgentQuestionState.PENDING || state == AgentQuestionState.QUEUED && nextTurn)

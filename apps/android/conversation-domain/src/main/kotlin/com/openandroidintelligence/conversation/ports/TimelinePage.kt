@@ -19,4 +19,6 @@ data class TimelinePage(
     val recentTurnStartId: String? = null,
     /** 同页可用来补足首屏的轮次起点，按时间正序排列。 */
     val earlierTurnStartIds: List<String> = emptyList(),
+    /** 独立于消息版本推进的可见工具事实。 */
+    val executionEvents: List<VerifiedConversationEvent.ExecutionStepsUpdated> = emptyList(),
 )

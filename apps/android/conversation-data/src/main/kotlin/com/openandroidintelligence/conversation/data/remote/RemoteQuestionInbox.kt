@@ -52,12 +52,14 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
 
     /** 返回值表示是否采纳了 Host 发来的待答邀请。 */
     @Synchronized
-    fun accept(conversationId: String, update: RemoteQuestionUpdate, turnId: String?): Boolean {
+    fun accept(
+        conversationId: String, update: RemoteQuestionUpdate, turnId: String?, newCardAnchor: () -> String? = { null },
+    ): Boolean {
         if (closed) return false
         val session = sessions.getOrPut(conversationId, ::Session)
         val previous = session.entries[update.key]
         val accepted = when (update) {
-            is RemoteQuestionUpdate.Present -> session.acceptOffer(conversationId, update, previous, turnId)
+            is RemoteQuestionUpdate.Present -> session.acceptOffer(conversationId, update, previous, turnId, newCardAnchor)
             is RemoteQuestionUpdate.Ended -> previous?.acceptEnd(update) == true
         }
         if (accepted) session.publish()
@@ -66,11 +68,15 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
 
     private fun Session.acceptOffer(
         conversationId: String, update: RemoteQuestionUpdate.Present, previous: Entry?, turnId: String?,
+        newCardAnchor: () -> String?,
     ): Boolean {
         if (update.key in removedKeys) return false
         if (previous != null && !previous.streamClosed) return previous.refreshOffer(update, turnId)
+        val anchor = if (previous == null) newCardAnchor() else previous.card.anchorMessageId
+        val card = AgentQuestionCard(AgentQuestionId(UUID.randomUUID().toString()), conversationId, update.form, clock(),
+            anchorMessageId = anchor).withOffer(update)
         entries[update.key] = Entry(
-            AgentQuestionCard(AgentQuestionId(UUID.randomUUID().toString()), conversationId, update.form, clock()).withOffer(update),
+            card,
             update,
             previous?.turnId ?: turnId,
         )

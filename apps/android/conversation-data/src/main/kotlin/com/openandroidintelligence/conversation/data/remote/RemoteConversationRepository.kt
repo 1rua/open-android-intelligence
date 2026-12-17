@@ -477,16 +477,11 @@ class RemoteConversationRepository(
         return true
     }
 
-    private fun acceptFollowQuestion(id: String, update: RemoteQuestionUpdate): Boolean {
+    private suspend fun acceptFollowQuestion(id: String, update: RemoteQuestionUpdate): Boolean {
         val target = projection(id)
-        return synchronized(target) {
-            val turn = target.questionTurn()
-            val offered = questions.accept(id, update, turn)
-            // 接管时问卷可能是当前轮次的第一帧，后续终态再确认轮次身份。
-            if (!offered || turn != null || carrier.backend != "cursor") return@synchronized false
-            questions.bindTurn(id, target.markAcpQuestionRequested())
-            true
-        }
+        val result = synchronized(target) { target.projectFollowQuestion(id, update, questions, clock, carrier.backend == "cursor") }
+        result.events.forEach { publish(id, it) }
+        return result.started
     }
 
     private fun acceptSessionNotice(id: String, args: List<JsonValue>) {
@@ -504,11 +499,12 @@ class RemoteConversationRepository(
         val approvalEvents = if (SessionCapability.APPROVAL in carrier.capabilities) {
             approvals.accept(id, sessionId, frame)
         } else emptyList()
-        val (decoded, ended) = projectFollowFrame(id, target, frame.value, approvalEvents)
+        val (decoded, ended) = synchronized(target) {
+            target.projectFollowFrame(id, frame.value, approvalEvents, questions.takeIf { carrier.supportsAgentQuestions })
+        }
         if (ended != null) recordTurnEnd(id, target, ended)
         updatePendingGeneration(id, target)
         decoded.forEach { publish(id, it) }
-        approvalEvents.forEach { publish(id, it) }
         settleFollowTurnEnd(id, target, ended)
         activeConversationChanged()
     }
@@ -525,16 +521,6 @@ class RemoteConversationRepository(
         if (publishedTurnTerminals.add(id to terminal.generationId)) {
             eventSubscribers.observeOnEvent { onEvent(workspace.endpoint.key, event) }
         }
-    }
-
-    private fun projectFollowFrame(
-        id: String, target: RemoteTimelineProjection, frame: JsonValue, approvals: List<VerifiedConversationEvent>,
-    ): Pair<List<VerifiedConversationEvent>, RemoteFollowTurnEnd?> = synchronized(target) {
-        val result = target.applyFollowFrame(frame, approvals)
-        if (carrier.supportsAgentQuestions && result.second == null && target.generationState == GenerationState.RUNNING) {
-            target.questionTurn()?.let { questions.bindTurn(id, it) }
-        }
-        result
     }
 
     // 预加载只接收会话级待办，旧轮的正文和工具仍由历史读取处理。
@@ -616,7 +602,7 @@ class RemoteConversationRepository(
                 if (preparing && !isCurrentTurn(conversationId, turn)) return@runPrompt
                 carrier.prepareSubmission(nativeSessionId)
                 val result = carrier.dispatchSubmission(nativeSessionId, turn, content, models[conversationId], preparing) {
-                    beginPromptDispatch(conversationId, turn, recovery)
+                    beginPromptDispatch(conversationId, turn, recovery, content)
                 }
                 settlePromptResult(conversationId, turn, result)
             }
@@ -688,8 +674,8 @@ class RemoteConversationRepository(
     private fun identifyPrompt(id: String, target: RemoteTimelineProjection, turn: PendingTurn, receipt: RemotePromptReceipt) = synchronized(target) {
         val (events, terminal) = target.acceptPromptGeneration(turn.requestGeneration, turn.generation)
         if (carrier.supportsAgentQuestions) questions.settleTurn(id, target, terminal, turn.requestGeneration)
-        val userItem = if (carrier.backend == "codex") receipt.codexUserItem else null
-        events + (userItem?.let { target.bindUserRequest(it, turn.message.clientMessageId) } ?: emptyList())
+        if (!receipt.accepted) target.userEchoes.discard(turn.requestGeneration)
+        events + target.acceptUserEcho(turn, receipt.codexUserItem)
     }
 
     private suspend fun publishPromptResult(id: String, target: RemoteTimelineProjection, turn: PendingTurn, receipt: RemotePromptReceipt) {
@@ -713,7 +699,7 @@ class RemoteConversationRepository(
                 turn.queuedHead?.release()
                 return@withSessionLock true
             }
-            consumeQueueHead(turn)
+            turn.consumeQueueHead(batchMembers)
             val failure = cause.promptFailure()
             if (failure.rejected) publishPromptRejection(id, target, turn, failure)
             else {
@@ -729,7 +715,10 @@ class RemoteConversationRepository(
 
     private suspend fun publishPromptRejection(id: String, target: RemoteTimelineProjection, turn: PendingTurn, failure: RemotePromptFailure) {
         val generationId = synchronized(target) { target.resolveGeneration(turn.generation) }
-        val events = synchronized(target) { target.finishSubmission(generationId, GenerationState.FAILED, failure.detail, clock()) }
+        val events = synchronized(target) {
+            target.userEchoes.discard(turn.requestGeneration)
+            target.finishSubmission(generationId, GenerationState.FAILED, failure.detail, clock())
+        }
         // 未受理的消息只发布投递失败；普通消息状态会被镜像当成受理凭据。
         settlePending(id, target, unacceptedTurn = turn)
         turn.deliveryFailures(id, failure, generationId, clock()).forEach { publish(id, it) }
@@ -740,20 +729,17 @@ class RemoteConversationRepository(
         synchronized(turns) { turns[turn.message.clientMessageId.value] === turn }
     } == true
 
-    private suspend fun beginPromptDispatch(id: String, turn: PendingTurn, recovery: RemoteRecoveryDispatch?) = withSessionLock(id) {
+    private suspend fun beginPromptDispatch(
+        id: String, turn: PendingTurn, recovery: RemoteRecoveryDispatch?, content: List<JsonValue>,
+    ) = withSessionLock(id) {
         current()
         if (!isCurrentTurn(id, turn)) throw CancellationException("REMOTE_SUBMISSION_CANCELLED")
         val target = projection(id)
         turn.queuedHead?.requireIdle(!synchronized(target) { turn.ownsQueuedDispatch(target) })
         recovery?.begin(carrier.channel.guardsTransportSend) { isCurrent() && isCurrentTurn(id, turn) }
-        consumeQueueHead(turn)
+        turn.consumeQueueHead(batchMembers)
+        synchronized(target) { target.userEchoes.dispatch(turn, content) }
         turn.awaitingDispatch = false
-    }
-
-    private fun consumeQueueHead(turn: PendingTurn) {
-        val head = turn.queuedHead ?: return
-        if (turn.awaitingDispatch) batchMembers.remove(turn.message.clientMessageId.value, turn.members)
-        head.consume()
     }
 
     private suspend fun settlePending(id: String, target: RemoteTimelineProjection, unacceptedTurn: PendingTurn? = null): Int {
@@ -850,7 +836,7 @@ class RemoteConversationRepository(
                 turns.values.firstOrNull { it.awaitingDispatch && it.generation == active }
             } ?: return@withSessionLock false
             preparing.cancelledBeforeDispatch = true
-            consumeQueueHead(preparing)
+            preparing.consumeQueueHead(batchMembers)
             preparing.identityReady.complete(IdentityResolution.TURN_ENDED)
             synchronized(target) { target.finishSubmission(active, GenerationState.CANCELLED, null, clock()) }
                 .forEach { publish(id, it) }

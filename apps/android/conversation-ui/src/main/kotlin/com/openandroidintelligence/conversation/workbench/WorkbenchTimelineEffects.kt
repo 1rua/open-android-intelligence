@@ -100,11 +100,12 @@ internal fun rememberWorkbenchTimelineHandles(
         readingPositions.getOrPut(state.activeThreadId) { TimelineReadingPosition() }
     }
     val entries = (state.displayedTimeline as? Loadable.Ready)?.value.orEmpty()
-    val displayItems = rememberTimelineDisplayItems(
+    val groupedItems = rememberTimelineDisplayItems(
         entries, state.activeThreadId, state.generation, state.generationId,
         turnFileChangesByGeneration = state.turnFileChangesByGeneration,
         agentQuestions = state.agentQuestions,
     )
+    val displayItems = rememberTimelineRows(groupedItems, state.activeThreadId)
     val presentations = rememberStreamingPresentations(
         entries, controller to state.activeThreadId, enabled = !settingsOpen, generation = state.generation,
     )

@@ -243,12 +243,18 @@ class RemoteAgentQuestionRepositoryTest {
             val provisionalTurn = requireNotNull(acceptance.generationId)
             runCurrent()
             channel.cursorUpdate("agent_message_chunk", "content" to obj("type" to "text", "text" to "正在整理选项"))
-            channel.cursorQuestion("本机发起的题")
             runCurrent()
-            assertEquals(AgentQuestionState.PENDING, repository.cards().value.single().state)
             val streamed = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
                 .single { it.message.sender == "assistant" }.message
             assertEquals("STREAMING", streamed.state)
+            channel.cursorQuestion("本机发起的题")
+            runCurrent()
+            assertEquals(AgentQuestionState.PENDING, repository.cards().value.single().state)
+            val assistantRows = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
+                .map { it.message }.filter { it.sender == "assistant" }
+            assertEquals(setOf(streamed.id), assistantRows.map { it.id }.toSet())
+            assertTrue(assistantRows.last().endsExecutionSegment)
+            assertEquals("STREAMING", assistantRows.last().state)
 
             val acceptedFrame = obj("accepted" to true, "stopReason" to "in_progress", "turnId" to hostTurn)
             if (!terminalBeforeReceipt) {

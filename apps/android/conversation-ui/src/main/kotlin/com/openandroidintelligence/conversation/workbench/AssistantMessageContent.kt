@@ -24,25 +24,27 @@ fun AssistantMessageContent(
     entry: TimelineEntry,
     modifier: Modifier = Modifier,
     presentations: StreamingPresentationRegistry? = null,
+    displayKey: String = entry.key,
+    finalOnly: Boolean = false,
     bubbleWrapper: (@Composable (@Composable ColumnScope.() -> Unit) -> Unit)? = null,
 ) {
     val renderInBubble: @Composable (@Composable ColumnScope.() -> Unit) -> Unit = { body ->
         if (bubbleWrapper != null) bubbleWrapper(body) else Column(modifier = modifier, content = body)
     }
-    if (entry.text.isBlank() && !entry.hasExecutionSteps && !entry.hasReasoningSteps) {
-        if (entry.isStreaming && (presentations == null || presentations.frameFor(entry)?.active == true)) {
-            renderInBubble { StreamingCursor(modifier = Modifier.padding(vertical = Dimensions.SpaceTiny)) }
-        }
-        return
+    val orderedBlocks = remember(entry, finalOnly) {
+        if (!finalOnly && entry.hasPotentialExecutionBlocks()) entry.orderedAssistantBlocks() else emptyList()
     }
-    if (!entry.hasPotentialExecutionBlocks()) {
-        renderPlainStreamingReply(entry, presentations, renderInBubble)
-        return
-    }
-    val orderedBlocks = remember(entry) { entry.orderedAssistantBlocks() }
     val lastExecutionIndex = orderedBlocks.indexOfLast { isExecutionBlock(it.block) }
     if (lastExecutionIndex < 0) {
-        renderPlainStreamingReply(entry, presentations, renderInBubble)
+        if (entry.text.isNotBlank()) {
+            renderPlainStreamingReply(entry, presentations, displayKey, finalOnly, renderInBubble)
+            return
+        }
+        if (!entry.hasReasoningSteps && entry.isStreaming &&
+            (presentations == null || presentations.frameFor(entry)?.active == true)
+        ) {
+            renderInBubble { StreamingCursor(modifier = Modifier.padding(vertical = Dimensions.SpaceTiny)) }
+        }
         return
     }
     AssistantExecutionBlocksContent(
@@ -59,12 +61,14 @@ fun AssistantMessageContent(
 private fun renderPlainStreamingReply(
     entry: TimelineEntry,
     presentations: StreamingPresentationRegistry?,
+    displayKey: String,
+    finalOnly: Boolean,
     renderInBubble: @Composable (@Composable ColumnScope.() -> Unit) -> Unit,
 ) {
     if (!rememberMathDiskSizesReady(entry.isStreaming, entry.text)) return
     renderInBubble {
-        StreamingReplyBody(entry, presentations) { shownBlocks, presenting ->
-            MarkdownDocumentView(blocks = shownBlocks, isStreaming = presenting)
+        StreamingReplyBody(entry, presentations, finalOnly = finalOnly, displayKey = displayKey) { shownBlocks, presenting ->
+            MarkdownDocumentView(blocks = shownBlocks.filterNot { it is TimelineBlock.ThoughtBlock }, isStreaming = presenting)
         }
     }
 }

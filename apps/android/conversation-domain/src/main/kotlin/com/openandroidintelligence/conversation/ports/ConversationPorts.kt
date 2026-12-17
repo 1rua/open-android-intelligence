@@ -1,7 +1,6 @@
 package com.openandroidintelligence.conversation.ports
 
 import com.openandroidintelligence.conversation.model.*
-import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import java.io.InputStream
 import java.io.FilterInputStream
 import java.io.IOException
@@ -25,121 +24,6 @@ data class ConversationPage(val conversations: List<ConversationSummary>, val ne
     val authoritative: Boolean = true)
 data class ConversationSummary(val id: ConversationId, val title: String, val updatedAt: Long, val archived: Boolean = false)
 data class Conversation(val id: ConversationId, val title: String, val createdAt: Long)
-/** 正文来源由 Android 的构造入口或加密镜像确定，与消息身份和修订号独立。 */
-enum class MessageBodyOrigin {
-    LOCAL_SUBMISSION,
-    REMOTE_VISIBLE,
-    UNVERIFIED,
-    /** 仅供仍使用旧过滤规则的非 Remote 构造入口。旧缓存缺字段时读取为 UNVERIFIED。 */
-    LEGACY_COMPAT,
-}
-
-data class TimelineMessage(
-    val id: String,
-    val sender: String,
-    val parts: List<MessagePart>,
-    val timestamp: Long,
-    val state: String = "CONFIRMED",
-    /** The conversation carried by an SSE event, when the Gateway provides it. */
-    val conversationId: ConversationId? = null,
-    val errorCode: String? = null,
-    val batchId:String?=null,
-    val clientMessageId: ClientMessageId? = null,
-    val localSubmissionFailure: String? = null,
-    /** 宿主明确发布的单条正文版本；缺少时沿用既有兼容路径。 */
-    val contentRevision: Long? = null,
-    /** Gateway generation identity, when supplied by a live event. */
-    val generationId: String? = null,
-    val executionSteps: List<NativeExecutionStep> = emptyList(),
-    /** 仅端侧临时流式行设为 true；不能从真实 ID 的字符串形式猜测。 */
-    val localPlaceholder: Boolean = false,
-    val reasoning: List<MessageReasoning> = emptyList(),
-    val isMeta: Boolean = false,
-    /** 协议层声明的消息可见性标识（如 hidden/internal/visible）。 */
-    val visibility: String? = null,
-    /** 协议层声明的消息类型标识（如 system/context/control/chat）。 */
-    val messageType: String? = null,
-    /** 保留未经上下文净化前的原始分段，供持久化只读镜像在投影层按最新规则重新计算。 */
-    val rawParts: List<MessagePart>? = null,
-    /** 统一有序异构执行步骤（思考与工具调用严格按到达顺序/内容块原始索引排列）。 */
-    val timelineSteps: List<ExecutionTimelineStep> = emptyList(),
-    /** 该消息首次出现在会话时间线中的单调顺序号（协议 seq 或实时到达序），结果更新不改写。 */
-    val orderSequence: Long? = null,
-    val bodyOrigin: MessageBodyOrigin = MessageBodyOrigin.LEGACY_COMPAT,
-    /** 当前帧缺少可信正文，附件、思考或工具可独立更新。 */
-    val hasUnverifiedBody: Boolean = false,
-    /** 继承正文时记录它实际通过校验的修订。 */
-    val verifiedBodyRevision: Long? = null,
-    val failure: ConversationFailure? = null,
-) {
-    val bodyVisibilityRevision: Long get() = when {
-        bodyOrigin == MessageBodyOrigin.UNVERIFIED -> 0L
-        hasUnverifiedBody -> verifiedBodyRevision ?: 0L
-        else -> contentRevision ?: 0L
-    }
-
-    /** 明确删除的消息身份不能因缺少正文而被本地发送副本补回。 */
-    val isDeleted: Boolean get() = state.equals("DELETED", ignoreCase = true) || state.equals("TOMBSTONED", ignoreCase = true)
-
-    /** 是否包含原生或统一时间线中的工具调用步骤。 */
-    val hasExecutionSteps: Boolean
-        get() = executionSteps.isNotEmpty() || timelineSteps.any { it is ExecutionTimelineStep.ToolCallStep }
-
-    /** 是否包含思考块或统一时间线中的思考步骤。 */
-    val hasReasoningSteps: Boolean
-        get() = reasoning.isNotEmpty() || timelineSteps.any { it is ExecutionTimelineStep.ThinkingStep }
-
-    /** 在同一助手消息内沿用已验证的正文和思考，并独立合并附件和工具事实。 */
-    fun retainingVerifiedBody(previous: TimelineMessage?): TimelineMessage {
-        if (!hasUnverifiedBody || previous == null || id != previous.id ||
-            conversationId == null || conversationId != previous.conversationId ||
-            !hasVerifiedAssistantProjection() || !previous.hasVerifiedAssistantProjection()
-        ) return this
-
-        val previousBodyLength = previous.parts.filterIsInstance<MessagePart.Text>().sumOf { it.value.length }
-        if (previousBodyLength == 0 && !previous.hasReasoningSteps) return this
-
-        val updatedAttachments = parts.filterIsInstance<MessagePart.Attachment>().associateBy { it.draftId }
-        val existingAttachmentIds = previous.parts.filterIsInstance<MessagePart.Attachment>().mapTo(hashSetOf()) { it.draftId }
-        val mergedParts = previous.parts.map { part ->
-            if (part is MessagePart.Attachment) updatedAttachments[part.draftId] ?: part else part
-        } + updatedAttachments.values.filterNot { it.draftId in existingAttachmentIds }
-
-        fun toolId(step: NativeExecutionStep) = ToolCallPairing.normalizeCallId(step.stepId) ?: step.stepId
-        val previousTools = previous.timelineSteps.filterIsInstance<ExecutionTimelineStep.ToolCallStep>()
-        val incomingTools = timelineSteps.filterIsInstance<ExecutionTimelineStep.ToolCallStep>()
-        val tools = linkedMapOf<String, NativeExecutionStep>()
-        (previous.executionSteps + previousTools.map { it.step } + executionSteps + incomingTools.map { it.step }).forEach { step ->
-            val key = toolId(step)
-            tools[key] = tools[key]?.applyNewerSnapshot(step) ?: step
-        }
-        val anchoredTools = previousTools.mapTo(hashSetOf()) { toolId(it.step) }
-        val previousOrder = previous.timelineSteps.maxOfOrNull { it.orderIndex } ?: -1
-        val addedThoughts = timelineSteps.filterIsInstance<ExecutionTimelineStep.ThinkingStep>()
-            .takeUnless { previous.hasReasoningSteps }.orEmpty()
-            .mapIndexed { index, thought ->
-                thought.copy(bodyOffset = thought.bodyOffset.coerceIn(0, previousBodyLength), orderIndex = previousOrder + index + 1)
-            }
-        val mergedSteps = previous.timelineSteps.map { step ->
-            if (step is ExecutionTimelineStep.ToolCallStep) step.copy(step = tools.getValue(toolId(step.step))) else step
-        } + addedThoughts + incomingTools.filterNot { toolId(it.step) in anchoredTools }.distinctBy { toolId(it.step) }
-            .mapIndexed { index, tool -> tool.copy(step = tools.getValue(toolId(tool.step)),
-                bodyOffset = previousBodyLength, orderIndex = previousOrder + addedThoughts.size + index + 1) }
-
-        return copy(
-            parts = mergedParts,
-            rawParts = null,
-            reasoning = if (previous.hasReasoningSteps) previous.reasoning else reasoning,
-            executionSteps = tools.values.toList(),
-            timelineSteps = mergedSteps,
-            verifiedBodyRevision = previous.bodyVisibilityRevision,
-        )
-    }
-
-    private fun hasVerifiedAssistantProjection(): Boolean = bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE && !isDeleted &&
-        ContextInjectionFilter.classifySender(sender) == ContextInjectionFilter.SenderRole.ASSISTANT &&
-        !ContextInjectionFilter.isNonConversationalMessage(sender, isMeta, visibility, messageType)
-}
 
 data class MessageBatch(
     val batchId: String,
@@ -513,13 +397,7 @@ sealed interface VerifiedConversationEvent {
         val conversationId: ConversationId? = null,
     ) : VerifiedConversationEvent
 
-    /**
-     * Readable fallback for an approval that cannot be drawn as a card.
-     *
-     * The command is preserved so the user can inspect exactly what is waiting
-     * and answer through the host's typed command path. This is a pending
-     * question, never an automatic denial.
-     */
+    /** 保留无法显示为审批卡的操作，供用户通过宿主入口处理。 */
     data class ApprovalTextFallback(
         override val eventId: String,
         override val occurredAt: Long,
@@ -529,6 +407,7 @@ sealed interface VerifiedConversationEvent {
         val reason: String = "",
         val commands: List<String> = emptyList(),
         val diagnosticCode: String? = null,
+        val anchorMessageId: String? = null,
     ) : VerifiedConversationEvent
 
     /** A phone-held queue item changed state without becoming a new Agent turn yet. */

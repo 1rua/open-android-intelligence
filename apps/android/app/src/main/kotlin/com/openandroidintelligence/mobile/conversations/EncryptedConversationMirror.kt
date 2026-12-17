@@ -34,6 +34,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         keyProvider ?: AndroidKeystoreOutboxKeyProvider("open_android_intelligence_mirror_v1_$scopeHash"),
         EncryptedDocuments(context,documentScope,legacyKey))
     private val turnFileChanges = MirrorTurnFileChanges(documents)
+    private val executionEvents = MirrorExecutionEvents(documents)
     private val historyWindows = MirrorHistoryWindows(documents, scopeHash)
     internal val progressiveHistory = MirrorProgressiveHistory(this, documents, historyWindows, turnFileChanges, ioDispatcher)
     private var lastThreads: List<ConversationSummary> = emptyList()
@@ -326,34 +327,12 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         if (loadSendAtoms(conversationId).any { it.clientMessageId == message.clientMessageId && it.isDeleted })
             message.copy(text="",attachmentIds=emptyList(),command=null) else message
 
-    private fun sendAtom(a: LocalSendAtom): Map<String,Any?> = mapOf("conversationId" to a.conversationId.value,
-        "clientMessageId" to a.clientMessageId.value,"parts" to parts(a.parts),"timestamp" to a.timestamp,"messageId" to a.messageId,
-        "batchId" to a.batchId,"submissionState" to a.submissionState.name,"status" to a.status?.wireValue,
-        "statusRevision" to a.statusRevision,"errorCode" to a.errorCode?.wireValue,"submissionErrorCode" to a.submissionErrorCode,
-        "contentRevision" to a.contentRevision,"tombstoneRevision" to a.tombstoneRevision,"snapshotDeleted" to a.snapshotDeleted,
-        "delivery" to a.delivery.wireValue,"bodyOrigin" to a.bodyOrigin.name,"failure" to a.failure?.let(::encodeFailure))
-
-    private fun decodeSendAtom(o: JsonValue.JObject) = LocalSendAtom(ConversationId(str(o,"conversationId")),
-        ClientMessageId(str(o,"clientMessageId")),decodeParts(o),JsonFields.long(o,"timestamp") ?: 0L,
-        JsonFields.string(o,"messageId"),JsonFields.string(o,"batchId"),LocalSubmissionState.valueOf(str(o,"submissionState")),
-        decodeStatus(JsonFields.string(o,"status")),JsonFields.long(o,"statusRevision") ?: -1L,
-        decodeAgentError(JsonFields.string(o,"errorCode")),JsonFields.string(o,"submissionErrorCode"),
-        JsonFields.long(o,"contentRevision") ?: -1L,JsonFields.long(o,"tombstoneRevision"),JsonFields.bool(o,"snapshotDeleted") == true,
-        JsonFields.string(o,"delivery")?.let { wire ->
-            MessageDeliveryMode.entries.firstOrNull { it.wireValue == wire } ?: error("MIRROR_CORRUPTED")
-        } ?: MessageDeliveryMode.NORMAL,bodyOrigin=bodyOrigin(o),failure=decodeFailure(o))
-
-    private fun decodeStatus(value: String?) = value?.let { text -> AgentMessageStatus.entries.firstOrNull { it.wireValue == text }
-        ?: error("MIRROR_CORRUPTED") }
-    private fun decodeAgentError(value: String?) = value?.let { text -> AgentMessageErrorCode.entries.firstOrNull { it.wireValue == text }
-        ?: error("MIRROR_CORRUPTED") }
-
     @Synchronized override fun loadSendAtoms(conversationId: String): List<LocalSendAtom> =
         if (isConversationDeleted(conversationId)) emptyList() else read("send-atoms:$conversationId")?.let { doc ->
             check(JsonFields.int(doc,"version") == 1) { "MIRROR_VERSION_UNSUPPORTED" }
             JsonFields.objects(doc,"atoms").map(::decodeSendAtom).also { atoms ->
                 check(atoms.all { it.conversationId.value == conversationId } && atoms.map { it.clientMessageId }.distinct().size == atoms.size) { "MIRROR_CORRUPTED" }
-            }.map { withDeletionBarrier(conversationId,it) }
+            }.map { withDeletionBarrier(conversationId,it) }.withGenerationFacts(conversationId) { read("generation-facts")?.let(::messageGenerations).orEmpty() }
         }.orEmpty()
 
     /** 磁盘上先到的事件修订优先，较晚的 HTTP 回执不能倒退 Agent 状态或撤销删除。 */
@@ -362,61 +341,15 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         require(atoms.all { it.conversationId.value == conversationId }) { "MESSAGE_CONVERSATION_CONFLICT" }
         require(atoms.map { it.clientMessageId }.distinct().size == atoms.size) { "MESSAGE_ID_CONFLICT" }
         val merged=loadSendAtoms(conversationId).associateByTo(linkedMapOf()) { it.clientMessageId }
-        atoms.forEach { incoming -> merged[incoming.clientMessageId]=merged[incoming.clientMessageId]?.let { mergeAtom(it,incoming) } ?: incoming }
+        val baseline by lazy { documents.submissionBoundary(conversationId, historyWindows.read(conversationId)) }
+        atoms.forEach { incoming ->
+            merged[incoming.clientMessageId] = merged[incoming.clientMessageId]?.let { mergeMirrorSendAtom(it, incoming) }
+                ?: incoming.copy(sentAfterSequence = incoming.sentAfterSequence ?: baseline)
+        }
         merged.replaceAll { _,atom -> withDeletionBarrier(conversationId,atom) }
         val serverIds=merged.values.mapNotNull { it.messageId }
         check(serverIds.all { it.isNotBlank() } && serverIds.distinct().size == serverIds.size) { "MESSAGE_ID_CONFLICT" }
-        documents.write("send-atoms:$conversationId",encode(mapOf("version" to 1,"atoms" to merged.values.map(::sendAtom))))
-    }
-
-    private fun mergeAtom(existing: LocalSendAtom,incoming: LocalSendAtom): LocalSendAtom {
-        val steering = existing.delivery == MessageDeliveryMode.STEER && incoming.delivery == MessageDeliveryMode.STEER
-        fun provisional(atom: LocalSendAtom) = atom.messageId == atom.clientMessageId.value ||
-            (steering && LocalSendAtom.isLegacySyntheticSteerId(atom.messageId,atom.clientMessageId))
-        val existingProvisional=provisional(existing)
-        val incomingProvisional=provisional(incoming)
-        check(existing.messageId == null || incoming.messageId == null || existing.messageId == incoming.messageId ||
-            existingProvisional || incomingProvisional) { "MESSAGE_ID_CONFLICT" }
-        // 明确客户端占位可以升级；迟到的占位回写不能把已取得的原生身份降回去。
-        val messageId=if (existing.messageId != null && !existingProvisional && incomingProvisional) existing.messageId
-            else incoming.messageId ?: existing.messageId
-        val content=when {
-            incoming.bodyOrigin == MessageBodyOrigin.UNVERIFIED -> existing
-            existing.bodyOrigin == MessageBodyOrigin.UNVERIFIED -> incoming
-            existing.contentRevision >= 0L && existing.contentRevision >= incoming.contentRevision -> existing
-            else -> incoming
-        }
-        val status=if (existing.status != null && existing.statusRevision >= incoming.statusRevision) existing else incoming
-        val contentRevision=if (existing.bodyOrigin == MessageBodyOrigin.UNVERIFIED && content == incoming) incoming.contentRevision
-            else maxOf(existing.contentRevision,incoming.contentRevision)
-        val tombstone=listOfNotNull(existing.tombstoneRevision,incoming.tombstoneRevision).maxOrNull()?.takeIf { it >= contentRevision }
-        val snapshotDeleted=existing.snapshotDeleted || incoming.snapshotDeleted
-        val submission=if (existing.submissionState == LocalSubmissionState.ACCEPTED) LocalSubmissionState.ACCEPTED else incoming.submissionState
-        val failure = when {
-            snapshotDeleted || tombstone != null -> null
-            status.status == AgentMessageStatus.FAILED -> {
-                if (existing.statusRevision == incoming.statusRevision && incoming.status == AgentMessageStatus.FAILED) {
-                    preserveFailure(incoming.failure, status.failure)
-                } else status.failure
-            }
-            submission == LocalSubmissionState.FAILED -> incoming.failure
-            else -> null
-        }
-        return incoming.copy(
-            messageId=messageId,batchId=incoming.batchId ?: existing.batchId,
-            timestamp=existing.timestamp.takeIf { it > 0L } ?: incoming.timestamp,
-            parts=if (snapshotDeleted || tombstone != null) emptyList() else if (content.contentRevision >= 0L || content.bodyOrigin != existing.bodyOrigin) content.parts else content.parts.ifEmpty { existing.parts },
-            bodyOrigin=content.bodyOrigin,
-            contentRevision=contentRevision,tombstoneRevision=tombstone,snapshotDeleted=snapshotDeleted,status=status.status,statusRevision=status.statusRevision,
-            errorCode=status.errorCode,submissionState=submission,failure=failure,
-            // 仅保留本次明确提交的“prompt 未发送、附件结果未知”事实；空值必须消费旧许可。
-            submissionErrorCode=when {
-                submission == LocalSubmissionState.FAILED -> incoming.submissionErrorCode
-                submission == LocalSubmissionState.OUTCOME_UNKNOWN &&
-                    incoming.submissionErrorCode?.startsWith("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:") == true -> incoming.submissionErrorCode
-                else -> null
-            },
-        )
+        documents.write("send-atoms:$conversationId",encode(mapOf("version" to 1,"atoms" to merged.values.map(::encodeSendAtom))))
     }
 
     private fun legacySent(conversationId: String): List<TimelineMessage> =
@@ -496,7 +429,6 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         }
     }
 
-    private data class ContentRevision(val revision: Long,val tombstoned: Boolean,val deletedAttachmentIds: List<String> = emptyList(),val snapshotDeleted: Boolean = false)
     private fun contentRevision(id: String,messageId: String): ContentRevision = read("event-revision:$id:$messageId")?.let {
         ContentRevision(JsonFields.long(it,"revision") ?: -1L,JsonFields.bool(it,"tombstoned") == true,JsonFields.strings(it,"deletedAttachmentIds"),JsonFields.bool(it,"snapshotDeleted") == true)
     } ?: ContentRevision(-1L,false)
@@ -838,20 +770,6 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         return row.copy(failure = preserveFailure(row.failure, previous.failure))
     }
 
-    /** 同一个错误的后续回执可补齐字段，缺省字段不覆盖已接收的详情。 */
-    private fun preserveFailure(incoming: ConversationFailure?, previous: ConversationFailure?): ConversationFailure? {
-        if (incoming == null) return previous
-        if (incoming == ConversationFailure(ConversationFailureOrigin.UNKNOWN)) return previous ?: incoming
-        if (previous == null || previous.origin != incoming.origin ||
-            (incoming.code != null && previous.code != null && incoming.code != previous.code)
-        ) return incoming
-        return incoming.copy(
-            code = incoming.code ?: previous.code, message = incoming.message ?: previous.message,
-            reason = incoming.reason ?: previous.reason, details = incoming.details ?: previous.details,
-            rawText = incoming.rawText ?: previous.rawText,
-        )
-    }
-
     /** 快照没有单条删除修订，按身份持久保存删除事实，不能借用分页摘要排序。 */
     private fun rememberSnapshotDeletions(conversationId: String,page: TimelinePage) {
         val deletedRows=page.messages.filter { it.isDeleted }.associateBy { it.id }
@@ -898,7 +816,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         val canonical=reconcileSnapshotContent(conversationId,page)
         rememberSnapshotDeletions(conversationId,canonical)
         projectTimelineRows(conversationId, canonical, legacySent(conversationId), loadSendAtoms(conversationId),
-            readTurnFileChanges(conversationId))
+            readTurnFileChanges(conversationId)).withExecutionEvents(conversationId, recent = null)
     }
 
     private fun projectTimelineRows(
@@ -924,60 +842,93 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     }
 
     /** 只比较明确单条正文版本。Remote 回声和缺少正文的快照不能删除本机附件。 */
-    private fun reconcileSnapshotContent(id: String,page: TimelinePage): TimelinePage {
+    private fun reconcileSnapshotContent(id: String, page: TimelinePage): TimelinePage {
         val atoms by lazy { loadSendAtoms(id).associateByTo(linkedMapOf()) { it.clientMessageId } }
-        var atomsChanged = false
-        val messages = page.messages.mapNotNull { incoming ->
-            if (incoming.isDeleted) return@mapNotNull incoming
-            check(incoming.conversationId?.value?.let { it == id } != false) { "MESSAGE_CONVERSATION_CONFLICT" }
-            val previous = documents.readTimelineRow(id, incoming.id)
-            if (isLateFailedStreaming(id,incoming)) return@mapNotNull previous?.takeIf { it.generationId == incoming.generationId }
-            if (incompleteBodyIsRetracted(id,incoming,previous,page.projectionRetractions[incoming.id])) return@mapNotNull previous
-            val row = retainTimelineFailure(incoming.retainingVerifiedBody(previous),previous)
-            val content = contentRevision(id,row.id)
-            if (content.snapshotDeleted) return@mapNotNull row
-            if (content.tombstoned && row.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE) return@mapNotNull previous ?: row
-            if (row.bodyOrigin == MessageBodyOrigin.UNVERIFIED) return@mapNotNull previous ?: row
-            val atom = if (!isUserSender(row.sender)) null else atoms.values.singleOrNull { candidate ->
-                candidate.matchesTimelineIdentity(row) && (candidate.messageId == row.id ||
-                    page.messages.count(candidate::matchesTimelineIdentity) == 1)
+        val changed = linkedMapOf<ClientMessageId, LocalSendAtom>()
+        val messages = page.messages.claimUserEchoes(atoms.values.toList()).mapNotNull { incoming ->
+            val find = { row: TimelineMessage ->
+                if (isUserSender(row.sender)) matchingSnapshotAtom(row, page, atoms.values) else null
             }
-            val revision = row.contentRevision
-            if (revision == null && previous != null && previous.bodyOrigin != MessageBodyOrigin.UNVERIFIED &&
-                (previous.contentRevision ?: -1L) >= 0L && previous.state != "STREAMING") return@mapNotNull previous
-            val verifiesOldBody = previous?.bodyOrigin == MessageBodyOrigin.UNVERIFIED &&
-                row.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE && !content.tombstoned
-            if (revision != null && !verifiesOldBody && (revision < content.revision ||
-                    (revision == content.revision && content.tombstoned))) {
-                return@mapNotNull previous ?: atom?.let { row.copy(parts = it.parts, rawParts = null,
-                    bodyOrigin = it.bodyOrigin, contentRevision = it.contentRevision) } ?: row
+            reconcileSnapshotRow(id, page, incoming, find) { atom ->
+                atoms[atom.clientMessageId] = atom
+                changed[atom.clientMessageId] = atom
             }
-            if (isProjectionRetracted(id,row)) return@mapNotNull previous ?: row
-            val identityOnly = atom?.bodyOrigin == MessageBodyOrigin.LOCAL_SUBMISSION && row.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE
-            val projected = ContextInjectionFilter.projectMessage(row)
-            if (projected == null) {
-                if (revision != null) retractProjection(id,mapOf(row.id to revision))
-                return@mapNotNull previous ?: row
-            }
-            if (atom != null && (revision != null || identityOnly)) {
-                val changed = atom.reconcileTimelineBody(row)
-                if (changed != atom) {
-                    atoms[atom.clientMessageId] = changed
-                    atomsChanged = true
-                }
-            }
-            if (revision != null && (revision > content.revision || verifiesOldBody)) {
-                saveContentRevision(id,row.id,revision,false)
-                if (!identityOnly) {
-                    val current = attachmentIds(row.parts)
-                    enqueueMediaTransition(id,row.id,revision,(attachmentIds(previous?.parts.orEmpty()) + content.deletedAttachmentIds).distinct() - current.toSet(),true)
-                    enqueueMediaTransition(id,row.id,revision,current,false)
-                }
-            }
-            row
         }
-        if (atomsChanged) saveSendAtoms(id,atoms.values.toList())
+        if (changed.isNotEmpty()) saveSendAtoms(id, changed.values.toList())
         return page.copy(messages = messages)
+    }
+
+    private fun matchingSnapshotAtom(
+        row: TimelineMessage, page: TimelinePage, atoms: Collection<LocalSendAtom>,
+    ): LocalSendAtom? = atoms.singleOrNull { candidate ->
+        candidate.matchesTimelineIdentity(row) &&
+            (candidate.messageId == row.id || page.messages.count(candidate::matchesTimelineIdentity) == 1)
+    }
+
+    private fun reconcileSnapshotRow(
+        id: String, page: TimelinePage, incoming: TimelineMessage,
+        findAtom: (TimelineMessage) -> LocalSendAtom?, updateAtom: (LocalSendAtom) -> Unit,
+    ): TimelineMessage? {
+        if (incoming.isDeleted) return incoming
+        check(incoming.conversationId?.value?.let { it == id } != false) { "MESSAGE_CONVERSATION_CONFLICT" }
+        val previous = documents.readTimelineRow(id, incoming.id)
+        if (isLateFailedStreaming(id, incoming)) return previous?.takeIf { it.generationId == incoming.generationId }
+        if (incompleteBodyIsRetracted(id, incoming, previous, page.projectionRetractions[incoming.id])) return previous
+        val row = retainTimelineFailure(incoming.retainingVerifiedBody(previous).retainingTimelineEvidence(previous), previous)
+        val content = contentRevision(id, row.id)
+        if (content.snapshotDeleted) return row
+        if (needsVerifiedSnapshotBody(row, content)) return previous ?: row
+        return reconcileVerifiedSnapshotRow(id, row, previous, content, findAtom(row), updateAtom)
+    }
+
+    private fun needsVerifiedSnapshotBody(row: TimelineMessage, content: ContentRevision): Boolean =
+        row.bodyOrigin == MessageBodyOrigin.UNVERIFIED ||
+            content.tombstoned && row.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE
+
+    private fun reconcileVerifiedSnapshotRow(
+        id: String, row: TimelineMessage, previous: TimelineMessage?, content: ContentRevision,
+        atom: LocalSendAtom?, updateAtom: (LocalSendAtom) -> Unit,
+    ): TimelineMessage {
+        val revision = row.contentRevision
+        val verifiesOldBody = previous?.bodyOrigin == MessageBodyOrigin.UNVERIFIED &&
+            row.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE && !content.tombstoned
+        retainedSnapshotRow(row, previous, content, atom, verifiesOldBody)?.let { return it }
+        if (isProjectionRetracted(id, row)) return previous ?: row
+        if (retractHiddenSnapshot(id, row, revision)) return previous ?: row
+        reconcileSnapshotSendAtom(id, row, previous, content, atom, verifiesOldBody, updateAtom)
+        return row
+    }
+
+    private fun retractHiddenSnapshot(id: String, row: TimelineMessage, revision: Long?): Boolean {
+        if (ContextInjectionFilter.projectMessage(row) != null) return false
+        if (revision != null) retractProjection(id, mapOf(row.id to revision))
+        return true
+    }
+
+    private fun reconcileSnapshotSendAtom(
+        id: String, row: TimelineMessage, previous: TimelineMessage?, content: ContentRevision,
+        atom: LocalSendAtom?, verifiesOldBody: Boolean, updateAtom: (LocalSendAtom) -> Unit,
+    ) {
+        val revision = row.contentRevision
+        val identityOnly = atom?.bodyOrigin == MessageBodyOrigin.LOCAL_SUBMISSION && row.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE
+        if (atom != null && (revision != null || identityOnly)) {
+            atom.reconcileTimelineBody(row).takeUnless { it == atom }?.let(updateAtom)
+        }
+        if (revision != null && (revision > content.revision || verifiesOldBody)) {
+            saveSnapshotContentRevision(id, row, revision, previous, content, identityOnly)
+        }
+    }
+
+    private fun saveSnapshotContentRevision(
+        id: String, row: TimelineMessage, revision: Long, previous: TimelineMessage?,
+        content: ContentRevision, identityOnly: Boolean,
+    ) {
+        saveContentRevision(id, row.id, revision, false)
+        if (identityOnly) return
+        val current = attachmentIds(row.parts)
+        val removed = (attachmentIds(previous?.parts.orEmpty()) + content.deletedAttachmentIds).distinct() - current.toSet()
+        enqueueMediaTransition(id, row.id, revision, removed, true)
+        enqueueMediaTransition(id, row.id, revision, current, false)
     }
 
     @Synchronized fun reconcileQuery(conversationId: String,clientMessageId: ClientMessageId,row: TimelineMessage): TimelineMessage = documents.transaction {
@@ -1025,13 +976,15 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     @Synchronized private fun localTimeline(id: String, reportLocalFailure: Boolean): TimelinePage? = documents.transaction {
         val page = readStoredTimeline(id, reportLocalFailure)
         if (page == null && loadSendAtoms(id).isEmpty() && legacySent(id).isEmpty() &&
-            projectionRetractionIds(id).isEmpty() && readTurnFileChanges(id).isEmpty()) return@transaction null
+            projectionRetractionIds(id).isEmpty() && readTurnFileChanges(id).isEmpty() &&
+            !executionEvents.hasEvents(id)) return@transaction null
         mergeTimeline(id, page ?: TimelinePage(emptyList(), null, hasCompleteHistory = false))
     }
 
     override suspend fun loadRecentTimeline(conversationId: String): TimelinePage? = progressiveHistory.loadRecentWindow(conversationId, online = false)
 
-    internal fun hasLocalWindowRows(id: String): Boolean = loadSendAtoms(id).isNotEmpty() || legacySent(id).isNotEmpty()
+    internal fun hasLocalWindowRows(id: String): Boolean =
+        loadSendAtoms(id).isNotEmpty() || legacySent(id).isNotEmpty() || executionEvents.hasEvents(id)
 
     @Synchronized internal fun <T> readWindow(id: String, action: () -> T?): T? = readLocalTimelineIo(true) {
         documents.transaction { if (isConversationDeleted(id)) null else action() }
@@ -1049,16 +1002,28 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     internal fun projectHistorySlice(id: String, slice: MirrorHistorySlice, recent: Boolean): TimelinePage {
         val rows = readWindowRows(id, slice.ids)
         val page = slice.metadata.copy(messages = rows, deletedMessageIds = slice.metadata.deletedMessageIds + storedDeletedIds(id))
-        val oldest = rows.minOfOrNull { it.timestamp }
         val ids = slice.ids.toHashSet()
-        val legacy = legacySent(id).filter { it.id in ids || recent && (oldest == null || it.timestamp >= oldest) }
+        val storedIds by lazy { JsonFields.strings(documents.readTimelineIndex(id), "recordIndex").toHashSet() }
+        val legacy = legacySent(id).filter { it.id in ids || recent && it.id !in storedIds }
+        val generations = rows.mapNotNullTo(mutableSetOf()) { it.generationId } + page.turnFileChanges.keys
         val atoms = loadSendAtoms(id).filter { atom ->
             atom.messageId in ids || rows.any(atom::matchesTimelineIdentity) ||
-                recent && (oldest == null || atom.timestamp >= oldest || atom.messageId == null)
+                atom.generationId in generations || recent && atom.messageId !in storedIds
         }
-        val generations = rows.mapNotNullTo(mutableSetOf()) { it.generationId } + page.turnFileChanges.keys
         val projected = projectTimelineRows(id, page, legacy, atoms, turnFileChanges.read(id, generations), indexedWindow = true)
+            .withExecutionEvents(id, recent)
         return projected.withVisibleTurnStarts(slice.ids)
+    }
+
+    private fun TimelinePage.withExecutionEvents(id: String, recent: Boolean?): TimelinePage {
+        val store = this@EncryptedConversationMirror.executionEvents
+        val supplied = executionEvents.asSequence().filter { it.conversationId.value == id }.map { it.generationId }.toSet()
+        val events = if (recent == null) store.readAll(id) else store.readWindow(id, messages, recent, supplied)
+        val visible = events.mapNotNull { event ->
+            val steps = event.steps.filterNot { step -> step.sourceMessageId?.let { isTombstoned(id, it) } == true }
+            event.copy(steps = steps).takeIf { steps.isNotEmpty() }
+        }
+        return copy(executionEvents = visible)
     }
 
     private fun readWindowRows(id: String, ids: List<String>) = readLocalTimelineRecord(true) {
@@ -1083,7 +1048,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
             row.copy(conversationId = ConversationId(id))
         }
         retractProjection(id, page.projectionRetractions)
-        val candidates = if (preserveExistingRows) incoming.filter { acceptsOlderRow(id, it) } else incoming
+        val candidates = if (preserveExistingRows) incoming.mapNotNull { reconcileOlderRow(id, it) } else incoming
         val canonical = reconcileSnapshotContent(id, page.copy(messages = candidates))
         rememberSnapshotDeletions(id, canonical)
         val removed = storedDeletedIds(id) + canonical.deletedMessageIds + canonical.messages.filter { it.isDeleted }.map { it.id }
@@ -1097,13 +1062,15 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         rows.filter(::isVerifiedTurnFailure).forEach { rememberFailedGeneration(id, it.generationId) }
         documents.patchTimeline(id, fields, rows.associate { it.id to message(settleFailedStreamingRow(id, it)) }, removed)
         turnFileChanges.saveHistory(id, canonical.turnFileChanges, readVersion)
+        saveExecutionEvents(id, canonical, recentCandidate = !preserveExistingRows)
         return canonical.copy(messages = incoming)
     }
 
-    private fun acceptsOlderRow(id: String, incoming: TimelineMessage): Boolean {
-        if (incoming.isDeleted) return true
+    private fun reconcileOlderRow(id: String, incoming: TimelineMessage): TimelineMessage? {
+        if (incoming.isDeleted) return incoming
         val previous = documents.readTimelineRow(id, incoming.id)
-        return previous == null || previous.bodyOrigin == MessageBodyOrigin.UNVERIFIED
+        if (previous == null || previous.bodyOrigin == MessageBodyOrigin.UNVERIFIED) return incoming
+        return previous.addingOlderTimelineEvidence(incoming).takeUnless { it == previous }
     }
 
     private fun removeSnapshotRow(id: String, messageId: String) {
@@ -1249,6 +1216,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
             documents.keys(type).filter { it.startsWith("$type:$id:") }.forEach(documents::delete)
         }
         turnFileChanges.delete(id)
+        executionEvents.delete(id)
         saveThreads((storedThreads() ?: lastThreads).filterNot { it.id.value == id })
         val organization=organization()
         saveOrganization(organization.copy(customOrder=organization.customOrder.filterNot { it == id },assignments=organization.assignments-id))
@@ -1287,16 +1255,17 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         canonical.messages.forEach { rows[it.id] = it }
         val retained = rows.values.filterNot { it.isDeleted || isTombstoned(id,it.id) }
         retained.filter(::isVerifiedTurnFailure).forEach { rememberFailedGeneration(id,it.generationId) }
-        writeTimeline(id,canonical.copy(messages=retained.map { settleFailedStreamingRow(id,it) }.sortedWith(timelineOrderComparator),
+        writeTimeline(id,canonical.copy(messages=retained.map { settleFailedStreamingRow(id,it) }.inTimelineOrder(),
             deletedMessageIds=canonical.deletedMessageIds + previous?.deletedMessageIds.orEmpty() + canonical.messages.filter { it.isDeleted }.map { it.id }))
         turnFileChanges.saveHistory(id, page.turnFileChanges, turnFileChangeReadVersion)
+        saveExecutionEvents(id, page, recentCandidate = page.hasRecentHistory)
     }
     @Synchronized fun timeline(id: String): TimelinePage? = readStoredTimeline(id)
 
     private fun readStoredTimeline(id: String, reportLocalFailure: Boolean = false): TimelinePage? {
         if (isConversationDeleted(id)) return null
         val page = readLocalTimelineRecord(reportLocalFailure) { read("timeline:$id")?.let(::decodeTimeline) } ?: return null
-        return page.copy(messages = page.messages.map { settleFailedStreamingRow(id, it) }.sortedWith(timelineOrderComparator))
+        return page.copy(messages = page.messages.map { settleFailedStreamingRow(id, it) }.inTimelineOrder())
     }
     @Synchronized fun apply(event: VerifiedConversationEvent): Unit = documents.transaction {
         if (eventConversationId(event)?.let(::isConversationDeleted) == true && event !is VerifiedConversationEvent.ConversationsChanged) {
@@ -1315,12 +1284,29 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
             is VerifiedConversationEvent.ConversationsChanged -> if (event.deleted) event.conversationId?.value?.let(::deleteConversation)
             is VerifiedConversationEvent.TurnFileChangesUpdated -> turnFileChanges.saveLive(event)
             is VerifiedConversationEvent.TitleUpdated -> applyTitleUpdated(event)
+            is VerifiedConversationEvent.MessageAccepted -> applyMessageAccepted(event)
+            is VerifiedConversationEvent.ExecutionStepsUpdated -> executionEvents.save(event)
             is VerifiedConversationEvent.GenerationCancelled -> event.conversationId?.value?.let { id ->
                 saveGenerationFacts(confirmedCancellations = listOf(SavedCancellation(id, event.generationId)))
             }
             else -> Unit
         }
     }
+
+    private fun applyMessageAccepted(event: VerifiedConversationEvent.MessageAccepted) {
+        val id = event.conversationId?.value ?: return
+        if (event.messageId.isBlank() || isTombstoned(id, event.messageId)) return
+        val atoms = loadSendAtoms(id)
+        val atom = atoms.firstOrNull { it.clientMessageId.value == event.correlationId } ?: return
+        if (atom.isDeleted || atoms.any { it !== atom && it.messageId == event.messageId }) return
+        val row = documents.readTimelineRow(id, event.messageId)
+        if (!row.canLinkAcceptance(atom.clientMessageId)) return
+        val accepted = atom.withMirrorAcceptance(event)
+        if (accepted != atom) saveSendAtoms(id, listOf(accepted))
+    }
+
+    private fun TimelineMessage?.canLinkAcceptance(client: ClientMessageId): Boolean =
+        this == null || isUserSender(sender) && (clientMessageId == null || clientMessageId == client)
 
     private fun applyTitleUpdated(event: VerifiedConversationEvent.TitleUpdated) {
         val title = ContextInjectionFilter.sanitizeTitleText(event.newTitle)
@@ -1361,7 +1347,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         id: String, incoming: TimelineMessage, previous: TimelineMessage?, revision: ContentRevision, eventRevision: Long,
     ): TimelineMessage? {
         if (incompleteBodyIsRetracted(id, incoming, previous)) return null
-        val upsert = retainTimelineFailure(incoming.retainingVerifiedBody(previous), previous)
+        val upsert = retainTimelineFailure(incoming.retainingVerifiedBody(previous).retainingTimelineEvidence(previous), previous)
         val verifiesOldBody = upsert.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE && !revision.tombstoned &&
             previous?.bodyOrigin == MessageBodyOrigin.UNVERIFIED
         val stale = eventRevision < revision.revision || (eventRevision == revision.revision && revision.tombstoned)
@@ -1435,7 +1421,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         if (isVerifiedTurnFailure(upsert)) rememberFailedGeneration(id, upsert.generationId)
         saveContentRevision(id, upsert.id, event.revision, false)
         val replacedIds = retractProjection(id, event.projectionRetractions)
-        historyWindows.includeLive(id, row, wasStored = previous != null, replacedIds = replacedIds)
+        historyWindows.includeLive(id, row, wasStored = previous != null, replacedIds = replacedIds, origin = event.presentationOrigin)
     }
 
     private fun applyTimelineTombstone(event: VerifiedConversationEvent.TimelineTombstoned) {
@@ -1545,6 +1531,9 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         }
         documents.flush()
     }
+
+    private fun saveExecutionEvents(id: String, page: TimelinePage, recentCandidate: Boolean) =
+        page.executionEvents.filter { it.conversationId.value == id }.forEach { executionEvents.save(it, recentCandidate) }
     /** 原子切换一个加密快照；重建失败时，前一代快照仍然可读。 */
     @Synchronized fun installBaseline(threads: List<ConversationSummary>, pages: Map<String,TimelinePage>, cursor: String,
         expectedHistoryEpoch: Long? = null, threadsSnapshotRevision: Long? = null): Boolean = documents.transaction {
@@ -1587,8 +1576,3 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         documents.delete("baseline")
     }
 }
-
-internal val timelineOrderComparator = compareBy<TimelineMessage>(
-    { it.timestamp },
-    { it.orderSequence ?: Long.MAX_VALUE },
-)

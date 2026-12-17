@@ -150,6 +150,8 @@ SettingsShortcutsTest
 
 [conversations]
 ProgressiveHistoryMirrorTest
+NativeTimelineMirrorFactsTest
+CrossAgentTimelineContractTest
 RemoteHistoryPrefetchBatchTest
 RemoteHistoryPrefetchJobTest
 TurnFileChangesMirrorTest

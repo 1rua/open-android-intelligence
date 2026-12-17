@@ -132,6 +132,8 @@ data class ApprovalRequest(
      * counts down to a deadline the Gateway does not share.
      */
     val expiresAt: Long = requestedAt + timeoutSeconds.coerceAtLeast(0L) * 1_000L,
+    /** 决策卡首次出现前的消息身份，由实时协议投影提供。 */
+    val anchorMessageId: String? = null,
 )
 
 /**

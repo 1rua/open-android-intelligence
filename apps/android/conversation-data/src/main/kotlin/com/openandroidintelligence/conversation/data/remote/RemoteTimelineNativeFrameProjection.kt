@@ -82,8 +82,9 @@ internal class NativeAcpFrames<S>(
             "plan", "cursor/update_todos" -> projectTasks(params, update, source)
             "agent_message_chunk", "agent_message", "agent_thought_chunk", "agent_thought" ->
                 projectAssistant(params, update, kind, source)
-            "user_message_chunk" -> projectUser(params, update, source)
-            "tool_call", "tool_call_update" -> projectTool(params, update, kind, source)
+            // 用户通知仍参与历史分轮，正文可见性由用户投影处理。
+            "user_message_chunk" -> user(params, update, source)
+            in ACP_TOOL_UPDATE_KINDS -> projectTool(params, update, source, isUpdate = kind == "tool_call_update")
             "session_info_update" -> projectTitle(update, source)
             "prompt_completed", "prompt_failed" -> terminal(params, update, source)
             else -> emptyList()
@@ -107,14 +108,9 @@ internal class NativeAcpFrames<S>(
         return assistant(blockKind, text, source)
     }
 
-    private fun projectUser(params: JsonValue, update: JsonValue, source: S): List<VerifiedConversationEvent> {
+    private fun projectTool(params: JsonValue, update: JsonValue, source: S, isUpdate: Boolean): List<VerifiedConversationEvent> {
         if (isHiddenAcpTimelineUpdate(params, update)) return emptyList()
-        return user(params, update, source)
-    }
-
-    private fun projectTool(params: JsonValue, update: JsonValue, kind: String, source: S): List<VerifiedConversationEvent> {
-        if (isHiddenAcpTimelineUpdate(params, update)) return emptyList()
-        return tool(update, source, kind == "tool_call_update")
+        return tool(update, source, isUpdate)
     }
 
     private fun projectTitle(update: JsonValue, source: S): List<VerifiedConversationEvent> {
@@ -129,7 +125,33 @@ internal fun matchesTimelineNativeSession(params: JsonValue, nativeSessionId: St
     params.text("threadId")?.let { it != nativeSessionId } != true &&
         params.text("sessionId")?.let { it != nativeSessionId } != true
 
-internal fun acpTimelineUpdateKind(update: JsonValue): String? = update.text("sessionUpdate") ?: update.text("type")
+internal fun explicitNativeFrameTurn(params: JsonValue, update: JsonValue): String? =
+    explicitTurn(params) ?: params.at("item")?.let(::explicitTurn) ?: explicitTurn(update)
+
+internal fun explicitTurn(value: JsonValue): String? =
+    value.nonBlankText("turnId") ?: value.number("turn")?.toString() ?: value.at("turn")?.nonBlankText("id")
+
+/** 无轮次的实时 ACP 正文可开启新轮，只有活跃轮次可供继承。 */
+internal fun nativeFrameProjectionTurn(
+    turn: String?, hasExplicitTurn: Boolean, acpKind: String?, historical: Boolean, isTerminal: (String) -> Boolean,
+): String? {
+    if (hasExplicitTurn || historical || acpKind !in ACP_ASSISTANT_CONTENT_KINDS) return turn
+    return turn?.takeUnless(isTerminal)
+}
+
+internal fun isFailedNativeContentKind(method: String, acpKind: String?): Boolean =
+    method.endsWith("/delta") || acpKind == "tool_call" || acpKind in ACP_ASSISTANT_CONTENT_KINDS
+
+private val ACP_ASSISTANT_CONTENT_KINDS = setOf(
+    "agent_message_chunk", "agent_message", "agent_thought_chunk", "agent_thought",
+)
+
+internal val ACP_TOOL_UPDATE_KINDS = setOf("tool_call", "tool_call_update")
+
+internal fun acpTimelineUpdateKind(update: JsonValue, method: String = "session/update"): String? {
+    if (method != "session/update") return null
+    return update.text("sessionUpdate") ?: update.text("type")
+}
 
 internal fun isHiddenAcpTimelineUpdate(params: JsonValue, update: JsonValue): Boolean =
     RemoteBodyVisibility.isHidden(params) || RemoteBodyVisibility.isHidden(update)
@@ -215,3 +237,21 @@ internal val CODEX_FUNCTION_CALL_TYPES = setOf("functionCall", "function_call")
 internal val CODEX_FUNCTION_RESULT_TYPES = setOf("functionCallOutput", "function_call_output")
 internal val CODEX_TOOL_ITEM_TYPES = CODEX_EXECUTION_ITEM_TYPES + CODEX_FUNCTION_CALL_TYPES + CODEX_FUNCTION_RESULT_TYPES
 internal val CODEX_TEAM_ITEM_TYPES = setOf("collabAgentToolCall", "subAgentActivity")
+
+internal fun identifiedAcpUserChunk(frame: JsonValue, nativeSessionId: String): Pair<String, JsonValue>? {
+    if (frame.text("method") != "session/update") return null
+    val params = frame.at("params") ?: return null
+    if (!matchesTimelineNativeSession(params, nativeSessionId)) return null
+    val update = params.at("update") ?: params
+    if (acpTimelineUpdateKind(update) != "user_message_chunk") return null
+    val messageId = update.acpUserMessageId() ?: return null
+    val content = visibleAcpUserBlock(params, update) ?: return null
+    return "remote-acp-user:message:$messageId" to content
+}
+
+internal fun JsonValue.acpUserMessageId(): String? = text("messageId")?.takeIf { it.isNotBlank() }
+
+internal fun visibleAcpUserBlock(params: JsonValue, update: JsonValue): JsonValue? {
+    if (isHiddenAcpTimelineUpdate(params, update)) return null
+    return update.at("content")?.takeIf { RemoteBodyVisibility.allowsUserBlock(it, inheritsHumanSource = false) }
+}

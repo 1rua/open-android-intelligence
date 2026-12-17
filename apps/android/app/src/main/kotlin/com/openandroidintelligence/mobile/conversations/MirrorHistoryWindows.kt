@@ -1,5 +1,7 @@
 package com.openandroidintelligence.mobile.conversations
 
+import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
+import com.openandroidintelligence.conversation.model.inTimelineOrder
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.gateway.schema.Json
@@ -39,7 +41,8 @@ internal data class MirrorHistoryWindow(
     }
 
     fun withOlder(page: TimelinePage): MirrorHistoryWindow {
-        val covered = (page.messageIds() + coveredIds).distinct()
+        val known = coveredIds.toHashSet()
+        val covered = page.messageIds().filterNot(known::contains) + coveredIds
         val complete = page.reachesStart()
         return copy(
             coveredIds = covered,
@@ -94,15 +97,36 @@ internal class MirrorHistoryWindows(private val documents: SqliteConversationRec
 
     fun load(id: String): MirrorHistoryWindow? = read(id) ?: legacy(id)
 
-    fun includeLive(id: String, row: TimelineMessage, wasStored: Boolean, replacedIds: Set<String>) {
-        val window = read(id) ?: return
+    fun includeLive(
+        id: String, row: TimelineMessage, wasStored: Boolean, replacedIds: Set<String>, origin: StreamPresentationOrigin,
+    ) {
+        val window = read(id) ?: return trackFirstLiveRow(id, row, wasStored, origin)
         val liveIds = window.updatedLiveIds(row.id, replacedIds) { tailId ->
             val tail = tailId?.let { documents.readTimelineRow(id, it) }
-            tail == null || (!wasStored && timelineOrderComparator.compare(row, tail) >= 0)
+            tail == null || (!wasStored && belongsToLiveTail(row, tail, origin))
         } ?: return
         if (liveIds == window.liveIds && window.cachedUpdatedAt == null) return
         save(id, window.copy(liveIds = liveIds, cachedUpdatedAt = null))
     }
+
+    /** 第一次联网读到覆盖信息前，记录已经观察到的实时行。 */
+    private fun trackFirstLiveRow(id: String, row: TimelineMessage, wasStored: Boolean, origin: StreamPresentationOrigin) {
+        if (wasStored || !row.hasLivePosition(origin)) return
+        val window = legacy(id) ?: return
+        save(id, window.copy(coveredIds = window.coveredIds - row.id, recentIds = window.recentIds - row.id,
+            liveIds = listOf(row.id)))
+    }
+
+    private fun belongsToLiveTail(row: TimelineMessage, tail: TimelineMessage, origin: StreamPresentationOrigin): Boolean {
+        val history = row.historySequence
+        val tailHistory = tail.historySequence
+        if (history != null && tailHistory != null) return history >= tailHistory
+        if (row.hasLivePosition(origin)) return true
+        return row.timestamp >= tail.timestamp
+    }
+
+    private fun TimelineMessage.hasLivePosition(origin: StreamPresentationOrigin): Boolean =
+        origin == StreamPresentationOrigin.LIVE || orderSequence != null && historySequence == null
 
     private fun MirrorHistoryWindow.updatedLiveIds(
         messageId: String, replacedIds: Set<String>, isNewTail: (String?) -> Boolean,
@@ -267,4 +291,12 @@ private fun MirrorHistoryWindow.continuationFor(page: TimelinePage, firstId: Str
 
 private fun TimelinePage.reachesStart() = hasCompleteHistory && nextCursor == null
 
-private fun TimelinePage.messageIds() = messages.map { it.id }.distinct()
+private fun TimelinePage.messageIds() = messages.inTimelineOrder().map { it.id }.distinct()
+
+/** 只采信实际读取过的会话历史，窗口缺失不代表会话为空。 */
+internal fun SqliteConversationRecords.submissionBoundary(id: String, window: MirrorHistoryWindow?): Long? {
+    if (window == null || !window.hasRecentHistory) return null
+    val last = window.recentIds.lastOrNull()
+    if (last == null) return (-1L).takeIf { window.hasCompleteHistory }
+    return readTimelineRow(id, last)?.historySequence
+}

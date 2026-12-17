@@ -44,12 +44,13 @@ fun MessageTimeline(
     onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)? = null,
     generationId: String? = null,
 ) {
-    val displayItems = rememberTimelineDisplayItems(
+    val groupedItems = rememberTimelineDisplayItems(
         entries = entries,
         generation = generation,
         generationId = generationId,
         turnFileChangesByGeneration = turnFileChangesByGeneration,
     )
+    val displayItems = rememberTimelineRows(groupedItems)
     val timing = rememberExecutionTimingStore(threadId = null)
     val presentations = rememberStreamingPresentations(entries, owner = null, generation = generation)
     val toolCardRevealTracker = LocalToolCardRevealTracker.current ?: rememberToolCardRevealTracker(
@@ -109,6 +110,8 @@ fun TimelineRow(
     onOpenAttachmentPreview: ((String) -> Unit)? = null,
     turnFileChanges: TurnFileChangeSummary? = null,
     onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)? = null,
+    displayKey: String = entry.key,
+    finalOnly: Boolean = false,
 ) {
     if (entry.failureDiagnostic) {
         ConversationFailureRow(entry.key, entry.failure, modifier, entry.messageStatusErrorCode)
@@ -139,6 +142,8 @@ fun TimelineRow(
         AssistantMessageRow(
             entry = entry,
             presentations = presentations,
+            displayKey = displayKey,
+            finalOnly = finalOnly,
             onDownloadAttachment = onDownloadAttachment,
             onRequestOriginalAttachment = onRequestOriginalAttachment,
             onOpenAttachmentPreview = onOpenAttachmentPreview,
@@ -268,6 +273,8 @@ private fun AssistantMessageRow(
     onOpenAttachmentPreview: ((String) -> Unit)? = null,
     turnFileChanges: TurnFileChangeSummary? = null,
     onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)? = null,
+    displayKey: String = entry.key,
+    finalOnly: Boolean = false,
 ) {
     val failed = entry.messageStatus == AgentMessageStatus.FAILED || entry.submissionFailureCode != null
     val fileMetadataVisible = entry.attachments.any { !it.isImage }
@@ -285,14 +292,16 @@ private fun AssistantMessageRow(
             AssistantMessageContent(
                 entry = entry,
                 presentations = presentations,
+                displayKey = displayKey,
+                finalOnly = finalOnly,
                 bubbleWrapper = { bubbleContent ->
-                    MessageBubble(false, entry.key, Modifier.fillMaxWidth(), bubbleContent)
+                    MessageBubble(false, displayKey, Modifier.fillMaxWidth(), bubbleContent)
                 },
             )
         }
         TimelineTurnFileChangesSlot(turnFileChanges, onOpenFileDiff)
         if (showMetadata) MessageMetadata(entry = entry, failed = failed)
-        if (entry.text.isNotBlank()) MessageCopyAction(messageKey = entry.key, text = entry.text)
+        if (entry.text.isNotBlank()) MessageCopyAction(messageKey = displayKey, text = entry.text)
     }
 }
 
@@ -348,6 +357,8 @@ fun TimelineDisplayRow(
                 onOpenAttachmentPreview = onOpenAttachmentPreview,
                 turnFileChanges = item.turnFileChanges,
                 onOpenFileDiff = onOpenFileDiff,
+                displayKey = item.key,
+                finalOnly = item.finalOnly,
             )
 
             is TimelineDisplayItem.Execution -> ExecutionTurnRow(
@@ -387,13 +398,14 @@ private fun ExecutionTurnRow(
     onOpenAttachmentPreview: ((String) -> Unit)?,
     onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)? = null,
 ) {
-    val failed = run.finalEntry.messageStatus == AgentMessageStatus.FAILED ||
-        run.finalEntry.submissionFailureCode != null
-    val fileMetadataVisible = run.hasFinalAnswer && run.finalEntry.attachments.any { !it.isImage }
+    val failed = run.finalEntry.isFailedAssistantMessage()
+    val showAnswer = run.hasFinalAnswer && !run.answerShownSeparately
+    val fileMetadataVisible = showAnswer && run.finalEntry.attachments.any { !it.isImage }
     val hasTurnFileChanges = run.turnFileChanges?.files?.isNotEmpty() == true
-    val showMetadata = !fileMetadataVisible && (hasVisibleExecutionTurnContent(run, hasTurnFileChanges) || failed)
+    val showMetadata = !run.answerShownSeparately && !fileMetadataVisible &&
+        (hasVisibleExecutionTurnContent(run, hasTurnFileChanges) || failed)
     MessageRowLayout(isUser = false, modifier = modifier) {
-        if (run.hasFinalAnswer) {
+        if (showAnswer) {
             MessageAttachments(
                 attachments = run.finalEntry.attachments,
                 onDownload = onDownloadAttachment,
@@ -411,9 +423,17 @@ private fun ExecutionTurnRow(
         )
         TimelineTurnFileChangesSlot(run.turnFileChanges, onOpenFileDiff)
         if (showMetadata) MessageMetadata(entry = run.finalEntry, failed = failed)
-        if (run.finalEntry.text.isNotBlank()) MessageCopyAction(messageKey = run.finalEntry.key, text = run.finalEntry.text)
+        if (run.showsProcessCopy()) {
+            MessageCopyAction(messageKey = run.finalEntry.key, text = run.finalEntry.text)
+        }
     }
 }
+
+private fun TimelineEntry.isFailedAssistantMessage(): Boolean =
+    messageStatus == AgentMessageStatus.FAILED || submissionFailureCode != null
+
+private fun AssistantExecutionRun.showsProcessCopy(): Boolean =
+    !answerShownSeparately && finalEntry.text.isNotBlank()
 
 @Composable
 private fun ExecutionTurnBodySlot(

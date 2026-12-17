@@ -11,6 +11,7 @@ internal data class RemoteTimelineSource(
     val historyRead: Long? = null,
     val catchUpReplay: Boolean = false,
     val projectQuickControl: Boolean = true,
+    val historySequence: Long? = null,
 ) {
     val quickControlReplay: Boolean get() = historical || catchUpReplay
     val presentationOrigin: StreamPresentationOrigin =
@@ -100,3 +101,7 @@ internal fun isAcpArchivedTimelineEvent(
         seq != null && seq >= 0L && event.text("surfaceOp") == "append" &&
         !RemoteBodyVisibility.declaresBodySource(envelope) && !RemoteBodyVisibility.declaresBodySource(event)
 }
+
+internal fun contentText(value: JsonValue): String = value.array("content").orEmpty().mapNotNull {
+    if (it.text("type") == "text" && RemoteBodyVisibility.allowsAssistantBody(it)) it.text("text") else null
+}.joinToString("")

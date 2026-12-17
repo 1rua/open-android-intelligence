@@ -128,11 +128,12 @@ internal class HarnessReplyAttempts(private val enabled: Boolean) {
     ): List<VerifiedConversationEvent> {
         rememberArchive(sequence, Archive(event))
         awaitingArchive.remove(attemptId)
-        val existing = replaced[event.message.id].orEmpty().filterKeys { it == "remote-stream:$attemptId" }
+        val existing = replaced[event.message.id].orEmpty().filterKeys { it.belongsToHarnessAttempt(attemptId) }
         if (existing.isNotEmpty()) return projected.map { if (it == event) knownReplacement(event) else it }
         val replacement = replace(attemptId, event)
         if (replacement.isEmpty()) return projected
-        return projected.filterNot { it == event || it is TimelineUpsert && it.message.id == "remote-stream:$attemptId" } + replacement
+        val retired = replacement.filterIsInstance<TimelineUpsert>().flatMap { it.projectionRetractions.keys }.toSet()
+        return projected.filterNot { it == event || it is TimelineUpsert && it.message.id in retired } + replacement
     }
 
     private fun rememberArchive(sequence: Long, archive: Archive) {

@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.model.ToolCallPairing
 import com.openandroidintelligence.conversation.model.FileChangeEntry
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.logging.Level
 import java.util.logging.Logger
@@ -289,3 +290,104 @@ internal fun keepConfirmedFileEvidence(previous: List<FileChangeEntry>, incoming
 
 private fun FileChangeEntry.hasFileDiffEvidence(): Boolean =
     unifiedDiff != null || oldText != null || newText != null || addedLines != null || removedLines != null
+
+internal fun String.asToolDisplayName(): String = takeUnless(ToolCallPairing::isPlaceholderToolName).orEmpty()
+
+internal val TOOL_USE_BLOCK_TYPES = setOf(
+    "tool_use",
+    "tool_call",
+    "toolCall",
+    "tool-call",
+    "function_call",
+    "functionCall",
+)
+
+internal val TOOL_RESULT_BLOCK_TYPES = setOf(
+    "tool_result",
+    "toolResult",
+    "tool-result",
+    "function_response",
+    "functionResponse",
+)
+
+private val explicitCallIdFields = listOf("callId", "callID", "toolCallId", "tool_call_id", "call_id", "tool_use_id", "toolUseId")
+private val callIdentityContainers = setOf("toolCall", "tool_call", "call", "toolUse", "tool_use")
+private val callIdentityNesting = callIdentityContainers + listOf("result", "item", "data")
+
+/** 使用协议定义的调用编号。仅非独立结果帧可退回记录编号。 */
+internal fun extractToolCallId(value: JsonValue, allowRecordIdFallback: Boolean = true): String? {
+    value.explicitCallId()?.let { return it }
+    for (name in callIdentityNesting) {
+        val child = value.at(name) ?: continue
+        child.nestedCallId(name)?.let { return it }
+    }
+
+    value.normalizedCallField("stepId")?.let { return it }
+    if (!allowRecordIdFallback) return null
+    return value.normalizedCallField("id") ?: value.at("item")?.normalizedCallField("id")
+}
+
+private fun JsonValue.explicitCallId(): String? = explicitCallIdFields.firstNotNullOfOrNull(::normalizedCallField)
+
+private fun JsonValue.nestedCallId(container: String): String? =
+    explicitCallId() ?: normalizedCallField("stepId") ?: normalizedCallField("id").takeIf { container in callIdentityContainers }
+
+private fun JsonValue.normalizedCallField(name: String): String? = ToolCallPairing.normalizeCallId(nonBlankText(name))
+
+/**
+ * 提取持久事件 `tool/call` / `tool/result` 中关联的全部工具调用 ID（支持 Codex `dsh/sessionHistory`
+ * 将 `tool-result` 块写入 `data.message.content` 的信封形态），供历史分页收集归属消息行复用。
+ */
+internal fun extractToolCallIdsForDurableEvent(eventType: String?, data: JsonValue): List<String> {
+    if (eventType == "tool/call") {
+        return listOfNotNull(extractToolCallId(data, allowRecordIdFallback = true))
+    }
+    if (eventType == "tool/result") {
+        val messageNode = data.at("message")
+        val blocks = (messageNode?.array("content") ?: data.array("content")).orEmpty()
+            .filter { it.text("type") in TOOL_RESULT_BLOCK_TYPES }
+        val outer = extractToolCallId(data, allowRecordIdFallback = false)
+            ?: messageNode?.let { extractToolCallId(it, allowRecordIdFallback = false) }
+        if (blocks.isNotEmpty()) {
+            val ids = blocks.mapNotNull { block ->
+                extractToolCallId(block, allowRecordIdFallback = false) ?: outer.takeIf { blocks.size == 1 }
+            }.distinct()
+            if (ids.isNotEmpty()) return ids
+        }
+        return listOfNotNull(outer)
+    }
+    return emptyList()
+}
+
+/** 统一判定 Codex / 原生协议的内部条目（如 `contextCompaction`、`codex.compaction`、`hookPrompt`），实时与历史入口共用。 */
+internal fun isHiddenProtocolToolPayload(value: JsonValue): Boolean {
+    val candidates = listOfNotNull(
+        value.nonBlankText("type"),
+        value.nonBlankText("kind"),
+        value.nonBlankText("itemType"),
+        value.nonBlankText("item_type"),
+        value.nonBlankText("name"),
+        value.nonBlankText("toolName"),
+        value.nonBlankText("tool_name"),
+        value.nonBlankText("tool"),
+        value.at("item")?.nonBlankText("type"),
+        value.at("item")?.nonBlankText("name"),
+        value.at("toolCall")?.nonBlankText("name"),
+        value.at("toolCall")?.nonBlankText("type"),
+        value.at("tool_call")?.nonBlankText("name"),
+        value.at("function")?.nonBlankText("name"),
+    )
+    return candidates.any { ContextInjectionFilter.isHiddenProtocolItemType(it) }
+}
+
+internal fun codexFileChangeSummary(changes: JsonValue.JArray): String? = changes.items.mapNotNull { change ->
+    val path = change.nonBlankText("path") ?: return@mapNotNull null
+    val kind = change.nonBlankText("kind") ?: change.at("kind")?.nonBlankText("type")
+    listOfNotNull(kind, path).joinToString(" ")
+}.joinToString("\n").takeIf { it.isNotEmpty() }
+
+internal val DURABLE_TOOL_CALL_TYPES = setOf("tool/call", "tool_start", "tool_call")
+
+internal val ASSISTANT_BODY_DELTA_TYPES = setOf("text-delta", "reasoning-delta", "thinking-delta", "thought-delta")
+
+internal val HARNESS_TODO_TOOLS = setOf("todo_write", "todowrite")

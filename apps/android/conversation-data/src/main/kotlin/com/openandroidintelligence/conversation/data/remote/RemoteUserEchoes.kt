@@ -1,0 +1,149 @@
+package com.openandroidintelligence.conversation.data.remote
+
+import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.model.MessagePart
+import com.openandroidintelligence.conversation.ports.TimelineMessage
+import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.gateway.schema.JsonValue
+import java.security.MessageDigest
+import java.util.Base64
+
+/** 发送和回显都已由当前端点及原生会话校验。无请求编号时还须有唯一的用户位置。 */
+internal class RemoteUserEchoes(private val backend: String) {
+    private class Dispatch(val clientId: ClientMessageId, val content: EchoContent?) {
+        var nativeTurn: String? = null
+        val acpUsers = linkedMapOf<String, EchoContent?>()
+    }
+
+    private data class CodexUser(val content: EchoContent?, val canLinkLocalBody: Boolean)
+
+    private class Position {
+        val users = linkedMapOf<String, CodexUser>()
+        val first: String? get() = users.keys.firstOrNull()
+    }
+    private val dispatched = linkedMapOf<String, Dispatch>()
+    private val liveCodexPositions = mutableMapOf<String, Position>()
+    private val historyCodexPositions = mutableMapOf<String, Position>()
+
+    fun dispatch(turn: PendingTurn, content: List<JsonValue>) {
+        if (backend == "harness") return
+        val evidence = if (turn.members.size == 1) EchoContent.from(content) else null
+        dispatched[turn.requestGeneration] = Dispatch(turn.message.clientMessageId, evidence)
+    }
+
+    fun discard(request: String) {
+        dispatched.remove(request)
+    }
+
+    fun openCodexTurn(turn: String, historical: Boolean) {
+        if (backend != "codex" || dispatched.isEmpty()) return
+        codexPositions(historical).putIfAbsent(turn, Position())
+    }
+
+    fun observeCodex(
+        turn: String?, id: String, blocks: List<JsonValue>?, historical: Boolean, canLinkLocalBody: Boolean = false,
+    ) {
+        val position = codexPositions(historical)[turn] ?: return
+        if (!historical && position.first != null && position.first != id) return
+        position.users[id] = CodexUser(blocks?.let(EchoContent::from), canLinkLocalBody)
+    }
+
+    fun observeAcp(turn: String?, id: String, blocks: List<JsonValue>) {
+        if (turn == null) return
+        val request = dispatched[turn] ?: dispatched.values.singleOrNull { it.nativeTurn == turn } ?: return
+        request.acpUsers[id] = EchoContent.from(blocks)
+    }
+
+    fun accept(request: String, nativeTurn: String, explicitItem: String?): Pair<String, ClientMessageId>? {
+        val dispatch = dispatched[request] ?: return null
+        dispatch.nativeTurn = nativeTurn
+        if (explicitItem != null) {
+            discard(request)
+            return explicitItem to dispatch.clientId
+        }
+        if (backend == "codex") return null
+        // ACP 的分片编号用于聚合消息。收到本机请求回执后才能使用该窗口的完整正文。
+        val position = dispatch.acpUsers.entries.singleOrNull()
+        discard(request)
+        return position?.takeIf { dispatch.content != null && it.value == dispatch.content }?.key?.let { it to dispatch.clientId }
+    }
+
+    fun matchCodex(rows: Map<String, TimelineMessage>): List<Pair<String, ClientMessageId>> {
+        if (backend != "codex") return emptyList()
+        val grouped = dispatched.entries.groupBy { it.value.nativeTurn }
+        return grouped.entries.mapNotNull { (turn, candidates) ->
+            if (turn == null) return@mapNotNull null
+            val (id, request) = candidates.singleOrNull() ?: return@mapNotNull null
+            val position = agreedCodexPosition(turn) ?: return@mapNotNull null
+            val item = position.first ?: return@mapNotNull null
+            val content = request.content ?: return@mapNotNull null
+            val observed = position.users.getValue(item)
+            if (!observed.matches(content, rows[item]) || hasAmbiguousArchive(turn, item, content)) return@mapNotNull null
+            discard(id)
+            item to request.clientId
+        }
+    }
+
+    private fun CodexUser.matches(outgoing: EchoContent, row: TimelineMessage?): Boolean {
+        if (content != outgoing) return false
+        // 没有独立正文来源的原生条目只用于关联本机副本。
+        if (row == null) return canLinkLocalBody && (outgoing.text.isNotBlank() || outgoing.attachments.isNotEmpty())
+        return outgoing.matchesVisibleBody(row)
+    }
+
+    private fun hasAmbiguousArchive(turn: String, candidate: String, content: EchoContent): Boolean =
+        historyCodexPositions[turn]?.users?.any { (id, archived) -> id != candidate && archived.content == content } == true
+
+    private fun agreedCodexPosition(turn: String): Position? {
+        val live = liveCodexPositions[turn]?.takeIf { it.first != null }
+        val archived = historyCodexPositions[turn]?.takeIf { it.first != null }
+        if (live != null && archived != null && live.first != archived.first) return null
+        return live ?: archived
+    }
+
+    private fun codexPositions(historical: Boolean) = if (historical) historyCodexPositions else liveCodexPositions
+}
+
+private data class EchoContent(val text: String, val attachments: List<String>) {
+    fun matchesVisibleBody(row: TimelineMessage): Boolean {
+        if (row.sender != "user" || row.isDeleted) return false
+        val visibleText = row.parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value }
+        return visibleText == text
+    }
+
+    companion object {
+        fun from(blocks: List<JsonValue>): EchoContent? {
+            val text = StringBuilder()
+            val attachments = mutableListOf<String>()
+            for (block in blocks) {
+                if (RemoteBodyVisibility.isHidden(block)) return null
+                when (block.text("type")) {
+                    in TEXT_BLOCK_TYPES -> text.append(block.text("text") ?: return null)
+                    in ATTACHMENT_BLOCK_TYPES, "input_image", "localImage" ->
+                        attachments.add(block.echoAttachmentDigest() ?: return null)
+                    else -> return null
+                }
+            }
+            return EchoContent(ContextInjectionFilter.sanitizeText(text.toString(), ContextInjectionFilter.SenderRole.USER), attachments)
+        }
+    }
+}
+
+private fun JsonValue.echoAttachmentDigest(): String? {
+    val digest = at("attachment")?.nonBlankText("sha256") ?: nonBlankText("sha256")
+    if (digest?.matches(sha256Evidence) == true) return digest
+    val uri = nonBlankText("url") ?: nonBlankText("image_url")
+    val base64 = nonBlankText("data") ?: at("source")?.nonBlankText("data")
+        ?: uri?.takeIf { it.startsWith("data:") && ";base64," in it }?.substringAfter(";base64,")
+        ?: return null
+    val bytes = try {
+        Base64.getDecoder().decode(base64)
+    } catch (failure: IllegalArgumentException) {
+        GatewayLog.protocolEvidence("timeline.echo.attachment", mapOf("failureType" to failure.javaClass.simpleName))
+        return null
+    }
+    return "sha256:" + MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+}
+
+private val sha256Evidence = Regex("sha256:[0-9a-f]{64}")

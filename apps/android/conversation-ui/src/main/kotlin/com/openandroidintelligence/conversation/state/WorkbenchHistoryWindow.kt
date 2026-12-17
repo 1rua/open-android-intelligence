@@ -1,9 +1,12 @@
 package com.openandroidintelligence.conversation.state
 
+import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
 import com.openandroidintelligence.conversation.model.MessagePart
+import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
+import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import kotlinx.coroutines.Job
 
 /** 工作台首屏和向上续读的状态。 */
@@ -23,6 +26,7 @@ internal class WorkbenchHistoryWindow {
         private set
     private var deferred: HistoryBatch? = null
     private var recentIds: Set<String> = emptySet()
+    private val visibleExecutionSteps = mutableMapOf<Pair<String, String>, MutableSet<String>>()
     private var nextCursor: String? = null
     private var advanced = false
     private var reachedStart = false
@@ -148,9 +152,30 @@ internal class WorkbenchHistoryWindow {
 
     fun reset() {
         invalidateBoundary()
+        visibleExecutionSteps.clear()
         isWindowed = false
         prependVersion = 0L
         failureId = null
+    }
+
+    /** 只记录已展开的页实际返回的调用。实时订阅不会赋予历史展示资格。 */
+    fun includeExecutionSteps(event: VerifiedConversationEvent.ExecutionStepsUpdated) {
+        val identity = event.conversationId.value to event.generationId
+        val known = visibleExecutionSteps.getOrPut(identity) { hashSetOf() }
+        event.steps.mapTo(known) { workbenchCanonicalStepId(it.stepId) }
+    }
+
+    fun moveExecutionSteps(from: Pair<String, String>, to: Pair<String, String>, stepIds: Set<String>) {
+        val known = visibleExecutionSteps[from] ?: return
+        val moved = stepIds.filter(known::remove)
+        if (moved.isEmpty()) return
+        visibleExecutionSteps.getOrPut(to) { hashSetOf() }.addAll(moved)
+        if (known.isEmpty()) visibleExecutionSteps.remove(from)
+    }
+
+    fun executionStepsInWindow(identity: Pair<String, String>, steps: List<NativeExecutionStep>): List<NativeExecutionStep> {
+        val known = visibleExecutionSteps[identity] ?: return emptyList()
+        return steps.filter { workbenchCanonicalStepId(it.stepId) in known }
     }
 
     fun takeSamePageTurn(startId: String): HistoryBatch? {
@@ -193,7 +218,10 @@ private fun deferredHistory(
     val starts = hidden.mapTo(hashSetOf()) { it.id }
     val generations = messages.mapNotNullTo(hashSetOf()) { it.generationId }
     val diffs = previous?.page?.turnFileChanges.orEmpty() + page.turnFileChanges
+    val events = previous?.page?.executionEvents.orEmpty() + page.executionEvents
+    val anchors = HistoryExecutionAnchors(messages)
     val history = TimelinePage(messages, null, turnFileChanges = diffs.filterKeys { it in generations },
+        executionEvents = events.filter(anchors::matches).distinctBy { it.eventId },
         earlierTurnStartIds = page.earlierTurnStartIds.filter { it in starts })
     return HistoryBatch(history, minOf(diffVersion, previous?.diffVersion ?: diffVersion))
 }
@@ -202,7 +230,29 @@ private fun TimelinePage.withHistoryRows(visible: List<TimelineMessage>, hidden:
     if (hidden.isEmpty()) return copy(messages = visible)
     val hiddenGenerations = hidden.mapNotNullTo(hashSetOf()) { it.generationId }
     val visibleGenerations = visible.mapNotNullTo(hashSetOf()) { it.generationId }
-    return copy(messages = visible, turnFileChanges = turnFileChanges.filterKeys { it !in hiddenGenerations || it in visibleGenerations })
+    val hiddenAnchors = HistoryExecutionAnchors(hidden)
+    val visibleAnchors = HistoryExecutionAnchors(visible)
+    return copy(messages = visible,
+        executionEvents = executionEvents.filter { !hiddenAnchors.matches(it) || visibleAnchors.explicitlyMatches(it) },
+        turnFileChanges = turnFileChanges.filterKeys { it !in hiddenGenerations || it in visibleGenerations })
+}
+
+/** 没有轮次编号时也可通过提示、来源消息和已嵌入的工具定位历史。 */
+private class HistoryExecutionAnchors(rows: List<TimelineMessage>) {
+    private val generations = rows.mapNotNullTo(hashSetOf()) { it.generationId }
+    private val clientIds = rows.mapNotNullTo(hashSetOf()) { it.clientMessageId?.value }
+    private val messageIds = rows.mapTo(hashSetOf()) { it.id }
+    private val embeddedStepIds = rows.flatMapTo(hashSetOf()) { row ->
+        row.executionSteps.map { workbenchCanonicalStepId(it.stepId) } +
+            row.timelineSteps.filterIsInstance<ExecutionTimelineStep.ToolCallStep>().map { workbenchCanonicalStepId(it.stepId) }
+    }
+
+    fun matches(event: VerifiedConversationEvent.ExecutionStepsUpdated): Boolean =
+        explicitlyMatches(event) || event.steps.any { workbenchCanonicalStepId(it.stepId) in embeddedStepIds }
+
+    fun explicitlyMatches(event: VerifiedConversationEvent.ExecutionStepsUpdated): Boolean =
+        event.generationId in generations || event.clientMessageId in clientIds || event.userMessageId in messageIds ||
+            event.steps.any { it.sourceMessageId in messageIds }
 }
 
 
@@ -229,8 +279,3 @@ internal data class RecentHistoryRead(
 )
 
 internal data class OlderHistoryTarget(val threadId: String, val epoch: Long, val scope: ConversationScope)
-
-internal val timelineMessageOrderComparator = compareBy<TimelineMessage>(
-    { if (it.timestamp > 0L) it.timestamp else Long.MAX_VALUE },
-    { it.orderSequence ?: Long.MAX_VALUE },
-)

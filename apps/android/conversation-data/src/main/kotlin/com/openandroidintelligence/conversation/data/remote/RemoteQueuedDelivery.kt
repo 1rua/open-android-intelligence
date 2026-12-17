@@ -228,6 +228,12 @@ internal class PendingTurn(
     fun provisionalAcceptance() = MessageAcceptance(message.clientMessageId.value, message.clientMessageId.value,
         requestGeneration, message.delivery, authoritative = false)
 
+    fun consumeQueueHead(batchMembers: MutableMap<String, List<ClientMessageId>>) {
+        val head = queuedHead ?: return
+        if (awaitingDispatch) batchMembers.remove(message.clientMessageId.value, members)
+        head.consume()
+    }
+
     fun canOwn(ended: RemoteFollowTurnEnd): Boolean = !waitingForQueueDispatch &&
         (generation == ended.generationId || requestGeneration == ended.submittedGenerationId)
 
@@ -260,6 +266,7 @@ internal fun RemoteTimelineProjection.stageRemoteTurn(
 
 /** 未交给传输的预备轮次只撤销自身，不能结算新到的远端轮次。 */
 internal fun PendingTurn.abandonPreparation(target: RemoteTimelineProjection, now: Long) {
+    target.userEchoes.discard(requestGeneration)
     identityReady.complete(IdentityResolution.PROMPT_FINISHED)
     if (ownsQueuedDispatch(target)) target.finishSubmission(requestGeneration, GenerationState.FAILED, null, now)
 }
@@ -312,10 +319,10 @@ internal suspend fun RemoteSessionCarrier.dispatchSubmission(
     val queued = turn.queuedHead != null
     // Harness 和 Codex 在 prompt 内仍有挂起准备，由载体在实际派发前复核。
     val preparesInPrompt = this is HarnessSessionCarrier || this is CodexSessionCarrier
-    if (preparing || (queued && preparesInPrompt)) {
+    if (preparing || this is CodexSessionCarrier || (queued && preparesInPrompt)) {
         return dispatchPrompt(sessionId, client, content, model, beforeDispatch)
     }
-    if (queued) beforeDispatch()
+    if (queued || backend == "codex") beforeDispatch()
     return prompt(sessionId, client, content, model)
 }
 
@@ -346,6 +353,7 @@ internal class RemotePromptReceipt(private val result: JsonValue) {
     private val turn = result.at("turn")
     private val stopReason = result.text("stopReason")
     private val rejected = result.flag("accepted") == false
+    val accepted get() = !rejected
     val generation = turn?.nonBlankText("id") ?: result.nonBlankText("generationId") ?: result.nonBlankText("turnId")
     val terminalState = when {
         rejected && stopReason == "cancelled" -> GenerationState.CANCELLED

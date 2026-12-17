@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.state
 
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
@@ -166,39 +167,34 @@ private fun completesLegacyReply(reply: LiveTimelineMessage, match: LiveReplyMat
 internal fun GenerationState.isTurnProgress(): Boolean =
     this == GenerationState.QUEUED || this == GenerationState.RUNNING
 
-/**
- * 同一回合（相同 generationId）内相邻的非用户条目若全部携带协议/投影单调顺序号 [TimelineEntry.orderSequence]，
- * 严格按顺序号重排，防止服务端秒级时间戳或时钟抖动打乱思考与工具的真实先后顺序。
- */
-internal fun stabilizeTurnOrder(entries: List<TimelineEntry>): List<TimelineEntry> {
-    if (entries.size <= 1) return entries
-    val out = entries.toMutableList()
-    var i = 0
-    while (i < out.size) {
-        val first = out[i]
-        val gen = first.generationId?.takeIf { it.isNotBlank() }
-        if (first.isUser || gen == null || first.orderSequence == null) {
-            i++
-            continue
-        }
-        val j = endOfSequencedTurn(out, i + 1, gen)
-        if (j - i > 1) {
-            val sortedSlice = out.subList(i, j).sortedBy { requireNotNull(it.orderSequence) }
-            for (k in sortedSlice.indices) {
-                out[i + k] = sortedSlice[k]
-            }
-        }
-        i = j
-    }
-    return out
+/** 归档缺少阶段标记时保留已经证实的实时阶段。 */
+internal fun TimelineMessage.withExistingTimelinePosition(previous: TimelineMessage?): TimelineMessage {
+    if (previous == null) return this
+    val reply = retainingReplyEvidence(previous)
+    val order = orderSequence ?: previous.orderSequence
+    val sequence = historySequence ?: previous.historySequence
+    if (order == orderSequence && sequence == historySequence) return reply
+    return reply.copy(orderSequence = order, historySequence = sequence)
 }
 
-private fun endOfSequencedTurn(rows: List<TimelineEntry>, first: Int, generationId: String): Int {
-    var end = first
-    while (end < rows.size) {
-        val next = rows[end]
-        if (next.isUser || next.generationId != generationId || next.orderSequence == null) break
-        end++
+/** 按首次到达的位置插入决策卡，状态更新不会让提问越过后续步骤。 */
+internal fun WorkbenchUiState.withQuestionAnchors(cards: List<AgentQuestionCard>): WorkbenchUiState {
+    val rows = (displayedTimeline as? Loadable.Ready)?.value.orEmpty()
+    val previous = agentQuestions.associateBy { it.id }
+    return copy(agentQuestions = cards.map { card ->
+        val known = previous[card.id]
+        val anchor = if (known != null) known.anchorMessageId else rows.lastOrNull {
+            it.timestamp <= card.requestedAt
+        }?.key
+        if (anchor == null || card.anchorMessageId != null) card else card.copy(anchorMessageId = anchor)
+    })
+}
+
+internal fun List<TimelineEntry>.approvalPosition(card: TimelineEntry): Int {
+    val anchor = card.approval?.request?.anchorMessageId
+    if (anchor != null) {
+        val index = indexOfLast { it.key == anchor || it.approval?.request?.anchorMessageId == anchor }
+        if (index >= 0) return index + 1
     }
-    return end
+    return indexOfFirst { it.timestamp > 0L && it.timestamp > card.timestamp }.takeIf { it >= 0 } ?: size
 }
