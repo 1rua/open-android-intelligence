@@ -1,7 +1,9 @@
 package com.openandroidintelligence.conversation.state
 
+import com.openandroidintelligence.conversation.ports.SEND_RECOVERY_MS
 import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.ComposerState
+import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.LocalSubmissionState
 import com.openandroidintelligence.conversation.ports.ConversationScope
@@ -21,7 +23,7 @@ internal class WorkbenchLocalSendRecovery(private val clock: () -> Long) {
     fun onDisconnect(wasOnline: Boolean, remainingMillis: Long?) {
         if (wasOnline) connectionRevision++
         if (remainingMillis == null) return
-        val requested = clock() + remainingMillis.coerceIn(0L, 5_000L)
+        val requested = clock() + remainingMillis.coerceIn(0L, SEND_RECOVERY_MS)
         deadline = deadline?.let { minOf(it, requested) } ?: requested.takeIf { wasOnline }
     }
 
@@ -83,6 +85,10 @@ internal data class FrozenRecoveryDraft(val scope: ConversationScope, val saved:
 
 internal fun SavedLocalRecoveryDraft.submission() =
     DraftSubmission(text, attachments.map { it.id.value }, revision, conversationId, clientMessageId)
+
+/** 回连后仍可能在订阅或附件准备阶段过期。等仓储登记真实轮次后再显示排队。 */
+internal fun DraftSubmission.keepsGenerationWhilePreparing(current: GenerationState): Boolean =
+    recoveryTarget != null || current == GenerationState.RUNNING
 
 /** 本地恢复的消息在请求交接前会先写入明确的未知状态。 */
 internal fun LocalSendAtom.afterRestart(localDraftIds: Set<String>): LocalSendAtom = when {

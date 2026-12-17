@@ -1,5 +1,6 @@
 package com.openandroidintelligence.mobile
 
+import com.openandroidintelligence.conversation.ports.SEND_RECOVERY_MS
 import android.content.Context
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
@@ -121,5 +122,3 @@ internal class RemoteNetworkContinuity(
         const val PROBE_MS = 500L
     }
 }
-
-internal const val SEND_RECOVERY_MS = 5_000L

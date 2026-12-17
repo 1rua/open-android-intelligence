@@ -69,6 +69,7 @@ import com.openandroidintelligence.conversation.ports.GenerationTracker
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.PendingDelivery
 import com.openandroidintelligence.conversation.ports.PendingDeliveryState
+import com.openandroidintelligence.conversation.ports.RecoveryDispatch
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.ConversationRepository
@@ -3691,20 +3692,9 @@ class WorkbenchController(
         return true
     }
 
-    /**
-     * Sends the current draft.
-     *
-     * A slash command or anything carrying an attachment is a hard boundary and
-     * goes straight out; plain text joins the debounce batch so the Agent sees
-     * one ordered aggregate input while every member keeps its identity.
-     */
-    fun sendDraft() {
-        sendDraft(com.openandroidintelligence.conversation.ports.MessageDeliveryMode.NORMAL)
-    }
-
-    fun sendDraft(delivery: com.openandroidintelligence.conversation.ports.MessageDeliveryMode) {
-        enqueueDraft(delivery)
-    }
+    /** 附件和斜杠命令单独发送，普通文本可合并，但保留每条消息的身份。 */
+    fun sendDraft() = sendDraft(MessageDeliveryMode.NORMAL)
+    fun sendDraft(delivery: MessageDeliveryMode) { enqueueDraft(delivery) }
 
     /** 返回已经进入本地时间线的消息身份，供助手确认这一次发送。 */
     fun enqueueDraft(delivery: com.openandroidintelligence.conversation.ports.MessageDeliveryMode =
@@ -3872,14 +3862,24 @@ class WorkbenchController(
         return localSendRecovery.connectionRevision
     }
 
-    private suspend fun prepareVerifiedDispatch(submission: DraftSubmission, threadId: String, revision: Long?, isRetry: Boolean) {
+    private suspend fun submitVerifiedMessage(
+        submission: DraftSubmission, threadId: String, message: OutgoingMessage, revision: Long?, isRetry: Boolean,
+    ): com.openandroidintelligence.conversation.ports.MessageAcceptance {
         val target = submission.recoveryTarget
-        if (target != null && revision != null) {
-            check(canDispatchRecoveryDraft(target, threadId, revision)) { "REMOTE_SUBMISSION_NOT_SENT" }
-            persistDispatchBoundary(threadId, listOf(ClientMessageId(submission.clientMessageId)))
-            check(canDispatchRecoveryDraft(target, threadId, revision)) { "REMOTE_SUBMISSION_NOT_SENT" }
-            localSendRecovery.forget(submission.clientMessageId)
-        } else if (isRetry) persistDispatchBoundary(threadId, listOf(ClientMessageId(submission.clientMessageId)))
+        if (target == null || revision == null) {
+            if (isRetry) persistDispatchBoundary(threadId, listOf(message.clientMessageId))
+            else submission.voiceAttempt?.requestStarted = true
+            return submitMessageToRepository(threadId, message)
+        }
+        val window = RecoveryDispatch {
+            if (!canDispatchRecoveryDraft(target, threadId, revision)) 0L
+            else target.deadline?.minus(localSendRecoveryClock()) ?: Long.MAX_VALUE
+        }
+        check(window.remainingMillis() > 0) { "REMOTE_SUBMISSION_NOT_SENT" }
+        persistDispatchBoundary(threadId, listOf(message.clientMessageId))
+        check(window.remainingMillis() > 0) { "REMOTE_SUBMISSION_NOT_SENT" }
+        return withContext(window) { submitMessageToRepository(threadId, message) }
+            .also { localSendRecovery.forget(submission.clientMessageId) }
     }
 
     private fun canDispatchRecoveryDraft(target: RecoverySendTarget, threadId: String, revision: Long): Boolean =
@@ -4055,7 +4055,7 @@ class WorkbenchController(
                     timeline = appendLocal(state.timeline, entry),
                     // 重试复用同一个 clientMessageId：先移除同 key 的旧占位行，避免重复渲染。
                     pendingBatch = state.pendingBatch.filterNot { it.key == entry.key } + entry,
-                    generation = if (state.generation == GenerationState.RUNNING) GenerationState.RUNNING else GenerationState.QUEUED,
+                    generation = if (submission.keepsGenerationWhilePreparing(state.generation)) state.generation else GenerationState.QUEUED,
                 ) }
 
                 if (eventJob?.isActive != true) {
@@ -4145,16 +4145,13 @@ class WorkbenchController(
                             if (acceptedId != null) {
                                 com.openandroidintelligence.conversation.ports.MessageAcceptance(acceptedId, message.clientMessageId.value)
                             } else {
-                                prepareVerifiedDispatch(submission, target, recoveryRevision, isRetry = true)
-                                submitMessageToRepository(target, message)
+                                submitVerifiedMessage(submission, target, message, recoveryRevision, isRetry = true)
                             }
                         }
                         else -> {
                             if (submission.isolatedThreadEpoch != null &&
                                 (threadEpoch != submission.isolatedThreadEpoch || activeThreadId != target)) return@launch
-                            prepareVerifiedDispatch(submission, target, recoveryRevision, isRetry = false)
-                            submission.voiceAttempt?.requestStarted = true
-                            submitMessageToRepository(target, message)
+                            submitVerifiedMessage(submission, target, message, recoveryRevision, isRetry = false)
                         }
                     }
                     if (acceptance.delivery == com.openandroidintelligence.conversation.ports.MessageDeliveryMode.QUEUE) {
@@ -4280,7 +4277,7 @@ class WorkbenchController(
                         submissionState = if (unknown) LocalSubmissionState.OUTCOME_UNKNOWN else LocalSubmissionState.FAILED,
                         submissionErrorCode = code, failure = failure)
                 } }
-                if (restoreRecoveryBeforeDispatch(submission)) return@launch
+                if (restoreRecoveryBeforeDispatch(submission, unknown)) return@launch
                 if (activeThreadId != sendTarget) { restoreInactiveFailedDraft(sendTarget, submission, drafts); return@launch }
                 // 未知结果保留原消息；输入框和错误提示仅更新其所属会话。
                 update { state ->
@@ -4334,8 +4331,10 @@ class WorkbenchController(
             )
         }
 
-    private fun restoreRecoveryBeforeDispatch(submission: DraftSubmission): Boolean {
-        if (submission.recoveryTarget == null || localSendRecovery.find(submission.clientMessageId) == null) return false
+    private fun restoreRecoveryBeforeDispatch(submission: DraftSubmission, unknown: Boolean): Boolean {
+        if (submission.recoveryTarget == null) return false
+        if (unknown) localSendRecovery.forget(submission.clientMessageId)
+        if (localSendRecovery.find(submission.clientMessageId) == null) return false
         restoreUnsentRecoveryDraft(submission)
         return true
     }

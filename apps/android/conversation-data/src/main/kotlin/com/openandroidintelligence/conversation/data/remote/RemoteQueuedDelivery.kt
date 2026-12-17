@@ -13,6 +13,7 @@ import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PendingDelivery
 import com.openandroidintelligence.conversation.ports.PendingDeliveryState
+import com.openandroidintelligence.conversation.ports.RecoveryDispatch
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.protocol.RemoteProtocolException
@@ -24,6 +25,7 @@ import java.io.IOException
 import java.util.UUID
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -35,7 +37,8 @@ private const val QUEUE_DISPATCH_DEFERRED = "REMOTE_QUEUE_DISPATCH_DEFERRED"
 
 /** 普通文本保留订阅失败的原始诊断，队列和附件需要确认尚未派发。 */
 internal suspend fun OutgoingMessage.ensureSubmissionFollow(ensureFollow: suspend () -> Unit) {
-    if (attachmentIds.isEmpty() && currentCoroutineContext()[QueuedSubmission] == null) return ensureFollow()
+    val context = currentCoroutineContext()
+    if (attachmentIds.isEmpty() && context[QueuedSubmission] == null && context[RecoveryDispatch] == null) return ensureFollow()
     try {
         ensureFollow()
     } catch (failure: ConversationFailureException) {
@@ -222,6 +225,9 @@ internal class PendingTurn(
     var awaitingTerminalEvidence = false
     val waitingForQueueDispatch get() = queuedHead != null && awaitingDispatch
 
+    fun provisionalAcceptance() = MessageAcceptance(message.clientMessageId.value, message.clientMessageId.value,
+        requestGeneration, message.delivery, authoritative = false)
+
     fun canOwn(ended: RemoteFollowTurnEnd): Boolean = !waitingForQueueDispatch &&
         (generation == ended.generationId || requestGeneration == ended.submittedGenerationId)
 
@@ -250,6 +256,52 @@ internal fun RemoteTimelineProjection.stageRemoteTurn(
     // 明确未送达的提交沿用原消息身份，已绑定或结束的轮次需要新身份。
     val generation = if (resolveGeneration(request) != request || terminal(request) != null) "$request:$attempt" else request
     return PendingTurn(message, members, generation, CompletableDeferred(lifetime), needsPreparation || head != null, attempt, head)
+}
+
+/** 未交给传输的预备轮次只撤销自身，不能结算新到的远端轮次。 */
+internal fun PendingTurn.abandonPreparation(target: RemoteTimelineProjection, now: Long) {
+    identityReady.complete(IdentityResolution.PROMPT_FINISHED)
+    if (ownsQueuedDispatch(target)) target.finishSubmission(requestGeneration, GenerationState.FAILED, null, now)
+}
+
+internal suspend fun RemoteSessionCarrier.prepareSubmission(sessionId: String) {
+    val prepare = promptPreparation ?: return
+    try {
+        prepare(sessionId)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: IllegalStateException) {
+        throw failure.asUnsentSubmission(SUBMISSION_NOT_SENT)
+    } catch (failure: IllegalArgumentException) {
+        throw failure.asUnsentSubmission(SUBMISSION_NOT_SENT)
+    } catch (failure: IOException) {
+        throw failure.asUnsentSubmission(SUBMISSION_NOT_SENT)
+    }
+}
+
+/** 恢复期派发前的错误交回正在等待的调用者，已发出的请求仍通过原生事件结算。 */
+internal suspend fun PendingTurn.runPrompt(
+    recovery: RemoteRecoveryDispatch?, settle: suspend (Exception) -> Unit, send: suspend () -> Unit,
+) {
+    suspend fun fail(cause: Exception) {
+        if (recovery != null && awaitingDispatch) recovery.reject(cause) else settle(cause)
+    }
+    try {
+        send()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: IllegalStateException) {
+        fail(failure)
+    } catch (failure: IllegalArgumentException) {
+        fail(failure)
+    } catch (failure: IOException) {
+        fail(failure)
+    } catch (failure: ArithmeticException) {
+        fail(failure)
+    } finally {
+        identityReady.complete(IdentityResolution.PROMPT_FINISHED)
+        queuedHead?.release()
+    }
 }
 
 internal suspend fun RemoteSessionCarrier.dispatchSubmission(

@@ -1,5 +1,6 @@
 package com.openandroidintelligence.mobile
 
+import com.openandroidintelligence.conversation.ports.SEND_RECOVERY_MS
 import kotlinx.coroutines.Job
 
 /** 首次进入后台后，只有当前用户工作能延长 Client 使用期。自动重连自身不计入。 */

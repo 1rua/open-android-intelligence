@@ -6,7 +6,6 @@ import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.gateway.remote.question.RemoteQuestionUpdate
 import com.openandroidintelligence.gateway.schema.JsonValue
-import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -599,44 +598,38 @@ class RemoteConversationRepository(
         submitMessage(activeConversationId() ?: throw RemoteSessionException("CONVERSATION_REQUIRED"), message)
     override suspend fun submitMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance {
         current()
-        message.ensureSubmissionFollow { ensureFollow(conversationId) }
+        val recovery = currentCoroutineContext()[RecoveryDispatch]?.let(::RemoteRecoveryDispatch)
+        recovery.beforeDeadline { message.ensureSubmissionFollow { ensureFollow(conversationId) } }
         if (message.delivery == MessageDeliveryMode.STEER) return steerMessage(conversationId, message)
         val head = currentCoroutineContext()[QueuedSubmission]
         head?.requireIdle(queueBlocked(conversationId))
         queueIfBusy(conversationId, message)?.let { return it }
         head?.beginPreparation()
-        val content = message.prepareRemoteContent { attachmentContent(conversationId, it) }
+        val content = recovery.beforeDeadline { message.prepareRemoteContent { attachmentContent(conversationId, it) } }
         val nativeSessionId = RemoteLocalIds.decode(conversationId)
-        val prepare = carrier.promptPreparation
+        val preparing = carrier.promptPreparation != null || recovery != null
         val turns = pending.computeIfAbsent(conversationId) { linkedMapOf() }
         val target = projection(conversationId)
-        val turn = stageSubmission(conversationId, message, target, turns, prepare != null, head)
-        scope.launch {
-            try {
-                if (prepare != null) {
-                    if (synchronized(turns) { turns[message.clientMessageId.value] !== turn }) return@launch
-                    try {
-                        prepare(nativeSessionId)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        throw RemoteSessionException("REMOTE_SUBMISSION_NOT_SENT", failure.conversationFailure(), RemoteDeliveryOutcome.NOT_SENT)
-                    }
-                }
-                val result = carrier.dispatchSubmission(nativeSessionId, turn, content, models[conversationId], preparing = prepare != null) {
-                    beginPromptDispatch(conversationId, turn)
+        val turn = stageSubmission(conversationId, message, target, turns, preparing, head)
+        val preparation = scope.launch {
+            turn.runPrompt(recovery, { settlePromptFailure(conversationId, turn, it) }) {
+                if (preparing && !isCurrentTurn(conversationId, turn)) return@runPrompt
+                carrier.prepareSubmission(nativeSessionId)
+                val result = carrier.dispatchSubmission(nativeSessionId, turn, content, models[conversationId], preparing) {
+                    beginPromptDispatch(conversationId, turn, recovery)
                 }
                 settlePromptResult(conversationId, turn, result)
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (cause: Exception) {
-                settlePromptFailure(conversationId, turn, cause)
-            } finally {
-                turn.identityReady.complete(IdentityResolution.PROMPT_FINISHED)
-                head?.release()
             }
         }
-        return MessageAcceptance(message.clientMessageId.value, message.clientMessageId.value, turn.requestGeneration,
-            message.delivery, authoritative = false)
+        recovery?.await(preparation) {
+            withSessionLock(conversationId) {
+                synchronized(turns) { turns.remove(message.clientMessageId.value, turn) }
+                synchronized(target) { turn.abandonPreparation(target, clock()) }
+                activeConversationChanged()
+            }
+            scheduleDeliveryRetry(conversationId)
+        }
+        return turn.provisionalAcceptance()
     }
 
     private suspend fun queueIfBusy(id: String, message: OutgoingMessage): MessageAcceptance? {
@@ -747,11 +740,12 @@ class RemoteConversationRepository(
         synchronized(turns) { turns[turn.message.clientMessageId.value] === turn }
     } == true
 
-    private suspend fun beginPromptDispatch(id: String, turn: PendingTurn) = withSessionLock(id) {
+    private suspend fun beginPromptDispatch(id: String, turn: PendingTurn, recovery: RemoteRecoveryDispatch?) = withSessionLock(id) {
         current()
         if (!isCurrentTurn(id, turn)) throw CancellationException("REMOTE_SUBMISSION_CANCELLED")
         val target = projection(id)
         turn.queuedHead?.requireIdle(!synchronized(target) { turn.ownsQueuedDispatch(target) })
+        recovery?.begin()
         consumeQueueHead(turn)
         turn.awaitingDispatch = false
     }
