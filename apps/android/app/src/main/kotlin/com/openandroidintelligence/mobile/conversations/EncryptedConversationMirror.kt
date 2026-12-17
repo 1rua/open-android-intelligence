@@ -874,7 +874,6 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         val previous = documents.readTimelineRow(id, incoming.id)
         if (isLateFailedStreaming(id, incoming)) return previous?.takeIf { it.generationId == incoming.generationId }
         if (incompleteBodyIsRetracted(id, incoming, previous, page.projectionRetractions[incoming.id])) return previous
-        if (incoming.cannotReplaceFinalReply(previous)) return previous
         val row = retainTimelineFailure(incoming.retainingVerifiedBody(previous).retainingTimelineEvidence(previous), previous)
         val content = contentRevision(id, row.id)
         if (content.snapshotDeleted) return row
@@ -1347,7 +1346,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     private fun prepareUpsert(
         id: String, incoming: TimelineMessage, previous: TimelineMessage?, revision: ContentRevision, eventRevision: Long,
     ): TimelineMessage? {
-        if (incompleteBodyIsRetracted(id, incoming, previous) || incoming.cannotReplaceFinalReply(previous)) return null
+        if (incompleteBodyIsRetracted(id, incoming, previous)) return null
         val upsert = retainTimelineFailure(incoming.retainingVerifiedBody(previous).retainingTimelineEvidence(previous), previous)
         val verifiesOldBody = upsert.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE && !revision.tombstoned &&
             previous?.bodyOrigin == MessageBodyOrigin.UNVERIFIED

@@ -243,6 +243,8 @@ class NativeTimelineMirrorFactsTest {
             val lateProgress = original.copy(parts = listOf(MessagePart.Text("迟到进度")), state = "STREAMING",
                 replyPhase = ReplyPhase.PROGRESS)
             writer.applyAndCommit(VerifiedConversationEvent.TimelineUpsert("late-progress", 3, 25, lateProgress))
+            val lateComplete = original.copy(parts = listOf(MessagePart.Text("迟到的无阶段旧正文")))
+            writer.applyAndCommit(VerifiedConversationEvent.TimelineUpsert("late-complete", 4, 26, lateComplete))
         } finally {
             writer.closeStore()
         }
@@ -251,8 +253,14 @@ class NativeTimelineMirrorFactsTest {
             val row = OfflineMirrorRepository(reopened).timeline(conversation.value, PageRequest()).messages.single()
             assertEquals(original.parts, row.parts)
             assertEquals(ReplyPhase.FINAL, row.replyPhase)
+            assertEquals("CONFIRMED", row.state)
             assertEquals(12L, row.historySequence)
             assertEquals(4L, row.orderSequence)
+            assertEquals(20L, row.bodyVisibilityRevision)
+            reopened.applyAndCommit(VerifiedConversationEvent.TimelineTombstoned(
+                "withdraw", 5, row.id, 24, conversation, projectionOnly = true,
+            ))
+            assertTrue(OfflineMirrorRepository(reopened).timeline(conversation.value, PageRequest()).messages.isEmpty())
         } finally {
             reopened.wipe()
         }

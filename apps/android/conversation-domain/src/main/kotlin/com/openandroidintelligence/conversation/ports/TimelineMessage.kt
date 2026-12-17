@@ -55,6 +55,8 @@ data class TimelineMessage(
     val historySequence: Long? = null,
     /** 此消息之后有独立决策点。即使决策卡不可恢复，执行过程也从此分段。 */
     val endsExecutionSegment: Boolean = false,
+    /** 当前快照明确隐藏了部分正文。后续合并只能展示该快照仍允许显示的块。 */
+    val hasHiddenBodyBlocks: Boolean = false,
 ) {
     val bodyVisibilityRevision: Long get() = when {
         bodyOrigin == MessageBodyOrigin.UNVERIFIED -> 0L
@@ -77,6 +79,25 @@ data class TimelineMessage(
     fun retainingVerifiedBody(previous: TimelineMessage?): TimelineMessage =
         retainingExecutionBoundary(previous).retainingAssistantBody(previous)
 
+    /** 流式终答仍可追加分片，确认后的正文只接受同阶段更新或显式撤回。 */
+    val hasConfirmedFinalBody: Boolean
+        get() = replyPhase == ReplyPhase.FINAL && state == "CONFIRMED" &&
+            parts.any { it is MessagePart.Attachment || it is MessagePart.Text && it.value.isNotBlank() }
+
+    /** 迟到播报和无阶段快照仍能补齐附件、工具和位置，不能用旧文字替换终答。 */
+    fun retainingReplyEvidence(previous: TimelineMessage?): TimelineMessage {
+        if (previous == null || previous.id != id || hasConflictingConversation(previous)) return this
+        val phase = replyPhase.mergeEvidence(previous.replyPhase)
+        if (phase == replyPhase) return this
+        if (!previous.hasConfirmedFinalBody || !canShareAssistantBody(previous)) {
+            return copy(replyPhase = phase)
+        }
+        return withAssistantBodyFrom(previous).copy(
+            replyPhase = phase, state = previous.state, generationId = generationId ?: previous.generationId,
+            hasUnverifiedBody = true, hasHiddenBodyBlocks = previous.hasHiddenBodyBlocks,
+        )
+    }
+
     /** 只在同一会话的同一条消息补证，避免把决策边界赋给别的轮次。 */
     fun retainingExecutionBoundary(previous: TimelineMessage?): TimelineMessage {
         if (endsExecutionSegment || previous?.endsExecutionSegment != true) return this
@@ -94,10 +115,13 @@ data class TimelineMessage(
     }
 
     private fun retainingAssistantBody(previous: TimelineMessage?): TimelineMessage {
-        if (previous == null || !canRetainBodyFrom(previous)) return this
+        if (previous == null || !hasUnverifiedBody || !canShareAssistantBody(previous)) return this
+        return withAssistantBodyFrom(previous)
+    }
 
+    private fun withAssistantBodyFrom(previous: TimelineMessage): TimelineMessage {
         val previousBodyLength = previous.parts.filterIsInstance<MessagePart.Text>().sumOf { it.value.length }
-        if (previousBodyLength == 0 && !previous.hasReasoningSteps) return this
+        if (previousBodyLength == 0 && !previous.hasReasoningSteps && !previous.hasConfirmedFinalBody) return this
 
         val previousTools = previous.timelineSteps.filterIsInstance<ExecutionTimelineStep.ToolCallStep>()
         val incomingTools = timelineSteps.filterIsInstance<ExecutionTimelineStep.ToolCallStep>()
@@ -113,8 +137,8 @@ data class TimelineMessage(
         )
     }
 
-    private fun canRetainBodyFrom(previous: TimelineMessage): Boolean =
-        hasUnverifiedBody && id == previous.id && conversationId != null && conversationId == previous.conversationId &&
+    private fun canShareAssistantBody(previous: TimelineMessage): Boolean =
+        !hasHiddenBodyBlocks && id == previous.id && conversationId != null && conversationId == previous.conversationId &&
             hasVerifiedAssistantProjection() && previous.hasVerifiedAssistantProjection()
 
     private fun retainBodyAttachments(previousParts: List<MessagePart>): List<MessagePart> {

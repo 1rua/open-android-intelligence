@@ -10,8 +10,4 @@ enum class ReplyPhase {
         this == PROGRESS || other == PROGRESS -> PROGRESS
         else -> UNKNOWN
     }
-
-    /** 已确认的终答不能被旧播报或重新送达的起始帧覆盖。 */
-    fun rejectsEarlierBody(incoming: ReplyPhase, streaming: Boolean): Boolean =
-        this == FINAL && (incoming == PROGRESS || streaming && incoming == UNKNOWN)
 }

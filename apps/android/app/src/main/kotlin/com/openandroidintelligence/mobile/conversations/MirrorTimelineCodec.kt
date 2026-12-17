@@ -68,6 +68,7 @@ internal fun message(m: TimelineMessage): Map<String,Any?> = mapOf("id" to m.id,
     } },
     "orderSequence" to m.orderSequence,"bodyOrigin" to m.bodyOrigin.name,"hasUnverifiedBody" to m.hasUnverifiedBody,
     "verifiedBodyRevision" to m.verifiedBodyRevision,"failure" to m.failure?.let(::encodeFailure),
+    "hasHiddenBodyBlocks" to m.hasHiddenBodyBlocks,
     "replyPhase" to m.replyPhase.name, "historySequence" to m.historySequence, "endsExecutionSegment" to m.endsExecutionSegment)
 internal fun decodeMessage(o: JsonValue.JObject) = TimelineMessage(str(o,"id"),str(o,"sender"),decodeParts(o),
     JsonFields.long(o,"timestamp") ?: 0L,str(o,"state"),JsonFields.string(o,"conversationId")?.let(::ConversationId),
@@ -84,6 +85,7 @@ internal fun decodeMessage(o: JsonValue.JObject) = TimelineMessage(str(o,"id"),s
     orderSequence=JsonFields.long(o,"orderSequence"),bodyOrigin=bodyOrigin(o),
     hasUnverifiedBody=JsonFields.bool(o,"hasUnverifiedBody") == true,
     verifiedBodyRevision=JsonFields.long(o,"verifiedBodyRevision"),failure=decodeFailure(o),
+    hasHiddenBodyBlocks=JsonFields.bool(o,"hasHiddenBodyBlocks") == true,
     replyPhase=ReplyPhase.entries.firstOrNull { it.name == JsonFields.string(o,"replyPhase") } ?: ReplyPhase.UNKNOWN,
     historySequence=JsonFields.long(o,"historySequence"), endsExecutionSegment=JsonFields.bool(o,"endsExecutionSegment") == true)
 
@@ -139,7 +141,7 @@ internal fun SqliteConversationRecords.retainLiveRows(id: String, liveIds: List<
 /** 同一行的已确认终答和归档顺序在旧格式快照缺省时继续有效。 */
 internal fun TimelineMessage.retainingTimelineEvidence(previous: TimelineMessage?): TimelineMessage {
     if (previous == null) return this
-    return copy(replyPhase = replyPhase.mergeEvidence(previous.replyPhase),
+    return retainingReplyEvidence(previous).copy(
         historySequence = historySequence ?: previous.historySequence,
         orderSequence = previous.orderSequence ?: orderSequence)
 }
@@ -148,9 +150,6 @@ internal fun TimelineMessage.addingOlderTimelineEvidence(previous: TimelineMessa
     copy(replyPhase = previous.replyPhase.mergeEvidence(replyPhase),
         historySequence = historySequence ?: previous.historySequence, orderSequence = orderSequence ?: previous.orderSequence)
         .retainingExecutionBoundary(previous)
-
-internal fun TimelineMessage.cannotReplaceFinalReply(previous: TimelineMessage?): Boolean =
-    previous?.replyPhase?.rejectsEarlierBody(replyPhase, state.equals("STREAMING", true)) == true
 
 private fun decodeTimelineRow(bytes: ByteArray): TimelineMessage =
     decodeMessage(JsonFields.obj(Json.parse(bytes.decodeToString())) ?: throw MirrorRecordCorruptionException())

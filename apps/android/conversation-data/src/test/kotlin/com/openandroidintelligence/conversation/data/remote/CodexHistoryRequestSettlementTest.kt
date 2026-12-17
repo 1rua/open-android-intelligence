@@ -44,6 +44,7 @@ class CodexHistoryRequestSettlementTest {
             assertEquals(ReplyPhase.FINAL, updates.last().message.replyPhase)
             send("commentary", "正在读取。")
             send(null, "正在读取。", completed = false)
+            send(null, "正在读取。")
             assertEquals(setOf("same"), updates.map { it.message.id }.toSet())
             assertEquals(setOf(ReplyPhase.FINAL), updates.drop(1).map { it.message.replyPhase }.toSet())
             assertEquals(listOf(MessagePart.Text("读取完成。")), updates.last().message.parts)
@@ -52,25 +53,46 @@ class CodexHistoryRequestSettlementTest {
     }
 
     @Test fun `同条实时播报可由归档升级为终答且旧归档不能降级`() = runTest {
+        verifyArchivedFinal { text, phase ->
+            numberedEvent(1, "assistant/message", "message" to archiveReply("same", text, phase))
+        }
+    }
+
+    @Test fun `仅消息声明来源的旧归档也用真实终答替换已完成播报`() = runTest {
+        verifyArchivedFinal(replyRecord = ::legacyAnswer)
+        verifyArchivedFinal(initialPhase = null, replyRecord = ::legacyAnswer)
+    }
+
+    private fun legacyAnswer(text: String, phase: String?): JsonValue {
+        val message = obj("id" to "same", "role" to "assistant", "phase" to phase,
+            "source" to obj("kind" to "model", "provider" to "codex"),
+            "content" to listOf(obj("type" to "text", "text" to text)))
+        return obj("type" to "event", "event" to obj("seq" to 1, "type" to "assistant/message",
+            "time" to 1001, "surfaceOp" to "append", "data" to obj("turn" to 1, "step" to 1, "message" to message)))
+    }
+
+    private suspend fun TestScope.verifyArchivedFinal(
+        initialPhase: String? = "commentary", replyRecord: (String, String?) -> JsonValue,
+    ) {
         var records = emptyList<JsonValue>()
         val history = CodexHistoryChannel { obj("cursor" to 2, "nextTurn" to 1, "records" to records,
             "header" to obj("id" to "codex:$CODEX_HISTORY_TEST_THREAD")) }
         withCodexRepository(history) { repository ->
             repository.timeline(local, PageRequest())
-            history.emitItem(obj("id" to "same", "type" to "agentMessage", "text" to "读取完成。",
-                "phase" to "commentary"), turnId = nativeTurn)
+            history.emitItem(obj("id" to "same", "type" to "agentMessage", "text" to "正在读取。",
+                "phase" to initialPhase), turnId = nativeTurn)
             runCurrent()
             for (phase in listOf("final_answer", "commentary", null)) {
-                val text = if (phase == "commentary") "正在读取。" else "读取完成。"
+                val text = if (phase == "final_answer") "读取完成。" else "正在读取。"
                 records = listOf(
                     numberedEvent(0, "turn/start", "nativeTurnId" to nativeTurn),
-                    numberedEvent(1, "assistant/message", "message" to archiveReply("same", text, phase)),
+                    replyRecord(text, phase),
                     numberedEvent(2, "turn/end", "nativeTurnId" to nativeTurn, "reason" to obj("kind" to "completed")),
                 )
                 val reply = repository.timeline(local, PageRequest()).messages.single()
                 assertEquals("same", reply.id)
                 assertEquals(ReplyPhase.FINAL, reply.replyPhase)
-                assertEquals(listOf(MessagePart.Text("读取完成。")), reply.parts)
+                assertEquals("本次归档阶段为 $phase", listOf(MessagePart.Text("读取完成。")), reply.parts)
             }
         }
     }

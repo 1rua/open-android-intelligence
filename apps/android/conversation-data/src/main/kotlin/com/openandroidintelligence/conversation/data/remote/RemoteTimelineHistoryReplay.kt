@@ -284,7 +284,7 @@ private fun RemoteTimelineProjection.applyCodexArchiveRecord(
     }
     // 明确隐藏正文时沿用普通历史的逐块过滤，不沿用此前的已验证正文。
     if (previous == null || sourceRecord.hasHiddenCodexArchiveBody()) return replay(sourceRecord)
-    if (previous.lacksVerifiedCodexBody() && sourceRecord.verifiedCodexArchiveText().isNotBlank()) {
+    if (previous.needsArchiveBody(sourceRecord)) {
         return replayCodexArchiveBody(previous) { replay(sourceRecord) }
     }
     val completed = completeCodexArchiveStream(previous, sourceRecord, archiveCompletion)

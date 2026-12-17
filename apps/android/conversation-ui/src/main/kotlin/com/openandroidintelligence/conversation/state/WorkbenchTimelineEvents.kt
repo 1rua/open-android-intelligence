@@ -170,11 +170,11 @@ internal fun GenerationState.isTurnProgress(): Boolean =
 /** 归档缺少阶段标记时保留已经证实的实时阶段。 */
 internal fun TimelineMessage.withExistingTimelinePosition(previous: TimelineMessage?): TimelineMessage {
     if (previous == null) return this
-    val phase = replyPhase.mergeEvidence(previous.replyPhase)
+    val reply = retainingReplyEvidence(previous)
     val order = orderSequence ?: previous.orderSequence
     val sequence = historySequence ?: previous.historySequence
-    if (phase == replyPhase && order == orderSequence && sequence == historySequence) return this
-    return copy(replyPhase = phase, orderSequence = order, historySequence = sequence)
+    if (order == orderSequence && sequence == historySequence) return reply
+    return reply.copy(orderSequence = order, historySequence = sequence)
 }
 
 /** 按首次到达的位置插入决策卡，状态更新不会让提问越过后续步骤。 */

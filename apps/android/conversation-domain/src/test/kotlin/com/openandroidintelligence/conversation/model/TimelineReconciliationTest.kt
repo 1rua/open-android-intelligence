@@ -11,6 +11,34 @@ class TimelineReconciliationTest {
     private val question = listOf(MessagePart.Text("Question"))
     private val read = NativeExecutionStep("read", "start", "read", "{}")
 
+    @Test fun `迟到的播报或无标记快照独立补证附件和工具但保留已确认的终答`() {
+        val answer = reply("Answer", "turn", 2).copy(replyPhase = ReplyPhase.FINAL)
+        val attachment = MessagePart.Attachment(AttachmentDraftId("photo"), "photo.png", "image/png")
+        for (phase in listOf(ReplyPhase.PROGRESS, ReplyPhase.UNKNOWN)) {
+            val snapshot = answer.copy(parts = listOf(MessagePart.Text("Progress"), attachment),
+                executionSteps = listOf(read), historySequence = 9, replyPhase = phase)
+            val updated = snapshot.retainingReplyEvidence(answer)
+            assertEquals(answer.parts + attachment, updated.parts)
+            assertEquals(listOf(read), updated.executionSteps)
+            assertEquals(9L, updated.historySequence)
+            assertEquals(ReplyPhase.FINAL, updated.replyPhase)
+            val redacted = snapshot.copy(parts = listOf(attachment), hasHiddenBodyBlocks = true).retainingReplyEvidence(answer)
+            assertEquals(listOf(attachment), redacted.parts)
+            val late = snapshot.copy(parts = listOf(MessagePart.Text("Progress"))).retainingReplyEvidence(redacted)
+            assertEquals(listOf(attachment), late.parts)
+        }
+    }
+
+    @Test fun `流式终答接收无标记续文且显式终答仍能更新已确认正文`() {
+        val partial = reply("First", "turn", 2).copy(replyPhase = ReplyPhase.FINAL, state = "STREAMING")
+        val completed = partial.copy(parts = listOf(MessagePart.Text("First part")), replyPhase = ReplyPhase.UNKNOWN,
+            state = "CONFIRMED").retainingReplyEvidence(partial)
+        assertEquals(listOf(MessagePart.Text("First part")), completed.parts)
+        assertEquals(ReplyPhase.FINAL, completed.replyPhase)
+        val correction = completed.copy(parts = listOf(MessagePart.Text("Corrected")))
+        assertEquals(correction, correction.retainingReplyEvidence(completed))
+    }
+
     @Test fun `旧轮补页不能越过已有归档行拆散同轮实时增量`() {
         val first = reply("first", "current", 1).copy(historySequence = 10)
         val tail = reply("tail", "current", 2)

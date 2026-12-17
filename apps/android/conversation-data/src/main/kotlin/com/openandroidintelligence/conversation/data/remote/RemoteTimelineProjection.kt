@@ -1537,7 +1537,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     private fun projectCodexAgentDelta(params: JsonValue, source: Source): List<VerifiedConversationEvent> {
         if (!RemoteBodyVisibility.allowsAssistantBody(params)) return emptyList()
         val id = params.requiredText("itemId")
-        if (id in hiddenCodexItems || rows[id]?.rejectsEarlierBody(ReplyPhase.UNKNOWN, true) == true) return emptyList()
+        if (id in hiddenCodexItems || rows[id]?.hasConfirmedFinalBody == true) return emptyList()
         val buffer = codexAgentMessages.getOrPut(id) { StringBuilder() }
         buffer.append(params.text("delta").orEmpty())
         val turn = params.text("turnId") ?: currentTurn(source)
@@ -2207,8 +2207,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             timelineSteps = timelineSteps,
             orderSequence = rowOrder,
             historySequence = source.archiveSequenceFor(previous),
-            replyPhase = (previous?.replyPhase ?: ReplyPhase.UNKNOWN).mergeEvidence(phase ?: ReplyPhase.UNKNOWN),
-        ).retainingExecutionBoundary(previous)
+            replyPhase = phase ?: ReplyPhase.UNKNOWN,
+        ).retainingExecutionBoundary(previous).retainingReplyEvidence(previous)
         rows[id] = row
         rowHistorical[id] = source.historical
         return listOf(VerifiedConversationEvent.TimelineUpsert(
@@ -2474,9 +2474,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         previous: TimelineMessage?, clientId: ClientMessageId?,
     ): TimelineMessage {
         val generation = rowGeneration(placement.id, placement.generation, previous)
-        if (previous != null && frame.retainsFinalBody(previous, placement.streaming)) {
-            return previous.copy(generationId = generation, historySequence = placement.source.archiveSequenceFor(previous))
-        }
         val rawParts = frame.rawParts(extracted.parts)
         val steps = extracted.timelineSteps
         val sanitized = ContextInjectionFilter.sanitizeParts(
@@ -2501,8 +2498,9 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE,
             hasUnverifiedBody = frame.hasUnverifiedBody(rawParts),
             historySequence = placement.source.archiveSequenceFor(previous),
-            replyPhase = frame.replyPhase().mergeEvidence(previous?.replyPhase ?: ReplyPhase.UNKNOWN),
-        ).retainingVerifiedBody(previous)
+            replyPhase = frame.replyPhase(),
+            hasHiddenBodyBlocks = frame.hasExplicitlyHiddenBody(),
+        ).retainingVerifiedBody(previous).retainingReplyEvidence(previous)
     }
 
     private fun suppressProjectedMessage(

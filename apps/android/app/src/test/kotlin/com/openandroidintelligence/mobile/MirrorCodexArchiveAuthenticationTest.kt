@@ -10,6 +10,7 @@ import com.openandroidintelligence.conversation.data.remote.RemoteWorkspace
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.LocalTimelineCorruptionException
 import com.openandroidintelligence.conversation.model.MessagePart
+import com.openandroidintelligence.conversation.model.ReplyPhase
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.PageRequest
@@ -60,6 +61,37 @@ class MirrorCodexArchiveAuthenticationTest {
     private val key = object : AesGcmKeyProvider {
         override fun getOrCreate() = SecretKeySpec(ByteArray(32) { 41 }, "AES")
         override fun delete() = Unit
+    }
+
+    @Test fun `冷重开归档隐藏终答正文后镜像只保留可见图片`() = runBlocking {
+        val original = TimelineMessage("answer", "assistant", listOf(MessagePart.Text("待撤回")), 1,
+            conversationId = ConversationId(local), bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE, replyPhase = ReplyPhase.FINAL)
+        val writer = mirror()
+        try {
+            val revision = writer.openRemoteProjectionSource().invoke()
+            writer.applyAndCommit(VerifiedConversationEvent.TimelineUpsert("final", 1, revision, original))
+        } finally {
+            writer.closeStore()
+        }
+        val reopened = mirror()
+        val blocks = listOf(
+            Json.of(mapOf("type" to "text", "text" to "待撤回", "visibility" to "model_only")),
+            Json.of(mapOf("type" to "image", "id" to "visible", "mimeType" to "image/png")),
+        )
+        val remote = codexRepository(reopened, session, listOf(original.id), blocks = blocks)
+        try {
+            val parts = MirroredConversationRepository(remote, reopened).completeTimeline(local).messages.single().parts
+            assertTrue(parts.single() is MessagePart.Attachment)
+        } finally {
+            remote.close()
+            reopened.closeStore()
+        }
+        val offline = mirror()
+        try {
+            assertTrue(requireNotNull(offline.timeline(local)).messages.single().parts.single() is MessagePart.Attachment)
+        } finally {
+            offline.wipe()
+        }
     }
 
     @Test fun `单条密文认证失败时通知对账仍读取后续候选`() = runBlocking {
@@ -353,8 +385,9 @@ internal fun CoroutineScope.codexRepository(
     ids: List<String>,
     allocateProjectionRevision: (() -> Long)? = store.openRemoteProjectionSource(),
     diff: String? = null,
+    blocks: List<JsonValue>? = null,
 ): RemoteConversationRepository {
-    val channel = CodexHistoryChannel(session, ids, diff)
+    val channel = CodexHistoryChannel(session, ids, diff, blocks)
     val endpoint = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin),
         "account", "host", BackendId("codex"), "project")
     val workspace = RemoteWorkspace(AgentEndpoint(endpoint, "测试工作区"), "/fixture")
@@ -363,7 +396,9 @@ internal fun CoroutineScope.codexRepository(
     ).apply { bindCodexArchiveEvidence(store::readCodexArchiveEvidence) }
 }
 
-private class CodexHistoryChannel(private val session: String, ids: List<String>, diff: String?) : RemoteRpcChannel {
+private class CodexHistoryChannel(
+    private val session: String, ids: List<String>, diff: String?, private val blocks: List<JsonValue>?,
+) : RemoteRpcChannel {
     private val records = ids.mapIndexed { index, id -> assistant(index + 1, id) } + listOfNotNull(diff?.let(::turnDiff))
     override val scope = RemoteRpcConnectionScope("https://gateway.example", "account", "host", "client", "next", 2)
     override val capabilities = setOf("codex.appserver.v1")
@@ -385,7 +420,7 @@ private class CodexHistoryChannel(private val session: String, ids: List<String>
         "type" to "assistant/message", "seq" to seq, "time" to seq, "surfaceOp" to "append",
         "data" to obj("message" to obj("id" to id, "role" to "assistant",
             "source" to obj("kind" to "model", "provider" to "codex"),
-            "content" to listOf(obj("type" to "text", "text" to "归档正文")))),
+            "content" to (blocks ?: listOf(obj("type" to "text", "text" to "归档正文"))))),
     ))
 
     private fun turnDiff(diff: String): JsonValue = obj("method" to "turn/diff/updated", "params" to obj(

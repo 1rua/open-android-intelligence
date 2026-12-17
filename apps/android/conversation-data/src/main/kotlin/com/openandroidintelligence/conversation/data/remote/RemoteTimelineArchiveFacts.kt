@@ -40,25 +40,31 @@ internal fun JsonValue.timelineReplyPhase(): ReplyPhase = when (nonBlankText("ph
     else -> ReplyPhase.UNKNOWN
 }
 
+private fun JsonValue.archiveReplyPhase(): ReplyPhase {
+    val data = historyEvent().at("data")
+    val message = data?.at("message") ?: data
+    return message?.timelineReplyPhase()?.takeUnless { it == ReplyPhase.UNKNOWN }
+        ?: data?.timelineReplyPhase() ?: ReplyPhase.UNKNOWN
+}
+
+/** 旧归档将阶段标记放在消息或事件数据上。只用核验过的终答替换同条播报。 */
+internal fun TimelineMessage.needsArchiveBody(record: JsonValue): Boolean {
+    val confirmsFinal = replyPhase != ReplyPhase.FINAL && record.archiveReplyPhase() == ReplyPhase.FINAL
+    return (lacksVerifiedCodexBody() || confirmsFinal) && record.verifiedCodexArchiveText().isNotBlank()
+}
+
 /** 同一原生条目的归档可以补齐顺序和阶段，保留原先已经核验的正文。 */
 internal fun TimelineMessage.withArchiveTimelineFacts(record: JsonValue, generation: String?): TimelineMessage {
     val event = record.historyEvent()
-    val data = event.at("data")
-    val message = data?.at("message") ?: data
-    val phase = message?.timelineReplyPhase()?.takeUnless { it == ReplyPhase.UNKNOWN }
-        ?: data?.timelineReplyPhase() ?: ReplyPhase.UNKNOWN
     return copy(
         generationId = generation ?: generationId,
-        replyPhase = replyPhase.mergeEvidence(phase),
+        replyPhase = replyPhase.mergeEvidence(record.archiveReplyPhase()),
         historySequence = minOf(
             historySequence ?: Long.MAX_VALUE,
             event.number("seq")?.takeIf { it >= 0 } ?: Long.MAX_VALUE,
         ).takeUnless { it == Long.MAX_VALUE },
     )
 }
-
-internal fun TimelineMessage.rejectsEarlierBody(incoming: ReplyPhase, streaming: Boolean): Boolean =
-    state == "CONFIRMED" && replyPhase.rejectsEarlierBody(incoming, streaming)
 
 internal fun ReplyPhase.wirePhase(): String? = when (this) {
     ReplyPhase.UNKNOWN -> null
@@ -68,10 +74,6 @@ internal fun ReplyPhase.wirePhase(): String? = when (this) {
 
 internal fun RemoteMessageFrame.replyPhase(): ReplyPhase =
     body.timelineReplyPhase().takeUnless { it == ReplyPhase.UNKNOWN } ?: envelope.timelineReplyPhase()
-
-/** 归档可补充原轮次和位置。迟到播报不得改写已经确认的正文，显式撤回仍走可见性校验。 */
-internal fun RemoteMessageFrame.retainsFinalBody(previous: TimelineMessage, streaming: Boolean): Boolean =
-    role == "assistant" && !hasExplicitlyHiddenBody() && previous.rejectsEarlierBody(replyPhase(), streaming)
 
 internal fun JsonValue.hasDurableHumanSource(message: JsonValue): Boolean =
     (RemoteBodyVisibility.sourceKind(message) ?: RemoteBodyVisibility.sourceKind(this)) == "user"
