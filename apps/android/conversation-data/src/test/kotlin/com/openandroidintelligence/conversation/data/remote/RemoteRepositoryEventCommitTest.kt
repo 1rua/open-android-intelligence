@@ -10,6 +10,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -70,6 +71,26 @@ class RemoteRepositoryEventCommitTest {
         } finally {
             collector.cancel()
             repository.close()
+            rpc.close()
+        }
+    }
+
+    @Test fun 断线清理时已订阅和迟到的工作台都能结束收集() = runTest {
+        val rpc = RemoteRpcSession(identity, setOf("codex.appserver.v1"), RemoteStreamTestHost(), backgroundScope)
+        val carrier = CodexSessionCarrier(rpc)
+        val repository = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { null })
+        val events = repository.observeEvents(ConversationScope("fixture-profile", "fixture-endpoint", "fixture-account", "fixture-install"))
+        try {
+            val active = backgroundScope.launch { events.collect() }
+            runCurrent()
+            assertFalse(active.isCompleted)
+            repository.close()
+            // 工作台已取得事件流，协程在断开旧连接后才被调度。
+            val late = backgroundScope.launch { events.collect() }
+            runCurrent()
+            assertTrue(active.isCompleted)
+            assertTrue(late.isCompleted)
+        } finally {
             rpc.close()
         }
     }

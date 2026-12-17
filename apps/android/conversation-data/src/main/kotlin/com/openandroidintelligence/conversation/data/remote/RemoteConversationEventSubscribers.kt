@@ -23,7 +23,9 @@ internal class RemoteConversationEventSubscribers(
 ) {
     private data class DispatchedEvent(val event: VerifiedConversationEvent, val ack: CompletableDeferred<Unit>)
 
+    // 直接迭代写时复制快照，避免最后一个订阅退出时分两次读取大小和元素。
     private val subscribers = CopyOnWriteArrayList<Channel<DispatchedEvent>>()
+    @Volatile private var closed = false
     private val diagnostics = RemoteStreamDiagnostics(generation, scope)
 
     suspend fun observeOnEvent(block: suspend () -> Unit) {
@@ -31,7 +33,7 @@ internal class RemoteConversationEventSubscribers(
     }
 
     suspend fun publish(event: VerifiedConversationEvent) {
-        for (channel in subscribers.toList()) {
+        for (channel in subscribers) {
             val ack = CompletableDeferred<Unit>()
             inFlightEventBarriers.update { it + 1 }
             ack.invokeOnCompletion { inFlightEventBarriers.update { count -> (count - 1).coerceAtLeast(0) } }
@@ -61,6 +63,8 @@ internal class RemoteConversationEventSubscribers(
         )
         subscribers.add(channel)
         try {
+            // 先登记再检查关闭标志，确保与关闭并发时也能结束收集。
+            if (closed) return@flow
             for (item in channel) {
                 try {
                     diagnostics.observeWait(WaitStage.REPOSITORY_CONSUME) { emit(item.event) }
@@ -75,8 +79,9 @@ internal class RemoteConversationEventSubscribers(
     }
 
     fun close() {
+        closed = true
         diagnostics.close()
-        subscribers.toList().forEach { it.cancel() }
+        for (channel in subscribers) channel.cancel()
         subscribers.clear()
     }
 
