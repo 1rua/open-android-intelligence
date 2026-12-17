@@ -207,8 +207,8 @@ class WorkbenchController(
     var conversationNoticeText: (Int) -> String? = { null }
     /** 本地浏览位置归属不随同账号连接所有者重建而变化。 */
     val localConversationScope: ConversationScope get() = scopeFactory()
-    private var remoteConversationOnline = initialOnline
-    private var remoteSendSupported = true
+    @Volatile private var remoteConversationOnline = initialOnline
+    @Volatile private var remoteSendSupported = true
 
     internal var localSendRecoveryClock: () -> Long = android.os.SystemClock::elapsedRealtime
     private val localSendRecovery = WorkbenchLocalSendRecovery { localSendRecoveryClock() }
@@ -884,7 +884,7 @@ class WorkbenchController(
     private val timelineEvents = WorkbenchTimelineEvents(mirrored, mirroredRevisions)
     private val timelineReplies = WorkbenchTimelineReplies(mirrored, timelineEvents, authoritativeMessageIds) { _state.value.pendingBatch }
     private val streamPresentations = mutableMapOf<String, MessageStreamPresentation>()
-    private var threadEpoch = 0L
+    @Volatile private var threadEpoch = 0L
     private val historyWindow = WorkbenchHistoryWindow()
     private var openingHistoryEpoch: Long? = null
     private var unverifiedRecentHistoryEpoch: Long? = null
@@ -1184,8 +1184,8 @@ class WorkbenchController(
      * close would find no active job and simply start a new subscription on a
      * controller the owner has already thrown away.
      */
-    private var closed = false
-    private var retiring = false
+    @Volatile private var closed = false
+    @Volatile private var retiring = false
 
     private var eventJob: Job? = null
     private var timelineJob: Job? = null
@@ -1253,7 +1253,7 @@ class WorkbenchController(
         val generationId: String?,
     )
     private var awaitingReply: ReplyWatchdogTarget? = null
-    private var activeThreadId: String? = null
+    @Volatile private var activeThreadId: String? = null
     private data class CatalogTarget(val scope: ConversationScope, val conversationId: String?, val navigationEpoch: Long)
     private val catalogLock = Any()
     private var catalogTarget: CatalogTarget? = null

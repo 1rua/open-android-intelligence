@@ -14,9 +14,11 @@ import com.openandroidintelligence.conversation.remote.EndpointKey
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
+import com.openandroidintelligence.gateway.remote.rpc.RemoteMessageTransport
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcSession
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
@@ -24,6 +26,8 @@ import java.io.IOException
 import java.util.Base64
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -203,6 +207,86 @@ class WorkbenchRecoveryDispatchTest {
         }
     }
 
+    @Test fun `正文等待真实发送锁超过五秒后不能发出且原身份仍可重试`() = runTest {
+        val host = Host()
+        host.resume.complete(Unit)
+        val transport = BlockedTransport(host, "turn/start")
+        val rpc = RemoteRpcSession(host.scope, host.capabilities, transport, backgroundScope)
+        val repository = host.repository(this, object : RemoteRpcChannel by rpc {})
+        val controller = open(repository)
+        try {
+            controller.setRemoteConversationOnline(false, 5_000L)
+            controller.editDraft("等待发帧的原稿")
+            val client = requireNotNull(controller.enqueueDraft())
+            advanceTimeBy(4_900L)
+            controller.setRemoteConversationOnline(true)
+            runCurrent()
+            assertTrue(transport.waiting.isCompleted)
+            advanceTimeBy(100L)
+            runCurrent()
+            val expired = controller.state.value
+            advanceTimeBy(900L)
+            transport.unlock.complete(Unit)
+            runCurrent()
+
+            assertTrue(host.prompts.isEmpty())
+            assertEquals(LOCAL_RECOVERY_SEND_FAILED, expired.notice)
+            assertEquals("等待发帧的原稿", expired.draft)
+            assertFalse(expired.hasUnknownSubmissionOutcome)
+            assertEquals(client, controller.enqueueDraft())
+            runCurrent()
+            assertEquals(listOf("等待发帧的原稿"), host.prompts)
+        } finally {
+            transport.unlock.complete(Unit)
+            controller.close()
+            repository.close()
+            rpc.close()
+        }
+    }
+
+    @Test fun 图片提交占用发送锁直到时限到达时不会迟发或丢附件() = runTest {
+        val host = Host()
+        host.resume.complete(Unit)
+        host.chunk.complete(Unit)
+        val transport = BlockedTransport(host, "codex.app.transfer.commit")
+        val rpc = RemoteRpcSession(host.scope, host.capabilities, transport, backgroundScope)
+        val repository = host.repository(this, object : RemoteRpcChannel by rpc {})
+        val uploads = AttachmentSubmissionUploads()
+        uploads.transition("image", AttachmentState.VERIFIED)
+        val controller = open(repository, uploads)
+        var elapsed = 0L
+        controller.localSendRecoveryClock = { elapsed }
+        try {
+            controller.addAttachment(LocalAttachmentSelection("image.png", "image/png",
+                AttachmentContentSource { byteArrayOf(1).inputStream() }))
+            runCurrent()
+            controller.setRemoteConversationOnline(false, 5_000L)
+            controller.editDraft("图片和正文")
+            val client = requireNotNull(controller.enqueueDraft())
+            elapsed = 4_999L
+            controller.setRemoteConversationOnline(true)
+            runCurrent()
+            assertTrue(transport.waiting.isCompleted)
+            // 让发送锁先于协程超时器恢复，检验锁内那一次检查。
+            elapsed = 5_000L
+            transport.unlock.complete(Unit)
+            runCurrent()
+            assertTrue(host.prompts.isEmpty())
+            assertEquals(LOCAL_RECOVERY_SEND_FAILED, controller.state.value.notice)
+            assertEquals("图片和正文", controller.state.value.draft)
+            assertEquals(listOf("image"), controller.state.value.composerAttachments.map { it.id.value })
+            assertEquals(client, controller.enqueueDraft())
+            runCurrent()
+            assertEquals(listOf("图片和正文"), host.prompts)
+            assertEquals(listOf("AQ=="), host.images)
+        } finally {
+            transport.unlock.complete(Unit)
+            controller.close()
+            repository.close()
+            rpc.close()
+        }
+    }
+
     private fun TestScope.open(repository: RemoteConversationRepository, uploads: AttachmentSubmissionUploads? = null) =
         WorkbenchController(workbenchTestScope(), repository, repository.commandCatalog,
             { ConversationScope("profile", "gateway", "account", "install") },
@@ -227,10 +311,10 @@ class WorkbenchRecoveryDispatchTest {
         val chunk = CompletableDeferred<Unit>()
         private var envelope: JsonValue.JObject? = null
 
-        fun repository(test: TestScope): RemoteConversationRepository {
+        fun repository(test: TestScope, channel: RemoteRpcChannel = this): RemoteConversationRepository {
             val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(scope.origin), "account", "host", BackendId("codex"), "workspace")
             val workspace = RemoteWorkspace(AgentEndpoint(key, "fixture"), "workspace")
-            return RemoteConversationRepository(CodexSessionCarrier(this), workspace, test.backgroundScope, { conversationId },
+            return RemoteConversationRepository(CodexSessionCarrier(channel), workspace, test.backgroundScope, { conversationId },
                 attachmentContent = { _, id ->
                     assertEquals("remote_image", id)
                     listOf(Json.of(mapOf("type" to "image", "mimeType" to "image/png", "data" to "AQ==")))
@@ -258,6 +342,7 @@ class WorkbenchRecoveryDispatchTest {
             val body = JsonFields.obj(JsonFields.field(params, "params"))
             assertEquals(threadId, JsonFields.string(body, "threadId"))
             return when (val action = JsonFields.string(params, "method")) {
+                "thread/name/set" -> JsonValue.JObject(emptyList())
                 "thread/resume" -> {
                     resuming.complete(Unit)
                     resume.await()
@@ -275,6 +360,48 @@ class WorkbenchRecoveryDispatchTest {
         }
 
         override suspend fun close() = Unit
+    }
+
+    /** 保留真实 RPC 登记、撤销和响应处理，仅在加密通道取得发送权前暂停。 */
+    private class BlockedTransport(private val host: Host, private val block: String) : RemoteMessageTransport {
+        val waiting = CompletableDeferred<Unit>()
+        val unlock = CompletableDeferred<Unit>()
+        private var receive: ((ByteArray) -> Unit)? = null
+        private var closed: ((String) -> Unit)? = null
+
+        override suspend fun send(bytes: ByteArray) = send(bytes) { true }
+
+        override suspend fun send(bytes: ByteArray, canSend: () -> Boolean) {
+            val request = JsonFields.obj(RemoteWireJson.decode(bytes))
+            val id = requireNotNull(JsonFields.string(request, "id"))
+            val payload = JsonFields.obj(JsonFields.field(request, "payload"))
+            val method = requireNotNull(JsonFields.string(payload, "method"))
+            val params = requireNotNull(JsonFields.obj(JsonFields.field(payload, "params")))
+            if (block == method || block == JsonFields.string(params, "method")) {
+                waiting.complete(Unit)
+                // 底层已经开始争锁，即使收到取消，也模拟仍会执行锁内检查的迟到任务。
+                withContext(NonCancellable) { unlock.await() }
+            }
+            if (!canSend()) return
+            val result = host.invoke(method, params, id, 30_000L)
+            val response = Json.of(mapOf("v" to 1, "id" to "response-$id", "type" to "rpc.response", "timestamp" to 1,
+                "payload" to mapOf("requestId" to id, "result" to result)))
+            receive?.invoke(Json.canonical(response).encodeToByteArray())
+        }
+
+        override fun onMessage(handler: (ByteArray) -> Unit): AutoCloseable {
+            receive = handler
+            return AutoCloseable { receive = null }
+        }
+
+        override fun onClose(handler: (String) -> Unit): AutoCloseable {
+            closed = handler
+            return AutoCloseable { closed = null }
+        }
+
+        override suspend fun close() {
+            closed?.invoke("CLIENT_CLOSED")
+        }
     }
 
     private companion object {

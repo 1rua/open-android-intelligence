@@ -58,6 +58,7 @@ class RemoteRpcSession(
     private val host: RemoteRpcHostHandler? = null,
     private val onClosed: (String) -> Unit = {},
 ) : RemoteRpcChannel {
+    override val guardsTransportSend: Boolean get() = true
     override val activeTransport: StateFlow<RemoteTransportType?> = transport.activeTransport
 
     private val lock = Any()

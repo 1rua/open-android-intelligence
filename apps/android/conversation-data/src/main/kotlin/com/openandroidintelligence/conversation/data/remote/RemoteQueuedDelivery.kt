@@ -284,7 +284,7 @@ internal suspend fun PendingTurn.runPrompt(
     recovery: RemoteRecoveryDispatch?, settle: suspend (Exception) -> Unit, send: suspend () -> Unit,
 ) {
     suspend fun fail(cause: Exception) {
-        if (recovery != null && awaitingDispatch) recovery.reject(cause) else settle(cause)
+        if (recovery?.reject(cause) != true) settle(cause)
     }
     try {
         send()

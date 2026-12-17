@@ -14,7 +14,7 @@ internal class WorkbenchLocalSendRecovery(private val clock: () -> Long) {
     private var deadline: Long? = null
     private val drafts = linkedMapOf<String, FrozenRecoveryDraft>()
     var clientId: String? = null
-    var connectionRevision = 0L
+    @Volatile var connectionRevision = 0L
         private set
 
     val remainingMillis: Long get() = deadline?.let { (it - clock()).coerceAtLeast(0L) } ?: 0L

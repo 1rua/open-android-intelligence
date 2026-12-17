@@ -39,8 +39,9 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
     ): JsonValue {
         val bytes = Json.canonical(envelope).toByteArray(Charsets.UTF_8)
         if (!transfer && bytes.size <= DIRECT_BYTES) {
-            beforeDispatch?.invoke()
-            return rpc.invoke("$prefix.call", envelope, timeoutMs = timeoutMs).unwrapJsonRpc()
+            return dispatchCarrierWrite(beforeDispatch) {
+                rpc.invoke("$prefix.call", envelope, timeoutMs = timeoutMs)
+            }.unwrapJsonRpc()
         }
         if (bytes.isEmpty() || bytes.size > MAX_BYTES) throw RemoteSessionException("REMOTE_TRANSFER_TOO_LARGE")
         val id = UUID.randomUUID().toString()
@@ -54,8 +55,7 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
                 rpc.invoke("$prefix.transfer.chunk", obj("transferId" to id, "index" to index,
                     "data" to Base64.getEncoder().encodeToString(bytes.copyOfRange(from, minOf(from + CHUNK_BYTES, bytes.size)))))
             }
-            beforeDispatch?.invoke()
-            val result = commitTransfer(id, envelope, timeoutMs)
+            val result = dispatchCarrierWrite(beforeDispatch) { commitTransfer(id, envelope, timeoutMs) }
             if (result.text("kind") == "inline") return result.at("response")?.unwrapJsonRpc() ?: JsonValue.JNull
             val response = try {
                 if (result.text("transferId") != id) throw RemoteSessionException("REMOTE_INVALID_TRANSFER")

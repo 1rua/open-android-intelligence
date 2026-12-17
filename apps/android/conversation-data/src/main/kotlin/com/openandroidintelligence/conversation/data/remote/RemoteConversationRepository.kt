@@ -611,7 +611,7 @@ class RemoteConversationRepository(
         val turns = pending.computeIfAbsent(conversationId) { linkedMapOf() }
         val target = projection(conversationId)
         val turn = stageSubmission(conversationId, message, target, turns, preparing, head)
-        val preparation = scope.launch {
+        val preparation = scope.launch(recovery ?: kotlin.coroutines.EmptyCoroutineContext) {
             turn.runPrompt(recovery, { settlePromptFailure(conversationId, turn, it) }) {
                 if (preparing && !isCurrentTurn(conversationId, turn)) return@runPrompt
                 carrier.prepareSubmission(nativeSessionId)
@@ -745,7 +745,7 @@ class RemoteConversationRepository(
         if (!isCurrentTurn(id, turn)) throw CancellationException("REMOTE_SUBMISSION_CANCELLED")
         val target = projection(id)
         turn.queuedHead?.requireIdle(!synchronized(target) { turn.ownsQueuedDispatch(target) })
-        recovery?.begin()
+        recovery?.begin(carrier.channel.guardsTransportSend) { isCurrent() && isCurrentTurn(id, turn) }
         consumeQueueHead(turn)
         turn.awaitingDispatch = false
     }

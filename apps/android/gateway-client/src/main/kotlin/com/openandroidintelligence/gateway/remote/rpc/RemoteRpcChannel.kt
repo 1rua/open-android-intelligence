@@ -29,6 +29,9 @@ interface RemoteRpcChannel {
     val workspaceTypes: List<JsonValue.JObject> get() = emptyList()
     val events: Flow<RemoteRpcEvent>
 
+    /** 异步发送实现必须在真正取得发送权时执行当前调用的发送守卫。 */
+    val guardsTransportSend: Boolean get() = false
+
     /** 当前数据隧道实际使用的底层传输路由，旧测试桩或尚未选路时为 null。 */
     val activeTransport: StateFlow<RemoteTransportType?> get() = EmptyActiveTransport
 
