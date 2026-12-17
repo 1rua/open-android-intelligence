@@ -33,6 +33,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -83,6 +85,23 @@ class RemoteControlLeaseInteropTest {
         }
     }
 
+    @Test fun 旧授权查询阻塞期间先撤销租约再断线仍立即失效() = runBlocking {
+        LeasePair().use { pair ->
+            pair.open()
+            pair.pauseNextAuthorization()
+            pair.revokeBeforeDisconnect()
+        }
+    }
+
+    @Test fun 旧控制连接的授权结果不能借用新连接接纳候选() = runBlocking {
+        LeasePair().use { pair ->
+            val channel = pair.open()
+            pair.pauseNextAuthorization()
+            pair.resumeHostThenRelease()
+            pair.checkRpc(channel)
+        }
+    }
+
     @Test fun 控制面无有效确认不允许脱离() = runBlocking {
         LeasePair(accept = false).use { pair ->
             pair.open()
@@ -118,6 +137,10 @@ private class LeasePair(private val accept: Boolean = true) : AutoCloseable {
     val connections get() = frames.count { it == "connect.request" }
     val handshakes get() = frames.count { it == "secure.handshake" }
     @Volatile var writes = 0
+    private val pendingConnection = UUID.randomUUID().toString()
+    private val oldReadDone = CompletableDeferred<Unit>()
+    private val authorizing = CompletableDeferred<Unit>()
+    private val resumeAuthorization = CompletableDeferred<Unit>()
     private val releaseResponse = CompletableDeferred<Unit>()
     private val handler = object : RemoteRpcHostHandler {
         override suspend fun invoke(scope: RemoteRpcConnectionScope, method: String, params: JsonValue.JObject): JsonValue.JObject {
@@ -147,7 +170,14 @@ private class LeasePair(private val accept: Boolean = true) : AutoCloseable {
             val api = RemoteServerApi(server.url("/").toString().removeSuffix("/"))
             service = RemoteSignalService(
                 RuntimeEnvironment.getApplication(), parent, api, RemoteIdentityScope(api.origin, "one", role),
-                RemoteRoleCredential(key, token()), {}, { _, _ -> peer() }, hostHandler = handler.takeIf { role == RemoteRole.HOST },
+                RemoteRoleCredential(key, token()), {}, { _, _ ->
+                    if (ready.isCompleted) {
+                        currentCoroutineContext().job.invokeOnCompletion { oldReadDone.complete(Unit) }
+                        authorizing.complete(Unit)
+                        resumeAuthorization.await()
+                    }
+                    peer()
+                }, hostHandler = handler.takeIf { role == RemoteRole.HOST },
                 onClosed = { ended.complete(it) },
                 iceServers = { emptyList() }, rtcPeerFactory = { binding, generation, _, _, _ ->
                     port = ControllableRtcPort(RtcChannelIdentity(binding, generation)) { packet ->
@@ -170,7 +200,7 @@ private class LeasePair(private val accept: Boolean = true) : AutoCloseable {
             when (frame.type) {
                 "hello" -> hello(frame)
                 "connect.request" -> incoming()
-                "connect.accepted" -> accepted()
+                "connect.accepted" -> if (frame.payload.requiredText("connectionId") == connection) accepted()
                 "secure.handshake", "transport.selected" -> other.controlSocket.send(text)
                 "connection.lease.request" -> confirm(frame)
                 "pong" -> if (ready.isCompleted) resumed.complete(true) else ready.complete(Unit)
@@ -217,6 +247,32 @@ private class LeasePair(private val accept: Boolean = true) : AutoCloseable {
             host.ready.await()
             client.ready.await()
         }
+    }
+
+    suspend fun pauseNextAuthorization() {
+        host.send("connect.incoming", obj("connectionId" to pendingConnection,
+            "clientDeviceId" to clientKey.deviceId.value, "clientIdentityKey" to RemoteBase64Url.encode(clientKey.publicKey),
+            "authorization" to "account", "preferredTransports" to listOf("lan", "relay")))
+        withTimeout(2_000) { authorizing.await() }
+    }
+
+    suspend fun resumeHostThenRelease() {
+        server.enqueue(MockResponse().withWebSocketUpgrade(host))
+        assertTrue(host.controlSocket.close(1001, "control"))
+        assertTrue(withTimeout(20_000) { host.resumed.await() })
+        resumeAuthorization.complete(Unit)
+        withTimeout(2_000) { oldReadDone.await() }
+        assertEquals(null, host.service.activeTransport(pendingConnection))
+        assertEquals(1, frames.count { it == "connect.accepted" })
+    }
+
+    suspend fun revokeBeforeDisconnect() {
+        assertTrue(host.send("connection.lease.close", obj("connectionId" to connection)))
+        assertTrue(host.controlSocket.close(1001, "control"))
+        withTimeout(2_000) {
+            while (host.service.controlReady) kotlinx.coroutines.delay(2)
+        }
+        assertEquals(null, host.service.activeTransport(connection))
     }
 
     suspend fun dropBoth() {

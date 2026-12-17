@@ -58,6 +58,7 @@ internal class RemoteControlLink(
     private inner class Attempt(val id: Long) {
         @Volatile var authenticated = false
         lateinit var socket: RemoteSocket
+        var reader: Job? = null
         var beats: Job? = null
         var watchdog: Job? = null
         val heartbeat = RemoteSignalHeartbeat(trace, { socket.lastArrivalMs }, { current === this && ready },
@@ -65,6 +66,7 @@ internal class RemoteControlLink(
             { if (current === this) onHeartbeat() }, { code -> failed(this, code) })
 
         fun close() {
+            reader?.cancel()
             watchdog?.cancel()
             beats?.cancel()
             socket.close()
@@ -84,7 +86,7 @@ internal class RemoteControlLink(
             delay(15_000)
             if (!target.authenticated) failed(target, "HELLO_TIMEOUT")
         }
-        scope.launch { read(target) }
+        target.reader = scope.launch { read(target) }
     }
 
     private suspend fun read(target: Attempt) {
@@ -155,9 +157,12 @@ internal class RemoteControlLink(
         target.beats = scope.launch(start = CoroutineStart.UNDISPATCHED) { target.heartbeat.run(interval) }
     }
 
-    fun send(frame: RemoteControlFrame) {
+    fun owns(attempt: Long) = current?.let { it.id == attempt && it.authenticated && !stopped } == true
+
+    fun send(frame: RemoteControlFrame, attempt: Long? = null) {
         requireCurrent()
-        val target = current?.takeIf { it.authenticated } ?: throw RemoteRpcException("TRANSPORT_CLOSED")
+        val target = current?.takeIf { it.authenticated && (attempt == null || it.id == attempt) && !stopped }
+            ?: throw RemoteRpcException("TRANSPORT_CLOSED")
         target.socket.send(frame)
     }
 

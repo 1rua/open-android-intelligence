@@ -60,7 +60,7 @@ internal class RemoteSignalService(
     private val closed: Boolean get() = closeCode != null
     private val cleanupDone = CompletableDeferred<Unit>()
     private var heartbeatObserved = false
-    private val control = RemoteControlLink(
+    private val control: RemoteControlLink = RemoteControlLink(
         worker, identityScope.role, credential, trace, !push && prefetchNetwork == null,
         ::openControl, requireCurrent, ::frame, ::handleControlFrame, onHeartbeat, ::observeHeartbeat,
         ::retainAuthorizedTunnels, { tunnels.values.mapNotNull { it.recoveryTicket() } }, ::restoreLeases, ::fail,
@@ -108,50 +108,50 @@ internal class RemoteSignalService(
         }
     }
     private fun openControl(attempt: Long, failed: (String) -> Unit) = createTransport {
-        RemoteSocket(api.http, websocketUrl(api.origin), controlEpoch = trace.epoch, attempt = attempt, onFailure = failed)
+        RemoteSocket(api.http, websocketUrl(api.origin), controlEpoch = trace.epoch, attempt = attempt, onFailure = failed,
+            endTunnel = { id, code -> tunnels[id]?.takeIf { controlAttempt == attempt }?.fail(code, source = TunnelEnd.REMOTE_ERROR) != null })
     }
-
     private fun retainAuthorizedTunnels(reason: String): Boolean {
-        val snapshot = tunnels.values.toList()
+        val snapshot = synchronized(clientPublication) { tunnels.values.toList() }
         val retained = snapshot.filter { it.recoveryTicket() != null }
         if (retained.isEmpty()) return false
         snapshot.filterNot { it in retained }.forEach { it.fail(reason, source = TunnelEnd.CONTROL) }
         retained.forEach { trace.lease(it.connectionScope, controlAttempt, "WAITING") }
         return true
     }
-
     private fun restoreLeases(attempt: Long) {
         tunnels.values.forEach { it.lease.renew(attempt) }
         onHeartbeat()
     }
-
     private suspend fun handleControlFrame(frame: RemoteControlFrame, attempt: Long) {
         requireCurrent()
-        dispatchControlFrame(frame, identityScope.role, { handle(it, attempt) }) { id, reason -> tunnels[id]?.fail(reason) }
+        dispatchControlFrame(frame, identityScope.role, { handle(it, attempt) }) { id, code -> if (control.owns(attempt)) tunnels[id]?.fail(code) }
     }
     private suspend fun handle(frame: RemoteControlFrame, attempt: Long) {
         val payload = frame.payload
         when (frame.type) {
             "connection.lease.ack" -> tunnels[payload.requiredText("connectionId")]?.lease?.acknowledge(payload, attempt)
             "connection.lease.close" -> tunnels[payload.requiredText("connectionId")]?.fail("AUTH_INVALID", source = TunnelEnd.REMOTE_ERROR)
-            "connect.accepted" -> handleConnectAccepted(payload)
-            "connect.incoming" -> handleConnectIncoming(payload)
+            "connect.accepted" -> handleConnectAccepted(payload, attempt)
+            "connect.incoming" -> handleConnectIncoming(payload, attempt)
             "connect.rejected", "error" -> handleConnectionError(frame)
             else -> handleTunnelControl(frame)
         }
     }
-    private fun handleConnectAccepted(payload: JsonValue.JObject) {
+    private fun handleConnectAccepted(payload: JsonValue.JObject, attempt: Long) {
         if (identityScope.role != RemoteRole.CLIENT || !ready.isCompleted) throw RemoteRpcException("INVALID_MESSAGE")
         val peer = target ?: throw RemoteRpcException("CONNECTION_BINDING_MISMATCH")
-        val tunnel = newTunnel(payload.requiredText("connectionId"), peer, payload)
+        val tunnel = newTunnel(payload.requiredText("connectionId"), peer, payload, attempt)
         launchTunnelControl(tunnel, "CONNECTION_FAILED") {
             selectClientTransport()
             sendHandshake()
         }
     }
-    private suspend fun handleConnectIncoming(payload: JsonValue.JObject) {
+    private suspend fun handleConnectIncoming(payload: JsonValue.JObject, attempt: Long) {
         if (identityScope.role != RemoteRole.HOST || hostHandler == null) throw RemoteRpcException("METHOD_NOT_ALLOWED")
-        acceptHostCandidate(payload, authorizePeer, ::sendControl) { id, peer -> newTunnel(id, peer, payload) }
+        acceptHostCandidate(payload, authorizePeer, { type, data -> control.send(frame(type, data), attempt) }) {
+            id, peer -> newTunnel(id, peer, payload, attempt)
+        }
     }
     private fun handleConnectionError(frame: RemoteControlFrame) {
         val payload = frame.payload
@@ -206,10 +206,11 @@ internal class RemoteSignalService(
         if (payload.requiredText("targetDeviceId") != credential.identity.deviceId.value) throw RemoteRpcException("CONNECTION_BINDING_MISMATCH")
         return tunnels[payload.requiredText("connectionId")] ?: throw RemoteRpcException("CONNECTION_BINDING_MISMATCH")
     }
-    private fun newTunnel(id: String, peer: RemoteAuthorizedPeer, assignment: JsonValue.JObject): Tunnel {
+    private fun newTunnel(id: String, peer: RemoteAuthorizedPeer, assignment: JsonValue.JObject, attempt: Long): Tunnel {
         requireCurrent()
         return synchronized(clientPublication) {
             closeCode?.let { throw RemoteRpcException(it) }
+            if (!control.owns(attempt)) throw RemoteRpcException("TRANSPORT_CLOSED")
             if (id in tunnels.keys) throw RemoteRpcException("CONNECTION_REPLACED")
             val selectionResult = if (identityScope.role == RemoteRole.CLIENT) clientResult else null
             if (selectionResult == null) {
@@ -256,7 +257,6 @@ internal class RemoteSignalService(
             cleanupDone.complete(Unit)
         }
     }
-
     private inner class Tunnel(val id: String, val peer: RemoteAuthorizedPeer, val assignment: JsonValue.JObject,
         private val selectionResult: CompletableDeferred<RemoteRpcChannel>?,
     ) : RemoteMessageTransport {

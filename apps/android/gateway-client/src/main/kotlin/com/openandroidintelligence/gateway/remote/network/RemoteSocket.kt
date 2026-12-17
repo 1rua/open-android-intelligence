@@ -8,6 +8,8 @@ import com.openandroidintelligence.gateway.remote.protocol.RemoteFrameLimits
 import com.openandroidintelligence.gateway.remote.protocol.RemoteProtocolException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.runtime.obj
+import com.openandroidintelligence.gateway.remote.runtime.optionalText
+import com.openandroidintelligence.gateway.remote.runtime.remoteTerminalControlCodes
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.EOFException
@@ -34,6 +36,7 @@ internal class RemoteSocket(
     private val controlEpoch: Long = 0L,
     private val generation: Long = 0L,
     private val attempt: Long = 0L,
+    private val endTunnel: (String, String) -> Boolean = { _, _ -> false },
     private val onFailure: (String) -> Unit,
 ) {
     val frames = RemoteSocketFrames(::recordReceiveDelay)
@@ -60,7 +63,7 @@ internal class RemoteSocket(
         }
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             fail("TRANSPORT_CLOSED", webSocket::cancel) {
-                transient = t is IOException && t !is SSLException && response?.code !in setOf(401, 403)
+                transient = t is IOException && t !is SSLException && t !is ProtocolException && response?.code !in setOf(401, 403)
                 val fields = response?.let { mapOf("httpStatus" to it.code) }.orEmpty()
                 connectionEvent("WS_FAILURE", webSocketFailureKind(t), "failed", fields)
             }
@@ -103,6 +106,7 @@ internal class RemoteSocket(
             return
         }
         if (terminal.get() != null) return
+        if (!relayData && applyTerminalFrame(frame, webSocket)) return
         val offered = frames.trySend(frame, arrivalMs)
         if (!offered.isSuccess) {
             val reason = if (offered.isClosed) "QUEUE_CLOSED" else "QUEUE_FULL"
@@ -110,6 +114,20 @@ internal class RemoteSocket(
                 connectionEvent("WS_RECEIVE_QUEUE", reason, "closed", mapOf("capacity" to RemoteSocketFrames.CAPACITY))
             }
         }
+    }
+
+    /** 已收撤权先于同一连接后续的 EOF 生效，不依赖正在等待目录授权的控制协程。 */
+    private fun applyTerminalFrame(frame: RemoteControlFrame, webSocket: WebSocket): Boolean {
+        val code = when (frame.type) {
+            "connection.lease.close" -> "AUTH_INVALID"
+            "error" -> frame.payload.optionalText("code")?.takeIf { it in remoteTerminalControlCodes } ?: return false
+            else -> return false
+        }
+        val id = frame.payload.optionalText("connectionId")
+        if (id != null) return endTunnel(id, code)
+        if (code !in ROLE_TERMINALS) return false
+        fail(code, webSocket::cancel) { connectionEvent("WS_ROLE_CLOSED", code, "closed") }
+        return true
     }
 
     private fun failInvalid(webSocket: WebSocket, reason: String) {
@@ -171,6 +189,7 @@ internal class RemoteSocket(
     }
 
     private companion object {
+        val ROLE_TERMINALS = setOf("DEVICE_REVOKED", "CONNECTION_REPLACED", "TOKEN_EXPIRED", "TOKEN_REUSED", "AUTH_INVALID")
         const val RECEIVE_DELAY_THRESHOLD_MS = 250L
         const val RECEIVE_DELAY_LOG_INTERVAL_MS = 5_000L
     }
