@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import okhttp3.*
 import okio.ByteString
@@ -125,10 +126,25 @@ internal class RemoteSocket(
             else -> return false
         }
         val id = frame.payload.optionalText("connectionId")
-        if (id != null) return endTunnel(id, code)
+        if (id != null) return revokeTunnel(id, code)
         // 选站期间的成员资格拒绝属于当前选择。其余角色终态与常规控制帧处理共用同一清单。
         if (code == "MEMBERSHIP_REQUIRED" && pendingClientSelection()) return false
         fail(code, webSocket::cancel) { connectionEvent("WS_ROLE_CLOSED", code, "closed") }
+        return true
+    }
+
+    /** 此处是共享 WS 的同步回调。单个候选已撤权，不能让它的注销异常终止其他隧道。 */
+    private fun revokeTunnel(id: String, code: String): Boolean {
+        try {
+            return endTunnel(id, code)
+        } catch (failure: IllegalStateException) {
+            val result = when {
+                failure is CancellationException -> "CANCELLED"
+                failure is RemoteRpcException && failure.code == "CONNECTION_CLEANUP_FAILED" -> "FAILED"
+                else -> throw failure
+            }
+            connectionEvent("WS_TUNNEL_CLEANUP", code, result)
+        }
         return true
     }
 
