@@ -12,30 +12,55 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 internal const val RTC_RESUME = "transport.webrtc.resume.v1"
+private const val LIFETIME = 300_000L
+
+internal class LeaseStamp(val attempt: Long) {
+    private val elapsed = SystemClock.elapsedRealtime()
+    private val wall = System.currentTimeMillis()
+    fun age() = maxOf(SystemClock.elapsedRealtime() - elapsed, System.currentTimeMillis() - wall)
+}
+
+/** 本机执行和网络帧共用同一时限。只读复核不触发清理回调，避免在内核授权锁内拆线。 */
+internal class RemotePeerAuthority {
+    private var since: LeaseStamp? = null
+    private var revoked = false
+
+    @Synchronized
+    fun age() = since?.age() ?: 0L
+
+    @Synchronized
+    fun valid(): Boolean {
+        if (age() >= LIFETIME) revoked = true
+        return !revoked
+    }
+
+    @Synchronized
+    fun renew(sent: LeaseStamp) {
+        if (valid()) since = sent
+    }
+
+    @Synchronized
+    fun revoke() { revoked = true }
+}
 
 /** 对齐固定 control-lease.ts。只有匹配的确认才能更新授权，期限从请求发出时起算。 */
 internal class RemoteControlLease(
     private val connection: RemoteRpcConnectionScope,
     initialTicket: String,
     private val trace: RemoteSignalTrace,
+    private val authority: RemotePeerAuthority,
     private val request: (JsonValue.JObject) -> Unit,
     private val expired: () -> Unit,
 ) {
-    private class Stamp(val attempt: Long) {
-        private val elapsed = SystemClock.elapsedRealtime()
-        private val wall = System.currentTimeMillis()
-        fun age() = maxOf(SystemClock.elapsedRealtime() - elapsed, System.currentTimeMillis() - wall)
-    }
-
     private var ticket = initialTicket
     private var sequence = 0L
     private var confirmed = false
     private var stopped = false
-    private var deadline = Stamp(0)
-    private val pending = linkedMapOf<Long, Stamp>()
+    init { authority.renew(LeaseStamp(0)) }
+    private val pending = linkedMapOf<Long, LeaseStamp>()
 
     @Synchronized
-    fun valid() = !stopped && deadline.age() < LIFETIME
+    fun valid() = !stopped && authority.valid()
 
     @Synchronized
     fun canDetach() = confirmed && valid()
@@ -64,9 +89,9 @@ internal class RemoteControlLease(
             if (!valid()) return
             val latest = pending.values.lastOrNull()
             if (!force && latest != null && latest.age() < ACK_WINDOW) return
-            if (!force && confirmed && deadline.age() < RENEW && pending.isEmpty()) return
+            if (!force && confirmed && authority.age() < RENEW && pending.isEmpty()) return
             val id = ++sequence
-            pending[id] = Stamp(attempt)
+            pending[id] = LeaseStamp(attempt)
             if (pending.size > MAX_IN_FLIGHT) pending.remove(pending.keys.first())
             obj("connectionId" to connection.connectionId, "requestId" to id.toString(), "ticket" to ticket)
         }
@@ -85,18 +110,17 @@ internal class RemoteControlLease(
             return
         }
         pending.keys.removeAll { it <= id }
-        deadline = sent
+        authority.renew(sent)
         confirmed = true
         ticket = next
         trace.lease(connection, attempt, "AUTHENTICATED")
     }
 
-    private fun accepts(sent: Stamp, attempt: Long, payload: JsonValue.JObject, next: String) =
+    private fun accepts(sent: LeaseStamp, attempt: Long, payload: JsonValue.JObject, next: String) =
         valid() && sent.attempt == attempt && sent.age() < ACK_WINDOW && next.isNotEmpty() &&
             payload.longValue("leaseMs") == LIFETIME && payload.requiredText("connectionId") == connection.connectionId
 
     private companion object {
-        const val LIFETIME = 300_000L
         const val ACK_WINDOW = 30_000L
         const val RENEW = 25_000L
         const val MAX_IN_FLIGHT = 16

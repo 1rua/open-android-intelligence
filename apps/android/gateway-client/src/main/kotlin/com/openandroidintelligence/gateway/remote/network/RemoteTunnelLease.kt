@@ -11,6 +11,7 @@ import kotlinx.coroutines.Job
 /** 每条隧道单独持有授权。没有获得票据时，仍使用原来的随信令结束的生命周期。 */
 internal class RemoteTunnelLease(
     private val connection: RemoteRpcConnectionScope,
+    private val authority: RemotePeerAuthority,
     private val control: RemoteControlLink,
     private val trace: RemoteSignalTrace,
     private val scope: CoroutineScope,
@@ -25,7 +26,7 @@ internal class RemoteTunnelLease(
     fun start(assignment: JsonValue.JObject, rtc: Boolean) {
         if (stopped || !rtc || RTC_RESUME !in control.negotiated) return
         val ticket = assignment.optionalText("recoveryTicket") ?: return
-        val value = RemoteControlLease(connection, ticket, trace, ::request, ::expire)
+        val value = RemoteControlLease(connection, ticket, trace, authority, ::request, ::expire)
         active = value
         monitor = value.monitor(scope) { control.number.takeIf { control.ready } }
     }
@@ -56,6 +57,7 @@ internal class RemoteTunnelLease(
 
     fun stop(notify: Boolean) {
         val held = synchronized(this) {
+            authority.revoke()
             stopped = true
             monitor?.cancel()
             active?.also { it.stop() }

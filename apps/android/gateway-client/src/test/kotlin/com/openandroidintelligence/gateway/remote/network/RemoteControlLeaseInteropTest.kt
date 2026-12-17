@@ -117,6 +117,19 @@ class RemoteControlLeaseInteropTest {
         }
     }
 
+    @Test fun 手机被控的本机确认跨过租约后无需新收包即可拒绝旧授权() = runBlocking {
+        LeasePair().use { pair ->
+            pair.open()
+            val peer = pair.authorizedHostPeer()
+            pair.dropBoth()
+            ShadowSystemClock.advanceBy(Duration.ofMillis(299_999))
+            assertEquals(peer, pair.authorizedHostPeer())
+            ShadowSystemClock.advanceBy(Duration.ofMillis(1))
+            val failure = runCatching { pair.authorizedHostPeer() }.exceptionOrNull()
+            assertEquals("CONNECTION_BINDING_MISMATCH", (failure as? RemoteRpcException)?.code)
+        }
+    }
+
     @Test fun 设备休眠五分钟后首笔收发先失效不等定时器() = runBlocking {
         LeasePair().use { pair ->
             val channel = pair.open()
@@ -162,7 +175,10 @@ private class LeasePair(private val accept: Boolean = true) : AutoCloseable {
         override fun events(scope: RemoteRpcConnectionScope) = emptyFlow<RemoteRpcEvent>()
     }
 
+    fun authorizedHostPeer() = host.peers.requireCurrent(connection)
+
     private inner class Side(val role: RemoteRole) : WebSocketListener() {
+        val peers = AuthenticatedRemotePeers()
         val ready = CompletableDeferred<Unit>()
         val ended = CompletableDeferred<String>()
         val resumed = CompletableDeferred<Boolean>()
@@ -186,6 +202,7 @@ private class LeasePair(private val accept: Boolean = true) : AutoCloseable {
                     }
                     peer()
                 }, hostHandler = handler.takeIf { role == RemoteRole.HOST },
+                onAuthenticatedPeer = peers::register, onPeerClosed = { scope, _ -> peers.remove(scope) },
                 onClosed = { ended.complete(it) },
                 iceServers = { emptyList() }, rtcPeerFactory = { binding, generation, _, _, _ ->
                     port = ControllableRtcPort(RtcChannelIdentity(binding, generation)) { packet ->

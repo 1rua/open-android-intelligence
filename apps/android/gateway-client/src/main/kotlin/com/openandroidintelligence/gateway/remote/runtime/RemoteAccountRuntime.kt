@@ -7,7 +7,6 @@ import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentia
 import com.openandroidintelligence.gateway.remote.identity.*
 import com.openandroidintelligence.gateway.remote.network.*
 import com.openandroidintelligence.gateway.remote.rpc.*
-import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -81,7 +80,7 @@ class RemoteAccountRuntime(
     private val selectionGeneration = java.util.concurrent.atomic.AtomicLong(0)
     private val selectionLock = Any()
     private var pendingConnect: Deferred<RemoteRpcChannel>? = null
-    private val peers = ConcurrentHashMap<String, AuthenticatedRemotePeer>()
+    private val peers = AuthenticatedRemotePeers()
     private val historyPrefetch = RemoteHistoryPrefetchClient(context, vault, store)
     private val historyPrefetchLease = RemoteHistoryPrefetchLease(selectionLock)
     val hasHistoryPrefetchLease: Boolean get() = historyPrefetchLease.isHeld
@@ -395,14 +394,14 @@ class RemoteAccountRuntime(
         return connectAuthorizedClientTunnel(peer, service, { requireSelection(active, selection) }, ::peerClosed)
     }
     private fun peerClosed(connection: RemoteRpcConnectionScope, code: String) {
-        peers.computeIfPresent(connection.connectionId) { _, peer -> peer.takeUnless { it.scope == connection } }
+        peers.remove(connection)
         mutableDataConnectionClosures.tryEmit(clientTunnelClosure(connection, code))
         runCatching { hostHandler?.connectionClosed(connection) }.onFailure { failure ->
             failure.rethrowRemoteFatalOrCancellation()
             android.util.Log.w(RemoteHostControl.TAG, "PEER_CLEANUP_FAILED")
         }
     }
-    fun authenticatedPeer(connectionId: String): AuthenticatedRemotePeer = peers[connectionId] ?: throw RemoteRpcException("CONNECTION_BINDING_MISMATCH")
+    fun authenticatedPeer(connectionId: String): AuthenticatedRemotePeer = peers.requireCurrent(connectionId)
     suspend fun logout() {
         loginJob?.cancel(); loginJob = null
         hostRegistrationRecoveryJob?.cancel(); hostRegistrationRecoveryJob = null; hostRegistrationRecoveryEpoch = null
@@ -511,7 +510,7 @@ class RemoteAccountRuntime(
                             RemoteIdentityScope(active.origin, active.accountId, RemoteRole.CLIENT), credential,
                             requireCurrentControl, { id, role -> credentials.authorize(active, RemoteRole.CLIENT, id, role) },
                             onAuthenticatedPeer = { authenticated -> synchronized(selectionLock) {
-                                requireCurrentControl(); peers[authenticated.scope.connectionId] = authenticated
+                                requireCurrentControl(); peers.register(authenticated)
                             } }, onPeerClosed = ::peerClosed,
                             onClosed = { ended.complete(it) },
                             onHeartbeat = { service?.let { source -> presenceQuery.request(active, source) } },
@@ -981,7 +980,7 @@ class RemoteAccountRuntime(
             context, scope, server, active, handler, reconnectPolicy, reconnectRandom,
             requireCurrent = { requireHostWork(active) }, credential = { credentials.load(active, RemoteRole.HOST, it) },
             authorize = { id, role -> credentials.authorize(active, RemoteRole.HOST, id, role) },
-            onPeer = { peer -> synchronized(selectionLock) { requireHostWork(active); peers[peer.scope.connectionId] = peer } },
+            onPeer = { peer -> synchronized(selectionLock) { requireHostWork(active); peers.register(peer) } },
             onPeerClosed = ::peerClosed, iceServers = { id ->
                 credentials.read(active, RemoteRole.HOST) { api, token -> api.iceServers(token, id) }
             },

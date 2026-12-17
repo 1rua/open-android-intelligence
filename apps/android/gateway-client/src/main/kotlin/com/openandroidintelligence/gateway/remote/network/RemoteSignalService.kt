@@ -20,7 +20,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-
 /**
  * 一个角色独立拥有 Control WS；主动连接拥有自己的实例，避免依赖电脑全局工作区投影。
  * 只有双端协商并获得有效租约的 RTC 可独立保留。恢复信令不替换 Noise 或迁移请求。
@@ -563,7 +562,7 @@ internal class RemoteSignalService(
         private fun publishRpc() {
             runCatching {
                 synchronized(clientPublication) { requireCurrentSelection() }
-                onAuthenticatedPeer(AuthenticatedRemotePeer(connectionScope, fingerprint(credential.identity.publicKey), fingerprint(peer.publicKey), identityScope.role))
+                onAuthenticatedPeer(authenticated)
                 if (identityScope.role == RemoteRole.HOST) Log.d(RemoteHostControl.TAG, "PEER_AUTHENTICATED")
                 val session = RemoteRpcSession(connectionScope, emptySet(), this, worker, hostHandler) { fail(it, source = TunnelEnd.RPC) }
                 // 选择替换与发布共用锁；对外认证回调留在锁外，回调返回后再次核对归属。
@@ -581,7 +580,8 @@ internal class RemoteSignalService(
                 throw failure
             }
         }
-        val lease = RemoteTunnelLease(connectionScope, control, trace, worker, ::sendControl) {
+        private val authenticated = AuthenticatedRemotePeer(connectionScope, fingerprint(credential.identity.publicKey), fingerprint(peer.publicKey), identityScope.role)
+        val lease = RemoteTunnelLease(connectionScope, authenticated.authority, control, trace, worker, ::sendControl) {
             fail(it, source = TunnelEnd.CONTROL)
         }
         fun recoveryTicket(): String? {
