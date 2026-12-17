@@ -107,6 +107,7 @@ internal class ControllableRtcPort(
     private var observer: RtcDataChannelPort.Observer? = null
     override fun observe(observer: RtcDataChannelPort.Observer?) { this.observer = observer }
     override fun sendBinary(bytes: ByteArray) = onBinary(bytes)
+    fun receive(bytes: ByteArray) = observer?.onMessage(identity, bytes.copyOf())
     override fun close() { state = RtcChannelState.CLOSED }
     fun open() {
         state = RtcChannelState.OPEN

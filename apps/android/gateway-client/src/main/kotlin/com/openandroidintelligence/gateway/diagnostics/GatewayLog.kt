@@ -38,6 +38,11 @@ object GatewayLog {
     }
 
     private val bootId = java.util.UUID.randomUUID().toString()
+    private val sequence = java.util.concurrent.atomic.AtomicLong()
+
+    // Android 主进程安装包含休眠时间的计时源，纯 JVM 保留空值。
+    @Volatile var elapsedTime: (() -> Long)? = null
+
     /** 只记录内部状态、计数与耗时；调用处不得传入凭据、正文、原始游标或异常消息。 */
     fun connectionEvent(
         type: String,
@@ -47,11 +52,14 @@ object GatewayLog {
         result: String,
         fields: Map<String, Any?> = emptyMap(),
     ) {
+        if (sink == null) return
+        val order = sequence.incrementAndGet()
         runCatching {
             emit("OaiConnection", com.openandroidintelligence.gateway.schema.Json.canonical(
                 com.openandroidintelligence.gateway.schema.Json.of(fields + mapOf(
                     "type" to type, "at" to System.currentTimeMillis(),
                     "monotonicMs" to System.nanoTime() / 1_000_000, "bootId" to bootId,
+                    "sequence" to order, "elapsedMs" to elapsedTime?.invoke(),
                     "generation" to generation, "reason" to reason, "attempt" to attempt, "result" to result,
                 )),
             ))
@@ -67,7 +75,7 @@ object GatewayLog {
         ))
     }
     /** `(tag, message)` — installed by the app, absent in tests. */
-    var sink: ((String, String) -> Unit)? = null
+    @Volatile var sink: ((String, String) -> Unit)? = null
 
     fun d(tag: String, message: String) = emit(tag, message)
 

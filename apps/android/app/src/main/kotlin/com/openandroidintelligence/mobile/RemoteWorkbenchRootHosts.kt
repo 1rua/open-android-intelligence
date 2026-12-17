@@ -128,11 +128,14 @@ internal fun RemoteActiveWorkbenchSection(
     val workbenchOrganization by remember(current) {
         current.state.map { it.browserOrganization }.distinctUntilChanged()
     }.collectAsState(initial = current.state.value.browserOrganization)
+    val recovering by remember(current) {
+        current.state.map { it.localSendRecoveryActive }.distinctUntilChanged()
+    }.collectAsState(initial = current.state.value.localSendRecoveryActive)
     val quickControl by runtime.quickControlState.collectAsState()
 
     WorkbenchSettingsHost { presentation ->
         var dismissedError by remember(agentConn.errorCode) { mutableStateOf(false) }
-        val bannerState = rememberWorkbenchBannerState(agentConn, workspaceCtx, workbenchThreads, dismissedError)
+        val bannerState = rememberWorkbenchBannerState(agentConn, workspaceCtx, workbenchThreads, dismissedError, recovering)
         RemoteWorkbenchScreenMount(
             app = app,
             runtime = runtime,
@@ -198,7 +201,7 @@ private fun RemoteWorkbenchScreenMount(
         agentName = runtime.connectedAgentName,
         accountAvatar = avatar.image,
         onChangeAvatar = avatar.pick,
-        connectionHealth = mapConnectionHealth(agentConn.phase),
+        connectionHealth = bannerState.connectionHealth,
         pluginCards = { ProtectedConversationCards(app.pluginHost, runtime.connectedAccountId) { onSettingsOpenChange(true) } },
         settingsOpen = workbenchSettingsOpen,
         onSettingsOpenChange = onSettingsOpenChange,

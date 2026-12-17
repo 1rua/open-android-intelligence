@@ -92,6 +92,10 @@ abstract class RemoteRuntimeRedesignTestSupport {
     protected lateinit var runtime: RemoteRuntime
         private set
     protected open fun accountBoundary(): RemoteAccountConnection = connection
+    protected open fun reconnectRandomSample(): Double = kotlin.random.Random.nextDouble()
+    protected open suspend fun awaitRuntimeDelay(millis: Long) {
+        if (millis > 0) awaitCancellation()
+    }
     @Volatile protected var keyCreationHook: () -> Unit = {}
     protected val key: AesGcmKeyProvider = object : AesGcmKeyProvider {
         override fun getOrCreate(): SecretKeySpec {
@@ -137,7 +141,8 @@ abstract class RemoteRuntimeRedesignTestSupport {
             accountFactory = { accountBoundary() },
             localDocumentKeyProvider = key,
             recoveryPolicy = ConnectionRecoveryPolicy(offlineGracePeriodMillis = 0L, graceRetryAttempts = 0),
-            delayFn = { millis -> if (millis > 0) awaitCancellation() },
+            delayFn = ::awaitRuntimeDelay,
+            reconnectRandom = ::reconnectRandomSample,
             coldStartOnInit = coldStart,
         )
     }
@@ -193,6 +198,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
         private val channels = CopyOnWriteArrayList<FakeChannel>()
         @Volatile var primaryCapabilities = setOf(HARNESS, CODEX)
         @Volatile var connectHook: suspend (String) -> Unit = {}
+        @Volatile var closeHook: suspend (FakeChannel) -> Unit = {}
         @Volatile var workspaceHook: suspend (String) -> Unit = {}
         @Volatile var workspaceEndsBeforeBaselineForHost: String? = null
         @Volatile var codexPresetHook: suspend () -> Unit = {}
@@ -428,7 +434,10 @@ abstract class RemoteRuntimeRedesignTestSupport {
             }
         }
 
-        override suspend fun close() { closed = true }
+        override suspend fun close() {
+            owner.closeHook(this)
+            closed = true
+        }
     }
 }
 

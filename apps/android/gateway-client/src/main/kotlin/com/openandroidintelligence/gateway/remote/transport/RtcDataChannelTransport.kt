@@ -198,9 +198,11 @@ class RtcDataChannelTransport(
     private fun isClosed(): Boolean = synchronized(lock) { closed }
 
     private fun closeWithCode(code: String, propagateCancellation: Boolean = false) {
+        val totals: Pair<Long, Long>
         val callbacks = synchronized(lock) {
             if (closed) return
             closed = true
+            totals = sentBytes to receivedBytes
             closeCode = code
             currentState = RtcChannelState.CLOSED
             watchdog?.cancel()
@@ -211,6 +213,8 @@ class RtcDataChannelTransport(
             messageHandlers.clear()
             closeHandlers.toList().also { closeHandlers.clear() }
         }
+        GatewayLog.connectionEvent("RTC_CHANNEL_END", identity.generation, code, result = "CLOSED",
+            fields = mapOf("sentBytes" to totals.first, "receivedBytes" to totals.second))
         sends.close()
         // native 清理不在载体锁内进行，注销 observer 后再关闭并释放 native channel。
         val notifications = callbacks.map { callback ->

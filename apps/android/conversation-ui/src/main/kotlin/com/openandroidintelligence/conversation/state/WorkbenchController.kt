@@ -69,6 +69,7 @@ import com.openandroidintelligence.conversation.ports.GenerationTracker
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.PendingDelivery
 import com.openandroidintelligence.conversation.ports.PendingDeliveryState
+import com.openandroidintelligence.conversation.ports.RecoveryDispatch
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.ConversationRepository
@@ -133,13 +134,7 @@ class WorkbenchController(
     private val streamHealthSource: com.openandroidintelligence.conversation.model.StreamHealthSource? = null,
     /** Injectable wall clock and sleeper so the reply watchdog is testable. */
     private val replyTimeouts: ReplyTimeouts = ReplyTimeouts(),
-    /**
-     * Whether this Gateway serves interactive approval cards (contract §7.2).
-     *
-     * Without it the screen must say cards are unavailable rather than draw one:
-     * a card whose press cannot be delivered would leave the command blocked
-     * while the UI shows a decision the Gateway never received.
-     */
+    /** 只在宿主协商支持后展示可答复的审批卡片。 */
     private var supportsApprovalCards: Boolean = false,
     /** Wall clock, injectable so a countdown can be advanced by a test. */
     private val clock: () -> Long = { System.currentTimeMillis() },
@@ -166,13 +161,7 @@ class WorkbenchController(
      * 默认 3 张（规格 3.4）；测试注入更小的值即可验证淘汰与清零，而不必加载真图。
      */
     private val originalImageCacheSize: Int = OriginalImagePolicy.CacheEntries,
-    /**
-     * 原图解码 + 压缩的注入缝。
-     *
-     * 生产默认走真实实现：先按 bounds 判断尺寸，再用 `ImageDecoder`（应用 EXIF 方向）
-     * 或 `BitmapFactory` 采样到最长边 2048px，最后压成 JPEG 85。24MB 读取上限与
-     * 2048px 上限都不在这条缝里，注入实现也无法绕过。
-     */
+    /** 原图压缩可在测试注入，24 MB 读取和 2048 px 显示上限由调用前后校验。 */
     private val originalImageCompressor: (ByteArray) -> ByteArray? =
         { bytes -> compressOriginalImageForViewer(bytes) },
     /** 冷启动可保留历史缓存，同时让用户从空白页开始。 */
@@ -191,49 +180,20 @@ class WorkbenchController(
         GatewayLog.e("OaiWorkbench", "workbench coroutine failed: ${failure.javaClass.simpleName}: ${failure.message}")
     })
 
-    /**
-     * How long a send may stay unanswered before the phone stops trusting
-     * silence and does something about it.
-     */
     data class ReplyTimeouts(
-        /** No first token within this time: pull the timeline as a fallback. */
+        // 首段回复超时先重读时间线，仍没有终态则结束等待。
         val firstReplyMillis: Long = 20_000L,
-        /** Still unfinished after this: tell the user instead of spinning forever. */
         val giveUpMillis: Long = 120_000L,
-        /** Off for a caller driving the controller with a virtual clock. */
         val enabled: Boolean = true,
     )
 
-    /**
-     * How long the phone waits for the Agent to answer its own `/new`.
-     *
-     * The new conversation arrives as an event, so silence is indistinguishable
-     * from "nothing happened". Giving up is what turns that silence into a fact
-     * the user can read instead of a spinner that never ends.
-     */
     data class NewConversationTimeouts(
-        /**
-         * Long enough for a loaded Gateway to accept a message and publish its
-         * event, short enough that a dead command entry is reported while the
-         * user is still looking at it.
-         */
+        // 会话创建结果独立于原轮次回复，完成后仍留出接收迟到回执的时间。
         val timeoutMillis: Long = NEW_CONVERSATION_TIMEOUT_MILLIS,
-        /**
-         * How long a result may still be in flight after the Agent already
-         * answered in the thread `/new` was sent from.
-         *
-         * The Agent's own turn is over at that point, so the command result is
-         * either already on its way or will never arrive. Long enough to absorb
-         * the gap between two frames of the same turn on a slow link, short
-         * enough that "creating" does not outlive the reply the user is reading.
-         */
         val commandResultGraceMillis: Long = COMMAND_RESULT_GRACE_MILLIS,
-        /** Off for a caller driving the controller with a virtual clock. */
         val enabled: Boolean = true,
     )
-    // The capability is written in from the start: the data class default only
-    // says "no negotiated fact yet", so a Gateway that did offer cards would
-    // otherwise read as one that never offered them until the first update ran.
+
     private val _state = MutableStateFlow(WorkbenchUiState(approvalCardsSupported = supportsApprovalCards,
         isOnline=allowSending && initialOnline,
         conversationManagementSupported=supportsConversationManagement,
@@ -247,14 +207,25 @@ class WorkbenchController(
     var conversationNoticeText: (Int) -> String? = { null }
     /** 本地浏览位置归属不随同账号连接所有者重建而变化。 */
     val localConversationScope: ConversationScope get() = scopeFactory()
-    private var remoteConversationOnline = initialOnline
-    private var remoteSendSupported = true
+    @Volatile private var remoteConversationOnline = initialOnline
+    @Volatile private var remoteSendSupported = true
 
-    /** Agent presence can change without replacing this controller or losing its draft. */
-    fun setRemoteConversationOnline(online: Boolean) {
-        if (closed || retiring || remoteConversationOnline == online) return
+    internal var localSendRecoveryClock: () -> Long = android.os.SystemClock::elapsedRealtime
+    private val localSendRecovery = WorkbenchLocalSendRecovery { localSendRecoveryClock() }
+    private var localSendRecoveryExpiry: Job? = null
+
+    /** 短时网络故障可以暂存本次发送；传 0 立即结束等待。 */
+    fun setRemoteConversationOnline(online: Boolean, localSendRecoveryMillis: Long? = null) {
+        if (closed || retiring) return
+        onRemoteConnectivityChanged(online, localSendRecoveryMillis)
+    }
+
+    private fun onRemoteConnectivityChanged(online: Boolean, recoveryMillis: Long?, recoverOnConnect: Boolean = false) {
+        val wasOnline = remoteConversationOnline
         remoteConversationOnline = online
-        refreshAfterConnectivityChange(online)
+        if (!online && wasOnline) cancelLocalRecoveryDraft(restoreComposer = false)
+        if (!online) localSendRecovery.onDisconnect(wasOnline, recoveryMillis.takeIf { remoteSendSupported })
+        refreshAfterConnectivityChange(online, wasOnline, recoverOnConnect)
     }
     fun updateRemoteCapabilities(online: Boolean, send: Boolean, delete: Boolean, archive: Boolean,
         rename: Boolean, approvals: Boolean, unarchive: Boolean = false) {
@@ -262,16 +233,14 @@ class WorkbenchController(
             supportsConversationDelete == delete && supportsConversationArchive == archive &&
             supportsConversationRename == rename && supportsApprovalCards == approvals &&
             supportsConversationUnarchive == unarchive) return
-        val wasOnline = remoteConversationOnline
-        GatewayLog.protocolEvidence("conversation.connection",mapOf("wasOnline" to wasOnline,"online" to online,"canSend" to send))
-        remoteConversationOnline = online
+        GatewayLog.protocolEvidence("conversation.connection",mapOf("wasOnline" to remoteConversationOnline,"online" to online,"canSend" to send))
         remoteSendSupported = send
         supportsConversationDelete = delete
         supportsConversationArchive = archive
         supportsConversationRename = rename
         supportsConversationUnarchive = unarchive
         supportsApprovalCards = approvals
-        refreshAfterConnectivityChange(online, wasOnline, recoverOnConnect = true)
+        onRemoteConnectivityChanged(online, null, recoverOnConnect = true)
     }
     private val activeWork = WorkbenchActiveWork()
     /** Live sends across every conversation, including work not yet acknowledged by the Gateway. */
@@ -643,15 +612,14 @@ class WorkbenchController(
         return changed
     }
 
-    private fun recoveredAtoms(atoms: List<LocalSendAtom>)=atoms.map { atom ->
-        if (atom.submissionState==LocalSubmissionState.PREPARED) atom.copy(submissionState=LocalSubmissionState.OUTCOME_UNKNOWN) else atom
-    }
+    private fun recoveredAtoms(atoms: List<LocalSendAtom>, localDraftIds: Set<String> = emptySet()) =
+        atoms.map { it.afterRestart(localDraftIds) }
 
     /** 构造器由宿主在 IO 调用；仅装载选中线程和明确保留的待恢复批次。 */
-    private fun hydrateInitialSendAtoms(threadIds: Set<String>) {
+    private fun hydrateInitialSendAtoms(threadIds: Set<String>, localDraftIds: Set<String>) {
         threadIds.forEach { threadId ->
             val saved=sendAtomPersistence?.loadSendAtoms(threadId).orEmpty()
-            val recovered=recoveredAtoms(saved)
+            val recovered=recoveredAtoms(saved, localDraftIds)
             if (recovered!=saved) sendAtomPersistence?.saveSendAtoms(threadId,recovered)
             val latest=if (recovered!=saved && sendAtomPersistence!=null) sendAtomPersistence.loadSendAtoms(threadId) else recovered
             sendAtomsByThread[threadId]=latest.associateByTo(linkedMapOf()) { it.clientMessageId.value }
@@ -916,7 +884,7 @@ class WorkbenchController(
     private val timelineEvents = WorkbenchTimelineEvents(mirrored, mirroredRevisions)
     private val timelineReplies = WorkbenchTimelineReplies(mirrored, timelineEvents, authoritativeMessageIds) { _state.value.pendingBatch }
     private val streamPresentations = mutableMapOf<String, MessageStreamPresentation>()
-    private var threadEpoch = 0L
+    @Volatile private var threadEpoch = 0L
     private val historyWindow = WorkbenchHistoryWindow()
     private var openingHistoryEpoch: Long? = null
     private var unverifiedRecentHistoryEpoch: Long? = null
@@ -1216,8 +1184,8 @@ class WorkbenchController(
      * close would find no active job and simply start a new subscription on a
      * controller the owner has already thrown away.
      */
-    private var closed = false
-    private var retiring = false
+    @Volatile private var closed = false
+    @Volatile private var retiring = false
 
     private var eventJob: Job? = null
     private var timelineJob: Job? = null
@@ -1285,7 +1253,7 @@ class WorkbenchController(
         val generationId: String?,
     )
     private var awaitingReply: ReplyWatchdogTarget? = null
-    private var activeThreadId: String? = null
+    @Volatile private var activeThreadId: String? = null
     private data class CatalogTarget(val scope: ConversationScope, val conversationId: String?, val navigationEpoch: Long)
     private val catalogLock = Any()
     private var catalogTarget: CatalogTarget? = null
@@ -1306,81 +1274,18 @@ class WorkbenchController(
     /** Once acknowledged deleted, replayed frames may not reopen this identity. */
     private val deletedThreads = mutableSetOf<String>()
 
-    /**
-     * The one `/new` request waiting for the Agent's answer.
-     *
-     * At most one exists, keyed to the thread it was sent from: the switch is
-     * only safe for as long as the user is still looking at that thread.
-     */
-    private data class PendingCreation(
-        val sourceThreadId: String,
-        val clientMessageId: ClientMessageId,
-        /**
-         * The newest timestamp the source thread already had when `/new` was sent.
-         *
-         * A reply newer than this is part of this turn; anything at or below it is
-         * history the phone had already read (a replay, not this turn's answer).
-         * Comparing server timestamps with each other avoids trusting the phone's
-         * clock, which the host's clock may disagree with.
-         */
-        val replyBaselineTimestamp: Long = 0L,
-        /** The id the Gateway issued for the `/new` message, once it answered. */
-        var sourceMessageId: String? = null,
-        /**
-         * Answers that arrived before the send response could name the request.
-         *
-         * The event stream and the HTTP reply are separate channels, so the
-         * result of this very `/new` can show up while [sourceMessageId] is
-         * still null. They wait here instead of being judged against a
-         * half-known request.
-         */
-        val parkedResults: MutableList<com.openandroidintelligence.conversation.ports.VerifiedConversationEvent.CommandResult> =
-            mutableListOf(),
-    )
-
     private var pendingCreation: PendingCreation? = null
     private var creationSendJob: Job? = null
     private var creationWatchdog: Job? = null
     /** Armed once the Agent answers in the source thread while a result is pending. */
     private var creationGraceJob: Job? = null
 
-    /**
-     * A `/new` request this phone stopped waiting for.
-     *
-     * Only what a late answer can be recognised by is kept. The answer may not
-     * reverse the ending the user was already told about — but it is also the
-     * one answer this record is about, so the record is spent on first match
-     * rather than shadowing every later result from the same thread.
-     */
-    private data class SettledCreation(
-        val sourceThreadId: String,
-        val sourceMessageId: String?,
-    )
-
-    /**
-     * Requests this phone stopped waiting for.
-     *
-     * A late answer must not reverse a timeout or a failed send: the user was
-     * already told the request ended, so the answer is only allowed to enrich
-     * the thread list, never to move the screen.
-     */
+    // 已结束的创建意图仍可关联迟到回执，避免移动用户当前的会话。
     private val settledCreations = ArrayDeque<SettledCreation>()
-
-    /**
-     * What each `/new` this phone sent from a thread actually created.
-     *
-     * The conversation the user was reading keeps a compact receipt for it, so
-     * "the new conversation" is reachable by one tap instead of being lost the
-     * moment the phone switches away.
-     */
-    private data class CreationReceipt(val threadId: String, val createdAt: Long)
-
     private val creationReceipts = LinkedHashMap<String, CreationReceipt>()
 
     /** Shares a Gateway-created conversation between simultaneous first-message sends. */
     private var bootstrapJob: Deferred<Result<String>>? = null
-    private data class ConversationCreationAttempt(val scope: ConversationScope, val clientId: String, val folderId: String?,
-        var mayHaveBeenSent: Boolean = false)
     private var unconfirmedConversationCreation: ConversationCreationAttempt? = null
     /** 创建回执先于目录落盘时保留权威身份，首次被完整目录收录后交回目录管理。 */
     private val creationsAwaitingCatalog = linkedMapOf<Pair<ConversationScope, String>, ConversationSummary>()
@@ -1662,6 +1567,7 @@ class WorkbenchController(
         deletedThreads.add(threadId)
         timelineSnapshots.remove(scopeFactory() to threadId)
         composerDrafts.remove(threadId)
+        localSendRecovery.forgetThread(scopeFactory(), threadId)
         recoveredAttachmentSubmissions.remove(threadId)
         waitingAttachmentSubmissions.entries.removeAll { it.value.submission.conversationId == threadId }
         sendAtomsEpoch++
@@ -1816,11 +1722,14 @@ class WorkbenchController(
 
     override fun close() {
         if (closed) return
+        endLocalSendRecovery()
+        cancelLocalRecoveryDraft(restoreComposer = false)
         closingJobs=controllerJob.children.toList()
         closed = true
         activeWork.clear()
         historyWindow.reset()
-        _state.update { it.copy(isOnline=false, agentQuestions=emptyList(), historyWindow=WorkbenchHistoryWindowState()) }
+        _state.update { it.copy(isOnline=false, localSendRecoveryActive=false, agentQuestions=emptyList(),
+            historyWindow=WorkbenchHistoryWindowState()) }
         controllerJob.cancel()
         timelineJob?.cancel()
         attachmentJobs.values.forEach { it.cancel() }
@@ -1865,6 +1774,8 @@ class WorkbenchController(
         // 先停止接收新的远端操作，再等待发送与本地提交共用的持久化锁。
         if (!retiring) {
             retiring = true
+            endLocalSendRecovery()
+            cancelLocalRecoveryDraft(restoreComposer = false)
             historyWindow.cancelOlder()
             remoteConversationOnline = false
             update { it }
@@ -1923,9 +1834,7 @@ class WorkbenchController(
     init {
         persistence?.load()?.let { saved ->
             saved.composerDrafts.forEach { composerDrafts[it.threadId] = it }
-            saved.pendingSubmissions.forEach { submission -> recoveredAttachmentSubmissions[submission.conversationId] =
-                DraftSubmission(submission.text,submission.attachmentIds,submission.revision,submission.conversationId,submission.clientMessageId,
-                    delivery=submission.delivery,expectedGenerationId=submission.generationId) }
+            saved.pendingSubmissions.forEach { recoveredAttachmentSubmissions[it.conversationId] = it.toDraftSubmission() }
             val restoreComposer = restoreLastThread || saved.threadId == null
             if (!restoreLastThread && saved.threadId != null) deferredThreadCheckpoint = saved
             saved.cancellations.forEach { rememberCancelledGeneration(it.conversationId, it.generationId) }
@@ -1940,8 +1849,10 @@ class WorkbenchController(
             hydrateInitialSendAtoms(buildSet {
                 saved.threadId?.let(::add)
                 saved.submission?.conversationId?.let(::add)
+                saved.localRecoveryDrafts.forEach { add(it.conversationId) }
                 saved.batches.forEach { add(it.conversationId) }
-            })
+            }, saved.localRecoveryDrafts.map { it.clientMessageId }.toSet())
+            restoreLocalRecoveryDrafts(saved.localRecoveryDrafts)
             saved.batches.forEach { b -> if (b.sealed) frozenBatches[b.batchId]=b else b.messages.forEach { collectingUnits[it.clientMessageId.value]=b.conversationId to it } }
             activeThreadId = saved.threadId.takeIf { restoreLastThread }
             val openedSavedThread = activeThreadId != null
@@ -1960,9 +1871,7 @@ class WorkbenchController(
             handledEventIds.addAll(saved.eventIds)
             userRenamedThreads.addAll(saved.renamedThreads)
             draftRevision = if (restoreComposer) saved.draftRevision else 0
-            failedSubmission = saved.submission?.let { DraftSubmission(it.text,it.attachmentIds,it.revision,it.conversationId,it.clientMessageId,
-                delivery=it.delivery,expectedGenerationId=it.generationId) }
-                ?: recoveredAttachmentSubmissions[activeThreadId]
+            failedSubmission = saved.submission?.toDraftSubmission() ?: recoveredAttachmentSubmissions[activeThreadId]
             saved.threadId?.let(::reconcileDeletedRecoveryUnits)
             val displayedSubmission = failedSubmission?.takeIf { it.conversationId == activeThreadId }
             val displayedOutcomeUnknown = displayedSubmission?.let { submission ->
@@ -2478,6 +2387,7 @@ class WorkbenchController(
     }
 
     private fun prepareThreadOpening(threadId: String, clickedAt: Long): Long {
+        cancelLocalRecoveryDraft(restoreComposer = false)
         rememberActiveTimeline()
         rememberComposerDraft()
         val memory = timelineSnapshots[scopeFactory() to threadId]?.takeIf { it.hydrated }
@@ -2682,13 +2592,14 @@ class WorkbenchController(
         }
     }
 
-    /** The navigation row a thread shows when a `/new` sent from it succeeded. */
+    /** 既有新对话回执与通知共用同一句话。 */
+    private val newConversationNotice = "已创建新对话"
     private fun creationReceiptRow(threadId: String): TimelineEntry? {
         val receipt = creationReceipts[threadId] ?: return null
         return TimelineEntry(
             key = "system_new_created_${receipt.threadId}",
             sender = "system",
-            text = NEW_CONVERSATION_NOTICE,
+            text = newConversationNotice,
             isUser = false,
             timestamp = receipt.createdAt,
             pendingAcceptance = false,
@@ -3108,7 +3019,7 @@ class WorkbenchController(
                 pendingCreation = null
                 disarmCreationWatchdog()
                 if (activeThreadId != waiting.sourceThreadId) {
-                    update { it.copy(creatingThread = false, creationSourceThreadId = null, notice = NEW_CONVERSATION_NOTICE) }
+                    update { it.copy(creatingThread = false, creationSourceThreadId = null, notice = newConversationNotice) }
                     refreshThreads()
                     return
                 }
@@ -3166,7 +3077,7 @@ class WorkbenchController(
             it.copy(
                 creatingThread = false,
                 creationSourceThreadId = null,
-                notice = NEW_CONVERSATION_NOTICE,
+                notice = newConversationNotice,
             )
         }
     }
@@ -3274,24 +3185,19 @@ class WorkbenchController(
     fun cancelPendingSubmission() = cancelPendingSubmission(pendingSubmission)
 
     private fun cancelPendingSubmission(cancelled: DraftSubmission?) {
-        cancelled?.let {
-            activeWork.cancelPending(it.clientMessageId)
-            waitingAttachmentSubmissions.remove(it.clientMessageId)
-            recoveredAttachmentSubmissions.entries.removeAll { (_, saved) -> saved.clientMessageId == it.clientMessageId }
-        }
+        if (cancelled?.recoveryTarget != null) { cancelLocalRecoveryDraft(); return }
+        cancelled?.let { removePendingSubmission(it.clientMessageId) }
         if (pendingSubmission?.clientMessageId == cancelled?.clientMessageId) pendingSubmission = null
-        if (_state.value.composer == ComposerState.WAITING_ATTACHMENTS) {
-            update { state ->
-                val pending = state.pendingBatch.filterNot { it.key == cancelled?.optimisticEntry?.key }
-                val composer = if (pendingSubmission != null) ComposerState.WAITING_ATTACHMENTS else ComposerState.EDITING
-                state.copy(composer = composer, notice = null,
-                    draft = if (cancelled != null && state.draft.isEmpty() && draftRevision == cancelled.revision)
-                        cancelled.text else state.draft,
-                    pendingBatch = pending,
-                    timeline = if (cancelled?.optimisticEntry != null) Loadable.Ready(renderTimeline(pending)) else state.timeline,
-                    generation = cancelled?.generationBeforeSubmit ?: state.generation)
-            }
-        }
+        if (_state.value.composer == ComposerState.WAITING_ATTACHMENTS)
+            update { it.cancelWaitingDraft(cancelled, pendingSubmission != null, draftRevision, ::renderPendingTimeline) }
+    }
+
+    private fun renderPendingTimeline(pending: List<TimelineEntry>) = renderTimeline(pending)
+
+    private fun removePendingSubmission(clientId: String) {
+        activeWork.cancelPending(clientId)
+        waitingAttachmentSubmissions.remove(clientId)
+        recoveredAttachmentSubmissions.entries.removeAll { (_, saved) -> saved.clientMessageId == clientId }
     }
 
     /** 接纳附件选择并开始准备，拒绝时由调用方结算这次导入。 */
@@ -3572,6 +3478,7 @@ class WorkbenchController(
             coordinator.observe(draftId).collect { draftState ->
                 fun updated(draft: AttachmentDraft) = draft.withUploadState(draftState)
                 val changedPlaceholder = updateWaitingAttachment(draftId, ::updated)
+                localSendRecovery.updateAttachment(draftId, ::updated)
                 // 非活动会话的输入草稿也持有快照，不能在回切时恢复旧上传状态。
                 composerDrafts.entries.forEach { entry ->
                     val saved = entry.value
@@ -3785,27 +3692,17 @@ class WorkbenchController(
         return true
     }
 
-    /**
-     * Sends the current draft.
-     *
-     * A slash command or anything carrying an attachment is a hard boundary and
-     * goes straight out; plain text joins the debounce batch so the Agent sees
-     * one ordered aggregate input while every member keeps its identity.
-     */
-    fun sendDraft() {
-        sendDraft(com.openandroidintelligence.conversation.ports.MessageDeliveryMode.NORMAL)
-    }
-
-    fun sendDraft(delivery: com.openandroidintelligence.conversation.ports.MessageDeliveryMode) {
-        enqueueDraft(delivery)
-    }
+    /** 附件和斜杠命令单独发送，普通文本可合并，但保留每条消息的身份。 */
+    fun sendDraft() = sendDraft(MessageDeliveryMode.NORMAL)
+    fun sendDraft(delivery: MessageDeliveryMode) { enqueueDraft(delivery) }
 
     /** 返回已经进入本地时间线的消息身份，供助手确认这一次发送。 */
     fun enqueueDraft(delivery: com.openandroidintelligence.conversation.ports.MessageDeliveryMode =
         com.openandroidintelligence.conversation.ports.MessageDeliveryMode.NORMAL): String? {
         val clickedAt = System.nanoTime()
         if (!allowSending) { update { it.copy(notice="OFFLINE_MIRROR:重新连接后可发送，草稿已保留") }; return null }
-        if (!remoteConversationOnline || !remoteSendSupported) {
+        val recoveryTarget = localRecoveryTargetForClick(delivery)
+        if (!remoteSendSupported || (!remoteConversationOnline && recoveryTarget == null)) {
             update { it.copy(notice="AGENT_OFFLINE") }
             return null
         }
@@ -3823,16 +3720,31 @@ class WorkbenchController(
         }
         val draftAttachments = current.editableAttachments
         val effectiveDelivery = delivery.forGeneration(current.generation)
-        val frozen = selectDraftSubmission(current.draft, draftAttachments, effectiveDelivery)
-        attachmentTargetRevision++
-        if (effectiveDelivery == MessageDeliveryMode.NORMAL) {
-            activeThreadId?.let { localTurnClientsByThread[it] = setOf(frozen.clientMessageId) }
-        }
-        GatewayLog.protocolEvidence("send.clicked", mapOf("clientMessageId" to frozen.clientMessageId,
-            "conversationId" to frozen.conversationId, "clickedAtNs" to clickedAt))
-        publishFrozenDraft(frozen, current.generation, draftAttachments)
-        submitWhenAttachmentsVerified()
+        val selection = selectDraftSubmission(current.draft, draftAttachments, effectiveDelivery)
+        if (recoveryTarget != null && !isNewRecoveryDraft(selection)) return null
+        val frozen = selection.copy(recoveryTarget = recoveryTarget)
+        acceptDraft(frozen, current.generation, draftAttachments, clickedAt)
         return frozen.clientMessageId
+    }
+
+    private fun localRecoveryTargetForClick(delivery: MessageDeliveryMode): RecoverySendTarget? {
+        if (remoteConversationOnline || activeThreadId == null || delivery != MessageDeliveryMode.NORMAL) return null
+        if (!localSendRecovery.isActive) endLocalSendRecovery()
+        if (!isAssistantHandoffReady()) return null
+        return localSendRecovery.capture(scopeFactory(), threadEpoch)
+    }
+
+    private fun acceptDraft(submission: DraftSubmission, generation: GenerationState, drafts: List<AttachmentDraft>, clickedAt: Long) {
+        attachmentTargetRevision++
+        val recoveryTarget = submission.recoveryTarget
+        if (recoveryTarget != null) localSendRecovery.keep(recoveryTarget.scope, submission, drafts)
+        else if (submission.delivery == MessageDeliveryMode.NORMAL) {
+            activeThreadId?.let { localTurnClientsByThread[it] = setOf(submission.clientMessageId) }
+        }
+        GatewayLog.protocolEvidence("send.clicked", mapOf("clientMessageId" to submission.clientMessageId,
+            "conversationId" to submission.conversationId, "clickedAtNs" to clickedAt))
+        publishFrozenDraft(submission, generation, drafts)
+        if (recoveryTarget == null) submitWhenAttachmentsVerified()
     }
 
     private fun selectDraftSubmission(
@@ -3850,10 +3762,134 @@ class WorkbenchController(
         } else DraftSubmission(text, ids, draftRevision, activeThreadId, delivery = delivery)
     }
 
+    private fun isNewRecoveryDraft(submission: DraftSubmission): Boolean =
+        failedSubmission?.clientMessageId != submission.clientMessageId &&
+            submission.conversationId?.let { atomsFor(it)[submission.clientMessageId] } == null
+
     private fun canReuseFailedDraft(submission: DraftSubmission, mode: MessageDeliveryMode): Boolean =
         submission.canRetryWith(mode, draftRevision, submission.conversationId?.let { atomsFor(it)[submission.clientMessageId] })
 
-    private fun publishFrozenDraft(frozen: DraftSubmission, generation: GenerationState, draftAttachments: List<AttachmentDraft>) {
+    private fun refreshLocalSendRecovery(online: Boolean) {
+        if (!localSendRecovery.isActive || !remoteSendSupported || (online && localSendRecovery.clientId == null)) {
+            endLocalSendRecovery()
+            if (!remoteSendSupported) cancelLocalRecoveryDraft(restoreComposer = false)
+            return
+        }
+        localSendRecoveryExpiry?.cancel()
+        localSendRecoveryExpiry = workScope.launch {
+            delay(localSendRecovery.remainingMillis)
+            if (!localSendRecovery.isActive) endLocalSendRecovery()
+        }
+        if (online) submitWhenAttachmentsVerified()
+    }
+
+    private fun endLocalSendRecovery() {
+        localSendRecoveryExpiry?.cancel()
+        localSendRecoveryExpiry = null
+        localSendRecovery.closeWindow()
+        if (pendingSubmission?.recoveryTarget?.deadline != null) cancelLocalRecoveryDraft()
+        if (_state.value.localSendRecoveryActive) update { it }
+    }
+
+    private fun cancelLocalRecoveryDraft(restoreComposer: Boolean = true) {
+        val id = localSendRecovery.clientId ?: return
+        localSendRecovery.clientId = null
+        val pending = pendingSubmission?.takeIf { it.clientMessageId == id } ?: return
+        pendingSubmission = null
+        waitingAttachmentSubmissions.remove(id)
+        activeWork.cancelPending(id)
+        restoreUnsentRecoveryDraft(pending, restoreComposer)
+    }
+
+    private fun restoreUnsentRecoveryDraft(submission: DraftSubmission, restoreComposer: Boolean = true) {
+        val id = submission.clientMessageId
+        val draft = localSendRecovery.find(id) ?: return
+        val state = _state.value
+        val inOriginal = draft.scope == scopeFactory() && draft.saved.conversationId == activeThreadId
+        val inComposer = restoreComposer && inOriginal && state.draft.isEmpty() && draftRevision == submission.revision
+        localSendRecovery.markFailed(id)
+        if (inComposer) {
+            localSendRecovery.forget(id)
+            failedSubmission = draft.saved.submission()
+        }
+        if (inOriginal) {
+            val pending = state.pendingBatch.filterNot { it.clientMessageId?.value == id }
+            update { it.withFailedRecoveryDraft(draft.saved, pending, inComposer, renderTimeline(pending)) }
+        } else persistCheckpoint()
+    }
+
+    fun retryLocalRecoveryDraft(clientId: String) {
+        val draft = localSendRecovery.find(clientId) ?: return
+        if (!draft.failed || draft.scope != scopeFactory() || draft.saved.conversationId != activeThreadId ||
+            !state.value.canRetryLocalRecovery || creationBlocksActiveThread()) return
+        val attachments = draft.saved.attachments.associateBy { it.id.value }
+        val target = RecoverySendTarget(draft.scope, threadEpoch, deadline = null)
+        val submission = draft.saved.submission().copy(revision = -1L, recoveryTarget = target)
+        localSendRecovery.markWaiting(clientId)
+        pendingSubmission = submission
+        beginLocalSubmission(clientId, submission.conversationId)
+        if (attachments.isNotEmpty()) waitingAttachmentSubmissions[clientId] = FrozenAttachmentSubmission(submission, attachments)
+        update { it.copy(attachments = it.attachments.withRestoredAttachments(attachments.values),
+            composer = ComposerState.WAITING_ATTACHMENTS, notice = null) }
+        attachmentCoordinator?.let { coordinator -> attachments.keys.forEach { observeAttachment(coordinator, it) } }
+        submitWhenAttachmentsVerified()
+    }
+
+    private fun restoreLocalRecoveryDrafts(drafts: List<SavedLocalRecoveryDraft>) {
+        val currentScope = scopeFactory()
+        val existingAttachments = attachmentCoordinator?.restoredDrafts().orEmpty().associateBy { it.id }
+        drafts.filter { draft ->
+            draft.conversationId !in deletedThreads && atomsFor(draft.conversationId)[draft.clientMessageId].canRestoreLocalRecovery()
+        }.forEach { draft ->
+            localSendRecovery.restore(currentScope, draft.copy(attachments = draft.attachments.map { existingAttachments[it.id] ?: it }))
+        }
+    }
+
+    private fun canReleaseRecoveryDraft(submission: DraftSubmission): Boolean {
+        val target = submission.recoveryTarget ?: return true
+        if (!localSendRecovery.validates(target, scopeFactory(), threadEpoch) || !remoteSendSupported) {
+            cancelLocalRecoveryDraft()
+            return false
+        }
+        return remoteConversationOnline
+    }
+
+    private fun releaseRecoveryDraft(submission: DraftSubmission): Long? {
+        if (submission.recoveryTarget == null) return null
+        localSendRecovery.clientId = null
+        beginLegacyTurn(activeThreadId)
+        generationFactRevision++
+        return localSendRecovery.connectionRevision
+    }
+
+    private suspend fun submitVerifiedMessage(
+        submission: DraftSubmission, threadId: String, message: OutgoingMessage, revision: Long?, isRetry: Boolean,
+    ): com.openandroidintelligence.conversation.ports.MessageAcceptance {
+        val target = submission.recoveryTarget
+        if (target == null || revision == null) {
+            if (isRetry) persistDispatchBoundary(threadId, listOf(message.clientMessageId))
+            else submission.voiceAttempt?.requestStarted = true
+            return submitMessageToRepository(threadId, message)
+        }
+        val window = RecoveryDispatch {
+            if (!canDispatchRecoveryDraft(target, threadId, revision)) 0L
+            else target.deadline?.minus(localSendRecoveryClock()) ?: Long.MAX_VALUE
+        }
+        check(window.remainingMillis() > 0) { "REMOTE_SUBMISSION_NOT_SENT" }
+        persistDispatchBoundary(threadId, listOf(message.clientMessageId))
+        check(window.remainingMillis() > 0) { "REMOTE_SUBMISSION_NOT_SENT" }
+        return withContext(window) { submitMessageToRepository(threadId, message) }
+            .also { localSendRecovery.forget(submission.clientMessageId) }
+    }
+
+    private fun canDispatchRecoveryDraft(target: RecoverySendTarget, threadId: String, revision: Long): Boolean =
+        !closed && !retiring && remoteConversationOnline && remoteSendSupported && activeThreadId == threadId &&
+            !state.value.activeThreadArchived && localSendRecovery.connectionRevision == revision &&
+            localSendRecovery.validates(target, scopeFactory(), threadEpoch)
+
+    private fun publishFrozenDraft(
+        frozen: DraftSubmission, generation: GenerationState, draftAttachments: List<AttachmentDraft>,
+    ) {
         val timestamp = activeThreadId?.let { atomsFor(it)[frozen.clientMessageId]?.timestamp } ?: System.currentTimeMillis()
         val localEntry = frozen.timelineEntry(timestamp, draftAttachments, attachmentPreviews)
         val pending = frozen.copy(optimisticEntry = localEntry, generationBeforeSubmit = generation,
@@ -3866,10 +3902,11 @@ class WorkbenchController(
         if (waiting != null) waitingAttachmentSubmissions[frozen.clientMessageId] = waiting
         recoveredAttachmentSubmissions.remove(frozen.conversationId)
         beginLocalSubmission(frozen.clientMessageId, frozen.conversationId)
-        beginLegacyTurn(activeThreadId)
-        generationFactRevision++
-        // 点击这一次状态变更即显示冻结的发送单元；网络与可靠写盘随后异步执行。
-        update { it.withFrozenDraft(if (waiting == null) localEntry else waiting.visibleEntry) }
+        if (frozen.recoveryTarget == null) {
+            beginLegacyTurn(activeThreadId)
+            generationFactRevision++
+        }
+        update { it.withFrozenDraft(if (waiting == null) localEntry else waiting.visibleEntry, frozen.recoveryTarget != null) }
         GatewayLog.protocolEvidence("T0.local_bubble", mapOf("clientMessageId" to frozen.clientMessageId,
             "conversationId" to frozen.conversationId))
     }
@@ -3906,13 +3943,16 @@ class WorkbenchController(
         val pending = pendingSubmission
         val pendingIsWaiting = pending?.clientMessageId in waitingAttachmentSubmissions
         waitingAttachmentSubmissions.values.toList().forEach { frozen ->
-            submitVerifiedSubmission(frozen.submission,frozen.attachments)?.let { launched=it }
+            submitReadyDraft(frozen.submission, frozen.attachments)?.let { launched = it }
         }
         if (pending != null && !pendingIsWaiting &&
             (pending.attachmentIds.isEmpty() || pending.voiceAttempt != null))
-            submitVerifiedSubmission(pending,_state.value.attachments.associateBy { it.id.value })?.let { launched=it }
+            submitReadyDraft(pending, _state.value.attachments.associateBy { it.id.value })?.let { launched = it }
         return launched
     }
+
+    private fun submitReadyDraft(submission: DraftSubmission, drafts: Map<String, AttachmentDraft>): Job? =
+        if (canReleaseRecoveryDraft(submission)) submitVerifiedSubmission(submission, drafts) else null
 
     private fun submitVerifiedSubmission(submission: DraftSubmission,
         drafts: Map<String, com.openandroidintelligence.conversation.model.AttachmentDraft>): Job? {
@@ -3925,7 +3965,8 @@ class WorkbenchController(
             }
         }
         if (submission.attachmentIds.isNotEmpty() && submission.voiceAttempt == null && submission.optimisticEntry != null)
-            recoveredAttachmentSubmissions[submission.conversationId] = submission
+            rememberVerifiedAttachmentSubmission(submission)
+        val recoveryRevision = releaseRecoveryDraft(submission)
         waitingAttachmentSubmissions.remove(submission.clientMessageId)
         if (activeThreadId == submission.conversationId) failedSubmission = submission
         if (pendingSubmission?.clientMessageId == submission.clientMessageId) pendingSubmission = null
@@ -3965,16 +4006,7 @@ class WorkbenchController(
                 }
                 if (activeThreadId == target) failedSubmission = submission.copy(conversationId = target)
                 persistCheckpoint()
-                val submittedAttachments = submission.attachmentIds.map { id ->
-                    val d = drafts[id]
-                    val att = com.openandroidintelligence.conversation.model.TimelineAttachment(
-                        draftId = id,
-                        filename = d?.filename.orEmpty(),
-                        mediaType = d?.mediaType.orEmpty(),
-                        previewBytes = attachmentPreviews[id],
-                    )
-                    att
-                }
+                val submittedAttachments = submissionDisplayAttachments(submission, drafts)
                 submittedAttachments.zip(remoteIds).forEach { (attachment, remoteId) ->
                     rememberHistoricalAttachment(target, attachment.copy(draftId = remoteId), ClientMessageId(submission.clientMessageId))
                 }
@@ -4023,7 +4055,7 @@ class WorkbenchController(
                     timeline = appendLocal(state.timeline, entry),
                     // 重试复用同一个 clientMessageId：先移除同 key 的旧占位行，避免重复渲染。
                     pendingBatch = state.pendingBatch.filterNot { it.key == entry.key } + entry,
-                    generation = if (state.generation == GenerationState.RUNNING) GenerationState.RUNNING else GenerationState.QUEUED,
+                    generation = if (submission.keepsGenerationWhilePreparing(state.generation)) state.generation else GenerationState.QUEUED,
                 ) }
 
                 if (eventJob?.isActive != true) {
@@ -4031,7 +4063,7 @@ class WorkbenchController(
                 }
 
                 val currentTitle = _state.value.activeThreadTitle
-                val needsAutoTitle = activeThreadId == target &&
+                val needsAutoTitle = canSuggestTitleForSubmission(submission, target) &&
                     ConversationTitleResolver.isPlaceholderTitle(currentTitle) &&
                     !userRenamedThreads.contains(target)
                 if (needsAutoTitle) {
@@ -4056,9 +4088,8 @@ class WorkbenchController(
                         }
                     }
                 }
-                if (supportsMessageBatches && batcher.merges && submission.delivery ==
-                    com.openandroidintelligence.conversation.ports.MessageDeliveryMode.NORMAL &&
-                    !submission.text.trimStart().startsWith("/") && remoteIds.isEmpty()
+                if (supportsMessageBatches && batcher.merges && submission.delivery == MessageDeliveryMode.NORMAL &&
+                    !submission.text.trimStart().startsWith("/") && canBatchVerifiedSubmission(submission, remoteIds)
                 ) {
                     collectingUnits[message.clientMessageId.value]=target to message
                     persistCheckpoint()
@@ -4114,15 +4145,13 @@ class WorkbenchController(
                             if (acceptedId != null) {
                                 com.openandroidintelligence.conversation.ports.MessageAcceptance(acceptedId, message.clientMessageId.value)
                             } else {
-                                persistDispatchBoundary(target, listOf(message.clientMessageId))
-                                submitMessageToRepository(target, message)
+                                submitVerifiedMessage(submission, target, message, recoveryRevision, isRetry = true)
                             }
                         }
                         else -> {
                             if (submission.isolatedThreadEpoch != null &&
                                 (threadEpoch != submission.isolatedThreadEpoch || activeThreadId != target)) return@launch
-                            submission.voiceAttempt?.requestStarted = true
-                            submitMessageToRepository(target, message)
+                            submitVerifiedMessage(submission, target, message, recoveryRevision, isRetry = false)
                         }
                     }
                     if (acceptance.delivery == com.openandroidintelligence.conversation.ports.MessageDeliveryMode.QUEUE) {
@@ -4230,6 +4259,7 @@ class WorkbenchController(
                 // Released only now: an attachment draft that was dropped
                 // before the Gateway accepted the message left a failed send
                 // with nothing to retry from.
+                localSendRecovery.forget(submission.clientMessageId)
                 submission.attachmentIds.forEach { releaseSubmittedAttachment(target,it) }
                 if (failedSubmission?.clientMessageId == submission.clientMessageId) failedSubmission = null
                 persistCheckpoint()
@@ -4240,13 +4270,14 @@ class WorkbenchController(
                 if (activeThreadId == sendTarget) failedSubmission = submission.copy(conversationId = sendTarget ?: submission.conversationId)
                 val failure = (cause as? ConversationFailureException)?.failure
                 val code = errorCodeOf(cause)
-                val unknown = failure == null && !isConfirmedUnsentCode(code) && (cause is java.io.IOException ||
+                val unknown = canHaveUnknownOutcome(failure, code) && (cause is java.io.IOException ||
                     sendTarget?.let { atomsFor(it)[submission.clientMessageId]?.submissionState == LocalSubmissionState.OUTCOME_UNKNOWN } == true)
                 sendTarget?.let { target -> changeSendAtom(target, submission.clientMessageId) { old ->
                     old?.takeIf { it.submissionState != LocalSubmissionState.ACCEPTED }?.copy(
                         submissionState = if (unknown) LocalSubmissionState.OUTCOME_UNKNOWN else LocalSubmissionState.FAILED,
                         submissionErrorCode = code, failure = failure)
                 } }
+                if (restoreRecoveryBeforeDispatch(submission, unknown)) return@launch
                 if (activeThreadId != sendTarget) { restoreInactiveFailedDraft(sendTarget, submission, drafts); return@launch }
                 // 未知结果保留原消息；输入框和错误提示仅更新其所属会话。
                 update { state ->
@@ -4288,6 +4319,38 @@ class WorkbenchController(
             }
         }
     }
+
+    private fun submissionDisplayAttachments(submission: DraftSubmission, drafts: Map<String, AttachmentDraft>) =
+        submission.attachmentIds.map { id ->
+            val draft = drafts[id]
+            com.openandroidintelligence.conversation.model.TimelineAttachment(
+                draftId = id,
+                filename = draft?.filename.orEmpty(),
+                mediaType = draft?.mediaType.orEmpty(),
+                previewBytes = attachmentPreviews[id],
+            )
+        }
+
+    private fun restoreRecoveryBeforeDispatch(submission: DraftSubmission, unknown: Boolean): Boolean {
+        if (submission.recoveryTarget == null) return false
+        if (unknown) localSendRecovery.forget(submission.clientMessageId)
+        if (localSendRecovery.find(submission.clientMessageId) == null) return false
+        restoreUnsentRecoveryDraft(submission)
+        return true
+    }
+
+    private fun canHaveUnknownOutcome(failure: ConversationFailure?, code: String): Boolean =
+        failure == null && !isConfirmedUnsentCode(code)
+
+    private fun canBatchVerifiedSubmission(submission: DraftSubmission, remoteIds: List<String>): Boolean =
+        remoteIds.isEmpty() && submission.recoveryTarget == null
+
+    private fun rememberVerifiedAttachmentSubmission(submission: DraftSubmission) {
+        if (submission.recoveryTarget == null) recoveredAttachmentSubmissions[submission.conversationId] = submission
+    }
+
+    private fun canSuggestTitleForSubmission(submission: DraftSubmission, threadId: String): Boolean =
+        activeThreadId == threadId && submission.recoveryTarget == null
 
     private fun beginVerifiedSubmission(submission: DraftSubmission) {
         if (submission.attachmentIds.isNotEmpty()) {
@@ -5199,6 +5262,7 @@ class WorkbenchController(
      */
     fun onForegrounded() {
         if (closed) return
+        if (!localSendRecovery.isActive) endLocalSendRecovery()
         restartEventStream()
         refreshThreads()
         activeThreadId?.let(::reloadTimeline)
@@ -5814,7 +5878,7 @@ class WorkbenchController(
             }
         } else {
             event.conversationId?.let { rememberCreationReceipt(source, it.value) }
-            update { it.copy(notice = NEW_CONVERSATION_NOTICE) }
+            update { it.copy(notice = newConversationNotice) }
             refreshThreads()
         }
     }
@@ -5830,6 +5894,7 @@ class WorkbenchController(
         // 切换到离线历史时重读镜像边界，保留已展示的正文。
         val localThread = activeThreadId?.takeIf { disconnected && hasOpenHistoryWindow() }
         if (localThread != null) historyWindow.invalidateBoundary()
+        refreshLocalSendRecovery(online)
         update { it.withStopConnection(online) }
         if (wasOnline == online) return
         onCommandCatalogConnectivityChanged(online)
@@ -6899,33 +6964,8 @@ class WorkbenchController(
     private fun persistCheckpoint() {
         val store=persistence ?: return
         if (closed) return
-        val ui = _state.value
-        rememberComposerDraft()
-        val pending = pendingSubmission ?: failedSubmission
-        // 只保留尚未被用户替换的单份旧草稿；明确编辑或选择会话后沿用原保存语义。
-        val deferred = deferredThreadCheckpoint?.takeIf {
-            activeThreadId == null && ui.draft.isEmpty() && ui.attachments.isEmpty() && it.threadId !in deletedThreads
-        }
-        if (deferred == null) deferredThreadCheckpoint = null
-        val checkpoint = WorkbenchCheckpoint(
-            (ui.threads as? Loadable.Ready)?.value.orEmpty(), deferred?.threadId ?: activeThreadId, deferred?.title ?: ui.activeThreadTitle,
-            deferred?.messages ?: mirrored.values.toList(), deferred?.revisions ?: mirroredRevisions.toMap(),
-            deferred?.draft ?: ui.draft, deferred?.draftRevision ?: draftRevision,
-            (deferred?.attachments ?: ui.attachments).filterNot { draft -> pending?.voiceAttempt != null && draft.id.value in pending.attachmentIds },
-            pending?.let { SavedSubmission(it.text,it.attachmentIds,it.revision,it.conversationId,it.clientMessageId,it.delivery,it.expectedGenerationId) },
-            userRenamedThreads.toSet(), handledEventIds + committingEventIds, frozenBatches.values.toList()+collectingUnits.values.groupBy { it.first }.map { (id,units) -> SavedBatch("collecting",id,units.map { it.second },false) },
-            organization=ui.organization, threadsHydrated=ui.threads is Loadable.Ready || ui.threads is Loadable.Empty,
-            threadsSnapshotRevision=threadsSnapshotRevision, deletedThreadIds=deletedThreads.toSet(),
-            cancellations=cancelledGenerations.map { SavedCancellation(it.first,it.second) },
-            messageGenerations=messageGenerations.map { (key,value) -> SavedMessageGeneration(key.first,key.second,value.id,value.revision) },
-            pendingFolderAssignments=pendingFolderAssignments.map { SavedFolderAssignment(it.key,it.value) },
-            pendingConversationCreation=unconfirmedConversationCreation?.let { SavedConversationCreation(it.clientId,it.folderId,it.mayHaveBeenSent) },
-            draftExplicit=deferred?.draftExplicit ?: true,draftVersion=ui.draftVersion,
-            composerDrafts=composerDrafts.values.toList(),
-            pendingSubmissions=(waitingAttachmentSubmissions.values.map { it.submission } + recoveredAttachmentSubmissions.values)
-                .distinctBy { it.clientMessageId }.map { SavedSubmission(it.text,it.attachmentIds,it.revision,it.conversationId,it.clientMessageId,it.delivery,it.expectedGenerationId) })
-        if (checkpoint == pendingCheckpoint && checkpointJob?.isActive == true ||
-            checkpoint == savedCheckpoint && checkpointFailure == null && checkpointJob?.isActive != true) return
+        val checkpoint = buildCheckpoint()
+        if (checkpointAlreadyRequested(checkpoint)) return
         pendingCheckpoint = checkpoint
         if (checkpointJob?.isActive == true) return
         checkpointJob = workScope.launch(start=kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
@@ -6937,39 +6977,91 @@ class WorkbenchController(
                     pendingCheckpoint = null
                     writingCheckpoint = next
                     writingAttempt = ++checkpointAttempt
-                    withContext(persistenceDispatcher) {
-                        val durable=store as? AwaitableWorkbenchPersistence
-                        if (durable!=null) durable.saveCheckpoint(next) else store.save(next)
-                    }
+                    writeCheckpoint(store, next)
                     savedCheckpoint = next
                     writingCheckpoint = null
                 }
-                checkpointFailure = null
-                if (persistenceFailureDiagnostics.remove(PersistenceFailurePhase.CHECKPOINT_WRITE) != null) {
-                    GatewayLog.d("OaiPersistence", "phase=CHECKPOINT_WRITE result=recovered code=LOCAL_PERSISTENCE_RECOVERED")
-                }
-                checkpointFailureNotice?.let { failedNotice ->
-                    // checkpoint 包含所有会话草稿；切换后的新快照也能恢复旧会话，不能只比较当前 threadId。
-                    val recovered = writingAttempt > failedNotice.attempt &&
-                        savedCheckpoint?.let { it.draftVersion >= failedNotice.draftVersion } == true
-                    if (recovered) {
-                        _state.update { current ->
-                            if (current.notice == failedNotice.value) current.copy(notice = null) else current
-                        }
-                        checkpointFailureNotice = null
-                    }
-                }
+                finishCheckpointWrite(writingAttempt)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
-                checkpointFailure = failure
-                recordPersistenceFailure(PersistenceFailurePhase.CHECKPOINT_WRITE, failure)
-                val notice = "LOCAL_SAVE_FAILED:${errorCodeOf(failure)}"
-                checkpointFailureNotice = CheckpointFailureNotice(notice, writingAttempt,
-                    writingCheckpoint?.draftVersion ?: 0L, failure)
-                _state.update { it.copy(notice=notice) }
+                recordCheckpointWriteFailure(failure, writingAttempt, writingCheckpoint)
             }
         }
     }
+
+    private fun checkpointAlreadyRequested(checkpoint: WorkbenchCheckpoint): Boolean =
+        if (checkpointJob?.isActive == true) checkpoint == pendingCheckpoint
+        else checkpoint == savedCheckpoint && checkpointFailure == null
+
+    private suspend fun writeCheckpoint(store: WorkbenchPersistence, checkpoint: WorkbenchCheckpoint) =
+        withContext(persistenceDispatcher) {
+            val durable = store as? AwaitableWorkbenchPersistence
+            if (durable != null) durable.saveCheckpoint(checkpoint) else store.save(checkpoint)
+        }
+
+    private fun recordCheckpointWriteFailure(failure: Exception, attempt: Long, checkpoint: WorkbenchCheckpoint?) {
+        checkpointFailure = failure
+        recordPersistenceFailure(PersistenceFailurePhase.CHECKPOINT_WRITE, failure)
+        val notice = "LOCAL_SAVE_FAILED:${errorCodeOf(failure)}"
+        checkpointFailureNotice = CheckpointFailureNotice(notice, attempt, checkpoint?.draftVersion ?: 0L, failure)
+        _state.update { it.copy(notice = notice) }
+    }
+
+    private fun finishCheckpointWrite(writingAttempt: Long) {
+        checkpointFailure = null
+        if (persistenceFailureDiagnostics.remove(PersistenceFailurePhase.CHECKPOINT_WRITE) != null) {
+            GatewayLog.d("OaiPersistence", "phase=CHECKPOINT_WRITE result=recovered code=LOCAL_PERSISTENCE_RECOVERED")
+        }
+        checkpointFailureNotice?.let { failedNotice ->
+            // checkpoint 包含所有会话草稿；切换后的新快照也能恢复旧会话，不能只比较当前 threadId。
+            val recovered = writingAttempt > failedNotice.attempt &&
+                savedCheckpoint?.let { it.draftVersion >= failedNotice.draftVersion } == true
+            if (recovered) {
+                _state.update { current ->
+                    if (current.notice == failedNotice.value) current.copy(notice = null) else current
+                }
+                checkpointFailureNotice = null
+            }
+        }
+    }
+
+    private fun buildCheckpoint(): WorkbenchCheckpoint {
+        val ui = _state.value
+        rememberComposerDraft()
+        val pending = pendingSubmission ?: failedSubmission
+        // 只保留尚未被用户替换的单份旧草稿；明确编辑或选择会话后沿用原保存语义。
+        val deferred = retainedDeferredDraft(ui)
+        return WorkbenchCheckpoint((ui.threads as? Loadable.Ready)?.value.orEmpty(),
+            deferred?.threadId ?: activeThreadId, deferred?.title ?: ui.activeThreadTitle,
+            deferred?.messages ?: mirrored.values.toList(), deferred?.revisions ?: mirroredRevisions.toMap(),
+            deferred?.draft ?: ui.draft, deferred?.draftRevision ?: draftRevision,
+            checkpointAttachments(deferred?.attachments ?: ui.attachments, pending),
+            pending?.let(DraftSubmission::toSavedSubmission),
+            userRenamedThreads.toSet(), handledEventIds + committingEventIds, frozenBatches.values.toList()+collectingUnits.values.groupBy { it.first }.map { (id,units) -> SavedBatch("collecting",id,units.map { it.second },false) },
+            organization=ui.organization, threadsHydrated=ui.threads.isTimelinePublished(),
+            threadsSnapshotRevision=threadsSnapshotRevision, deletedThreadIds=deletedThreads.toSet(),
+            cancellations=cancelledGenerations.map { SavedCancellation(it.first,it.second) },
+            messageGenerations=messageGenerations.map { (key,value) -> SavedMessageGeneration(key.first,key.second,value.id,value.revision) },
+            pendingFolderAssignments=pendingFolderAssignments.map { SavedFolderAssignment(it.key,it.value) },
+            pendingConversationCreation=unconfirmedConversationCreation?.saved(),
+            draftExplicit=deferred?.draftExplicit ?: true,draftVersion=ui.draftVersion,
+            composerDrafts=composerDrafts.values.toList(),
+            pendingSubmissions=savedPendingSubmissions(),
+            localRecoveryDrafts = localSendRecovery.savedDrafts(scopeFactory()))
+    }
+
+    private fun savedPendingSubmissions(): List<SavedSubmission> =
+        (waitingAttachmentSubmissions.values.map { it.submission } + recoveredAttachmentSubmissions.values)
+            .distinctBy { it.clientMessageId }.mapNotNull(DraftSubmission::toSavedSubmission)
+
+    private fun retainedDeferredDraft(ui: WorkbenchUiState): WorkbenchCheckpoint? =
+        deferredThreadCheckpoint?.takeIf { canKeepDeferredDraft(ui, it) }.also { deferredThreadCheckpoint = it }
+
+    private fun canKeepDeferredDraft(ui: WorkbenchUiState, checkpoint: WorkbenchCheckpoint): Boolean =
+        activeThreadId == null && ui.draft.isEmpty() && ui.attachments.isEmpty() && checkpoint.threadId !in deletedThreads
+
+    private fun checkpointAttachments(attachments: List<AttachmentDraft>, pending: DraftSubmission?): List<AttachmentDraft> =
+        if (pending?.voiceAttempt == null) attachments else attachments.withoutAttachmentIds(pending.attachmentIds)
 
     /** 发送、事件确认和结束账号前必须等待真实提交，错误交给调用方处理。 */
     suspend fun flushPendingPersistence() = persistenceLifecycleMutex.withLock {
@@ -7047,6 +7139,8 @@ class WorkbenchController(
             recentLiveTurnFileChangeGenerationIds = recentLiveDiffs,
             isOnline = allowSending && remoteConversationOnline,
             sendSupported = remoteSendSupported,
+            localSendRecoveryActive = !remoteConversationOnline && localSendRecovery.isActive,
+            recoveryFailures = localSendRecovery.failures(scopeFactory(), transformed.activeThreadId),
             pendingFolderAssignments = nextPendingFolders,
             hasRecoverableSubmissions = recoverable,
             hasUnknownSubmissionOutcome = unknownOutcome,
@@ -7059,9 +7153,7 @@ class WorkbenchController(
             generationSnapshot = transformed.generationSnapshot?.takeIf { it.conversationId == transformed.activeThreadId },
             busyThreadIds = stableBusyThreadIds,
         )
-        // 审批能力取自网关，每次发布时重新断言，且只在值变化时再复制状态。
-        return if (next.approvalCardsSupported == supportsApprovalCards) next
-        else next.copy(approvalCardsSupported = supportsApprovalCards)
+        return next.withApprovalSupport(supportsApprovalCards)
     }
 
     private fun WorkbenchUiState.withHistoryWindowPublication(): WorkbenchUiState = copy(
@@ -7123,100 +7215,6 @@ class WorkbenchController(
     private fun isNewConversationCommand(command: String): Boolean =
         command.trim().trimStart('/').equals(NEW_CONVERSATION_COMMAND.trimStart('/'), ignoreCase = true)
 
-    private companion object {
-        const val STREAM_FAILED_NOTICE = "EVENTS_FAILED:EVENT_STREAM_FAILED"
-        const val MAX_ORGANIZATION_UPDATE_ATTEMPTS = 3
-        val APPROVAL_ERROR_CODE = Regex("[A-Za-z0-9_./:-]{1,128}")
-
-        /** 沿用最多 30 条媒体显示记录，每项至多 256 KiB 缩略图，总预览字节至多 7.5 MiB。 */
-        const val MAX_HISTORY_ATTACHMENT_PREVIEWS = 30
-        const val MAX_HISTORY_PREVIEW_BYTES = 256 * 1024
-
-        /**
-         * How long a replacement subscription waits for the one it replaces.
-         *
-         * Cancelling closes the socket through the flow's own completion
-         * handler, so the real wait is milliseconds. This bound exists only so
-         * a cancellation the transport failed to honour cannot cost the phone
-         * its channel; the overlap a timeout leaves behind is deduplicated at
-         * the transport and again at the port.
-         */
-        const val HANDOVER_TIMEOUT_MILLIS = 2_000L
-
-        /**
-         * How many event ids stay remembered.
-         *
-         * Only a reconnect distance has to fit, and a reconnect resumes from
-         * the stored cursor, so that distance is the events produced while the
-         * socket was down. The cap keeps a long session bounded, and the events
-         * it forgets are ones the timeline pull re-covers anyway.
-         */
-        const val MAX_HANDLED_EVENT_IDS = 2048
-
-        /**
-         * The reserved `/new` invocation (contract §7.1).
-         *
-         * It travels as ordinary text: this constant only names the boundary
-         * between "the Agent has to create a thread" and "leave the text alone".
-         */
-        const val NEW_CONVERSATION_COMMAND = "/new"
-
-        /**
-         * The one sentence this phone uses when the Agent created a conversation.
-         *
-         * It is both the notice and the label of the source thread's receipt, so
-         * the two can never drift into two different stories about one event.
-         */
-        const val NEW_CONVERSATION_NOTICE = "已创建新对话"
-
-        /** The default wait for the Agent's answer to `/new`. */
-        const val NEW_CONVERSATION_TIMEOUT_MILLIS = 60_000L
-
-        /**
-         * The default grace after the Agent answered in the source thread.
-         *
-         * Two frames of one turn can be seconds apart on a slow link, and the
-         * user is already reading the reply by then; this is long enough for the
-         * result to still win, short enough that the wait does not outlive it.
-         */
-        const val COMMAND_RESULT_GRACE_MILLIS = 5_000L
-
-        /**
-         * How many abandoned `/new` requests stay remembered.
-         *
-         * Only a late answer has to be recognised, so the distance to cover is
-         * a few retries; the cap keeps a long session bounded.
-         */
-        const val MAX_SETTLED_CREATIONS = 8
-
-        /**
-         * How many answers may wait for the send response at once.
-         *
-         * One `/new` has one answer; the cap only exists so a Gateway that
-         * floods the stream cannot grow the wait without bound.
-         */
-        const val MAX_PARKED_CREATION_RESULTS = 8
-
-        /**
-         * How many `/new` receipts stay navigable.
-         *
-         * A receipt is a one-tap way back to a conversation this phone created;
-         * only the most recent ones are worth keeping, and the cap keeps a long
-         * session bounded.
-         */
-        const val MAX_CREATION_RECEIPTS = 8
-
-        /**
-         * How many approval cards stay on screen.
-         *
-         * A settled card is part of the record of what happened, so it has to
-         * survive leaving the thread; the cap only exists so a session that sees
-         * many approvals cannot grow without bound.
-         */
-        const val MAX_APPROVAL_CARDS = 32
-        const val MAX_TURN_FILE_CHANGES = 512
-        const val MAX_PROVISIONAL_GENERATION_ALIASES = 512
-    }
 }
 
 /** 账号拒绝与设备连接撤销都停止当前订阅；不会在界面层清空账号或凭据。 */

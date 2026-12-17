@@ -6,14 +6,11 @@ import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.gateway.remote.question.RemoteQuestionUpdate
 import com.openandroidintelligence.gateway.schema.JsonValue
-import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -96,10 +93,9 @@ class RemoteConversationRepository(
         }
     }
 
-    private data class DispatchedEvent(val event: VerifiedConversationEvent, val ack: CompletableDeferred<Unit>)
-    private val eventSubscribers = CopyOnWriteArrayList<Channel<DispatchedEvent>>()
     // 统一计数：包含会话发布临界区及已派发待订阅方处理完毕的在途事件，避免跨调度器短暂全零穿透。
     private val inFlightEventBarriers = MutableStateFlow(0)
+    private val eventSubscribers = RemoteConversationEventSubscribers(scope, connectionScope.generation, inFlightEventBarriers)
     private val sharedStreamHealth = MutableStateFlow(StreamHealth.IDLE)
     private val streamFailures = ConcurrentHashMap<String, ConversationStreamFailure>()
     private val sharedEventFailures = ConcurrentHashMap<String, ConversationStreamFailure>()
@@ -431,19 +427,18 @@ class RemoteConversationRepository(
         questions.disconnect(id)
         // 先释放旧绑定，再唤醒等待开流的调用方；重试可接收 Host 重发的待答请求。
         if (carrier.supportsAgentQuestions) follows.release(id, follow)
-        val ownershipDenied = failure is FollowOwnershipDenied
+        val canReopen = failure.canReopenFollow()
         val outcome = when (failure) {
             null -> RemoteSessionException("REMOTE_STREAM_CLOSED")
             is CancellationException -> failure
             else -> {
                 val detail = failure.followFailure()
-                streamFailures[id] = ConversationStreamFailure(id, detail, canRetry = carrier.supportsAgentQuestions || ownershipDenied)
+                streamFailures[id] = ConversationStreamFailure(id, detail, canRetry = carrier.supportsAgentQuestions || canReopen)
+                if (canReopen) follows.release(id, follow)
                 activeConversationChanged()
                 ConversationFailureException(detail).apply { initCause(failure) }
             }
         }
-        // 先发布真实断流状态，再让后续历史请求竞争新的订阅。
-        if (ownershipDenied) follows.release(id, follow)
         follow.ready.completeExceptionally(outcome)
     }
 
@@ -527,7 +522,9 @@ class RemoteConversationRepository(
         val terminal = synchronized(target) { target.terminal(generation) } ?: return
         current()
         val event = terminal.toRemoteTurnEvent(id) ?: return
-        if (publishedTurnTerminals.add(id to terminal.generationId)) onEvent(workspace.endpoint.key, event)
+        if (publishedTurnTerminals.add(id to terminal.generationId)) {
+            eventSubscribers.observeOnEvent { onEvent(workspace.endpoint.key, event) }
+        }
     }
 
     private fun projectFollowFrame(
@@ -590,83 +587,49 @@ class RemoteConversationRepository(
                     event.message.id, clientId.value, ConversationId(id)))
             }
         }
-        onEvent(workspace.endpoint.key, event)
+        eventSubscribers.observeOnEvent { onEvent(workspace.endpoint.key, event) }
         current()
-        for (channel in eventSubscribers.toList()) {
-            val ack = CompletableDeferred<Unit>()
-            inFlightEventBarriers.update { it + 1 }
-            ack.invokeOnCompletion { inFlightEventBarriers.update { count -> (count - 1).coerceAtLeast(0) } }
-            try {
-                channel.send(DispatchedEvent(event, ack))
-            } catch (_: ClosedSendChannelException) {
-                ack.complete(Unit)
-            } catch (cancelled: CancellationException) {
-                ack.complete(Unit)
-                currentCoroutineContext().ensureActive()
-            }
-        }
+        eventSubscribers.publish(event)
     }
-    override fun observeEvents(scope: ConversationScope): Flow<VerifiedConversationEvent> = flow {
-        val channel = Channel<DispatchedEvent>(
-            capacity = Channel.RENDEZVOUS,
-            onUndeliveredElement = { it.ack.complete(Unit) },
-        )
-        eventSubscribers.add(channel)
-        try {
-            for (item in channel) {
-                try {
-                    emit(item.event)
-                } finally {
-                    item.ack.complete(Unit)
-                }
-            }
-        } finally {
-            eventSubscribers.remove(channel)
-            channel.cancel()
-        }
-    }
+
+    override fun observeEvents(scope: ConversationScope): Flow<VerifiedConversationEvent> = eventSubscribers.observe()
+
     override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance =
         submitMessage(activeConversationId() ?: throw RemoteSessionException("CONVERSATION_REQUIRED"), message)
     override suspend fun submitMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance {
         current()
-        message.ensureSubmissionFollow { ensureFollow(conversationId) }
+        val recovery = currentCoroutineContext()[RecoveryDispatch]?.let(::RemoteRecoveryDispatch)
+        recovery.beforeDeadline { message.ensureSubmissionFollow { ensureFollow(conversationId) } }
         if (message.delivery == MessageDeliveryMode.STEER) return steerMessage(conversationId, message)
         val head = currentCoroutineContext()[QueuedSubmission]
         head?.requireIdle(queueBlocked(conversationId))
         queueIfBusy(conversationId, message)?.let { return it }
         head?.beginPreparation()
-        val content = message.prepareRemoteContent { attachmentContent(conversationId, it) }
+        val content = recovery.beforeDeadline { message.prepareRemoteContent { attachmentContent(conversationId, it) } }
         val nativeSessionId = RemoteLocalIds.decode(conversationId)
-        val prepare = carrier.promptPreparation
+        val preparing = carrier.promptPreparation != null || recovery != null
         val turns = pending.computeIfAbsent(conversationId) { linkedMapOf() }
         val target = projection(conversationId)
-        val turn = stageSubmission(conversationId, message, target, turns, prepare != null, head)
-        scope.launch {
-            try {
-                if (prepare != null) {
-                    if (synchronized(turns) { turns[message.clientMessageId.value] !== turn }) return@launch
-                    try {
-                        prepare(nativeSessionId)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        throw RemoteSessionException("REMOTE_SUBMISSION_NOT_SENT", failure.conversationFailure(), RemoteDeliveryOutcome.NOT_SENT)
-                    }
-                }
-                val result = carrier.dispatchSubmission(nativeSessionId, turn, content, models[conversationId], preparing = prepare != null) {
-                    beginPromptDispatch(conversationId, turn)
+        val turn = stageSubmission(conversationId, message, target, turns, preparing, head)
+        val preparation = scope.launch(recovery ?: kotlin.coroutines.EmptyCoroutineContext) {
+            turn.runPrompt(recovery, { settlePromptFailure(conversationId, turn, it) }) {
+                if (preparing && !isCurrentTurn(conversationId, turn)) return@runPrompt
+                carrier.prepareSubmission(nativeSessionId)
+                val result = carrier.dispatchSubmission(nativeSessionId, turn, content, models[conversationId], preparing) {
+                    beginPromptDispatch(conversationId, turn, recovery)
                 }
                 settlePromptResult(conversationId, turn, result)
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (cause: Exception) {
-                settlePromptFailure(conversationId, turn, cause)
-            } finally {
-                turn.identityReady.complete(IdentityResolution.PROMPT_FINISHED)
-                head?.release()
             }
         }
-        return MessageAcceptance(message.clientMessageId.value, message.clientMessageId.value, turn.requestGeneration,
-            message.delivery, authoritative = false)
+        recovery?.await(preparation) {
+            withSessionLock(conversationId) {
+                synchronized(turns) { turns.remove(message.clientMessageId.value, turn) }
+                synchronized(target) { turn.abandonPreparation(target, clock()) }
+                activeConversationChanged()
+            }
+            scheduleDeliveryRetry(conversationId)
+        }
+        return turn.provisionalAcceptance()
     }
 
     private suspend fun queueIfBusy(id: String, message: OutgoingMessage): MessageAcceptance? {
@@ -777,11 +740,12 @@ class RemoteConversationRepository(
         synchronized(turns) { turns[turn.message.clientMessageId.value] === turn }
     } == true
 
-    private suspend fun beginPromptDispatch(id: String, turn: PendingTurn) = withSessionLock(id) {
+    private suspend fun beginPromptDispatch(id: String, turn: PendingTurn, recovery: RemoteRecoveryDispatch?) = withSessionLock(id) {
         current()
         if (!isCurrentTurn(id, turn)) throw CancellationException("REMOTE_SUBMISSION_CANCELLED")
         val target = projection(id)
         turn.queuedHead?.requireIdle(!synchronized(target) { turn.ownsQueuedDispatch(target) })
+        recovery?.begin(carrier.channel.guardsTransportSend) { isCurrent() && isCurrentTurn(id, turn) }
         consumeQueueHead(turn)
         turn.awaitingDispatch = false
     }
@@ -986,8 +950,7 @@ class RemoteConversationRepository(
         generation.close()
         activeStreamFailure.value = null
         surfaces.forEach(Surface::close)
-        eventSubscribers.toList().forEach { it.cancel() }
-        eventSubscribers.clear()
+        eventSubscribers.close()
         lifetime.cancelAndJoin()
         streamFailures.clear()
         sharedEventFailures.clear()

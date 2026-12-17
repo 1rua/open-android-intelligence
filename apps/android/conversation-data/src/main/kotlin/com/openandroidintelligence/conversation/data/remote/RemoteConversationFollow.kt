@@ -61,6 +61,11 @@ internal class FollowOwnershipDenied(
     val rejection: RemoteRpcException,
 ) : IllegalStateException(rejection.code, rejection)
 
+/** 本地订阅超量或被宿主拒绝时，下次历史请求可重新开流。 */
+internal fun Exception?.canReopenFollow(): Boolean =
+    this is FollowOwnershipDenied || this is RemoteRpcException && origin == RemoteRpcFailureOrigin.LOCAL &&
+        code == "EVENT_DELIVERY_FAILED" && deliveryOutcome == RemoteDeliveryOutcome.UNKNOWN
+
 /** 仅接收认证 RPC 在开流阶段返回的拒绝，投影或实时帧中的同名错误不参与历史降级。 */
 internal fun Flow<RemoteFollowFrame>.withOpeningOwnershipFailure(
     ready: Deferred<Unit>,

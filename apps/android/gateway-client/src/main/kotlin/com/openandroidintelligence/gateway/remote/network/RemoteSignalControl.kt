@@ -1,12 +1,12 @@
 package com.openandroidintelligence.gateway.remote.network
 
-import android.os.SystemClock
 import android.util.Log
 import com.openandroidintelligence.gateway.remote.auth.safeRoleErrorCode
 import com.openandroidintelligence.gateway.remote.identity.RemoteRole
 import com.openandroidintelligence.gateway.remote.protocol.RemoteBase64Url
 import com.openandroidintelligence.gateway.remote.protocol.RemoteControlFrame
 import com.openandroidintelligence.gateway.remote.runtime.RemoteHostControl
+import com.openandroidintelligence.gateway.remote.runtime.optionalText
 import com.openandroidintelligence.gateway.remote.runtime.obj
 import com.openandroidintelligence.gateway.remote.runtime.requiredText
 import com.openandroidintelligence.gateway.remote.runtime.value
@@ -20,7 +20,6 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 internal val transportPreference = listOf("lan", "p2p", "turn", "relay")
@@ -78,26 +77,6 @@ internal fun readSignalCapabilities(payload: JsonValue.JObject, offered: Set<Str
     return negotiated
 }
 
-internal suspend fun runSignalHeartbeat(
-    interval: Long,
-    lastReceived: () -> Long,
-    isOpen: () -> Boolean,
-    fail: (String) -> Unit,
-    ping: () -> Unit,
-) = runSignalOperation(onFailure = { failure ->
-    logRtcFailure("CONTROL_HEARTBEAT_FAILED", failure)
-    fail((failure as? RemoteRpcException)?.code ?: "TRANSPORT_CLOSED")
-}) {
-    while (currentCoroutineContext().isActive && isOpen()) {
-        delay(interval)
-        if (SystemClock.elapsedRealtime() - lastReceived() >= maxOf(15_000L, interval * 3)) {
-            fail("HEARTBEAT_TIMEOUT")
-            break
-        }
-        ping()
-    }
-}
-
 internal suspend inline fun runSignalOperation(onFailure: (Exception) -> Unit, operation: () -> Unit) {
     try {
         operation()
@@ -128,5 +107,30 @@ internal fun validateRelayReady(frame: RemoteControlFrame, id: String, assignmen
     if (frame.type != "relay.ready" || frame.payload.requiredText("connectionId") != id ||
         assignment.fields.firstOrNull { it.first == "relayEpoch" }?.second?.let { frame.payload.value("epoch") != it } == true) {
         throw RemoteRpcException("RELAY_BINDING_MISMATCH")
+    }
+}
+
+internal fun JsonValue.JObject.preferredTransports(): List<String> =
+    (fields.firstOrNull { it.first == "preferredTransports" }?.second as? JsonValue.JArray)
+        ?.items?.mapNotNull { (it as? JsonValue.JString)?.value } ?: transportPreference
+
+internal suspend fun dispatchControlFrame(
+    frame: RemoteControlFrame,
+    role: RemoteRole,
+    handle: suspend (RemoteControlFrame) -> Unit,
+    closeTunnel: (String, String) -> Unit,
+) {
+    runCatching { handle(frame) }.onFailure { failure ->
+        if (failure !is Exception) throw failure
+        currentCoroutineContext().ensureActive()
+        val id = frame.payload.optionalText("connectionId")
+        if (role != RemoteRole.HOST || id == null) throw failure
+        // 已认证客户端的坏隧道不能终止其他客户端，迟到旧连接也只丢弃自身。
+        runCatching { closeTunnel(id, (failure as? RemoteRpcException)?.code ?: "INVALID_MESSAGE") }
+            .onFailure { error ->
+                if (error !is Exception) throw error
+                currentCoroutineContext().ensureActive()
+                Log.e("RemoteSignalService", "CONNECTION_CLEANUP_FAILED")
+            }
     }
 }

@@ -93,6 +93,10 @@ private fun WorkbenchDockComposer(
         onRemoveAttachment = controller::removeAttachment,
         onRetryAttachment = controller::retryAttachment,
         modelSelector = config.modelSelector,
+        localSendRecoveryActive = state.localSendRecoveryActive,
+        recoveryContent = {
+            DeliveryRows(state.recoveryFailures, controller::retryLocalRecoveryDraft, canRetry = state.canRetryLocalRecovery)
+        },
         modifier = Modifier.padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceSmall),
     )
 }

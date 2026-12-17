@@ -1,0 +1,151 @@
+package com.openandroidintelligence.mobile
+
+import android.app.Application
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import com.openandroidintelligence.conversation.model.RemoteTransportRoute
+import com.openandroidintelligence.conversation.model.StreamHealth
+import com.openandroidintelligence.conversation.state.Loadable
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.CODEX_SESSION
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.PRIMARY
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNotSame
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowNetwork
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
+class RemoteNetworkContinuityTest : RemoteRuntimeRedesignTestSupport() {
+    private val now = MutableStateFlow(0L)
+
+    override suspend fun awaitRuntimeDelay(millis: Long) {
+        val deadline = now.value + millis
+        now.first { it >= deadline }
+    }
+
+    private suspend fun connected(): ConnectivityManager.NetworkCallback {
+        runtime.onAppForegrounded()
+        openPrimary("codex", CODEX_SESSION)
+        runtime.monitorDefaultNetwork().start()
+        return shadowOf(context.getSystemService(ConnectivityManager::class.java)).networkCallbacks.single()
+    }
+
+    @Test
+    fun 漫游期间原会话仍可回应时保持连接和订阅() = runBlocking {
+        val callback = connected()
+        val workbench = runtime.controller.value
+        val start = connection.channel(PRIMARY)
+        var wifi = ShadowNetwork.newInstance(100)
+        callback.onAvailable(wifi)
+        val batches = listOf(15L, 70L, 100L, 200L, 350L, 500L, 750L, 990L)
+        var replacements = 0
+        batches.forEachIndexed { i, gap ->
+            val old = connection.channel(PRIMARY)
+            callback.onLost(wifi)
+            now.value += gap
+            wifi = ShadowNetwork.newInstance(101 + i)
+            callback.onAvailable(wifi)
+            now.value += 2_000L
+            awaitAgent { it.phase == AgentConnectionPhase.CONNECTED }
+            if (old.closed) replacements++
+        }
+        assertEquals("漫游 ${batches.size} 次误拆数", 0, replacements)
+        assertSame(workbench, runtime.controller.value)
+        assertSame(start, connection.channel(PRIMARY))
+        assertFalse(start.closed)
+        assertEquals(RemoteTransportRoute.LAN, runtime.agentConnection.value.activeTransport)
+    }
+
+    @Test
+    fun 默认路由变更且原连接失效只需恢复一次() = runBlocking {
+        val callback = connected()
+        val first = ShadowNetwork.newInstance(100)
+        val next = ShadowNetwork.newInstance(101)
+        val workbench = runtime.controller.value
+        val old = connection.channel(PRIMARY)
+        callback.onAvailable(first)
+        old.close()
+        callback.onAvailable(next)
+        callback.onLost(first)
+        now.value += 5_000L
+        awaitAgent { it.phase == AgentConnectionPhase.CONNECTED }
+        val fresh = connection.channel(PRIMARY)
+        assertNotSame(old, fresh)
+        assertEquals(old.scope.generation + 1, fresh.scope.generation)
+        assertSame(workbench, runtime.controller.value)
+        assertTrue(requireNotNull(workbench).state.value.isOnline)
+    }
+
+    @Test
+    fun 丢失后没有恢复则确认断网且新网络不等后台退避() = runBlocking {
+        val callback = connected()
+        val wifi = ShadowNetwork.newInstance(121)
+        val workbench = requireNotNull(runtime.controller.value)
+        val old = connection.channel(PRIMARY)
+        callback.onAvailable(wifi)
+        callback.onLost(wifi)
+        assertTrue(workbench.state.value.localSendRecoveryActive)
+        now.value += 999
+        assertFalse(old.closed)
+        now.value += 1
+        awaitAgent { it.phase == AgentConnectionPhase.OFFLINE }
+        assertTrue(old.closed)
+        callback.onAvailable(ShadowNetwork.newInstance(131))
+        awaitAgent { it.phase == AgentConnectionPhase.CONNECTED }
+        assertTrue(workbench.state.value.isOnline)
+        assertFalse(workbench.state.value.localSendRecoveryActive)
+        assertNotSame(old, connection.channel(PRIMARY))
+    }
+
+    @Test
+    fun 前台原通道意外终止进入短时恢复() = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary("codex", CODEX_SESSION)
+        val workbench = requireNotNull(runtime.controller.value)
+        val old = connection.channel(PRIMARY)
+        old.close()
+        connection.emitClosure(old)
+        awaitAgent { it.phase == AgentConnectionPhase.OFFLINE }
+        assertTrue(workbench.state.value.localSendRecoveryActive)
+        val state = runtime.agentConnection.value
+        val workspace = runtime.workspaceContext.value
+        val weak = rememberWorkbenchBannerState(state, workspace, Loadable.Idle, false, workbench.state.value.localSendRecoveryActive)
+        assertFalse(weak.offlineBannerVisible)
+        assertEquals(null, weak.bannerError)
+        assertEquals(StreamHealth.RECONNECTING, weak.connectionHealth)
+        val elapsed = rememberWorkbenchBannerState(state, workspace, Loadable.Idle, false, false)
+        assertTrue(elapsed.offlineBannerVisible)
+        assertEquals(StreamHealth.FAILED, elapsed.connectionHealth)
+        runtime.onNetworkAvailable()
+        awaitAgent { it.phase == AgentConnectionPhase.CONNECTED }
+        assertFalse(workbench.state.value.localSendRecoveryActive)
+        assertTrue(workbench.state.value.isOnline)
+    }
+
+    @Test
+    fun 频繁刷新无线网属性不关线也不触发新建连() = runBlocking {
+        val callback = connected()
+        val wifi = ShadowNetwork.newInstance(125)
+        val old = connection.channel(PRIMARY)
+        callback.onAvailable(wifi)
+        var replacements = 0
+        connection.connectHook = { replacements++ }
+        repeat(100) { index ->
+            callback.onLinkPropertiesChanged(wifi, LinkProperties().apply { interfaceName = "wifi-$index" })
+        }
+        assertEquals(0, replacements)
+        assertFalse(old.closed)
+        assertSame(old, connection.channel(PRIMARY))
+        assertFalse(requireNotNull(runtime.controller.value).state.value.localSendRecoveryActive)
+    }
+}

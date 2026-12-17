@@ -6,9 +6,10 @@ import android.app.Service
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Looper
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.async
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.runCurrent
@@ -31,24 +32,57 @@ class RemoteHostStandbyServiceTest {
     class Owner : Application(), RemoteStandbyOwner {
         val standby = MutableStateFlow(true)
         @Volatile var restores = 0
-        override suspend fun restoreHostStandby() = standby.also { restores++ }
+        @Volatile var releases = 0
+        @Volatile var active = false
+        var blockRestore: CompletableDeferred<Unit>? = null
+        val restored = CompletableDeferred<Unit>()
+        override fun canRestoreHostStandby() = standby.value
+        override suspend fun restoreHostStandby() = standby.also {
+            restores++
+            // 模拟已进入凭据事务、直到返回前都无法被外部取消的本地恢复。
+            blockRestore?.let { gate -> withContext(NonCancellable) { gate.await() } }
+            active = true
+            restored.complete(Unit)
+        }
+        override fun stopHostStandby() {
+            active = false
+            releases++
+        }
     }
 
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    @Test fun 登录仍可见时请求待命而服务须等注册定案再使用持久授权() = runTest {
-        val gate = CompletableDeferred<Boolean>()
-        var starts = 0
-        val reservation = HostRegistrationStandby { starts++ }
-        val result = async { reservation.duringRegistration { gate.await() } }
-        runCurrent()
-        assertEquals(1, starts)
-        val service = async { reservation.awaitRegistration() }
-        runCurrent()
-        assertFalse(service.isCompleted)
-        gate.complete(false)
-        assertFalse(result.await())
-        service.await()
-        assertEquals(1, starts)
+    @Test fun 服务销毁和凭据恢复重叠时迟到的恢复也须释放待命() = runBlocking {
+        val app = RuntimeEnvironment.getApplication() as Owner
+        val gate = CompletableDeferred<Unit>()
+        app.blockRestore = gate
+        val controller = Robolectric.buildService(RemoteHostStandbyService::class.java).create()
+        try {
+            controller.get().onStartCommand(null, 0, 5)
+            withTimeout(5_000) { while (app.restores == 0) { shadowOf(Looper.getMainLooper()).idle(); delay(10) } }
+        } finally {
+            controller.destroy()
+            gate.complete(Unit)
+        }
+        withTimeout(5_000) {
+            app.restored.await()
+            while (app.releases == 0) { shadowOf(Looper.getMainLooper()).idle(); delay(10) }
+        }
+        assertFalse("服务已销毁，迟到的恢复不能继续持有手机控制", app.active)
+        assertEquals(1, app.releases)
+    }
+
+    @Test fun 未授权的系统服务重建完成检查后即退出() = runBlocking {
+        val app = RuntimeEnvironment.getApplication() as Owner
+        app.standby.value = false
+        val controller = Robolectric.buildService(RemoteHostStandbyService::class.java).create()
+        try {
+            val service = controller.get()
+            service.onStartCommand(null, 0, 8)
+            val shadow = shadowOf(service)
+            withTimeout(5_000) { while (!shadow.isStoppedBySelf) { shadowOf(Looper.getMainLooper()).idle(); delay(10) } }
+            assertEquals(8, shadow.stopSelfResultId)
+            assertEquals(1, app.restores)
+        } finally { controller.destroy() }
+        assertEquals(1, app.releases)
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -92,5 +126,6 @@ class RemoteHostStandbyServiceTest {
             withTimeout(5_000) { while (!shadow.isStoppedBySelf) { shadowOf(Looper.getMainLooper()).idle(); delay(10) } }
             assertEquals(7, shadow.stopSelfResultId)
         } finally { controller.destroy() }
+        assertEquals(1, app.releases)
     }
 }

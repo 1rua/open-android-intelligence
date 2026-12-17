@@ -186,6 +186,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
             submission=checkpoint.submission?.takeUnless { it.conversationId?.let(::isConversationDeleted) == true },
             composerDrafts=checkpoint.composerDrafts.filterNot { it.threadId?.let(::isConversationDeleted) == true },
             pendingSubmissions=checkpoint.pendingSubmissions.filterNot { it.conversationId?.let(::isConversationDeleted) == true },
+            localRecoveryDrafts=checkpoint.localRecoveryDrafts.filterNot { isConversationDeleted(it.conversationId) },
             batches=checkpoint.batches.filterNot { isConversationDeleted(it.conversationId) },
             cancellations=checkpoint.cancellations.filterNot { isConversationDeleted(it.conversationId) },
             messageGenerations=checkpoint.messageGenerations.filterNot { isConversationDeleted(it.conversationId) },
@@ -193,8 +194,6 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
             deletedThreadIds=checkpoint.deletedThreadIds+documents.keys("deleted-conversation").map { it.removePrefix("deleted-conversation:") },
         )
     }
-    private fun attachment(a: AttachmentDraft) = mapOf("id" to a.id.value,"name" to a.filename,"mediaType" to a.mediaType,
-        "size" to a.sizeBytes,"sha256" to a.sha256,"state" to a.state.name)
     @Synchronized fun commitNativeEvents(events: List<VerifiedConversationEvent>) {
         documents.transaction { events.forEach(::apply) }
         documents.flush()
@@ -232,9 +231,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         if (checkpoint.threadsHydrated && !hadGlobalHistory) saveThreads(checkpoint.threads,checkpoint.threadsSnapshotRevision)
         lastThreads=threads() ?: lastThreads
         saveOrganization(checkpoint.organization)
-        val s = checkpoint.submission?.takeUnless { submission -> submission.conversationId?.let { id ->
-            loadSendAtoms(id).any { it.clientMessageId.value == submission.clientMessageId && it.isDeleted }
-        } == true }
+        val s = checkpoint.submission?.takeUnless(::isDeletedSubmission)
         documents.write("workbench",encode(mapOf("version" to 3,"threads" to lastThreads.map(::encodeThread),"threadId" to checkpoint.threadId,
             "organization" to encodeOrganization(organization()),"threadsSnapshotRevision" to threadsSnapshotRevision(),"deletedThreadIds" to checkpoint.deletedThreadIds.toList(),
             "cancellations" to checkpoint.cancellations.map { mapOf("conversationId" to it.conversationId,"generationId" to it.generationId) },
@@ -248,13 +245,11 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
             }.map(::message),"revisions" to checkpoint.revisions,"draft" to checkpoint.draft,
             "draftRevision" to checkpoint.draftRevision,"draftVersion" to checkpoint.draftVersion,"draftExplicit" to checkpoint.draftExplicit,
             "composerDrafts" to checkpoint.composerDrafts.map { draft -> mapOf("threadId" to draft.threadId,
-                "text" to draft.text,"revision" to draft.revision,"explicit" to draft.explicit,"attachments" to draft.attachments.map(::attachment)) },
-            "pendingSubmissions" to checkpoint.pendingSubmissions.map { item -> mapOf("text" to item.text,
-                "ids" to item.attachmentIds,"revision" to item.revision,"conversationId" to item.conversationId,"clientMessageId" to item.clientMessageId,"delivery" to item.delivery.wireValue,"generationId" to item.generationId) },
-            "attachments" to checkpoint.attachments.map(::attachment),"renamed" to checkpoint.renamedThreads.toList(),
-            "events" to checkpoint.eventIds.toList(),"batches" to checkpoint.batches.map { b -> mapOf("batchId" to b.batchId,"conversationId" to b.conversationId,"sealed" to b.sealed,"members" to b.messages.map { cleanOutgoing(b.conversationId,it) }.map { m -> mapOf("id" to m.clientMessageId.value,"text" to m.text,"attachmentIds" to m.attachmentIds,"command" to m.command?.let { parts(listOf(it)).single() }) }) },"submission" to s?.let { mapOf("text" to it.text,"ids" to it.attachmentIds,"revision" to it.revision,
-                "conversationId" to it.conversationId,"clientMessageId" to it.clientMessageId,
-                    "delivery" to it.delivery.wireValue,"generationId" to it.generationId) })))
+                "text" to draft.text,"revision" to draft.revision,"explicit" to draft.explicit,"attachments" to draft.attachments.map(::encodeCheckpointAttachment)) },
+            "pendingSubmissions" to checkpoint.pendingSubmissions.map(::encodeSavedSubmission),
+            "localRecoveryDrafts" to checkpoint.localRecoveryDrafts.map(::encodeLocalRecoveryDraft),
+            "attachments" to checkpoint.attachments.map(::encodeCheckpointAttachment),"renamed" to checkpoint.renamedThreads.toList(),
+            "events" to checkpoint.eventIds.toList(),"batches" to checkpoint.batches.map { b -> mapOf("batchId" to b.batchId,"conversationId" to b.conversationId,"sealed" to b.sealed,"members" to b.messages.map { cleanOutgoing(b.conversationId,it) }.map { m -> mapOf("id" to m.clientMessageId.value,"text" to m.text,"attachmentIds" to m.attachmentIds,"command" to m.command?.let { parts(listOf(it)).single() }) }) },"submission" to s?.let(::encodeSavedSubmission))))
     }
     @Synchronized override fun load(): WorkbenchCheckpoint? = loadCheckpoint(includeTimeline = true)
 

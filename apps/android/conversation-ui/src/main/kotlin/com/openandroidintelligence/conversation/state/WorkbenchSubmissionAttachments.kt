@@ -35,6 +35,7 @@ internal data class DraftSubmission(
     val optimisticEntry: TimelineEntry? = null,
     val generationBeforeSubmit: GenerationState? = null,
     val expectedGenerationId: String? = null,
+    val recoveryTarget: RecoverySendTarget? = null,
 )
 internal data class FrozenAttachmentSubmission(val submission: DraftSubmission, val attachments: Map<String, AttachmentDraft>) {
     /** 附件回到输入栏供重试或移除时，撤下整条本地占位。 */
@@ -307,9 +308,24 @@ internal fun DraftSubmission.timelineEntry(
     attachments = drafts.map { TimelineAttachment(it.id.value, it.filename, it.mediaType, previewBytes = previews[it.id.value]) },
 )
 
-internal fun WorkbenchUiState.withFrozenDraft(entry: TimelineEntry?): WorkbenchUiState = copy(
+internal fun WorkbenchUiState.withFrozenDraft(entry: TimelineEntry?, localWait: Boolean): WorkbenchUiState = copy(
     draft = "", draftEpoch = draftEpoch + 1, composer = ComposerState.WAITING_ATTACHMENTS, notice = null,
     timeline = entry?.let { appendLocal(timeline, it) } ?: timeline,
     pendingBatch = entry?.let { row -> pendingBatch.filterNot { it.key == row.key } + row } ?: pendingBatch,
-    generation = if (generation == GenerationState.RUNNING) generation else GenerationState.QUEUED,
+    generation = if (localWait || generation == GenerationState.RUNNING) generation else GenerationState.QUEUED,
 )
+
+internal fun WorkbenchUiState.cancelWaitingDraft(
+    cancelled: DraftSubmission?, hasPending: Boolean, draftRevision: Long,
+    renderTimeline: (List<TimelineEntry>) -> List<TimelineEntry>,
+): WorkbenchUiState {
+    val pending = pendingBatch.filterNot { it.key == cancelled?.optimisticEntry?.key }
+    return copy(
+        composer = if (hasPending) ComposerState.WAITING_ATTACHMENTS else ComposerState.EDITING,
+        notice = null,
+        draft = if (cancelled != null && draft.isEmpty() && draftRevision == cancelled.revision) cancelled.text else draft,
+        pendingBatch = pending,
+        timeline = if (cancelled?.optimisticEntry != null) Loadable.Ready(renderTimeline(pending)) else timeline,
+        generation = cancelled?.generationBeforeSubmit ?: generation,
+    )
+}

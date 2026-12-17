@@ -19,6 +19,26 @@ import java.io.IOException
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class RtcDataChannelTransportTest {
+    @Test fun 数据通道关闭先记录载体结束再通知上层且不记录密文() = runTest {
+        val previous = GatewayLog.sink
+        val events = mutableListOf<String>()
+        GatewayLog.sink = { tag, message -> if (tag == "OaiConnection") events += message }
+        try {
+            val port = FakeRtcPort(RtcChannelState.OPEN)
+            val carrier = RtcDataChannelTransport(port.identity, port, backgroundScope)
+            carrier.onClose { events += "notified" }
+            port.receive("private-frame".encodeToByteArray())
+            port.changeState(RtcChannelState.CLOSING)
+            carrier.close()
+            assertEquals(2, events.size)
+            assertTrue(events.first().contains("RTC_CHANNEL_END"))
+            assertFalse(events.first().contains("private-frame"))
+            assertEquals("notified", events.last())
+        } finally {
+            GatewayLog.sink = previous
+        }
+    }
+
     @Test
     fun 真实状态打开后多片密文一次投递且统计不伪造确认() = runTest {
         val port = FakeRtcPort()

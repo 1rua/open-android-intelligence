@@ -1,5 +1,9 @@
 package com.openandroidintelligence.conversation.state
 
+/** 审批能力取自网关，发布时值变化才复制状态。 */
+internal fun WorkbenchUiState.withApprovalSupport(supported: Boolean): WorkbenchUiState =
+    if (approvalCardsSupported == supported) this else copy(approvalCardsSupported = supported)
+
 internal fun Loadable<*>.isTimelinePublished(): Boolean = this is Loadable.Ready || this is Loadable.Empty
 
 internal fun WorkbenchUiState.retainingOpeningTimeline(current: WorkbenchUiState, opening: Boolean): WorkbenchUiState =

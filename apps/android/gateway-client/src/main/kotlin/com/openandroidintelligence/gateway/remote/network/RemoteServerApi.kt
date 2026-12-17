@@ -28,7 +28,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.CancellationException
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -94,7 +93,9 @@ class RemoteServerApi(origin: String, internal val http: OkHttpClient = defaultH
         check(scope.origin == origin) { "REMOTE_ORIGIN_MISMATCH" }
         return RemoteAuthCodec.parseTokenPair(auth(RemoteAuthCodec.refresh(RemoteDeviceId(deviceId), refreshToken)))
     }
-    suspend fun listHosts(accessToken: String): List<RemoteHostDevice> {
+    suspend fun listHosts(accessToken: String): List<RemoteHostDevice> = listHosts(accessToken, emptyMap())
+
+    internal suspend fun listHosts(accessToken: String, previous: Map<String, RemoteHostDevice>): List<RemoteHostDevice> {
         val items = mutableListOf<RemoteHostDevice>(); val cursors = mutableSetOf<String>(); var cursor: String? = null
         do {
             val suffix = if (cursor == null) "" else "&cursor=${encode(cursor)}"
@@ -111,22 +112,8 @@ class RemoteServerApi(origin: String, internal val http: OkHttpClient = defaultH
         val devices = coroutineScope {
             items.map { device -> async {
                 concurrency.withPermit {
-                    val online = try { presence(accessToken, device.deviceId) }
-                    catch (cancelled: CancellationException) { throw cancelled }
-                    catch (failure: Exception) {
-                        when ((failure as? RemoteRpcException)?.code) {
-                            // 目录和 presence 同用 Client 票据。票据被拒时交给账号层续期。
-                            "TOKEN_EXPIRED", "AUTH_INVALID", "TOKEN_REUSED" -> throw failure
-                            "DEVICE_REVOKED" -> {
-                                callerCheckRequired.set(true)
-                                false
-                            }
-                            else -> {
-                                java.util.logging.Logger.getLogger("RemoteServerApi").warning("PRESENCE_LOOKUP_FAILED:${safeRoleErrorCode((failure as? RemoteRpcException)?.code.orEmpty(), "CONNECTION_FAILED")}")
-                                false
-                            }
-                        }
-                    }
+                    val last = previous[device.deviceId]?.takeIf { it.membershipId == device.membershipId }
+                    val online = confirmedPresence(accessToken, device.deviceId, last?.online, callerCheckRequired)
                     device.copy(online = online)
                 }
             } }.awaitAll()
@@ -134,9 +121,30 @@ class RemoteServerApi(origin: String, internal val http: OkHttpClient = defaultH
         if (callerCheckRequired.get()) request("GET", "/api/v1/me", accessToken).objectValue()
         return devices
     }
-    suspend fun presence(accessToken: String, deviceId: String): Boolean {
+    private suspend fun confirmedPresence(
+        accessToken: String, device: String, last: Boolean?, checkCaller: AtomicBoolean,
+    ): Boolean = try {
+        presence(accessToken, device)
+    } catch (failure: RemoteRpcException) {
+        // 访问拒绝按原协议处理。临时查询失败沿用同一成员最近的实测状态。
+        when (failure.code) {
+            "TOKEN_EXPIRED", "AUTH_INVALID", "TOKEN_REUSED" -> throw failure
+            "DEVICE_REVOKED" -> {
+                checkCaller.set(true)
+                false
+            }
+            "DEVICE_NOT_FOUND", "MEMBERSHIP_REQUIRED", "PERMISSION_DENIED", "DEVICE_OWNERSHIP_REQUIRED" -> false
+            else -> {
+                val code = safeRoleErrorCode(failure.code, "CONNECTION_FAILED")
+                java.util.logging.Logger.getLogger("RemoteServerApi").warning("PRESENCE_LOOKUP_FAILED:$code")
+                last ?: false
+            }
+        }
+    }
+
+    suspend fun presence(accessToken: String, deviceId: String): Boolean = RemotePresenceTrace.check {
         val value = request("GET", "/api/v1/devices/${encode(deviceId)}/presence", accessToken).objectValue()
-        return value.booleanValue("online")
+        value.booleanValue("online")
     }
     suspend fun peer(accessToken: String, deviceId: String): RemoteAuthorizedPeer {
         val value = request("GET", "/api/v1/devices/${encode(deviceId)}", accessToken).objectValue()

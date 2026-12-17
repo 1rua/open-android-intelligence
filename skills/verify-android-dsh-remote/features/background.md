@@ -1,0 +1,38 @@
+# 空闲省电与手机受控待命
+
+用户可选择是否让电脑在手机退后台时继续连接手机。主动聊天、后台预缓存和被控角色分别验证。
+
+## Sub-features
+
+- `D2` 前后台、锁屏、真实在途回复与空闲恢复。
+- `D3` 手机控制开关、账号切换、系统服务资格。
+- `D4` 预缓存占用与在线探测干扰。
+
+## How to get to it (user POV)
+
+前台进入聊天并等待回复。通过系统桌面或锁屏离开，解锁后回到原工作台。从「设置 → 连接与账号 → 允许后台任务」检查「手机控制 已开启」或「手机控制 已关闭」。同名插件权限不参与这个开关的验证。
+
+## Driving it with Android 连接设置和受控主机
+
+Preconditions:
+
+- 使用已登记手机被控身份的独立测试账号。设备支持系统服务启动，电脑端可以验证经本机允许的只读操作。使用[前后台与账号测试](../SKILL.md#doctor)所需环境。
+- **自动化**。逐个模块执行，保留测试计数，检查状态落盘失败或账号变化时不发布错误的开启状态。
+
+```bash
+./apps/android/gradlew -p apps/android :app:testFullDebugUnitTest \
+  --tests RemoteAppVisibilityTest --tests RemoteHostStandbySettingTest --tests RemoteHostStandbyServiceTest \
+  --tests RemoteClientWorkEligibilityTest --tests RemoteHistoryPrefetchJobTest --tests SettingsNavigationTest
+./apps/android/gradlew -p apps/android :gateway-client:testDebugUnitTest \
+  --tests RemoteAccountWorkLifecycleTest --tests RemoteAccountInterferenceTest
+```
+
+- **空闲和在途**。前台启动[采集](../SKILL.md#drive)，分轮执行空闲退后台、回复未完成退后台、锁屏和仅点亮屏幕。空闲时主动客户端可休眠，网络回调不会反复唤醒。已在途任务可收束，之后不持续保活。真正回到前台后恢复原会话，记录用时。
+- **关闭和开启**。记录初始值。新账号默认关闭。切换后离开并重进设置确认持久结果，检查系统服务是否实际接管，分别在前台和后台发起已获授权的只读操作。前台保持原能力，关闭时后台不应持续待命，开启后只允许受控角色按需保活。结束后恢复原设置。
+- **预缓存与在线探测**。充电并连接非计量、非 VPN 的 Wi-Fi。依据 `HISTORY_PREFETCH_JOB` 和系统任务快照确认实际调度。普通活跃通道被预缓存抢占次数为 0。单次目录失败不得触发错误离线，过时的探测不能关闭新会话。系统未调度时，真机预缓存项单独报告未验证。
+
+- **独立助理**。主界面退后台且聊天已休眠时，打开已授权系统助理。确认原工作区被唤醒。最后一个窗口隐藏或退出后，空闲客户端重新休眠。检查 `ASSISTANT_VISIBLE` 触发记录，排除重复建连。
+
+## Gotchas
+
+缺少手机 Host 资格、系统不允许服务或测试账号未授权时记录阻塞。开启待命不授予插件、屏幕或设备权限。休眠阶段预期释放的 Client 不归到稳态 LAN 故障。手机关屏与真实 Doze 分别报告。

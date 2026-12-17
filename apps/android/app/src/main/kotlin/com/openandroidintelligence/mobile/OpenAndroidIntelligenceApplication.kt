@@ -35,6 +35,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 /**
@@ -137,21 +139,17 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
 
     val pluginRuntimesWired: Boolean get() = ::pluginHost.isInitialized && pluginHost.runtimes.isNotEmpty()
 
-    private val gatewayNetworkMonitor by lazy {
-        GatewayNetworkMonitor(
-            context = this,
-            onAvailable = { backgroundRemoteRuntime.onNetworkAvailable() },
-            onLost = { backgroundRemoteRuntime.onNetworkLost() },
-            onRouteChanged = { backgroundRemoteRuntime.onNetworkAvailable(routeChanged = true) },
-        )
-    }
+    private val gatewayNetworkMonitor by lazy { backgroundRemoteRuntime.monitorDefaultNetwork() }
+    private val standbyAccount get() = backgroundRemoteRuntime.accountRuntime as ProductionRemoteAccountConnection
+    private val remoteHostStandbyEnabled get() = standbyAccount.hostStandbyEnabled
 
-    override suspend fun restoreHostStandby(): kotlinx.coroutines.flow.StateFlow<Boolean> {
-        val account = backgroundRemoteRuntime.accountRuntime
-        account.restoreForStandby()
-        if (account.hostStandby.value) gatewayNetworkMonitor.start()
-        return account.hostStandby
+    override fun canRestoreHostStandby() = standbyAccount.canRestoreHostStandby()
+    override suspend fun restoreHostStandby(): StateFlow<Boolean> {
+        if (standbyAccount.restoreForStandby() == null) return MutableStateFlow(false)
+        gatewayNetworkMonitor.start()
+        return remoteHostStandbyEnabled
     }
+    override fun stopHostStandby() = standbyAccount.stopHostStandby()
 
     /** Only an eligible, already foregrounded service reaches this recovery path. */
     internal fun onBackgroundSessionRestarted() {
@@ -177,14 +175,19 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
         devicePush = devicePush,
     )
 
+    private fun installGatewayDiagnostics() {
+        GatewayLog.protocolEvidenceEnabled = BuildConfig.DEBUG
+        // 原有调试出口和本地结构化日志独立，调试文本不进入查看与导出。
+        GatewayLog.elapsedTime = android.os.SystemClock::elapsedRealtime
+        GatewayLog.sink = { tag, message -> android.util.Log.d(tag, message) }
+        GatewayLog.rtcWarningSink = runtimeDiagnostics?.let { it::rtc }
+    }
+
     override fun onCreate() {
         super.onCreate()
         val process = installRuntimeLogs()
         if (process != RuntimeLogProcess.MAIN) return
-        GatewayLog.protocolEvidenceEnabled = BuildConfig.DEBUG
-        // 原有调试出口和本地结构化日志独立，调试文本不进入查看与导出。
-        GatewayLog.sink = { tag, message -> android.util.Log.d(tag, message) }
-        GatewayLog.rtcWarningSink = runtimeDiagnostics?.let { it::rtc }
+        installGatewayDiagnostics()
         trustMode = DeveloperTrustMode(SharedPreferencesTrustModePersistence.from(this))
         auditSink = PersistentAuditSink(File(filesDir, "platform-kernel/audit-events.log"))
         auditStore = AndroidAuditStore(sink = auditSink)
@@ -227,11 +230,16 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
 
         installNotificationReadPolicy()
         devicePush = DevicePushComposition(this,installId).also { it.start() }
-        val visibility = ProcessLifecycleOwner.get().lifecycle.currentStateFlow
+        observeRemoteLifecycle()
+    }
+
+    private fun observeRemoteLifecycle() {
+        val visibility = RemoteAppVisibility(
+            this, ProcessLifecycleOwner.get().lifecycle, ::onRemoteVisibilityChanged,
+            onStarting = { backgroundRemoteRuntime.onAppStarting() },
+        ).also { it.start() }.visible
         remoteScope.launch {
-            combine(backgroundRemoteRuntime.accountRuntime.hostStandby, visibility) { eligible, state ->
-                eligible && state.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
-            }.startVisibleHostStandby {
+            combine(remoteHostStandbyEnabled, visibility) { eligible, visible -> eligible && visible }.startVisibleHostStandby {
                 RemoteHostStandbyService.requestStart(this@OpenAndroidIntelligenceApplication)
             }
         }
@@ -246,31 +254,25 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
                 pluginHost.notifyCapabilityStateChanged()
             }
         }
-        // Visibility is a process fact, not an Activity one: a background gap
-        // can leave the event stream nominally alive while the Gateway dropped
-        // frames into a queue nobody was draining, so the app re-synchronizes
-        // the moment it can be seen again. A cold start reaches this with no
-        // workbench yet, which is honestly nothing to fix.
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             object : DefaultLifecycleObserver {
                 override fun onStart(owner: LifecycleOwner) {
-                    backgroundRemoteRuntime.onAppStarting()
                     gatewayNetworkMonitor.start()
                     devicePush?.onVisibilityChanged(true)
                     remoteScope.launch(Dispatchers.IO) {
                         reconcileNotificationReadPolicy()
                     }
                 }
-                override fun onResume(owner: LifecycleOwner) {
-                    // 连接恢复必须在用户真正可见时触发；onStart 只负责注册网络监控和可见性。
-                    backgroundRemoteRuntime.onAppForegrounded()
-                }
                 override fun onStop(owner: LifecycleOwner) {
-                    backgroundRemoteRuntime.onAppBackgrounded()
                     devicePush?.onVisibilityChanged(false)
                 }
             },
         )
+    }
+
+    private fun onRemoteVisibilityChanged(visible: Boolean) {
+        standbyAccount.setHostForegroundVisible(visible)
+        if (visible) backgroundRemoteRuntime.onAppForegrounded() else backgroundRemoteRuntime.onAppBackgrounded()
     }
     private fun installNotificationReadPolicy() {
         val credentials = RemoteCredentialVault(this)

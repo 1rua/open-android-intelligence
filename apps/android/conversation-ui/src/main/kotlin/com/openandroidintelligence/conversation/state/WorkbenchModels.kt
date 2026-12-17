@@ -120,6 +120,9 @@ data class WorkbenchUiState(
     val isOnline: Boolean = true,
     /** Agent 在线与支持发送分别呈现，缺少发送能力不能冒充离线。 */
     val sendSupported: Boolean = true,
+    /** 当前网络故障仍处于允许本地暂存的时间内。 */
+    val localSendRecoveryActive: Boolean = false,
+    val recoveryFailures: List<com.openandroidintelligence.conversation.ports.PendingDelivery> = emptyList(),
     val hasRecoverableSubmissions: Boolean = false,
     /** 未确认的发送结果单独保留，不阻止用户继续发送新消息。 */
     val hasUnknownSubmissionOutcome: Boolean = false,
@@ -174,10 +177,11 @@ data class WorkbenchUiState(
     val composerAttachments: List<AttachmentDraft> get() = if (waitingAttachmentErrorIds.isEmpty()) editableAttachments
         else attachments.filter { isEditableAttachment(it) || it.id.value in waitingAttachmentErrorIds }
 
-    val canSend: Boolean get() = isOnline && sendSupported && historyHydrated &&
-        (draft.isNotBlank() || attachments.any(::isEditableAttachment)) &&
-        !managingThreads && !activeThreadArchived &&
+    private val composerReady: Boolean get() = sendSupported && historyHydrated && !managingThreads && !activeThreadArchived &&
         composer != ComposerState.SUBMITTING && composer != ComposerState.WAITING_ATTACHMENTS
+    val canSend: Boolean get() = (isOnline || (localSendRecoveryActive && activeThreadId != null)) && composerReady &&
+        (draft.isNotBlank() || attachments.any(::isEditableAttachment))
+    val canRetryLocalRecovery: Boolean get() = isOnline && composerReady
     val activeThreadArchived: Boolean get() = (threads as? Loadable.Ready)?.value?.any { it.id.value == activeThreadId && it.archived } == true
 }
 

@@ -22,7 +22,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 
 internal interface RemoteStandbyOwner {
+    fun canRestoreHostStandby(): Boolean
     suspend fun restoreHostStandby(): StateFlow<Boolean>
+    fun stopHostStandby()
 }
 
 internal enum class StandbyStart { REQUESTED, RESTRICTED, PERMISSION_DENIED }
@@ -41,6 +43,7 @@ internal suspend fun Flow<Boolean>.startVisibleHostStandby(request: () -> Standb
 class RemoteHostStandbyService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observing: Job? = null
+    private val ownership = Any()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -63,6 +66,7 @@ class RemoteHostStandbyService : Service() {
         } catch (_: IllegalStateException) { return unavailable(startId) }
           catch (_: SecurityException) { return unavailable(startId) }
         // 系统黏性重建时先按时提交前台通知，再从当前加密凭据恢复；退出或收到终态会结束服务。
+        synchronized(ownershipLock) { activeOwner = ownership }
         observing?.cancel()
         observing = scope.launch {
             try {
@@ -81,6 +85,16 @@ class RemoteHostStandbyService : Service() {
         return START_NOT_STICKY
     }
     override fun onDestroy() {
+        // 凭据读取可能晚于 onDestroy 完成。旧实例只在所有子任务退役且没有新实例接管时释放待命。
+        val owner = application as? RemoteStandbyOwner
+        scope.coroutineContext.job.invokeOnCompletion {
+            synchronized(ownershipLock) {
+                if (activeOwner === ownership) {
+                    activeOwner = null
+                    owner?.stopHostStandby()
+                }
+            }
+        }
         scope.cancel()
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
@@ -89,6 +103,8 @@ class RemoteHostStandbyService : Service() {
         internal const val CHANNEL = "remote-host-standby"
         internal const val NOTIFICATION_ID = 2402
         private const val TAG = "OAI-Virtual-Host"
+        private val ownershipLock = Any()
+        private var activeOwner: Any? = null
         internal fun requestStart(context: Context): StandbyStart {
             return try {
                 ContextCompat.startForegroundService(context, Intent(context, RemoteHostStandbyService::class.java))
@@ -112,9 +128,8 @@ class RemoteHostBootReceiver : BroadcastReceiver() {
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                if (app.restoreHostStandby().value) RemoteHostStandbyService.requestStart(context)
-            } catch (_: Exception) { Log.w("OAI-Virtual-Host", "BOOT_STANDBY_UNAVAILABLE") }
-            finally { pending.finish() }
+                if (app.canRestoreHostStandby()) RemoteHostStandbyService.requestStart(context)
+            } finally { pending.finish() }
         }
     }
 }

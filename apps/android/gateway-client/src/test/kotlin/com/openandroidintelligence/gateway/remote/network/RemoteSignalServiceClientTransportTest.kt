@@ -1,5 +1,6 @@
 package com.openandroidintelligence.gateway.remote.network
 
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.crypto.NoiseIkChannel
 import com.openandroidintelligence.gateway.remote.crypto.NoiseRole
 import com.openandroidintelligence.gateway.remote.crypto.RemoteSecureChannel
@@ -25,7 +26,9 @@ import com.openandroidintelligence.gateway.remote.runtime.requiredText
 import com.openandroidintelligence.gateway.remote.runtime.value
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
+import com.openandroidintelligence.gateway.schema.JsonFields
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -156,6 +159,37 @@ class RemoteSignalServiceClientTransportTest {
                 service.close()
                 parent.cancel()
             }
+        }
+    }
+
+    @Test fun 仅断控制连接时日志可关联到仍在线的局域网隧道并保留最初关闭方() = runBlocking {
+        val previous = GatewayLog.sink
+        val records = CopyOnWriteArrayList<String>()
+        val fixture = ClientRouteFixture(selectedPath = "lan")
+        GatewayLog.sink = { tag, data -> if (tag == "OaiConnection") records += data }
+        try {
+            val (channel, _) = fixture.connect()
+            fixture.assertRpcUsesRtc(channel)
+            fixture.dropControl()
+            val failure = runCatching { withTimeout(5000) { channel.events.first() } }.exceptionOrNull()
+            assertTrue(failure is RemoteRpcException)
+            val parsed = records.map { Json.parse(it).objectValue() }
+            fun entry(name: String) = parsed.single { it.requiredText("type") == name }
+            val control = entry("CONTROL_END")
+            val end = entry("TUNNEL_END")
+            // 固定测试连接在主机日志会显示前八、后四字符及中间省略号。
+            assertEquals("c236df8b16bd6cf9cecf13e7", JsonFields.string(end, "linkDigest"))
+            assertEquals(JsonFields.string(end, "linkDigest"), JsonFields.string(entry("TUNNEL_READY"), "linkDigest"))
+            assertEquals("CONTROL", end.requiredText("source"))
+            assertEquals("LAN", end.requiredText("route"))
+            assertEquals("CLIENT", end.requiredText("role"))
+            assertEquals(channel.scope.generation, JsonFields.long(end, "generation"))
+            assertEquals(JsonFields.long(control, "controlEpoch"), JsonFields.long(end, "controlEpoch"))
+            assertTrue(requireNotNull(JsonFields.long(control, "sequence")) < requireNotNull(JsonFields.long(end, "sequence")))
+            assertTrue(records.none { it.contains(channel.scope.connectionId) || it.contains("private-close") })
+        } finally {
+            fixture.shutdown()
+            GatewayLog.sink = previous
         }
     }
 
@@ -304,6 +338,7 @@ class RemoteSignalServiceClientTransportTest {
         private val rtcPacket = CompletableDeferred<ByteArray>()
         val selectedOnWire = CompletableDeferred<String>()
         val preferredOnWire = CompletableDeferred<List<String>>()
+        private val controlSocket = CompletableDeferred<WebSocket>()
         private val server = MockWebServer()
         private val parent = CoroutineScope(SupervisorJob() + dispatcher)
         private val authorizedHost = RemoteAuthorizedPeer(
@@ -337,8 +372,14 @@ class RemoteSignalServiceClientTransportTest {
             )
         }
 
+
+        suspend fun dropControl() {
+            assertTrue(controlSocket.await().close(1001, "private-close"))
+        }
+
         private fun clientControlUpgrade() = MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
+                controlSocket.complete(webSocket)
                 val frame = RemoteControlCodec.decode(text.encodeToByteArray())
                 when (frame.type) {
                     "hello" -> webSocket.send(text(ack(

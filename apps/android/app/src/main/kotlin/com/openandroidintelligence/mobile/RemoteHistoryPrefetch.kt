@@ -112,7 +112,7 @@ internal class RemoteHistoryPrefetch(
 internal val prefetchBlockingSessionStates = setOf(NativeConversationStatus.QUEUED, NativeConversationStatus.RUNNING)
 
 internal fun permitsHistoryPrefetchTarget(state: AgentConnectionState, target: RemotePrefetchTarget): Boolean =
-    state.phase != AgentConnectionPhase.AUTH_REVOKED && !state.busy &&
+    state.phase in setOf(AgentConnectionPhase.DISCONNECTED, AgentConnectionPhase.OFFLINE) && !state.busy &&
         (state.account == null || state.account.epoch == target.accountEpoch) &&
         (state.activeAgent == null || state.activeAgent == target.agent) &&
         state.hosts.none { it.deviceId == target.agent.hostId && !it.online }

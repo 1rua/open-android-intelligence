@@ -7,6 +7,8 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.RouteInfo
+import com.openandroidintelligence.mobile.diagnostics.AndroidConnectionTrace
+import com.openandroidintelligence.mobile.diagnostics.AndroidConnectionTrace.NetworkCallback
 import java.net.InetAddress
 
 /** Reports changes of the default route to the process-owned connection owner. */
@@ -15,6 +17,7 @@ internal class GatewayNetworkMonitor(
     private val register: (ConnectivityManager.NetworkCallback) -> Unit,
     private val onLost: () -> Unit = {},
     private val onRouteChanged: () -> Unit = onAvailable,
+    private val onDefaultChanged: () -> Unit = onRouteChanged,
 ) {
     constructor(context: Context, onAvailable: () -> Unit) : this(
         context, onAvailable, {}, onAvailable,
@@ -25,18 +28,21 @@ internal class GatewayNetworkMonitor(
         onAvailable: () -> Unit,
         onLost: () -> Unit,
         onRouteChanged: () -> Unit,
+        onDefaultChanged: () -> Unit = onRouteChanged,
     ) : this(
         onAvailable,
         { callback -> context.applicationContext.getSystemService(ConnectivityManager::class.java)
             .registerDefaultNetworkCallback(callback) },
         onLost,
         onRouteChanged,
+        onDefaultChanged,
     )
 
     private var registered = false
     private val routeLock = Any()
     private var currentNetwork: Network? = null
     private var hasObservedNetwork = false
+    private var networkSequence = 0L
     private var transports: Set<Int>? = null
     private var suspended: Boolean? = null
     private var route: Route? = null
@@ -50,7 +56,7 @@ internal class GatewayNetworkMonitor(
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            val changed = synchronized(routeLock) {
+            val (changed, sequence) = synchronized(routeLock) {
                 if (currentNetwork == network) return
                 val previouslyObserved = hasObservedNetwork
                 currentNetwork = network
@@ -58,24 +64,27 @@ internal class GatewayNetworkMonitor(
                 transports = null
                 suspended = null
                 route = null
-                previouslyObserved
+                previouslyObserved to ++networkSequence
             }
-            if (changed) onRouteChanged() else this@GatewayNetworkMonitor.onAvailable()
+            AndroidConnectionTrace.networkCallback(NetworkCallback.AVAILABLE, sequence)
+            if (changed) onDefaultChanged() else this@GatewayNetworkMonitor.onAvailable()
         }
 
         override fun onLost(network: Network) {
-            synchronized(routeLock) {
+            val sequence = synchronized(routeLock) {
                 if (currentNetwork != network) return
                 currentNetwork = null
                 transports = null
                 suspended = null
                 route = null
+                networkSequence
             }
+            AndroidConnectionTrace.networkCallback(NetworkCallback.LOST, sequence)
             this@GatewayNetworkMonitor.onLost()
         }
 
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-            val changed = synchronized(routeLock) {
+            val sequence = synchronized(routeLock) {
                 if (currentNetwork != network) return
                 val nextTransports = setOf(
                     NetworkCapabilities.TRANSPORT_CELLULAR, NetworkCapabilities.TRANSPORT_WIFI,
@@ -87,23 +96,26 @@ internal class GatewayNetworkMonitor(
                 val changed = transports?.let { it != nextTransports } == true || suspended == true && !nextSuspended
                 transports = nextTransports
                 suspended = nextSuspended
-                changed
+                // 默认网络的公网验证状态不影响工作台使用局域网。
+                if (!changed) return
+                networkSequence
             }
-            // Public Internet validation is neither a prerequisite for a LAN
-            // Core nor evidence that its existing socket needs replacing.
-            if (changed) onRouteChanged()
+            AndroidConnectionTrace.networkCallback(NetworkCallback.CAPABILITIES_CHANGED, sequence)
+            onRouteChanged()
         }
 
         override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
-            val changed = synchronized(routeLock) {
+            val sequence = synchronized(routeLock) {
                 if (currentNetwork != network) return
                 val next = Route(properties.interfaceName, properties.linkAddresses.toSet(),
                     properties.routes.toSet(), properties.dnsServers.toSet())
                 val changed = route?.let { it != next } == true
                 route = next
-                changed
+                if (!changed) return
+                networkSequence
             }
-            if (changed) onRouteChanged()
+            AndroidConnectionTrace.networkCallback(NetworkCallback.LINK_PROPERTIES_CHANGED, sequence)
+            onRouteChanged()
         }
     }
 
@@ -113,10 +125,15 @@ internal class GatewayNetworkMonitor(
         try {
             register(callback)
             registered = true
-        } catch (_: SecurityException) {
-            // A later visible lifecycle transition may retry registration.
-        } catch (_: IllegalStateException) {
-            // ConnectivityService startup races must not prevent login.
+        } catch (failure: SecurityException) {
+            reportFailure(failure)
+        } catch (failure: IllegalStateException) {
+            reportFailure(failure)
         }
+    }
+
+    private fun reportFailure(failure: RuntimeException) {
+        val code = if (failure is SecurityException) "NETWORK_CALLBACK_DENIED" else "NETWORK_CALLBACK_UNAVAILABLE"
+        android.util.Log.w("GatewayNetworkMonitor", code)
     }
 }

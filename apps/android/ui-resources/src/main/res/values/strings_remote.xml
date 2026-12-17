@@ -30,6 +30,9 @@
     <string name="remote_local_settings">本机设置</string>
     <string name="remote_client_role">主动会话连接</string>
     <string name="remote_host_role">手机受控连接</string>
+    <string name="remote_allow_background">允许后台任务</string>
+    <string name="remote_control_enabled">手机控制 已开启</string>
+    <string name="remote_control_disabled">手机控制 已关闭</string>
     <string name="remote_device_name">设备名称</string>
     <string name="remote_device_name_effect">保存后在下次账号登录或扫码配对时更新远端名称</string>
     <string name="remote_device_name_save_failed">设备名称保存失败，请重试</string>

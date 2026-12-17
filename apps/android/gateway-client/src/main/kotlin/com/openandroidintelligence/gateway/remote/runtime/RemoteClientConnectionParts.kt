@@ -18,8 +18,17 @@ import com.openandroidintelligence.gateway.remote.network.RemoteSignalService
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Client 的前台启动判定；暂锁、终态与缺凭据的优先级只在这里维护。 */
 internal fun clientRoleError(
@@ -96,3 +105,27 @@ enum class RemoteHostConnectionState { STOPPED, CONNECTING, ONLINE, FAILED }
 
 internal fun clientTunnelClosure(connection: RemoteRpcConnectionScope, code: String) =
     RemoteDataConnectionClosure(connection, safeRoleErrorCode(code, "TRANSPORT_CLOSED"))
+
+internal enum class ClientControlRetirement(val phase: RemoteAccountConnectionState, val requestCode: String, val cleanupCode: String) {
+    IDLE(RemoteAccountConnectionState.DISCONNECTED, "CLIENT_CLOSED", "CLIENT_IDLE_CLOSE_FAILED"),
+    FORCED(RemoteAccountConnectionState.CONNECTING, "CONNECTION_REPLACED", "CLIENT_FORCED_RECONNECT_CLOSE_FAILED"),
+}
+
+internal fun CoroutineScope.retireClientControl(
+    signal: RemoteSignalService?, supervisor: Job?, reason: ClientControlRetirement,
+    finished: (Job, Boolean) -> Unit,
+) = launch(start = CoroutineStart.LAZY) {
+    try {
+        withContext(NonCancellable) {
+            supervisor?.cancelAndJoin()
+            try {
+                signal?.closeAndAwaitCleanup()
+            } catch (failure: RemoteRpcException) {
+                if (failure.code != "CONNECTION_CLEANUP_FAILED") throw failure
+                Log.w("RemoteAccountRuntime", reason.cleanupCode)
+            }
+        }
+    } finally {
+        finished(coroutineContext.job, isActive)
+    }
+}

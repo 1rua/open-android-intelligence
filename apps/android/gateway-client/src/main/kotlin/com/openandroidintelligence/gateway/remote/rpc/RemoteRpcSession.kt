@@ -1,5 +1,6 @@
 package com.openandroidintelligence.gateway.remote.rpc
 
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.Json
@@ -17,6 +18,8 @@ import kotlinx.coroutines.flow.flow
 
 /** 已认证的字节通道；每个实例只能拥有一个 Noise/连接代际。 */
 interface RemoteMessageTransport {
+    /** 服务端授权到期后，已入队的请求也必须在交付前拦截。 */
+    val authorized: Boolean get() = true
     val activeTransport: StateFlow<RemoteTransportType?> get() = EmptyActiveTransport
 
     suspend fun send(bytes: ByteArray)
@@ -55,6 +58,7 @@ class RemoteRpcSession(
     private val host: RemoteRpcHostHandler? = null,
     private val onClosed: (String) -> Unit = {},
 ) : RemoteRpcChannel {
+    override val guardsTransportSend: Boolean get() = true
     override val activeTransport: StateFlow<RemoteTransportType?> = transport.activeTransport
 
     private val lock = Any()
@@ -65,32 +69,34 @@ class RemoteRpcSession(
     private class Pending(val result: CompletableDeferred<JsonValue>, var sent: Boolean = false)
     private val pending = mutableMapOf<String, Pending>()
     private val sendingIds = mutableSetOf<String>()
-    private val subscribers = mutableSetOf<Channel<RemoteRpcEvent>>()
+    private val subscriberIds = AtomicLong()
+    private val subscribers = mutableSetOf<RpcReceiveQueue<RemoteRpcEvent>>()
     private val requests = mutableSetOf<String>()
     private var closedCode: String? = null
     private var lastEventSeq: Long? = null
     private val eventDemand = Channel<Unit>(Channel.CONFLATED)
-    private val incoming = Channel<ByteArray>(128)
+    private val incoming = RpcReceiveQueue<ByteArray>(scope.generation, RpcReceiveQueue.Stage.INCOMING)
     private var messageSubscription: AutoCloseable? = null
     private var closeSubscription: AutoCloseable? = null
     override val events: Flow<RemoteRpcEvent> = flow {
-        val channel = Channel<RemoteRpcEvent>(128)
+        val channel = RpcReceiveQueue<RemoteRpcEvent>(scope.generation, RpcReceiveQueue.Stage.SUBSCRIBER, subscriberIds.incrementAndGet())
         synchronized(lock) { closedCode?.let { throw channelFailure(it) }; subscribers += channel }
-        try { for (event in channel) emit(event) } finally { synchronized(lock) { subscribers -= channel }; channel.cancel() }
+        try { channel.consume { emit(it) } } finally { synchronized(lock) { subscribers -= channel }; channel.cancel() }
     }
     init {
         lifetime.invokeOnCompletion { terminate("CLIENT_CLOSED") }
         val receive = transport.onMessage { bytes ->
-            if (!incoming.trySend(bytes.copyOf()).isSuccess) terminate("TRANSPORT_CLOSED")
+            if (incoming.offer(bytes.copyOf(), bytes.size) == RpcReceiveQueue.Admission.EXHAUSTED) terminate("TRANSPORT_CLOSED")
         }
         messageSubscription = receive
         val closed = transport.onClose(::terminate)
         closeSubscription = closed
         if (closedCode != null) { receive.close(); closed.close() }
         worker.launch {
-            try { for (bytes in incoming) handle(bytes) }
-            catch (_: CancellationException) { throw CancellationException() }
-            catch (_: Exception) { terminate("INVALID_MESSAGE") }
+            runCatching { incoming.consume(::handle) }.onFailure { failure ->
+                if (failure !is Exception || failure is CancellationException) throw failure
+                terminate("INVALID_MESSAGE", failure)
+            }
         }
         if (host != null) worker.launch { observeHostEvents(host) }
     }
@@ -196,13 +202,14 @@ class RemoteRpcSession(
         return RemoteDeliveryOutcome.NOT_SENT
     }
     private fun handle(bytes: ByteArray) {
+        if (!transport.authorized) return
         val message = RemoteWireJson.decode(bytes).objectValue()
         if (message.longValue("v") != 1L || message.longValue("timestamp") <= 0) throw RemoteRpcException("INVALID_MESSAGE")
         val payload = message.value("payload").objectValue()
         when (message.requiredText("type")) {
             "rpc.response" -> synchronized(lock) { pending.remove(payload.requiredText("requestId")) }?.result?.complete(payload.value("result"))
             "rpc.error" -> receiveRpcError(payload)
-            "event" -> fanOutEvent(payload)
+            "event" -> fanOutEvent(payload, bytes.size)
             "rpc.request" -> acceptHostRequest(message.requiredText("id"), payload)
             else -> throw RemoteRpcException("INVALID_MESSAGE")
         }
@@ -227,7 +234,7 @@ class RemoteRpcSession(
         launchHostRequest(id, payload)
     }
 
-    private fun fanOutEvent(payload: JsonValue.JObject) {
+    private fun fanOutEvent(payload: JsonValue.JObject, size: Int) {
         val seq = (payload.fields.firstOrNull { it.first == "seq" }?.second as? JsonValue.JNumber)?.raw?.toLongOrNull()
         val recipients = synchronized(lock) {
             if (closedCode != null) return
@@ -240,8 +247,12 @@ class RemoteRpcSession(
         val event = RemoteRpcEvent(payload.requiredText("event"), payload.value("data"))
         // 订阅者可能在投递线程直接运行并更新会话投影，不能持有 RPC 锁唤醒它。
         recipients.forEach { recipient ->
-            val result = recipient.trySend(event)
-            if (result.isFailure && !result.isClosed) throw RemoteRpcException("EVENT_DELIVERY_FAILED")
+            val result = recipient.offer(event, size)
+            if (result == RpcReceiveQueue.Admission.EXHAUSTED) {
+                // 仅终止已经发生缺口的订阅。收包协程继续接收其他流以及分片读取的响应。
+                synchronized(lock) { subscribers.remove(recipient) }
+                recipient.close(channelFailure("EVENT_DELIVERY_FAILED", RemoteDeliveryOutcome.UNKNOWN))
+            }
         }
     }
 
@@ -249,6 +260,7 @@ class RemoteRpcSession(
         val requestLifetime = SupervisorJob(lifetime)
         val request = CoroutineScope(worker.coroutineContext + requestLifetime).launch(start = CoroutineStart.LAZY) {
             val response = runCatching {
+                if (!transport.authorized) return@launch
                 val handler = host ?: throw RemoteRpcException("METHOD_NOT_ALLOWED")
                 val method = payload.requiredText("method")
                 val result = handler.invoke(scope, method, payload.value("params").objectValue())
@@ -285,14 +297,17 @@ class RemoteRpcSession(
             }
         }
     }
-    private fun terminate(code: String) {
+    private fun terminate(code: String, cause: Exception? = null) {
         val pendingCopy: List<Pending>
-        val subscriberCopy: List<Channel<RemoteRpcEvent>>
+        val subscriberCopy: List<RpcReceiveQueue<RemoteRpcEvent>>
         synchronized(lock) {
             if (closedCode != null) return
             closedCode = code; pendingCopy = pending.values.toList(); pending.clear()
             subscriberCopy = subscribers.toList(); subscribers.clear(); requests.clear()
         }
+        GatewayLog.connectionEvent("RPC_END", scope.generation, rpcCloseReason(code, cause),
+            result = "CLOSED", fields = mapOf("pending" to pendingCopy.size, "sent" to pendingCopy.count { it.sent },
+                "subscribers" to subscriberCopy.size))
         val failure = channelFailure(code, RemoteDeliveryOutcome.UNKNOWN)
         pendingCopy.forEach {
             it.result.completeExceptionally(channelFailure(code, if (it.sent) RemoteDeliveryOutcome.UNKNOWN else RemoteDeliveryOutcome.NOT_SENT))

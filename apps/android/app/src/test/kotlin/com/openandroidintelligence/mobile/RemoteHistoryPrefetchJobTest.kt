@@ -2,22 +2,31 @@ package com.openandroidintelligence.mobile
 
 import android.app.Application
 import android.app.job.JobInfo
+import android.app.job.JobParameters
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.os.Looper
+import android.os.PersistableBundle
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.remote.BackendId
 import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.network.RemoteHostDevice
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -26,10 +35,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowNetwork
 import org.robolectric.shadows.ShadowNetworkCapabilities
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
@@ -80,6 +91,7 @@ class RemoteHistoryPrefetchJobTest {
         val online = AgentConnectionState(account = account, activeAgent = agent)
 
         assertTrue(permitsHistoryPrefetchTarget(online, target))
+        assertFalse(permitsHistoryPrefetchTarget(online.copy(phase = AgentConnectionPhase.CONNECTED), target))
         assertFalse(permitsHistoryPrefetchTarget(online.copy(activeAgent = agent.copy(backendId = BackendId("harness"))), target))
         assertFalse(permitsHistoryPrefetchTarget(online.copy(hosts = listOf(RemoteHostDevice(agent.hostId, "Host", "linux", "member", false))), target))
         assertFalse(permitsHistoryPrefetchTarget(online.copy(account = account.copy(epoch = 2)), target))
@@ -140,5 +152,45 @@ class RemoteHistoryPrefetchJobTest {
     private fun wifiCapabilities(): NetworkCapabilities = ShadowNetworkCapabilities.newInstance().also {
         shadowOf(it).addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
         shadowOf(it).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Config(application = OpenAndroidIntelligenceApplication::class)
+    fun `系统接纳的历史预缓存任务只记录启动和本次停止`() {
+        val parameters = paramsForWifiJob()
+        val service = Robolectric.buildService(RemoteHistoryPrefetchJobService::class.java).create()
+        val scheduler = StandardTestDispatcher()
+        val records = mutableListOf<JSONObject>()
+        val previousSink = GatewayLog.sink
+        Dispatchers.setMain(scheduler)
+        GatewayLog.sink = { tag, message ->
+            if (tag == "OaiConnection") records += JSONObject(message)
+        }
+        try {
+            assertTrue(service.get().onStartJob(parameters))
+            assertFalse(service.get().onStopJob(parameters))
+            assertFalse(service.get().onStopJob(parameters))
+            val jobEvents = records.filter { it.getString("type") == "HISTORY_PREFETCH_JOB" }
+            assertEquals(listOf("STARTED", "SYSTEM_STOP"), jobEvents.map { it.getString("reason") })
+            assertTrue(jobEvents.all { it.getLong("generation") == 0L })
+            assertTrue(jobEvents.none { it.toString().contains("private-selection") })
+        } finally {
+            service.destroy()
+            scheduler.scheduler.runCurrent()
+            Dispatchers.resetMain()
+            GatewayLog.sink = previousSink
+        }
+    }
+
+    private fun paramsForWifiJob(): JobParameters {
+        val network = ShadowNetwork.newInstance(678)
+        shadowOf(context.getSystemService(ConnectivityManager::class.java)).setNetworkCapabilities(network, wifiCapabilities())
+        shadowOf(context.getSystemService(BatteryManager::class.java)).setIsCharging(true)
+        val extras = PersistableBundle().apply { putString(RemoteHistoryPrefetchSelection.VERSION, "private-selection") }
+        return ReflectionHelpers.newInstance(JobParameters::class.java).apply {
+            ReflectionHelpers.setField(this, "extras", extras)
+            ReflectionHelpers.setField(this, "mNetwork", network)
+        }
     }
 }
