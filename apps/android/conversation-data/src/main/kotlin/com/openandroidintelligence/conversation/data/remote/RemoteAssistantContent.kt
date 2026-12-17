@@ -317,3 +317,8 @@ internal fun assistantContentIsEmpty(
     reasoning: List<MessageReasoning>,
 ): Boolean = parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value }.isBlank() &&
     parts.none { it is MessagePart.Attachment } && executionSteps.isEmpty() && steps.isEmpty() && reasoning.isEmpty()
+
+/** 单条 ACP 聚合消息的位置与正文一起保存，实时流和历史各自维护当前段。 */
+internal class AcpAssistantMessage(val id: String, val timestamp: Long, val order: Long) {
+    val content = AssistantContent()
+}

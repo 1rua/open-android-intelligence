@@ -101,6 +101,26 @@ class AcpHistoryTurnBoundaryRepositoryTest {
         }
     }
 
+    @Test fun `重读旧轮的空白用户分片和回复不会打断或污染实时段`() = runTest {
+        val records = listOf(
+            frame(user("past", "  ")), frame(assistant("旧轮回答")),
+            frame(obj("sessionUpdate" to "prompt_completed", "stopReason" to "end_turn")),
+        )
+        withRepository(records) { repository, channel, observed ->
+            repository.readRecentHistory(session)
+            emitFrame(channel, frame(assistant("实时开头")))
+            val replay = repository.readRecentHistory(session)
+            assertEquals(listOf("旧轮回答"), replay.messages.map { it.body() })
+            emitFrame(channel, frame(assistant("实时结尾")))
+            emitFrame(channel, frame(obj("sessionUpdate" to "prompt_completed", "stopReason" to "end_turn")))
+            val rows = observed.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
+                .map { it.message }.associateBy { it.id }.values
+            assertEquals("实时开头实时结尾", rows.single().body())
+            assertEquals("CONFIRMED", rows.single().state)
+            assertEquals(false, rows.single().endsExecutionSegment)
+        }
+    }
+
     private suspend fun TestScope.assertHiddenBoundary(hidden: JsonValue) {
         val records = listOf(
             frame(user("u1", "第一次提问")),

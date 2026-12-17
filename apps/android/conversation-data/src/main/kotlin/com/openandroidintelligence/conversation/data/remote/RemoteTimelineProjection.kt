@@ -378,11 +378,9 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     private fun userEchoAccepted(id: String, clientId: ClientMessageId, time: Long) =
         VerifiedConversationEvent.MessageAccepted("user-accepted:${clientId.value}", time, id, clientId.value, ConversationId(sessionId))
 
-    private var acpContent = AssistantContent()
-    private var acpTurnHadContent = false
-    private var acpMessageId: String? = null
-    private var acpMessageTimestamp: Long = 0L
-    private var acpMessageOrder: Long? = null
+    // 历史回放与当前回复可能交错，两者只结算各自正在拼接的消息。
+    private var liveAcpMessage: AcpAssistantMessage? = null
+    private var historicalAcpMessage: AcpAssistantMessage? = null
     private val acpHistoricalUserIds = mutableSetOf<String>()
     private val acpUserContent = mutableMapOf<String, MutableList<JsonValue>>()
     private var liveSequence = 0L
@@ -390,13 +388,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
 
     private fun nextAcpId(prefix: String): String = "$prefix:$acpProjectionId:${++liveSequence}"
 
-    private fun resetAcpTurnContent() {
-        acpMessageId = null
-        acpMessageTimestamp = 0L
-        acpMessageOrder = null
-        acpContent = AssistantContent()
-        acpTurnHadContent = false
-    }
+    private fun currentAcpMessage(source: Source) =
+        if (source.historical) historicalAcpMessage else liveAcpMessage
 
     fun freezeDecisionBoundary(occurredAt: Long, observedTurn: String? = generationId): RemoteDecisionBoundary {
         if (backend == "harness" || backend == "codex") return freezeNativeDecisionBoundary(occurredAt, observedTurn)
@@ -427,37 +420,29 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
 
     /** 决策出现时立即发布边界，轮次仍在进行，迟到的工具结果继续更新原消息。 */
     private fun freezeAcpExecutionSegment(occurredAt: Long): List<VerifiedConversationEvent> {
-        val id = acpMessageId?.takeIf { it.startsWith("remote-acp-stream:") } ?: return emptyList()
-        val row = rows[id]
-        val content = acpContent
-        resetAcpTurnContent()
-        if (row == null) return emptyList()
-        rows[id] = row.atDecisionBoundary()
-        content.finish()
+        val message = liveAcpMessage ?: return emptyList()
+        liveAcpMessage = null
+        val row = rows[message.id] ?: return emptyList()
+        rows[row.id] = row.atDecisionBoundary()
+        message.content.finish()
         return upsertContent(
-            id, content, Source(false, occurredAt), messageTimestamp = row.timestamp, explicitOrder = row.orderSequence,
+            row.id, message.content, Source(false, occurredAt), messageTimestamp = row.timestamp, explicitOrder = row.orderSequence,
             explicitGeneration = row.generationId, presentationOrigin = StreamPresentationOrigin.SNAPSHOT,
         )
     }
 
-    private fun flushTrailingHistoricalAcpTurn(source: Source): List<VerifiedConversationEvent> {
-        val previousId = acpMessageId?.takeIf { it.startsWith("history-acp:") } ?: return emptyList()
-        return finishAcpContent(previousId, source)
-    }
-
-    private fun finishAcpContent(previousId: String, source: Source, endsSegment: Boolean = false): List<VerifiedConversationEvent> {
-        val previousContent = acpContent.also { it.finish(terminalToolsAsUnknown = true) }
-        val previousTime = acpMessageTimestamp
-        val previousOrder = acpMessageOrder
-        if (endsSegment) rows[previousId]?.let { rows[previousId] = it.copy(endsExecutionSegment = true) }
-        resetAcpTurnContent()
+    private fun flushTrailingHistoricalAcpTurn(source: Source, endsSegment: Boolean = false): List<VerifiedConversationEvent> {
+        val previous = historicalAcpMessage ?: return emptyList()
+        historicalAcpMessage = null
+        previous.content.finish(terminalToolsAsUnknown = true)
+        if (endsSegment) rows[previous.id]?.let { rows[previous.id] = it.copy(endsExecutionSegment = true) }
         return upsertContent(
-            id = previousId,
-            content = previousContent,
+            id = previous.id,
+            content = previous.content,
             source = source,
             streaming = false,
-            messageTimestamp = previousTime,
-            explicitOrder = previousOrder,
+            messageTimestamp = previous.timestamp,
+            explicitOrder = previous.order,
         )
     }
 
@@ -501,8 +486,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     }
 
     private fun finishHistoricalContent(openTurn: String?, active: String?, source: Source): List<VerifiedConversationEvent> {
-        val keepAcp = active != null && acpMessageId?.startsWith("history-acp:") == true &&
-            (matchesTurnIdentity(rows[acpMessageId]?.generationId, active) || matchesTurnIdentity(historicalTurnId, active))
+        val keepAcp = active != null && historicalAcpMessage != null &&
+            (matchesTurnIdentity(rows[historicalAcpMessage?.id]?.generationId, active) || matchesTurnIdentity(historicalTurnId, active))
         val flushed = if (keepAcp) emptyList() else flushTrailingHistoricalAcpTurn(source)
         val settled = if (openTurn != null && !matchesTurnIdentity(openTurn, active)) settleHistoricalRunningTools(openTurn, source, active) else emptyList()
         historicalTurnId = null
@@ -514,17 +499,21 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     private fun rememberHistoricalTurnEnd(end: NumberedTurnEnd, explicitNumber: Long?) =
         historicalNumberedTurnEnds.record(end, historicalTurnAliases[explicitNumber?.toString()], generationId)
 
-    private fun ensureAcpAssistantMessage(source: Source): String {
-        if (!source.historical && acpMessageId?.startsWith("history-acp:") == true) {
-            flushTrailingHistoricalAcpTurn(Source(historical = true, time = acpMessageTimestamp))
+    private fun ensureAcpAssistantMessage(source: Source): AcpAssistantMessage {
+        if (!source.historical) {
+            flushBeforeLiveAcpUpdate()
+            ensureAcpLiveGeneration()
         }
-        if (acpMessageId == null) {
-            if (!source.historical) ensureAcpLiveGeneration()
-            acpMessageId = nextAcpId(if (source.historical) "history-acp" else "remote-acp-stream")
-            acpMessageTimestamp = source.time
-            acpMessageOrder = allocateOrder(null, historical = source.historical)
-        }
-        return requireNotNull(acpMessageId)
+        currentAcpMessage(source)?.let { return it }
+        val id = nextAcpId(if (source.historical) "history-acp" else "remote-acp-stream")
+        val message = AcpAssistantMessage(id, source.time, allocateOrder(null, historical = source.historical))
+        if (source.historical) historicalAcpMessage = message else liveAcpMessage = message
+        return message
+    }
+
+    private fun flushBeforeLiveAcpUpdate(): List<VerifiedConversationEvent> {
+        val previous = historicalAcpMessage ?: return emptyList()
+        return flushTrailingHistoricalAcpTurn(Source(historical = true, time = previous.timestamp))
     }
 
     private fun ensureAcpLiveGeneration(): String {
@@ -538,7 +527,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val turn = ensureAcpLiveGeneration()
         if (turn != previous) {
             submittedGenerationId = null
-            resetAcpTurnContent()
+            liveAcpMessage = null
         }
         generationState = GenerationState.RUNNING
         return turn
@@ -549,7 +538,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         submittedGenerationId = localRequestId
         generationId = localRequestId
         generationState = GenerationState.QUEUED
-        resetAcpTurnContent()
+        liveAcpMessage = null
     }
     fun confirmGeneration(id: String) {
         val previous = generationId
@@ -822,7 +811,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val update = params.at("update") ?: params
         val kind = acpTimelineUpdateKind(update, method)
         if (RemoteBodyVisibility.isHidden(value)) return when (kind) {
-            "user_message_chunk" -> beforeAcpUserChunk(update.acpUserMessageId(), source, hasUserBlock = false)
+            "user_message_chunk" -> beforeAcpUserChunk(update.acpUserMessageId(), source)
             else -> emptyList()
         }
         val explicit = explicitNativeFrameTurn(params, update)
@@ -1676,30 +1665,28 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     }
 
     private fun projectAcpAssistantDelta(kind: String, text: String, source: Source): List<VerifiedConversationEvent> {
-        val id = ensureAcpAssistantMessage(source)
-        acpContent.append(kind, text)
-        return upsertAcpAssistantContent(id, source)
+        val message = ensureAcpAssistantMessage(source)
+        message.content.append(kind, text)
+        return upsertAcpAssistantContent(message, source)
     }
 
-    private fun upsertAcpAssistantContent(id: String, source: Source): List<VerifiedConversationEvent> {
-        acpTurnHadContent = true
+    private fun upsertAcpAssistantContent(message: AcpAssistantMessage, source: Source): List<VerifiedConversationEvent> {
         if (!source.historical) generationState = GenerationState.RUNNING
         return upsertContent(
-            id = id,
-            content = acpContent,
+            id = message.id,
+            content = message.content,
             source = source,
             streaming = !source.historical,
-            messageTimestamp = acpMessageTimestamp,
-            explicitOrder = acpMessageOrder,
+            messageTimestamp = message.timestamp,
+            explicitOrder = message.order,
             explicitGeneration = toolTurn,
         )
     }
 
     private fun projectAcpUserChunk(params: JsonValue, update: JsonValue, source: Source): List<VerifiedConversationEvent> {
         val messageId = update.acpUserMessageId()
-        val chunk = visibleAcpUserBlock(params, update)
-        val finalized = beforeAcpUserChunk(messageId, source, hasUserBlock = chunk != null)
-        if (chunk == null) return finalized
+        val finalized = beforeAcpUserChunk(messageId, source)
+        val chunk = visibleAcpUserBlock(params, update) ?: return finalized
         // 缺少明确的消息 ID 时不能猜测分片的消息边界。
         val id = messageId?.let { "remote-acp-user:message:$it" } ?: nextAcpId("remote-acp-user")
         // 迟到的同 ID 用户分片不能重开上一轮。
@@ -1720,16 +1707,15 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         newUser: Boolean, events: List<VerifiedConversationEvent>, turn: String?, source: Source,
     ): List<VerifiedConversationEvent> {
         if (!newUser || source.quickControlReplay || events.none { it is VerifiedConversationEvent.TimelineUpsert }) return emptyList()
-        val currentRow = rows[acpMessageId] ?: return emptyList()
+        val currentRow = rows[liveAcpMessage?.id] ?: return emptyList()
         if (turn != null && !matchesTurnIdentity(currentRow.generationId, turn)) return emptyList()
         return freezeAcpExecutionSegment(source.time)
     }
 
-    private fun beforeAcpUserChunk(messageId: String?, source: Source, hasUserBlock: Boolean): List<VerifiedConversationEvent> {
+    private fun beforeAcpUserChunk(messageId: String?, source: Source): List<VerifiedConversationEvent> {
         if (!source.historical || (messageId != null && !acpHistoricalUserIds.add(messageId))) return emptyList()
         // 合法用户块在正文净化后也可能为空，始终将分界保存在前一段。
-        return acpMessageId?.takeIf { acpTurnHadContent && (hasUserBlock || it.startsWith("history-acp:")) }
-            ?.let { finishAcpContent(it, source, endsSegment = true) }.orEmpty()
+        return flushTrailingHistoricalAcpTurn(source, endsSegment = true)
     }
 
     private fun upsertAcpUserContent(id: String, content: List<JsonValue>, source: Source): List<VerifiedConversationEvent> =
@@ -1776,29 +1762,29 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         )
         knownTools[id] = step
         val ownerId = toolOwnerMessageId[id]
-        if (ownerId != null && ownerId != acpMessageId) return listOfNotNull(applyToolUpdateToOwnerRow(step, source))
-        return upsertAcpTool(step, ownerId ?: ensureAcpAssistantMessage(source), source)
+        if (ownerId != null && ownerId != currentAcpMessage(source)?.id) return listOfNotNull(applyToolUpdateToOwnerRow(step, source))
+        return upsertAcpTool(step, ensureAcpAssistantMessage(source), source)
     }
 
     private fun projectAcpToolCall(id: String, update: JsonValue, completed: Boolean, source: Source): List<VerifiedConversationEvent> {
-        val messageId = ensureAcpAssistantMessage(source)
+        val message = ensureAcpAssistantMessage(source)
         val step = parseToolBlockStep(
             block = update,
             fallbackId = id,
             completed = completed,
             source = source,
-            sourceMessageId = messageId,
+            sourceMessageId = message.id,
             orderSeq = knownTools[id]?.orderSequence ?: allocateOrder(null, historical = source.historical),
         )
-        return upsertAcpTool(applyBufferedResultToCall(step), messageId, source)
+        return upsertAcpTool(applyBufferedResultToCall(step), message, source)
     }
 
-    private fun upsertAcpTool(step: NativeExecutionStep, messageId: String, source: Source): List<VerifiedConversationEvent> {
-        val merged = acpContent.upsertTool(step)
+    private fun upsertAcpTool(step: NativeExecutionStep, message: AcpAssistantMessage, source: Source): List<VerifiedConversationEvent> {
+        val merged = message.content.upsertTool(step)
         knownTools[merged.stepId] = merged
-        toolOwnerMessageId[merged.stepId] = messageId
+        toolOwnerMessageId[merged.stepId] = message.id
         toolTurn?.let { toolGenerationByCallId.putIfAbsent(merged.stepId, it) }
-        return upsertAcpAssistantContent(messageId, source)
+        return upsertAcpAssistantContent(message, source)
     }
 
     private fun projectAcpTitle(title: String, source: Source): List<VerifiedConversationEvent> =
@@ -1812,8 +1798,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val state = acpTimelineTerminalState(update)
         val failure = if (state == GenerationState.FAILED) remoteConversationFailure(update) else null
         if (source.historical) {
-            val ended = explicitId ?: acpMessageId ?: historicalTurnId
-            val finalized = finalizeStreaming("turn-end:${++liveSequence}", source)
+            val ended = explicitId ?: historicalAcpMessage?.id ?: historicalTurnId
+            val finalized = flushTrailingHistoricalAcpTurn(source)
             return recovered + finalized + ended?.let { recordTerminal(it, state, source, failure) }.orEmpty()
         }
         return recovered + finishLiveAcpTurn(explicitId, update, state, failure, source)
@@ -1828,7 +1814,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     ): List<VerifiedConversationEvent> {
         val previousGeneration = generationId
         bindLiveAcpTurnRequest(explicitId, update, previousGeneration)
-        val id = explicitId ?: generationId ?: acpMessageId ?: nextAcpId("acp-turn")
+        val id = explicitId ?: generationId ?: liveAcpMessage?.id ?: nextAcpId("acp-turn")
         if (generationId == null) generationId = id
         val diagnostic = recordTerminal(id, state, source, failure)
         if (resolveGeneration(id) != generationId) return diagnostic
@@ -2038,12 +2024,9 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     }
 
     private fun recoverAcpCatchUp(frames: List<JsonValue>, source: Source): List<VerifiedConversationEvent> {
-        val flushedHistory = if (!source.historical && acpMessageId?.startsWith("history-acp:") == true) {
-            flushTrailingHistoricalAcpTurn(Source(historical = true, time = acpMessageTimestamp))
-        } else emptyList()
+        val flushedHistory = if (source.historical) emptyList() else flushBeforeLiveAcpUpdate()
         val users = collectAcpUserChunks(frames)
-        val recoverOtherContent = !acpTurnHadContent && !hasLiveAcpExecutionSegment()
-        if (recoverOtherContent && frames.isNotEmpty()) resetAcpTurnContent()
+        val recoverOtherContent = currentAcpMessage(source) == null && !hasLiveAcpExecutionSegment()
         // 补帧沿用原事件投影，只把展示来源标为快照。
         val catchUpSource = source.copy(catchUpReplay = true)
         return flushedHistory + frames.flatMap { replayAcpCatchUpFrame(it, users, recoverOtherContent, catchUpSource) }
@@ -2085,7 +2068,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         source: Source,
         previousGeneration: String? = generationId,
     ): List<VerifiedConversationEvent> {
-        resetAcpTurnContent()
+        liveAcpMessage = null
         return rows.values.filter {
             it.state == "STREAMING" &&
                 (it.generationId?.let(::resolveGeneration) == generationId || it.generationId == previousGeneration)
@@ -2663,7 +2646,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val ownerId = toolOwnerMessageId[step.stepId] ?: return null
         // 同步回写活跃流式缓冲，防止后续增量分片覆盖已完成/失败的工具结果。
         liveContent[ownerId]?.upsertTool(step)
-        if (ownerId == acpMessageId) acpContent.upsertTool(step)
+        historicalAcpMessage?.takeIf { it.id == ownerId }?.content?.upsertTool(step)
         val ownerRow = rows[ownerId] ?: return null
         var changed = false
         val updatedTimelineSteps = ownerRow.timelineSteps.map { item ->
