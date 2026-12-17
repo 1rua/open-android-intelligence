@@ -207,6 +207,9 @@ internal class RemoteHostControl(
             return RemoteHostFailure(stage, classify(failure))
         } catch (failure: IllegalArgumentException) {
             return RemoteHostFailure(stage, classify(failure))
+        } catch (failure: SecurityException) {
+            // 系统取票或建连受限时沿用原退避。远端明确拒绝仍走授权终态。
+            return RemoteHostFailure(stage, classify(failure))
         } finally {
             release(service)
         }
