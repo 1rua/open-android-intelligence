@@ -199,7 +199,7 @@ private class ReplayPositions(private val body: List<TimelineMessage>) {
 
 private fun TimelineMessage.attachments() = parts.filterIsInstance<MessagePart.Attachment>()
 
-private fun TimelineMessage.mergeResults(results: Map<String, NativeExecutionStep>): TimelineMessage {
+internal fun TimelineMessage.mergeResults(results: Map<String, NativeExecutionStep>): TimelineMessage {
     val updated = executionSteps.map { it.applyNewerSnapshot(results[it.stepId]) }
     val byId = updated.associateBy { it.stepId }
     val steps = timelineSteps.map { step ->

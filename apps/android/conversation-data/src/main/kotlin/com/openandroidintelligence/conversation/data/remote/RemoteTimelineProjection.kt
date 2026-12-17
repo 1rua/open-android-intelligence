@@ -2296,7 +2296,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             )
             val merged = knownTools[parsed.stepId]?.let { mergeExecutionStep(it, parsed) } ?: parsed
             val oldOwner = toolOwnerMessageId[merged.stepId]
-            if (keepDecisionToolOwner(merged, source)?.let(ownerUpdates::add) == true) return
+            if (keepDecisionToolOwner(merged, source, blocks, extraToolCalls)?.let(ownerUpdates::add) == true) return
             knownTools[merged.stepId] = merged
             toolOwnerMessageId[merged.stepId] = rowId
             if (rowGeneration != null) toolGenerationByCallId[merged.stepId] = rowGeneration
@@ -2848,20 +2848,23 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         if (source.historical) canonicalHistoricalTurnId(historicalTurnId) else generationId
 
     private fun keepDecisionToolOwner(
-        step: NativeExecutionStep, source: Source,
+        step: NativeExecutionStep, source: Source, blocks: List<JsonValue>, extra: List<JsonValue>,
     ): VerifiedConversationEvent.TimelineUpsert? {
         val owner = toolOwnerMessageId[step.stepId] ?: return null
-        if (owner !in decisionToolRows && !hasLaterHarnessStandaloneTool(owner, source)) return null
+        if (owner !in decisionToolRows && !hasLaterHarnessTool(owner, source, step.stepId, blocks, extra)) return null
         val kept = step.copy(sourceMessageId = owner)
         knownTools[step.stepId] = kept
         return applyToolUpdateToOwnerRow(kept, source)
     }
 
-    private fun hasLaterHarnessStandaloneTool(owner: String, source: Source): Boolean {
+    private fun hasLaterHarnessTool(
+        owner: String, source: Source, stepId: String, blocks: List<JsonValue>, extra: List<JsonValue>,
+    ): Boolean {
         val sequence = source.historySequence ?: return false
         if (backend != "harness" || !source.historical) return false
         val first = rows[owner]?.takeIf { owner.startsWith("history-tool:") } ?: return false
-        return rows.values.hasIndependentToolBetween(first, sequence, ::matchesTurnIdentity)
+        return hasLaterEmbeddedCall(stepId, blocks, extra) ||
+            rows.values.hasIndependentToolBetween(first, sequence, ::matchesTurnIdentity)
     }
 
     private fun publishStandaloneToolRow(
@@ -2881,9 +2884,3 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         return VerifiedConversationEvent.TimelineUpsert(source.id(eventId), source.time, revision, row)
     }
 }
-
-private val DURABLE_TOOL_CALL_TYPES = setOf("tool/call", "tool_start", "tool_call")
-
-private val ASSISTANT_BODY_DELTA_TYPES = setOf("text-delta", "reasoning-delta", "thinking-delta", "thought-delta")
-
-private val HARNESS_TODO_TOOLS = setOf("todo_write", "todowrite")

@@ -385,3 +385,9 @@ internal fun codexFileChangeSummary(changes: JsonValue.JArray): String? = change
     val kind = change.nonBlankText("kind") ?: change.at("kind")?.nonBlankText("type")
     listOfNotNull(kind, path).joinToString(" ")
 }.joinToString("\n").takeIf { it.isNotEmpty() }
+
+internal val DURABLE_TOOL_CALL_TYPES = setOf("tool/call", "tool_start", "tool_call")
+
+internal val ASSISTANT_BODY_DELTA_TYPES = setOf("text-delta", "reasoning-delta", "thinking-delta", "thought-delta")
+
+internal val HARNESS_TODO_TOOLS = setOf("todo_write", "todowrite")

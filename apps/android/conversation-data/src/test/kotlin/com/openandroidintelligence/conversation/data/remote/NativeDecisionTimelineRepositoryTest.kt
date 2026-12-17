@@ -209,6 +209,27 @@ class NativeDecisionTimelineRepositoryTest {
         }
     }
 
+    @Test fun `独立旧调用在聚合消息中遇到后续内嵌工具时不撤回旧锚点`() = runTest {
+        withRepository("harness") { repository, host, _ ->
+            host.history = listOf(
+                durableFrame(1, "turn/start", "turn" to 1),
+                durableFrame(2, "tool/call", "turn" to 1, "callId" to "before", "name" to "read"),
+                durableFrame(3, "assistant/message", "turn" to 1, "message" to obj(
+                    "id" to "joined", "role" to "assistant", "content" to listOf(
+                        obj("type" to "tool_use", "id" to "before", "name" to "read"),
+                        obj("type" to "tool_use", "id" to "after", "name" to "read"),
+                        obj("type" to "text", "text" to "Done."),
+                    ),
+                )),
+                durableFrame(4, "turn/end", "turn" to 1),
+            )
+            val page = repository.timeline(localThread, PageRequest())
+            assertEquals(listOf("history-tool:before", "joined"), page.messages.map { it.id })
+            assertEquals(listOf("before", "after"), page.messages.map { it.executionSteps.single().stepId })
+            assertTrue("history-tool:before" !in page.projectionRetractions)
+        }
+    }
+
     private fun assertAttemptDecisionRows(rows: List<TimelineMessage>, original: TimelineMessage) {
         val before = rows.single { row -> row.executionSteps.any { it.stepId == "before" } }
         val after = rows.single { row -> row.executionSteps.any { it.stepId == "after" } }

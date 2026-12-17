@@ -133,13 +133,21 @@ internal fun standaloneToolRowToReplace(newOwner: String, oldOwner: String?): St
     oldOwner?.takeIf { !newOwner.startsWith("history-tool:") && it.startsWith("history-tool:") }
 
 internal fun Collection<TimelineMessage>.hasIndependentToolBetween(
-first: TimelineMessage, archiveSequence: Long, sameTurn: (String?, String?) -> Boolean,
+    first: TimelineMessage, archiveSequence: Long, sameTurn: (String?, String?) -> Boolean,
 ): Boolean {
-val firstSequence = first.historySequence ?: return false
-// 汇总消息晚于多个独立调用时，首个调用仍属于它原来的归档位置。
-return any { candidate ->
-    val sequence = candidate.historySequence ?: return@any false
-    sequence > firstSequence && sequence < archiveSequence && candidate.id.startsWith("history-tool:") &&
-        sameTurn(candidate.generationId, first.generationId)
+    val firstSequence = first.historySequence ?: return false
+    // 汇总消息晚于多个独立调用时，首个调用仍属于它原来的归档位置。
+    return any { candidate ->
+        val sequence = candidate.historySequence ?: return@any false
+        sequence > firstSequence && sequence < archiveSequence && candidate.id.startsWith("history-tool:") &&
+            sameTurn(candidate.generationId, first.generationId)
+    }
 }
+
+/** 归档可能只为首个调用发布独立行，后续调用全部内嵌在同一条消息。 */
+internal fun hasLaterEmbeddedCall(stepId: String, blocks: List<JsonValue>, extra: List<JsonValue>): Boolean {
+    val calls = blocks.asSequence().filter { it.text("type") in TOOL_USE_BLOCK_TYPES } + extra.asSequence()
+    val visible = calls.filterNot(::isHiddenProtocolToolPayload)
+        .mapNotNull { extractToolCallId(it, allowRecordIdFallback = true) }
+    return visible.dropWhile { it != stepId }.any { it != stepId }
 }

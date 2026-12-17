@@ -152,7 +152,7 @@ private fun localPlaceholderId(rows: Map<String, TimelineMessage>, atom: LocalSe
 fun mergeLocalSendAtoms(remote: List<TimelineMessage>, atoms: List<LocalSendAtom>): List<TimelineMessage> {
     val rows = remote.claimUserEchoes(atoms).associateByTo(linkedMapOf()) { it.id }
     atoms.forEach { rows.mergeSendAtom(it) }
-    return rows.values.filterNot { it.isDeleted }.reconcileArchivedTurns(atoms).inTimelineOrder()
+    return rows.values.filterNot { it.isDeleted }.reconcileArchivedTurns(atoms).inTimelineOrder().restoreExecutionBoundaries()
 }
 
 private fun MutableMap<String, TimelineMessage>.mergeSendAtom(atom: LocalSendAtom) {

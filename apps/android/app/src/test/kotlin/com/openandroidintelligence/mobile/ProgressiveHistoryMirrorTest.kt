@@ -34,6 +34,41 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 class ProgressiveHistoryMirrorTest {
+    @Test fun `重开后整条汇总归档不能重复决策前播报或把工具移到决策后`() = runBlocking {
+        val before = NativeExecutionStep("first", "started", "read", "file")
+        val after = NativeExecutionStep("second", "next", "read", "next")
+        val notice = row("before", 2).copy(
+            generationId = "turn", orderSequence = 2, replyPhase = ReplyPhase.PROGRESS, endsExecutionSegment = true,
+            parts = listOf(MessagePart.Text("Checking.")), executionSteps = listOf(before), localPlaceholder = true,
+            timelineSteps = listOf(ExecutionTimelineStep.ToolCallStep(before, 9)),
+        )
+        val answer = row("answer", 3).copy(
+            generationId = "turn", orderSequence = 3, parts = listOf(MessagePart.Text("Done.")), executionSteps = listOf(after),
+            timelineSteps = listOf(ExecutionTimelineStep.ToolCallStep(after)),
+        )
+        withMirror("decision") { mirror ->
+            mirror.commitNativeEvents(listOf(notice, answer).mapIndexed { i, message ->
+                VerifiedConversationEvent.TimelineUpsert(message.id, message.timestamp, i.toLong() + 1, message)
+            })
+        }
+        val archive = answer.copy(contentRevision = 30, historySequence = 6, parts = listOf(MessagePart.Text("Checking.Done.")),
+            executionSteps = listOf(before, after), timelineSteps = listOf(
+                ExecutionTimelineStep.ToolCallStep(before, 9), ExecutionTimelineStep.ToolCallStep(after, 9, 1),
+            ))
+        val host = HistoryHost(recent = { TimelinePage(listOf(archive), null, 30) })
+        repeat(2) { pass ->
+            withMirror("decision") { mirror ->
+                val repository = if (pass == 0) MirroredConversationRepository(host, mirror) else OfflineMirrorRepository(mirror)
+                val rows = repository.readRecentHistory(SESSION).messages
+                assertEquals(listOf(notice.id, answer.id), rows.map { it.id })
+                assertEquals(listOf(notice.parts, answer.parts), rows.map { it.parts })
+                assertEquals(listOf(true, false), rows.map { it.endsExecutionSegment })
+                assertEquals(listOf("first", "second"), rows.map { it.executionSteps.single().stepId })
+                assertEquals(0, rows.last().timelineSteps.single().bodyOffset)
+            }
+        }
+    }
+
     @Test fun recentAndOlderPagesSurviveReopenWithoutReadingTheGenericTimeline() = runBlocking {
         val host = HistoryHost()
         withMirror("reopen") { mirror ->
