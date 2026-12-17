@@ -304,6 +304,30 @@ class RemoteStreamDiagnosticsTest {
         }
     }
 
+    @Test fun 分片关闭超时只记录固定原因并继续投递成功读取的正文() = runTest {
+        val host = RemoteStreamTestHost(holdClose = true)
+        val rpc = RemoteRpcSession(identity, emptySet(), host, backgroundScope)
+        val value = obj("method" to "fixture-private-payload")
+        withConnectionLogs { logs ->
+            try {
+                val received = backgroundScope.async { CodexSessionCarrier(rpc).follow("fixture-thread").first { it == value } }
+                runCurrent()
+                host.offerTransfer(value)
+                runCurrent()
+                host.completeTransfer(value)
+                advanceTimeBy(5_001)
+                runCurrent()
+                assertEquals(value, received.await())
+                val event = logs.events("STREAM_CLEANUP").single()
+                assertEquals("TRANSFER_CLOSE", event.text("reason"))
+                assertFalse(event.toString().contains("fixture-private"))
+                assertEquals(1, CodexSessionCarrier(rpc).workspaces().size)
+            } finally {
+                rpc.close()
+            }
+        }
+    }
+
     private suspend fun withConnectionLogs(block: suspend (ConnectionLogs) -> Unit) {
         val logs = ConnectionLogs()
         val previous = GatewayLog.sink

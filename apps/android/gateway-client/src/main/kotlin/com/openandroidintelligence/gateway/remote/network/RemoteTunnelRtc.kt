@@ -1,5 +1,7 @@
 package com.openandroidintelligence.gateway.remote.network
 
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog.RtcWarning
+import com.openandroidintelligence.gateway.remote.transport.runRtcCloseStep
 import com.openandroidintelligence.gateway.remote.auth.safeRoleErrorCode
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteTransportType
@@ -231,14 +233,15 @@ internal fun logRtcFailure(event: String, failure: Throwable) {
 
 internal fun CoroutineScope.cleanupRtcAsync(closingPeer: RemoteRtcPeerSession?, cancellingInit: Job?) {
     if (closingPeer == null && cancellingInit == null) return
-    val dispatched = isActive && runCatching {
-        launch(NonCancellable) {
-            cancellingInit?.cancel()
-            runCatching { closingPeer?.close() }
-        }
-    }.isSuccess
-    if (!dispatched) {
+    fun closePeer() {
         cancellingInit?.cancel()
-        runCatching { closingPeer?.close() }
+        if (closingPeer != null) runRtcCloseStep(RtcWarning.RTC_PORT_CLOSE_FAILED, action = closingPeer::close)
+    }
+    if (!isActive) return closePeer()
+    try {
+        launch(NonCancellable) { closePeer() }
+    } catch (failure: java.util.concurrent.RejectedExecutionException) {
+        logRtcFailure("RTC_CLEANUP_DISPATCH_FAILED", failure)
+        closePeer()
     }
 }

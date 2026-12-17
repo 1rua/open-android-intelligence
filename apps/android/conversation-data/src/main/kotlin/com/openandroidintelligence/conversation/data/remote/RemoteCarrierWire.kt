@@ -5,6 +5,7 @@ import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.diagnostics.ConnectionDelivery.Stage as WaitStage
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
@@ -68,8 +69,8 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
             return response.unwrapJsonRpc()
         } finally {
             bytes.fill(0)
-            if (dispatched) withContext(NonCancellable) {
-                runCatching { rpc.invoke("$prefix.transfer.close", obj("transferId" to id), timeoutMs = 5_000) }
+            if (dispatched) closeAfterUse("TRANSFER_CLOSE") {
+                rpc.invoke("$prefix.transfer.close", obj("transferId" to id), timeoutMs = 5_000)
             }
         }
     }
@@ -136,9 +137,9 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
             delivery.cancel()
             queued.cancel()
             diagnostics.close()
-            withContext(NonCancellable) { runCatching {
+            closeAfterUse("STREAM_CLOSE") {
                 rpc.invoke("$prefix.stream.close", obj("streamId" to streamId), timeoutMs = 5_000)
-            } }
+            }
         }
     }
 
@@ -189,12 +190,21 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
         try {
             diagnostics.readTransfer { readTransfer(descriptor) }
         } finally {
-            withContext(NonCancellable) { runCatching {
+            closeAfterUse("TRANSFER_CLOSE") {
                 diagnostics.observeWait(WaitStage.TRANSFER_CLOSE) {
                     rpc.invoke("$prefix.transfer.close", obj("transferId" to descriptor.requiredText("transferId")), timeoutMs = 5_000)
                 }
-            } }
+            }
         }
+
+    /** 关闭失败单独留痕，不能把已读完的分片或已完成的提交改判为未送达。 */
+    private suspend fun closeAfterUse(reason: String, release: suspend () -> Unit) = withContext(NonCancellable) {
+        try {
+            release()
+        } catch (failure: RemoteRpcException) {
+            GatewayLog.connectionEvent("STREAM_CLEANUP", rpc.scope.generation, reason, result = "FAILED")
+        }
+    }
 
     private suspend fun ProducerScope<JsonValue>.forwardStreamEnd(data: JsonValue) {
         val reason = data.requiredText("reason")

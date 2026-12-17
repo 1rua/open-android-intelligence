@@ -118,7 +118,12 @@ internal fun CoroutineScope.retireClientControl(
     try {
         withContext(NonCancellable) {
             supervisor?.cancelAndJoin()
-            runCatching { signal?.closeAndAwaitCleanup() }.onFailure { Log.w("RemoteAccountRuntime", reason.cleanupCode) }
+            try {
+                signal?.closeAndAwaitCleanup()
+            } catch (failure: RemoteRpcException) {
+                if (failure.code != "CONNECTION_CLEANUP_FAILED") throw failure
+                Log.w("RemoteAccountRuntime", reason.cleanupCode)
+            }
         }
     } finally {
         finished(coroutineContext.job, isActive)

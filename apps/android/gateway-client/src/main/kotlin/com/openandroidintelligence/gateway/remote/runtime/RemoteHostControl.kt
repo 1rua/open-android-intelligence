@@ -126,7 +126,7 @@ internal class RemoteHostControl(
         job.cancel()
         retryNow.close()
         supervisor.cancel()
-        runCatching { closing?.close() }
+        releaseSignal(closing)
     }
 
     /** 先前待命任务处理完已收到的授权终态，才允许同一账号重新创建 Host。 */
@@ -137,7 +137,14 @@ internal class RemoteHostControl(
 
     private fun recordCancelledTerminal(service: RemoteSignalService?, refreshed: Boolean) {
         if (service == null) return
-        runCatching { service.close() }.onFailure { Log.w(TAG, "CONNECTION_CLEANUP_FAILED") }
+        try {
+            releaseSignal(service)
+        } finally {
+            persistCancelledTerminal(service, refreshed)
+        }
+    }
+
+    private fun persistCancelledTerminal(service: RemoteSignalService, refreshed: Boolean) {
         val code = service.closeCode ?: return
         if (code !in authorizationStops || code in clientReauthorizationCodes && !refreshed) return
         onTerminal(RemoteHostFailure(RemoteHostFailureStage.CONTROL, code), true)
@@ -227,7 +234,16 @@ internal class RemoteHostControl(
         synchronized(lock) { if (socket === service) socket = null }
         withContext(NonCancellable) {
             // 旧 WS/Relay/Noise 清理失败只记录固定分类，不能杀死 Host 保持循环。
-            runCatching { service?.close() }.onFailure { Log.w(TAG, "CONNECTION_CLEANUP_FAILED") }
+            releaseSignal(service)
+        }
+    }
+
+    private fun releaseSignal(service: RemoteSignalService?) {
+        try {
+            service?.close()
+        } catch (failure: RemoteRpcException) {
+            if (failure.code != "CONNECTION_CLEANUP_FAILED") throw failure
+            Log.w(TAG, "CONNECTION_CLEANUP_FAILED")
         }
     }
 
