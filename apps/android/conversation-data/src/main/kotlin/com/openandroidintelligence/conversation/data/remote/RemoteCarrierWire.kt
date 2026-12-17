@@ -201,7 +201,9 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
     private suspend fun closeAfterUse(reason: String, release: suspend () -> Unit) = withContext(NonCancellable) {
         try {
             release()
-        } catch (failure: RemoteRpcException) {
+        } catch (failure: IllegalStateException) {
+            if (failure is CancellationException) throw failure
+            // 关闭帧也可能因本机撤权被拒绝，保留原提交的取消或回执。
             GatewayLog.connectionEvent("STREAM_CLEANUP", rpc.scope.generation, reason, result = "FAILED")
         }
     }

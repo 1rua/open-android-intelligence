@@ -66,12 +66,34 @@ class RemotePushHarnessDeliveryTest {
             assertEquals(1, attempt.await().pending)
             assertEquals(previous, wire.steps)
             assertTrue(wire.messages.isEmpty())
-            assertEquals(0, runtime.snapshot().unknownDeliveries)
+            assertEquals("等待发送 $pause 时撤权", 0, runtime.snapshot().unknownDeliveries)
             granted = true
             val retry = Wire(mapOf("accepted" to true))
             assertEquals(1, runtime.deliver(retry.transport(backgroundScope)).delivered)
             assertEquals(1, retry.messages.size)
         }
+    }
+
+    @Test fun 长通知已确认后等待关闭传输时撤权保留回执且不得重发() = runTest {
+        var granted = true
+        val runtime = enqueue(PushSystemAccess { granted }, "文".repeat(700_000))
+        val wire = Wire(mapOf("accepted" to true), pauseAt = "close")
+        val attempt = async { runtime.deliver(wire.transport(backgroundScope)) }
+        wire.waiting.await()
+        assertEquals("commit", wire.steps.last())
+        assertEquals(1, wire.messages.size)
+        granted = false
+        wire.resume.complete(Unit)
+
+        val result = attempt.await()
+        assertEquals("commit", wire.steps.last())
+        assertEquals(1, result.delivered)
+        assertEquals(0, result.pending)
+        assertEquals(0, runtime.snapshot().unknownDeliveries)
+        granted = true
+        val retry = Wire(mapOf("accepted" to true))
+        assertEquals(0, runtime.deliver(retry.transport(backgroundScope)).attempted)
+        assertTrue(retry.steps.isEmpty())
     }
 
     @Test fun 最后一片确认后在提交前取消只清理传输且原队列可重试() = runTest {
