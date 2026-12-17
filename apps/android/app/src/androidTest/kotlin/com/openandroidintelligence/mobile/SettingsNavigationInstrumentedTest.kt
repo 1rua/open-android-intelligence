@@ -24,7 +24,7 @@ class SettingsNavigationInstrumentedTest {
         compose.setContent {
             MaterialTheme { SettingsScreen(environment = app.platformSettingsEnvironment(), onBack = {}) }
         }
-        val categories = listOf("外观与交互", "连接与账号", "通知与提醒", "设备能力与授权", "安全与隐私", "高级设置与关于")
+        val categories = listOf("外观与交互", "连接与账号", "通知与提醒", "设备能力（测试中）", "安全与隐私", "高级设置与关于")
         categories.forEach { name ->
             compose.onNodeWithText(name).performScrollTo().performClick()
             compose.onNodeWithText(name).assertIsDisplayed()

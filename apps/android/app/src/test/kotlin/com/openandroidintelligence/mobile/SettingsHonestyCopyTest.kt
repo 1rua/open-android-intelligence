@@ -81,7 +81,7 @@ class SettingsHonestyCopyTest {
 
         // 短信读取不提供独立开关：它只存在于授权管理子页，且必须把用户送到真正的
         // 插件安装/授权链路，而不是给一个点了也不生效的授权位。
-        compose.onNodeWithText("设备能力与授权").performScrollTo().performClick()
+        compose.onNodeWithText("设备能力（测试中）").performScrollTo().performClick()
         compose.onNodeWithText("插件管理").performScrollTo().performClick()
         compose.onNodeWithText("未安装任何插件").assertExists()
     }
@@ -97,7 +97,7 @@ class SettingsHonestyCopyTest {
             }
         }
 
-        compose.onNodeWithText("设备能力与授权").performScrollTo().performClick()
+        compose.onNodeWithText("设备能力（测试中）").performScrollTo().performClick()
         compose.onNodeWithText("插件管理").performScrollTo().performClick()
         assertTrue(environment.pairingGrants.state.value!!.granted.isEmpty())
     }
@@ -118,7 +118,7 @@ class SettingsHonestyCopyTest {
             }
         }
 
-        compose.onNodeWithText("设备能力与授权").performScrollTo().performClick()
+        compose.onNodeWithText("设备能力（测试中）").performScrollTo().performClick()
 
         listOf("屏幕", "短信", "通知", "通话", "插件管理").forEach { label ->
             compose.onNodeWithText(label).performScrollTo().assertExists()
@@ -139,7 +139,7 @@ class SettingsHonestyCopyTest {
             }
         }
 
-        compose.onNodeWithText("设备能力与授权").performScrollTo().performClick()
+        compose.onNodeWithText("设备能力（测试中）").performScrollTo().performClick()
 
         compose.onNodeWithText("org.openandroidintelligence", substring = true).assertDoesNotExist()
         compose.onNodeWithText("kernel.screen", substring = true).assertDoesNotExist()
@@ -181,7 +181,7 @@ class SettingsHonestyCopyTest {
             }
         }
 
-        compose.onNodeWithText("设备能力与授权").performScrollTo().performClick()
+        compose.onNodeWithText("设备能力（测试中）").performScrollTo().performClick()
         compose.onNodeWithText("插件管理").performScrollTo().performClick()
         compose.onNodeWithText("未安装任何插件").assertExists()
 
@@ -189,7 +189,7 @@ class SettingsHonestyCopyTest {
         compose.onNodeWithText("插件管理").performScrollTo().assertIsDisplayed()
         assertEquals("从插件页返回不得关闭设置", 0, closeCalls)
         compose.runOnIdle { dispatcher.onBackPressed() }
-        compose.onNodeWithText("设备能力与授权").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("设备能力（测试中）").performScrollTo().assertIsDisplayed()
         assertEquals("从授权页返回不得关闭设置", 0, closeCalls)
         compose.runOnIdle { dispatcher.onBackPressed() }
         assertEquals("设置根页返回才退出面板", 1, closeCalls)
@@ -233,7 +233,7 @@ class SettingsHonestyCopyTest {
 
         compose.onNodeWithText("打开设置").performClick()
         compose.runOnIdle { assertEquals("设置抽屉应已打开", DrawerValue.Open, drawerState.currentValue) }
-        compose.onNodeWithText("设备能力与授权").performScrollTo().performClick()
+        compose.onNodeWithText("设备能力（测试中）").performScrollTo().performClick()
         compose.onNodeWithText("插件管理").performScrollTo().performClick()
         compose.onNodeWithText("未安装任何插件").assertExists()
 
@@ -246,7 +246,7 @@ class SettingsHonestyCopyTest {
         }
 
         compose.runOnIdle { dispatcher.onBackPressed() }
-        compose.onNodeWithText("设备能力与授权").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("设备能力（测试中）").performScrollTo().assertIsDisplayed()
         compose.runOnIdle {
             assertEquals("从授权页返回不得关闭设置", 0, closeCalls)
             assertEquals("从授权页返回时抽屉必须保持打开", DrawerValue.Open, drawerState.currentValue)
@@ -320,7 +320,7 @@ class SettingsHonestyCopyTest {
             }
         }
         // 主动推送不再是独立页面：主页面没有这个入口，配置在各自的能力详情里。
-        compose.onNodeWithText("设备能力与授权").performScrollTo().performClick()
+        compose.onNodeWithText("设备能力（测试中）").performScrollTo().performClick()
         compose.onNodeWithText("短信与通知主动推送").assertDoesNotExist()
         val notificationEntry = compose.onNodeWithTag("capability-entry:notification")
         notificationEntry.performScrollTo()

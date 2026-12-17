@@ -392,8 +392,8 @@ class ExpressiveMotionNavigationTest {
         compose.onNodeWithText("设置").assertIsDisplayed()
         assertEquals(0, closes)
 
-        // 二级子页（设备能力与授权 -> 插件管理）：同样采用不透明水平滑入，减少动态下零水平位移
-        compose.onNodeWithText("设备能力与授权").performScrollTo().performClick()
+        // 二级子页（设备能力（测试中） -> 插件管理）：同样采用不透明水平滑入，减少动态下零水平位移
+        compose.onNodeWithText(context.getString(UiR.string.capability_settings_title)).performScrollTo().performClick()
         compose.waitForIdle()
         val pluginsEntry = compose.onNodeWithTag("capability-entry:plugins")
         pluginsEntry.performScrollTo()

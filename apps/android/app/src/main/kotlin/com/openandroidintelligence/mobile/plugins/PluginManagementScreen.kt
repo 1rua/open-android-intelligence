@@ -131,7 +131,7 @@ private class PluginManagementController(
             entry.primitives.any { it.startsWith("kernel.screen.") } && nav.onOpenScreen != null -> nav.onOpenScreen.invoke()
             "kernel.notifications.read" in entry.primitives && nav.onOpenNotificationSettings != null -> nav.onOpenNotificationSettings.invoke()
             nav.onOpenAuthorizations != null -> nav.onOpenAuthorizations.invoke()
-            else -> notice = "无法打开能力设置，请从设备能力与授权中配置。"
+            else -> notice = context.getString(UiR.string.settings_plugin_open_capability_failed)
         }
     }
 

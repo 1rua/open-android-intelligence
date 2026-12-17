@@ -60,7 +60,7 @@ class SettingsNavigationTest {
                     SettingsScreen(environment, { closes++ }, runtime = runtime.localSettings, remoteRuntime = runtime)
                 }
             }
-            listOf("外观与交互", "连接与账号", "通知与提醒", "设备能力与授权", "安全与隐私", "高级设置与关于").forEach { category ->
+            listOf("外观与交互", "连接与账号", "通知与提醒", "设备能力（测试中）", "安全与隐私", "高级设置与关于").forEach { category ->
                 compose.onNodeWithText(category).performScrollTo().performClick()
                 val pageTitle = category
                 try {

@@ -5,6 +5,8 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.ScrollState
@@ -17,6 +19,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ToggleButton
+import androidx.compose.material3.ToggleButtonColors
 import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
@@ -155,6 +158,14 @@ internal fun <T> SettingsAdaptiveSingleChoiceSelector(
     enabled: Boolean = true,
     itemModifier: (T) -> Modifier = { Modifier },
     selectionIcon: ((T) -> ImageVector)? = null,
+    colors: ToggleButtonColors = if (selectionIcon == null) {
+        ToggleButtonDefaults.colors()
+    } else {
+        ToggleButtonDefaults.colors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    },
 ) {
     val labels = options.map { labelOf(it) }
     val required = segmentedRowWidth(labels, selectionIcon != null)
@@ -184,7 +195,7 @@ internal fun <T> SettingsAdaptiveSingleChoiceSelector(
                     val weight = if (selectionIcon == null) 1f else choiceWeight(active, available, options.size)
                     ConnectedChoice(
                         labels[index], index, options.lastIndex, active, enabled, selectionIcon?.invoke(option),
-                        itemModifier(option).weight(weight), onSelect = { onSelect(option) },
+                        colors, itemModifier(option).weight(weight), onSelect = { onSelect(option) },
                     )
                 }
             }
@@ -201,14 +212,15 @@ private fun choiceWeight(active: Boolean, available: Dp, count: Int): Float {
     val textSlot = (available - gaps - icon) / count
     val target = if (active) 1f + icon / textSlot else 1f
     val reduced = LocalMotionPolicy.current.isReduced
-    return animateFloatAsState(target, MotionSpecs.spatialFast(reduced), label = "selected-option-width").value
+    return animateFloatAsState(target, MotionSpecs.spatialFast(reduced), label = "selected-option-width")
+        .value.coerceAtLeast(0.1f)
 }
 
 /** 首、中、末形状与按压回弹由官方连接式按钮处理。 */
 @Composable
 private fun ConnectedChoice(
     label: String, index: Int, last: Int, active: Boolean, enabled: Boolean, icon: ImageVector?,
-    modifier: Modifier, onSelect: () -> Unit,
+    colors: ToggleButtonColors, modifier: Modifier, onSelect: () -> Unit,
 ) {
     val shapes = when (index) {
         0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
@@ -224,10 +236,7 @@ private fun ConnectedChoice(
         },
         enabled = enabled,
         shapes = shapes,
-        colors = if (icon == null) ToggleButtonDefaults.colors() else ToggleButtonDefaults.colors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        ),
+        colors = colors,
         contentPadding = if (icon == null) ToggleButtonDefaults.contentPaddingFor(ToggleButtonDefaults.size, hasStartIcon = active)
             else PaddingValues(horizontal = Dimensions.SpaceSmall),
         icon = if (icon == null && active) { { Icon(Icons.Default.Check, contentDescription = null) } } else null,
@@ -237,15 +246,20 @@ private fun ConnectedChoice(
     }
 }
 
-/** 图标与所在分段同步进出，避免切换瞬间挤压长标签。 */
+/** 图标与所在分段同步以 MD3 弹簧回弹进出，避免切换瞬间挤压长标签。 */
 @Composable
 private fun ChoiceIcon(icon: ImageVector, active: Boolean) {
     val reduced = LocalMotionPolicy.current.isReduced
     val height = ToggleButtonDefaults.size.height
+    val spring = MotionSpecs.spatialFast<Float>(reduced)
     AnimatedVisibility(
         visible = active,
-        enter = expandHorizontally(MotionSpecs.spatialFast(reduced)) + fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()),
-        exit = shrinkHorizontally(MotionSpecs.spatialFast(reduced)) + fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
+        enter = expandHorizontally(MotionSpecs.spatialFast(reduced)) +
+            scaleIn(spring, initialScale = 0.6f) +
+            fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()),
+        exit = shrinkHorizontally(MotionSpecs.spatialFast(reduced)) +
+            scaleOut(spring, targetScale = 0.6f) +
+            fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
     ) {
         Icon(icon, null, Modifier.padding(end = ButtonDefaults.iconSpacingFor(height)).size(ButtonDefaults.iconSizeFor(height)))
     }

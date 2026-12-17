@@ -28,7 +28,7 @@
     <string name="capability_sms_title">SMS</string>
     <string name="capability_notification_title">Notifications</string>
     <string name="capability_call_title">Calls</string>
-    <string name="capability_settings_title">Device capabilities and permissions</string>
+    <string name="capability_settings_title">Device capabilities (Beta)</string>
     <string name="capability_more">More</string>
     <string name="capability_plugins">Plugin management</string>
     <string name="capability_manage_plugins">Manage plugins</string>

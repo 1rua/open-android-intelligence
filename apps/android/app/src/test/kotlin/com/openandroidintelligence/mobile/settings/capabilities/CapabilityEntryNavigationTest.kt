@@ -22,6 +22,7 @@ import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.SettingsScreen
 import com.openandroidintelligence.mobile.plugins.TestAlpPackages
+import com.openandroidintelligence.ui.resources.R as UiR
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -56,7 +57,7 @@ class CapabilityEntryNavigationTest {
             }
         }
         // 概览入口和插件管理按钮沿用当前生产文案。
-        compose.onNodeWithText("设备能力与授权").performScrollTo().performClick()
+        compose.onNodeWithText(app.getString(UiR.string.capability_settings_title)).performScrollTo().performClick()
         compose.onNodeWithTag("capability-entry:plugins").performScrollTo().performClick()
         openCapability(KNOWN_READ, "$knownTitle · 1")
         compose.onNodeWithText(manualMode).performScrollTo().assertIsDisplayed()

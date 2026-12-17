@@ -442,7 +442,7 @@ class PluginManagementScreenTest {
             }
         }
 
-        compose.onNodeWithText("设备能力与授权").performScrollTo().performClick()
+        compose.onNodeWithText("设备能力（测试中）").performScrollTo().performClick()
         // 插件管理位于设备能力分类，仍可进入原真实安装流程。
         compose.onNodeWithText("插件管理").performScrollTo()
         compose.onNodeWithText("插件管理").performClick()

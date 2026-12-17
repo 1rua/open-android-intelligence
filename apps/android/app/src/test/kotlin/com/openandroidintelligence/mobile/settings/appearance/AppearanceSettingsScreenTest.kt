@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -38,6 +39,8 @@ import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.SettingsUiState
 import com.openandroidintelligence.mobile.onboarding.screens.AppearanceSetupScreen
 import com.openandroidintelligence.mobile.settings.SettingsPageColumn
+import com.openandroidintelligence.ui.design.LocalMotionPolicy
+import com.openandroidintelligence.ui.design.MotionPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -246,9 +249,61 @@ class AppearanceSettingsScreenTest {
                 )
             }
         }
-        compose.onNodeWithText("深色").performClick()
+        compose.onNodeWithText("月之暗面").performClick()
         compose.onNodeWithText("外观设置未能保存，请重试。").assertExists()
         compose.onNodeWithText("跟随系统").assertIsSelected()
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "zh-rCN-w411dp-h891dp-mdpi")
+    fun themeSelectorSpringsWithOvershootOnSelectionAndSnapsWhenReduced() {
+        var settings by mutableStateOf(AppearanceSettings())
+        var reduceMotion by mutableStateOf(false)
+        compose.setContent {
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = reduceMotion)) {
+                MaterialExpressiveTheme {
+                    AppearanceSettingsScreen(
+                        uiState = SettingsUiState(appearance = settings),
+                        presentation = SettingsPresentation.SCREEN, onBack = {},
+                        onSetTheme = { settings = settings.copy(theme = it) },
+                        onSetDynamicColor = {}, onSetDynamicIconColor = {}, onSetPalette = {},
+                        onSetReduceMotion = {}, onStreamingHapticFeedbackChange = {},
+                    )
+                }
+            }
+        }
+        val dark = compose.onNodeWithText("月之暗面")
+        val initialWidth = dark.fetchSemanticsNode().boundsInRoot.width
+        compose.mainClock.autoAdvance = false
+        dark.performClick()
+        val widths = mutableListOf<Float>()
+        repeat(35) {
+            compose.mainClock.advanceTimeBy(16L)
+            widths += dark.fetchSemanticsNode().boundsInRoot.width
+        }
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        val settledWidth = dark.fetchSemanticsNode().boundsInRoot.width
+        assertTrue("选中后宽度应大于未选中宽度", settledWidth > initialWidth + 1f)
+        assertTrue("MD3 弹簧动画应存在选中回弹过冲", (widths.maxOrNull() ?: 0f) > settledWidth + 0.2f)
+
+        reduceMotion = true
+        compose.waitForIdle()
+        val light = compose.onNodeWithText("月之亮面")
+        compose.mainClock.autoAdvance = false
+        light.performClick()
+        val reducedSamples = mutableListOf<Float>()
+        repeat(25) {
+            compose.mainClock.advanceTimeBy(16L)
+            reducedSamples += light.fetchSemanticsNode().boundsInRoot.width
+        }
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        val reducedSettled = light.fetchSemanticsNode().boundsInRoot.width
+        assertTrue("减少动画开启时选中后仍应正确切换宽度", reducedSettled > initialWidth + 1f)
+        assertTrue("减少动画开启时不应出现回弹过冲", (reducedSamples.maxOrNull() ?: 0f) <= reducedSettled + 0.2f)
+        assertTrue("减少动画开启时应直接跳变无中间插值帧", reducedSamples.map { it.toInt() }.distinct().size <= 2)
     }
 
     @Test
@@ -269,7 +324,7 @@ class AppearanceSettingsScreenTest {
                 }
             }
         }
-        listOf("跟随系统", "浅色", "深色", "系统动态取色", "图标动态取色", "减少动画").forEach { label ->
+        listOf("跟随系统", "月之亮面", "月之暗面", "系统动态取色", "图标动态取色", "减少动画").forEach { label ->
             val bounds = compose.onNodeWithText(label).performScrollTo().fetchSemanticsNode().boundsInRoot
             val panel = compose.onNodeWithTag("appearance-sidebar").fetchSemanticsNode().boundsInRoot
             assertTrue("$label 超出侧栏", bounds.left >= panel.left && bounds.right <= panel.right)
@@ -308,7 +363,7 @@ class AppearanceSettingsScreenTest {
             }
         }
         // 420dp 减去两侧共 144dp 横屏安全区及卡片边距后不足 320dp，应降级为单选框列表而非分段按钮
-        listOf("跟随系统", "浅色", "深色").forEach { label ->
+        listOf("跟随系统", "月之亮面", "月之暗面").forEach { label ->
             compose.onNodeWithText(label)
                 .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton))
         }

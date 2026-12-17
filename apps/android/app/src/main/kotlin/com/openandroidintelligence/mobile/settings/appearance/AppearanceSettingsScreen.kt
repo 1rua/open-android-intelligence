@@ -16,11 +16,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -101,7 +104,6 @@ internal fun AppearanceEditorContent(
         SectionLabel(stringResource(UiR.string.settings_section_theme_mode))
         ThemeSelector(
             selected = settings.theme,
-            onboarding = !showAdvanced,
         ) { theme -> feedback.save("theme") { onSetTheme(theme) } }
         if ("theme" in feedback.failures) AppearanceSaveFailure()
         SectionLabel(stringResource(UiR.string.settings_section_theme_color))
@@ -244,22 +246,27 @@ private fun AppearanceSaveFailure() {
 @Composable
 private fun ThemeSelector(
     selected: ThemePreference,
-    onboarding: Boolean,
     onSelect: (ThemePreference) -> Unit,
 ) {
     SettingsAdaptiveSingleChoiceSelector(
         options = ThemePreference.entries,
         selected = selected,
-        labelOf = { themeLabel(it, onboarding) },
+        labelOf = { themeLabel(it) },
         onSelect = onSelect,
+        // 复用标准 MD3 弹簧宽度与图标弹入回弹，保留页面背景下的默认按钮对比度。
+        selectionIcon = { Icons.Default.Check },
+        colors = ToggleButtonDefaults.colors(),
     )
 }
 
-private fun themeLabel(option: ThemePreference, onboarding: Boolean): String = when (option) {
-    ThemePreference.SYSTEM -> "跟随系统"
-    ThemePreference.LIGHT -> if (onboarding) "浅色模式" else "浅色"
-    ThemePreference.DARK -> if (onboarding) "深色模式" else "深色"
-}
+@Composable
+private fun themeLabel(option: ThemePreference): String = stringResource(
+    when (option) {
+        ThemePreference.SYSTEM -> UiR.string.settings_theme_system
+        ThemePreference.LIGHT -> UiR.string.settings_theme_light
+        ThemePreference.DARK -> UiR.string.settings_theme_dark
+    },
+)
 
 /** 两列时按行朗读，字体放大或空间不足时回到整行列表。 */
 @Composable

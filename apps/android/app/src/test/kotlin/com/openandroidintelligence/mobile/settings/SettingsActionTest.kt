@@ -1,6 +1,7 @@
 package com.openandroidintelligence.mobile.settings
 
 import android.app.Application
+import androidx.test.core.app.ApplicationProvider
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.ButtonDefaults
@@ -85,8 +86,9 @@ class SettingsActionTest {
                 SettingsOverview(SettingsPresentation.SCREEN, {}, { routes += it })
             }
         }
+        val context = ApplicationProvider.getApplicationContext<Application>()
         val categories = SettingsCategory.entries
-        val rows = categories.map { compose.onNodeWithText(it.label) }
+        val rows = categories.map { compose.onNodeWithText(context.getString(it.labelRes)) }
         val bounds = rows.map { it.fetchSemanticsNode().touchBoundsInRoot }
         val gaps = bounds.zipWithNext { current, next -> next.top - current.bottom }
         val screen = compose.onRoot().fetchSemanticsNode().boundsInRoot

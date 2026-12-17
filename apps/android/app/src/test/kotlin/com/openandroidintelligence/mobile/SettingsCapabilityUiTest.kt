@@ -280,7 +280,7 @@ class SettingsCapabilityUiTest {
         )
         setContent { SettingsScreen(environment = environment, onBack = {}) }
 
-        compose.onNodeWithText("设备能力与授权").performScrollTo().performClick()
+        compose.onNodeWithText("设备能力（测试中）").performScrollTo().performClick()
         // 主页面只保留三组六项与一个插件入口：新能力默认每次手动、系统权限独立检查这类
         // 技术说明已经移出这一层，改由各能力详情按真实状态呈现。
         listOf("屏幕", "短信", "通知", "通话", "插件管理").forEach { label ->

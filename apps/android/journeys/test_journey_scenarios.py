@@ -9,7 +9,7 @@ from test_run_test_suite import JOURNEYS, JourneyCliFixture
 class JourneyScenarioTest(JourneyCliFixture):
     def test_mod_07_opens_settings_and_safe_security_page(self):
         case = self.real_journey("MOD-07")
-        categories = ["外观与交互", "连接与账号", "通知与提醒", "设备能力与授权", "安全与隐私", "高级设置与关于"]
+        categories = ["外观与交互", "连接与账号", "通知与提醒", "设备能力（测试中）", "安全与隐私", "高级设置与关于"]
         pages = {
             "main": [{"content-desc": "设置", "center": "[10, 10]"}],
             "settings": [

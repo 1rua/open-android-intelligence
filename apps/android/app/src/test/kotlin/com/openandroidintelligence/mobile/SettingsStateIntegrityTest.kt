@@ -18,7 +18,11 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34], application = Application::class)
 class SettingsStateIntegrityTest {
     @Test fun categoryOrderAndLegacyDetailOwnershipAreExplicit() {
-        assertEquals(listOf("外观与交互", "连接与账号", "通知与提醒", "设备能力与授权", "安全与隐私", "高级设置与关于"), SettingsCategory.entries.map { it.label })
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        assertEquals(
+            listOf("外观与交互", "连接与账号", "通知与提醒", "设备能力（测试中）", "安全与隐私", "高级设置与关于"),
+            SettingsCategory.entries.map { context.getString(it.labelRes) },
+        )
         assertEquals(SettingsRoutes.PAIRING, settingsOwner(SettingsRoutes.NOTIFICATIONS))
         assertEquals(SettingsRoutes.PAIRING, settingsOwner(SettingsRoutes.PLUGINS))
         assertEquals(SettingsRoutes.PAIRING, settingsOwner("settings/device-capability/sms"))

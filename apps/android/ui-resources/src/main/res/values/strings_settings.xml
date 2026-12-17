@@ -17,8 +17,8 @@
     <!-- 外观与主题 -->
     <string name="settings_theme_title">界面主题</string>
     <string name="settings_theme_system">跟随系统</string>
-    <string name="settings_theme_light">浅色模式</string>
-    <string name="settings_theme_dark">深色模式</string>
+    <string name="settings_theme_light">月之亮面</string>
+    <string name="settings_theme_dark">月之暗面</string>
 
     <!-- 备份与恢复 (消除技术术语暴露) -->
     <string name="settings_backup_title">配置备份与迁移</string>
@@ -65,6 +65,8 @@
     <string name="settings_msg_proc_save_failed">消息处理设置未能保存，重启后可能恢复原设置，请重试。</string>
 
     <string name="settings_title_appearance">外观与交互</string>
+    <string name="settings_title_connection">连接与账号</string>
+    <string name="settings_title_notifications">通知与提醒</string>
     <string name="settings_section_theme_mode">主题模式</string>
     <string name="settings_section_theme_color">主题色</string>
     <string name="settings_color_dynamic">系统动态取色</string>
@@ -102,6 +104,7 @@
     <string name="settings_plugin_invoke_params_label">JSON 参数</string>
     <string name="settings_plugin_invoke_dialog_confirm">执行</string>
     <string name="settings_plugin_invoke_failed_notice">调用被拒绝或失败，请检查设备连接、本机能力开关、系统权限和参数。</string>
+    <string name="settings_plugin_open_capability_failed">无法打开能力设置，请从设备能力（测试中）中配置。</string>
     <string name="settings_plugin_grant_dialog_title">权限与能力设置</string>
     <string name="settings_plugin_grant_dialog_empty">这个插件没有可配置的能力。</string>
     <string name="settings_plugin_grant_dialog_risk">风险：%1$s；需要：%2$s</string>

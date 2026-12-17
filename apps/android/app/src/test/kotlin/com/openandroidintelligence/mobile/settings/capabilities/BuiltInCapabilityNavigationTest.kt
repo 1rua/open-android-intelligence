@@ -149,7 +149,7 @@ class BuiltInCapabilityNavigationTest {
         val categories = hasAnyAncestor(hasTestTag("settings-categories"))
         compose.onNode(hasText("外观与交互") and categories).performScrollTo().performClick()
         compose.onNodeWithTag("$prefix-input").assertDoesNotExist()
-        compose.onNode(hasText("设备能力与授权") and categories).performScrollTo().performClick()
+        compose.onNode(hasText("设备能力（测试中）") and categories).performScrollTo().performClick()
         awaitEnabledControl("$prefix-input").performScrollTo().assertTextContains(draft)
         assertEquals("切换分类不得把草稿写入筛选规则", before, runtime.snapshot().configuration)
         awaitEnabledControl("$prefix-add").performScrollTo().performClick()
@@ -167,7 +167,7 @@ class BuiltInCapabilityNavigationTest {
             }
         }
         // 先进入能力列表，再点击生产入口，避免直接渲染详情组件。
-        compose.onNodeWithText("设备能力与授权").performScrollTo().performClick()
+        compose.onNodeWithText("设备能力（测试中）").performScrollTo().performClick()
         compose.onNodeWithTag("capability-entry:$route").performScrollTo().performClick()
         return app
     }
