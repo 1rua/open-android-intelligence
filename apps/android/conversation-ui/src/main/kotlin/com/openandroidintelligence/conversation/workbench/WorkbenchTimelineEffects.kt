@@ -105,7 +105,7 @@ internal fun rememberWorkbenchTimelineHandles(
         turnFileChangesByGeneration = state.turnFileChangesByGeneration,
         agentQuestions = state.agentQuestions,
     )
-    val displayItems = remember(groupedItems) { groupedItems.separateTimelineAnswers() }
+    val displayItems = rememberTimelineRows(groupedItems, state.activeThreadId)
     val presentations = rememberStreamingPresentations(
         entries, controller to state.activeThreadId, enabled = !settingsOpen, generation = state.generation,
     )

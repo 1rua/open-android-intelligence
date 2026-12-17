@@ -383,7 +383,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     private var acpMessageId: String? = null
     private var acpMessageTimestamp: Long = 0L
     private var acpMessageOrder: Long? = null
-    private var lastAcpHistoricalUserId: String? = null
+    private val acpHistoricalUserIds = mutableSetOf<String>()
     private val acpUserContent = mutableMapOf<String, MutableList<JsonValue>>()
     private var liveSequence = 0L
     private val acpProjectionId by lazy { UUID.randomUUID().toString() }
@@ -425,15 +425,14 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             VerifiedConversationEvent.TimelineUpsert("decision-boundary:${frozen.id}:$revision", occurredAt, revision, frozen))
     }
 
-    /** 关闭正文追加入口，纯正文与终态同时发布边界，工具结果仍更新原消息。 */
-    fun freezeAcpExecutionSegment(occurredAt: Long): List<VerifiedConversationEvent> {
+    /** 决策出现时立即发布边界，轮次仍在进行，迟到的工具结果继续更新原消息。 */
+    private fun freezeAcpExecutionSegment(occurredAt: Long): List<VerifiedConversationEvent> {
         val id = acpMessageId?.takeIf { it.startsWith("remote-acp-stream:") } ?: return emptyList()
         val row = rows[id]
         val content = acpContent
         resetAcpTurnContent()
         if (row == null) return emptyList()
-        rows[id] = row.copy(replyPhase = row.replyPhase.withArchiveEvidence(ReplyPhase.PROGRESS), endsExecutionSegment = true)
-        if (!row.hasExecutionSteps && !row.hasReasoningSteps) return emptyList()
+        rows[id] = row.atDecisionBoundary()
         content.finish()
         return upsertContent(
             id, content, Source(false, occurredAt), messageTimestamp = row.timestamp, explicitOrder = row.orderSequence,
@@ -446,11 +445,11 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         return finishAcpContent(previousId, source)
     }
 
-    private fun finishAcpContent(previousId: String, source: Source): List<VerifiedConversationEvent> {
-        val previousContent = acpContent
+    private fun finishAcpContent(previousId: String, source: Source, endsSegment: Boolean = false): List<VerifiedConversationEvent> {
+        val previousContent = acpContent.also { it.finish(terminalToolsAsUnknown = true) }
         val previousTime = acpMessageTimestamp
         val previousOrder = acpMessageOrder
-        previousContent.finish(terminalToolsAsUnknown = true)
+        if (endsSegment) rows[previousId]?.let { rows[previousId] = it.copy(endsExecutionSegment = true) }
         resetAcpTurnContent()
         return upsertContent(
             id = previousId,
@@ -508,7 +507,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val settled = if (openTurn != null && !matchesTurnIdentity(openTurn, active)) settleHistoricalRunningTools(openTurn, source, active) else emptyList()
         historicalTurnId = null
         lastHistoricalNumberedTurn = null
-        lastAcpHistoricalUserId = null
+        acpHistoricalUserIds.clear()
         return flushed + settled
     }
 
@@ -819,18 +818,22 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     private fun currentTurn(source: Source): String? = if (source.historical) historicalTurnId else generationId
     private fun acceptNativeFrame(value: JsonValue, method: String, source: Source): List<VerifiedConversationEvent> {
         val params = value.at("params") ?: obj()
-        if (RemoteBodyVisibility.isHidden(value) || !matchesTimelineNativeSession(params, nativeSessionId)) return emptyList()
+        if (!matchesTimelineNativeSession(params, nativeSessionId)) return emptyList()
         val update = params.at("update") ?: params
+        val kind = acpTimelineUpdateKind(update, method)
+        if (RemoteBodyVisibility.isHidden(value)) return when (kind) {
+            "user_message_chunk" -> beforeAcpUserChunk(update.acpUserMessageId(), source, hasVisibleBody = false)
+            else -> emptyList()
+        }
         val explicit = explicitNativeFrameTurn(params, update)
         val active = currentTurn(source)
-        val kind = if (method == "session/update") acpTimelineUpdateKind(update) else null
         val turn = explicit ?: active
         if (dropsFailedNativeContent(method, kind, turn, source)) return emptyList()
-        if (kind == "tool_call" || kind == "tool_call_update") {
+        if (kind in ACP_TOOL_UPDATE_KINDS) {
             return acceptNativeAcpToolFrame(params, update, source, explicit, active, isUpdate = kind == "tool_call_update")
         }
         val frameTurn = nativeFrameProjectionTurn(turn, explicit != null, kind, source.historical) { terminal(it) != null }
-        return inToolTurn(frameTurn) { nativeFrame(method, params, source) }
+        return inToolTurn(frameTurn) { nativeFrames.project(method, params, source) }
     }
 
     private fun dropsFailedNativeContent(method: String, acpKind: String?, turn: String?, source: Source): Boolean =
@@ -851,7 +854,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         if (!source.historical && explicit == null && callId != null) {
             return acceptLiveImplicitAcpToolFrame(params, update, source, callId, active, prior, isUpdate)
         }
-        return inToolTurn(explicit ?: prior ?: active) { nativeFrame("session/update", params, source) }
+        return inToolTurn(explicit ?: prior ?: active) { nativeFrames.project("session/update", params, source) }
     }
 
     private fun priorAcpCallTurn(callId: String?, active: String?): String? {
@@ -876,7 +879,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             return emptyList()
         }
         val turn = if (isUpdate) prior ?: active else ensureAcpLiveGeneration()
-        return inToolTurn(turn) { nativeFrame("session/update", params, source) }
+        return inToolTurn(turn) { nativeFrames.project("session/update", params, source) }
     }
 
     private fun bufferAcpToolUpdate(update: JsonValue, callId: String, source: Source, unclaimed: Boolean = false) {
@@ -1444,9 +1447,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         ),
     )
 
-    private fun nativeFrame(method: String, params: JsonValue, source: Source): List<VerifiedConversationEvent> =
-        nativeFrames.project(method, params, source)
-
     private fun projectCodexTurnDiff(params: JsonValue, source: Source): List<VerifiedConversationEvent> {
         if (backend != "codex" || RemoteBodyVisibility.isHidden(params)) return emptyList()
         val id = params.nonBlankText("turnId") ?: currentTurn(source) ?: return emptyList()
@@ -1696,9 +1696,10 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     }
 
     private fun projectAcpUserChunk(params: JsonValue, update: JsonValue, source: Source): List<VerifiedConversationEvent> {
-        val messageId = update.text("messageId")?.takeIf { it.isNotBlank() }
-        val chunk = visibleAcpUserBlock(params, update) ?: return emptyList()
-        val finalized = beforeAcpUserChunk(messageId, source)
+        val messageId = update.acpUserMessageId()
+        val chunk = visibleAcpUserBlock(params, update)
+        val finalized = beforeAcpUserChunk(messageId, source, hasVisibleBody = chunk != null)
+        if (chunk == null) return finalized
         // 缺少明确的消息 ID 时不能猜测分片的消息边界。
         val id = messageId?.let { "remote-acp-user:message:$it" } ?: nextAcpId("remote-acp-user")
         // 迟到的同 ID 用户分片不能重开上一轮。
@@ -1724,14 +1725,11 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         return freezeAcpExecutionSegment(source.time)
     }
 
-    private fun beforeAcpUserChunk(messageId: String?, source: Source): List<VerifiedConversationEvent> {
+    private fun beforeAcpUserChunk(messageId: String?, source: Source, hasVisibleBody: Boolean): List<VerifiedConversationEvent> {
         if (!source.historical) return emptyList()
-        val previousId = acpMessageId
-        val finalized = if (acpTurnHadContent && previousId != null && (messageId == null || messageId != lastAcpHistoricalUserId)) {
-            finishAcpContent(previousId, source)
-        } else emptyList()
-        lastAcpHistoricalUserId = messageId
-        return finalized
+        val startsTurn = messageId == null || acpHistoricalUserIds.add(messageId)
+        return acpMessageId?.takeIf { acpTurnHadContent && startsTurn && (hasVisibleBody || it.startsWith("history-acp:")) }
+            ?.let { finishAcpContent(it, source, endsSegment = !hasVisibleBody) }.orEmpty()
     }
 
     private fun upsertAcpUserContent(id: String, content: List<JsonValue>, source: Source): List<VerifiedConversationEvent> =

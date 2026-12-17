@@ -78,16 +78,25 @@ class AcpDecisionTimelineRepositoryTest {
         }
     }
 
-    @Test fun `Cursor 纯正文决策只在终态补发布可持久化的切段边界`() = runTest {
+    @Test fun `Cursor 纯正文遇到提问时立即发布可持久化边界并保留原消息`() = runTest {
         withRepository("cursor") { repository, host, events ->
             host.text("Checking preferences.")
             runCurrent()
+            val before = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single()
             host.request("cursor/ask_question", "question", "question" to "Continue?")
             runCurrent()
-            val before = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
-            assertEquals("STREAMING", before.state)
+            val boundary = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().last()
+            assertTrue(boundary.message.endsExecutionSegment)
+            assertTrue(boundary.revision > before.revision)
+            assertEquals(before.message.id, boundary.message.id)
+            assertEquals(before.message.timestamp, boundary.message.timestamp)
+            assertEquals(before.message.orderSequence, boundary.message.orderSequence)
+            assertEquals(before.message.parts, boundary.message.parts)
+            assertEquals(ReplyPhase.PROGRESS, boundary.message.replyPhase)
+            assertEquals("STREAMING", boundary.message.state)
+            assertEquals(GenerationState.RUNNING, repository.generationState.value)
             val card = repository.observeAgentQuestions(localThread).first().single()
-            assertEquals(before.id, card.anchorMessageId)
+            assertEquals(before.message.id, card.anchorMessageId)
 
             host.text("The preferences are saved.")
             host.complete()
@@ -98,7 +107,7 @@ class AcpDecisionTimelineRepositoryTest {
                 .map { it.message }.associateBy { it.id }.values.toList()
             assertEquals(listOf("CONFIRMED", "CONFIRMED"), rows.map { it.state })
             assertEquals(listOf(true, false), rows.map { it.endsExecutionSegment })
-            assertEquals(before.orderSequence, rows.first().orderSequence)
+            assertEquals(before.message.orderSequence, rows.first().orderSequence)
             assertEquals(ReplyPhase.PROGRESS, rows.first().replyPhase)
             assertEquals(listOf(MessagePart.Text("The preferences are saved.")), rows.last().parts)
         }

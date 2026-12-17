@@ -50,7 +50,7 @@ fun MessageTimeline(
         generationId = generationId,
         turnFileChangesByGeneration = turnFileChangesByGeneration,
     )
-    val displayItems = remember(groupedItems) { groupedItems.separateTimelineAnswers() }
+    val displayItems = rememberTimelineRows(groupedItems)
     val timing = rememberExecutionTimingStore(threadId = null)
     val presentations = rememberStreamingPresentations(entries, owner = null, generation = generation)
     val toolCardRevealTracker = LocalToolCardRevealTracker.current ?: rememberToolCardRevealTracker(

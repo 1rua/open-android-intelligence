@@ -20,12 +20,10 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
-import com.openandroidintelligence.conversation.data.remote.RemoteConversationRepository
-import com.openandroidintelligence.conversation.data.remote.RemoteWorkspace
 import com.openandroidintelligence.conversation.model.CatalogVersion
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.ports.*
-import com.openandroidintelligence.conversation.remote.*
+import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.state.WorkbenchController
@@ -268,18 +266,6 @@ class CrossAgentTimelineContractTest(private val backend: String) {
             lifetime.cancel()
             mirror.closeStore()
         }
-    }
-
-    private fun TimelineContractRpc.repository(lifetime: CoroutineScope, mirror: EncryptedConversationMirror): RemoteConversationRepository {
-        val endpoint = AgentEndpoint(
-            EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(scope.origin), "account", "host", BackendId(backend), "space"),
-            "工作区",
-        )
-        return RemoteConversationRepository(
-            carrier, RemoteWorkspace(endpoint, "/fixture", setOf(session)), lifetime, { local },
-            allocateProjectionRevision = mirror.openRemoteProjectionSource(),
-            onEvent = { _, event -> mirror.commitNativeEvents(listOf(event)) },
-        ).apply { bindCodexArchiveEvidence(mirror::readCodexArchiveEvidence) }
     }
 
     private fun WorkbenchUiState.rows(): List<TimelineEntry> = (displayedTimeline as? Loadable.Ready)?.value.orEmpty()

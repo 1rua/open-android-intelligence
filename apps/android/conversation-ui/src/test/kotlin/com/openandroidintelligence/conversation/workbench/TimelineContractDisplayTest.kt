@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.AgentQuestionForm
 import com.openandroidintelligence.conversation.model.AgentQuestionId
 import com.openandroidintelligence.conversation.model.AgentQuestionItem
+import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.MessageReasoning
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
@@ -17,6 +18,62 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class TimelineContractDisplayTest {
+    @Test
+    fun `宿主终答编号与过程行撞名时仍各自保有唯一的列表键`() {
+        val note = assistantRow("prepare", "Checking the source.").copy(replyPhase = ReplyPhase.PROGRESS)
+        val answer = assistantRow("turn-process-row:prepare", "The source is intact.").copy(replyPhase = ReplyPhase.FINAL)
+        val groupedItems = TimelineDisplayModel().build(listOf(note, answer), GenerationState.COMPLETED, "turn")
+        val rows = TimelineRowPresentation().separateAnswers(groupedItems)
+
+        val process = assertIs<TimelineDisplayItem.Execution>(rows[0])
+        val reply = assertIs<TimelineDisplayItem.Single>(rows[1])
+        assertEquals(answer.key, reply.key)
+        assertEquals(answer, reply.entry)
+        assertTrue(process.key != reply.key, "过程行与终答需要各自的列表键")
+    }
+
+    @Test
+    fun `流式回复确认和用户回显撞名时仍保留气泡键及已分配的过程键`() {
+        val model = TimelineDisplayModel()
+        val presentation = TimelineRowPresentation()
+        val note = assistantRow("prepare", "Checking the source.").copy(replyPhase = ReplyPhase.PROGRESS)
+        val live = assistantRow("turn-process-row:prepare", "The source is intact.").copy(
+            isStreaming = true,
+            localPlaceholder = true,
+        )
+        val liveRows = presentation.separateAnswers(model.build(listOf(note, live), GenerationState.RUNNING, "turn"))
+        val firstProcessKey = assertIs<TimelineDisplayItem.Execution>(liveRows.first()).key
+        val user = assistantRow(firstProcessKey, "Continue.").copy(
+            sender = "user",
+            isUser = true,
+            generationId = null,
+            clientMessageId = ClientMessageId("submission"),
+            localPlaceholder = true,
+        )
+        val answer = live.copy(key = "host-answer", isStreaming = false, localPlaceholder = false, replyPhase = ReplyPhase.FINAL)
+        val withConflict = presentation.separateAnswers(
+            model.build(listOf(note, answer, user), GenerationState.COMPLETED, "turn"),
+        )
+        val processKey = assertIs<TimelineDisplayItem.Execution>(withConflict[0]).key
+        val reply = assertIs<TimelineDisplayItem.Single>(withConflict[1])
+        assertEquals(answer.key, reply.entry.key)
+        assertEquals(live.key, reply.key)
+        assertEquals(user.key, withConflict[2].key)
+        assertEquals(3, withConflict.map { it.key }.toSet().size)
+
+        val echoed = user.copy(key = "host-user", localPlaceholder = false)
+        val confirmed = presentation.separateAnswers(
+            model.build(listOf(note, answer, echoed), GenerationState.COMPLETED, "turn"),
+        )
+        assertEquals(withConflict.map { it.key }, confirmed.map { it.key })
+        assertEquals(echoed.key, assertIs<TimelineDisplayItem.Single>(confirmed[2]).entry.key)
+
+        val withoutConflict = presentation.separateAnswers(
+            model.build(listOf(note, answer), GenerationState.COMPLETED, "turn"),
+        )
+        assertEquals(listOf(processKey, live.key), withoutConflict.map { it.key })
+    }
+
     @Test
     fun `实时九次归档七次或实时五次归档五次均只保留原调用及外置终答`() {
         for ((count, overlap) in listOf(9 to 7, 5 to 5)) {

@@ -1,5 +1,7 @@
 package com.openandroidintelligence.conversation.workbench
 
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import com.openandroidintelligence.conversation.model.ReplyPhase
 import com.openandroidintelligence.conversation.model.ToolCallPairing
 import com.openandroidintelligence.conversation.state.TimelineEntry
@@ -89,19 +91,76 @@ internal class TimelineAnswerKeys {
     }
 }
 
-/** 过程卡与终答分别占一行，终答的组成位置不再随过程状态变化。 */
-internal fun List<TimelineDisplayItem>.separateTimelineAnswers(): List<TimelineDisplayItem> = flatMap { item ->
-    if (item !is TimelineDisplayItem.Execution) return@flatMap listOf(item)
-    val process = item.copy(listKey = "turn-process-row:${item.key}")
-    if (!item.run.hasFinalAnswer) return@flatMap listOf(process)
-    val run = item.run
-    val answer = TimelineDisplayItem.Single(
-        entry = run.finalEntry,
-        key = run.finalAnswerKey,
-        turnFileChanges = run.turnFileChanges,
-        finalOnly = true,
-    )
-    listOf(process.copy(run = run.copy(answerShownSeparately = true, turnFileChanges = null)), answer)
+/** 过程卡与终答分别占一行，已展示的过程卡尽量沿用列表键。 */
+internal class TimelineRowPresentation {
+    private var previousProcessKeys = emptyMap<String, String>()
+
+    fun separateAnswers(items: List<TimelineDisplayItem>): List<TimelineDisplayItem> {
+        val processes = items.filterIsInstance<TimelineDisplayItem.Execution>()
+        if (processes.isEmpty()) {
+            previousProcessKeys = emptyMap()
+            return items
+        }
+        val processKeys = assignProcessRowKeys(items, processes)
+        return items.flatMap { item ->
+            if (item is TimelineDisplayItem.Execution) {
+                separateProcessAndAnswer(item, processKeys.getValue(item.key))
+            } else listOf(item)
+        }
+    }
+
+    private fun assignProcessRowKeys(
+        items: List<TimelineDisplayItem>,
+        processes: List<TimelineDisplayItem.Execution>,
+    ): Map<String, String> {
+        // 外置终答可能沿用流式占位键，与其宿主消息编号不同。
+        val usedKeys = items.mapNotNullTo(hashSetOf()) { item ->
+            when (item) {
+                is TimelineDisplayItem.Execution -> item.run.finalAnswerKey.takeIf { item.run.hasFinalAnswer }
+                else -> item.key
+            }
+        }
+        val keysBySegment = mutableMapOf<String, String>()
+        processes.forEach { item ->
+            val previousKey = previousProcessKeys[item.key]
+            if (previousKey != null && usedKeys.add(previousKey)) keysBySegment[item.key] = previousKey
+        }
+        // 先认领各段的默认键，避免一个段的后缀占用另一段的默认键。
+        processes.forEach { item ->
+            val preferredKey = "turn-process-row:${item.key}"
+            if (item.key !in keysBySegment && usedKeys.add(preferredKey)) keysBySegment[item.key] = preferredKey
+        }
+        processes.forEach { item ->
+            keysBySegment.getOrPut(item.key) { reserveProcessKey("turn-process-row:${item.key}", item.run, usedKeys) }
+        }
+        previousProcessKeys = keysBySegment
+        return keysBySegment
+    }
+
+    private fun separateProcessAndAnswer(
+        item: TimelineDisplayItem.Execution,
+        processKey: String,
+    ): List<TimelineDisplayItem> {
+        val process = item.copy(listKey = processKey)
+        val run = item.run
+        if (!run.hasFinalAnswer) return listOf(process)
+        val answer = TimelineDisplayItem.Single(
+            entry = run.finalEntry,
+            key = run.finalAnswerKey,
+            turnFileChanges = run.turnFileChanges,
+            finalOnly = true,
+        )
+        return listOf(process.copy(run = run.copy(answerShownSeparately = true, turnFileChanges = null)), answer)
+    }
+}
+
+@Composable
+internal fun rememberTimelineRows(
+    groupedItems: List<TimelineDisplayItem>,
+    threadId: String? = null,
+): List<TimelineDisplayItem> {
+    val presentation = remember(threadId) { TimelineRowPresentation() }
+    return remember(presentation, groupedItems) { presentation.separateAnswers(groupedItems) }
 }
 
 internal fun TimelineEntry.isAnswerEligible(): Boolean = isExecutionEligible(this) && replyPhase != ReplyPhase.PROGRESS

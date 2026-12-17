@@ -24,6 +24,7 @@ import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.state.WorkbenchUiState
 import com.openandroidintelligence.conversation.workbench.ExecutionStep
+import com.openandroidintelligence.conversation.workbench.TimelineBlock
 import com.openandroidintelligence.conversation.workbench.TimelineDisplayItem
 import com.openandroidintelligence.conversation.workbench.TimelineDisplayModel
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
@@ -34,9 +35,11 @@ import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -158,6 +161,7 @@ class NativeTimelineMirrorFactsTest {
 
     private suspend fun withOfflineWorkbench(
         mirror: EncryptedConversationMirror,
+        threadId: String = conversation.value,
         verify: suspend (WorkbenchController, WorkbenchUiState) -> Unit,
     ) = withContext(Dispatchers.Default) {
         val lifetime = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
@@ -174,9 +178,9 @@ class NativeTimelineMirrorFactsTest {
             allowSending = false,
         )
         try {
-            controller.openThread(conversation.value)
+            controller.openThread(threadId)
             val opened = withTimeout(5000) {
-                controller.state.first { it.activeThreadId == conversation.value && it.timeline !is Loadable.Loading }
+                controller.state.first { it.activeThreadId == threadId && it.timeline !is Loadable.Loading }
             }
             verify(controller, opened)
         } finally {
@@ -188,6 +192,39 @@ class NativeTimelineMirrorFactsTest {
     private fun WorkbenchUiState.displayItems(): List<TimelineDisplayItem> {
         val rows = (displayedTimeline as? Loadable.Ready)?.value.orEmpty()
         return TimelineDisplayModel().build(rows, generation, generationId)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `纯播报后提问且未收到终态回执时离线重开仍在原位分段`() = runTest {
+        val rpc = TimelineContractRpc("cursor", archived = false)
+        val writer = openMirror()
+        val repository = rpc.repository(backgroundScope, writer)
+        try {
+            repository.timeline(rpc.localId, PageRequest())
+            rpc.emitInterruptedDecision()
+            runCurrent()
+            val question = repository.observeAgentQuestions(rpc.localId).first().single()
+            assertTrue(question.anchorMessageId != null)
+        } finally {
+            repository.close()
+            writer.closeStore()
+        }
+        val reader = openMirror()
+        try {
+            withOfflineWorkbench(reader, rpc.localId) { _, state ->
+                assertTrue(state.agentQuestions.isEmpty())
+                val items = state.displayItems()
+                assertEquals(2, items.size)
+                val before = (items.first() as TimelineDisplayItem.Execution).run
+                val after = (items.last() as TimelineDisplayItem.Execution).run
+                val progress = before.steps.single() as ExecutionStep.Narrative
+                assertEquals("progress", (progress.block as TimelineBlock.Paragraph).text)
+                assertEquals("after", (after.steps.single() as ExecutionStep.ToolCall).nativeStepId)
+                assertFalse(before.hasFinalAnswer || after.hasFinalAnswer)
+            }
+        } finally {
+            reader.closeStore()
+        }
     }
 
     @Test fun `真实旧版加密行读取后可补证且迟到旧快照不能降级`() = runTest {

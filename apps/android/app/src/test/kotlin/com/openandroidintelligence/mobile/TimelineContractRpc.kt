@@ -3,16 +3,25 @@ package com.openandroidintelligence.mobile
 import com.openandroidintelligence.conversation.data.remote.AcpSessionCarrier
 import com.openandroidintelligence.conversation.data.remote.CodexSessionCarrier
 import com.openandroidintelligence.conversation.data.remote.HarnessSessionCarrier
+import com.openandroidintelligence.conversation.data.remote.RemoteConversationRepository
 import com.openandroidintelligence.conversation.data.remote.RemoteSessionCarrier
+import com.openandroidintelligence.conversation.data.remote.RemoteWorkspace
+import com.openandroidintelligence.conversation.remote.AgentEndpoint
+import com.openandroidintelligence.conversation.remote.BackendId
+import com.openandroidintelligence.conversation.remote.EndpointKey
+import com.openandroidintelligence.conversation.remote.RemoteLocalIds
+import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
+import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 
 /** 用固定 Host 的 RPC 外形驱动真实协议载体，所有消息均为合成数据。 */
@@ -20,6 +29,7 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
     private val plain: Boolean = false,
 ) : RemoteRpcChannel {
     val session = "history"
+    val localId = RemoteLocalIds.encode(session)
     override val scope = RemoteRpcConnectionScope("https://timeline.example", "account", "host", "client", "c", 1)
     override val events = MutableSharedFlow<RemoteRpcEvent>()
     override val capabilities = setOf("harness.remote.v3", "codex.appserver.v1", "agent.acp.v1", "agent.acp.$backend.v1")
@@ -32,6 +42,18 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
         "harness" -> HarnessSessionCarrier(this)
         "codex" -> CodexSessionCarrier(this)
         else -> AcpSessionCarrier(this, backend)
+    }
+
+    fun repository(lifetime: CoroutineScope, mirror: EncryptedConversationMirror): RemoteConversationRepository {
+        val endpoint = AgentEndpoint(
+            EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(scope.origin), "account", "host", BackendId(backend), "space"),
+            "工作区",
+        )
+        return RemoteConversationRepository(
+            carrier, RemoteWorkspace(endpoint, "/fixture", setOf(session)), lifetime, { localId },
+            allocateProjectionRevision = mirror.openRemoteProjectionSource(),
+            onEvent = { _, event -> mirror.commitNativeEvents(listOf(event)) },
+        ).apply { bindCodexArchiveEvidence(mirror::readCodexArchiveEvidence) }
     }
 
     override suspend fun close() { transfers.clear() }
@@ -97,24 +119,33 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
         events.emit(RemoteRpcEvent(event, obj("streamId" to stream.await(), field to frame)))
     }
 
+    private suspend fun acpUpdate(kind: String, vararg pairs: Pair<String, Any?>) {
+        val body = obj("sessionUpdate" to kind, *pairs)
+        val params = obj("sessionId" to session, "update" to body)
+        emit("agent.acp.frame", "frame", obj("method" to "session/update", "params" to params))
+    }
+
+    /** 在收到轮次终态前截断，验证没有机会靠结束回执补写边界的情况。 */
+    suspend fun emitInterruptedDecision() {
+        acpUpdate("agent_message_chunk", "content" to text("progress"))
+        val params = obj("sessionId" to session, "requestHandle" to "pending", "question" to "Continue?")
+        emit("agent.acp.frame", "frame", obj("method" to "cursor/ask_question", "params" to params))
+        acpUpdate("tool_call", "toolCallId" to "after", "title" to "read", "status" to "in_progress")
+    }
+
     private suspend fun acpTurn() {
-        suspend fun update(kind: String, vararg pairs: Pair<String, Any?>) {
-            val body = obj("sessionUpdate" to kind, *pairs)
-            val params = obj("sessionId" to session, "update" to body)
-            emit("agent.acp.frame", "frame", obj("method" to "session/update", "params" to params))
-        }
-        update("user_message_chunk", "messageId" to "u", "content" to text("question", "user"))
-        update("agent_thought_chunk", "content" to text(" "))
+        acpUpdate("user_message_chunk", "messageId" to "u", "content" to text("question", "user"))
+        acpUpdate("agent_thought_chunk", "content" to text(" "))
         if (!plain) {
-            update("agent_thought_chunk", "content" to text("inspect"))
-            update("agent_message_chunk", "content" to text("progress"))
+            acpUpdate("agent_thought_chunk", "content" to text("inspect"))
+            acpUpdate("agent_message_chunk", "content" to text("progress"))
             for (id in listOf("one", "two")) {
-                update("tool_call", "toolCallId" to id, "title" to "read", "status" to "in_progress")
-                update("tool_call_update", "toolCallId" to id, "status" to "completed")
+                acpUpdate("tool_call", "toolCallId" to id, "title" to "read", "status" to "in_progress")
+                acpUpdate("tool_call_update", "toolCallId" to id, "status" to "completed")
             }
         }
-        update("agent_message_chunk", "content" to text("answer"))
-        update("prompt_completed", "stopReason" to "end_turn")
+        acpUpdate("agent_message_chunk", "content" to text("answer"))
+        acpUpdate("prompt_completed", "stopReason" to "end_turn")
         receipt.complete(obj("stopReason" to "end_turn"))
     }
 

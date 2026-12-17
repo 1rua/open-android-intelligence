@@ -82,8 +82,9 @@ internal class NativeAcpFrames<S>(
             "plan", "cursor/update_todos" -> projectTasks(params, update, source)
             "agent_message_chunk", "agent_message", "agent_thought_chunk", "agent_thought" ->
                 projectAssistant(params, update, kind, source)
-            "user_message_chunk" -> projectUser(params, update, source)
-            "tool_call", "tool_call_update" -> projectTool(params, update, kind, source)
+            // 用户通知仍参与历史分轮，正文可见性由用户投影处理。
+            "user_message_chunk" -> user(params, update, source)
+            in ACP_TOOL_UPDATE_KINDS -> projectTool(params, update, source, isUpdate = kind == "tool_call_update")
             "session_info_update" -> projectTitle(update, source)
             "prompt_completed", "prompt_failed" -> terminal(params, update, source)
             else -> emptyList()
@@ -107,14 +108,9 @@ internal class NativeAcpFrames<S>(
         return assistant(blockKind, text, source)
     }
 
-    private fun projectUser(params: JsonValue, update: JsonValue, source: S): List<VerifiedConversationEvent> {
+    private fun projectTool(params: JsonValue, update: JsonValue, source: S, isUpdate: Boolean): List<VerifiedConversationEvent> {
         if (isHiddenAcpTimelineUpdate(params, update)) return emptyList()
-        return user(params, update, source)
-    }
-
-    private fun projectTool(params: JsonValue, update: JsonValue, kind: String, source: S): List<VerifiedConversationEvent> {
-        if (isHiddenAcpTimelineUpdate(params, update)) return emptyList()
-        return tool(update, source, kind == "tool_call_update")
+        return tool(update, source, isUpdate)
     }
 
     private fun projectTitle(update: JsonValue, source: S): List<VerifiedConversationEvent> {
@@ -150,7 +146,12 @@ private val ACP_ASSISTANT_CONTENT_KINDS = setOf(
     "agent_message_chunk", "agent_message", "agent_thought_chunk", "agent_thought",
 )
 
-internal fun acpTimelineUpdateKind(update: JsonValue): String? = update.text("sessionUpdate") ?: update.text("type")
+internal val ACP_TOOL_UPDATE_KINDS = setOf("tool_call", "tool_call_update")
+
+internal fun acpTimelineUpdateKind(update: JsonValue, method: String = "session/update"): String? {
+    if (method != "session/update") return null
+    return update.text("sessionUpdate") ?: update.text("type")
+}
 
 internal fun isHiddenAcpTimelineUpdate(params: JsonValue, update: JsonValue): Boolean =
     RemoteBodyVisibility.isHidden(params) || RemoteBodyVisibility.isHidden(update)
@@ -243,10 +244,12 @@ internal fun identifiedAcpUserChunk(frame: JsonValue, nativeSessionId: String): 
     if (!matchesTimelineNativeSession(params, nativeSessionId)) return null
     val update = params.at("update") ?: params
     if (acpTimelineUpdateKind(update) != "user_message_chunk") return null
-    val messageId = update.text("messageId")?.takeIf { it.isNotBlank() } ?: return null
+    val messageId = update.acpUserMessageId() ?: return null
     val content = visibleAcpUserBlock(params, update) ?: return null
     return "remote-acp-user:message:$messageId" to content
 }
+
+internal fun JsonValue.acpUserMessageId(): String? = text("messageId")?.takeIf { it.isNotBlank() }
 
 internal fun visibleAcpUserBlock(params: JsonValue, update: JsonValue): JsonValue? {
     if (isHiddenAcpTimelineUpdate(params, update)) return null
