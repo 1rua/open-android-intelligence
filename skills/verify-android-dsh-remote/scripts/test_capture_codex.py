@@ -81,6 +81,10 @@ elif command[:1] == ["logcat"]:
                                                sentBytes=256, receivedBytes=511)),
             (stamp, 303, "OaiConnection", dict(type="HISTORY_PREFETCH_JOB", reason="NETWORK_CHANGED",
                                                result="ENDED", attempt=4, durationMs=500)),
+            (stamp, 303, "OaiConnection", dict(type="WS_ROLE_CLOSED", reason="DEVICE_REVOKED", result="closed")),
+            (stamp, 303, "OaiConnection", dict(type="STREAM_CLEANUP", reason="STREAM_CLOSE", result="FAILED")),
+            (stamp, 303, "OaiConnection", dict(type="WORKBENCH_RECONNECT_FINISHED", reason="ASSISTANT_VISIBLE",
+                                               result="RESTORED", attempt=5, ticket="secret-ticket")),
         ):
             print(f"{timestamp:.6f}   {pid}  45 D {tag}: {json.dumps(payload)}", flush=True)
         print(f"{stamp:.6f} 303 45 D OaiConnection: {{PRIVATE_BROKEN_JSON", flush=True)
@@ -155,7 +159,8 @@ class CaptureCodexTest(unittest.TestCase):
         self.assertEqual(records[0]["invalidHostTimestamps"], 1)
         android = [event for event in records if event.get("source") == "android"]
         host = [event for event in records if event.get("source") == "host"]
-        self.assertEqual([event.get("generation") for event in android], [7, 8, 8, None, None, None, None])
+        self.assertEqual([event.get("generation") for event in android], [7, 8, 8] + [None] * 7)
+        self.assertEqual([e["reason"] for e in android[-3:]], ["DEVICE_REVOKED", "STREAM_CLOSE", "ASSISTANT_VISIBLE"])
         self.assertEqual([event["type"] for event in host], [
             "HOST_LAN_READY", "HOST_PEER_ACCEPTED", "HOST_AUTHENTICATED", "HOST_RTC_FAILED",
             "HOST_PEER_DISCONNECTED", "HOST_SERVER_CLOSED", "HOST_CODEX_REPLAY",

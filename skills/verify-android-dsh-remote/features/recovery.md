@@ -24,12 +24,13 @@ Preconditions:
 ./apps/android/gradlew -p apps/android :gateway-client:testDebugUnitTest --tests RemoteSignalServiceHeartbeatTest
 ./apps/android/gradlew -p apps/android :app:testFullDebugUnitTest \
   --tests GatewayNetworkMonitorTest --tests RemoteNetworkContinuityTest --tests RemoteRuntimeRecoveryExperimentTest
-./apps/android/gradlew -p apps/android :conversation-ui:testDebugUnitTest --tests WorkbenchLocalSendRecoveryTest
+./apps/android/gradlew -p apps/android :conversation-ui:testDebugUnitTest --tests WorkbenchLocalSendRecoveryTest --tests WorkbenchRecoveryDispatchTest
 ```
 
 - **漫游**。在两台测试接入点间移动。原通道可回应时，属性刷新和瞬时丢失均不得导致重建。检查 `ANDROID_NETWORK_CALLBACK`、`NETWORK_CONFIRMATION` 和原连接代次。事件没发生时不能把原地等待当作漫游通过。
 - **断网和切网**。在受控测试网分别制造持续中断和切换到另一条可用网络，记录恢复网络时刻、首次恢复收发时刻及新路由。新路径可能走 Relay。每次恢复保留原会话，套用[故障门槛](README.md#归因和通过门槛)。
 - **未发新请求**。首次失联后 1～3 秒内完成接收端恢复。等待时点击发送一次，继续编辑下一条。只显示轻量状态，输入可用，Host 在恢复前收到 0 笔，恢复后收到唯一一笔且包含原文字和全部附件，下一条草稿不变。超过五秒仍未恢复时出现完整状态；原稿明确失败，恢复后仍为 0 笔，主动重试才增加 1 笔。
+- **临近截止时间**。在第 4.9 秒恢复。分别让订阅、线程准备、分片、最终写入的发送锁等待至第 5.1 秒，检查正文与附件提交次数均为 0。只允许明确未发的原稿手动重试。
 - **隔离旧请求**。分别复核切换会话和进程重启后不会自动提交。用[加密写入对照](control.md)丢弃对端接收后的确认，Host 的写入计数始终为 1。
 
 ## Gotchas
