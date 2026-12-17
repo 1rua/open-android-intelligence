@@ -622,7 +622,7 @@ class RemoteRuntime(
                     if (restored != expectedAccount && accountRuntime.account.value != restored) {
                         throw RemoteRpcException("ACCOUNT_AUTH_REQUIRED")
                     }
-                    runCatching { refreshHostsInternal() }.onFailure { if (it.isTrueCancellation()) throw it }
+                    refreshRecoveryDirectory(channel?.scope?.generation ?: 0L) { refreshHostsInternal() }
                     connectAndUpgradeCurrentWorkspaceLocked(restored, targetWorkspace)
                     AttemptResult.SUCCESS
                 } catch (failure: Exception) {
@@ -1900,7 +1900,7 @@ class RemoteRuntime(
         if (account != null && restored != account && accountRuntime.account.value != restored) {
             throw RemoteRpcException("ACCOUNT_AUTH_REQUIRED")
         }
-        runCatching { refreshHostsInternal() }.onFailure { if (it.isTrueCancellation()) throw it }
+        refreshRecoveryDirectory(channel?.scope?.generation ?: 0L) { refreshHostsInternal() }
         return restored
     }
 

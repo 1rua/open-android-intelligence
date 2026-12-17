@@ -3,6 +3,7 @@ package com.openandroidintelligence.mobile
 import android.database.sqlite.SQLiteException
 import android.util.Log
 import com.openandroidintelligence.conversation.data.remote.RemoteSessionException
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.mobile.diagnostics.WorkbenchConnectionTrace.ReconnectReason
 import com.openandroidintelligence.mobile.diagnostics.WorkbenchConnectionTrace.ReconnectResult
@@ -123,4 +124,12 @@ internal inline fun logManualReconnectCleanupFailure(code: String, action: () ->
         Log.w("RemoteRuntime", code)
         Unit
     }, block = action)
+}
+
+/** 目录不可达时仍可直连已选主机。只保留固定阶段，不输出请求或异常正文。 */
+internal inline fun refreshRecoveryDirectory(generation: Long, refresh: () -> Unit) {
+    runWorkspaceOperation(onFailure = {
+        GatewayLog.connectionEvent("WORKBENCH_DIRECTORY_REFRESH", generation, "DIRECTORY",
+            result = if (it is TimeoutCancellationException) "TIMEOUT" else "FAILED")
+    }, block = refresh)
 }

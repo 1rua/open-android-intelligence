@@ -287,6 +287,38 @@ class WorkbenchRecoveryDispatchTest {
         }
     }
 
+    @Test fun 发送锁等待期间切走会话禁止迟到写入原会话或新会话() = runTest {
+        val host = Host()
+        host.resume.complete(Unit)
+        val transport = BlockedTransport(host, "turn/start")
+        val rpc = RemoteRpcSession(host.scope, host.capabilities, transport, backgroundScope)
+        val repository = host.repository(this, object : RemoteRpcChannel by rpc {})
+        val controller = open(repository)
+        try {
+            controller.setRemoteConversationOnline(false, 5_000L)
+            controller.editDraft("原会话未发正文")
+            val client = requireNotNull(controller.enqueueDraft())
+            controller.setRemoteConversationOnline(true)
+            runCurrent()
+            assertTrue(transport.waiting.isCompleted)
+            controller.openThread(RemoteLocalIds.encode("other"))
+            runCurrent()
+            controller.editDraft("新会话未发正文")
+            transport.unlock.complete(Unit)
+            runCurrent()
+            assertTrue(host.prompts.isEmpty())
+            assertEquals("新会话未发正文", controller.state.value.draft)
+            controller.openThread(conversationId)
+            runCurrent()
+            assertEquals(client, controller.state.value.recoveryFailures.single().clientMessageId.value)
+        } finally {
+            transport.unlock.complete(Unit)
+            controller.close()
+            repository.close()
+            rpc.close()
+        }
+    }
+
     private fun TestScope.open(repository: RemoteConversationRepository, uploads: AttachmentSubmissionUploads? = null) =
         WorkbenchController(workbenchTestScope(), repository, repository.commandCatalog,
             { ConversationScope("profile", "gateway", "account", "install") },

@@ -40,11 +40,15 @@ import org.robolectric.shadows.ShadowNetwork
 class RemoteRuntimeRecoveryExperimentTest : RemoteRuntimeRedesignTestSupport() {
     private val clock = RecoveryClock()
     private val directory = MutableStateFlow<List<RemoteHostDevice>>(emptyList())
+    private var directoryOffline = false
     private val forcedControlAttempts = AtomicInteger()
 
     override fun accountBoundary(): RemoteAccountConnection = object : RemoteAccountConnection by connection {
         override val hosts = directory
-        override suspend fun listHosts() = directory.value.ifEmpty { connection.listHosts() }
+        override suspend fun listHosts(): List<RemoteHostDevice> {
+            if (directoryOffline) throw java.io.IOException("private-directory-error")
+            return directory.value.ifEmpty { connection.listHosts() }
+        }
         override fun forceClientControlReconnect() {
             forcedControlAttempts.incrementAndGet()
         }
@@ -115,6 +119,27 @@ class RemoteRuntimeRecoveryExperimentTest : RemoteRuntimeRedesignTestSupport() {
             assertEquals(0, forcedControlAttempts.get())
         } finally {
             connection.closeHook = {}
+        }
+    }
+
+    @Test
+    fun 目录刷新暂时不可达时记录脱敏结果并恢复原工作区() = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary(backend = "codex", session = CODEX_SESSION)
+        val initial = requireNotNull(runtime.controller.value)
+        val previous = GatewayLog.sink
+        val events = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        GatewayLog.sink = { tag, line -> if (tag == "OaiConnection") events.add(line) }
+        try {
+            directoryOffline = true
+            runtime.reconnectInPlace().finish()
+            assertSame(initial, runtime.controller.value)
+            assertTrue(initial.state.value.isOnline)
+            assertTrue(events.none { it.contains("private-directory-error") })
+            assertTrue(events.any { JSONObject(it).optString("type") == "WORKBENCH_DIRECTORY_REFRESH" })
+        } finally {
+            directoryOffline = false
+            GatewayLog.sink = previous
         }
     }
 
