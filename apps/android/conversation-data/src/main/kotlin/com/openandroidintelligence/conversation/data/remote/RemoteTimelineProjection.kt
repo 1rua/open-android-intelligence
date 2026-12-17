@@ -822,7 +822,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val update = params.at("update") ?: params
         val kind = acpTimelineUpdateKind(update, method)
         if (RemoteBodyVisibility.isHidden(value)) return when (kind) {
-            "user_message_chunk" -> beforeAcpUserChunk(update.acpUserMessageId(), source, hasVisibleBody = false)
+            "user_message_chunk" -> beforeAcpUserChunk(update.acpUserMessageId(), source, hasUserBlock = false)
             else -> emptyList()
         }
         val explicit = explicitNativeFrameTurn(params, update)
@@ -1698,7 +1698,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     private fun projectAcpUserChunk(params: JsonValue, update: JsonValue, source: Source): List<VerifiedConversationEvent> {
         val messageId = update.acpUserMessageId()
         val chunk = visibleAcpUserBlock(params, update)
-        val finalized = beforeAcpUserChunk(messageId, source, hasVisibleBody = chunk != null)
+        val finalized = beforeAcpUserChunk(messageId, source, hasUserBlock = chunk != null)
         if (chunk == null) return finalized
         // 缺少明确的消息 ID 时不能猜测分片的消息边界。
         val id = messageId?.let { "remote-acp-user:message:$it" } ?: nextAcpId("remote-acp-user")
@@ -1725,11 +1725,11 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         return freezeAcpExecutionSegment(source.time)
     }
 
-    private fun beforeAcpUserChunk(messageId: String?, source: Source, hasVisibleBody: Boolean): List<VerifiedConversationEvent> {
-        if (!source.historical) return emptyList()
-        val startsTurn = messageId == null || acpHistoricalUserIds.add(messageId)
-        return acpMessageId?.takeIf { acpTurnHadContent && startsTurn && (hasVisibleBody || it.startsWith("history-acp:")) }
-            ?.let { finishAcpContent(it, source, endsSegment = !hasVisibleBody) }.orEmpty()
+    private fun beforeAcpUserChunk(messageId: String?, source: Source, hasUserBlock: Boolean): List<VerifiedConversationEvent> {
+        if (!source.historical || (messageId != null && !acpHistoricalUserIds.add(messageId))) return emptyList()
+        // 合法用户块在正文净化后也可能为空，始终将分界保存在前一段。
+        return acpMessageId?.takeIf { acpTurnHadContent && (hasUserBlock || it.startsWith("history-acp:")) }
+            ?.let { finishAcpContent(it, source, endsSegment = true) }.orEmpty()
     }
 
     private fun upsertAcpUserContent(id: String, content: List<JsonValue>, source: Source): List<VerifiedConversationEvent> =

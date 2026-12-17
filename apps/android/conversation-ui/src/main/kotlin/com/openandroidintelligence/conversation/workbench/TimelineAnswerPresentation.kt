@@ -127,15 +127,17 @@ internal class TimelineRowPresentation {
         }
         // 先认领各段的默认键，避免一个段的后缀占用另一段的默认键。
         processes.forEach { item ->
-            val preferredKey = "turn-process-row:${item.key}"
+            val preferredKey = item.preferredProcessKey
             if (item.key !in keysBySegment && usedKeys.add(preferredKey)) keysBySegment[item.key] = preferredKey
         }
         processes.forEach { item ->
-            keysBySegment.getOrPut(item.key) { reserveProcessKey("turn-process-row:${item.key}", item.run, usedKeys) }
+            keysBySegment.getOrPut(item.key) { reserveProcessKey(item.preferredProcessKey, item.run, usedKeys) }
         }
         previousProcessKeys = keysBySegment
         return keysBySegment
     }
+
+    private val TimelineDisplayItem.Execution.preferredProcessKey: String get() = "turn-process-row:$key"
 
     private fun separateProcessAndAnswer(
         item: TimelineDisplayItem.Execution,

@@ -38,17 +38,30 @@ class AcpHistoryTurnBoundaryRepositoryTest {
     }
 
     @Test fun `隐藏用户通知两侧引用同一显式轮次时仍保留回复的分段边界`() = runTest {
+        assertSharedTurnBoundary(user("u2", "隐藏输入", hidden = true))
+    }
+
+    @Test fun `可信用户分片净化后为空时仍要隔开同一轮次两侧的执行步骤`() = runTest {
+        assertSharedTurnBoundary(user("u2", "   "))
+        assertSharedTurnBoundary(user("u2", "<system-reminder>hidden</system-reminder>"))
+    }
+
+    private suspend fun TestScope.assertSharedTurnBoundary(separator: JsonValue) {
         val turnId = "shared-turn"
         val records = listOf(
             frame(user("u1", "第一次提问"), turnId = turnId),
             frame(obj("sessionUpdate" to "agent_thought_chunk", "delta" to "第一轮思考"), turnId = turnId),
             frame(assistant("第一轮回答"), turnId = turnId),
-            frame(user("u2", "隐藏输入", hidden = true), turnId = turnId),
+            frame(separator, turnId = turnId),
+            frame(obj("sessionUpdate" to "agent_thought_chunk", "delta" to "第二轮思考"), turnId = turnId),
             frame(assistant("第二轮回答"), turnId = turnId),
         )
         withRepository(records) { repository, _, _ ->
-            val replies = repository.readRecentHistory(session).messages.filter { it.sender == "assistant" }
+            val rows = repository.readRecentHistory(session).messages
+            assertEquals(listOf("user", "assistant", "assistant"), rows.map { it.sender })
+            val replies = rows.drop(1)
             assertEquals(listOf("第一轮回答", "第二轮回答"), replies.map { it.body() })
+            assertEquals(listOf("第一轮思考", "第二轮思考"), replies.map { it.reasoning.single().text })
             assertEquals(listOf(turnId, turnId), replies.map { it.generationId })
             assertEquals(listOf(true, false), replies.map { it.endsExecutionSegment })
         }
