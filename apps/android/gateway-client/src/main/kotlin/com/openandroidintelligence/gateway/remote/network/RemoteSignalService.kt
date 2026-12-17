@@ -68,7 +68,6 @@ internal class RemoteSignalService(
     private val limits get() = control.limits
     private val negotiated get() = control.negotiated
     private val ready = control.firstReady
-
     suspend fun startHost() { check(identityScope.role == RemoteRole.HOST); startControl() }
     suspend fun startClient() { check(identityScope.role == RemoteRole.CLIENT); startControl() }
     private suspend fun startControl() {
@@ -109,6 +108,7 @@ internal class RemoteSignalService(
     }
     private fun openControl(attempt: Long, failed: (String) -> Unit) = createTransport {
         RemoteSocket(api.http, websocketUrl(api.origin), controlEpoch = trace.epoch, attempt = attempt, onFailure = failed,
+            pendingClientSelection = ::selectingClient,
             endTunnel = { id, code -> tunnels[id]?.takeIf { controlAttempt == attempt }?.fail(code, source = TunnelEnd.REMOTE_ERROR) != null })
     }
     private fun retainAuthorizedTunnels(reason: String): Boolean {
@@ -153,18 +153,18 @@ internal class RemoteSignalService(
             id, peer -> newTunnel(id, peer, payload, attempt)
         }
     }
+    private fun selectingClient() = identityScope.role == RemoteRole.CLIENT && !clientResult.isCompleted
     private fun handleConnectionError(frame: RemoteControlFrame) {
         val payload = frame.payload
         val code = payload.optionalText("code") ?: "CONNECTION_FAILED"
         val connectionId = payload.optionalText("connectionId")
-        val pendingSelection = identityScope.role == RemoteRole.CLIENT && !clientResult.isCompleted
         if (connectionId != null) {
             val tunnel = tunnels[connectionId]
             if (tunnel != null) tunnel.fail(code, source = TunnelEnd.REMOTE_ERROR)
-            else if (pendingSelection && frame.type == "connect.rejected") clientResult.completeExceptionally(RemoteRpcException(code))
+            else if (selectingClient() && frame.type == "connect.rejected") clientResult.completeExceptionally(RemoteRpcException(code))
             return
         }
-        if (!pendingSelection || code !in setOf("HOST_OFFLINE", "MEMBERSHIP_REQUIRED", "CAPABILITY_NOT_SUPPORTED")) {
+        if (!selectingClient() || code !in setOf("HOST_OFFLINE", "MEMBERSHIP_REQUIRED", "CAPABILITY_NOT_SUPPORTED")) {
             throw RemoteRpcException(code)
         }
         clientResult.completeExceptionally(RemoteRpcException(code))

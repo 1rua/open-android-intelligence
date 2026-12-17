@@ -93,6 +93,14 @@ class RemoteControlLeaseInteropTest {
         }
     }
 
+    @Test fun 授权阻塞期间无连接编号的角色撤权先于断网生效() = runBlocking {
+        LeasePair().use { pair ->
+            pair.open()
+            pair.pauseNextAuthorization()
+            pair.revokeRole()
+        }
+    }
+
     @Test fun 旧控制连接的授权结果不能借用新连接接纳候选() = runBlocking {
         LeasePair().use { pair ->
             val channel = pair.open()
@@ -264,6 +272,13 @@ private class LeasePair(private val accept: Boolean = true) : AutoCloseable {
         withTimeout(2_000) { oldReadDone.await() }
         assertEquals(null, host.service.activeTransport(pendingConnection))
         assertEquals(1, frames.count { it == "connect.accepted" })
+    }
+
+    suspend fun revokeRole() {
+        assertTrue(host.send("error", obj("code" to "PERMISSION_DENIED", "message" to "private-role")))
+        host.controlSocket.close(1001, "control")
+        assertEquals("PERMISSION_DENIED", withTimeout(2_000) { host.ended.await() })
+        assertEquals(null, host.service.activeTransport(connection))
     }
 
     suspend fun revokeBeforeDisconnect() {

@@ -36,6 +36,7 @@ internal class RemoteSocket(
     private val controlEpoch: Long = 0L,
     private val generation: Long = 0L,
     private val attempt: Long = 0L,
+    private val pendingClientSelection: () -> Boolean = { false },
     private val endTunnel: (String, String) -> Boolean = { _, _ -> false },
     private val onFailure: (String) -> Unit,
 ) {
@@ -125,7 +126,8 @@ internal class RemoteSocket(
         }
         val id = frame.payload.optionalText("connectionId")
         if (id != null) return endTunnel(id, code)
-        if (code !in ROLE_TERMINALS) return false
+        // 选站期间的成员资格拒绝属于当前选择。其余角色终态与常规控制帧处理共用同一清单。
+        if (code == "MEMBERSHIP_REQUIRED" && pendingClientSelection()) return false
         fail(code, webSocket::cancel) { connectionEvent("WS_ROLE_CLOSED", code, "closed") }
         return true
     }
@@ -189,7 +191,6 @@ internal class RemoteSocket(
     }
 
     private companion object {
-        val ROLE_TERMINALS = setOf("DEVICE_REVOKED", "CONNECTION_REPLACED", "TOKEN_EXPIRED", "TOKEN_REUSED", "AUTH_INVALID")
         const val RECEIVE_DELAY_THRESHOLD_MS = 250L
         const val RECEIVE_DELAY_LOG_INTERVAL_MS = 5_000L
     }
