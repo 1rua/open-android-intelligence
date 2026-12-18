@@ -105,6 +105,9 @@ jobs:
 
       - uses: ./.github/actions/android-sdk
 
+      - name: 用 Android SDK 验证发布包压缩、验签和体积边界
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s apps/android/tools -p 'test_distribution_apk.py'
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
         with:

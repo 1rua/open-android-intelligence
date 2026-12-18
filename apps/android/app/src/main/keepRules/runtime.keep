@@ -1,0 +1,24 @@
+# 固定版 WebRTC 没有随包规则。原生库按类名、方法名和签名注册及回调 Java。
+-keep class org.webrtc.** { *; }
+# 仅保留原生入口。150.7871.04 未携带 setJniClassLoader 的可选实现 JniZeroJni，
+# 原生初始化调用的是带 CalledByNative 标记的 init，不需要手动覆盖类加载器。
+-keepclasseswithmembers,includedescriptorclasses class org.jni_zero.** {
+    @org.jni_zero.CalledByNative <methods>;
+}
+
+# EdDSASecurityProvider 用字符串登记算法实现，插件验签时由系统反射调用无参构造。
+-keep class net.i2p.crypto.eddsa.KeyFactory { public <init>(); }
+-keep class net.i2p.crypto.eddsa.KeyPairGenerator { public <init>(); }
+-keep class net.i2p.crypto.eddsa.EdDSAEngine { public <init>(); }
+
+# 持久化记录和跨进程消息按枚举常量名往返，保留这些字段的原名。
+-keepclassmembers enum com.openandroidintelligence.** {
+    public static final ** *;
+}
+
+# 崩溃脱敏器验证包前缀及实际声明的方法。保留存活的自有符号名，仍允许裁剪、内联。
+# 也覆盖由系统配置、助理进程和快捷入口按完整类名引用的组件。
+-keep,allowshrinking,allowoptimization class com.openandroidintelligence.** {
+    <methods>;
+}
+-keepattributes SourceFile,LineNumberTable

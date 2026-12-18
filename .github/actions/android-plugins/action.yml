@@ -1,0 +1,49 @@
+name: 构建六个内置插件
+description: 在独立任务中编译 WASM 并签出设备插件，APK 构建只接收成品。
+inputs:
+  signing-key-base64:
+    description: 插件作者签名密钥
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version: "24.18.0"
+        cache: npm
+        cache-dependency-path: plugin-tooling/package-lock.json
+
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: 1.90.0
+        targets: wasm32-unknown-unknown
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: plugins -> plugins/target
+
+    - name: 编译插件
+      shell: bash
+      run: |
+        cargo +1.90.0 build --locked --target wasm32-unknown-unknown --release --manifest-path plugins/Cargo.toml \
+          -p open-android-intelligence-notifications -p open-android-intelligence-sms \
+          -p open-android-intelligence-call-log -p open-android-intelligence-screen-reader \
+          -p open-android-intelligence-screen-capture -p open-android-intelligence-screen-control
+        npm ci --prefix plugin-tooling
+
+    - name: 签出插件包
+      shell: bash
+      env:
+        OAI_PLUGIN_SIGNING_KEY_BASE64: ${{ inputs.signing-key-base64 }}
+      run: |
+        test -n "$OAI_PLUGIN_SIGNING_KEY_BASE64"
+        umask 077
+        mkdir -p .worktrees/trash
+        seed=$(mktemp "$RUNNER_TEMP/oai-plugin-seed.XXXXXXXX")
+        trap 'mv "$seed" .worktrees/trash/' EXIT
+        printf '%s' "$OAI_PLUGIN_SIGNING_KEY_BASE64" | base64 --decode > "$seed"
+        unset OAI_PLUGIN_SIGNING_KEY_BASE64
+        mkdir -p "$RUNNER_TEMP/signed-plugins"
+        OPEN_ANDROID_INTELLIGENCE_PLUGIN_SIGNING_KEY_FILE="$seed" \
+          npm run build:android-plugins --prefix plugin-tooling -- "$RUNNER_TEMP/signed-plugins"

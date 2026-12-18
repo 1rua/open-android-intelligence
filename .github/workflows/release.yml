@@ -44,45 +44,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Setup Node.js for signed device packages
-        uses: actions/setup-node@v7
+      - uses: ./.github/actions/android-plugins
         with:
-          node-version: "24.18.0"
-          cache: npm
-          cache-dependency-path: plugin-tooling/package-lock.json
-
-      # 内置插件各自是一个 crate,统一用锁定工具链编译 WASM。
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.90.0
-          targets: wasm32-unknown-unknown
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: plugins -> plugins/target
-
-      - name: Build the bundled plugin WASM
-        run: |
-          cargo +1.90.0 build --locked --target wasm32-unknown-unknown --release --manifest-path plugins/Cargo.toml -p open-android-intelligence-notifications -p open-android-intelligence-sms -p open-android-intelligence-call-log -p open-android-intelligence-screen-reader -p open-android-intelligence-screen-capture -p open-android-intelligence-screen-control
-          npm ci --prefix plugin-tooling
-
-      - name: Sign the bundled plugin packages
-        env:
-          OAI_PLUGIN_SIGNING_KEY_BASE64: ${{ secrets.OAI_PLUGIN_SIGNING_KEY_BASE64 }}
-        run: |
-          if [ -z "$OAI_PLUGIN_SIGNING_KEY_BASE64" ]; then
-            echo "::error::OAI_PLUGIN_SIGNING_KEY_BASE64 is required."
-            exit 1
-          fi
-          umask 077
-          OAI_PLUGIN_KEY_FILE="$RUNNER_TEMP/oai-plugin-seed.bin"
-          trap 'if [ -f "$OAI_PLUGIN_KEY_FILE" ]; then mkdir -p "$RUNNER_TEMP/open-android-intelligence-trash"; mv "$OAI_PLUGIN_KEY_FILE" "$RUNNER_TEMP/open-android-intelligence-trash/oai-plugin-seed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.bin"; fi' EXIT
-          printf '%s' "$OAI_PLUGIN_SIGNING_KEY_BASE64" | base64 --decode > "$OAI_PLUGIN_KEY_FILE"
-          mkdir -p "$RUNNER_TEMP/signed-plugins"
-          OPEN_ANDROID_INTELLIGENCE_PLUGIN_SIGNING_KEY_FILE="$OAI_PLUGIN_KEY_FILE" \
-            npm run build:android-plugins --prefix plugin-tooling -- "$RUNNER_TEMP/signed-plugins"
+          signing-key-base64: ${{ secrets.OAI_PLUGIN_SIGNING_KEY_BASE64 }}
 
       - name: Set signed artifact name
         id: artifact-name
@@ -95,6 +59,7 @@ jobs:
           name: ${{ steps.artifact-name.outputs.name }}
           path: ${{ runner.temp }}/signed-plugins
           if-no-files-found: error
+          compression-level: 9
           retention-days: 1
 
   build-stable-apk:
@@ -160,47 +125,18 @@ jobs:
           name: ${{ needs.sign-plugin-packages.outputs.signed-artifact-name }}
           path: ${{ runner.temp }}/signed-plugins
 
-      - name: Set the bundled plugins directory
-        run: echo "OAI_BUNDLED_PLUGINS_DIR=$RUNNER_TEMP/signed-plugins" >> "$GITHUB_ENV"
-
-      - name: Prepare release signing key
-        working-directory: apps/android
+      - name: 构建并检查完整签名 APK
         env:
           OAI_RELEASE_KEYSTORE_BASE64: ${{ secrets.OAI_RELEASE_KEYSTORE_BASE64 }}
-          OAI_RELEASE_KEYSTORE: ${{ runner.temp }}/oai-release.keystore
           OAI_RELEASE_STORE_PASSWORD: ${{ secrets.OAI_RELEASE_STORE_PASSWORD }}
           OAI_RELEASE_KEY_ALIAS: ${{ secrets.OAI_RELEASE_KEY_ALIAS }}
           OAI_RELEASE_KEY_PASSWORD: ${{ secrets.OAI_RELEASE_KEY_PASSWORD }}
-        run: |
-          test -n "$OAI_RELEASE_KEYSTORE_BASE64"
-          test -n "$OAI_RELEASE_STORE_PASSWORD"
-          test -n "$OAI_RELEASE_KEY_ALIAS"
-          test -n "$OAI_RELEASE_KEY_PASSWORD"
-          umask 077
-          printf '%s' "$OAI_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$OAI_RELEASE_KEYSTORE"
+        run: bash apps/android/tools/build_distribution_apk.sh release
 
-      - name: Build privately signed Full Release APK
-        working-directory: apps/android
-        env:
-          OAI_RELEASE_KEYSTORE: ${{ runner.temp }}/oai-release.keystore
-          OAI_RELEASE_STORE_PASSWORD: ${{ secrets.OAI_RELEASE_STORE_PASSWORD }}
-          OAI_RELEASE_KEY_ALIAS: ${{ secrets.OAI_RELEASE_KEY_ALIAS }}
-          OAI_RELEASE_KEY_PASSWORD: ${{ secrets.OAI_RELEASE_KEY_PASSWORD }}
+      - name: 提供独立复验所需的构建信息和六个原始插件
         run: |
-          trap 'if [ -f "$OAI_RELEASE_KEYSTORE" ]; then mkdir -p "$RUNNER_TEMP/open-android-intelligence-trash"; mv "$OAI_RELEASE_KEYSTORE" "$RUNNER_TEMP/open-android-intelligence-trash/oai-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.keystore"; fi' EXIT
-          chmod +x gradlew
-          ./gradlew :app:assembleFullRelease -Poai.requireBundledPlugins=true --stacktrace
-
-      # 六个 .alp 一起进入 stable-apk-inputs,供下游 verify-stable-apk 逐个校验。
-      - name: Stage APK build inputs
-        run: |
-          mkdir -p "$RUNNER_TEMP/stable-apk-inputs"
-          cp apps/android/app/build/outputs/apk/full/release/app-full-release.apk "$RUNNER_TEMP/stable-apk-inputs/"
-          cp apps/android/app/build/outputs/apk/full/release/output-metadata.json "$RUNNER_TEMP/stable-apk-inputs/"
           cp "$RUNNER_TEMP/oai-release-metadata.json" "$RUNNER_TEMP/stable-apk-inputs/"
-          for package in notifications sms call-log screen-reader screen-capture screen-control; do
-            cp "$OAI_BUNDLED_PLUGINS_DIR/$package.alp" "$RUNNER_TEMP/stable-apk-inputs/$package.alp"
-          done
+          cp "$RUNNER_TEMP/signed-plugins/"*.alp "$RUNNER_TEMP/stable-apk-inputs/"
 
       - name: Set APK input artifact name
         id: artifact-name
@@ -212,6 +148,7 @@ jobs:
           name: ${{ steps.artifact-name.outputs.name }}
           path: ${{ runner.temp }}/stable-apk-inputs
           if-no-files-found: error
+          compression-level: 9
           retention-days: 1
 
   verify-stable-apk:
@@ -243,14 +180,13 @@ jobs:
           name: ${{ needs.build-stable-apk.outputs.apk-artifact-name }}
           path: ${{ runner.temp }}/stable-apk-inputs
 
-      # 六个插件资产逐一与 stable-apk-inputs 中暂存的包逐字节比对。
-      - name: Verify the bundled plugin packages
+      - uses: ./.github/actions/android-sdk
+
+      - name: 独立复验正式包及六个内置插件
         run: |
-          for package in notifications sms call-log screen-reader screen-capture screen-control; do
-            python3 apps/android/tools/verify_bundled_plugins.py \
-              --apk "$RUNNER_TEMP/stable-apk-inputs/app-full-release.apk" \
-              --package "$package=$RUNNER_TEMP/stable-apk-inputs/$package.alp"
-          done
+          python3 apps/android/tools/distribution_apk.py verify --variant release \
+            --apk "$RUNNER_TEMP/stable-apk-inputs/app-full-release.apk" \
+            --plugins "$RUNNER_TEMP/stable-apk-inputs"
 
       - name: Prepare release notes from the merged PR
         env:
@@ -278,6 +214,7 @@ jobs:
           name: ${{ steps.artifact-name.outputs.name }}
           path: ${{ runner.temp }}/release-assets
           if-no-files-found: error
+          compression-level: 9
           retention-days: 1
 
   publish-stable:

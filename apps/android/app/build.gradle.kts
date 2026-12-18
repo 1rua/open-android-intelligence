@@ -236,12 +236,18 @@ val releaseSigningSnapshot = ReleaseSigningSnapshot(
     keyPassword = releaseKeyPassword,
 )
 
+// 仅分发流水线显式开启，日常调试、仪表测试和模拟器仍使用标准包。
+val distributionApk = providers.gradleProperty("oai.distributionApk").map(String::toBooleanStrict).orElse(false).get()
+// 更新检查与打包共用发行架构，本机构建即使支持模拟器也按发行包判断兼容性。
+val distributionAbi = "arm64-v8a"
+
 android {
     namespace = "com.openandroidintelligence.mobile"
     defaultConfig {
         applicationId = "com.openandroidintelligence.mobile"
         versionName = appVersionName
         versionCode = appVersionCode
+        buildConfigField("String", "DISTRIBUTION_ABI", "\"$distributionAbi\"")
         buildConfigField("String", "UPDATE_CHANNEL", "\"$appReleaseChannel\"")
         buildConfigField("String", "GIT_COMMIT", "\"$appCommit\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -251,6 +257,7 @@ android {
     productFlavors {
         create("full") {
             dimension = "distribution"
+            if (distributionApk) ndk.abiFilters += distributionAbi
             buildConfigField("boolean", "ALLOW_RUNTIME_PLUGINS", "true")
             buildConfigField("boolean", "ALLOW_DEVELOPER_TRUST_MODE", "true")
         }
@@ -288,9 +295,13 @@ android {
             }
         }
     }
-    buildTypes.getByName("release") {
-        isDebuggable = false
-        signingConfig = signingConfigs.getByName("release")
+    buildTypes {
+        // 只启用代码和资源缩减，不改变调试标志、源码集、日志或签名身份。
+        if (distributionApk) configureEach { optimization { enable = true } }
+        getByName("release") {
+            isDebuggable = false
+            signingConfig = signingConfigs.getByName("release")
+        }
     }
     testOptions.unitTests.apply {
         isIncludeAndroidResources = true
@@ -320,10 +331,20 @@ android {
     }
 }
 
-// Let AGP own the generated asset and its producer instead of exposing a raw
-// sourceSets directory that Lint models read without a dependency. Play has no bundle.
 androidComponents {
+    // 构建类型与 Play 共用，恢复其默认配置，避免分发参数改变 Play 包。
+    if (distributionApk) {
+        beforeVariants(selector().withFlavor("distribution" to "play")) { variant ->
+            variant.isMinifyEnabled = false
+            variant.shrinkResources = false
+        }
+    }
     onVariants(selector().withFlavor("distribution" to "full")) { variant ->
+        if (distributionApk) {
+            variant.packaging.dex.useLegacyPackaging.set(true)
+            variant.packaging.jniLibs.useLegacyPackaging.set(true)
+        }
+        // 将资产目录与生产任务一并交给 AGP，确保缩减资源后仍随包交付签名插件。
         variant.sources.assets?.addGeneratedSourceDirectory(stageBundledPlugins, StageBundledPlugins::outputDirectory)
     }
 }

@@ -41,7 +41,8 @@ def test_android_build_prepares_required_sdk_before_gradle(workflow, job):
 
     config = yaml.safe_load((REPO_ROOT / workflow).read_text(encoding="utf-8"))
     steps = config["jobs"][job]["steps"] if job else config["runs"]["steps"]
-    build = next(i for i, step in enumerate(steps) if "./gradlew" in step.get("run", ""))
+    build = next(i for i, step in enumerate(steps)
+                 if any(tool in step.get("run", "") for tool in ("./gradlew", "build_distribution_apk.sh")))
     packages = _android_sdk_packages(steps[:build])
     assert {"platform-tools", "platforms;android-37.1", "build-tools;36.0.0"} <= packages
 
@@ -250,7 +251,7 @@ def test_full_ci_preserves_android_release_tool_regressions():
     commands = "\n".join(step.get("run", "") for job in jobs.values() for step in job.get("steps", []))
     for filename in ("test_app_release_metadata.py", "test_extract_package_version.py",
                      "test_prepare_release_notes.py", "test_bundled_plugins.py",
-                     "test_sync_release_tag.py"):
+                     "test_sync_release_tag.py", "test_distribution_apk.py"):
         assert f"unittest discover -s apps/android/tools -p '{filename}'" in commands
 
 
@@ -430,3 +431,50 @@ def test_ci_skips_draft_prs_and_robolectric_cache_persists_on_failure():
     ]
     assert len(lane_cache_steps) == 1
     assert lane_cache_steps[0]["with"].get("save-always") is True
+
+
+@pytest.mark.parametrize(("workflow", "job", "variant"), [
+    ("android-apk", "apk", "debug"),
+    ("dev-release", "build-and-publish", "debug"),
+    ("release", "build-stable-apk", "release"),
+])
+def test_only_verified_distribution_apks_reach_uploads(workflow, job, variant):
+    """发布凭据只注入各自的步骤，上传必须经过统一的分发包检查。"""
+    import yaml
+
+    jobs = yaml.safe_load((REPO_ROOT / f".github/workflows/{workflow}.yml").read_text())["jobs"]
+    plugin_job = jobs["sign-plugin-packages"]
+    assert "secrets.OAI_PLUGIN_SIGNING_KEY_BASE64" in str(plugin_job)
+    assert "secrets.OAI_RELEASE_" not in str(plugin_job)
+    steps = jobs[job]["steps"]
+    assert "sign-plugin-packages" in jobs[job]["needs"]
+    assert "secrets.OAI_PLUGIN_SIGNING_KEY_BASE64" not in str(steps)
+    build = next(i for i, s in enumerate(steps) if s.get("run") == f"bash apps/android/tools/build_distribution_apk.sh {variant}")
+    assert not steps[build].get("if")
+    assert "secrets.OAI_RELEASE_KEYSTORE_BASE64" in str(steps[build]["env"])
+    assert "secrets.OAI_RELEASE_" not in str(steps[build + 1:])
+    for name, config in jobs.items():
+        for step in config.get("steps", []):
+            if step.get("uses", "").startswith("actions/upload-artifact@") and name != "sign-plugin-packages":
+                assert step["with"]["compression-level"] == 9
+                assert step["with"]["if-no-files-found"] == "error"
+    upload = next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/upload-artifact@"))
+    assert build < upload
+    if variant == "debug":
+        assert "release-assets/app-full-debug.apk" in steps[upload]["with"]["path"]
+        assert "release-assets/oai-update.json" in steps[upload]["with"]["path"]
+        assert "app_release_metadata.py manifest" in str(steps[build + 1:upload])
+    else:
+        verify = jobs["verify-stable-apk"]
+        assert "distribution_apk.py verify --variant release" in str(verify)
+        assert "secrets.OAI_RELEASE_" not in str(verify)
+        assert "verify-stable-apk" in jobs["publish-stable"]["needs"]
+
+
+def test_ordinary_android_ci_remains_independent_of_distribution():
+    """常规回归无需启用真机分发参数。"""
+    source = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+    assert "./gradlew check :app:assembleFullDebug" in source
+    assert "build_distribution_apk.sh" not in source
+    assert "-Poai.distributionApk" not in source
+    assert "secrets.OAI_RELEASE_" not in source

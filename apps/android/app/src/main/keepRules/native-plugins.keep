@@ -1,0 +1,17 @@
+# 外部 DEX 的实现不在宿主编译输入里，保留两套入口、默认实现和跨包数据结构。
+-keep,includedescriptorclasses interface com.openandroidintelligence.kernel.NativePlugin { *; }
+-keep,includedescriptorclasses interface com.openandroidintelligence.plugin.ui.NativeUiProvider { *; }
+-keep,includedescriptorclasses class com.openandroidintelligence.plugin.ui.NativeUiProvider$DefaultImpls { *; }
+-keep,includedescriptorclasses class com.openandroidintelligence.plugin.ui.NativeUiContext { *; }
+-keep,includedescriptorclasses class com.openandroidintelligence.plugin.ui.NativeUiMessage { *; }
+
+# Render 编译后的参数含 Composer，回调和默认实现也会从插件直接调用宿主运行时。
+-keep,includedescriptorclasses interface androidx.compose.runtime.Composer { *; }
+-keep,includedescriptorclasses interface androidx.compose.runtime.ScopeUpdateScope { *; }
+-keep class androidx.compose.runtime.ComposerKt { public *; }
+-keep interface kotlin.jvm.functions.Function0 { *; }
+-keep interface kotlin.jvm.functions.Function1 { *; }
+-keep interface kotlin.jvm.functions.Function2 { *; }
+-keep class kotlin.Unit { *; }
+-keep class kotlin.jvm.internal.Intrinsics { public *; }
+-keep class kotlin.jvm.internal.Lambda { *; }

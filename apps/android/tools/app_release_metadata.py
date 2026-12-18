@@ -6,11 +6,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 from extract_package_version import extract_package_version
 
@@ -118,14 +118,17 @@ def find_android_tool(name: str) -> Path:
     raise ValueError(f"Android SDK tool not found: {name}")
 
 
-def apk_identity(apk: Path) -> dict:
-    result = subprocess.run(
+def apk_badging(apk: Path) -> str:
+    return subprocess.run(
         [str(find_android_tool("aapt2")), "dump", "badging", str(apk.resolve())],
         check=True, capture_output=True, text=True,
-    )
+    ).stdout
+
+
+def apk_identity(apk: Path) -> dict:
     package = re.search(
         r"^package: name='([^']+)' versionCode='([0-9]*)' versionName='([^']+)'",
-        result.stdout, flags=re.MULTILINE,
+        apk_badging(apk), flags=re.MULTILINE,
     )
     if not package:
         raise ValueError("Could not read package name and version from the APK manifest")
@@ -156,9 +159,9 @@ _SCHEME_INDEXED_SIGNER_DIGEST = re.compile(
 )
 
 
-def signing_digest(apk: Path) -> str:
+def signing_digest(apk: Path, *verify_options: str) -> str:
     result = subprocess.run(
-        [str(find_android_tool("apksigner")), "verify", "--print-certs", str(apk.resolve())],
+        [str(find_android_tool("apksigner")), "verify", "--print-certs", *verify_options, str(apk.resolve())],
         check=True, capture_output=True, text=True,
     )
     legacy = _LEGACY_SIGNER_DIGEST.findall(result.stdout)
@@ -184,6 +187,9 @@ def verified_manifest(metadata: dict, output_metadata: dict, apk: Path, digest: 
     if len(elements) != 1:
         raise ValueError("Update releases require one complete APK, not split APKs")
     element = elements[0]
+    # 单个按架构或密度筛出的拆分包也无法独立完成原地升级。
+    if element.get("filters") or element.get("type") == "ONE_OF_MANY":
+        raise ValueError("更新包必须是单个完整 APK")
     if (
         output_metadata.get("applicationId") != metadata["applicationId"]
         or element.get("versionName") != metadata["versionName"]
