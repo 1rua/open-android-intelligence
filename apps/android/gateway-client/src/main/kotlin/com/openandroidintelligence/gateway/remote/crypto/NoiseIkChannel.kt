@@ -34,20 +34,19 @@ class NoiseIkChannel private constructor(
         val privateCopy = requireKey(localPrivateKey)
         val ephemeralCopy = fixedEphemeralPrivateKey?.let(::requireKey)
         try {
-            val state = HandshakeState(
-                RemoteProtocol.NOISE_SUITE,
-                if (role == NoiseRole.CLIENT_INITIATOR) HandshakeState.INITIATOR else HandshakeState.RESPONDER,
-            )
-            handshake = state
-            val prologue = binding.prologue()
-            state.setPrologue(prologue, 0, prologue.size)
-            state.localKeyPair.setPrivateKey(privateCopy, 0)
-            if (role == NoiseRole.CLIENT_INITIATOR) state.remotePublicKey.setPublicKey(expectedRemoteStatic, 0)
-            ephemeralCopy?.let { state.fixedEphemeralKey.setPrivateKey(it, 0) }
-            state.start()
-        } catch (_: Exception) {
-            close()
-            throw NoiseChannelException("NOISE_INITIALIZATION_FAILED")
+            provider("NOISE_INITIALIZATION_FAILED") {
+                val state = HandshakeState(
+                    RemoteProtocol.NOISE_SUITE,
+                    if (role == NoiseRole.CLIENT_INITIATOR) HandshakeState.INITIATOR else HandshakeState.RESPONDER,
+                )
+                handshake = state
+                val prologue = binding.prologue()
+                state.setPrologue(prologue, 0, prologue.size)
+                state.localKeyPair.setPrivateKey(privateCopy, 0)
+                if (role == NoiseRole.CLIENT_INITIATOR) state.remotePublicKey.setPublicKey(expectedRemoteStatic, 0)
+                ephemeralCopy?.let { state.fixedEphemeralKey.setPrivateKey(it, 0) }
+                state.start()
+            }
         } finally {
             privateCopy.fill(0)
             ephemeralCopy?.fill(0)
@@ -163,9 +162,12 @@ class NoiseIkChannel private constructor(
         handshake = null
     }
 
-    private inline fun <T> provider(code: String, block: () -> T): T = try { block() }
-    catch (failure: NoiseChannelException) { throw failure }
-    catch (_: Exception) { fail(code) }
+    private inline fun <T> provider(code: String, block: () -> T): T =
+        com.openandroidintelligence.gateway.remote.rpc.remoteOperation(block).getOrElse { failure ->
+            if (failure is NoiseChannelException) throw failure
+            com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure(code, failure)
+            fail(code)
+        }
 
     private fun fail(code: String): Nothing {
         close()

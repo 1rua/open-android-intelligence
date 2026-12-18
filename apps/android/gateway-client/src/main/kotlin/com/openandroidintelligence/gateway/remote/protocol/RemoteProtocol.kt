@@ -29,7 +29,10 @@ object RemoteBase64Url {
             throw RemoteProtocolException("INVALID_BASE64URL")
         }
         val decoded = try { Base64.getUrlDecoder().decode(value) }
-        catch (_: IllegalArgumentException) { throw RemoteProtocolException("INVALID_BASE64URL") }
+        catch (failure: IllegalArgumentException) {
+            com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure("INVALID_BASE64URL", failure)
+            throw RemoteProtocolException("INVALID_BASE64URL")
+        }
         if (encode(decoded) != value) throw RemoteProtocolException("INVALID_BASE64URL")
         return decoded
     }

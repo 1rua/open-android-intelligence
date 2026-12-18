@@ -17,7 +17,7 @@ class RemoteProtocolFixtureTest(private val name: String, private val row: JsonV
         val accepted = JsonFields.bool(expected, "accepted")!!
         val result = try { execute(RemoteFixtures.text(row, "operation"), JsonFields.field(row, "input")!!) }
         catch (failure: RemoteProtocolException) {
-            if (accepted) throw AssertionError("$name 应接受，实际 ${failure.code}")
+            if (accepted) throw AssertionError("$name 应接受，实际 ${failure.code}", failure)
             return
         }
         assertTrue("$name 应拒绝", accepted)

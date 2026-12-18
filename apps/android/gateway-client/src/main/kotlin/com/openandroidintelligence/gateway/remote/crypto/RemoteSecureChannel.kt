@@ -67,9 +67,7 @@ class RemoteSecureChannel(private val noise: NoiseIkChannel) : AutoCloseable {
 
     private inline fun <T> guarded(block: () -> T): T {
         if (closed) throw NoiseChannelException("NOISE_CLOSED")
-        return try { block() } catch (failure: Exception) {
-            close()
-            throw failure
-        }
+        var completed = false
+        return try { block().also { completed = true } } finally { if (!completed) close() }
     }
 }

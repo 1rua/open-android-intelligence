@@ -103,9 +103,7 @@ class RemoteRpcSession(
 
     private suspend fun observeHostEvents(handler: RemoteRpcHostHandler) {
         while (currentCoroutineContext().isActive) {
-            try {
-                handler.events(scope).collect(::sendHostEvent)
-            } catch (failure: Throwable) {
+            runCatching { handler.events(scope).collect(::sendHostEvent) }.onFailure { failure ->
                 failure.rethrowRemoteFatalOrCancellation()
                 logger.warning("HOST_EVENT_SUBSCRIPTION_FAILED")
             }

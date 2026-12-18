@@ -7,6 +7,8 @@ import com.openandroidintelligence.gateway.remote.auth.safeRoleErrorCode
 import com.openandroidintelligence.gateway.remote.auth.RemoteTokenRefresher
 import com.openandroidintelligence.gateway.remote.identity.*
 import com.openandroidintelligence.gateway.remote.protocol.RemoteBase64Url
+import com.openandroidintelligence.gateway.remote.protocol.RemoteProtocolException
+import com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.runtime.*
@@ -181,19 +183,22 @@ class RemoteServerApi(origin: String, internal val http: OkHttpClient = defaultH
         val response = transport.newCall(request).await()
         return response.use {
             if (it.code == 204 && method == "DELETE") return@use JsonValue.JNull
-            if (!it.isSuccessful) {
-                val code = when {
-                    it.code == 429 -> "RATE_LIMITED"
-                    it.code in 500..599 -> "INTERNAL_ERROR"
-                    it.code in 400..499 -> safeErrorCode(method, it) ?: "CONNECTION_FAILED"
-                    else -> "CONNECTION_FAILED"
-                }
-                throw RemoteRpcException(code)
-            }
+            if (!it.isSuccessful) throw RemoteRpcException(httpErrorCode(method, it))
             val bytes = readBody(method, it) ?: throw RemoteRpcException("INVALID_MESSAGE")
-            try { RemoteWireJson.decode(bytes) } catch (_: Exception) { throw RemoteRpcException("INVALID_MESSAGE") }
+            try { RemoteWireJson.decode(bytes) } catch (failure: RemoteProtocolException) {
+                recordRemoteFailure("INVALID_MESSAGE", failure)
+                throw RemoteRpcException("INVALID_MESSAGE")
+            }
         }
     }
+
+    private suspend fun httpErrorCode(method: String, response: Response): String = when (response.code) {
+        429 -> "RATE_LIMITED"
+        in 500..599 -> "INTERNAL_ERROR"
+        in 400..499 -> safeErrorCode(method, response) ?: "CONNECTION_FAILED"
+        else -> "CONNECTION_FAILED"
+    }
+
     private suspend fun safeErrorCode(method: String, response: Response): String? {
         val bytes = readBody(method, response) ?: return null
         val parsed = runCatching { RemoteWireJson.decode(bytes) }.getOrNull() ?: return null
@@ -262,13 +267,23 @@ internal suspend fun Call.await(): Response = suspendCancellableCoroutine { cont
 }
 
 fun normalizeRemoteOrigin(value: String): String {
-    val url = try { value.trim().toHttpUrl() } catch (_: Exception) { throw RemoteRpcException("REMOTE_ORIGIN_INVALID") }
+    val url = try { value.trim().toHttpUrl() } catch (failure: IllegalArgumentException) {
+        recordRemoteFailure("REMOTE_ORIGIN_INVALID", failure)
+        throw RemoteRpcException("REMOTE_ORIGIN_INVALID")
+    }
     val host = url.host
-    val ipv4 = host.split('.').mapNotNull { part -> part.toIntOrNull()?.takeIf { it in 0..255 } }
-    val privateIpv4 = ipv4.size == 4 && (ipv4[0] == 10 || ipv4[0] == 127 || ipv4[0] == 192 && ipv4[1] == 168 ||
-        ipv4[0] == 172 && ipv4[1] in 16..31)
-    val privateIpv6 = ':' in host && (host == "::1" || host.startsWith("fc", true) || host.startsWith("fd", true))
-    require(url.isHttps || host == "localhost" || privateIpv4 || privateIpv6) { "REMOTE_HTTPS_REQUIRED" }
+    require(url.isHttps || localHost(host)) { "REMOTE_HTTPS_REQUIRED" }
     require(url.username.isEmpty() && url.password.isEmpty() && url.encodedPath == "/" && url.query == null && url.fragment == null)
     return url.newBuilder().encodedPath("/").build().toString().removeSuffix("/")
+}
+
+private fun localHost(host: String): Boolean {
+    val privateIpv6 = ':' in host && (host == "::1" || host.startsWith("fc", true) || host.startsWith("fd", true))
+    return host == "localhost" || localIpv4(host) || privateIpv6
+}
+
+private fun localIpv4(host: String): Boolean {
+    val ipv4 = host.split('.').mapNotNull { part -> part.toIntOrNull()?.takeIf { it in 0..255 } }
+    return ipv4.size == 4 && (ipv4[0] == 10 || ipv4[0] == 127 || ipv4[0] == 192 && ipv4[1] == 168 ||
+        ipv4[0] == 172 && ipv4[1] in 16..31)
 }
