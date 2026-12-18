@@ -7,10 +7,9 @@ contract closed and requires the main Activity to fail closed until a local
 user handoff gate explicitly accepts a typed request.
 """
 
-from pathlib import Path
 import re
 import unittest
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / "core-model/src/main/kotlin/com/openandroidintelligence/core/model"
@@ -38,7 +37,7 @@ class AssistantHandoffStaticTest(unittest.TestCase):
         self.assertIn("MAX_ASSISTANT_HANDOFF_ATTACHMENTS", source)
         self.assertIn("MAX_ASSISTANT_TEXT_CHARS", source)
         self.assertNotRegex(source, r"Map<\s*String\s*,|Set<\s*String\s*>")
-        self.assertNotRegex(source, r"\b(Uri|path|url|filePath|rawBytes)\b", re.IGNORECASE)
+        self.assertNotRegex(source, re.compile(r"\b(Uri|path|url|filePath|rawBytes)\b", re.IGNORECASE))
 
     def test_main_activity_uses_deny_first_typed_gate(self):
         source = self.read(MAIN)
@@ -55,11 +54,31 @@ class AssistantHandoffStaticTest(unittest.TestCase):
 
     def test_holder_exposes_typed_handoff_without_uri_or_implicit_ipc(self):
         source = self.read(HOLDER)
-        self.assertIn("AssistantHandoffRequest", source)
-        self.assertIn("currentLaunchHandoff", source)
+        # 外部 ASSIST 入口只允许传入限长文本，交接由本机用户操作发起。
+        self.assertIn("AssistantHandoffCoordinator", source)
+        self.assertIn("onRequestHandoff", source)
+        self.assertIn("AssistantHandoffLink.from", source)
+        self.assertIn("onCommitted", source)
+        self.assertNotRegex(source, r"EXTRA_STREAM|clipData|getParcelableExtra|setDataAndType")
+        self.assertNotIn("sendBroadcast", self.read(HOLDER.with_name("AssistantNavigation.kt")))
         self.assertNotIn("startActivity", source)
         self.assertNotIn("sendBroadcast", source)
-        self.assertNotRegex(source, r"\b(path|url|filePath|rawBytes)\b", re.IGNORECASE)
+        self.assertNotRegex(source, re.compile(r"\b(path|url|filePath|rawBytes)\b", re.IGNORECASE))
+
+    def test_handoff_has_a_fixed_target_and_no_attachment_or_free_form_extra(self):
+        navigation = self.read(HOLDER.with_name("AssistantNavigation.kt"))
+        self.assertIn('MAIN_ACTIVITY = "com.openandroidintelligence.mobile.MainActivity"', navigation)
+        self.assertIn(".setClassName(context.packageName, MAIN_ACTIVITY)", navigation)
+        self.assertIn('scheme("oai-reply")', navigation)
+        self.assertIn('authority("conversation")', navigation)
+        self.assertIn("AssistantHandoffKey(sessionToken, handoffId).isValid()", navigation)
+        extras = re.findall(r"\.putExtra\s*\(\s*([\w.]+)\s*,\s*(\w+)", navigation)
+        self.assertCountEqual(extras, [
+            ("EXTRA_SESSION_TOKEN", "sessionToken"),
+            ("AssistantHandoffKey.EXTRA_HANDOFF_ID", "handoffId"),
+        ])
+        self.assertEqual(len(extras), len(re.findall(r"\.putExtra\s*\(", navigation)))
+        self.assertNotRegex(navigation, r"sendBroadcast|putExtras|replaceExtras|Uri\.parse|EXTRA_STREAM|clipData")
 
 
 if __name__ == "__main__":

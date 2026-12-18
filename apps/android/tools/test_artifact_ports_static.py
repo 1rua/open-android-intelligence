@@ -7,10 +7,9 @@ separate production-gated work; this test prevents the MVP seam from growing
 path/URL based access or an early-delete escape hatch.
 """
 
-from pathlib import Path
 import re
 import unittest
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "artifact-ports"

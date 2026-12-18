@@ -2,20 +2,18 @@
 """Summarize explicitly correlated Compose draw events from a saved logcat."""
 
 import argparse
-from collections import Counter, defaultdict
 import json
 import math
-from pathlib import Path
 import statistics
-
+from collections import Counter, defaultdict
+from pathlib import Path
 
 KINDS = ("memory", "local", "remote")
 TYPES = {"timeline.opened", "timeline.local_read", "timeline.first_draw", "timeline.remote_synced"}
 
 
-def summarize(lines, minimum=20, history_ids=None):
+def _group_by_identity(lines, errors):
     groups = defaultdict(lambda: defaultdict(list))
-    errors = Counter()
     for line in lines:
         try:
             record = json.loads(line)
@@ -32,46 +30,57 @@ def summarize(lines, minimum=20, history_ids=None):
             continue
         groups[(boot, conversation, epoch)][record["type"]].append(record)
 
+    return groups
+
+
+def _valid_timing(opened, draw):
+    elapsed = draw.get("elapsedNs")
+    clicked, logged = opened.get("clickedAtNs"), draw.get("monotonicNs")
+    if any(type(value) is not int for value in (elapsed, clicked, logged)):
+        return False
+    return draw.get("source") in KINDS and elapsed >= 0 and 0 <= logged - clicked - elapsed <= 500_000_000
+
+
+def _remote_history_verified(synced, conversation, history_ids):
+    if len(synced) != 1 or synced[0].get("success") is not True:
+        return False
+    count = synced[0].get("messageCount")
+    return type(count) is int and count >= 1 and history_ids is not None and conversation in history_ids
+
+
+def _rejection(records, history_ids):
+    opened = records["timeline.opened"]
+    draws = records["timeline.first_draw"]
+    if not draws:
+        return "no_draw"
+    if len(opened) != 1 or len(draws) != 1:
+        return "ambiguous_open_or_draw"
+    opened, draw = opened[0], draws[0]
+    if not _valid_timing(opened, draw):
+        return "invalid_timing_or_source"
+    source = draw["source"]
+    if source == "memory":
+        return None if opened.get("source") == "memory" else "memory_source_mismatch"
+    if opened.get("source") != "pending":
+        return "pending_source_mismatch"
+    reads = records["timeline.local_read"]
+    if len(reads) != 1 or reads[0].get("found") is not (source == "local"):
+        return f"{source}_provenance_uncertain"
+    if source == "remote" and not _remote_history_verified(records["timeline.remote_synced"], draw["conversationId"], history_ids):
+        return "remote_history_unverified"
+    return None
+
+
+def summarize(lines, minimum=20, history_ids=None):
+    errors = Counter()
     values = {kind: [] for kind in KINDS}
-    for records in groups.values():
-        opened = records["timeline.opened"]
-        draws = records["timeline.first_draw"]
-        if not draws:
-            errors["no_draw"] += 1
+    for records in _group_by_identity(lines, errors).values():
+        rejection = _rejection(records, history_ids)
+        if rejection:
+            errors[rejection] += 1
             continue
-        if len(opened) != 1 or len(draws) != 1:
-            errors["ambiguous_open_or_draw"] += 1
-            continue
-        opened, draw = opened[0], draws[0]
-        source, elapsed = draw.get("source"), draw.get("elapsedNs")
-        clicked, logged = opened.get("clickedAtNs"), draw.get("monotonicNs")
-        if source not in KINDS or type(elapsed) is not int or elapsed < 0 \
-                or type(clicked) is not int or type(logged) is not int \
-                or logged < clicked or elapsed > logged - clicked \
-                or logged - clicked - elapsed > 500_000_000:
-            errors["invalid_timing_or_source"] += 1
-            continue
-        if source == "memory" and opened.get("source") != "memory":
-            errors["memory_source_mismatch"] += 1
-            continue
-        if source != "memory" and opened.get("source") != "pending":
-            errors["pending_source_mismatch"] += 1
-            continue
-        reads = records["timeline.local_read"]
-        if source == "local" and (len(reads) != 1 or reads[0].get("found") is not True):
-            errors["local_provenance_uncertain"] += 1
-            continue
-        if source == "remote" and (len(reads) != 1 or reads[0].get("found") is not False):
-            errors["remote_provenance_uncertain"] += 1
-            continue
-        if source == "remote":
-            synced = records["timeline.remote_synced"]
-            if len(synced) != 1 or synced[0].get("success") is not True \
-                    or type(synced[0].get("messageCount")) is not int or synced[0]["messageCount"] < 1 \
-                    or history_ids is None or draw["conversationId"] not in history_ids:
-                errors["remote_history_unverified"] += 1
-                continue
-        values[source].append(elapsed / 1_000_000)
+        draw = records["timeline.first_draw"][0]
+        values[draw["source"]].append(draw["elapsedNs"] / 1_000_000)
 
     result = {}
     for kind, samples in values.items():

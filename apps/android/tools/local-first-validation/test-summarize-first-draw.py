@@ -3,9 +3,8 @@
 
 import importlib.util
 import json
-from pathlib import Path
 import unittest
-
+from pathlib import Path
 
 path = Path(__file__).with_name("summarize-first-draw.py")
 spec = importlib.util.spec_from_file_location("first_draw", path)
@@ -49,6 +48,15 @@ class FirstDrawSummaryTest(unittest.TestCase):
         result = self.run_summary(first + [first[0]] + second + [second[2]] + third[1:])
         self.assertEqual(result["sources"]["local"]["count"], 0)
         self.assertEqual(result["rejected"]["ambiguous_open_or_draw"], 3)
+
+    def test_timing_window_is_inclusive_and_boolean_values_are_not_counts(self):
+        first, second, third = events(1), events(2), events(3)
+        for group, skew in [(first, 500_000_000), (second, 500_000_001)]:
+            group[2]["monotonicNs"] = group[0]["clickedAtNs"] + group[2]["elapsedNs"] + skew
+        third[2]["elapsedNs"] = True
+        summary = self.run_summary(first + second + third)
+        self.assertEqual(summary["sources"]["local"]["count"], 1)
+        self.assertEqual(summary["rejected"]["invalid_timing_or_source"], 2)
 
     def test_remote_requires_a_confirmed_local_miss(self):
         second = events(2, "remote", found=False)

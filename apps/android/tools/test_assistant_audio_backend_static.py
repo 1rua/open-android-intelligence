@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """SDK-free checks for the Android assistant audio backend contracts."""
 
-from pathlib import Path
 import re
 import unittest
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = (
