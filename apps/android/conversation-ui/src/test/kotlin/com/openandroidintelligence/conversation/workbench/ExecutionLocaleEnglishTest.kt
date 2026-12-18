@@ -150,6 +150,10 @@ class ExecutionLocaleEnglishTest {
             }
         }
 
+        assertEnglishToolDetails()
+    }
+
+    private fun assertEnglishToolDetails() {
         compose.onNodeWithText("Running").assertIsDisplayed()
         compose.onNodeWithText("Failed").assertIsDisplayed()
         compose.onNodeWithText("Completed").assertIsDisplayed()
@@ -206,6 +210,10 @@ class ExecutionLocaleEnglishTest {
             }
         }
 
+        assertEnglishProcessLabels()
+    }
+
+    private fun assertEnglishProcessLabels() {
         compose.onNodeWithText("1 tool call").assertIsDisplayed()
         compose.onNodeWithText("2 tool calls").assertIsDisplayed()
         compose.onNodeWithText("Thought process").assertIsDisplayed()

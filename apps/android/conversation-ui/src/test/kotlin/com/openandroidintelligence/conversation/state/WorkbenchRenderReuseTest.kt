@@ -154,27 +154,37 @@ class WorkbenchRenderReuseTest {
             ))
             runCurrent()
 
-            // 快照和两条实时续片都被接收后，才绘制一次。同一行保留两张工具卡各自的入场资格。
-            val entries = rows(controller)
-            val entry = entries.single()
-            assertEquals(StreamPresentationOrigin.LIVE, entry.presentation?.origin)
-            assertEquals(mapOf(
-                "restored" to StreamPresentationOrigin.SNAPSHOT,
-                "fresh" to StreamPresentationOrigin.LIVE,
-            ), entry.presentation?.toolOrigins)
-            assertEquals(listOf(continued.arguments, fresh.arguments), entry.executionSteps.map { it.arguments })
-            val items = display.build(entries, controller.state.value.generation)
-            val run = (items.single() as TimelineDisplayItem.Execution).run
-            val tools = run.steps.filterIsInstance<ExecutionStep.ToolCall>()
-            assertEquals(listOf("restored", "fresh"), tools.map { it.nativeStepId })
-            val (restoredKey, freshKey) = tools.map { it.toolCallKey(run.segmentKey) }
-            reveal.sync(items)
-            assertFalse("快照补回的工具不应获得入场资格", reveal.consumeEntranceAnimation(restoredKey))
-            assertTrue("实时新增的工具应获得入场资格", reveal.consumeEntranceAnimation(freshKey))
-            assertFalse(reveal.consumeEntranceAnimation(freshKey))
+            assertLiveEntrance(controller, display, reveal, continued, fresh)
         } finally {
             controller.close()
         }
+    }
+
+    private fun assertLiveEntrance(
+        controller: WorkbenchController,
+        display: TimelineDisplayModel,
+        reveal: ToolCardRevealTracker,
+        continued: NativeExecutionStep,
+        fresh: NativeExecutionStep,
+    ) {
+        // 快照和两条实时续片都被接收后，才绘制一次。同一行保留两张工具卡各自的入场资格。
+        val entries = rows(controller)
+        val entry = entries.single()
+        assertEquals(StreamPresentationOrigin.LIVE, entry.presentation?.origin)
+        assertEquals(mapOf(
+            "restored" to StreamPresentationOrigin.SNAPSHOT,
+            "fresh" to StreamPresentationOrigin.LIVE,
+        ), entry.presentation?.toolOrigins)
+        assertEquals(listOf(continued.arguments, fresh.arguments), entry.executionSteps.map { it.arguments })
+        val items = display.build(entries, controller.state.value.generation)
+        val run = (items.single() as TimelineDisplayItem.Execution).run
+        val tools = run.steps.filterIsInstance<ExecutionStep.ToolCall>()
+        assertEquals(listOf("restored", "fresh"), tools.map { it.nativeStepId })
+        val (restoredKey, freshKey) = tools.map { it.toolCallKey(run.segmentKey) }
+        reveal.sync(items)
+        assertFalse("快照补回的工具不应获得入场资格", reveal.consumeEntranceAnimation(restoredKey))
+        assertTrue("实时新增的工具应获得入场资格", reveal.consumeEntranceAnimation(freshKey))
+        assertFalse(reveal.consumeEntranceAnimation(freshKey))
     }
 
     @Test

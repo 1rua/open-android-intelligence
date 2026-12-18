@@ -1,32 +1,16 @@
 package com.openandroidintelligence.conversation.workbench
 
-import android.view.HapticFeedbackConstants
-import android.view.View
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
-import androidx.compose.runtime.withFrameNanos
-import androidx.compose.ui.platform.LocalView
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.findViewTreeLifecycleOwner
 import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.ReplyPhase
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.state.TimelineEntry
-import com.openandroidintelligence.conversation.theme.LocalStreamingHapticFeedbackEnabled
-import com.openandroidintelligence.ui.design.LocalMotionPolicy
-import com.openandroidintelligence.ui.design.isReduced
 
 /** 一次已经提交给正文的推进；不会把临时文本写回会话事实。 */
 internal data class StreamingPresentationFrame(
@@ -327,67 +311,9 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         val activeKeys = HashSet<String>()
         var structureChanged = false
         entries.forEach { entry ->
-            if (!eligible(entry)) return@forEach
-            val hasStructuredThought = entry.reasoning.isNotEmpty() ||
-                entry.timelineSteps.any { it is ExecutionTimelineStep.ThinkingStep }
-            if (!hasStructuredThought && !entry.text.contains("<think", ignoreCase = true)) return@forEach
-            val scopedTerminal = entry.executionGenerationState?.isTerminal() == true ||
-                entry.generationId?.let { id ->
-                    entries.any { it.generationId == id && it.executionGenerationState?.isTerminal() == true }
-                } == true
-            val ownedTerminal = generation?.isTerminal() == true && generationOwner?.let {
-                it.matchesMessage(entry) || it.isUpgrade(entry)
-            } == true
-            val entryStreaming = entry.isStreaming && !scopedTerminal && !ownedTerminal
-            val origin = entry.presentation?.origin ?: StreamPresentationOrigin.LIVE
-
-            val nativeSteps = if (entry.timelineSteps.isNotEmpty()) entry.executionSteps else emptyList()
-            val snapshotEnd = entry.presentation?.snapshotTextLength ?: 0
-            val previousLength = observationFor(entry)?.length ?: 0
-            val restoredThoughts = if (origin == StreamPresentationOrigin.LIVE &&
-                snapshotEnd in (previousLength + 1)..entry.text.length && entry.text.contains("<think", ignoreCase = true)) {
-                // 按同一正文解析规则投影恢复前缀。原生思考的独立文本不使用正文偏移。
-                buildOrderedEntryBlocks(entry.copy(text = entry.text.take(snapshotEnd)), nativeSteps)
-                    .mapNotNull { (it as? OrderedTimelineBlock.Thought)?.takeIf { it.stepId == null }?.block?.thought }
-            } else emptyList()
-            var ordinal = 0
-            var inlineOrdinal = 0
-            for (thought in buildOrderedEntryBlocks(entry, nativeSteps)) {
-                if (thought !is OrderedTimelineBlock.Thought) continue
-                val block = thought.block
-                val key = "${entry.key}:thought:${ordinal++}"
-                val live = entryStreaming && !block.isComplete
-                val restoredLength = if (thought.stepId == null) {
-                    restoredThoughts.getOrNull(inlineOrdinal++)?.takeIf { block.thought.startsWith(it) }?.length ?: 0
-                } else 0
-                activeKeys += key
-
-                val existing = thoughtSlots[key]
-                if (existing == null) {
-                    val baseline = initialThoughtBaselines[key]
-                    val canStartNew = baseline == null && origin != StreamPresentationOrigin.SNAPSHOT && live
-                    val canContinueFromBaseline = baseline != null &&
-                        origin == StreamPresentationOrigin.LIVE &&
-                        live &&
-                        block.thought.length > baseline.length &&
-                        block.thought.startsWith(baseline)
-                    if (!canStartNew && !canContinueFromBaseline) {
-                        initialThoughtBaselines[key] = block.thought
-                        continue
-                    }
-                    val slot = ThoughtSlot(
-                        StreamingPresentationState(
-                            initialText = baseline ?: "",
-                            initialRevision = 0L,
-                        ),
-                    )
-                    thoughtSlots[key] = slot
-                    structureChanged = true
-                    updateThoughtSlot(slot, block.thought, origin, live, now, restoredLength)
-                } else {
-                    updateThoughtSlot(existing, block.thought, origin, live, now, restoredLength)
-                }
-            }
+            if (!hasThoughts(entry)) return@forEach
+            val live = streamingThought(entry, entries, generation)
+            if (updateEntryThoughts(entry, live, activeKeys, now)) structureChanged = true
         }
         if (thoughtSlots.keys.retainAll(activeKeys)) {
             structureChanged = true
@@ -395,6 +321,84 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         if (structureChanged) {
             thoughtSlotRevision++
         }
+    }
+
+    private fun hasThoughts(entry: TimelineEntry): Boolean = eligible(entry) && (
+        entry.reasoning.isNotEmpty() || entry.timelineSteps.any { it is ExecutionTimelineStep.ThinkingStep } ||
+            entry.text.contains("<think", ignoreCase = true)
+        )
+
+    private fun streamingThought(entry: TimelineEntry, entries: List<TimelineEntry>, generation: GenerationState?): Boolean {
+        val scopedTerminal = entry.executionGenerationState?.isTerminal() == true ||
+            entry.generationId?.let { id ->
+                entries.any { it.generationId == id && it.executionGenerationState?.isTerminal() == true }
+            } == true
+        val ownedTerminal = generation?.isTerminal() == true && generationOwner?.let {
+            it.matchesMessage(entry) || it.isUpgrade(entry)
+        } == true
+        return entry.isStreaming && !scopedTerminal && !ownedTerminal
+    }
+
+    private fun updateEntryThoughts(entry: TimelineEntry, entryStreaming: Boolean, activeKeys: MutableSet<String>, now: Long): Boolean {
+        var changed = false
+        val origin = entry.presentation?.origin ?: StreamPresentationOrigin.LIVE
+        val nativeSteps = if (entry.timelineSteps.isNotEmpty()) entry.executionSteps else emptyList()
+        val restoredThoughts = restoredThoughts(entry, origin, nativeSteps)
+        var ordinal = 0
+        var inlineOrdinal = 0
+        for (thought in buildOrderedEntryBlocks(entry, nativeSteps)) {
+            if (thought !is OrderedTimelineBlock.Thought) continue
+            val block = thought.block
+            val key = "${entry.key}:thought:${ordinal++}"
+            val live = entryStreaming && !block.isComplete
+            val restoredLength = if (thought.stepId == null) {
+                restoredLength(restoredThoughts, inlineOrdinal++, block.thought)
+            } else 0
+            activeKeys += key
+            if (acceptThought(key, block.thought, origin, live, now, restoredLength)) changed = true
+        }
+        return changed
+    }
+
+    private fun restoredThoughts(
+        entry: TimelineEntry, origin: StreamPresentationOrigin,
+        nativeSteps: List<com.openandroidintelligence.conversation.model.NativeExecutionStep>,
+    ): List<String> {
+        val snapshotEnd = entry.presentation?.snapshotTextLength ?: 0
+        val previousLength = observationFor(entry)?.length ?: 0
+        return if (origin == StreamPresentationOrigin.LIVE &&
+            snapshotEnd in (previousLength + 1)..entry.text.length && entry.text.contains("<think", ignoreCase = true)) {
+            // 按同一正文解析规则投影恢复前缀。原生思考的独立文本不使用正文偏移。
+            buildOrderedEntryBlocks(entry.copy(text = entry.text.take(snapshotEnd)), nativeSteps)
+                .mapNotNull { (it as? OrderedTimelineBlock.Thought)?.takeIf { it.stepId == null }?.block?.thought }
+        } else emptyList()
+    }
+
+    private fun startThought(key: String, text: String, origin: StreamPresentationOrigin, live: Boolean): ThoughtSlot? {
+        val baseline = initialThoughtBaselines[key]
+        val canStart = baseline == null && origin != StreamPresentationOrigin.SNAPSHOT && live
+        val canContinue = canContinueThought(baseline, origin, live, text)
+        if (!canStart && !canContinue) {
+            initialThoughtBaselines[key] = text
+            return null
+        }
+        return ThoughtSlot(StreamingPresentationState(initialText = baseline ?: "", initialRevision = 0L))
+            .also { thoughtSlots[key] = it }
+    }
+
+    private fun restoredLength(thoughts: List<String>, ordinal: Int, text: String): Int =
+        thoughts.getOrNull(ordinal)?.takeIf { text.startsWith(it) }?.length ?: 0
+
+    private fun canContinueThought(baseline: String?, origin: StreamPresentationOrigin, live: Boolean, text: String) =
+        baseline != null && origin == StreamPresentationOrigin.LIVE && live && text.length > baseline.length && text.startsWith(baseline)
+
+    private fun acceptThought(
+        key: String, text: String, origin: StreamPresentationOrigin, live: Boolean, now: Long, restored: Int,
+    ): Boolean {
+        val existing = thoughtSlots[key]
+        val slot = existing ?: startThought(key, text, origin, live) ?: return false
+        updateThoughtSlot(slot, text, origin, live, now, restored)
+        return existing == null
     }
 
     private fun updateThoughtSlot(
@@ -461,130 +465,4 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         }
         refreshHasPending()
     }
-}
-
-/** 宿主自己的生命周期控制呈现，不停止仓储接收、同步或持久化。 */
-@Composable
-fun rememberStreamingPresentations(
-    entries: List<TimelineEntry>,
-    owner: Any?,
-    enabled: Boolean = true,
-    generation: GenerationState? = null,
-): StreamingPresentationRegistry {
-    val view = LocalView.current
-    val registry = remember(owner) { StreamingPresentationRegistry(entries) }
-    var foreground by remember(view) { mutableStateOf(view.windowVisibility == View.VISIBLE) }
-    DisposableEffect(view, registry) {
-        val lifecycle = view.findViewTreeLifecycleOwner()?.lifecycle
-        fun update() {
-            foreground = view.windowVisibility == View.VISIBLE &&
-                (lifecycle == null || lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
-            if (!foreground) registry.hide()
-        }
-        val listener = LifecycleEventObserver { _, _ -> update() }
-        lifecycle?.addObserver(listener)
-        val visibilityListener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { update() }
-        val observer = view.viewTreeObserver
-        observer.addOnWindowFocusChangeListener(visibilityListener)
-        update()
-        onDispose {
-            lifecycle?.removeObserver(listener)
-            if (observer.isAlive) observer.removeOnWindowFocusChangeListener(visibilityListener)
-        }
-    }
-    DisposableEffect(registry) { onDispose { registry.close() } }
-    val visible = enabled && foreground
-    registry.prepare(entries, visible)
-    LaunchedEffect(registry, entries, visible, generation) {
-        // 接收与消费共用 Compose 帧时间基准，避免测试时钟或宿主时钟的起点不同导致永不推进。
-        if (visible) withFrameNanos { registry.accept(entries, true, it, generation) }
-        else registry.accept(entries, false, 0L, generation)
-    }
-    // 只在有待显内容时请求帧。网络空闲、后台和终态排空后不留下循环。
-    val pending = registry.hasPending
-    LaunchedEffect(registry, visible, pending) {
-        if (visible) while (registry.hasPending) {
-            withFrameNanos { registry.advance(it) }
-        }
-    }
-    return registry
-}
-
-/** 返回一次性、可丢弃的触觉回调；不排队、不创建每字任务。 */
-@Composable
-internal fun rememberStreamingHapticAdvance(
-    frame: StreamingPresentationFrame, registry: StreamingPresentationRegistry,
-): (Long) -> Unit {
-    val view = LocalView.current
-    val enabled by rememberUpdatedState(LocalStreamingHapticFeedbackEnabled.current)
-    val current by rememberUpdatedState(frame)
-    val throttle = remember(view) { StreamingHapticThrottle() }
-    DisposableEffect(view) { onDispose { throttle.reset() } }
-    return remember(view, throttle, registry) {
-        { batchId ->
-            val value = current
-            val fresh = value.batchId == batchId && registry.consumeHaptic(batchId)
-            if (fresh && enabled && value.hapticEligible &&
-                view.isShown && view.hasWindowFocus() && view.isHapticFeedbackEnabled &&
-                view.findViewTreeLifecycleOwner()?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) != false &&
-                throttle.shouldTrigger(System.nanoTime(), value.advancedGraphemes.coerceAtLeast(1), true)
-            ) {
-                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-            }
-        }
-    }
-}
-
-/**
- * 共享正文呈现入口：事实条目保持完整，只有 displayedText 进入 Markdown 叶节点。
- * 普通消息和执行段最终回答都通过它接入，避免列表分组状态被临时吐字影响。
- */
-@Composable
-internal fun StreamingReplyBody(
-    entry: TimelineEntry,
-    registry: StreamingPresentationRegistry?,
-    modifier: androidx.compose.ui.Modifier = androidx.compose.ui.Modifier,
-    finalOnly: Boolean = false,
-    displayKey: String = entry.key,
-    content: @Composable (List<TimelineBlock>, Boolean) -> Unit,
-) {
-    val frame = registry?.frameFor(entry)
-    // 列表回收或呈现容器切换会重建局部绘制状态；挂载时已有的批次只作为稳定基线。
-    // 取原始进度而非可能仍等待后台解析的 renderFrame，避免解析完成后补播旧范围。
-    val mountedBatch = remember(registry, displayKey) { frame?.batchId ?: 0L }
-    val receivedSource = remember(displayKey) { StreamingReplySource() }
-    val sourceStart = if (finalOnly) frame?.sourceStart ?: receivedSource.start(entry) else 0
-    val prefix = frame?.text ?: entry.text
-    val displayed = prefix.drop(sourceStart)
-    val document = rememberStreamingMarkdownDocument(displayed)
-    var committedFrame by remember(displayKey, sourceStart) { mutableStateOf<StreamingPresentationFrame?>(null) }
-    val renderFrame = if (document.sourceText == displayed || frame?.start == frame?.end) frame else committedFrame
-    SideEffect { if (document.sourceText == displayed) committedFrame = frame }
-    // 已消费完源文仍需等待最后一次 Markdown 解析真正上屏，之后才结束光标。
-    val active = frame?.active == true || (frame != null && document.sourceText != displayed)
-    val haptic = if (renderFrame != null) {
-        rememberStreamingHapticAdvance(renderFrame, requireNotNull(registry))
-    } else {
-        null
-    }
-    val newBatch = renderFrame != null && renderFrame.batchId > mountedBatch
-    val presentation = StreamingTextPresentation(
-        batchId = renderFrame?.batchId ?: 0L,
-        sourceRevealStart = ((if (newBatch) renderFrame.start else renderFrame?.end ?: 0) - sourceStart).coerceAtLeast(0),
-        sourceRevealEnd = ((renderFrame?.end ?: 0) - sourceStart).coerceAtLeast(0),
-        active = active,
-        reduceMotion = LocalMotionPolicy.current.isReduced,
-        onVisibleAdvance = { id -> if (newBatch) haptic?.invoke(id) },
-        hapticSourceRanges = if (newBatch) renderFrame.liveSourceRanges.mapNotNull { range ->
-            val start = maxOf(range.first, sourceStart)
-            if (range.last < start) null else (start - sourceStart)..(range.last - sourceStart)
-        } else emptyList(),
-    )
-    // 最终回答的来源起点已经由完整事实确认；半截展示前缀绝不能重新猜测执行标签。
-    StreamingMarkdownContainer(
-        sourceText = displayed,
-        presentation = presentation,
-        modifier = modifier,
-        document = document,
-    ) { content(document.blocks, active) }
 }

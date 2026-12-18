@@ -61,19 +61,13 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         val unchanged = StreamingRevealAdvance(revealOffset, revealOffset)
         // 旧事件可能没有内容修订号（统一为 0）；同修订的合法前缀追加仍须接收，
         // 但同修订的非前缀改写不能覆盖已展示内容。
-        if (revision < this.revision ||
-            (revision == this.revision && text != receivedText &&
-                !text.startsWith(receivedText))) {
-            return unchanged
-        }
+        if (!acceptsRevision(text, revision)) return unchanged
         val oldText = receivedText
         val oldOffset = revealOffset
         val newerRevision = revision > this.revision
         this.revision = revision
         // 已确认终态之后迟到的 STREAMING 只能补正文，不能复活光标和无限排空时钟。
-        this.streaming = streaming && drainDeadlineNanos == null
-        if (!this.streaming && enrolled && drainDeadlineNanos == null) drainDeadlineNanos = nowNanos + DrainNanos
-        if (this.streaming) drainDeadlineNanos = null
+        updateStreaming(streaming, nowNanos)
         if (text == oldText) return unchanged
         val append = text.startsWith(oldText)
         receivedText = text
@@ -88,10 +82,28 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         }
         val restart = boundaries.getOrElse((boundaries.size - 2).coerceAtLeast(0)) { 0 }
         rebuildBoundaries(restart)
-        val restoredEnd = when {
+        val restoredEnd = restoredBoundary(origin, newerRevision, snapshotTextLength, oldText.length, revealFromOffset)
+        if (restoredEnd > 0) return restorePrefix(origin, restoredEnd, oldOffset, nowNanos)
+        return advanceAppend(origin, oldText.length, oldOffset, revealFromOffset, nowNanos)
+    }
+
+    private fun acceptsRevision(text: String, revision: Long): Boolean =
+        revision > this.revision || (revision == this.revision && text.startsWith(receivedText))
+
+    private fun updateStreaming(streaming: Boolean, nowNanos: Long) {
+        this.streaming = streaming && drainDeadlineNanos == null
+        if (!this.streaming && enrolled && drainDeadlineNanos == null) drainDeadlineNanos = nowNanos + DrainNanos
+        if (this.streaming) drainDeadlineNanos = null
+    }
+
+    private fun restoredBoundary(
+        origin: StreamPresentationOrigin, newerRevision: Boolean, snapshotTextLength: Int, previousLength: Int, revealFromOffset: Int,
+    ): Int {
+        val text = receivedText
+        return when {
             origin == StreamPresentationOrigin.SNAPSHOT && (!enrolled || newerRevision) -> text.length
             // 合并后的 LIVE 也能带来本帧首次收到的历史补文。同文回执及已收范围保留原有进度。
-            origin == StreamPresentationOrigin.LIVE && snapshotTextLength > oldText.length && snapshotTextLength <= text.length -> {
+            origin == StreamPresentationOrigin.LIVE && snapshotTextLength > previousLength && snapshotTextLength <= text.length -> {
                 val offset = maxOf(snapshotTextLength, revealFromOffset.coerceAtMost(text.length))
                 val index = boundaryFloor(offset)
                 // 续接历史尾字的组合符或连接符随完整字素静默上屏。
@@ -99,23 +111,32 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
             }
             else -> 0
         }
-        if (restoredEnd > 0) {
-            revealOffset = if (origin == StreamPresentationOrigin.SNAPSHOT) restoredEnd
-                else minOf(restoredEnd, safeEnd()).coerceAtLeast(oldOffset)
-            sources.clear()
-            credit = 0.0
-            speed = BaseSpeed
-            lastFrameNanos = nowNanos
-            if (restoredEnd < text.length) {
-                enrolled = true
-                appendSource(restoredEnd, text.length, live = true)
-                if (!this.streaming && drainDeadlineNanos == null) drainDeadlineNanos = nowNanos + DrainNanos
-            }
-            return StreamingRevealAdvance(oldOffset, revealOffset, corrected = true)
+    }
+
+    private fun restorePrefix(
+        origin: StreamPresentationOrigin, restoredEnd: Int, oldOffset: Int, nowNanos: Long,
+    ): StreamingRevealAdvance {
+        val text = receivedText
+        revealOffset = if (origin == StreamPresentationOrigin.SNAPSHOT) restoredEnd
+            else minOf(restoredEnd, safeEnd()).coerceAtLeast(oldOffset)
+        sources.clear()
+        credit = 0.0
+        speed = BaseSpeed
+        lastFrameNanos = nowNanos
+        if (restoredEnd < text.length) {
+            enrolled = true
+            appendSource(restoredEnd, text.length, live = true)
+            if (!this.streaming && drainDeadlineNanos == null) drainDeadlineNanos = nowNanos + DrainNanos
         }
+        return StreamingRevealAdvance(oldOffset, revealOffset, corrected = true)
+    }
+
+    private fun advanceAppend(
+        origin: StreamPresentationOrigin, previousLength: Int, oldOffset: Int, revealFromOffset: Int, nowNanos: Long,
+    ): StreamingRevealAdvance {
         val firstLive = !enrolled
         enrolled = true
-        appendSource(oldText.length, text.length, origin == StreamPresentationOrigin.LIVE)
+        appendSource(previousLength, receivedText.length, origin == StreamPresentationOrigin.LIVE)
         // 完整事实已经确认属于过程区的前缀不参与正文吐字、追赶速度或触觉。
         val revealFloor = revealFromOffset.coerceIn(0, safeEnd())
         val skippedPrefix = revealFloor > revealOffset
@@ -123,13 +144,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
             revealOffset = revealFloor
             discardConsumedSources()
         }
-        // 新分块可能续接已经显示的末字素：原位补齐，不把组合符或 ZWJ 当成新打字。
-        var extensionEnd = maxOf(oldOffset, revealOffset)
-        if (!skippedPrefix && oldOffset > 0 && oldOffset !in boundaries) {
-            extensionEnd = boundaries.firstOrNull { it > oldOffset && it <= safeEnd() } ?: oldOffset
-            revealOffset = extensionEnd
-            discardConsumedSources()
-        }
+        val extensionEnd = extendGrapheme(oldOffset, skippedPrefix)
         if (firstLive || skippedPrefix) {
             lastFrameNanos = nowNanos
             if (!this.streaming) drainDeadlineNanos = nowNanos + DrainNanos
@@ -138,6 +153,17 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         }
         return if (skippedPrefix) StreamingRevealAdvance(revealOffset, revealOffset, corrected = true)
         else StreamingRevealAdvance(oldOffset, revealOffset)
+    }
+
+    private fun extendGrapheme(oldOffset: Int, skippedPrefix: Boolean): Int {
+        // 新分块可能续接已经显示的末字素：原位补齐，不把组合符或 ZWJ 当成新打字。
+        var extensionEnd = maxOf(oldOffset, revealOffset)
+        if (!skippedPrefix && oldOffset > 0 && oldOffset !in boundaries) {
+            extensionEnd = boundaries.firstOrNull { it > oldOffset && it <= safeEnd() } ?: oldOffset
+            revealOffset = extensionEnd
+            discardConsumedSources()
+        }
+        return extensionEnd
     }
 
     fun advance(nowNanos: Long): StreamingRevealAdvance {

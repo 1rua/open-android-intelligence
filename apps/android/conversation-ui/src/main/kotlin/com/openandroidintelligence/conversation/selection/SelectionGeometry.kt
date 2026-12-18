@@ -12,18 +12,14 @@ internal data class SelectionBounds(
     val width: Float get() = right - left
     val height: Float get() = bottom - top
 
-    fun isValid(canvasWidth: Float, canvasHeight: Float, minimumSize: Float): Boolean {
-        if (!canvasWidth.isFinite() || !canvasHeight.isFinite() ||
-            !minimumSize.isFinite() || canvasWidth < 0f || canvasHeight < 0f ||
-            minimumSize < 0f
-        ) {
-            return false
-        }
-        return left.isFinite() && top.isFinite() && right.isFinite() && bottom.isFinite() &&
-            width.isFinite() && height.isFinite() &&
-            width > 0f && height > 0f &&
-            left >= 0f && top >= 0f && right <= canvasWidth && bottom <= canvasHeight &&
-            width >= minimumSize && height >= minimumSize
+    fun isValid(canvasWidth: Float, canvasHeight: Float, minimumSize: Float): Boolean =
+        minimumSize.isFinite() && minimumSize >= 0f &&
+            validAxis(canvasWidth, left, right, minimumSize) && validAxis(canvasHeight, top, bottom, minimumSize)
+
+    private fun validAxis(limit: Float, start: Float, end: Float, minimum: Float): Boolean {
+        val size = end - start
+        return limit.isFinite() && limit >= 0f && start.isFinite() && end.isFinite() && size.isFinite() &&
+            size > 0f && start >= 0f && end <= limit && size >= minimum
     }
 
     /** Clamps both corners and restores the left/top to right/bottom ordering. */
@@ -191,7 +187,6 @@ private fun distanceToSegment(point: Offset, start: Offset, end: Offset): Float 
     val projection = Offset(start.x + t * dx, start.y + t * dy)
     return (point - projection).getDistance()
 }
-
 
 /**
  * 自由圈选最多保留的采样点。

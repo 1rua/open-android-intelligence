@@ -129,23 +129,11 @@ internal fun StreamingThoughtBody(
     val displayed = if (reduceMotion) thoughtText else (frame?.text ?: thoughtText)
     val document = rememberStreamingMarkdownDocument(displayed, narrative = true)
     var committedFrame by remember(identityKey) { mutableStateOf<StreamingPresentationFrame?>(null) }
-    val renderFrame = if (document.sourceText == displayed || frame?.start == frame?.end) frame else committedFrame
+    val renderFrame = committedPresentation(document.sourceText == displayed, frame, committedFrame)
     SideEffect { if (document.sourceText == displayed) committedFrame = frame }
 
-    val active = live || frame?.active == true || (frame != null && document.sourceText != displayed)
-    val newBatch = !reduceMotion && renderFrame != null && renderFrame.batchId > mountedBatch
-    val revealStart = if (newBatch) renderFrame!!.start else renderFrame?.end ?: displayed.length
-    val revealEnd = renderFrame?.end ?: displayed.length
-
-    val presentation = StreamingTextPresentation(
-        batchId = renderFrame?.batchId ?: 0L,
-        sourceRevealStart = revealStart.coerceIn(0, displayed.length),
-        sourceRevealEnd = revealEnd.coerceIn(0, displayed.length),
-        active = active,
-        reduceMotion = reduceMotion,
-        onVisibleAdvance = {},
-        hapticSourceRanges = emptyList(),
-    )
+    val active = live || hasLiveContent(frame, document.sourceText != displayed)
+    val presentation = thoughtPresentation(renderFrame, mountedBatch, displayed, active, reduceMotion)
     StreamingMarkdownContainer(
         sourceText = displayed,
         presentation = presentation,
@@ -154,6 +142,24 @@ internal fun StreamingThoughtBody(
     ) {
         content(document.blocks, active)
     }
+}
+
+private fun thoughtPresentation(
+    renderFrame: StreamingPresentationFrame?, mountedBatch: Long, displayed: String, active: Boolean, reduceMotion: Boolean,
+): StreamingTextPresentation {
+    val newBatch = !reduceMotion && renderFrame != null && renderFrame.batchId > mountedBatch
+    val revealStart = if (newBatch) renderFrame!!.start else renderFrame?.end ?: displayed.length
+    val revealEnd = renderFrame?.end ?: displayed.length
+
+    return StreamingTextPresentation(
+        batchId = renderFrame?.batchId ?: 0L,
+        sourceRevealStart = revealStart.coerceIn(0, displayed.length),
+        sourceRevealEnd = revealEnd.coerceIn(0, displayed.length),
+        active = active,
+        reduceMotion = reduceMotion,
+        onVisibleAdvance = {},
+        hapticSourceRanges = emptyList(),
+    )
 }
 
 /**

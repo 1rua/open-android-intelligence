@@ -167,22 +167,10 @@ class VoiceRecorder(
      * @return 是否真的开始了录音。已经在录音或正在发送时返回 `false`，不产生任何副作用。
      */
     fun start(sessionKey: String? = null): Boolean {
-        var failed = false
+
         val created = synchronized(lock) {
             if (_state.value != VoiceRecorderState.Idle) return false
-            val recording = try {
-                createRecording()
-            } catch (_: Exception) {
-                failed = true
-                null
-            } ?: return@synchronized null
-            try {
-                recording.start()
-            } catch (_: Exception) {
-                runCatching { recording.close() }
-                failed = true
-                return@synchronized null
-            }
+            val recording = startDevice() ?: return@synchronized null
             // 设备已在锁内启动：录音计时从这里开始，界面只读这份状态，不自行计时。
             if (!scope.isActive) scope = newScope()
             capture = recording
@@ -196,11 +184,20 @@ class VoiceRecorder(
             recording
         }
         if (created == null) {
-            if (failed) onRejected(VoiceRejection.RECORDING_FAILED)
+            onRejected(VoiceRejection.RECORDING_FAILED)
             return false
         }
 
-        // 采样与计时在锁外启动：它们会立即回调状态更新，持锁启动会与回调重入。
+        return startSampling(created)
+    }
+
+    private fun startDevice(): VoiceRecording? {
+        val recording = voiceOperation { createRecording() }.getOrNull() ?: return null
+        return voiceOperation { recording.start(); recording }
+            .onFailure { runCatching { recording.close() } }.getOrNull()
+    }
+
+    private fun startSampling(created: VoiceRecording): Boolean {
         // 期间若已被取消或发送，就不再启动采样，并如实返回"没有在录音"。
         val levelMeter = synchronized(lock) {
             if (capture === created) meter else null
@@ -267,19 +264,8 @@ class VoiceRecorder(
         val currentSession = runCatching { currentSessionKey() }.getOrNull()
 
         synchronized(lock) {
-            when (_state.value) {
-                is VoiceRecorderState.Sending -> {
-                    rejection = VoiceRejection.ALREADY_SENDING
-                    return@synchronized
-                }
-
-                VoiceRecorderState.Idle -> {
-                    rejection = VoiceRejection.NOT_RECORDING
-                    return@synchronized
-                }
-
-                is VoiceRecorderState.Recording -> Unit
-            }
+            rejection = sendingBlocker()
+            if (rejection != null) return@synchronized
             val current = capture
             if (current == null) {
                 rejection = VoiceRejection.NOT_RECORDING
@@ -310,6 +296,18 @@ class VoiceRecorder(
         }
         val toDeliver = recording ?: return false
         val deliveredSession = sessionKey
+        return launchDelivery(deliveryScope, toDeliver, deliveredSession, currentSessionKey)
+    }
+
+    private fun sendingBlocker() = when (_state.value) {
+        is VoiceRecorderState.Sending -> VoiceRejection.ALREADY_SENDING
+        VoiceRecorderState.Idle -> VoiceRejection.NOT_RECORDING
+        is VoiceRecorderState.Recording -> null
+    }
+
+    private fun launchDelivery(
+        deliveryScope: CoroutineScope?, toDeliver: VoiceRecording, deliveredSession: String?, currentSessionKey: () -> String?,
+    ): Boolean {
         // 宿主可能恰好在这次调用之前关闭了录音器：此时作用域已停止，任务不会被调度，
         // 必须在这里自己清理，否则状态会永远停在 Sending、临时文件也无人删除。
         val scopeToUse = deliveryScope
@@ -383,31 +381,27 @@ class VoiceRecorder(
         // 交付成功前发生任何异常/取消都清理半成品：文件不会因为一次意外留在缓存目录。
         var delivered = false
         try {
-            val finished = recording.finish()
-            try {
-                // 写文件期间用户仍可能切换会话：结束之后再确认一次，绝不把语音发到别的对话。
-                val stillOn = runCatching { currentSessionKey() }.getOrNull()
-                if (stillOn != sessionKey) {
+            voiceOperation {
+                val finished = recording.finish()
+                runCatching {
+                    val stillOn = runCatching { currentSessionKey() }.getOrNull()
+                    if (stillOn != sessionKey) {
+                        finished.close()
+                        onRejected(VoiceRejection.SESSION_CHANGED)
+                        return
+                    }
+                    onRecorded(finished, sessionKey)
+                    delivered = true
+                }.onFailure { cause ->
+                    if (cause !is Exception) throw cause
                     finished.close()
-                    onRejected(VoiceRejection.SESSION_CHANGED)
-                    return
+                    if (cause is CancellationException) throw cause
+                    onRejected(VoiceRejection.RECORDING_FAILED)
                 }
-                // 交给宿主后文件所有权随之转移：这里不再关闭，否则会删掉待发送的音频。
-                onRecorded(finished, sessionKey)
-                delivered = true
-            } catch (cause: CancellationException) {
-                finished.close()
-                throw cause
-            } catch (_: Exception) {
-                finished.close()
+            }.onFailure {
+                runCatching { recording.close() }
                 onRejected(VoiceRejection.RECORDING_FAILED)
             }
-        } catch (cause: CancellationException) {
-            throw cause
-        } catch (_: Exception) {
-            // finish() 内部已释放录音器并在失败时删除文件；close() 幂等兜底。
-            runCatching { recording.close() }
-            onRejected(VoiceRejection.RECORDING_FAILED)
         } finally {
             if (!delivered) runCatching { recording.close() }
             // 此时状态仍是 Sending，start() 进不来；先停作用域再回到 Idle，
@@ -416,6 +410,9 @@ class VoiceRecorder(
             resetToIdle()
         }
     }
+
+    private inline fun <T> voiceOperation(block: () -> T): Result<T> =
+        runCatching(block).onFailure { if (it is CancellationException || it !is Exception) throw it }
 
     /**
      * [close] 在交付期间被调用时，等交付彻底收尾再停掉作用域。

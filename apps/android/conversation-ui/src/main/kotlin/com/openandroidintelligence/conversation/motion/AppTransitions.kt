@@ -334,22 +334,26 @@ fun Modifier.navPageTransitionDecoration(
         val isTransitionActive = transition.currentState != transition.targetState || transition.isRunning
         if (!isTransitionActive) return@drawWithContent
         val factor = visibilityFactor.coerceIn(0f, 1f)
-        when (roleProvider()) {
-            NavPageTransitionRole.BACKGROUND -> {
-                val scrimAlpha = AppTransitions.BackgroundScrimMaxAlpha * (1f - factor)
-                if (scrimAlpha > 0.001f) {
-                    drawRect(color = scrimColor.copy(alpha = scrimAlpha))
-                }
+        drawPageDecoration(roleProvider(), scrimColor, factor)
+    }
+}
+
+private fun ContentDrawScope.drawPageDecoration(role: NavPageTransitionRole?, scrimColor: Color, factor: Float) {
+    when (role) {
+        NavPageTransitionRole.BACKGROUND -> {
+            val scrimAlpha = AppTransitions.BackgroundScrimMaxAlpha * (1f - factor)
+            if (scrimAlpha > 0.001f) {
+                drawRect(color = scrimColor.copy(alpha = scrimAlpha))
             }
-            NavPageTransitionRole.FOREGROUND -> {
-                drawTransitionEdgeShadow(
-                    scrimColor = scrimColor,
-                    factor = factor,
-                    onStartEdge = true,
-                )
-            }
-            null -> Unit
         }
+        NavPageTransitionRole.FOREGROUND -> {
+            drawTransitionEdgeShadow(
+                scrimColor = scrimColor,
+                factor = factor,
+                onStartEdge = true,
+            )
+        }
+        null -> Unit
     }
 }
 

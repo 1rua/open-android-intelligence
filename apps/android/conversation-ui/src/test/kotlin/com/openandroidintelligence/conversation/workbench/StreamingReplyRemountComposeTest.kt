@@ -43,44 +43,13 @@ class StreamingReplyRemountComposeTest {
     @get:Rule val compose = createComposeRule()
 
     @Test fun 同注册器的旧批次初挂载与离屏重挂载静默但下一批仍渐入触觉() {
-        val registry = StreamingPresentationRegistry(emptyList())
-        val entry = reply()
-        val shown = mutableStateOf(false)
-        val calls = AtomicInteger()
-        lateinit var drawing: StreamingDecorationState
-        lateinit var scroll: androidx.compose.foundation.ScrollState
-        var measuredBounds = Rect.Zero
-        var disposals = 0
-        compose.mainClock.autoAdvance = false
-        compose.setContent {
-            MaterialTheme {
-                val actual = LocalView.current
-                val probe = remember(actual) { HapticProbeView(actual, calls) }
-                scroll = rememberScrollState()
-                CompositionLocalProvider(LocalView provides probe, LocalStreamingHapticFeedbackEnabled provides true) {
-                    Box(Modifier.width(320.dp).height(64.dp).clipToBounds()) {
-                        Column(Modifier.verticalScroll(scroll)) {
-                            Spacer(Modifier.height(120.dp))
-                            if (shown.value) {
-                                StreamingReplyBody(entry, registry,
-                                    modifier = Modifier.onGloballyPositioned { measuredBounds = it.boundsInWindow() }) { blocks, active ->
-                                    drawing = requireNotNull(LocalStreamingDecoration.current)
-                                    DisposableEffect(Unit) { onDispose { disposals++ } }
-                                    MarkdownDocumentView(blocks, isStreaming = active)
-                                }
-                            }
-                            Spacer(Modifier.height(120.dp))
-                        }
-                    }
-                }
-            }
-        }
+        mountScrollableReply()
         pump()
         compose.runOnIdle {
             registry.accept(listOf(entry), true, 0)
             shown.value = true
         }
-        awaitBatch({ drawing }, 1)
+        awaitBatch(1)
         assertEquals(0f, measuredBounds.height, 0.1f)
         assertTrue("首次挂载已有批次不重新渐入", drawing.batches.isEmpty())
         assertEquals(drawing.presentation.sourceRevealEnd, drawing.presentation.sourceRevealStart)
@@ -105,7 +74,7 @@ class StreamingReplyRemountComposeTest {
             compose.waitForIdle()
             drawing !== originalDrawing
         }
-        awaitBatch({ drawing }, 1)
+        awaitBatch(1)
         assertNotSame("真实销毁后必须建立新的局部绘制状态", originalDrawing, drawing)
         assertTrue("重新挂载的正文已经可见", measuredBounds.height > 0f)
         assertEquals("列表外吐字进度不因重新挂载改变", originalText, registry.frame!!.text)
@@ -114,18 +83,51 @@ class StreamingReplyRemountComposeTest {
         assertEquals("旧批次首次离屏且从未震动也不能在重挂载时补震", 0, calls.get())
 
         compose.runOnIdle { registry.advance(40_000_000) }
-        awaitBatch({ drawing }, 2)
+        awaitBatch(2)
         assertTrue("真正的新批次仍有新增范围", drawing.presentation.sourceRevealEnd > drawing.presentation.sourceRevealStart)
         assertTrue(drawing.presentation.hapticSourceRanges!!.isNotEmpty())
         assertTrue("下一批保留新增文字渐入", drawing.batches.any { it.id == 2L })
         assertEquals("下一批可见正文仍正常请求一次键盘触觉", 1, calls.get())
     }
 
+    private val registry = StreamingPresentationRegistry(emptyList())
+    private val entry = reply()
+    private val shown = mutableStateOf(false)
+    private val calls = AtomicInteger()
+    private lateinit var drawing: StreamingDecorationState
+    private lateinit var scroll: androidx.compose.foundation.ScrollState
+    private var measuredBounds = Rect.Zero
+    private var disposals = 0
+
+    private fun mountScrollableReply() {
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            MaterialTheme {
+                val actual = LocalView.current
+                val probe = remember(actual) { HapticProbeView(actual, calls) }
+                scroll = rememberScrollState()
+                CompositionLocalProvider(LocalView provides probe, LocalStreamingHapticFeedbackEnabled provides true) {
+                    Box(Modifier.width(320.dp).height(64.dp).clipToBounds()) {
+                        Column(Modifier.verticalScroll(scroll)) {
+                            Spacer(Modifier.height(120.dp))
+                            if (shown.value) {
+                                StreamingReplyBody(entry, registry,
+                                    modifier = Modifier.onGloballyPositioned { measuredBounds = it.boundsInWindow() }) { blocks, active ->
+                                    drawing = requireNotNull(LocalStreamingDecoration.current)
+                                    DisposableEffect(Unit) { onDispose { disposals++ } }
+                                    MarkdownDocumentView(blocks, isStreaming = active)
+                                }
+                            }
+                            Spacer(Modifier.height(120.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun 首条实时回复批次零临时投影到首字批次一仍保留渐入触觉() {
-        val registry = StreamingPresentationRegistry(emptyList())
-        val entry = reply()
-        val calls = AtomicInteger()
-        lateinit var drawing: StreamingDecorationState
+
         compose.mainClock.autoAdvance = false
         compose.setContent {
             MaterialTheme {
@@ -142,7 +144,7 @@ class StreamingReplyRemountComposeTest {
         pump()
         assertEquals(0L, drawing.presentation.batchId)
         compose.runOnIdle { registry.accept(listOf(entry), true, 0) }
-        awaitBatch({ drawing }, 1)
+        awaitBatch(1)
         assertEquals("首字仍及时展示", "字", registry.frame!!.text)
         assertTrue("初始临时投影不能屏蔽真正首字新增范围", drawing.presentation.sourceRevealEnd > drawing.presentation.sourceRevealStart)
         assertTrue(drawing.presentation.hapticSourceRanges!!.isNotEmpty())
@@ -150,11 +152,11 @@ class StreamingReplyRemountComposeTest {
         assertEquals(1, calls.get())
     }
 
-    private fun awaitBatch(drawing: () -> StreamingDecorationState, batch: Long) {
+    private fun awaitBatch(batch: Long) {
         compose.waitUntil(timeoutMillis = 5_000) {
             compose.mainClock.advanceTimeByFrame()
             compose.waitForIdle()
-            try { drawing().presentation.batchId == batch } catch (_: UninitializedPropertyAccessException) { false }
+            this::drawing.isInitialized && drawing.presentation.batchId == batch
         }
         pump()
     }
