@@ -134,19 +134,9 @@ def read_regression_manifest() -> list[str]:
 def modules(impact: dict[str, object]) -> list[str]:
     lanes = impact.get("lanes") or {}
     assert isinstance(lanes, dict)
-    tasks: list[str] = []
     if lanes.get("full_required") or impact.get("full_required"):
-        for lane_tasks in MODULE_TASKS.values():
-            for task in lane_tasks:
-                if task not in tasks:
-                    tasks.append(task)
-    else:
-        for lane, lane_tasks in MODULE_TASKS.items():
-            if lanes.get(lane):
-                for task in lane_tasks:
-                    if task not in tasks:
-                        tasks.append(task)
-    return tasks
+        return full_module_tasks()
+    return list(dict.fromkeys(task for lane, tasks in MODULE_TASKS.items() if lanes.get(lane) for task in tasks))
 
 
 def read_shard_args(name: str) -> list[str]:
@@ -162,12 +152,7 @@ def module_lane_args(lane: str) -> list[str]:
 
 def full_module_tasks() -> list[str]:
     """Every module test task, deduplicated, in a stable order."""
-    tasks: list[str] = []
-    for lane_tasks in MODULE_TASKS.values():
-        for task in lane_tasks:
-            if task not in tasks:
-                tasks.append(task)
-    return tasks
+    return list(dict.fromkeys(task for tasks in MODULE_TASKS.values() for task in tasks))
 
 
 def read_jvm_reuse_manifest() -> list[str]:
@@ -266,7 +251,15 @@ def emit(arguments: list[str]) -> None:
         print(argument)
 
 
-def main(argv: list[str] | None = None) -> int:
+def selected_modules(args: argparse.Namespace) -> list[str]:
+    # 单通道由预检完成安全检查，按变更范围执行时仍保留公共任务。
+    if args.lane:
+        return module_lane_args(args.lane)
+    impact = json.loads(Path(args.impact).read_text(encoding="utf-8")) if args.impact else {}
+    return ALWAYS_TASKS + modules(impact)
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Emit Gradle arguments for one CI lane.")
     parser.add_argument("--group", required=True,
                         choices=["modules", "app-shard", "app-pr", "app-compile", "play", "lint", "full"])
@@ -284,43 +277,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lane", default=None,
                         help="single lane name for --group modules (CI job granularity)")
     parser.add_argument("--impact", default=None, help="impact JSON path for --group modules")
-    args = parser.parse_args(argv)
+    return parser.parse_args(argv)
 
+
+def selected_arguments(args: argparse.Namespace) -> list[str]:
     if args.group == "modules":
-        if args.lane:
-            if args.lane not in MODULE_TASKS:
-                raise SystemExit(f"unknown module lane: {args.lane!r} (have: {sorted(MODULE_TASKS)})")
-            # CI already proved the safety gate in the preflight job; repeating it
-            # here would only burn the same minute again.
-            arguments = list(MODULE_TASKS[args.lane])
-        else:
-            impact: dict[str, object] = {"lanes": {}, "full_required": False}
-            if args.impact:
-                impact = json.loads(Path(args.impact).read_text(encoding="utf-8"))
-            arguments = ALWAYS_TASKS + modules(impact)
-    elif args.group == "app-shard":
+        return selected_modules(args)
+    if args.group == "app-shard":
         if not args.shard:
             raise SystemExit("--group app-shard requires --shard")
-        arguments = read_shard_args(args.shard)
-    elif args.group == "app-pr":
+        return read_shard_args(args.shard)
+    if args.group == "app-pr":
         sections = None
         if args.sections:
             sections = [part.strip() for part in args.sections.split(",") if part.strip()]
-        arguments = pr_args_for_sections(sections, jvm_reuse=args.jvm_reuse, seed=args.seed)
-    elif args.group == "app-compile":
-        arguments = app_compile_args()
-    elif args.group == "play":
-        arguments = play_args()
-    elif args.group == "lint":
-        arguments = ["noVpnSurfaceCheck", ":app:lintFullDebug"]
-    else:  # full
-        arguments = [
-            "noVpnSurfaceCheck",
-            ":app:testFullDebugUnitTest",
-            ":app:testPlayDebugUnitTest",
-        ]
+        return pr_args_for_sections(sections, jvm_reuse=args.jvm_reuse, seed=args.seed)
+    if args.group == "app-compile":
+        return app_compile_args()
+    if args.group == "play":
+        return play_args()
+    if args.group == "lint":
+        return ["noVpnSurfaceCheck", ":app:lintFullDebug"]
+    return ["noVpnSurfaceCheck", ":app:testFullDebugUnitTest", ":app:testPlayDebugUnitTest"]
 
-    emit(arguments)
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    emit(selected_arguments(args))
     return 0
 
 

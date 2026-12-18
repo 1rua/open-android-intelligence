@@ -16,13 +16,14 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime
-from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 if __package__:
+    from .android_gradle_profile import parse_gradle_profile
     from .android_performance_sampler import ResourceSampler, parse_meminfo, read_text, utc_now
 else:
+    from android_gradle_profile import parse_gradle_profile
     from android_performance_sampler import ResourceSampler, parse_meminfo, read_text, utc_now
 
 SCHEMA_VERSION = 1
@@ -74,6 +75,30 @@ def profile_report_from_stdout(line: str, working_directory: Path) -> str | None
     return os.path.relpath(path, working_directory)
 
 
+def collect_gradle_output(child, log, record, old_handlers):
+    def forward(signum, _frame):
+        try:
+            os.killpg(child.pid, signum)
+        except ProcessLookupError:
+            # 子进程已退出，保留真实退出码。
+            child.poll()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        old_handlers[sig] = signal.signal(sig, forward)
+    for line in child.stdout:
+        stamped = f"{utc_now()} {line.rstrip()}\n"
+        log.write(stamped)
+        log.flush()
+        report = profile_report_from_stdout(line, Path.cwd())
+        if report is not None and report not in record["profile_reports"]:
+            record["profile_reports"].append(report)
+        if re.search(r"> Task |BUILD |failed|\berror\b|exception", line, re.I):
+            print(stamped, end="", flush=True)
+    return_code = child.wait()
+    record["command_returncode"] = return_code
+    record["exit_code"] = return_code if return_code >= 0 else 128 - return_code
+
+
 def run_command(output: Path, command: list[str]) -> int:
     if not command:
         raise ValueError("-- 后必须提供 Gradle 命令")
@@ -89,7 +114,6 @@ def run_command(output: Path, command: list[str]) -> int:
     thread = threading.Thread(target=sampler.collect, name="android-perf-sampler", daemon=True)
     started = time.monotonic()
     thread.start()
-    child = None
     old_handlers = {}
     try:
         with (output / "gradle.log").open("w", encoding="utf-8") as log:
@@ -99,25 +123,7 @@ def run_command(output: Path, command: list[str]) -> int:
                 record["error"] = str(error)
                 record["exit_code"] = 127
             else:
-                def forward(signum, _frame):
-                    try:
-                        os.killpg(child.pid, signum)
-                    except ProcessLookupError:
-                        pass
-                for sig in (signal.SIGINT, signal.SIGTERM):
-                    old_handlers[sig] = signal.signal(sig, forward)
-                for line in child.stdout:
-                    stamped = f"{utc_now()} {line.rstrip()}\n"
-                    log.write(stamped)
-                    log.flush()
-                    report = profile_report_from_stdout(line, Path.cwd())
-                    if report is not None and report not in record["profile_reports"]:
-                        record["profile_reports"].append(report)
-                    if re.search(r"> Task |BUILD |failed|\berror\b|exception", line, re.I):
-                        print(stamped, end="", flush=True)
-                return_code = child.wait()
-                record["command_returncode"] = return_code
-                record["exit_code"] = return_code if return_code >= 0 else 128 - return_code
+                collect_gradle_output(child, log, record, old_handlers)
     finally:
         sampler.stop.set()
         thread.join(timeout=5)
@@ -133,6 +139,36 @@ def run_command(output: Path, command: list[str]) -> int:
     return record["exit_code"]
 
 
+def case_result(case, seen, duplicates):
+    classname, name = case.get("classname"), case.get("name")
+    if not classname or not name:
+        raise ValueError("测试 XML 缺少 classname 或 name，不能比较用例身份")
+    identity = (classname, name)
+    if identity in seen:
+        duplicates.append({"classname": classname, "name": name})
+    seen.add(identity)
+    status = "failed" if case.find("failure") is not None else "error" if case.find("error") is not None else "skipped" if case.find("skipped") is not None else "passed"
+    duration = float(case.get("time", "0"))
+    if duration < 0 or not math.isfinite(duration):
+        raise ValueError("测试 XML 的耗时无效")
+    return {"classname": classname, "name": name, "status": status, "seconds": duration}
+
+
+def validate_counts(suite, cases):
+    declared = suite.get("tests")
+    if declared is not None and int(declared) != len(cases):
+        raise ValueError(f"测试 XML 声明用例数与实际事件不符：{suite.get('name', '')}")
+    for attribute, states in (("skipped", {"skipped"}), ("failures", {"failed"}), ("errors", {"error"})):
+        if suite.get(attribute) is not None and int(suite.get(attribute)) != sum(case["status"] in states for case in cases):
+            raise ValueError(f"测试 XML 的 {attribute} 声明与实际事件不符")
+
+
+def suite_cases(suite, seen, duplicates):
+    cases = [case_result(case, seen, duplicates) for case in suite.findall("testcase")]
+    validate_counts(suite, cases)
+    return cases
+
+
 def parse_xml_results(results: Path) -> dict:
     paths = [results] if results.is_file() else sorted(results.rglob("TEST-*.xml")) if results.exists() else []
     if not paths:
@@ -143,29 +179,9 @@ def parse_xml_results(results: Path) -> dict:
         root = ET.parse(path).getroot()
         suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
         for suite in suites:
-            cases = []
-            for case in suite.findall("testcase"):
-                classname, name = case.get("classname"), case.get("name")
-                if not classname or not name:
-                    raise ValueError("测试 XML 缺少 classname 或 name，不能比较用例身份")
-                identity = (classname, name)
-                if identity in seen:
-                    duplicates.append({"classname": classname, "name": name})
-                seen.add(identity)
-                status = "failed" if case.find("failure") is not None else "error" if case.find("error") is not None else "skipped" if case.find("skipped") is not None else "passed"
-                duration = float(case.get("time", "0"))
-                if duration < 0 or not math.isfinite(duration):
-                    raise ValueError("测试 XML 的耗时无效")
-                row = {"classname": classname, "name": name, "status": status, "seconds": duration}
-                cases.append(row)
-                methods.append(row)
-                identities.append({key: row[key] for key in ("classname", "name", "status")})
-            declared = suite.get("tests")
-            if declared is not None and int(declared) != len(cases):
-                raise ValueError(f"测试 XML 声明用例数与实际事件不符：{suite.get('name', '')}")
-            for attribute, states in (("skipped", {"skipped"}), ("failures", {"failed"}), ("errors", {"error"})):
-                if suite.get(attribute) is not None and int(suite.get(attribute)) != sum(case["status"] in states for case in cases):
-                    raise ValueError(f"测试 XML 的 {attribute} 声明与实际事件不符")
+            cases = suite_cases(suite, seen, duplicates)
+            methods.extend(cases)
+            identities.extend({key: row[key] for key in ("classname", "name", "status")} for row in cases)
             if cases:
                 case_sum = sum(case["seconds"] for case in cases)
                 classes.append({"classname": suite.get("name", cases[0]["classname"]), "cases": len(cases), "seconds": float(suite.get("time", case_sum)), "case_seconds_sum": case_sum, "first_method": cases[0]["name"], "first_method_seconds": cases[0]["seconds"], "first_method_share": cases[0]["seconds"] / case_sum if case_sum else 0})
@@ -176,104 +192,6 @@ def parse_xml_results(results: Path) -> dict:
     skipped = [row for row in identities if row["status"] == "skipped"]
     failures = [row for row in identities if row["status"] in ("failed", "error")]
     return {"manifest": {"count": len(identities), "unique_count": len(seen), "sha256": hashlib.sha256(encoded).hexdigest(), "identities": identities, "skipped": skipped, "failures": failures, "duplicates": duplicates}, "summary": {"xml_files": len(paths), "classes": len(classes), "cases": len(identities), "skipped": len(skipped), "failures": len(failures), "suite_seconds_sum": sum(row["seconds"] for row in classes), "case_seconds_sum": sum(row["seconds"] for row in methods), "first_method_seconds_sum": sum(row["first_method_seconds"] for row in classes)}, "rankings": {"classes": sorted(classes, key=lambda row: row["seconds"], reverse=True), "methods": sorted(methods, key=lambda row: row["seconds"], reverse=True)}}
-
-
-class ProfileParser(HTMLParser):
-    """按 Gradle 原生 profile 的标题和表格读取，不依赖 CSS 排列。"""
-    def __init__(self):
-        super().__init__()
-        self.heading = ""
-        self.section = ""
-        self.in_heading = False
-        self.cell = None
-        self.row = None
-        self.rows = []
-
-    def handle_starttag(self, tag, attrs):
-        if tag in ("h2", "h3"):
-            self.in_heading = True
-            self.heading = ""
-        elif tag == "tr":
-            self.row = []
-        elif tag in ("td", "th") and self.row is not None:
-            self.cell = ""
-
-    def handle_data(self, data):
-        if self.in_heading:
-            self.heading += data
-        if self.cell is not None:
-            self.cell += data
-
-    def handle_endtag(self, tag):
-        if tag in ("h2", "h3"):
-            self.in_heading = False
-            self.section = self.heading.strip()
-        elif tag in ("td", "th") and self.cell is not None:
-            self.row.append(" ".join(self.cell.split()))
-            self.cell = None
-        elif tag == "tr" and self.row is not None:
-            self.rows.append((self.section, self.row))
-            self.row = None
-
-
-def parse_duration(value: str) -> float:
-    units = {"d": 86400, "h": 3600, "m": 60, "s": 1, "ms": .001}
-    parts = re.findall(r"([\d,.]+)\s*(ms|d|h|m|s)", value)
-    if not parts:
-        raise ValueError(f"无法解析 Gradle 时间：{value}")
-    return sum(float(number.replace(",", "")) * units[unit] for number, unit in parts)
-
-
-def parse_gradle_profile(profile: Path | None, run: dict | None = None) -> dict:
-    if profile and profile.is_file():
-        paths = [profile]
-        selection = "explicit_file"
-    elif profile and profile.is_dir():
-        recorded = run.get("profile_reports", []) if run else []
-        if not isinstance(recorded, list) or any(not isinstance(path, str) for path in recorded) or len(set(recorded)) != 1:
-            return {**UNKNOWN, "reason": "run.json 没有唯一的本次 profile 路径，禁止混入目录中的历史报告"}
-        path = profile / Path(recorded[0]).name
-        if not path.is_file():
-            return {**UNKNOWN, "reason": "本次记录的 profile 文件不在指定目录中", "recorded_relative_path": recorded[0]}
-        expected_hash = run.get("profile_sha256", {}).get(recorded[0])
-        if not expected_hash or hashlib.sha256(path.read_bytes()).hexdigest() != expected_hash:
-            return {**UNKNOWN, "reason": "profile 内容摘要不匹配本次运行，禁止使用同名历史报告"}
-        paths = [path]
-        selection = "run_stdout"
-    else:
-        return {**UNKNOWN, "reason": "没有 Gradle --profile HTML"}
-    reports = []
-    for path in paths:
-        parser = ProfileParser()
-        parser.feed(path.read_text(encoding="utf-8"))
-        summary, configuration, tasks = {}, [], []
-        project = ""
-        for section, cells in parser.rows:
-            if len(cells) < 2:
-                continue
-            try:
-                seconds = parse_duration(cells[1])
-            except ValueError:
-                continue
-            label = cells[0]
-            if section == "Summary":
-                summary[label] = seconds
-            elif section == "Configuration":
-                configuration.append({"project": label, "seconds": seconds})
-            elif section == "Task Execution":
-                if len(cells) > 2 and cells[2] == "(total)":
-                    project = label
-                elif label.startswith(":"):
-                    task = label
-                    if len(cells) > 2:
-                        tasks.append({"task": task, "seconds": seconds, "result": cells[2]})
-                    else:
-                        project = label
-                elif len(cells) > 2 and project:
-                    task = f"{project.rstrip(':')}:{label}"
-                    tasks.append({"task": task, "seconds": seconds, "result": cells[2]})
-        reports.append({"file": path.name, "summary_seconds": summary, "configuration": configuration, "tasks": tasks})
-    return {"status": "measured" if any(r["tasks"] or r["summary_seconds"] for r in reports) else "unknown", "selection": selection, "reports": reports, "limits": "时间精度以 Gradle HTML 的显示精度为限；并行任务累计时间不能当构建墙钟。"}
 
 
 def read_jsonl(path: Path) -> list[dict]:

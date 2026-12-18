@@ -4,6 +4,7 @@ tools/verify_pr_source.py 的单元测试。
 覆盖合法的 dev->main、非法的 feature->main、非法的 fork->main、缺少参数等各场景。
 """
 import unittest
+
 from tools.verify_pr_source import validate_pr_source
 
 
