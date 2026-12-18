@@ -5,7 +5,7 @@
 > **适用范围与技术基线**
 > - `:design-system` 为 `:app`、`:conversation-ui`、`:assistant-holder` 与 `:plugin-ui` 提供主题、动效、窗口信息和公共原语。文案由 `:ui-resources` 维护。原生急停浮窗通过 `:control-ports` 获取主题，`:screen-control` 无需加载 Compose。
 > - Android 客户端以 Android 12 为安装下限（`minSdk 31`），使用 `targetSdk 35`、`compileSdk 37.1`、JDK 21。项目锁定 [Compose BOM 2026.12.00](https://developer.android.com/develop/ui/compose/bom/bom-mapping)、Compose UI 1.13.1、Material 3 1.5.0 和 Adaptive 1.3.0。
-> - [MD3 Expressive 全面重构规格](docs/specs/2026-12-13-android-md3-expressive-full-refactor.zh-CN.md) 记录迁移前的审计、依赖实验和交互契约。第 7 节列出实现与回归入口。
+> - MD3 Expressive 全面重构背景的审计、依赖实验和交互契约详见 Git 历史规格记录，第 7 节列出实现与回归入口。
 > - 核心原则：**一切界面均优先采用 Material 3 Expressive 官方语义令牌与标准组件**；自定义样式仅允许在标准组件无法表达业务安全边界或品牌语义签名（如无障碍无焦点急停浮窗、圈选层、应用图标）时使用，且仍须严格复用官方色彩、动效与交互原语，**严禁手绘假 MD3 控件或非标准按压缩放**。
 
 ---
@@ -31,7 +31,7 @@ Material Design 3 的色彩系统基于 **HCT（Hue 色相 / Chroma 色度 / Ton
 
 | 优先级 | 来源 | 实现方式 | 规范要求 |
 | --- | --- | --- | --- |
-| 1 | **系统动态取色（Dynamic Color / Monet）** | Android 12+（API 31+）调用官方 `dynamicLightColorScheme(context)` / `dynamicDarkColorScheme(context)` | **默认开启（遵循 [ADR-0049](docs/adr/0049-default-to-android-12-dynamic-color-with-brand-fallback.md)）**；严禁自行解析壁纸计算色值，开启后全量角色由系统 Monet 引擎提供 |
+| 1 | **系统动态取色（Dynamic Color / Monet）** | Android 12+（API 31+）调用官方 `dynamicLightColorScheme(context)` / `dynamicDarkColorScheme(context)` | **默认开启（遵循 ADR-0049）**；严禁自行解析壁纸计算色值，开启后全量角色由系统 Monet 引擎提供 |
 | 2 | **静态预设色板（Static Baseline / Presets）** | 基于单一种子色经官方 **HCT（`material-color-utilities`）** 推导完整 `ColorScheme`（含 `*Fixed` 角色） | 当用户关闭动态取色或设备不支持时生效（默认回退品牌炽橙 `EMBER`，保留 6 套预设）；所有预设均须满足同一套 MD3 Tone 映射与对比度门禁 |
 | 3 | **扩展语义色（Custom Semantic Colors）** | `LocalAppStateColors` 提供 `success` / `warning` 及其容器与前景角色，并接入官方 **Color Harmonization** | 仅用于 MD3 标准角色未覆盖的「成功 / 警告待确认」结果表达；向当前主题主色做受限色相调和以融入动态配色，同时保持绿/琥珀语义识别与 ≥ 4.5:1 对比度 |
 

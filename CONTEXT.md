@@ -1,6 +1,6 @@
 # open-android-intelligence 领域词汇
 
-本词汇表描述已确认的 DSH Remote 目标架构；它不表示运行时代码已经切换，代码状态以[架构重构规格](docs/specs/2026-11-13-dsh-remote-architecture-refactor.md)及其实施基线为准。
+本词汇表描述已确认的 DSH Remote 目标架构，全局架构与模块边界参见 [PROJECT.md](PROJECT.md)。
 
 ## Android 安全边界
 

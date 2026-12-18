@@ -60,7 +60,6 @@
 
 ## 快速开始
 
-当前开发分支正在迁移，以下步骤说明目标连接入口；安装包与真实环境是否通过验收请先查阅[验收台账](docs/reviews/2026-11-14-dsh-remote-acceptance-index.zh-CN.md)。
 
 ### 第一步：准备 DSH Remote 电脑端
 
@@ -82,7 +81,7 @@
 - **安装 Skill**：可将 [integrations/skills/oai-phone-control](integrations/skills/oai-phone-control/SKILL.md) 目录同步到本机 Agent / DSH 技能目录（如 `~/.agents/skills/`、`~/.dsh/skills/` 等），替代已退役的旧版 `oai-client` 技能。
 
 `oai-android-mcp` 入口只公开 `android_*` 手机工具，不提供跨工作区 Agent 委派。首次调用前核对手机目标和本机授权。
-真实后端、屏幕与短信能力的支持范围继续按验收台账分别记录，不能由隔离测试推断全部可用。
+
 
 ---
 
@@ -114,9 +113,8 @@ open-android-intelligence/
 ├── integrations/skills/            # DSH Remote 手机操控 Agent Skill（oai-phone-control）
 ├── plugin-tooling/                # 插件打包与数字签名工具
 ├── tools/                         # 🛠️ 开发自测脚本（如 smart-test.py 分级测试工具）
-├── legacy/                        # 🗄️ 已冻结的历史归档目录（不参与现行 CI 与发布）
 ├── assets/readme/                 # 🎨 README 视觉图片与可编辑 SVG 源文件
-├── docs/                          # 📚 详细设计文档、架构决策记录（ADR）与测试验收报告
+├── docs/                          # 📚 跨端接口契约与开发指南（索引见 docs/README.md）
 ├── CONTEXT.md                     # 📖 项目核心概念词典（遇到不熟的内部词汇可以查这里）
 └── AGENTS.md                      # 🤖 代码规范、测试门禁与 Git 提交约定
 ```
@@ -130,7 +128,7 @@ open-android-intelligence/
 | **Node.js** | `>=24.18.0 <25` | 见 `.nvmrc` 与根目录 `package.json` |
 | **Python** | `3.12+` | 用于运行 `smart-test.py`、CI 影响分析与门禁校验脚本 |
 | **JDK** | `21` | 运行 Gradle 构建与 Robolectric 单测（Android 产物字节码目标为 Java 17） |
-| **Android SDK** | `compileSdk 36` / `targetSdk 35` / `minSdk 31` | 用于构建 Android App 与运行单元测试 |
+| **Android SDK** | `compileSdk 37.1` / `targetSdk 35` / `minSdk 31` | 用于构建 Android App 与运行单元测试 |
 | **Rust** | `1.90.0`（目标 `wasm32-unknown-unknown`） | 用于编译 `plugins/` 下 6 个官方 WASM 插件 |
 
 按以下步骤完成本地环境准备与依赖安装：

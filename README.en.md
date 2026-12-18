@@ -62,8 +62,7 @@ belong to [upstream DSH Remote](https://github.com/liguobao/ds-harness-remote).
 
 ## Quick Start
 
-The development branch is being migrated. Check the [acceptance ledger](docs/reviews/2026-11-14-dsh-remote-acceptance-index.zh-CN.md)
-for the exact APK, Host, backend and device evidence; isolated tests do not prove a complete deployment.
+
 
 1. Install the server or desktop Host using [upstream DSH Remote](https://github.com/liguobao/ds-harness-remote), then sign in.
 2. Select an APK from [Releases](https://github.com/1rua/open-android-intelligence/releases) and check its migration status.
@@ -75,7 +74,7 @@ for the exact APK, Host, backend and device evidence; isolated tests do not prov
    - **External agents**: use the [phone MCP bridge](integrations/oai-android-mcp/README.md) and its generated `mcpServers.oai-android` Stdio configuration. It exposes only `android_*` tools and does not delegate across workspaces. Do not copy Remote tokens or private keys.
 
 Local settings backup excludes account credentials, master keys, conversation history and attachments. System permissions
-must be granted again on a new installation. Real phone, backend and network support remains subject to the acceptance ledger.
+
 
 ## Project Layout
 
@@ -105,9 +104,8 @@ open-android-intelligence/
 ├── integrations/skills/            # DSH Remote phone-control Agent Skill (`oai-phone-control`)
 ├── plugin-tooling/                # Device plugin packaging and signatures
 ├── tools/                         # 🛠️ Developer verification scripts (e.g., `smart-test.py`)
-├── legacy/                        # 🗄️ Frozen historical archive (excluded from active CI and releases)
 ├── assets/readme/                 # 🎨 README visual assets and editable SVG/PNG source layers
-├── docs/                          # 📚 Design specs, Architecture Decision Records (ADRs) & review reports
+├── docs/                          # 📚 Cross-end contracts and developer guides (see docs/README.md)
 ├── CONTEXT.md                     # 📖 Plain domain glossary explaining project terminology
 └── AGENTS.md                      # 🤖 Contributor guidelines, test tiers & Git commit conventions
 ```
@@ -121,7 +119,7 @@ Before building or running local checks, verify that your toolchain matches the 
 | **Node.js** | `>=24.18.0 <25` | Defined in `.nvmrc` and root `package.json` |
 | **Python** | `3.12+` | Used by `smart-test.py`, CI impact analysis & quality gates |
 | **JDK** | `21` | Runs Gradle builds & Robolectric tests (Java 17 bytecode target) |
-| **Android SDK** | `compileSdk 36` / `targetSdk 35` / `minSdk 31` | Required for Android builds and unit tests |
+| **Android SDK** | `compileSdk 37.1` / `targetSdk 35` / `minSdk 31` | Required for Android builds and unit tests |
 | **Rust** | `1.90.0` (`wasm32-unknown-unknown` target) | Compiles the six official WASM plugins under `plugins/` |
 
 Follow these steps to initialize your local development workspace:
