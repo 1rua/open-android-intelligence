@@ -312,16 +312,15 @@ class ScreenControlLeaseTest {
         runCurrent()
         var performed = false
         val queued = async {
-            try {
+            runCatching {
                 withTimeout(1_000) {
                     manager.withLease("queued", epoch + 60_000, {}) { performed = true }
                 }
-                false
-            } catch (_: TimeoutCancellationException) { true }
+            }.exceptionOrNull()
         }
         runCurrent()
         advanceTimeBy(1_000); runCurrent()
-        assertTrue(queued.await())
+        assertTrue(queued.await() is TimeoutCancellationException)
         release.complete(Unit); first.await()
         assertFalse(performed)
         assertEquals("fresh", manager.withLease("queued", epoch + 60_000, {}) { "fresh" })

@@ -40,6 +40,8 @@ class ControlScopesTest {
     fun 非规范地址不能成为控制主体作用域() {
         listOf("https://EXAMPLE.com", "https://example.com/", "https://example.com:443", "https://u@example.com", "https://example.com?q=x")
             .forEach { assertThrows(ControlRequestException::class.java) { ControlOrigin.fromCanonical(it) } }
+        val invalid = assertThrows(ControlRequestException::class.java) { ControlOrigin.fromCanonical("https://example .com") }
+        assertEquals("CONTROL_ORIGIN_INVALID", invalid.code)
         assertEquals("https://xn--bcher-kva.example", ControlOrigin.fromCanonical("https://xn--bcher-kva.example").value)
         assertEquals("https://[2001:db8::1]", ControlOrigin.fromCanonical("https://[2001:db8::1]").value)
         assertThrows(ControlRequestException::class.java) { principal().copy(accountId = "\ud800") }

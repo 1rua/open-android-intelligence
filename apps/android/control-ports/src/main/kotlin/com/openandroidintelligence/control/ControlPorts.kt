@@ -266,33 +266,37 @@ class DefaultControlAuthorizer : ControlAuthorizer {
         if (grant == null) return ControlAuthorization.Denied(ControlDenialReason.NO_LOCAL_GRANT)
         if (!grant.agentMayRequest) return ControlAuthorization.Denied(ControlDenialReason.AGENT_REQUESTS_DISABLED)
         if (!activeSession) return ControlAuthorization.Denied(ControlDenialReason.SESSION_NOT_ACTIVE)
-        if (revision == request.revision) {
-            // Exact equality is required; the branch is intentionally explicit
-            // so a future caller cannot compare only one generation.
-        } else {
-            if (revision.pairingGeneration != request.revision.pairingGeneration) return ControlAuthorization.Denied(ControlDenialReason.PAIRING_GENERATION_STALE)
-            if (revision.connectionGeneration != request.revision.connectionGeneration) return ControlAuthorization.Denied(ControlDenialReason.CONNECTION_GENERATION_STALE)
-            if (revision.authorizationEpoch != request.revision.authorizationEpoch) return ControlAuthorization.Denied(ControlDenialReason.AUTHORIZATION_EPOCH_STALE)
-            return ControlAuthorization.Denied(ControlDenialReason.POLICY_REVISION_STALE)
-        }
+        revisionFailure(revision, request)?.let { return ControlAuthorization.Denied(it) }
         if (grant.revision != request.revision) return ControlAuthorization.Denied(ControlDenialReason.POLICY_REVISION_STALE)
-        if (!grant.capabilities.contains(request.action.capability)) return ControlAuthorization.Denied(ControlDenialReason.TEMPLATE_NOT_GRANTED)
+        if (request.action.capability !in grant.capabilities) return ControlAuthorization.Denied(ControlDenialReason.TEMPLATE_NOT_GRANTED)
         if (request.expiresAtEpochMs <= nowEpochMs) return ControlAuthorization.Denied(ControlDenialReason.REQUEST_EXPIRED)
-
-        val confirmation = request.confirmation ?: return ControlAuthorization.Denied(ControlDenialReason.CONFIRMATION_REQUIRED)
-        if (confirmation.parameterDigest != request.action.parameterDigest
-            || confirmation.expiresAtEpochMs <= nowEpochMs
-            || confirmation.expiresAtEpochMs < request.expiresAtEpochMs) {
-            return ControlAuthorization.Denied(ControlDenialReason.CONFIRMATION_MISMATCH)
-        }
-
-        val screenSession = request.screenSession
-        if (request.action.kind == ControlActionKind.SCREEN_SEMANTIC) {
-            if (screenSession == null || currentWindow == null || !screenSession.isUsable(nowEpochMs, currentWindow)) {
-                return ControlAuthorization.Denied(ControlDenialReason.WINDOW_CHANGED)
-            }
+        confirmationFailure(request, nowEpochMs)?.let { return ControlAuthorization.Denied(it) }
+        if (!request.hasUsableTarget(currentWindow, nowEpochMs)) {
+            return ControlAuthorization.Denied(ControlDenialReason.WINDOW_CHANGED)
         }
         return ControlAuthorization.Allowed(AuthorizedControlRequest(request))
+    }
+
+    private fun ControlAuthorizationRequest.hasUsableTarget(currentWindow: ScreenTargetIdentity?, nowEpochMs: Long) =
+        action.kind != ControlActionKind.SCREEN_SEMANTIC ||
+            (currentWindow != null && screenSession?.isUsable(nowEpochMs, currentWindow) == true)
+
+    /** 必须完整匹配版本。多项过期时，按配对、连接、授权、策略的顺序报告。 */
+    private fun revisionFailure(revision: ControlRevision, request: ControlAuthorizationRequest) = when {
+        revision == request.revision -> null
+        revision.pairingGeneration != request.revision.pairingGeneration -> ControlDenialReason.PAIRING_GENERATION_STALE
+        revision.connectionGeneration != request.revision.connectionGeneration -> ControlDenialReason.CONNECTION_GENERATION_STALE
+        revision.authorizationEpoch != request.revision.authorizationEpoch -> ControlDenialReason.AUTHORIZATION_EPOCH_STALE
+        else -> ControlDenialReason.POLICY_REVISION_STALE
+    }
+
+    private fun confirmationFailure(request: ControlAuthorizationRequest, nowEpochMs: Long): ControlDenialReason? {
+        val confirmation = request.confirmation ?: return ControlDenialReason.CONFIRMATION_REQUIRED
+        if (confirmation.parameterDigest != request.action.parameterDigest ||
+            confirmation.expiresAtEpochMs <= nowEpochMs || confirmation.expiresAtEpochMs < request.expiresAtEpochMs) {
+            return ControlDenialReason.CONFIRMATION_MISMATCH
+        }
+        return null
     }
 }
 

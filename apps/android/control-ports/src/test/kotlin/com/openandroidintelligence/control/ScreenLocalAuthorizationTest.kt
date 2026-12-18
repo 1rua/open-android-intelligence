@@ -153,6 +153,23 @@ class ScreenLocalAuthorizationTest {
     }
 
     @Test
+    fun 后台读取许可不能代替控制许可且版本过期优先于确认缺失() {
+        open(setOf(ScreenPermission.READ))
+        assertEquals(ControlAuthorization.Denied(ControlDenialReason.NO_LOCAL_GRANT),
+            authority.authorizeControl(binding, request(), target))
+        open()
+        val revisions = mapOf(
+            revision.copy(connectionGeneration = 9u, authorizationEpoch = 10u) to ControlDenialReason.CONNECTION_GENERATION_STALE,
+            revision.copy(authorizationEpoch = 10u, policyRevision = 11u) to ControlDenialReason.AUTHORIZATION_EPOCH_STALE,
+            revision.copy(policyRevision = 11u) to ControlDenialReason.POLICY_REVISION_STALE,
+        )
+        revisions.forEach { (stale, expected) ->
+            assertEquals(ControlAuthorization.Denied(expected),
+                authority.authorizeControl(binding, request(requestRevision = stale), target))
+        }
+    }
+
+    @Test
     fun confirmationCannotOutliveLocalControlSession() {
         open()
         assertThrows(IllegalArgumentException::class.java) {

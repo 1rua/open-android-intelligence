@@ -137,8 +137,8 @@ class ScreenLocalAuthorization(
         request: ControlAuthorizationRequest,
         currentWindow: ScreenTargetIdentity?,
     ): ControlAuthorization {
-        val active = try { requirePermission(binding, ScreenPermission.CONTROL) }
-        catch (_: ScreenAuthorizationException) { return ControlAuthorization.Denied(ControlDenialReason.NO_LOCAL_GRANT) }
+        val active = status(binding).session?.takeIf { ScreenPermission.CONTROL in it.permissions }
+            ?: return ControlAuthorization.Denied(ControlDenialReason.NO_LOCAL_GRANT)
         return synchronized(lock) {
             if (session?.sessionId != active.sessionId || clock() >= active.expiresAtEpochMs) {
                 return@synchronized ControlAuthorization.Denied(ControlDenialReason.SESSION_NOT_ACTIVE)
@@ -174,7 +174,7 @@ class ScreenLocalAuthorization(
         }
     }
 
-    private fun notifyEnded(reason: ScreenSessionEndReason) { runCatching { onSessionEnded(reason) } }
+    private fun notifyEnded(reason: ScreenSessionEndReason) { localServiceOr(Unit) { onSessionEnded(reason) } }
 
     override fun close() { revoke() }
 

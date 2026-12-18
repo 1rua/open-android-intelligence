@@ -3,10 +3,13 @@ package com.openandroidintelligence.control.remote
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.net.URI
+import java.net.URISyntaxException
 import java.nio.CharBuffer
+import java.nio.charset.CharacterCodingException
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.logging.Logger
 
 class ControlRequestException(val code: String) : IllegalArgumentException(code)
 
@@ -15,17 +18,25 @@ class ControlRequestException(val code: String) : IllegalArgumentException(code)
 value class ControlOrigin private constructor(val value: String) {
     companion object {
         fun fromCanonical(value: String): ControlOrigin {
-            val uri = try { URI(value) } catch (_: Exception) { throw ControlRequestException("CONTROL_ORIGIN_INVALID") }
+            val uri = try {
+                URI(value)
+            } catch (failure: URISyntaxException) {
+                // 地址可能带用户信息，诊断只记录解析失败的位置。
+                Logger.getLogger("ControlOrigin").fine("CONTROL_ORIGIN_INVALID@" + failure.index)
+                throw ControlRequestException("CONTROL_ORIGIN_INVALID")
+            }
             val host = uri.host ?: throw ControlRequestException("CONTROL_ORIGIN_INVALID")
-            if (uri.scheme !in setOf("https", "http") || host != host.lowercase(Locale.ROOT) ||
-                value.any { it.code !in 0x21..0x7e } || '%' in host ||
-                uri.rawUserInfo != null || !uri.rawPath.isNullOrEmpty() || uri.rawQuery != null || uri.rawFragment != null ||
-                uri.port !in -1..65535 || uri.port == (if (uri.scheme == "https") 443 else 80) ||
+            if (!uri.isWebOrigin() || host != host.lowercase(Locale.ROOT) || '%' in host ||
+                value.any { it.code !in 0x21..0x7e } ||
                 URI(uri.scheme, null, host, uri.port, null, null, null).toASCIIString() != value) {
                 throw ControlRequestException("CONTROL_ORIGIN_NOT_CANONICAL")
             }
             return ControlOrigin(value)
         }
+
+        private fun URI.isWebOrigin(): Boolean = scheme in setOf("https", "http") &&
+            rawUserInfo == null && rawPath.isNullOrEmpty() && rawQuery == null && rawFragment == null &&
+            port in -1..65535 && port != (if (scheme == "https") 443 else 80)
     }
 }
 
@@ -129,4 +140,6 @@ private fun scopeDigest(domain: String, values: List<String>): String {
 private fun strictUtf8(value: String): ByteArray = try {
     val encoded = Charsets.UTF_8.newEncoder().encode(CharBuffer.wrap(value))
     ByteArray(encoded.remaining()).also(encoded::get)
-} catch (_: Exception) { throw ControlRequestException("CONTROL_UNICODE_INVALID") }
+} catch (failure: CharacterCodingException) {
+    throw ControlRequestException("CONTROL_UNICODE_INVALID").initCause(failure)
+}
