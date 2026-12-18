@@ -92,12 +92,13 @@ class MediaProjectionCaptureService : Service() {
         fun start(context: Context, owner: String = LOCAL_OWNER, onForegroundReady: (() -> Unit)? = null) {
             synchronized(lifecycleLock) {
                 val generation = ownership.acquire(owner, onForegroundReady)
+                var started = false
                 try {
                     context.startForegroundService(Intent(context, MediaProjectionCaptureService::class.java)
                         .putExtra(EXTRA_OWNER, owner).putExtra(EXTRA_GENERATION, generation))
-                } catch (failure: RuntimeException) {
-                    ownership.release(owner)
-                    throw failure
+                    started = true
+                } finally {
+                    if (!started) ownership.release(owner)
                 }
             }
         }

@@ -329,13 +329,9 @@ class MediaProjectionScreenCaptureSourceTest {
         val session = FakeSession(frame()).apply { onGrab = { throw CancellationException("cancelled") } }
         val source = MediaProjectionScreenCaptureSource(FakeRuntime(session = session))
         assertTrue(source.onAuthorizationResult(Activity.RESULT_OK, authorizedIntent))
-        var cancelled = false
-        try {
-            source.capture()
-        } catch (_: CancellationException) {
-            cancelled = true
-        }
-        assertTrue(cancelled)
+        val failure = runCatching { source.capture() }.exceptionOrNull()
+        assertTrue(failure is CancellationException)
+        assertEquals("cancelled", failure?.message)
     }
 
     // ------------------------------------------------------------------

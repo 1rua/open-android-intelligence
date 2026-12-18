@@ -222,18 +222,22 @@ class DefaultAgentRequestAuthorizer : AgentRequestAuthorizer {
             return AgentRequestAuthorization.Denied(AgentRequestDenialReason.FILTER_NOT_GRANTED)
         }
 
+        return grant.authorizeMode(request)
+    }
+
+    private fun CapabilityGrant.authorizeMode(request: AgentDataRequest): AgentRequestAuthorization {
         return when (request.mode) {
-            DataSyncMode.ON_DEMAND -> if (grant.onDemandEnabled) {
+            DataSyncMode.ON_DEMAND -> if (onDemandEnabled) {
                 AgentRequestAuthorization.Allowed(
-                    AuthorizedCapabilityAccess.OnDemand(request, grant.policyRevision),
+                    AuthorizedCapabilityAccess.OnDemand(request, policyRevision),
                 )
             } else {
                 AgentRequestAuthorization.Denied(AgentRequestDenialReason.MODE_NOT_GRANTED)
             }
 
-            DataSyncMode.AUTO_SEND -> if (grant.autoSendEnabled) {
+            DataSyncMode.AUTO_SEND -> if (autoSendEnabled) {
                 AgentRequestAuthorization.Allowed(
-                    AuthorizedCapabilityAccess.AutoSend(request, grant.policyRevision),
+                    AuthorizedCapabilityAccess.AutoSend(request, policyRevision),
                 )
             } else {
                 AgentRequestAuthorization.Denied(AgentRequestDenialReason.MODE_NOT_GRANTED)

@@ -55,12 +55,10 @@ class AccessibilityFirstScreenCaptureSource(
         }
 
     /** 无障碍截图这一路是否就绪（服务已连接 + 已声明截图能力 + 系统版本支持）。 */
-    fun accessibilityAvailable(): Boolean = try {
+    fun accessibilityAvailable(): Boolean = captureBoundary({ false }) {
         accessibilityScreenshotSupported() &&
             accessibility.isServiceConnected() &&
             accessibility.hasScreenshotCapability()
-    } catch (_: RuntimeException) {
-        false
     }
 
     /**
@@ -83,11 +81,15 @@ class AccessibilityFirstScreenCaptureSource(
         }
         // 关键区分：设置里开过、但系统当前没绑定 → 服务断连（去无障碍设置重新开启）；
         // 从来没开过 → 从未授权（这是正常起点，不是阻塞）。
-        val enabledInSettings = runCatching { accessibility.isServiceEnabledInSettings() }.getOrDefault(false)
-        val connected = runCatching { accessibility.isServiceConnected() }.getOrDefault(false)
+        return diagnoseService()
+    }
+
+    private fun diagnoseService(): ScreenCaptureFailure {
+        val enabledInSettings = captureBoundary({ false }) { accessibility.isServiceEnabledInSettings() }
+        val connected = captureBoundary({ false }) { accessibility.isServiceConnected() }
         return if (enabledInSettings && !connected) {
             ScreenCaptureFailure.SERVICE_DISCONNECTED
-        } else if (connected && !runCatching { accessibility.hasScreenshotCapability() }.getOrDefault(false)) {
+        } else if (connected && !captureBoundary({ false }) { accessibility.hasScreenshotCapability() }) {
             // 服务连着却声明不了截图能力：这是服务的配置事实，需要更新服务配置或升级系统，
             // 不是用户操作能解决的，也不是「未授权」。
             ScreenCaptureFailure.UNSUPPORTED
@@ -126,39 +128,11 @@ class AccessibilityFirstScreenCaptureSource(
         }
 
         if (accessibilityAvailable()) {
-            val outcome = try {
-                accessibility.takeScreenshot()
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (_: RuntimeException) {
-                ScreenCaptureOutcome.Failure(ScreenCaptureFailure.CAPTURE_FAILED)
-            }
-            when (outcome) {
-                is ScreenCaptureOutcome.Success -> {
-                    lastFailure = null
-                    return ScreenCaptureResult.Success(outcome.capture, ScreenCaptureOrigin.ACCESSIBILITY)
-                }
-                is ScreenCaptureOutcome.Failure -> {
-                    lastFailure = outcome.reason
-                    // 系统拒绝 / 受保护窗口 / 频率限制都不回退：
-                    // 前两者换路也拿不到像素；频率限制换到投屏会额外消耗一次会话，
-                    // 反而更容易触发系统回收。只有「本次取帧失败」值得换路再试一次。
-                    if (outcome.reason != ScreenCaptureFailure.CAPTURE_FAILED) {
-                        return ScreenCaptureResult.Failure(outcome.reason, ScreenCaptureOrigin.ACCESSIBILITY)
-                    }
-                }
-            }
+            captureAccessibleFrame()?.let { return it }
         }
-
         // 备用路径：必须此前已由用户经系统对话框明确同意。
         if (projection.isAvailable) {
-            val frame = try {
-                projection.capture()
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (_: RuntimeException) {
-                null
-            }
+            val frame = captureBoundary({ null }) { projection.capture() }
             if (frame != null) {
                 lastFailure = null
                 return ScreenCaptureResult.Success(frame, ScreenCaptureOrigin.MEDIA_PROJECTION)
@@ -174,6 +148,24 @@ class AccessibilityFirstScreenCaptureSource(
         val reason = lastFailure ?: diagnose() ?: ScreenCaptureFailure.NOT_AUTHORIZED
         lastFailure = reason
         return ScreenCaptureResult.Failure(reason, null)
+    }
+
+    private suspend fun captureAccessibleFrame(): ScreenCaptureResult? {
+        val outcome = captureBoundary<ScreenCaptureOutcome>(
+            { ScreenCaptureOutcome.Failure(ScreenCaptureFailure.CAPTURE_FAILED) },
+        ) { accessibility.takeScreenshot() }
+        return when (outcome) {
+            is ScreenCaptureOutcome.Success -> {
+                lastFailure = null
+                ScreenCaptureResult.Success(outcome.capture, ScreenCaptureOrigin.ACCESSIBILITY)
+            }
+            is ScreenCaptureOutcome.Failure -> {
+                lastFailure = outcome.reason
+                // 拒绝、保护窗口和频率限制均直接返回，只有单帧获取失败才允许换用已授权的投屏。
+                if (outcome.reason == ScreenCaptureFailure.CAPTURE_FAILED) null
+                else ScreenCaptureResult.Failure(outcome.reason, ScreenCaptureOrigin.ACCESSIBILITY)
+            }
+        }
     }
 
     override fun release() {

@@ -21,7 +21,6 @@ import android.view.WindowManager
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -54,10 +53,8 @@ class MediaProjectionScreenCaptureSource(
         }
 
     override fun createAuthorizationIntent(): Intent? {
-        return try {
+        return captureBoundary({ null }) {
             if (!runtime.hasProjectionService()) null else runtime.createAuthorizationIntent()
-        } catch (_: RuntimeException) {
-            null
         }
     }
 
@@ -72,7 +69,7 @@ class MediaProjectionScreenCaptureSource(
         if (resultCode != Activity.RESULT_OK || resultData == null) {
             return false
         }
-        val opened = try { runtime.openSession(resultCode, resultData) } catch (_: RuntimeException) { null }
+        val opened = captureBoundary({ null }) { runtime.openSession(resultCode, resultData) }
             ?: return false
         if (!opened.isActive) {
             runCatching { opened.close() }
@@ -94,17 +91,12 @@ class MediaProjectionScreenCaptureSource(
             invalidate(current)
             return null
         }
-        val frame = try {
+        val frame = captureBoundary({ invalidate(current); null }) {
             withContext(Dispatchers.IO) {
                 ensureActive()
                 current.grabFrame().also { ensureActive() }
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: RuntimeException) {
-            invalidate(current)
-            return null
-        }
+        } ?: return null
         // 截帧期间可能撤销授权、切换会话或被系统停止；迟到的帧不得交付。
         return synchronized(lock) {
             if (authorizationGranted && generation == capturedGeneration && session === current && current.isActive) frame
@@ -164,16 +156,13 @@ class MediaProjectionRuntime(
         }
         val session = ImageReaderProjectionSession.open(projection, screen.width, screen.height, screen.densityDpi, stopped)
             ?: return null
-        return try {
+        return captureBoundary({ session.close(); null }) {
             // API 31–33 没有 onCapturedContentResize；配置变化仍更新同一
             // VirtualDisplay，避免旋转后一直使用旧屏幕尺寸。
             if (Build.VERSION.SDK_INT < 34) {
                 session.watchConfiguration(appContext) { realScreenSize()?.let { it.width to it.height } }
             }
             session
-        } catch (_: RuntimeException) {
-            session.close()
-            null
         }
     }
 
@@ -269,17 +258,18 @@ private class ImageReaderProjectionSession private constructor(
             val existing = imageReader ?: return@synchronized
             if (existing.width == width && existing.height == height) return@synchronized
             var replacement: ImageReader? = null
-            try {
-                replacement = newReader(width, height)
+            captureBoundary<Unit>({
+                runCatching { replacement?.close() }
+                notifyStopped = dispose(stopProjection = true)
+            }) {
+                val reader = newReader(width, height)
+                replacement = reader
                 virtualDisplay?.resize(width, height, densityDpi)
-                virtualDisplay?.surface = replacement.surface
+                virtualDisplay?.surface = reader.surface
                 imageReader = replacement
                 contentGeneration++
                 existing.close()
                 frameSignal.drainPermits()
-            } catch (_: RuntimeException) {
-                runCatching { replacement?.close() }
-                notifyStopped = dispose(stopProjection = true)
             }
         }
         // 外部清理可能重新进入 Source / 本地授权记录；禁止在session锁内回调。
@@ -354,6 +344,10 @@ private class ImageReaderProjectionSession private constructor(
         if (stridePixels < image.width) return null
         buffer.rewind()
         if (stridePixels.toLong() * image.height > MAX_CAPTURE_PIXELS) return null
+        return copyAndCompress(image, stridePixels, buffer)
+    }
+
+    private fun copyAndCompress(image: Image, stridePixels: Int, buffer: java.nio.ByteBuffer): ScreenCapture? {
         val strided = Bitmap.createBitmap(stridePixels, image.height, Bitmap.Config.ARGB_8888)
         var bitmap: Bitmap? = null
         try {
@@ -401,12 +395,9 @@ private class ImageReaderProjectionSession private constructor(
             onSystemStopped: () -> Unit,
         ): ImageReaderProjectionSession? {
             val session = ImageReaderProjectionSession(projection, densityDpi, onSystemStopped)
-            return try {
+            return captureBoundary({ session.close(); null }) {
                 session.initialize(width, height)
                 session
-            } catch (_: RuntimeException) {
-                session.close()
-                null
             }
         }
     }
