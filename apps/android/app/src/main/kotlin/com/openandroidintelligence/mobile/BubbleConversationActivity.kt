@@ -110,17 +110,20 @@ class BubbleConversationActivity : ComponentActivity() {
 
         internal fun targetFromIntent(intent: Intent): ReplyNotificationTarget? {
             val uri = intent.data ?: return null
-            if (intent.action != ACTION || uri.scheme != "oai" || uri.host != "bubble" ||
-                uri.query != null || uri.fragment != null) return null
+            if (intent.action != ACTION || !validBubbleRoute(uri)) return null
             val parts = uri.pathSegments
             // conversation/{profile}/{account}/{conversation}[/{agent}]
             if (parts.size !in 4..5 || parts[0] != "conversation" || parts.drop(1).any(String::isBlank)) return null
             val target = ReplyNotificationTarget(parts[1], parts[2], parts[3], parts.getOrNull(4))
-            if (intent.getStringExtra(PROFILE) != target.profileId || intent.getStringExtra(ACCOUNT) != target.accountId ||
-                intent.getStringExtra(CONVERSATION) != target.conversationId ||
-                intent.getStringExtra(AGENT) != target.agentId) return null
-            return target
+            return target.takeIf { sameTarget(intent, it) }
         }
+
+        private fun validBubbleRoute(uri: Uri) = uri.scheme == "oai" && uri.host == "bubble" &&
+            uri.query == null && uri.fragment == null
+
+        private fun sameTarget(intent: Intent, target: ReplyNotificationTarget) =
+            intent.getStringExtra(PROFILE) == target.profileId && intent.getStringExtra(ACCOUNT) == target.accountId &&
+                intent.getStringExtra(CONVERSATION) == target.conversationId && intent.getStringExtra(AGENT) == target.agentId
     }
 }
 
