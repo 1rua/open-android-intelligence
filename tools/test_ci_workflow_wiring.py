@@ -478,3 +478,20 @@ def test_ordinary_android_ci_remains_independent_of_distribution():
     assert "build_distribution_apk.sh" not in source
     assert "-Poai.distributionApk" not in source
     assert "secrets.OAI_RELEASE_" not in source
+
+
+def test_android_ci_uses_google_central_mirror_without_changing_local_sources():
+    """插件与应用均优先使用 Google Maven，只有 CI 在原站前查 Central 镜像。"""
+    source = (REPO_ROOT / "apps/android/settings.gradle.kts").read_text()
+    plugins, dependencies = source.split("dependencyResolutionManagement {")
+    assert "RepositoriesMode.FAIL_ON_PROJECT_REPOS" in dependencies
+    mirror = "https://maven-central.storage-download.googleapis.com/maven2/"
+    for repositories in (plugins, dependencies):
+        local, central = repositories.split("google()")
+        assert 'val ci = providers.environmentVariable("CI").orNull.equals("true", ignoreCase = true)' in local
+        assert "if (!ci)" in local and mirror not in local
+        ci, fallback = central.split("mavenCentral()")
+        assert ci.index("if (ci)") < ci.index(mirror) < ci.index("allowInsecureContinueWhenDisabled.set(true)")
+        assert mirror not in fallback and "maven.aliyun.com" not in central
+    assert source.count("allowInsecureContinueWhenDisabled") == 2
+    assert "isAllowInsecureProtocol" not in source
