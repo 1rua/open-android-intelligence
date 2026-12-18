@@ -46,6 +46,7 @@ AgentSessionKeepAliveTest
 AndroidApiCompatibilityTest
 AndroidAttachmentDownloadsTest
 AppUpdateCheckerTest
+AppUpdateDeviceAbiTest
 ApplicationCompositionTest
 ArchitectureBoundaryTest
 AssistantAttachmentDraftCoordinatorHandoffTest

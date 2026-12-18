@@ -39,6 +39,7 @@
     <string name="settings_section_app_maintenance">应用维护</string>
     <string name="settings_update_app">应用更新</string>
     <string name="settings_update_app_desc">检查正式版和预览版更新</string>
+    <string name="settings_update_unsupported_abi">此设备不支持 ARM64，无法安装当前发布的更新包。</string>
     <string name="settings_backup_restore">备份与恢复</string>
     <string name="settings_backup_restore_desc">导出或导入本机设置，换机与重装后无需逐项重配</string>
     <string name="settings_help_feedback">帮助与反馈</string>

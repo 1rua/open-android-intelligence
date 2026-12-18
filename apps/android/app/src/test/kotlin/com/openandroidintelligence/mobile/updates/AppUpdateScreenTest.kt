@@ -142,6 +142,20 @@ class AppUpdateScreenTest {
     }
 
     @Test
+    fun incompatibleDeviceExplainsArm64RequirementWithoutOfferingUpgrade() {
+        show(
+            AppUpdateUiState(
+                AppUpdateChannel.STABLE,
+                result = AppUpdateResult.Unsupported(AppUpdateUnsupportedReason.DEVICE_ABI),
+            ),
+        )
+        compose.onNodeWithText("ARM64", substring = true).performScrollTo().assertExists()
+        compose.onNodeWithText("发现新版本").assertDoesNotExist()
+        compose.onNodeWithText("前往发布页").assertDoesNotExist()
+        compose.onNodeWithText("暂无可升级版本").assertDoesNotExist()
+    }
+
+    @Test
     fun aNewBuildLinksToItsReleaseAndExplainsTheSigningDifference() {
         val url = "https://github.com/1rua/open-android-intelligence/releases/tag/v2.2.0-beta.1"
         var opened: String? = null

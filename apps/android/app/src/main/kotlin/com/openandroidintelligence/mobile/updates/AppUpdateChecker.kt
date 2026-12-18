@@ -2,6 +2,7 @@ package com.openandroidintelligence.mobile.updates
 
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
+import com.openandroidintelligence.mobile.BuildConfig
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.URI
@@ -12,6 +13,8 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import java.util.logging.Logger
+import okhttp3.Response
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -33,6 +36,7 @@ data class InstalledAppBuild(
     val applicationId: String,
     val distribution: String,
     val signingCertificateSha256: String? = null,
+    val supportedAbis: Set<String> = emptySet(),
 )
 
 data class AppUpdateRelease(
@@ -47,7 +51,7 @@ data class AppUpdateRelease(
     val signingMatches: Boolean,
 )
 
-enum class AppUpdateUnsupportedReason { DISTRIBUTION, METADATA_MISSING }
+enum class AppUpdateUnsupportedReason { DISTRIBUTION, METADATA_MISSING, DEVICE_ABI }
 enum class AppUpdateFailure { NETWORK, RATE_LIMITED, SERVICE, INVALID_RESPONSE, INCOMPLETE_RELEASE_LIST }
 
 sealed interface AppUpdateResult {
@@ -68,52 +72,26 @@ class AppUpdateChecker(
         if (installed.distribution != "full") {
             return@withContext AppUpdateResult.Unsupported(AppUpdateUnsupportedReason.DISTRIBUTION)
         }
+        // 发行清单 v1 不描述架构，两个渠道均先用本机支持的完整架构列表判断。
+        if (BuildConfig.DISTRIBUTION_ABI !in installed.supportedAbis) {
+            return@withContext AppUpdateResult.Unsupported(AppUpdateUnsupportedReason.DEVICE_ABI)
+        }
         try {
             checkPublished(channel, System.nanoTime() + TimeUnit.SECONDS.toNanos(45))
         } catch (failure: UpdateRequestFailure) {
             AppUpdateResult.Unavailable(failure.reason)
-        } catch (_: IOException) {
-            AppUpdateResult.Unavailable(AppUpdateFailure.NETWORK)
-        } catch (_: IllegalArgumentException) {
-            AppUpdateResult.Unavailable(AppUpdateFailure.INVALID_RESPONSE)
-        } catch (_: DateTimeException) {
-            AppUpdateResult.Unavailable(AppUpdateFailure.INVALID_RESPONSE)
+        } catch (failure: IOException) {
+            updateUnavailable(AppUpdateFailure.NETWORK, failure)
+        } catch (failure: IllegalArgumentException) {
+            updateUnavailable(AppUpdateFailure.INVALID_RESPONSE, failure)
+        } catch (failure: DateTimeException) {
+            updateUnavailable(AppUpdateFailure.INVALID_RESPONSE, failure)
         }
     }
 
     private suspend fun checkPublished(channel: AppUpdateChannel, deadline: Long): AppUpdateResult {
         val latestReleaseByCandidateGroup = mutableMapOf<String, PublishedRelease>()
-        if (channel == AppUpdateChannel.PREVIEW) {
-            var page = 1
-            while (page <= MAX_PREVIEW_RELEASE_PAGES) {
-                currentCoroutineContext().ensureActive()
-                val values = Json.parse(
-                    fetch("$API_RELEASES?per_page=$PAGE_SIZE&page=$page", MAX_RELEASE_BYTES, deadline),
-                ).array()
-                require(values.size <= PAGE_SIZE)
-                values.forEach { value ->
-                    currentCoroutineContext().ensureActive()
-                    val release = publishedRelease(value, channel) ?: return@forEach
-                    if (release.expectedChannel == "stable") return@forEach
-                    val current = latestReleaseByCandidateGroup[release.candidateGroup]
-                    val isNewer = if (current == null) {
-                        true
-                    } else if (release.candidateGroup == "development-preview" && release.candidateSequence != null && current.candidateSequence != null) {
-                        release.candidateSequence > current.candidateSequence
-                    } else {
-                        release.publishedAt.isAfter(current.publishedAt)
-                    }
-                    if (isNewer) {
-                        latestReleaseByCandidateGroup[release.candidateGroup] = release
-                    }
-                }
-                if (values.size < PAGE_SIZE) break
-                if (page == MAX_PREVIEW_RELEASE_PAGES) {
-                    throw UpdateRequestFailure(AppUpdateFailure.INCOMPLETE_RELEASE_LIST)
-                }
-                page += 1
-            }
-        }
+        if (channel == AppUpdateChannel.PREVIEW) collectPreviews(latestReleaseByCandidateGroup, deadline)
 
         // GitHub 提供正式版直达接口；预览历史查询最多读取五页，限制每次检查的 API 请求数。
         fetchOptional(API_LATEST_RELEASE, MAX_RELEASE_BYTES, deadline)?.let { body ->
@@ -125,55 +103,72 @@ class AppUpdateChecker(
         val releases = latestReleaseByCandidateGroup.values
         if (releases.isEmpty()) return AppUpdateResult.NotPublished
 
-        var incomplete = false
-        val candidates = releases.mapNotNull { release ->
-            currentCoroutineContext().ensureActive()
-            val metadataAssets = release.assets.filter { it.name == MANIFEST_NAME && it.uploaded }
-            if (metadataAssets.isEmpty()) {
-                incomplete = true
-                return@mapNotNull null
-            }
-            require(metadataAssets.size == 1)
-            val metadataAsset = metadataAssets.single()
-            require(OfficialUpdateUrls.releaseAsset(metadataAsset.url, release.tag, MANIFEST_NAME))
-            val metadata = Json.parse(fetch(metadataAsset.url, MAX_MANIFEST_BYTES, deadline)).fields()
-            require(metadata.long("schemaVersion") == 1L)
-            val versionName = metadata.string("versionName")
-            val versionCode = metadata.long("versionCode")
-            val commit = metadata.string("commit")
-            val releaseChannel = metadata.string("channel")
-            val assetName = metadata.string("assetName")
-            val certificate = metadata.string("signingCertificateSha256")
-            require(versionName.isNotBlank() && versionName.length <= MAX_NAME_CHARS)
-            require(versionCode in 1..2_100_000_000L)
-            require(commit.matches(Regex("[0-9a-f]{40}")))
-            require(certificate.matches(Regex("[0-9a-f]{64}")))
-            require(releaseChannel == release.expectedChannel)
-            if (release.tag != "nightly") require(versionName == release.tag.removePrefix("v"))
-            require(APK_NAME.matches(assetName))
-            if (metadata.string("applicationId") != installed.applicationId || metadata.string("distribution") != installed.distribution) {
-                incomplete = true
-                return@mapNotNull null
-            }
-            val packages = release.assets.filter { it.name == assetName && it.uploaded }
-            if (packages.isEmpty()) {
-                incomplete = true
-                return@mapNotNull null
-            }
-            require(packages.size == 1)
-            val apk = packages.single()
-            require(OfficialUpdateUrls.releaseAsset(apk.url, release.tag, assetName))
-            AppUpdateRelease(
-                versionName, versionCode, commit, releaseChannel, release.name, release.summary,
-                release.releaseUrl, apk.url, installed.signingCertificateSha256 == certificate,
-            )
-        }
+        val candidates = releases.mapNotNull { release -> readCandidate(release, deadline) }
         val latest = candidates.maxWithOrNull(compareBy<AppUpdateRelease> { it.versionCode }.thenBy { it.versionName })
         if (latest != null && latest.versionCode > installed.versionCode) return AppUpdateResult.Available(latest)
         // 最近渠道发布缺少元数据时，不能把尚未校验的 APK 当成最新版本。
-        if (incomplete) return AppUpdateResult.Unsupported(AppUpdateUnsupportedReason.METADATA_MISSING)
-        return if (latest == null) AppUpdateResult.Unsupported(AppUpdateUnsupportedReason.METADATA_MISSING)
-        else AppUpdateResult.UpToDate(latest.versionName)
+        if (latest == null || candidates.size != releases.size) {
+            return AppUpdateResult.Unsupported(AppUpdateUnsupportedReason.METADATA_MISSING)
+        }
+        return AppUpdateResult.UpToDate(latest.versionName)
+    }
+
+    private suspend fun collectPreviews(releases: MutableMap<String, PublishedRelease>, deadline: Long) {
+        for (page in 1..MAX_PREVIEW_RELEASE_PAGES) {
+            currentCoroutineContext().ensureActive()
+            val url = "$API_RELEASES?per_page=$PAGE_SIZE&page=$page"
+            val values = Json.parse(fetch(url, MAX_RELEASE_BYTES, deadline)).array()
+            require(values.size <= PAGE_SIZE)
+            for (value in values) {
+                currentCoroutineContext().ensureActive()
+                val release = publishedRelease(value, AppUpdateChannel.PREVIEW) ?: continue
+                if (release.expectedChannel == "stable") continue
+                if (release.newerThan(releases[release.candidateGroup])) releases[release.candidateGroup] = release
+            }
+            if (values.size < PAGE_SIZE) return
+        }
+        throw UpdateRequestFailure(AppUpdateFailure.INCOMPLETE_RELEASE_LIST)
+    }
+
+    private fun PublishedRelease.newerThan(current: PublishedRelease?): Boolean = when {
+        current == null -> true
+        candidateGroup == "development-preview" && candidateSequence != null && current.candidateSequence != null ->
+            candidateSequence > current.candidateSequence
+        else -> publishedAt.isAfter(current.publishedAt)
+    }
+
+    private fun PublishedRelease.uploaded(name: String): ReleaseAsset? {
+        val matching = assets.filter { it.name == name && it.uploaded }
+        if (matching.isEmpty()) return null
+        return matching.single().also { require(OfficialUpdateUrls.releaseAsset(it.url, tag, name)) }
+    }
+
+    private suspend fun readCandidate(release: PublishedRelease, deadline: Long): AppUpdateRelease? {
+        currentCoroutineContext().ensureActive()
+        val metadataAsset = release.uploaded(MANIFEST_NAME) ?: return null
+        val metadata = Json.parse(fetch(metadataAsset.url, MAX_MANIFEST_BYTES, deadline)).fields()
+        require(metadata.long("schemaVersion") == 1L)
+        val versionName = metadata.string("versionName")
+        val versionCode = metadata.long("versionCode")
+        val commit = metadata.string("commit")
+        val releaseChannel = metadata.string("channel")
+        val assetName = metadata.string("assetName")
+        val certificate = metadata.string("signingCertificateSha256")
+        require(versionName.isNotBlank() && versionName.length <= MAX_NAME_CHARS)
+        require(versionCode in 1..2_100_000_000L)
+        require(commit.matches(Regex("[0-9a-f]{40}")))
+        require(certificate.matches(Regex("[0-9a-f]{64}")))
+        require(releaseChannel == release.expectedChannel)
+        if (release.tag != "nightly") require(versionName == release.tag.removePrefix("v"))
+        require(APK_NAME.matches(assetName))
+        if (metadata.string("applicationId") != installed.applicationId ||
+            metadata.string("distribution") != installed.distribution
+        ) return null
+        val apk = release.uploaded(assetName) ?: return null
+        return AppUpdateRelease(
+            versionName, versionCode, commit, releaseChannel, release.name, release.summary,
+            release.releaseUrl, apk.url, installed.signingCertificateSha256 == certificate,
+        )
     }
 
     private fun publishedRelease(value: JsonValue, channel: AppUpdateChannel): PublishedRelease? {
@@ -181,17 +176,10 @@ class AppUpdateChecker(
         if (fields.boolean("draft")) return null
         val prerelease = fields.boolean("prerelease")
         val tag = fields.string("tag_name")
-        val development = tag == "nightly"
-        if (!development && !VERSION_TAG.matches(tag)) return null
-        val versionIsPreview = tag.removePrefix("v").substringBefore('+').contains('-')
-        if (!development && prerelease != versionIsPreview) return null
-        if (development && !prerelease) return null
-
-        val expectedChannel = if (development) "development" else if (prerelease) "preview" else "stable"
+        val expectedChannel = channelForTag(tag, prerelease) ?: return null
         if (channel == AppUpdateChannel.STABLE && expectedChannel != "stable") return null
         val candidateGroup = when {
-            development -> "development"
-            expectedChannel == "stable" -> "stable"
+            expectedChannel != "preview" -> expectedChannel
             DEVELOPMENT_PREVIEW_TAG.matches(tag) -> "development-preview"
             else -> "numbered-preview"
         }
@@ -200,13 +188,7 @@ class AppUpdateChecker(
         require(publishedAt.isNotBlank())
         val releaseUrl = fields.string("html_url")
         require(OfficialUpdateUrls.releasePage(releaseUrl, tag))
-        val assets = fields.required("assets").array().map { it.fields() }.map { asset ->
-            ReleaseAsset(
-                asset.string("name"),
-                asset.string("browser_download_url"),
-                asset.string("state") == "uploaded" && asset.long("size") > 0,
-            )
-        }
+        val assets = fields.required("assets").array().map { readAsset(it.fields()) }
         return PublishedRelease(
             tag = tag,
             expectedChannel = expectedChannel,
@@ -220,29 +202,29 @@ class AppUpdateChecker(
         )
     }
 
-    private suspend fun fetch(url: String, maxBytes: Int, deadline: Long): String {
-        val response = request(url, maxBytes, deadline)
-        when (response.status) {
-            200 -> {
-                require(response.body.toByteArray(Charsets.UTF_8).size <= maxBytes)
-                return response.body
-            }
-            403, 429 -> throw UpdateRequestFailure(AppUpdateFailure.RATE_LIMITED)
-            else -> throw UpdateRequestFailure(AppUpdateFailure.SERVICE)
-        }
+    private fun channelForTag(tag: String, prerelease: Boolean): String? {
+        if (tag == "nightly") return if (prerelease) "development" else null
+        if (!VERSION_TAG.matches(tag)) return null
+        if (prerelease != tag.removePrefix("v").substringBefore('+').contains('-')) return null
+        return if (prerelease) "preview" else "stable"
     }
+
+    private fun readAsset(asset: Map<String, JsonValue>) = ReleaseAsset(
+        asset.string("name"), asset.string("browser_download_url"),
+        asset.string("state") == "uploaded" && asset.long("size") > 0,
+    )
+
+    private suspend fun fetch(url: String, maxBytes: Int, deadline: Long): String =
+        fetchOptional(url, maxBytes, deadline) ?: throw UpdateRequestFailure(AppUpdateFailure.SERVICE)
 
     private suspend fun fetchOptional(url: String, maxBytes: Int, deadline: Long): String? {
         val response = request(url, maxBytes, deadline)
-        if (response.status == 404) return null
-        if (response.status != 200) {
-            when (response.status) {
-                403, 429 -> throw UpdateRequestFailure(AppUpdateFailure.RATE_LIMITED)
-                else -> throw UpdateRequestFailure(AppUpdateFailure.SERVICE)
-            }
+        return when (response.status) {
+            200 -> response.body.also { require(it.toByteArray(Charsets.UTF_8).size <= maxBytes) }
+            404 -> null
+            403, 429 -> throw UpdateRequestFailure(AppUpdateFailure.RATE_LIMITED)
+            else -> throw UpdateRequestFailure(AppUpdateFailure.SERVICE)
         }
-        require(response.body.toByteArray(Charsets.UTF_8).size <= maxBytes)
-        return response.body
     }
 
     private suspend fun request(url: String, maxBytes: Int, deadline: Long): AppUpdateHttpResponse {
@@ -303,7 +285,9 @@ class GitHubAppUpdateHttp internal constructor(private val requestUrl: (URI) -> 
             continuation.invokeOnCancellation { activeCall.getAndSet(null)?.cancel() }
             try {
                 continuation.resume(execute(url, maxBytes, deadlineNanos, continuation.context, activeCall))
-            } catch (failure: Exception) {
+            } catch (failure: IOException) {
+                continuation.resumeWithException(failure)
+            } catch (failure: IllegalArgumentException) {
                 continuation.resumeWithException(failure)
             }
         }
@@ -345,23 +329,7 @@ class GitHubAppUpdateHttp internal constructor(private val requestUrl: (URI) -> 
                         require(if (assetRequest) OfficialUpdateUrls.assetRedirect(original, next) else next == original)
                         target = next
                     } else {
-                        if (status != 200) return AppUpdateHttpResponse(status, "")
-                        val body = response.body ?: throw IllegalArgumentException()
-                        require(body.contentLength() <= maxBytes)
-                        val bytes = body.byteStream().use { input ->
-                            val output = ByteArrayOutputStream()
-                            val buffer = ByteArray(8_192)
-                            while (true) {
-                                context.ensureActive()
-                                if (System.nanoTime() >= deadlineNanos) throw IOException()
-                                val count = input.read(buffer)
-                                if (count < 0) break
-                                require(output.size() + count <= maxBytes)
-                                output.write(buffer, 0, count)
-                            }
-                            output.toByteArray()
-                        }
-                        return AppUpdateHttpResponse(status, bytes.toString(Charsets.UTF_8))
+                        return readResponse(response, maxBytes, deadlineNanos, context)
                     }
                 }
             } finally {
@@ -370,6 +338,31 @@ class GitHubAppUpdateHttp internal constructor(private val requestUrl: (URI) -> 
             }
         }
         throw IllegalArgumentException()
+    }
+
+    private fun readResponse(
+        response: Response,
+        maxBytes: Int,
+        deadlineNanos: Long,
+        context: CoroutineContext,
+    ): AppUpdateHttpResponse {
+        if (response.code != 200) return AppUpdateHttpResponse(response.code, "")
+        val body = response.body ?: throw IllegalArgumentException()
+        require(body.contentLength() <= maxBytes)
+        val bytes = body.byteStream().use { input ->
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(8_192)
+            while (true) {
+                context.ensureActive()
+                if (System.nanoTime() >= deadlineNanos) throw IOException()
+                val count = input.read(buffer)
+                if (count < 0) break
+                require(output.size() + count <= maxBytes)
+                output.write(buffer, 0, count)
+            }
+            output.toByteArray()
+        }
+        return AppUpdateHttpResponse(response.code, bytes.toString(Charsets.UTF_8))
     }
 
     companion object {
@@ -443,3 +436,9 @@ private fun Map<String, JsonValue>.optionalString(name: String): String = when (
 private fun Map<String, JsonValue>.boolean(name: String): Boolean = (required(name) as? JsonValue.JBool)?.value ?: throw IllegalArgumentException()
 private fun Map<String, JsonValue>.long(name: String): Long =
     (required(name) as? JsonValue.JNumber)?.raw?.toLongOrNull() ?: throw IllegalArgumentException()
+
+// 只记录固定分类与异常类型，避免泄露地址、响应内容或签名信息。
+internal fun updateUnavailable(reason: AppUpdateFailure, failure: Exception): AppUpdateResult.Unavailable {
+    Logger.getLogger("AppUpdate").warning(reason.name + ":" + failure.javaClass.simpleName)
+    return AppUpdateResult.Unavailable(reason)
+}
