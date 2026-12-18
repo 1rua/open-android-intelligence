@@ -78,9 +78,12 @@ object CapabilitySchemaValidator {
             "object" -> value is JsonValue.JObject; "array" -> value is JsonValue.JArray; "string" -> value is JsonValue.JString
             "boolean" -> value is JsonValue.JBool; "null" -> value is JsonValue.JNull
             "number" -> value is JsonValue.JNumber
-            "integer" -> value is JsonValue.JNumber && value.raw.toBigDecimal().stripTrailingZeros().scale() <= 0
+            "integer" -> isInteger(value)
             else -> false
         }
+
+        private fun isInteger(value: JsonValue) =
+            value is JsonValue.JNumber && value.raw.toBigDecimal().stripTrailingZeros().scale() <= 0
 
         private fun constraintsMatch(value: JsonValue) = when (value) {
             is JsonValue.JObject -> validObject(value)

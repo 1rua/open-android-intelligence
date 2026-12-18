@@ -15,14 +15,13 @@ import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
 
-internal inline fun <T> readProtectedCredential(block: () -> T): T = try {
-    remoteOperation(block).getOrElse(::corruptCredential)
-} catch (failure: IndexOutOfBoundsException) {
-    // 截断的加密记录可能不足以提取随机数和认证标签，禁止当作首次安装。
-    corruptCredential(failure)
-} catch (failure: ClassCastException) {
-    corruptCredential(failure)
-}
+internal inline fun <T> readProtectedCredential(block: () -> T): T = runCatching {
+    remoteOperation(block)
+}.getOrElse { failure ->
+    // 仅把截断、类型错误等记录损坏归入凭据错误，取消和其他异常继续向上传播。
+    if (failure is IndexOutOfBoundsException || failure is ClassCastException) corruptCredential(failure)
+    throw failure
+}.getOrElse(::corruptCredential)
 
 private fun corruptCredential(failure: Throwable): Nothing {
     recordRemoteFailure("REMOTE_IDENTITY_CORRUPTED", failure)

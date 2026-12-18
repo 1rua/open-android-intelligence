@@ -180,15 +180,16 @@ class RemoteServerApi(origin: String, internal val http: OkHttpClient = defaultH
             method(method, (rawBody ?: body?.let(Json::canonical))?.toRequestBody("application/json".toMediaType()))
         }.build()
         val transport = if (method == "GET") reads else http
-        val response = transport.newCall(request).await()
-        return response.use {
-            if (it.code == 204 && method == "DELETE") return@use JsonValue.JNull
-            if (!it.isSuccessful) throw RemoteRpcException(httpErrorCode(method, it))
-            val bytes = readBody(method, it) ?: throw RemoteRpcException("INVALID_MESSAGE")
-            try { RemoteWireJson.decode(bytes) } catch (failure: RemoteProtocolException) {
-                recordRemoteFailure("INVALID_MESSAGE", failure)
-                throw RemoteRpcException("INVALID_MESSAGE")
-            }
+        return transport.newCall(request).await().use { decodeResponse(method, it) }
+    }
+
+    private suspend fun decodeResponse(method: String, response: Response): JsonValue {
+        if (response.code == 204 && method == "DELETE") return JsonValue.JNull
+        if (!response.isSuccessful) throw RemoteRpcException(httpErrorCode(method, response))
+        val bytes = readBody(method, response) ?: throw RemoteRpcException("INVALID_MESSAGE")
+        return try { RemoteWireJson.decode(bytes) } catch (failure: RemoteProtocolException) {
+            recordRemoteFailure("INVALID_MESSAGE", failure)
+            throw RemoteRpcException("INVALID_MESSAGE")
         }
     }
 
