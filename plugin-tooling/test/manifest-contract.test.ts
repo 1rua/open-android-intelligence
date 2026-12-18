@@ -61,155 +61,171 @@ function requireKeys(obj: Record<string, unknown>, allowed: string[], subject: s
   ).toEqual(allowed);
 }
 
+function checkIdentity(manifest: Record<string, unknown>, id: string): void {
+  it("has exactly the contract §5 root object shape", () => {
+    requireKeys(manifest, ROOT_FIELDS, "root");
+  });
+
+  it("declares schemaVersion 1.0 and not the legacy manifestVersion", () => {
+    expect(manifest["schemaVersion"]).toBe("1.0");
+    expect(manifest).not.toHaveProperty("manifestVersion");
+  });
+
+  it("declares the plugin identity block", () => {
+    const plugin = manifest["plugin"];
+    expect(isRecord(plugin), "plugin 必须是对象").toBe(true);
+    requireKeys(plugin as Record<string, unknown>, ["description", "id", "name", "version"], "plugin");
+    expect((plugin as Record<string, unknown>)["id"]).toBe(
+      `org.openandroidintelligence.${id}`,
+    );
+  });
+
+  it("moves author to the root with algorithm Ed25519 and a real 32-byte base64url key", () => {
+    const author = manifest["author"];
+    expect(isRecord(author), "author 必须在根级对象").toBe(true);
+    const record = author as Record<string, unknown>;
+    requireKeys(record, ["algorithm", "publicKey"], "author");
+    expect(record["algorithm"]).toBe("Ed25519");
+    const publicKey = record["publicKey"];
+    expect(typeof publicKey).toBe("string");
+    const bytes = base64urlToBytes(publicKey as string);
+    expect(bytes.length, "公钥解码后必须是 32 字节").toBe(32);
+    expect(
+      publicKey,
+      "公钥必须等于固定参考种子派生的真实 Ed25519 公钥",
+    ).toBe(REFERENCE_PUBLIC_KEY_B64);
+  });
+}
+
+function checkRuntime(manifest: Record<string, unknown>): void {
+  it("declares runtime type protected-wasm", () => {
+    const runtime = manifest["runtime"];
+    expect(isRecord(runtime), "runtime 必须是对象").toBe(true);
+    const record = runtime as Record<string, unknown>;
+    requireKeys(record, ["abiVersion", "entrypoint", "payload", "type"], "runtime");
+    expect(record["type"]).toBe("protected-wasm");
+    expect(record["abiVersion"]).toBe("1.0");
+    expect(record["entrypoint"]).toBe("open_android_intelligence_plugin_main");
+    expect(String(record["payload"])).toMatch(/^payload\/.+\.wasm$/);
+  });
+
+  it("declares host compatibility ranges", () => {
+    const compatibility = manifest["compatibility"];
+    expect(isRecord(compatibility), "compatibility 必须是对象").toBe(true);
+    const record = compatibility as Record<string, unknown>;
+    requireKeys(record, ["androidHost"], "compatibility");
+    expect(typeof record["androidHost"]).toBe("string");
+    expect(record).not.toHaveProperty("gatewayProtocol");
+  });
+}
+
+function checkCapabilities(manifest: Record<string, unknown>): void {
+  it("declares capabilities.provides as objects with id/version/schema", () => {
+    const capabilities = manifest["capabilities"];
+    expect(isRecord(capabilities), "capabilities 必须是对象").toBe(true);
+    const record = capabilities as Record<string, unknown>;
+    requireKeys(record, ["depends", "kernelPrimitives", "provides"], "capabilities");
+
+    const provides = record["provides"];
+    expect(Array.isArray(provides), "provides 必须是对象数组").toBe(true);
+    for (const entry of provides as unknown[]) {
+      expect(isRecord(entry), "provides 条目必须是对象").toBe(true);
+      const item = entry as Record<string, unknown>;
+      requireKeys(item, ["id", "schema", "version"], "provides[]");
+      expect(String(item["id"])).toMatch(/^org\.openandroidintelligence\./);
+      expect(String(item["schema"])).toMatch(/^(assets\/)?schemas?\/.+\.json$/);
+    }
+  });
+
+  it("declares an empty depends array inside capabilities", () => {
+    const capabilities = manifest["capabilities"] as Record<string, unknown>;
+    expect(capabilities["depends"]).toEqual([]);
+  });
+
+  it("keeps kernelPrimitives inside capabilities as objects with id/version/purpose", () => {
+    expect(manifest, "kernelPrimitives 不得置于顶层").not.toHaveProperty(
+      "kernelPrimitives",
+    );
+    const capabilities = manifest["capabilities"] as Record<string, unknown>;
+    const primitives = capabilities["kernelPrimitives"];
+    expect(Array.isArray(primitives)).toBe(true);
+    for (const entry of primitives as unknown[]) {
+      expect(isRecord(entry), "kernelPrimitives 条目必须是对象").toBe(true);
+      const item = entry as Record<string, unknown>;
+      requireKeys(item, ["id", "purpose", "version"], "kernelPrimitives[]");
+      expect(String(item["id"])).toMatch(/^kernel\./);
+    }
+  });
+}
+
+function checkSecurity(manifest: Record<string, unknown>): void {
+  it("declares the security section with network/background/resources", () => {
+    const security = manifest["security"];
+    expect(isRecord(security), "security 必须是对象").toBe(true);
+    const record = security as Record<string, unknown>;
+    requireKeys(record, ["background", "network", "resources"], "security");
+
+    expect(Array.isArray(record["network"]), "network 必须是数组").toBe(true);
+
+    const background = record["background"];
+    expect(isRecord(background), "background 必须是对象").toBe(true);
+    const bg = background as Record<string, unknown>;
+    requireKeys(bg, ["minimumIntervalSeconds", "requested"], "security.background");
+    // 内置插件的主动推送由 Android 宿主管理，不需要插件后台权限。
+    expect(bg).toEqual({
+      requested: false,
+      minimumIntervalSeconds: null,
+    });
+    const capabilities = manifest["capabilities"] as Record<string, unknown>;
+    const primitives = capabilities["kernelPrimitives"] as Record<string, unknown>[];
+    expect(primitives.some((primitive) => primitive["id"] === "kernel.background.run"))
+      .toBe(false);
+
+    const resources = record["resources"];
+    expect(isRecord(resources), "resources 必须是对象").toBe(true);
+    requireKeys(resources as Record<string, unknown>, RESOURCE_FIELDS, "security.resources");
+    for (const [, value] of Object.entries(resources as Record<string, unknown>)) {
+      expect(typeof value).toBe("number");
+    }
+  });
+}
+
+function checkUiAndState(manifest: Record<string, unknown>, id: string): void {
+  it("declares ui with empty settings and cards arrays", () => {
+    const ui = manifest["ui"];
+    expect(isRecord(ui), "ui 必须是对象").toBe(true);
+    const record = ui as Record<string, unknown>;
+    requireKeys(record, ["cards", "settings"], "ui");
+    expect(record["settings"]).toEqual([]);
+    expect(record["cards"]).toEqual([]);
+  });
+
+  it("declares state with schemaVersion and portableExport", () => {
+    const state = manifest["state"];
+    expect(isRecord(state), "state 必须是对象").toBe(true);
+    const record = state as Record<string, unknown>;
+    requireKeys(record, ["portableExport", "schemaVersion"], "state");
+    expect(record["schemaVersion"]).toBe(1);
+    expect(record["portableExport"]).toBe(false);
+  });
+
+  it("keeps matching the builder's PluginManifest type", () => {
+    // 类型层面把 manifest 收敛为构建器同一形状；字段不匹配会在 typecheck 失败。
+    const typed = manifest as unknown as PluginManifest;
+    expect(typed.plugin.id).toBe(`org.openandroidintelligence.${id}`);
+  });
+}
+
 describe("reference plugin manifests conform to device-plugin-package-v1 §5", () => {
   for (const id of REFERENCE_PLUGINS) {
     describe(`plugins/${id}/manifest.json`, () => {
       const manifest = readManifest(id);
 
-      it("has exactly the contract §5 root object shape", () => {
-        requireKeys(manifest, ROOT_FIELDS, "root");
-      });
-
-      it("declares schemaVersion 1.0 and not the legacy manifestVersion", () => {
-        expect(manifest["schemaVersion"]).toBe("1.0");
-        expect(manifest).not.toHaveProperty("manifestVersion");
-      });
-
-      it("declares the plugin identity block", () => {
-        const plugin = manifest["plugin"];
-        expect(isRecord(plugin), "plugin 必须是对象").toBe(true);
-        requireKeys(plugin as Record<string, unknown>, ["description", "id", "name", "version"], "plugin");
-        expect((plugin as Record<string, unknown>)["id"]).toBe(
-          `org.openandroidintelligence.${id}`,
-        );
-      });
-
-      it("moves author to the root with algorithm Ed25519 and a real 32-byte base64url key", () => {
-        const author = manifest["author"];
-        expect(isRecord(author), "author 必须在根级对象").toBe(true);
-        const record = author as Record<string, unknown>;
-        requireKeys(record, ["algorithm", "publicKey"], "author");
-        expect(record["algorithm"]).toBe("Ed25519");
-        const publicKey = record["publicKey"];
-        expect(typeof publicKey).toBe("string");
-        const bytes = base64urlToBytes(publicKey as string);
-        expect(bytes.length, "公钥解码后必须是 32 字节").toBe(32);
-        expect(
-          publicKey,
-          "公钥必须等于固定参考种子派生的真实 Ed25519 公钥",
-        ).toBe(REFERENCE_PUBLIC_KEY_B64);
-      });
-
-      it("declares runtime type protected-wasm", () => {
-        const runtime = manifest["runtime"];
-        expect(isRecord(runtime), "runtime 必须是对象").toBe(true);
-        const record = runtime as Record<string, unknown>;
-        requireKeys(record, ["abiVersion", "entrypoint", "payload", "type"], "runtime");
-        expect(record["type"]).toBe("protected-wasm");
-        expect(record["abiVersion"]).toBe("1.0");
-        expect(record["entrypoint"]).toBe("open_android_intelligence_plugin_main");
-        expect(String(record["payload"])).toMatch(/^payload\/.+\.wasm$/);
-      });
-
-      it("declares host compatibility ranges", () => {
-        const compatibility = manifest["compatibility"];
-        expect(isRecord(compatibility), "compatibility 必须是对象").toBe(true);
-        const record = compatibility as Record<string, unknown>;
-        requireKeys(record, ["androidHost"], "compatibility");
-        expect(typeof record["androidHost"]).toBe("string");
-        expect(record).not.toHaveProperty("gatewayProtocol");
-      });
-
-      it("declares capabilities.provides as objects with id/version/schema", () => {
-        const capabilities = manifest["capabilities"];
-        expect(isRecord(capabilities), "capabilities 必须是对象").toBe(true);
-        const record = capabilities as Record<string, unknown>;
-        requireKeys(record, ["depends", "kernelPrimitives", "provides"], "capabilities");
-
-        const provides = record["provides"];
-        expect(Array.isArray(provides), "provides 必须是对象数组").toBe(true);
-        for (const entry of provides as unknown[]) {
-          expect(isRecord(entry), "provides 条目必须是对象").toBe(true);
-          const item = entry as Record<string, unknown>;
-          requireKeys(item, ["id", "schema", "version"], "provides[]");
-          expect(String(item["id"])).toMatch(/^org\.openandroidintelligence\./);
-          expect(String(item["schema"])).toMatch(/^(assets\/)?schemas?\/.+\.json$/);
-        }
-      });
-
-      it("declares an empty depends array inside capabilities", () => {
-        const capabilities = manifest["capabilities"] as Record<string, unknown>;
-        expect(capabilities["depends"]).toEqual([]);
-      });
-
-      it("keeps kernelPrimitives inside capabilities as objects with id/version/purpose", () => {
-        expect(manifest, "kernelPrimitives 不得置于顶层").not.toHaveProperty(
-          "kernelPrimitives",
-        );
-        const capabilities = manifest["capabilities"] as Record<string, unknown>;
-        const primitives = capabilities["kernelPrimitives"];
-        expect(Array.isArray(primitives)).toBe(true);
-        for (const entry of primitives as unknown[]) {
-          expect(isRecord(entry), "kernelPrimitives 条目必须是对象").toBe(true);
-          const item = entry as Record<string, unknown>;
-          requireKeys(item, ["id", "purpose", "version"], "kernelPrimitives[]");
-          expect(String(item["id"])).toMatch(/^kernel\./);
-        }
-      });
-
-      it("declares the security section with network/background/resources", () => {
-        const security = manifest["security"];
-        expect(isRecord(security), "security 必须是对象").toBe(true);
-        const record = security as Record<string, unknown>;
-        requireKeys(record, ["background", "network", "resources"], "security");
-
-        expect(Array.isArray(record["network"]), "network 必须是数组").toBe(true);
-
-        const background = record["background"];
-        expect(isRecord(background), "background 必须是对象").toBe(true);
-        const bg = background as Record<string, unknown>;
-        requireKeys(bg, ["minimumIntervalSeconds", "requested"], "security.background");
-        // 内置插件的主动推送由 Android 宿主管理，不需要插件后台权限。
-        expect(bg).toEqual({
-          requested: false,
-          minimumIntervalSeconds: null,
-        });
-        const capabilities = manifest["capabilities"] as Record<string, unknown>;
-        const primitives = capabilities["kernelPrimitives"] as Record<string, unknown>[];
-        expect(primitives.some((primitive) => primitive["id"] === "kernel.background.run"))
-          .toBe(false);
-
-        const resources = record["resources"];
-        expect(isRecord(resources), "resources 必须是对象").toBe(true);
-        requireKeys(resources as Record<string, unknown>, RESOURCE_FIELDS, "security.resources");
-        for (const [, value] of Object.entries(resources as Record<string, unknown>)) {
-          expect(typeof value).toBe("number");
-        }
-      });
-
-      it("declares ui with empty settings and cards arrays", () => {
-        const ui = manifest["ui"];
-        expect(isRecord(ui), "ui 必须是对象").toBe(true);
-        const record = ui as Record<string, unknown>;
-        requireKeys(record, ["cards", "settings"], "ui");
-        expect(record["settings"]).toEqual([]);
-        expect(record["cards"]).toEqual([]);
-      });
-
-      it("declares state with schemaVersion and portableExport", () => {
-        const state = manifest["state"];
-        expect(isRecord(state), "state 必须是对象").toBe(true);
-        const record = state as Record<string, unknown>;
-        requireKeys(record, ["portableExport", "schemaVersion"], "state");
-        expect(record["schemaVersion"]).toBe(1);
-        expect(record["portableExport"]).toBe(false);
-      });
-
-      it("keeps matching the builder's PluginManifest type", () => {
-        // 类型层面把 manifest 收敛为构建器同一形状；字段不匹配会在 typecheck 失败。
-        const typed = manifest as unknown as PluginManifest;
-        expect(typed.plugin.id).toBe(`org.openandroidintelligence.${id}`);
-      });
+      checkIdentity(manifest, id);
+      checkRuntime(manifest);
+      checkCapabilities(manifest);
+      checkSecurity(manifest);
+      checkUiAndState(manifest, id);
     });
   }
 });

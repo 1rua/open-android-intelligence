@@ -111,6 +111,7 @@ pub fn trap() -> ! {
 
 /// 生成一个符合 `open_android_intelligence_kernel_v1` 的受保护插件模块。
 ///
+/// - `kernel` 可将入口直接绑定到单个内核原语，请求透传且不接受运行时改写原语名。
 /// - `handler`：`fn(&[u8]) -> Result<Vec<u8>, PluginError>`。
 /// - `arena_bytes`：响应缓冲区容量，默认 1 MiB。请求在交换区，不占它，
 ///   内核调用的响应和处理函数的临时分配同时使用这块缓冲区。
@@ -119,6 +120,31 @@ pub fn trap() -> ! {
 /// 一个 crate 只能调用一次。
 #[macro_export]
 macro_rules! declare_plugin {
+    (handler = $handler:ident, kernel = $primitive:literal) => {
+        extern crate alloc;
+
+        pub fn $handler(request: &[u8]) -> Result<alloc::vec::Vec<u8>, $crate::PluginError> {
+            $crate::call_kernel($primitive, request)
+        }
+
+        $crate::declare_plugin!(handler = $handler, arena_bytes = 2 * $crate::EXCHANGE_SIZE_BYTES);
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn rejects_a_missing_host_instead_of_echoing_parameters() {
+                assert_eq!($handler(b"{}"), Err($crate::PluginError::HandlerFailed));
+            }
+
+            #[test]
+            fn rejects_oversized_input_before_entering_the_host() {
+                let request = alloc::vec![b'x'; $crate::EXCHANGE_SIZE_BYTES + 1];
+                assert_eq!($handler(&request), Err($crate::PluginError::RequestOutOfBounds));
+            }
+        }
+    };
     (handler = $handler:path) => {
         $crate::declare_plugin!(handler = $handler, arena_bytes = 1_048_576);
     };

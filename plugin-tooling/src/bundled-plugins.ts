@@ -77,18 +77,7 @@ async function buildBundledPlugin(
   try {
     await mkdir(join(staging, "payload"), { recursive: true });
     await writeFile(join(staging, "payload", plugin.wasm), wasm);
-    for (const schemaPath of schemaPaths) {
-      // schemaPath 是包内相对路径（形如 "schemas/sms.json"），禁止绝对路径与 ".." 逃逸
-      if (schemaPath.startsWith("/") || schemaPath.split("/").some((segment) => segment === "..")) {
-        throw new Error("INVALID_SCHEMA_PATH:" + schemaPath);
-      }
-      // 包内路径的文件名对应仓库 plugins/schemas/ 下的同名源文件
-      const fileName = schemaPath.split("/").pop()!;
-      const source = await readFile(join(repositoryRoot, "plugins/schemas", fileName));
-      const target = join(staging, schemaPath);
-      await mkdir(dirname(target), { recursive: true });
-      await writeFile(target, source);
-    }
+    await stageSchemas(repositoryRoot, staging, schemaPaths);
     const result = await buildPackage({ manifest, baseDirectory: staging, privateKey });
     await mkdir(outputDirectory, { recursive: true });
     await writeFile(join(outputDirectory, plugin.output), result.bytes);
@@ -98,5 +87,20 @@ async function buildBundledPlugin(
     const trash = join(tmpdir(), "open-android-intelligence-trash");
     await mkdir(trash, { recursive: true });
     await rename(staging, join(trash, basename(staging)));
+  }
+}
+
+async function stageSchemas(repositoryRoot: string, staging: string, schemaPaths: string[]): Promise<void> {
+  for (const schemaPath of schemaPaths) {
+    // schemaPath 是包内相对路径（形如 "schemas/sms.json"），禁止绝对路径与 ".." 逃逸
+    if (schemaPath.startsWith("/") || schemaPath.split("/").some((segment) => segment === "..")) {
+      throw new Error("INVALID_SCHEMA_PATH:" + schemaPath);
+    }
+    // 包内路径的文件名对应仓库 plugins/schemas/ 下的同名源文件
+    const fileName = schemaPath.split("/").pop()!;
+    const source = await readFile(join(repositoryRoot, "plugins/schemas", fileName));
+    const target = join(staging, schemaPath);
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, source);
   }
 }

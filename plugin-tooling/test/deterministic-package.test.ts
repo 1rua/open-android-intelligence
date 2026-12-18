@@ -13,45 +13,38 @@ import JSZip from "jszip";
 import canonicalize from "canonicalize";
 import { ed25519 } from "@noble/curves/ed25519.js";
 
+let dir: string;
+let privateKey: Uint8Array;
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), "alp-test-"));
+  // 固定种子保证黄金向量跨次运行可复现。
+  privateKey = new Uint8Array(32).fill(0xab);
+});
+
+afterEach(async () => {
+  await retainTestDirectory(dir);
+});
+
+function fixtureManifest(id: string) {
+  return {
+    ...MINIMAL_MANIFEST,
+    plugin: { ...MINIMAL_MANIFEST.plugin, id },
+    author: { algorithm: "Ed25519" as const, publicKey: bytesToBase64url(ed25519.getPublicKey(privateKey)) },
+  };
+}
+
+async function writeFixture() {
+  await mkdir(join(dir, "payload"), { recursive: true });
+  await writeFile(join(dir, "payload", "plugin.wasm"), new Uint8Array([0x00, 0x61, 0x73, 0x6d]));
+  const manifest = fixtureManifest("org.example.test");
+  await writeFile(join(dir, "manifest.json"), canonicalize(manifest)!);
+  return manifest;
+}
+
 describe("buildPackage determinism", () => {
-  let dir: string;
-  let privateKey: Uint8Array;
-
-  beforeEach(async () => {
-    dir = await mkdtemp(join(tmpdir(), "alp-test-"));
-    // Deterministic seed so the golden hash is stable across runs.
-    privateKey = new Uint8Array(32).fill(0xab);
-  });
-
-  afterEach(async () => {
-    await retainTestDirectory(dir);
-  });
-
-  async function writeFixture(): Promise<void> {
-    await mkdir(join(dir, "payload"), { recursive: true });
-    const wasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d]); // WASM magic
-    await writeFile(join(dir, "payload", "plugin.wasm"), wasm);
-    const manifest = {
-      ...MINIMAL_MANIFEST,
-      plugin: { ...MINIMAL_MANIFEST.plugin, id: "org.example.test" },
-      author: {
-        algorithm: "Ed25519" as const,
-        publicKey: bytesToBase64url(ed25519.getPublicKey(privateKey)),
-      },
-    };
-    await writeFile(join(dir, "manifest.json"), canonicalize(manifest)!);
-  }
-
   it("produces identical sha256 for identical inputs", async () => {
-    await writeFixture();
-    const manifest = {
-      ...MINIMAL_MANIFEST,
-      plugin: { ...MINIMAL_MANIFEST.plugin, id: "org.example.test" },
-      author: {
-        algorithm: "Ed25519" as const,
-        publicKey: bytesToBase64url(ed25519.getPublicKey(privateKey)),
-      },
-    };
+    const manifest = await writeFixture();
     const first = await buildPackage({ manifest, baseDirectory: dir, privateKey });
     const second = await buildPackage({ manifest, baseDirectory: dir, privateKey });
 
@@ -60,15 +53,7 @@ describe("buildPackage determinism", () => {
   });
 
   it("fails when a payload byte changes", async () => {
-    await writeFixture();
-    const manifest = {
-      ...MINIMAL_MANIFEST,
-      plugin: { ...MINIMAL_MANIFEST.plugin, id: "org.example.test" },
-      author: {
-        algorithm: "Ed25519" as const,
-        publicKey: bytesToBase64url(ed25519.getPublicKey(privateKey)),
-      },
-    };
+    const manifest = await writeFixture();
     const first = await buildPackage({ manifest, baseDirectory: dir, privateKey });
 
     await writeFile(join(dir, "payload", "plugin.wasm"), new Uint8Array([0x01]));
@@ -76,7 +61,9 @@ describe("buildPackage determinism", () => {
 
     expect(second.sha256).not.toBe(first.sha256);
   });
+});
 
+describe("buildPackage 输入约束", () => {
   it("rejects retired or invented transport compatibility fields before signing", async () => {
     await writeFixture();
     for (const extra of [{ gatewayProtocol: ">=2.0 <3.0" }, { remoteProtocol: "1.0" }]) {
@@ -88,30 +75,17 @@ describe("buildPackage determinism", () => {
   it("rejects path traversal in base directory", async () => {
     await mkdir(join(dir, "payload"), { recursive: true });
     await writeFile(join(dir, "payload", "plugin.wasm"), new Uint8Array([0x00]));
-    // Simulate a malicious file entry path
-    const manifest = {
-      ...MINIMAL_MANIFEST,
-      plugin: { ...MINIMAL_MANIFEST.plugin, id: "org.example.traversal" },
-      author: {
-        algorithm: "Ed25519" as const,
-        publicKey: bytesToBase64url(ed25519.getPublicKey(privateKey)),
-      },
-    };
+    // 模拟目录跳转。
+    const manifest = fixtureManifest("org.example.traversal");
     await expect(
       buildPackage({ manifest, baseDirectory: dir + "/../traversal", privateKey }),
     ).rejects.toThrow();
   });
+});
 
+describe("buildPackage 签名与排序", () => {
   it("builds a verifyable signature input", async () => {
-    await writeFixture();
-    const manifest = {
-      ...MINIMAL_MANIFEST,
-      plugin: { ...MINIMAL_MANIFEST.plugin, id: "org.example.test" },
-      author: {
-        algorithm: "Ed25519" as const,
-        publicKey: bytesToBase64url(ed25519.getPublicKey(privateKey)),
-      },
-    };
+    const manifest = await writeFixture();
     const pkg = await buildPackage({ manifest, baseDirectory: dir, privateKey });
     const zip = await JSZip.loadAsync(pkg.bytes);
     const manifestBytes = await zip.file("manifest.json")!.async("uint8array");
@@ -131,12 +105,7 @@ describe("buildPackage determinism", () => {
     await writeFile(join(dir, "ui", "card.json"), new TextEncoder().encode('{"type":"text"}'));
 
     const manifest = {
-      ...MINIMAL_MANIFEST,
-      plugin: { ...MINIMAL_MANIFEST.plugin, id: "org.example.order" },
-      author: {
-        algorithm: "Ed25519" as const,
-        publicKey: bytesToBase64url(ed25519.getPublicKey(privateKey)),
-      },
+      ...fixtureManifest("org.example.order"),
       ui: { settings: [], cards: [{ type: "text" }] },
     };
     const pkg = await buildPackage({ manifest, baseDirectory: dir, privateKey });

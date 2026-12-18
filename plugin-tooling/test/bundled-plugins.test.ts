@@ -1,13 +1,13 @@
-import { mkdtemp, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import JSZip from "jszip";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { buildReferencePlugins } from "../src/build-references.js";
 import { buildBundledPlugins } from "../src/bundled-plugins.js";
-import { base64urlToBytes, buildSignatureInput } from "../src/build-package.js";
+import { base64urlToBytes, buildSignatureInput, bytesToBase64url } from "../src/build-package.js";
 import { FIXTURE_SEED } from "../src/reference-build-policy.js";
 import { retainTestDirectory } from "./safe-test-files.js";
 
@@ -78,6 +78,41 @@ async function setupFakeRepository(): Promise<string> {
   return root;
 }
 
+async function checkPackages(
+  built: Awaited<ReturnType<typeof buildBundledPlugins>>,
+  root: string,
+  outputDirectory: string,
+  seed: Uint8Array,
+): Promise<void> {
+  for (let index = 0; index < EXPECTED.length; index++) {
+    const expected = EXPECTED[index]!;
+    const item = built[index]!;
+    // 内核原语列表与 manifest 完全一致
+    expect(item.manifest.capabilities.kernelPrimitives.map((primitive) => primitive.id)).toEqual(
+      [...expected.kernelPrimitives],
+    );
+    // manifest 中 author.publicKey 已替换为私钥派生公钥
+    expect(item.manifest.author.publicKey).toBe(
+      bytesToBase64url(ed25519.getPublicKey(seed)),
+    );
+
+    // 输出文件名固定，包内 payload 与 schema 与仓库内文件逐字节一致
+    const zip = await JSZip.loadAsync(await readFile(join(outputDirectory, expected.output)));
+    expect(await zip.file(join("payload", expected.wasm))!.async("uint8array")).toEqual(abiModule());
+    for (const schema of expected.schemas) {
+      const inPackage = await zip.file(join("schemas", schema))!.async("uint8array");
+      // 逐字节比对：readFile 返回 Buffer，统一转成 Uint8Array 再比较
+      expect(inPackage).toEqual(new Uint8Array(await readFile(join(root, "plugins/schemas", schema))));
+    }
+
+    // 签名可由派生公钥验证
+    const manifestBytes = await zip.file("manifest.json")!.async("uint8array");
+    const filesBytes = await zip.file("files.json")!.async("uint8array");
+    const signature = base64urlToBytes((await zip.file("signature.ed25519")!.async("text")).trim());
+    expect(ed25519.verify(signature, buildSignatureInput(manifestBytes, filesBytes), ed25519.getPublicKey(seed))).toBe(true);
+  }
+}
+
 describe("bundled plugin packages delivered in Full APKs", () => {
   it("signs all checked-in manifests/schemas and exact compiled inputs deterministically", async () => {
     const root = await setupFakeRepository();
@@ -96,33 +131,7 @@ describe("bundled plugin packages delivered in Full APKs", () => {
       const rebuilt = await buildBundledPlugins(root, seedFile, outputDirectory);
       expect(rebuilt.map((item) => item.sha256)).toEqual(built.map((item) => item.sha256));
 
-      for (let index = 0; index < EXPECTED.length; index++) {
-        const expected = EXPECTED[index]!;
-        const item = built[index]!;
-        // 内核原语列表与 manifest 完全一致
-        expect(item.manifest.capabilities.kernelPrimitives.map((primitive) => primitive.id)).toEqual(
-          [...expected.kernelPrimitives],
-        );
-        // manifest 中 author.publicKey 已替换为私钥派生公钥
-        expect(item.manifest.author.publicKey).toBe(
-          (await import("../src/build-package.js")).bytesToBase64url(ed25519.getPublicKey(seed)),
-        );
-
-        // 输出文件名固定，包内 payload 与 schema 与仓库内文件逐字节一致
-        const zip = await JSZip.loadAsync(await readFile(join(outputDirectory, expected.output)));
-        expect(await zip.file(join("payload", expected.wasm))!.async("uint8array")).toEqual(abiModule());
-        for (const schema of expected.schemas) {
-          const inPackage = await zip.file(join("schemas", schema))!.async("uint8array");
-          // 逐字节比对：readFile 返回 Buffer，统一转成 Uint8Array 再比较
-          expect(inPackage).toEqual(new Uint8Array(await readFile(join(root, "plugins/schemas", schema))));
-        }
-
-        // 签名可由派生公钥验证
-        const manifestBytes = await zip.file("manifest.json")!.async("uint8array");
-        const filesBytes = await zip.file("files.json")!.async("uint8array");
-        const signature = base64urlToBytes((await zip.file("signature.ed25519")!.async("text")).trim());
-        expect(ed25519.verify(signature, buildSignatureInput(manifestBytes, filesBytes), ed25519.getPublicKey(seed))).toBe(true);
-      }
+      await checkPackages(built, root, outputDirectory, seed);
 
       // 私钥文件内容不被改动
       expect(await readFile(seedFile)).toEqual(seed);
@@ -137,9 +146,7 @@ describe("bundled plugin packages delivered in Full APKs", () => {
       await writeFile(join(root, "plugins/target/wasm32-unknown-unknown/release/sms.wasm"), new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
       await expect(buildBundledPlugins(root, seedFile, outputDirectory)).rejects.toThrow("PLUGIN_WASM_ABI_INVALID");
     } finally {
-      const trash = join(tmpdir(), "open-android-intelligence-trash");
-      await mkdir(trash, { recursive: true });
-      await rename(root, join(trash, basename(root)));
+      await retainTestDirectory(root);
     }
   });
 });

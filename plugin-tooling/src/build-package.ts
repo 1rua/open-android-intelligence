@@ -28,92 +28,59 @@ export type BuiltPackage = {
   files: FileEntry[];
 };
 
-/**
- * Build a deterministic `.alp` package from a manifest and a base directory.
- *
- * Determinism rules (per device-plugin-package-v1):
- * - entries sorted by UTF-8 path bytes ascending
- * - all entries STORED (no compression)
- * - fixed timestamp 1980-01-01T00:00:00Z
- * - no directories, symlinks, absolute paths, `.` or `..` segments
- * - manifest.json and files.json canonicalized with RFC 8785
- */
-export async function buildPackage(options: BuildOptions): Promise<BuiltPackage> {
-  const { manifest, baseDirectory, privateKey } = options;
+type StoredFile = { path: string; bytes: Uint8Array };
+
+function validateInputs({ manifest, baseDirectory }: BuildOptions): void {
   const compatibility = manifest.compatibility;
   if (compatibility == null || typeof compatibility !== "object" ||
       Object.keys(compatibility).length !== 1 || typeof compatibility.androidHost !== "string" ||
       !compatibility.androidHost.trim()) throw new Error("MANIFEST_COMPATIBILITY_INVALID");
   validatePluginId(manifest.plugin.id);
   validatePaths(baseDirectory);
+}
 
-  const root = normalize(fileURLToPath(new URL(baseDirectory, import.meta.url)));
-  const listed = await listFiles(root);
-  const payloadFiles = listed.filter(
-    (p) =>
-      p !== "manifest.json" &&
-      p !== "files.json" &&
-      p !== "signature.ed25519",
-  );
-
-  const files: FileEntry[] = [];
-  for (const relativePath of payloadFiles.sort(compareUtf8Bytes)) {
-    const absolutePath = join(root, relativePath);
-    const bytes = await readFile(absolutePath);
-    validatePathSegments(relativePath);
-    if (bytes.length === 0 && relativePath.endsWith("/")) {
-      throw new Error("DIRECTORY_ENTRY_NOT_ALLOWED:" + relativePath);
-    }
-    files.push({
-      path: relativePath,
-      sha256: sha256Hex(bytes),
-      size: bytes.length,
-    });
+async function readPayload(root: string): Promise<StoredFile[]> {
+  const reserved = new Set(["manifest.json", "files.json", "signature.ed25519"]);
+  const paths = (await listFiles(root)).filter((path) => !reserved.has(path));
+  const payload: StoredFile[] = [];
+  for (const path of paths.sort(compareUtf8Bytes)) {
+    validatePathSegments(path);
+    const bytes = await readFile(join(root, path));
+    if (bytes.length === 0 && path.endsWith("/")) throw new Error("DIRECTORY_ENTRY_NOT_ALLOWED:" + path);
+    payload.push({ path, bytes });
   }
+  return payload;
+}
 
-  const canonicalManifest = canonicalize(manifest);
-  if (canonicalManifest == null) throw new Error("MANIFEST_CANONICALIZATION_FAILED");
-  const canonicalFiles = canonicalize(files);
-  if (canonicalFiles == null) throw new Error("FILES_CANONICALIZATION_FAILED");
+function canonicalBytes(value: PluginManifest | FileEntry[], error: string): Uint8Array {
+  const text = canonicalize(value);
+  if (text == null) throw new Error(error);
+  return new TextEncoder().encode(text);
+}
 
-  const manifestBytes = new TextEncoder().encode(canonicalManifest);
-  const filesBytes = new TextEncoder().encode(canonicalFiles);
-
-  const signatureInput = buildSignatureInput(manifestBytes, filesBytes);
-  const signatureBytes = ed25519.sign(signatureInput, privateKey);
-  const signatureText = bytesToBase64url(signatureBytes) + "\n";
-  const signatureTextBytes = new TextEncoder().encode(signatureText);
-
-  const zip = new JSZip();
-  const allEntries: { path: string; bytes: Uint8Array }[] = [
+/** 按契约将清单与索引规范化，所有条目按 UTF-8 字节顺序以固定时间、不压缩方式写入。 */
+export async function buildPackage(options: BuildOptions): Promise<BuiltPackage> {
+  validateInputs(options);
+  const { manifest, baseDirectory, privateKey } = options;
+  const root = normalize(fileURLToPath(new URL(baseDirectory, import.meta.url)));
+  // 只读一次，避免两次读取之间文件变化导致归档内容与签名索引不一致。
+  const payload = await readPayload(root);
+  const files = payload.map(({ path, bytes }) => ({ path, sha256: sha256Hex(bytes), size: bytes.length }));
+  const manifestBytes = canonicalBytes(manifest, "MANIFEST_CANONICALIZATION_FAILED");
+  const filesBytes = canonicalBytes(files, "FILES_CANONICALIZATION_FAILED");
+  const signature = ed25519.sign(buildSignatureInput(manifestBytes, filesBytes), privateKey);
+  const entries: StoredFile[] = [
     { path: "manifest.json", bytes: manifestBytes },
     { path: "files.json", bytes: filesBytes },
-    { path: "signature.ed25519", bytes: signatureTextBytes },
-    ...(
-      await Promise.all(
-        files.map(async (entry) => ({
-          path: entry.path,
-          bytes: await readFile(join(root, entry.path)),
-        })),
-      )
-    ),
+    { path: "signature.ed25519", bytes: new TextEncoder().encode(bytesToBase64url(signature) + "\n") },
+    ...payload,
   ];
-  for (const { path, bytes } of allEntries.sort((a, b) => compareUtf8Bytes(a.path, b.path))) {
+  const zip = new JSZip();
+  for (const { path, bytes } of entries.sort((a, b) => compareUtf8Bytes(a.path, b.path))) {
     addStoredFile(zip, path, bytes);
   }
-
-  const bytes = await zip.generateAsync({
-    type: "uint8array",
-    compression: "STORE",
-    platform: "UNIX",
-  });
-
-  return {
-    bytes,
-    sha256: sha256Hex(bytes),
-    manifest,
-    files,
-  };
+  const bytes = await zip.generateAsync({ type: "uint8array", compression: "STORE", platform: "UNIX" });
+  return { bytes, sha256: sha256Hex(bytes), manifest, files };
 }
 
 export function buildSignatureInput(
