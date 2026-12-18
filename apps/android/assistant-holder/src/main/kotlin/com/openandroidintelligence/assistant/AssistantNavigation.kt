@@ -121,12 +121,15 @@ internal data class AssistantHandoffLink(
             sessionToken: String,
             handoffId: String,
         ): AssistantHandoffLink? {
-            fun valid(value: String) = value.isNotBlank() && value.length <= MAX_DEEP_LINK_SEGMENT &&
-                '/' !in value && value.none { it.isWhitespace() }
-            if (!valid(profileId) || !valid(accountId) || !AssistantHandoffKey(sessionToken, handoffId).isValid()) return null
-            if (conversationId != null && !valid(conversationId)) return null
-            if (agentId != null && !valid(agentId)) return null
+            if (!validSegment(profileId) || !validSegment(accountId)) return null
+            if (!AssistantHandoffKey(sessionToken, handoffId).isValid()) return null
+            if (conversationId != null && !validSegment(conversationId)) return null
+            if (agentId != null && !validSegment(agentId)) return null
             return AssistantHandoffLink(profileId, accountId, conversationId, agentId, sessionToken, handoffId)
         }
+
+        private fun validSegment(value: String) =
+            value.isNotBlank() && value.length <= MAX_DEEP_LINK_SEGMENT &&
+                '/' !in value && value.none { it.isWhitespace() }
     }
 }

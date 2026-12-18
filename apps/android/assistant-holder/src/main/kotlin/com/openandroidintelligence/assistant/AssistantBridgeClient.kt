@@ -57,15 +57,7 @@ internal class AssistantBridgeClient(
     private var sentPresence: Boolean? = null
 
     private var lastRevision = 0L
-    /** 状态帧暂时没有会话身份时，仍用上一个已知身份隔离本地编辑。 */
-    private var lastKnownSessionId: String? = null
-    private var localDraft: String? = null
-    private var lastEchoedDraft: String? = null
-    private var draftRevision = 0L
-    private data class PendingSend(val sessionId: String, val requestId: String, val draftRevision: Long)
-    private var pendingSend: PendingSend? = null
-    private var handoffAdvisory: String? = null
-    private var advisoryBeforeHandoff: String? = null
+    private val session = AssistantSessionProjection(current, ::clearPendingScreenImports, ::queueDraft)
     private var receiverGeneration = 0L
     private var receiver = createReceiver(receiverGeneration)
 
@@ -90,14 +82,14 @@ internal class AssistantBridgeClient(
 
     private fun applyPublishedSession(body: Bundle, parsed: AssistantState) {
         val tokenChanged = updateFrameToken(body)
-        val scopeChanged = tokenChanged || parsed.sessionId != lastKnownSessionId
+        val scopeChanged = tokenChanged || parsed.sessionId != session.lastKnownSessionId
         if (scopeChanged || !parsed.sessionReady) screenPreparation.clear()
         screenPreviews?.syncFrame(body, parsed, current.value.activeThread, scopeChanged, desiredPresence != false)
-        applySessionState(parsed, bridgeTokenChanged = tokenChanged)
+        session.applySessionState(parsed, bridgeTokenChanged = tokenChanged)
     }
 
     private fun receiveScreenImport(body: Bundle): Boolean {
-        val result = AssistantScreenImportIpc.readResult(body, token, lastKnownSessionId) ?: return false
+        val result = AssistantScreenImportIpc.readResult(body, token, session.lastKnownSessionId) ?: return false
         screenPreviews?.finishScreenImport(result.request.requestId, result.draftId)
         return true
     }
@@ -109,107 +101,9 @@ internal class AssistantBridgeClient(
         return true
     }
 
-    private fun applySessionState(parsed: AssistantState, bridgeTokenChanged: Boolean) {
-        val previous = current.value
-        val sessionId = parsed.sessionId?.takeIf(String::isNotBlank)
-        val sessionUnavailable = sessionId == null && lastKnownSessionId != null
-        val sessionChanged = sessionId != null && lastKnownSessionId != null && sessionId != lastKnownSessionId
-        val sessionReady = sessionId != null && parsed.sessionReady
-        val completeComposer = sessionReady && !parsed.bridgeComposerOmitted
-        // 精简帧可能只省略附件，保留的非空草稿仍可确认回显。
-        val hasDraftProjection = completeComposer || (sessionReady && parsed.draft.isNotEmpty())
-        if (sessionChanged) {
-            clearSessionEdits()
-        } else if (!sessionReady && previous.sessionId != null && previous.sessionReady &&
-            localDraft == null && (!previous.bridgeComposerOmitted || previous.draft.isNotEmpty())
-        ) {
-            // 已回显的草稿也可能先于工作区被清空，仅在原令牌恢复且主进程草稿为空时补回。
-            lastEchoedDraft = previous.draft.takeIf(String::isNotEmpty)
-        }
-        if (sessionId != null) lastKnownSessionId = sessionId
-
-        val pending = pendingSend
-        val receipt = parsed.sendReceipt
-        val matches = pending != null && sessionId == pending.sessionId && receipt?.requestId == pending.requestId
-        val accepted = matches && !receipt?.clientMessageId.isNullOrBlank()
-        if (matches) pendingSend = null
-        val recovered = sessionReady && parsed.connected &&
-            (previous.sessionId != sessionId || !previous.canInteract)
-        // 恢复会话或换了桥接凭据后，不能沿用旧通道中尚未回显的草稿入队结果。
-        var draftReplayPending = previous.draftReplayPending || recovered || bridgeTokenChanged
-        // 只有完整帧的空草稿才需要补回旧回显。
-        if (hasDraftProjection && parsed.connected && lastEchoedDraft != null) {
-            if (localDraft == null && parsed.draft.isEmpty() && !accepted) {
-                localDraft = lastEchoedDraft
-                draftReplayPending = true
-            }
-            lastEchoedDraft = null
-        }
-        // 匹配的接纳回执只消费该次原稿。等待回执时保留本地编辑，避免回显帧先清掉它。
-        if (accepted && pending?.draftRevision == draftRevision) {
-            localDraft = null
-            lastEchoedDraft = null
-        } else if (hasDraftProjection && pendingSend == null && localDraft == parsed.draft) {
-            localDraft = null
-        }
-        if (localDraft == null) {
-            // 草稿被省略时，仍需确认主进程是否保留了断线前回显的稿件。
-            draftReplayPending = lastEchoedDraft != null
-        }
-
-        // 身份未知时不发布会话数据。只允许显示用户在这段时间刚输入的文字。
-        val projection = if (sessionUnavailable) {
-            AssistantState(
-                connected = parsed.connected,
-                sessionReady = false,
-                revision = parsed.revision,
-                draft = previous.draft.takeIf { previous.bridgeAvailable && previous.sessionId == null }.orEmpty(),
-                notice = parsed.notice,
-                bridgeContentOmitted = parsed.bridgeContentOmitted,
-                bridgeComposerOmitted = parsed.bridgeComposerOmitted,
-                appearance = parsed.appearance,
-            )
-        } else {
-            // 精简帧里的空草稿不覆盖同一助理会话此前显示的未发送内容。
-            val projectedDraft = parsed.draft.ifEmpty {
-                previous.draft.takeIf { parsed.bridgeComposerOmitted && sessionId == previous.sessionId && !accepted }.orEmpty()
-            }
-            parsed.copy(sessionId = sessionId, draft = localDraft ?: projectedDraft)
-        }
-        val resetHandoffAdvisory = sessionChanged || recovered
-        current.value = projection.copy(
-            bridgeAvailable = true,
-            draftReplayPending = draftReplayPending,
-            acceptedSendRequestId = if (accepted) pending?.requestId else
-                previous.acceptedSendRequestId.takeUnless { sessionChanged || sessionUnavailable },
-            advisory = if (resetHandoffAdvisory && previous.advisory == handoffAdvisory) {
-                advisoryBeforeHandoff
-            } else previous.advisory,
-        )
-        if (resetHandoffAdvisory) {
-            handoffAdvisory = null
-            advisoryBeforeHandoff = null
-        }
-        // 连接可能先于发送回执恢复。等原请求有结果后再同步尚存的编辑，不重发发送命令。
-        val draft = localDraft
-        if (hasDraftProjection && parsed.connected && pendingSend == null && draftReplayPending &&
-            draft != null && queueDraft(draft)
-        ) {
-            // 草稿和交接通过同一 Messenger 顺序处理，草稿入队后即可交接。
-            current.value = current.value.copy(draftReplayPending = false)
-        }
-    }
-
     private fun clearPendingScreenImports() {
         screenPreparation.clear()
         screenPreviews?.clearPendingScreenImports()
-    }
-
-    private fun clearSessionEdits() {
-        clearPendingScreenImports()
-        pendingSend = null
-        localDraft = null
-        lastEchoedDraft = null
     }
 
     private val connection = object : ServiceConnection {
@@ -242,13 +136,19 @@ internal class AssistantBridgeClient(
 
     fun connect() {
         if (bound || disposed) return
-        bound = runCatching {
+        bound = try {
             context.bindService(
                 Intent().setClassName(context.packageName, BRIDGE_SERVICE),
                 connection,
                 Context.BIND_AUTO_CREATE,
             )
-        }.getOrDefault(false)
+        } catch (failure: SecurityException) {
+            AssistantDiagnostics.handoff("bind", failure.javaClass.simpleName)
+            false
+        } catch (failure: IllegalArgumentException) {
+            AssistantDiagnostics.handoff("bind", failure.javaClass.simpleName)
+            false
+        }
         if (!bound) {
             markDisconnected(context.getString(UiR.string.assistant_service_unavailable_open_app))
         }
@@ -260,8 +160,7 @@ internal class AssistantBridgeClient(
         command(COMMAND_DISCONNECT)
         disposed = true
         clearScreenPreviews()
-        clearSessionEdits()
-        lastKnownSessionId = null
+        session.clearSessionEdits(forgetSession = true)
         bridge = null
         token = null
         lastRevision = 0L
@@ -276,7 +175,7 @@ internal class AssistantBridgeClient(
     /** 请求主进程切换会话，新的会话身份由状态帧下发。 */
     fun sessionNew(): Boolean {
         val delivered = command(COMMAND_SESSION_NEW)
-        if (delivered) clearSessionEdits()
+        if (delivered) session.clearSessionEdits()
         return delivered
     }
 
@@ -300,12 +199,7 @@ internal class AssistantBridgeClient(
         return delivered
     }
 
-    /**
-     * 绑定建立后补发可见性。
-     *
-     * 只有"界面想要的状态"与"主进程已知的状态"不一致时才发：正常路径下
-     * [setPresence] 已经送达，这里不会产生重复命令。
-     */
+    /** 首帧后只补发尚未送达的可见性，避免重复发布。 */
     private fun replayPresenceIfNeeded() {
         val desired = desiredPresence ?: return
         if (desired == sentPresence) return
@@ -323,21 +217,20 @@ internal class AssistantBridgeClient(
 
     fun send(text: String, requestId: String = java.util.UUID.randomUUID().toString()): Boolean {
         val sessionId = current.value.sessionId ?: return false
-        if (current.value.bridgeComposerOmitted || requestId.isBlank() || pendingSend != null) return false
+        if (current.value.bridgeComposerOmitted || requestId.isBlank() || session.waitingForReceipt) return false
         val bounded = text.take(MAX_ASSISTANT_DRAFT_CHARS)
-        localDraft = bounded
+        session.stageDraft(bounded)
         if (screenPreparation.hasPending) {
             current.value = current.value.copy(draft = bounded)
             showAdvisory(context.getString(UiR.string.conv_composer_attachment_preparing))
             return false
         }
-        val pending = PendingSend(sessionId, requestId, draftRevision)
-        pendingSend = pending
+        session.beginSend(sessionId, requestId)
         val delivered = command(COMMAND_SEND) {
             putString("sendRequestId", requestId)
             putString("text", bounded)
         }
-        if (!delivered) pendingSend = null
+        if (!delivered) session.releasePendingSend()
         return delivered
     }
 
@@ -352,8 +245,7 @@ internal class AssistantBridgeClient(
             showAdvisory(context.getString(UiR.string.assistant_draft_exceed_limit, MAX_ASSISTANT_DRAFT_CHARS))
         }
         val bounded = text.take(MAX_ASSISTANT_DRAFT_CHARS)
-        draftRevision++
-        localDraft = bounded
+        session.stageDraft(bounded, edited = true)
         onDraftDispatched?.invoke(text)
         val queued = queueDraft(bounded)
         current.value = current.value.copy(draft = bounded, draftReplayPending = !queued || !current.value.canInteract)
@@ -389,12 +281,7 @@ internal class AssistantBridgeClient(
         return command(COMMAND_ATTACHMENT_REMOVE) { putString("draftId", draftId) }
     }
 
-    /**
-     * 提交一次审批决策。
-     *
-     * [choice] 是 Gateway 的审批意图（once / session / always / deny）；未知意图不发，
-     * 避免把一个对端不认识的档位当成合法裁决。返回命令是否已送达。
-     */
+    /** 仅允许提交网关认识的审批意图。 */
     fun decideApproval(approvalId: String, choice: ApprovalChoice): Boolean {
         if (approvalId.isBlank() || choice == ApprovalChoice.UNKNOWN) return false
         return command(COMMAND_APPROVAL) {
@@ -403,13 +290,7 @@ internal class AssistantBridgeClient(
         }
     }
 
-    /**
-     * 请求把当前助手会话 + 草稿 + 附件交给主 App（上滑交接）。
-     *
-     * 命令只带本次请求的代次 [handoffId]：会话身份由主进程已持有的 `sessionToken` 决定。
-     * 结果随下一次状态帧的 `handoff` 字段下发（PENDING/ACCEPTED/REJECTED）并原样带回同
-     * 一个代次；调用方必须等**本轮**回执，不能把「命令送达」或上一轮的终态当成成功。
-     */
+    /** 交接命令只携带请求代次，界面须等待同一代次的回执。 */
     fun requestHandoff(handoffId: String, deadlineElapsedRealtimeMs: Long? = null): Boolean {
         val state = current.value
         if (handoffId.isBlank() || !state.canHandoff || state.sessionId == null || token == null) return false
@@ -422,13 +303,7 @@ internal class AssistantBridgeClient(
     fun cancelHandoff(handoffId: String): Boolean =
         command("handoff.cancel") { putString("handoffId", handoffId) }
 
-    /**
-     * 请求把本进程选中的文件加入主进程的草稿（一次最多 [MAX_COMPOSER_ATTACHMENTS] 个）。
-     *
-     * 只传 URI 字符串，不传字节：同 UID + 持久化读授权让主进程直接读同一 URI，
-     * 避免把 8MB 级字节跨进程复制，也避免在本进程再实现一套文件读取逻辑。
-     * 空列表或超限的列表直接拒绝（返回 false），由调用方提示，不静默裁剪。
-     */
+    /** 只传 URI，空列表或超出附件上限时直接拒绝。 */
     fun attachFiles(uris: List<String>): Boolean {
         val bounded = uris.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (bounded.isEmpty() || bounded.size > MAX_COMPOSER_ATTACHMENTS) return false
@@ -445,16 +320,12 @@ internal class AssistantBridgeClient(
     /** 一次性提示（截图缺失、附件编码失败等）；由界面显式关闭。 */
     fun showAdvisory(message: String) {
         if (disposed) return
-        handoffAdvisory = null
-        advisoryBeforeHandoff = null
-        current.value = current.value.copy(advisory = message)
+        session.setAdvisory(message)
     }
 
     fun showHandoffAdvisory(message: String) {
         if (disposed) return
-        if (handoffAdvisory == null) advisoryBeforeHandoff = current.value.advisory
-        handoffAdvisory = message
-        current.value = current.value.copy(advisory = message)
+        session.setAdvisory(message, handoff = true)
     }
 
     fun consumeAcceptedSend(requestId: String) {
@@ -466,10 +337,7 @@ internal class AssistantBridgeClient(
     fun clearAdvisory() {
         if (disposed) return
         if (current.value.advisory == null) return
-        val restored = if (current.value.advisory == handoffAdvisory) advisoryBeforeHandoff else null
-        handoffAdvisory = null
-        advisoryBeforeHandoff = null
-        current.value = current.value.copy(advisory = restored)
+        session.setAdvisory(null)
     }
 
     /** 接管所选位图，并在编码前把已有本地预览交给本次导入请求。 */
@@ -549,33 +417,12 @@ internal class AssistantBridgeClient(
     private fun markDisconnected(message: String) {
         receiverGeneration++
         clearScreenPreviews()
-        pendingSend = null
         bridge = null
         token = null
         lastRevision = 0L
         // 连接已断：主进程侧的客户端随之消失，重新绑定后必须重发可见性。
         sentPresence = null
-        // 保留上一帧的草稿与外观，只把连接轴置为不可用：界面据此显示明确引导。
-        current.value = current.value.copy(
-            bridgeAvailable = false,
-            connected = false,
-            sessionReady = false,
-            account = null,
-            sessionId = null,
-            activeThread = null,
-            timeline = emptyList(),
-            timelineTruncated = false,
-            turnFileChangesByGeneration = emptyMap(),
-            canRetryTimeline = false,
-            questionNavigationEpoch = null,
-            agentQuestions = emptyList(),
-            agentQuestionsTruncated = false,
-            bridgeContentOmitted = false,
-            bridgeComposerOmitted = false,
-            draftReplayPending = localDraft != null || lastEchoedDraft != null,
-            acceptedSendRequestId = null,
-            notice = message,
-        )
+        session.disconnect(message)
     }
 
     private fun canSendAttachment(expectedBridge: Messenger?, expectedToken: String?): Boolean =
@@ -639,14 +486,3 @@ internal class AssistantBridgeClient(
         const val COMMAND_DISCONNECT = "disconnect"
     }
 }
-
-/** `retry` 命令的两种目标；与主进程的 `target` 字面量一致。 */
-internal enum class AssistantRetryTarget(val wireValue: String) {
-    /** 时间线读取失败：重新拉取当前对话。 */
-    TIMELINE("timeline"),
-
-    /** 未确认的发送：重试待确认的提交。 */
-    SUBMISSION("submission"),
-}
-/** 草稿长度上限与主进程 `AssistantBridgeService` 的校验保持一致。 */
-internal const val MAX_ASSISTANT_DRAFT_CHARS = 50_000
