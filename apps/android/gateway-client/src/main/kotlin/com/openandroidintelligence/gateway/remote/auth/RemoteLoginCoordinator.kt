@@ -9,6 +9,8 @@ import com.openandroidintelligence.gateway.remote.identity.RemoteStaticIdentity
 import com.openandroidintelligence.gateway.remote.identity.RemoteStaticIdentityFactory
 import com.openandroidintelligence.gateway.remote.identity.RemoteTokenPair
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.rpc.remoteOperation
+import com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure
 import java.io.IOException
 import java.security.GeneralSecurityException
 import java.util.UUID
@@ -165,26 +167,23 @@ class RemoteTokenRotator(
         catch (failure: RemoteIdentityLockedException) { return RemoteTokenRotationResult.Failed(failure.message!!) }
         catch (failure: RemoteIdentityCorruptedException) { return RemoteTokenRotationResult.Failed(failure.message!!) }
             ?: return RemoteTokenRotationResult.Failed("REMOTE_CREDENTIAL_MISSING")
-        val nextTokens = try {
+        val nextTokens = remoteOperation {
             refresher.refresh(scope, current.identity.deviceId.value, current.tokens.refreshToken)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: RemoteRpcException) {
-            return RemoteTokenRotationResult.Failed(safeRoleErrorCode(failure.code, "REMOTE_REFRESH_FAILED"))
-        } catch (_: Exception) {
-            return RemoteTokenRotationResult.Failed("REMOTE_REFRESH_FAILED")
+        }.getOrElse { failure ->
+            val code = (failure as? RemoteRpcException)?.code?.let { safeRoleErrorCode(it, "REMOTE_REFRESH_FAILED") }
+            recordRemoteFailure("REMOTE_REFRESH_FAILED", failure)
+            return RemoteTokenRotationResult.Failed(code ?: "REMOTE_REFRESH_FAILED")
         }
         val next = current.copy(tokens = nextTokens)
-        return try {
+        return remoteOperation {
             val saved = store.rotateTokens(scope, current, next)
             if (saved != null) {
                 RemoteTokenRotationResult.Rotated(saved)
             } else {
                 RemoteTokenRotationResult.Failed("REMOTE_REFRESH_CONFLICT")
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
+        }.getOrElse { failure ->
+            recordRemoteFailure("REMOTE_REFRESH_PERSISTENCE_FAILED", failure)
             RemoteTokenRotationResult.Failed("REMOTE_REFRESH_PERSISTENCE_FAILED")
         }
     }

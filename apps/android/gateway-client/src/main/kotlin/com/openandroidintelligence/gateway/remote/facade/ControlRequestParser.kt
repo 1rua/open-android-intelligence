@@ -33,7 +33,16 @@ object ControlRequestParser {
         validateAction(operation)
         ParsedControlRequest(requestId, operation, parameterDigest(Json.of(mapOf("op" to op, "args" to canonicalArgs(operation)))))
     } catch (failure: ControlRequestException) { throw failure }
-    catch (_: Exception) { fail("CONTROL_PARAMETERS_INVALID") }
+    catch (failure: IllegalStateException) { invalidParameter(failure) }
+    catch (failure: IllegalArgumentException) { invalidParameter(failure) }
+    catch (failure: ArithmeticException) { invalidParameter(failure) }
+    catch (failure: java.security.GeneralSecurityException) { invalidParameter(failure) }
+
+    private fun invalidParameter(failure: Exception): Nothing {
+        if (failure is kotlinx.coroutines.CancellationException) throw failure
+        com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure("CONTROL_PARAMETERS_INVALID", failure)
+        fail("CONTROL_PARAMETERS_INVALID")
+    }
 
     private fun operation(op: String, a: Map<String, JsonValue>): ControlOperation = when (op) {
         "ui.dump_tree" -> dumpTree(a)
@@ -131,18 +140,29 @@ object ControlRequestParser {
     /** 与现有原生后端相同的静态约束；屏幕上界、节点可用性仍须在真实快照上复核。 */
     private fun validateAction(operation: ControlOperation) {
         val action = (operation as? ControlOperation.Screen)?.action ?: return
-        fun point(x: Int?, y: Int?) { if (x != null && x < 0 || y != null && y < 0) fail("CONTROL_PARAMETERS_INVALID") }
-        fun duration(value: Long) { if (value !in 50..3000) fail("CONTROL_PARAMETERS_INVALID") }
         when (action) {
             is ScreenAction.Click -> point(action.x, action.y)
             is ScreenAction.LongPress -> { point(action.x, action.y); duration(action.durationMs) }
             is ScreenAction.Swipe -> { point(action.x, action.y); point(action.endX, action.endY); duration(action.durationMs) }
             is ScreenAction.Drag -> { point(action.x, action.y); point(action.endX, action.endY); duration(action.durationMs) }
             is ScreenAction.SetText -> if (action.text.length > 4096) fail("CONTROL_PARAMETERS_INVALID")
-            is ScreenAction.LaunchApp -> if (action.packageName.length > 256 ||
-                !Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+").matches(action.packageName)) fail("CONTROL_PARAMETERS_INVALID")
+            is ScreenAction.LaunchApp -> validatePackageName(action.packageName)
             else -> Unit
         }
+    }
+
+    private fun validatePackageName(name: String) {
+        if (name.length > 256 || !Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+").matches(name)) {
+            fail("CONTROL_PARAMETERS_INVALID")
+        }
+    }
+
+    private fun point(x: Int?, y: Int?) {
+        if (x != null && x < 0 || y != null && y < 0) fail("CONTROL_PARAMETERS_INVALID")
+    }
+
+    private fun duration(value: Long) {
+        if (value !in 50..3000) fail("CONTROL_PARAMETERS_INVALID")
     }
 
     /** 从实际执行参数形成摘要，省略值与显式默认值不能产生两个不同的写入身份。 */
@@ -199,7 +219,10 @@ object ControlRequestParser {
     private fun validateUnicode(value: JsonValue) {
         fun text(value: String) {
             try { Charsets.UTF_8.newEncoder().encode(CharBuffer.wrap(value)) }
-            catch (_: Exception) { fail("CONTROL_UNICODE_INVALID") }
+            catch (failure: java.nio.charset.CharacterCodingException) {
+                com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure("CONTROL_UNICODE_INVALID", failure)
+                fail("CONTROL_UNICODE_INVALID")
+            }
         }
         val pending = ArrayDeque<JsonValue>()
         pending.add(value)
@@ -229,7 +252,7 @@ object ControlRequestParser {
     private fun Map<String, JsonValue>.optionalText(key: String): String? = if (key in this) text(key) else null
     private fun Map<String, JsonValue>.optionalLong(key: String): Long? = if (key in this) {
         val raw = (this[key] as? JsonValue.JNumber)?.raw ?: fail("CONTROL_PARAMETERS_INVALID")
-        try { BigDecimal(raw).longValueExact() } catch (_: Exception) { fail("CONTROL_PARAMETERS_INVALID") }
+        BigDecimal(raw).longValueExact()
     } else null
     private fun Map<String, JsonValue>.optionalInt(key: String): Int? = optionalLong(key)?.let {
         if (it !in Int.MIN_VALUE..Int.MAX_VALUE) fail("CONTROL_PARAMETERS_INVALID"); it.toInt()

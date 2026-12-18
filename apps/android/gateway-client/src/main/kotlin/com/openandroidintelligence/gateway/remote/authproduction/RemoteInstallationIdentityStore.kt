@@ -6,6 +6,7 @@ import android.provider.Settings
 import android.util.AtomicFile
 import com.openandroidintelligence.gateway.remote.auth.RemoteHostReauthorization
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityCorruptedException
+import com.openandroidintelligence.gateway.remote.auth.readProtectedCredential
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityLockedException
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityProtector
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityStore
@@ -20,7 +21,6 @@ import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.File
-import java.io.FileNotFoundException
 import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.util.UUID
@@ -125,22 +125,21 @@ class RemoteInstallationIdentityStore(
     }
 
     private fun load(): Record? {
-        val encrypted = try { atomic.openRead().use { it.readBytes() } }
-        catch (_: FileNotFoundException) {
+        val encrypted = atomic.readCredential({
             // 已有文件或 Keystore 密钥却读不到记录时，不把损坏误认作首次安装。
             if (atomic.baseFile.exists() || initializationStarted() || protector.hasKey(KEY)) throw RemoteIdentityCorruptedException()
             return null
-        }
+        }) { it }
         if (!protector.hasKey(KEY)) throw RemoteIdentityLockedException()
-        val plain = try { protector.open(KEY, encrypted, AAD) }
-        catch (_: Exception) { throw RemoteIdentityCorruptedException() }
+        val plain = try { readProtectedCredential { protector.open(KEY, encrypted, AAD) } }
         finally { encrypted.fill(0) }
         return try {
-            val row = RemoteWireJson.decode(plain).objectValue()
-            check(row.longValue("v") == 1L)
-            decodeRecord(row)
-        } catch (_: Exception) { throw RemoteIdentityCorruptedException() }
-        finally { plain.fill(0) }
+            readProtectedCredential {
+                val row = RemoteWireJson.decode(plain).objectValue()
+                check(row.longValue("v") == 1L)
+                decodeRecord(row)
+            }
+        } finally { plain.fill(0) }
     }
 
     private fun identity(value: JsonValue): RemoteStaticIdentity {
@@ -166,32 +165,28 @@ class RemoteInstallationIdentityStore(
             "pendingHost" to record.pendingHost?.identity?.let(::identityValue),
             "client" to identityValue(record.identities.client), "host" to identityValue(record.identities.host)))).encodeToByteArray()
         val encrypted = try { protector.seal(KEY, plain, AAD) } finally { plain.fill(0) }
-        val stream = atomic.startWrite()
         try {
-            stream.write(encrypted)
-            atomic.finishWrite(stream)
-            val committed = atomic.openRead().use { it.readBytes() }
-            try { check(committed.contentEquals(encrypted)) { "REMOTE_INSTALLATION_PERSISTENCE_FAILED" } }
-            finally { committed.fill(0) }
-        } catch (failure: Exception) { atomic.failWrite(stream); throw failure }
-        finally { encrypted.fill(0) }
+            atomic.writeCredential { stream ->
+                stream.write(encrypted)
+                atomic.finishWrite(stream)
+                val committed = atomic.openRead().use { it.readBytes() }
+                try { check(committed.contentEquals(encrypted)) { "REMOTE_INSTALLATION_PERSISTENCE_FAILED" } }
+                finally { committed.fill(0) }
+            }
+        } finally { encrypted.fill(0) }
     }
 
-    private fun initializationStarted(): Boolean = try {
-        // 此标记没有“清除”状态，空文件或损坏内容同样不能被当作从未初始化。
-        initialized.openRead().use { true }
-    } catch (_: FileNotFoundException) { initialized.baseFile.exists() }
+    private fun initializationStarted(): Boolean = initialized.readCredential({ initialized.baseFile.exists() }) { true }
 
     private fun markInitializationStarted() {
         if (initializationStarted()) return
-        val stream = initialized.startWrite()
-        try {
+        initialized.writeCredential { stream ->
             stream.write(1)
             initialized.finishWrite(stream)
             check(initialized.baseFile.isFile && initialized.openRead().use { it.readBytes().contentEquals(byteArrayOf(1)) }) {
                 "REMOTE_INSTALLATION_PERSISTENCE_FAILED"
             }
-        } catch (failure: Exception) { initialized.failWrite(stream); throw failure }
+        }
     }
 
     private fun <T> locked(block: () -> T): T = synchronized(monitor) {

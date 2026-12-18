@@ -230,7 +230,7 @@ class PhoneRemoteRpcHostHandlerTest {
         val consumer = launch {
             try {
                 handler.events(rpcScope).collect { frames += it }
-            } catch (failure: Throwable) {
+            } catch (failure: ControlRequestException) {
                 terminal = failure
             }
         }

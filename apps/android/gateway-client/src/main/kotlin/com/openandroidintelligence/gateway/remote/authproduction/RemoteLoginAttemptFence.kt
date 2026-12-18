@@ -7,7 +7,8 @@ import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.File
-import java.io.FileNotFoundException
+import com.openandroidintelligence.gateway.remote.rpc.remoteOperation
+import com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure
 import java.io.RandomAccessFile
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -21,7 +22,10 @@ class RemoteLoginAttemptFence(directory: File) {
     private val monitor = monitors.computeIfAbsent(key) { Any() }
     constructor(context: Context) : this(File(context.noBackupFilesDir, "remote"))
     private data class State(val current: String? = null, val completed: Set<String> = emptySet(), val cancelled: Set<String> = emptySet())
-    fun blocked(): Boolean = runCatching { locked { pending(load()) == null } }.getOrDefault(true)
+    fun blocked(): Boolean = remoteOperation { locked { pending(load()) == null } }.getOrElse {
+        recordRemoteFailure("LOGIN_FENCE_READ_FAILED", it)
+        true
+    }
     fun currentAttemptId(): String = locked { pending(load()) ?: error("REMOTE_AUTHORIZATION_SUPERSEDED") }
     fun block() = locked {
         val state = load()
@@ -50,16 +54,21 @@ class RemoteLoginAttemptFence(directory: File) {
         check(pending(state) == id) { "REMOTE_AUTHORIZATION_SUPERSEDED" }
         save(state.copy(completed = state.completed + id))
     }
-    fun authorized(id: String): Boolean = runCatching { locked {
+    fun authorized(id: String): Boolean = remoteOperation { locked {
         val state = load()
         id in state.completed && id !in state.cancelled && id !in processCancelled[key].orEmpty()
-    } }.getOrDefault(false)
+    } }.getOrElse {
+        recordRemoteFailure("LOGIN_AUTHORIZATION_READ_FAILED", it)
+        false
+    }
     private fun pending(state: State): String? = state.current?.takeUnless {
         it in state.completed || it in state.cancelled || it in processCancelled[key].orEmpty()
     }
     private fun load(): State {
-        val bytes = try { file.openRead().use { it.readBytes() } }
-        catch (_: FileNotFoundException) { check(!file.baseFile.exists()) { "REMOTE_LOGIN_CANCELLATION_INCOMPLETE" }; return State() }
+        val bytes = file.readCredential({
+            check(!file.baseFile.exists()) { "REMOTE_LOGIN_CANCELLATION_INCOMPLETE" }
+            return State()
+        }) { it }
         val value = RemoteWireJson.decode(bytes).objectValue()
         check(value.longValue("v") == 2L) { "REMOTE_LOGIN_CANCELLATION_INCOMPLETE" }
         fun ids(name: String): Set<String> = value.arrayValue(name).map { (it as? JsonValue.JString)?.value ?: error("INVALID_MESSAGE") }
@@ -70,11 +79,10 @@ class RemoteLoginAttemptFence(directory: File) {
     private fun save(state: State) {
         val bytes = Json.canonical(Json.of(mapOf("v" to 2, "current" to state.current,
             "completed" to state.completed.sorted(), "cancelled" to state.cancelled.sorted()))).encodeToByteArray()
-        val stream = file.startWrite()
-        try {
+        file.writeCredential { stream ->
             stream.write(bytes); file.finishWrite(stream)
             check(file.baseFile.isFile && file.openRead().use { it.readBytes().contentEquals(bytes) }) { "REMOTE_LOGIN_CANCELLATION_INCOMPLETE" }
-        } catch (failure: Exception) { file.failWrite(stream); throw failure }
+        }
     }
     private fun <T> locked(block: () -> T): T = synchronized(monitor) {
         RandomAccessFile(lockFile, "rw").use { file -> file.channel.lock().use { block() } }

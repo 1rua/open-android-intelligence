@@ -65,11 +65,15 @@ class RemoteBrowserLoginStore(private val persistence: RemoteIdentityPersistence
             check(entry.rawQuery?.split('&')?.none { it.substringBefore('=') == "return_to" } != false) { "INVALID_MESSAGE" }
             return origin + entryPath + separator + "return_to=" + URLEncoder.encode(attempt.returnTo, "UTF-8")
         }
+        private fun validateCallback(uri: URI) {
+            check(uri.scheme == "dshremote" && uri.host == "oauth" && uri.rawPath.orEmpty().isEmpty() &&
+                uri.rawUserInfo == null && uri.port == -1 && uri.rawFragment == null) { "REMOTE_OAUTH_CALLBACK_INVALID" }
+        }
+
         fun parse(raw: String, attempt: RemoteBrowserAttempt): RemoteBrowserResult {
             check(raw.length <= 16_384) { "REMOTE_OAUTH_CALLBACK_INVALID" }
             val uri = URI(raw)
-            check(uri.scheme == "dshremote" && uri.host == "oauth" && uri.rawPath.orEmpty().isEmpty() &&
-                uri.rawUserInfo == null && uri.port == -1 && uri.rawFragment == null) { "REMOTE_OAUTH_CALLBACK_INVALID" }
+            validateCallback(uri)
             val entries = uri.rawQuery.orEmpty().split('&').map { pair ->
                 URLDecoder.decode(pair.substringBefore('='), "UTF-8") to URLDecoder.decode(pair.substringAfter('=', ""), "UTF-8")
             }

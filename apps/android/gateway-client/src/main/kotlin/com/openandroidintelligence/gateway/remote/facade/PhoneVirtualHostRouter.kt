@@ -22,57 +22,7 @@ class PhoneVirtualHostRouter(private val bus: PhoneControlBus) {
     suspend fun route(access: ControlAccessBinding, method: String, input: JsonValue): JsonValue {
         val epoch = outputEpoch(access)
         val args = carrierArgs(input)
-        val result = when (method) {
-            "\$events/result" -> remoteEvents.answer(access, args)
-            "harness.transport.describe" -> Json.of(mapOf(
-                "capabilities" to listOf("harness.remote.v3"),
-                "workspaceTypes" to listOf(mapOf("id" to "harness", "name" to strings.workspaceTitle,
-                    "capability" to "harness.remote.v3", "available" to true)),
-                // compatibility 是本项目显式定义的虚拟 Host 语义，区别于上游实际安装的引擎版本。
-                "implementation" to mapOf("kind" to "virtual", "name" to "oai.android",
-                    "implementationVersion" to com.openandroidintelligence.gateway.client.BuildConfig.OAI_IMPLEMENTATION_VERSION,
-                    "clientVersion" to RemoteProtocol.REMOTE_COMPATIBILITY_VERSION,
-                    "harnessVersion" to RemoteProtocol.HARNESS_COMPATIBILITY_VERSION,
-                    "harnessVersionSource" to "compatibility", "upstreamCommit" to RemoteProtocol.UPSTREAM_COMMIT),
-            ))
-            "workspace/list" -> workspace(access)
-            "workspace/create" -> workspaceCreate(access, input)
-            "session/list" -> Json.of(mapOf("items" to bus.sessions(access)))
-            "session/create" -> {
-                val request = request(args)
-                request.only(setOf("workspaceId"))
-                if (request.text("workspaceId") != WORKSPACE) fail("CONTROL_WORKSPACE_NOT_FOUND")
-                Json.of(mapOf("sessionId" to bus.create(access)))
-            }
-            "session/prompt" -> {
-                val request = request(args)
-                request.only(setOf("sessionId", "requestId", "mode", "content", "clientTimeZone"))
-                // 时区只校验官方允许的 Prompt 元数据形态；不进入授权，也不进入业务 request_id 的参数摘要。
-                request["clientTimeZone"]?.let { value ->
-                    val zone = (value as? JsonValue.JString)?.value ?: fail("CONTROL_PARAMETERS_INVALID")
-                    if (zone != "UTC" && !CLIENT_TIME_ZONE.matches(zone)) fail("CONTROL_PARAMETERS_INVALID")
-                }
-                if (request.text("mode") != "queue") fail("CONTROL_PROMPT_MODE_UNSUPPORTED")
-                val content = request["content"] as? JsonValue.JArray ?: fail("CONTROL_PROMPT_INVALID")
-                if (content.items.size != 1) fail("CONTROL_PROMPT_INVALID")
-                val block = fields(content.items.single())
-                block.only(setOf("type", "text"))
-                if (block.text("type") != "text") fail("CONTROL_PROMPT_INVALID")
-                val parsed = ControlRequestParser.parse(block.text("text"))
-                bus.submit(access, request.text("sessionId"), parsed)
-                // 上游 requestId 是传输相关标识；业务幂等只使用信封 request_id。
-                Json.of(mapOf("accepted" to true, "requestId" to request.text("requestId"), "request_id" to parsed.requestId))
-            }
-            "session/cancel" -> request(args).let { it.only(setOf("sessionId")); bus.cancelTask(access, it.text("sessionId")) }
-            "session/page", "session/history" -> history(access, request(args))
-            "session/projections" -> {
-                val page = fields(history(access, request(args)))
-                page.getValue("projections")
-            }
-            "workspaceFiles/stat", "workspaceFiles/readBytes" -> file(access, method, request(args))
-            "phone/capabilities" -> bus.capabilities(access)
-            else -> fail("METHOD_NOT_FOUND")
-        }
+        val result = businessResult(access, method, input, args)
         val metadataOnly = when (method) {
             "session/page", "session/history", "session/projections" -> sessionId(request(args)) == "control-bus"
             "workspaceFiles/stat", "workspaceFiles/readBytes", "phone/capabilities" -> false
@@ -91,6 +41,67 @@ class PhoneVirtualHostRouter(private val bus: PhoneControlBus) {
         }
     }
 
+    private fun businessResult(
+        access: ControlAccessBinding, method: String, input: JsonValue, args: Map<String, JsonValue>,
+    ): JsonValue = when (method) {
+        "\$events/result" -> remoteEvents.answer(access, args)
+        "harness.transport.describe" -> Json.of(mapOf(
+            "capabilities" to listOf("harness.remote.v3"),
+            "workspaceTypes" to listOf(mapOf("id" to "harness", "name" to strings.workspaceTitle,
+                "capability" to "harness.remote.v3", "available" to true)),
+            // compatibility 是本项目显式定义的虚拟 Host 语义，区别于上游实际安装的引擎版本。
+            "implementation" to mapOf("kind" to "virtual", "name" to "oai.android",
+                "implementationVersion" to com.openandroidintelligence.gateway.client.BuildConfig.OAI_IMPLEMENTATION_VERSION,
+                "clientVersion" to RemoteProtocol.REMOTE_COMPATIBILITY_VERSION,
+                "harnessVersion" to RemoteProtocol.HARNESS_COMPATIBILITY_VERSION,
+                "harnessVersionSource" to "compatibility", "upstreamCommit" to RemoteProtocol.UPSTREAM_COMMIT),
+        ))
+        "workspace/list" -> workspace(access)
+        "workspace/create" -> workspaceCreate(access, input)
+        "workspaceFiles/stat", "workspaceFiles/readBytes" -> file(access, method, request(args))
+        "phone/capabilities" -> bus.capabilities(access)
+        else -> sessionOperation(access, method, args)
+    }
+
+    private fun sessionOperation(
+        access: ControlAccessBinding, method: String, args: Map<String, JsonValue>,
+    ): JsonValue = when (method) {
+        "session/list" -> Json.of(mapOf("items" to bus.sessions(access)))
+        "session/create" -> {
+            val request = request(args)
+            request.only(setOf("workspaceId"))
+            if (request.text("workspaceId") != WORKSPACE) fail("CONTROL_WORKSPACE_NOT_FOUND")
+            Json.of(mapOf("sessionId" to bus.create(access)))
+        }
+        "session/prompt" -> submitPrompt(access, request(args))
+        "session/cancel" -> request(args).let { it.only(setOf("sessionId")); bus.cancelTask(access, it.text("sessionId")) }
+        "session/page", "session/history" -> history(access, request(args))
+        "session/projections" -> {
+            val page = fields(history(access, request(args)))
+            page.getValue("projections")
+        }
+        else -> fail("METHOD_NOT_FOUND")
+    }
+
+    private fun submitPrompt(access: ControlAccessBinding, request: Map<String, JsonValue>): JsonValue {
+        request.only(setOf("sessionId", "requestId", "mode", "content", "clientTimeZone"))
+        // 时区只校验官方允许的 Prompt 元数据形态；不进入授权，也不进入业务 request_id 的参数摘要。
+        request["clientTimeZone"]?.let { value ->
+            val zone = (value as? JsonValue.JString)?.value ?: fail("CONTROL_PARAMETERS_INVALID")
+            if (zone != "UTC" && !CLIENT_TIME_ZONE.matches(zone)) fail("CONTROL_PARAMETERS_INVALID")
+        }
+        if (request.text("mode") != "queue") fail("CONTROL_PROMPT_MODE_UNSUPPORTED")
+        val content = request["content"] as? JsonValue.JArray ?: fail("CONTROL_PROMPT_INVALID")
+        if (content.items.size != 1) fail("CONTROL_PROMPT_INVALID")
+        val block = fields(content.items.single())
+        block.only(setOf("type", "text"))
+        if (block.text("type") != "text") fail("CONTROL_PROMPT_INVALID")
+        val parsed = ControlRequestParser.parse(block.text("text"))
+        bus.submit(access, request.text("sessionId"), parsed)
+        // 上游 requestId 是传输相关标识；业务幂等只使用信封 request_id。
+        return Json.of(mapOf("accepted" to true, "requestId" to request.text("requestId"), "request_id" to parsed.requestId))
+    }
+
     /** 每个订阅自行记录 cursor，取消订阅只停止观察，不取消手机请求。 */
     fun metadataStream(method: String, input: JsonValue): Boolean = method in setOf("\$events", "workspace/follow", "session/control") ||
         method == "session/follow" && sessionId(request(carrierArgs(input))) == "control-bus"
@@ -99,55 +110,64 @@ class PhoneVirtualHostRouter(private val bus: PhoneControlBus) {
         val epoch = outputEpoch(access)
         val metadataOnly = metadataStream(method, input)
         return flow {
-        val args = carrierArgs(input)
-        when (method) {
-            "\$events" -> remoteEvents.open(access, args).collect { emit(it) }
-            "workspace/follow" -> bus.changes.map { workspace(access) }.distinctUntilChanged().collect { value ->
-                emit(Json.of(mapOf("type" to "baseline", "value" to value)))
-            }
-            "session/control" -> bus.changes.map { bus.controlProjections(access) }.distinctUntilChanged().collect { projections ->
-                emit(Json.of(mapOf("type" to "baseline", "value" to mapOf("projections" to projections))))
-            }
-            "session/follow" -> {
-                val request = request(args)
-                val sessionId = sessionId(request)
-                var lastCursor: Long? = null
-                var revision = 0L
-                bus.changes.collect {
-                    val page = history(access, request)
-                    val fields = fields(page)
-                    val cursor = (fields.getValue("cursor") as JsonValue.JNumber).raw.toLong()
-                    if (lastCursor == null) {
-                        revision = fields["assistantStream"]?.let(::fields)?.number("revision") ?: 0
-                        emit(page)
-                    } else {
-                        bus.eventsSince(access, sessionId, checkNotNull(lastCursor)).forEach { row ->
-                            val event = fields(fields(row).getValue("event"))
-                            if (event.text("type") == "assistant/message") {
-                                val seq = event.number("seq")!!
-                                val data = fields(event.getValue("data"))
-                                val attempt = "phone:$sessionId:$seq"
-                                emit(Json.of(mapOf("type" to "assistant-stream", "request_id" to data.text("request_id"), "frame" to mapOf("type" to "start", "attemptId" to attempt,"request_id" to data.text("request_id"),
-                                    "revision" to ++revision, "startedAfterSeq" to seq - 1, "turn" to (data.number("turn") ?: 0), "step" to 1))))
-                                val chunks = (data["stream"] as? JsonValue.JArray)?.items.orEmpty()
-                                chunks.forEachIndexed { index, chunk -> emit(Json.of(mapOf("type" to "assistant-stream", "request_id" to data.text("request_id"), "frame" to mapOf(
-                                    "type" to "chunk", "attemptId" to attempt,"request_id" to data.text("request_id"), "revision" to ++revision, "index" to index,
-                                    "time" to event.getValue("time"), "chunk" to (fields(chunk)["chunk"] ?: chunk))))) }
-                                emit(row)
-                                emit(Json.of(mapOf("type" to "assistant-stream", "request_id" to data.text("request_id"), "frame" to mapOf("type" to "end", "attemptId" to attempt,"request_id" to data.text("request_id"),
-                                    "revision" to ++revision, "index" to chunks.size,
-                                    "outcome" to mapOf("kind" to "committed", "eventType" to "assistant/message", "seq" to seq)))))
-                            } else emit(row)
-                        }
-                        val projected = fields["projections"]?.let(::fields)?.get("values")?.let(::fields)
-                        projected?.get("inbox")?.let { value -> emit(Json.of(mapOf("type" to "projection", "key" to "inbox", "value" to value, "seq" to cursor))) }
-                    }
-                    lastCursor = cursor
+            val args = carrierArgs(input)
+            when (method) {
+                "\$events" -> remoteEvents.open(access, args).collect { emit(it) }
+                "workspace/follow" -> bus.changes.map { workspace(access) }.distinctUntilChanged().collect { value ->
+                    emit(Json.of(mapOf("type" to "baseline", "value" to value)))
                 }
+                "session/control" -> bus.changes.map { bus.controlProjections(access) }.distinctUntilChanged().collect { projections ->
+                    emit(Json.of(mapOf("type" to "baseline", "value" to mapOf("projections" to projections))))
+                }
+                "session/follow" -> followSession(access, request(args)).collect { emit(it) }
+                else -> fail("METHOD_NOT_FOUND")
             }
-            else -> fail("METHOD_NOT_FOUND")
-        }
         }.map { value -> requireOutput(access, epoch, metadataOnly);sanitizeStreamContent(access,method,input,value) }
+    }
+
+    private fun followSession(access: ControlAccessBinding, request: Map<String, JsonValue>): Flow<JsonValue> = flow {
+        val sessionId = sessionId(request)
+        var lastCursor: Long? = null
+        var revision = 0L
+        bus.changes.collect {
+            val page = history(access, request)
+            val fields = fields(page)
+            val cursor = (fields.getValue("cursor") as JsonValue.JNumber).raw.toLong()
+            if (lastCursor == null) {
+                revision = fields["assistantStream"]?.let(::fields)?.number("revision") ?: 0
+                emit(page)
+            } else {
+                bus.eventsSince(access, sessionId, checkNotNull(lastCursor)).forEach { row ->
+                    val type = fields(fields(row).getValue("event")).text("type")
+                    if (type == "assistant/message") revision = emitAssistantMessage(sessionId, row, revision)
+                    else emit(row)
+                }
+                val projected = fields["projections"]?.let(::fields)?.get("values")?.let(::fields)
+                projected?.get("inbox")?.let { value -> emit(Json.of(mapOf("type" to "projection", "key" to "inbox", "value" to value, "seq" to cursor))) }
+            }
+            lastCursor = cursor
+        }
+    }
+
+    private suspend fun kotlinx.coroutines.flow.FlowCollector<JsonValue>.emitAssistantMessage(
+        sessionId: String, row: JsonValue, previousRevision: Long,
+    ): Long {
+        var revision = previousRevision
+        val event = fields(fields(row).getValue("event"))
+        val seq = event.number("seq")!!
+        val data = fields(event.getValue("data"))
+        val attempt = "phone:$sessionId:$seq"
+        emit(Json.of(mapOf("type" to "assistant-stream", "request_id" to data.text("request_id"), "frame" to mapOf("type" to "start", "attemptId" to attempt,"request_id" to data.text("request_id"),
+            "revision" to ++revision, "startedAfterSeq" to seq - 1, "turn" to (data.number("turn") ?: 0), "step" to 1))))
+        val chunks = (data["stream"] as? JsonValue.JArray)?.items.orEmpty()
+        chunks.forEachIndexed { index, chunk -> emit(Json.of(mapOf("type" to "assistant-stream", "request_id" to data.text("request_id"), "frame" to mapOf(
+            "type" to "chunk", "attemptId" to attempt,"request_id" to data.text("request_id"), "revision" to ++revision, "index" to index,
+            "time" to event.getValue("time"), "chunk" to (fields(chunk)["chunk"] ?: chunk))))) }
+        emit(row)
+        emit(Json.of(mapOf("type" to "assistant-stream", "request_id" to data.text("request_id"), "frame" to mapOf("type" to "end", "attemptId" to attempt,"request_id" to data.text("request_id"),
+            "revision" to ++revision, "index" to chunks.size,
+            "outcome" to mapOf("kind" to "committed", "eventType" to "assistant/message", "seq" to seq)))))
+        return revision
     }
 
     fun sanitizeStreamContent(access: ControlAccessBinding,method: String,input: JsonValue,value: JsonValue): JsonValue =
@@ -197,6 +217,13 @@ class PhoneVirtualHostRouter(private val bus: PhoneControlBus) {
         val absolutePath = "/phone-capabilities/$session/$path"
         if (method == "workspaceFiles/stat") return Json.of(mapOf("path" to path, "absolutePath" to absolutePath, "kind" to "file", "size" to artifact.bytes.size,
             "bytes" to artifact.bytes.size, "version" to artifact.version, "mimeType" to artifact.mimeType))
+        return readFileRange(request, path, absolutePath, artifact)
+    }
+
+    private fun readFileRange(
+        request: Map<String, JsonValue>, path: String, absolutePath: String,
+        artifact: com.openandroidintelligence.control.remote.ControlArtifact,
+    ): JsonValue {
         request["version"]?.let { if ((it as? JsonValue.JString)?.value != artifact.version) fail("CONTROL_ARTIFACT_VERSION_CHANGED") }
         val range = request["range"]?.let(::fields) ?: request
         val offset = range.number("offset") ?: 0

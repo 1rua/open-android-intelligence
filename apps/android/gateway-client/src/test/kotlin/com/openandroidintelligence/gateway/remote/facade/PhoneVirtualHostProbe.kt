@@ -65,9 +65,12 @@ object PhoneVirtualHostProbe {
                 val request = JsonFields.obj(Json.parse(line)) ?: error("PROBE_INVALID")
                 val method = JsonFields.string(request, "method") ?: error("PROBE_INVALID")
                 val params = JsonFields.field(request, "params") ?: Json.of(emptyMap<String, Any>())
-                val result = try {
-                    handler.invoke(rpcScope, method, params as JsonValue.JObject)
-                } catch (failure: Exception) { Json.of(mapOf("ok" to false, "error" to mapOf("code" to ((failure as? ControlRequestException)?.code ?: "PROBE_FAILURE")))) }
+                val result = com.openandroidintelligence.gateway.remote.rpc.remoteOperation {
+                    handler.invoke(rpcScope, method, params as? JsonValue.JObject ?: error("PROBE_FAILURE"))
+                }.getOrElse { failure ->
+                    val code = (failure as? ControlRequestException)?.code ?: "PROBE_FAILURE"
+                    Json.of(mapOf("ok" to false, "error" to mapOf("code" to code)))
+                }
                 write(Json.of(mapOf("response" to result)))
             }
         } finally { events.cancel(); handler.close(); scope.cancel() }

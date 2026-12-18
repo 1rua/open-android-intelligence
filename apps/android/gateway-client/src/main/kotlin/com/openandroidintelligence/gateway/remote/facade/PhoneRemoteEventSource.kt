@@ -49,22 +49,31 @@ internal class PhoneRemoteEventSource(private val bus: PhoneControlBus) {
         if (args.keys != setOf("clientId", "eventId", "outcome")) fail("CONTROL_PARAMETERS_INVALID")
         val clientId = text(args["clientId"])
         text(args["eventId"])
-        val outcome = fields(args["outcome"])
+        validateOutcome(fields(args["outcome"]))
+        if (clients[clientId] != access) fail("CONTROL_EVENT_CLIENT_UNAVAILABLE")
+        // 未投递到该订阅的事件只返回幂等空结果，不能据此批准任何手机动作。
+        return JsonValue.JNull
+    }
+
+    private fun validateOutcome(outcome: Map<String, JsonValue>) {
         when (text(outcome["kind"])) {
             "next" -> if (outcome.keys != setOf("kind")) fail("CONTROL_PARAMETERS_INVALID")
             "result" -> if (outcome.keys != setOf("kind") && outcome.keys != setOf("kind", "value")) fail("CONTROL_PARAMETERS_INVALID")
             "rejected" -> {
                 if (outcome.keys != setOf("kind", "error")) fail("CONTROL_PARAMETERS_INVALID")
-                val error = fields(outcome["error"])
-                if (!error.keys.containsAll(setOf("name", "message")) || !error.keys.all { it in setOf("name", "message", "code", "details") }) fail("CONTROL_PARAMETERS_INVALID")
-                text(error["name"]); string(error["message"])
-                error["code"]?.let(::string)
+                validateRejection(fields(outcome["error"]))
             }
             else -> fail("CONTROL_PARAMETERS_INVALID")
         }
-        if (clients[clientId] != access) fail("CONTROL_EVENT_CLIENT_UNAVAILABLE")
-        // 与官方 Gateway 一致，未投递到该订阅的 eventId 是幂等空结果；不能据此批准任何手机动作。
-        return JsonValue.JNull
+    }
+
+    private fun validateRejection(error: Map<String, JsonValue>) {
+        if (!error.keys.containsAll(setOf("name", "message")) ||
+            !error.keys.all { it in setOf("name", "message", "code", "details") }
+        ) fail("CONTROL_PARAMETERS_INVALID")
+        text(error["name"])
+        string(error["message"])
+        error["code"]?.let(::string)
     }
 
     private fun catalog(access: ControlAccessBinding): Map<String, JsonValue.JObject> = bus.sessions(access).associate { value ->

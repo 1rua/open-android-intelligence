@@ -100,51 +100,7 @@ class PhoneRemoteRpcHostHandler(
                 val endpoint = text(fields, "endpoint")
                 business(endpoint) { router.route(access, endpoint, fields.getValue("payload")) }
             }
-            "harness.remote.stream.open" -> {
-                if (!fields.keys.all { it in setOf("streamId", "endpoint", "payload", "transferFrames") } ||
-                    !fields.keys.containsAll(setOf("streamId", "endpoint", "payload")) || fields["transferFrames"] == JsonValue.JBool(true))
-                    throw ControlRequestException("CONTROL_PARAMETERS_INVALID")
-                val streamId = text(fields, "streamId")
-                val endpoint = text(fields, "endpoint")
-                val input = fields.getValue("payload")
-                val epoch = router.outputEpoch(access)
-                val metadataOnly = router.metadataStream(endpoint, input)
-                val stream = Observation()
-                stream.job = connection.worker.launch(start = CoroutineStart.LAZY) {
-                    runCatching {
-                        // SharedFlow 无重放，等事件消费者就绪后再生成首帧。
-                        connection.events.subscriptionCount.first { it > 0 }
-                        authenticatedAccess(scope)
-                        router.requireOutput(access, epoch, metadataOnly)
-                        router.stream(access, endpoint, input).collect { value ->
-                            authenticatedAccess(scope)
-                            val frame = RemoteRpcEvent("harness.remote.frame", Json.of(mapOf(
-                                "streamId" to streamId, "hasValue" to true, "value" to value,
-                            )))
-                            connection.events.emit(PendingEvent(streamId, stream, frame, epoch, metadataOnly) { output ->
-                                router.sanitizeStreamContent(access, endpoint, input, output)
-                            })
-                        }
-                    }.onFailure { failure ->
-                        failure.rethrowRemoteFatalOrCancellation()
-                        stream.ending.set(true)
-                        connection.events.emit(PendingEvent(streamId, stream, streamUnavailable(streamId), epoch, true))
-                    }
-                }
-                stream.job.invokeOnCompletion {
-                    // 错误帧出队前保留流 ID，后续同 ID 的订阅不会收到旧流的终态。
-                    if (!stream.ending.get()) connection.streams.remove(streamId, stream)
-                }
-                synchronized(connection) {
-                    if (connection.closed.value) { stream.job.cancel(); throw ControlRequestException("REMOTE_CONNECTION_CLOSED") }
-                    if (connection.streams.putIfAbsent(streamId, stream) != null) {
-                        stream.job.cancel()
-                        throw ControlRequestException("CONTROL_STREAM_CONFLICT")
-                    }
-                    stream.job.start()
-                }
-                Json.of(emptyMap<String, Any>())
-            }
+            "harness.remote.stream.open" -> openStream(connection, access, fields)
             "harness.remote.stream.close" -> {
                 exact(fields, setOf("streamId"))
                 val streamId = text(fields, "streamId")
@@ -155,6 +111,57 @@ class PhoneRemoteRpcHostHandler(
                 Json.of(emptyMap<String, Any>())
             }
             else -> throw ControlRequestException("METHOD_NOT_FOUND")
+        }
+    }
+
+    private fun openStream(connection: Connection, access: ControlAccessBinding, fields: Map<String, JsonValue>): JsonValue {
+        val scope = connection.scope
+        if (!fields.keys.all { it in setOf("streamId", "endpoint", "payload", "transferFrames") } ||
+            !fields.keys.containsAll(setOf("streamId", "endpoint", "payload")) || fields["transferFrames"] == JsonValue.JBool(true))
+            throw ControlRequestException("CONTROL_PARAMETERS_INVALID")
+        val streamId = text(fields, "streamId")
+        val endpoint = text(fields, "endpoint")
+        val input = fields.getValue("payload")
+        val epoch = router.outputEpoch(access)
+        val metadataOnly = router.metadataStream(endpoint, input)
+        val stream = Observation()
+        stream.job = connection.worker.launch(start = CoroutineStart.LAZY) {
+            runCatching {
+                // SharedFlow 无重放，等事件消费者就绪后再生成首帧。
+                connection.events.subscriptionCount.first { it > 0 }
+                authenticatedAccess(scope)
+                router.requireOutput(access, epoch, metadataOnly)
+                router.stream(access, endpoint, input).collect { value ->
+                    authenticatedAccess(scope)
+                    val frame = RemoteRpcEvent("harness.remote.frame", Json.of(mapOf(
+                        "streamId" to streamId, "hasValue" to true, "value" to value,
+                    )))
+                    connection.events.emit(PendingEvent(streamId, stream, frame, epoch, metadataOnly) { output ->
+                        router.sanitizeStreamContent(access, endpoint, input, output)
+                    })
+                }
+            }.onFailure { failure ->
+                failure.rethrowRemoteFatalOrCancellation()
+                stream.ending.set(true)
+                connection.events.emit(PendingEvent(streamId, stream, streamUnavailable(streamId), epoch, true))
+            }
+        }
+        observeStream(connection, streamId, stream)
+        return Json.of(emptyMap<String, Any>())
+    }
+
+    private fun observeStream(connection: Connection, streamId: String, stream: Observation) {
+        stream.job.invokeOnCompletion {
+            // 错误帧出队前保留流 ID，后续同 ID 的订阅不会收到旧流的终态。
+            if (!stream.ending.get()) connection.streams.remove(streamId, stream)
+        }
+        synchronized(connection) {
+            if (connection.closed.value) { stream.job.cancel(); throw ControlRequestException("REMOTE_CONNECTION_CLOSED") }
+            if (connection.streams.putIfAbsent(streamId, stream) != null) {
+                stream.job.cancel()
+                throw ControlRequestException("CONTROL_STREAM_CONFLICT")
+            }
+            stream.job.start()
         }
     }
 
