@@ -150,7 +150,7 @@ private data class ToolIdentity(
     val itemId: String?, val referenceId: String?, val itemCallId: String?, val callId: String?, val bareResult: Boolean,
 ) {
     val pairingId get() = callId ?: referenceId
-fun RemoteTimelineProjection.needsCallId() = itemCallId == null && (bareResult || callId != null)
+    fun needsCallId() = itemCallId == null && (bareResult || callId != null)
 }
 
 private fun RemoteTimelineProjection.codexToolIdentity(item: JsonValue, bareResult: Boolean, params: JsonValue?): ToolIdentity? {

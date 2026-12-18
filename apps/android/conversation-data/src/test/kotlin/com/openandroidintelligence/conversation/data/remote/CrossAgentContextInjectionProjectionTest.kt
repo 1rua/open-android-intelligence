@@ -138,6 +138,10 @@ class CrossAgentContextInjectionProjectionTest {
         assertEquals("请总结今天测试结果", textOf(upsertUser.message.parts))
         assertNull("远端注入原件不能进入新时间线事件", upsertUser.message.rawParts)
 
+        verifyAttachmentOnly(projection)
+    }
+
+    private fun verifyAttachmentOnly(projection: RemoteTimelineProjection) {
         // 含附件但正文全部为注入上下文的消息：仅剥离注入正文并完整保留附件
         val attachmentMsg = projection.accept(
             event(
@@ -219,6 +223,10 @@ class CrossAgentContextInjectionProjectionTest {
         ).filterIsInstance<VerifiedConversationEvent.TitleUpdated>().single()
         assertEquals("长连标题同步", durableTitleEvent.newTitle)
 
+        verifyCodexSummary()
+    }
+
+    private suspend fun verifyCodexSummary() {
         val channel = object : RemoteRpcChannel {
             override val scope = RemoteRpcConnectionScope("https://remote.example", "acc", "host", "cli", "conn", 1)
             override val capabilities = setOf("codex.appserver.v1")
@@ -293,6 +301,10 @@ class CrossAgentContextInjectionProjectionTest {
         assertEquals(1, merged.size)
         assertEquals("u-human", merged.single().id)
 
+        verifyReasoningOffset(projection, gen)
+    }
+
+    private fun verifyReasoningOffset(projection: RemoteTimelineProjection, gen: String) {
         // 2. 助手消息在思考块之前含 <environment_context> 时，bodyOffset 必须基于净化后文本重算为 "第一步：".length，而不是原长度
         projection.accept(
             event(
@@ -345,28 +357,12 @@ class CrossAgentContextInjectionProjectionTest {
         )
         assertTrue("hook 与 compaction 来源消息不得上屏", projection.rows.isEmpty())
 
-        // 2. 内容块级 isMeta / visibility=hidden / type=system_reminder 跳过，仅保留真实正文块
-        projection.accept(
-            event(
-                seq = 302,
-                kind = "user/message",
-                data = obj(
-                    "source" to obj("kind" to "user", "rpcId" to "cli-blk-1"),
-                    "message" to obj(
-                        "id" to "u-block-meta",
-                        "role" to "user",
-                        "content" to listOf(
-                            obj("type" to "text", "text" to "secret block", "isMeta" to true),
-                            obj("type" to "text", "text" to "hidden vis", "visibility" to "hidden"),
-                            obj("type" to "system_reminder", "text" to "reminder block"),
-                            obj("type" to "text", "text" to "保留的真实用户内容"),
-                        ),
-                    ),
-                ),
-            ),
-        )
-        assertEquals("保留的真实用户内容", textOf(projection.rows.getValue("u-block-meta").parts))
+        verifyBlockVisibility(projection)
 
+        verifyHiddenCodexInput(projection)
+    }
+
+    private fun verifyHiddenCodexInput(projection: RemoteTimelineProjection) {
         // 3. Codex 没有独立来源的旧输入块应保持隐藏。
         projection.accept(
             obj(
@@ -388,5 +384,29 @@ class CrossAgentContextInjectionProjectionTest {
             ),
         )
         assertTrue("u-codex-input" !in projection.rows)
+    }
+
+    private fun verifyBlockVisibility(projection: RemoteTimelineProjection) {
+        // 2. 内容块级 isMeta / visibility=hidden / type=system_reminder 跳过，仅保留真实正文块
+        projection.accept(
+            event(
+                seq = 302,
+                kind = "user/message",
+                data = obj(
+                    "source" to obj("kind" to "user", "rpcId" to "cli-blk-1"),
+                    "message" to obj(
+                        "id" to "u-block-meta",
+                        "role" to "user",
+                        "content" to listOf(
+                            obj("type" to "text", "text" to "secret block", "isMeta" to true),
+                            obj("type" to "text", "text" to "hidden vis", "visibility" to "hidden"),
+                            obj("type" to "system_reminder", "text" to "reminder block"),
+                            obj("type" to "text", "text" to "保留的真实用户内容"),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertEquals("保留的真实用户内容", textOf(projection.rows.getValue("u-block-meta").parts))
     }
 }
