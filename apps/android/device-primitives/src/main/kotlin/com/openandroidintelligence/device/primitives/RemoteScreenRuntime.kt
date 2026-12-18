@@ -102,7 +102,7 @@ internal class RemoteScreenRuntime(
     }
 
     override fun status(): ScreenHostStatus = ScreenHostStatus(binding(), binding()?.let(authorization::status),
-        backend.availability(), captureReadiness() ?: if (capture.isAvailable) null else "SCREEN_CAPTURE_AUTHORIZATION_REQUIRED",
+        backend.availability(), availability(ScreenPermission.CAPTURE),
         providers.associate { provider ->
             val permission = when (provider.primitiveId) {
                 "kernel.screen.read" -> ScreenPermission.READ
@@ -144,10 +144,16 @@ internal class RemoteScreenRuntime(
     override fun refreshAuthorization() {
         connections.values.toList().forEach { current ->
             if (connectionBinding(current) == null || requestApprovals.values.any {
-                it.binding.revision.connectionGeneration == current.generation && runCatching { validate(it) }.isFailure
+                it.binding.revision.connectionGeneration == current.generation && approvalFailed(it)
             }) clearConnectionRequests(current)
         }
     }
+
+    private fun approvalFailed(approval: RequestApproval) =
+        screenProviderCall({ reportProviderFailure(it, true) }) {
+            validate(approval)
+            false
+        }
 
     @Synchronized override fun disconnectConnection(binding: ScreenAuthorizationBinding) {
         val current = connections[binding.revision.connectionGeneration] ?: return
@@ -185,7 +191,7 @@ internal class RemoteScreenRuntime(
             }
         }
         images.clearScope(current.imageScope)
-        if (connections.isEmpty()) runCatching { stopProjection() }
+        if (connections.isEmpty()) releaseProjection()
     }
 
     override fun revoke() { authorization.revoke(); clearResources() }
@@ -230,10 +236,19 @@ internal class RemoteScreenRuntime(
             requestOwners[requestId] = key
             requestApprovals[key] = approval
         }
-        try { validate(approval) }
-        catch (failure: Exception) { removeApproval(key, approval); throw failure }
-        // A connect/revoke may have cleared this entry while the policy callback ran.
-        if (requestApprovals[key] !== approval) throw ScreenAuthorizationException("SCREEN_REQUEST_AUTHORIZATION_REVOKED")
+        var validated = false
+        try {
+            validate(approval)
+            requireCurrent(approval)
+            validated = true
+        } finally {
+            // 回调取消、撤权和异常均须释放原始请求号，只移除本次登记。
+            if (!validated) removeApproval(key, approval)
+        }
+    }
+
+    private fun requireCurrent(approval: RequestApproval) {
+        if (requestApprovals[approval.key] !== approval) throw ScreenAuthorizationException("SCREEN_REQUEST_AUTHORIZATION_REVOKED")
     }
 
     private fun requestKey(requestId: String, binding: ScreenAuthorizationBinding) = RequestKey(
@@ -287,7 +302,7 @@ internal class RemoteScreenRuntime(
     override fun captureStopped() {
         images.clear()
         captureRequests.forEach { jobs[it]?.cancel() }
-        runCatching { stopProjection() }
+        releaseProjection()
     }
 
     private fun clearResources() {
@@ -299,104 +314,130 @@ internal class RemoteScreenRuntime(
             requestOwners.values.toList().forEach(::releaseOwnerIfIdle)
         }
         jobs.values.forEach { it.cancel() }
-        runCatching { stopProjection() }
+        releaseProjection()
+    }
+
+    private fun releaseProjection() = screenProviderCall({ reportProviderFailure(it, Unit) }, stopProjection)
+
+    private fun availability(permission: ScreenPermission): String? = when (permission) {
+        ScreenPermission.CAPTURE -> captureReadiness()
+            ?: if (capture.isAvailable) null else "SCREEN_CAPTURE_AUTHORIZATION_REQUIRED"
+        ScreenPermission.READ, ScreenPermission.CONTROL -> backend.availability()
     }
 
     private fun provider(id: String, permission: ScreenPermission) = object : KernelPrimitiveProvider {
         override val primitiveId = id
-        // 就绪态仅反映本机系统服务（无障碍/截屏源/锁屏）是否就绪，不再受已退役旧架构的
-        // connections 集合阻塞；真实调用仍由 invoke()/NativePhoneControlKernel 独立鉴权。
-        override fun availability(): String? = when (permission) {
-            ScreenPermission.CAPTURE -> captureReadiness()
-                ?: if (capture.isAvailable) null else "SCREEN_CAPTURE_AUTHORIZATION_REQUIRED"
-            ScreenPermission.READ, ScreenPermission.CONTROL -> backend.availability()
-        }
+        // 就绪态仅反映系统服务状态，真实调用仍独立鉴权。
+        override fun availability() = availability(permission)
 
         override suspend fun invoke(context: LocalGrantContext, input: ByteArray): ByteArray {
             if (input.size > 16_384) throw ScreenOperationException("SCHEMA_INVALID")
             val args = JsonFields.obj(Json.parse(input.decodeToString())) ?: throw ScreenOperationException("SCHEMA_INVALID")
-            val digest = Json.sha256(args)
+            val arguments = ScreenArguments(args)
             val approval = synchronized(requestLock) {
                 requestOwners[context.correlationId]?.let(requestApprovals::get)
             } ?: throw ScreenAuthorizationException("SCREEN_REQUEST_AUTHORIZATION_REQUIRED")
-            val key = approval.key
-            fun guard() {
-                if (requestApprovals[key] !== approval) {
-                    throw ScreenAuthorizationException("SCREEN_REQUEST_AUTHORIZATION_REVOKED")
-                }
-                if (permission !in approval.permissions) throw ScreenAuthorizationException("SCREEN_PERMISSION_REQUIRED")
-                if (approval.parameterDigest != digest) throw ScreenAuthorizationException("SCREEN_CONFIRMATION_MISMATCH")
-                if (context.accountId != approval.binding.accountId || context.pairingId != approval.binding.pairingId) {
-                    throw ScreenAuthorizationException("SCREEN_SESSION_BINDING_CHANGED")
-                }
-                validate(approval)
-                if (requestApprovals[key] !== approval) {
-                    throw ScreenAuthorizationException("SCREEN_REQUEST_AUTHORIZATION_REVOKED")
-                }
-                if (permission == ScreenPermission.CAPTURE) {
-                    captureReadiness()?.let { images.clear(); throw ScreenAuthorizationException(it) }
-                    if (!capture.isAvailable) { images.clear(); throw ScreenAuthorizationException("SCREEN_CAPTURE_AUTHORIZATION_REQUIRED") }
-                } else backend.availability()?.let { throw ScreenOperationException(it) }
+            return Invocation(context, approval, permission, arguments).execute()
+        }
+    }
+
+    /** 每次调用独立绑定授权、任务和未交付像素，避免并发调用相互清理。 */
+    private inner class Invocation(
+        private val context: LocalGrantContext,
+        private val approval: RequestApproval,
+        private val permission: ScreenPermission,
+        private val arguments: ScreenArguments,
+    ) {
+        private val key = approval.key
+        private var controlPerformed = false
+        private var pendingImageId: String? = null
+
+        private fun guard() {
+            requireCurrent(approval)
+            if (permission !in approval.permissions) throw ScreenAuthorizationException("SCREEN_PERMISSION_REQUIRED")
+            if (approval.parameterDigest != arguments.digest) throw ScreenAuthorizationException("SCREEN_CONFIRMATION_MISMATCH")
+            if (context.accountId != approval.binding.accountId || context.pairingId != approval.binding.pairingId) {
+                throw ScreenAuthorizationException("SCREEN_SESSION_BINDING_CHANGED")
             }
+            validate(approval)
+            requireCurrent(approval)
+            val failure = availability(permission) ?: return
+            if (permission != ScreenPermission.CAPTURE) throw ScreenOperationException(failure)
+            images.clear()
+            throw ScreenAuthorizationException(failure)
+        }
+
+        suspend fun execute(): ByteArray {
             guard()
             val job = currentCoroutineContext()[Job] ?: error("SCREEN_EXECUTION_CONTEXT_REQUIRED")
             synchronized(requestLock) {
-                if (requestApprovals[key] !== approval) throw ScreenAuthorizationException("SCREEN_REQUEST_AUTHORIZATION_REVOKED")
+                requireCurrent(approval)
                 if (jobs.putIfAbsent(key, job) != null) throw ScreenOperationException("SCREEN_REQUEST_IN_PROGRESS")
             }
             if (permission == ScreenPermission.CAPTURE) captureRequests.add(key)
-            var controlPerformed = false
-            var createdImageId: String? = null
-            var delivered = false
             try {
-                currentCoroutineContext().ensureActive()
-                val result: Map<String, Any?> = when (permission) {
-                    ScreenPermission.READ -> {
-                        val query = JsonFields.obj(JsonFields.field(args, "query"))
-                        backend.read(ScreenReadQuery(
-                            operation = JsonFields.string(args, "operation") ?: "snapshot",
-                            maxNodes = JsonFields.int(args, "maxNodes") ?: 128,
-                            maxDepth = JsonFields.int(args, "maxDepth") ?: 24,
-                            maxBytes = JsonFields.int(args, "maxBytes") ?: 48_000,
-                            text = JsonFields.string(query, "text"), resourceId = JsonFields.string(query, "resourceId"),
-                            description = JsonFields.string(query, "description"), previousHash = JsonFields.string(args, "previousHash"),
-                        )).toMap()
+                return screenProviderCall(::deliveryFailure) {
+                    currentCoroutineContext().ensureActive()
+                    val result = when (permission) {
+                        ScreenPermission.READ -> backend.read(arguments.read()).toMap()
+                        ScreenPermission.CAPTURE -> capture()
+                        ScreenPermission.CONTROL -> control()
                     }
-                    ScreenPermission.CAPTURE -> capture(approval, args, ::guard).also {
-                        if ((JsonFields.string(args, "operation") ?: "capture") == "capture") createdImageId = it["imageId"] as? String
-                    }
-                    ScreenPermission.CONTROL -> {
-                        val action = action(args)
-                        val canRead = ScreenPermission.READ in approval.permissions
-                        val outcome = controlLeases.withLease(key.leaseId, approval.expiresAtEpochMs, ::guard) { lease ->
-                            val result = backend.execute(required(args, "expectedRevision"), action,
-                                observeAfterAction = canRead, beforeDispatch = lease::ensureCurrent)
-                            controlPerformed = result.performed
-                            result
-                        }
-                        // CONTROL never grants semantic screen data implicitly.
-                        (if (canRead) outcome else
-                            outcome.copy(screen = null, stateError = "SCREEN_READ_PERMISSION_REQUIRED")).toMap()
-                    }
+                    currentCoroutineContext().ensureActive()
+                    guard()
+                    val output = Json.canonical(Json.of(result)).encodeToByteArray()
+                    if (output.size > 60_000) throw ScreenOperationException("SCREEN_RESPONSE_TOO_LARGE")
+                    currentCoroutineContext().ensureActive()
+                    pendingImageId = null
+                    output
                 }
-                currentCoroutineContext().ensureActive()
-                guard()
-                val output = Json.canonical(Json.of(result)).encodeToByteArray()
-                if (output.size > 60_000) throw ScreenOperationException("SCREEN_RESPONSE_TOO_LARGE")
-                currentCoroutineContext().ensureActive()
-                delivered = true
-                return output
-            } catch (failure: Exception) {
-                if (controlPerformed && failure !is CancellationException) throw ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN")
-                throw failure
             } finally {
-                if (!delivered) createdImageId?.let(images::discard)
+                pendingImageId?.let(images::discard)
                 captureRequests.remove(key)
                 synchronized(requestLock) {
                     jobs.remove(key, job)
                     releaseOwnerIfIdle(key)
                 }
             }
+        }
+
+        private fun deliveryFailure(failure: Exception): Nothing {
+            if (!controlPerformed) throw failure
+            // 系统动作已提交，后续拒绝不可当成未执行而自动重试。
+            throw ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN").initCause(failure)
+        }
+
+        private suspend fun control(): Map<String, Any?> {
+            val action = arguments.action()
+            val canRead = ScreenPermission.READ in approval.permissions
+            val outcome = controlLeases.withLease(key.leaseId, approval.expiresAtEpochMs, ::guard) { lease ->
+                backend.execute(arguments.required("expectedRevision"), action,
+                    observeAfterAction = canRead, beforeDispatch = lease::ensureCurrent).also { controlPerformed = it.performed }
+            }
+            // 控制许可本身不允许获取屏幕树。
+            return (if (canRead) outcome else outcome.copy(screen = null, stateError = "SCREEN_READ_PERMISSION_REQUIRED")).toMap()
+        }
+
+        private suspend fun capture(): Map<String, Any> {
+            guard()
+            val args = arguments.args
+            return when (JsonFields.string(args, "operation") ?: "capture") {
+                "capture" -> captureFrame(JsonFields.int(args, "maxWidth")).also { pendingImageId = it["imageId"] as? String }
+                "read" -> images.read(approval.binding, approval.imageScope, arguments.required("imageId"),
+                    JsonFields.int(args, "offset") ?: 0)
+                "release" -> images.release(approval.binding, approval.imageScope, arguments.required("imageId"))
+                else -> throw ScreenOperationException("SCHEMA_INVALID")
+            }
+        }
+
+        private suspend fun captureFrame(maxWidth: Int?): Map<String, Any> {
+            if (maxWidth != null && maxWidth !in 64..2048) throw ScreenOperationException("SCHEMA_INVALID")
+            val frame = capture.capture() ?: throw ScreenOperationException(captureFailureCode())
+            val scaled = resize(frame, maxWidth)
+            currentCoroutineContext().ensureActive()
+            guard()
+            return images.put(approval.binding, approval.imageScope, scaled.pngBytes(), scaled.widthPixels,
+                scaled.heightPixels, approval.expiresAtEpochMs)
         }
     }
 
@@ -418,27 +459,6 @@ internal class RemoteScreenRuntime(
         checkBindingAndDeadline()
     }
 
-    private suspend fun capture(approval: RequestApproval, args: JsonValue.JObject, guard: () -> Unit): Map<String, Any> {
-        guard()
-        return when (JsonFields.string(args, "operation") ?: "capture") {
-            "capture" -> {
-                val maxWidth = JsonFields.int(args, "maxWidth")
-                if (maxWidth != null && maxWidth !in 64..2048) throw ScreenOperationException("SCHEMA_INVALID")
-                // 保留可分类的失败原因：系统拒绝、频率限制、服务断连与本次取帧失败
-                // 对调用方是四件不同的事，不能一律压平成 SCREEN_CAPTURE_FAILED。
-                val frame = capture.capture() ?: throw ScreenOperationException(captureFailureCode())
-                val scaled = resize(frame, maxWidth)
-                currentCoroutineContext().ensureActive()
-                guard()
-                images.put(approval.binding, approval.imageScope, scaled.pngBytes(), scaled.widthPixels,
-                    scaled.heightPixels, approval.expiresAtEpochMs)
-            }
-            "read" -> images.read(approval.binding, approval.imageScope, required(args, "imageId"), JsonFields.int(args, "offset") ?: 0)
-            "release" -> images.release(approval.binding, approval.imageScope, required(args, "imageId"))
-            else -> throw ScreenOperationException("SCHEMA_INVALID")
-        }
-    }
-
     /**
      * 截图失败的具体原因码。
      *
@@ -455,20 +475,5 @@ internal class RemoteScreenRuntime(
         val generation = MessageDigest.getInstance("SHA-256").digest("$packageName:$windowId:$dimensions".encodeToByteArray())
             .take(8).fold(0uL) { value, byte -> (value shl 8) or byte.toUByte().toULong() }
         return ScreenTargetIdentity(packageName, windowId.toString(), generation)
-    }
-
-    private fun required(args: JsonValue.JObject, key: String) = JsonFields.string(args, key)
-        ?.takeIf { it.isNotBlank() } ?: throw ScreenOperationException("SCHEMA_INVALID")
-    private fun number(args: JsonValue.JObject, key: String) = JsonFields.int(args, key) ?: throw ScreenOperationException("SCHEMA_INVALID")
-    private fun action(args: JsonValue.JObject): ScreenAction = when (required(args, "action")) {
-        "click" -> ScreenAction.Click(JsonFields.string(args, "nodeId"), JsonFields.int(args, "x"), JsonFields.int(args, "y"))
-        "longPress" -> ScreenAction.LongPress(JsonFields.string(args, "nodeId"), JsonFields.int(args, "x"), JsonFields.int(args, "y"), JsonFields.long(args, "durationMs") ?: 600)
-        "setText" -> ScreenAction.SetText(required(args, "nodeId"), JsonFields.string(args, "text") ?: throw ScreenOperationException("SCHEMA_INVALID"))
-        "scroll" -> ScreenAction.Scroll(required(args, "nodeId"), required(args, "direction"))
-        "swipe" -> ScreenAction.Swipe(number(args,"x"),number(args,"y"),number(args,"endX"),number(args,"endY"),JsonFields.long(args,"durationMs") ?: 400)
-        "drag" -> ScreenAction.Drag(number(args,"x"),number(args,"y"),number(args,"endX"),number(args,"endY"),JsonFields.long(args,"durationMs") ?: 800)
-        "global" -> ScreenAction.Global(required(args, "globalAction"))
-        "launchApp" -> ScreenAction.LaunchApp(required(args, "packageName"))
-        else -> throw ScreenOperationException("SCHEMA_INVALID")
     }
 }

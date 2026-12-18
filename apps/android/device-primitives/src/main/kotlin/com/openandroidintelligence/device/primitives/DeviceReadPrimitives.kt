@@ -29,8 +29,11 @@ internal class SmsReadPrimitive(
                 textQuery = textQuery,
                 includeBody = true,
             ))
-        } catch (_: SecurityException) { throw CapabilityDenied("READ_SMS_REQUIRED") }
-        catch (_: SmsQueryScanLimitExceeded) { throw CapabilityDenied("SMS_QUERY_SCAN_LIMIT_EXCEEDED") }
+        } catch (failure: SecurityException) {
+            throw CapabilityDenied("READ_SMS_REQUIRED").initCause(failure)
+        } catch (failure: SmsQueryScanLimitExceeded) {
+            throw CapabilityDenied("SMS_QUERY_SCAN_LIMIT_EXCEEDED").initCause(failure)
+        }
         // 数据提供者若忽略了查询条件，则在交付前再次按本次请求筛选。
         val records = rows.filter {
             it.scopeMatched && it.messageAtEpochMs >= (history.fromEpochMs ?: 0L) &&
