@@ -32,46 +32,36 @@ internal fun nativeNotificationInput(
     event: VerifiedConversationEvent,
 ): NativeNotificationInput? {
     if (!event.isLiveNativeEvent()) return null
-    val conversationId: String
-    val kind: NativeNotificationKind
-    when (event) {
-        is VerifiedConversationEvent.TimelineUpsert -> {
-            val message = event.message
-            conversationId = message.conversationId?.value ?: return null
-            if (ContextInjectionFilter.classifySender(message.sender) != ContextInjectionFilter.SenderRole.ASSISTANT) return null
-            if (ContextInjectionFilter.isNonConversationalMessage(
-                    sender = message.sender,
-                    isMeta = message.isMeta,
-                    visibility = message.visibility,
-                    messageType = message.messageType,
-                )
-            ) return null
-            kind = when (message.state.uppercase()) {
-                "STREAMING" -> NativeNotificationKind.REPLY_DELTA
-                "CONFIRMED", "COMPLETED" -> NativeNotificationKind.REPLY_COMPLETED
-                else -> return null
-            }
-        }
-        is VerifiedConversationEvent.MessageStatus -> {
-            conversationId = event.conversationId.value
-            kind = NativeNotificationKind.MESSAGE_STATUS
-        }
-        is VerifiedConversationEvent.GenerationCancelled -> {
-            conversationId = event.conversationId?.value ?: return null
-            kind = NativeNotificationKind.GENERATION_CANCELLED
-        }
-        is VerifiedConversationEvent.TitleUpdated -> {
-            conversationId = event.conversationId.value
-            kind = NativeNotificationKind.TITLE_UPDATED
-        }
-        is VerifiedConversationEvent.ConversationsChanged -> {
-            if (!event.deleted) return null
-            conversationId = event.conversationId?.value ?: return null
-            kind = NativeNotificationKind.CONVERSATION_DELETED
-        }
-        else -> return null
-    }
+    val (conversationId, kind) = event.notificationTarget() ?: return null
     if (profileId.isBlank() || accountId.isBlank() || conversationId.isBlank()) return null
     return NativeNotificationInput(ReplyNotificationTarget(profileId, accountId, conversationId,
         endpointId?.takeIf { it.isNotBlank() }), kind, event)
+}
+
+private fun VerifiedConversationEvent.notificationTarget(): Pair<String, NativeNotificationKind>? {
+    return when (this) {
+        is VerifiedConversationEvent.TimelineUpsert -> replyTarget()
+        is VerifiedConversationEvent.MessageStatus -> conversationId.value to NativeNotificationKind.MESSAGE_STATUS
+        is VerifiedConversationEvent.GenerationCancelled -> conversationId?.value?.let { it to NativeNotificationKind.GENERATION_CANCELLED }
+        is VerifiedConversationEvent.TitleUpdated -> conversationId.value to NativeNotificationKind.TITLE_UPDATED
+        is VerifiedConversationEvent.ConversationsChanged -> if (deleted) {
+            conversationId?.value?.let { it to NativeNotificationKind.CONVERSATION_DELETED }
+        } else null
+        else -> null
+    }
+}
+
+private fun VerifiedConversationEvent.TimelineUpsert.replyTarget(): Pair<String, NativeNotificationKind>? {
+    val id = message.conversationId ?: return null
+    if (ContextInjectionFilter.classifySender(message.sender) != ContextInjectionFilter.SenderRole.ASSISTANT) return null
+    if (ContextInjectionFilter.isNonConversationalMessage(
+            sender = message.sender, isMeta = message.isMeta, visibility = message.visibility, messageType = message.messageType,
+        )
+    ) return null
+    val kind = when (message.state.uppercase()) {
+        "STREAMING" -> NativeNotificationKind.REPLY_DELTA
+        "CONFIRMED", "COMPLETED" -> NativeNotificationKind.REPLY_COMPLETED
+        else -> return null
+    }
+    return id.value to kind
 }
