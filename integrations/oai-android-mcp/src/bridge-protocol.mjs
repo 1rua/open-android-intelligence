@@ -2,9 +2,11 @@ import { z } from 'zod';
 
 export const MAX_RESULT_ARTIFACT_BYTES = 50 * 1024 * 1024;
 
-const id = z.string().min(1).max(256);
-const requestId = z.string().regex(/^[A-Za-z0-9_-]{16,128}$/u);
-const target = z.object({ hostId: id, backend: z.literal('harness'), workspaceId: z.literal('phone-capabilities') }).strict();
+export const id = z.string().min(1).max(256);
+export const requestIdPattern = /^[A-Za-z0-9_-]{16,128}$/u;
+export const requestId = z.string().regex(requestIdPattern);
+export const fixed = { hostId: id, backend: z.literal('harness'), workspaceId: z.literal('phone-capabilities') };
+const target = z.object(fixed).strict();
 const binding = target.extend({ taskSessionId: id });
 const envelope = z.object({ request_id: requestId, op: z.string(), args: z.record(z.string(), z.unknown()) }).strict();
 export const scopedFileIdentity = z.object({

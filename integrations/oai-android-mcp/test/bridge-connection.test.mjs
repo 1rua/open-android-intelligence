@@ -162,22 +162,22 @@ test('建会话受理后同一手机换线时保存任务ID并拒绝发送业务
   runtime.withToolRemote = (_hostId, signal, query) => query(selected, signal);
   t.after(installPhoneToolConnectionGuard(runtime));
   const bridge = new PhoneMcpBridge(runtime, authority);
-  const request_id = 'same-target-new-conn-1';
-  const input = { ...fixed, request: { request_id, op: 'ui.dump_tree', args: {} } };
+  const requestId = 'same-target-new-conn-1';
+  const input = { ...fixed, request: { request_id: requestId, op: 'ui.dump_tree', args: {} } };
   const result = await bridge.call('start', input);
   assert.equal(result.taskSessionId, 'task-1');
   assert.equal(result.state, 'denied');
   assert.equal(result.execution.status, 'not_started');
   assert.equal(result.error.code, 'PHONE_TARGET_CONNECTION_CHANGED');
   assert.deepEqual(await bridge.call('start', input), result);
-  assert.deepEqual(await bridge.call('request_result', { ...fixed, taskSessionId: 'task-1', targetRequestId: request_id }), result);
+  assert.deepEqual(await bridge.call('request_result', { ...fixed, taskSessionId: 'task-1', targetRequestId: requestId }), result);
   assert.deepEqual(runtime.calls.filter(([name]) => name !== 'discover').map(([name]) => name), ['remote_create_session']);
 });
 
 test('未派发回执按原请求保存，即使任务正运行也可重复读取', async () => {
   const runtime = runtimeFor();
   const taskSessionId = 'task-1';
-  const request_id = 'fenced-send-00000001';
+  const requestId = 'fenced-send-00000001';
   const error = { code: 'PHONE_TARGET_CONNECTION_CHANGED', message: '目标手机连接已变化' };
   runtime.runSessionTool = async (operation, args) => {
     runtime.calls.push([operation, args]);
@@ -185,9 +185,9 @@ test('未派发回执按原请求保存，即使任务正运行也可重复读�
     return { status: 'running', records: [] };
   };
   const bridge = new PhoneMcpBridge(runtime, authority);
-  const input = { ...fixed, taskSessionId, request: { request_id, op: 'ui.dump_tree', args: {} } };
-  const route = { ...fixed, taskSessionId, targetRequestId: request_id };
-  const receipt = { ...fixed, taskSessionId, request_id, state: 'denied', execution: { status: 'not_started' }, resultAvailable: false, error };
+  const input = { ...fixed, taskSessionId, request: { request_id: requestId, op: 'ui.dump_tree', args: {} } };
+  const route = { ...fixed, taskSessionId, targetRequestId: requestId };
+  const receipt = { ...fixed, taskSessionId, request_id: requestId, state: 'denied', execution: { status: 'not_started' }, resultAvailable: false, error };
   assert.deepEqual(await bridge.call('start', input), receipt);
   runtime.setState({ connected: false, connectedTargetDeviceId: undefined });
   runtime.discoverToolWorkspaces = async () => { throw new Error('本地未派发裁决不应拨号'); };
@@ -250,7 +250,7 @@ test('MCP 换线后不把原生已受理的同 ID 请求改成未派发', async 
 test('已受理的任务关联会在取消本地等待前保存', async () => {
   const runtime = runtimeFor();
   const abort = new AbortController();
-  const request_id = 'wait-aborted-after-create';
+  const requestId = 'wait-aborted-after-create';
   runtime.runSessionTool = async (name, args) => {
     runtime.calls.push([name, args]);
     if (name === 'remote_create_session') {
@@ -264,7 +264,7 @@ test('已受理的任务关联会在取消本地等待前保存', async () => {
     signal.throwIfAborted();
     return 'epoch';
   } });
-  const input = { ...fixed, request: { request_id, op: 'ui.dump_tree', args: {} } };
+  const input = { ...fixed, request: { request_id: requestId, op: 'ui.dump_tree', args: {} } };
   await assert.rejects(bridge.call('start', input, abort.signal),
     error => error.message === 'LOCAL_WAIT_ABORTED' && error.taskSessionId === 'task-1');
   assert.equal((await bridge.call('start', input)).taskSessionId, 'task-1');
@@ -284,12 +284,12 @@ test('取消请求在换线前未派发时保留回执，重调只读取该裁�
     return { operationId: args.operationId, status: 'not_found' };
   };
   const taskSessionId = 'task-1';
-  const request_id = 'cancel-fenced-0000001';
-  const input = { ...fixed, taskSessionId, request_id, targetRequestId: 'cancel-target-0000001' };
+  const requestId = 'cancel-fenced-0000001';
+  const input = { ...fixed, taskSessionId, request_id: requestId, targetRequestId: 'cancel-target-0000001' };
   const receipt = await bridge.call('cancel', input);
   assert.equal(receipt.state, 'denied');
   assert.equal(receipt.execution.status, 'not_started');
   assert.deepEqual(await bridge.call('cancel', input), receipt);
-  assert.deepEqual(await bridge.call('request_result', { ...fixed, taskSessionId, targetRequestId: request_id }), receipt);
+  assert.deepEqual(await bridge.call('request_result', { ...fixed, taskSessionId, targetRequestId: requestId }), receipt);
   assert.deepEqual(runtime.calls.filter(([name]) => name !== 'discover').map(([name]) => name), ['remote_get_operation']);
 });

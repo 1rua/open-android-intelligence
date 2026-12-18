@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
+import { requestIdPattern } from './bridge-protocol.mjs';
+import { replaceRuntimeMethod } from './runtime-methods.mjs';
 
 const installations = new WeakMap();
 const endpoints = new Map([
@@ -15,7 +17,8 @@ const noSendMessages = {
 const MAX_NOT_DISPATCHED_RECEIPTS = 512;
 
 function parseMetadataEnvelope(text) {
-  const cli = /^(phone\.capabilities|request\.status)[ \t]+--request-id[ \t]+([A-Za-z0-9_-]{16,128})[ \t]+(\{[\s\S]*\})$/u.exec(text);
+  const cli = /^(phone\.capabilities|request\.status)[ \t]+--request-id[ \t]+([^ \t]+)[ \t]+(\{[\s\S]*\})$/u.exec(text);
+  if (cli && !requestIdPattern.test(cli[2])) return null;
   try {
     return cli ? { request_id: cli[2], op: cli[1], args: JSON.parse(cli[3]) } : JSON.parse(text);
   } catch (error) {
@@ -37,7 +40,7 @@ function metadataPrompt(message) {
   // 解析失败时仍由原连接门禁裁决，不能进入允许临时连接的只读路径。
   if (!envelope || Object.keys(envelope).length !== 3) return false;
   const { request_id: requestId, op, args } = envelope;
-  return typeof requestId === 'string' && /^[A-Za-z0-9_-]{16,128}$/u.test(requestId) && isMetadataArgs(op, args);
+  return typeof requestId === 'string' && requestIdPattern.test(requestId) && isMetadataArgs(op, args);
 }
 
 function protectedEndpoint(operation, input) {
@@ -81,7 +84,7 @@ export function invalidatePhoneToolAuthority(runtime) {
 export function installPhoneToolConnectionGuard(runtime) {
   let installation = installations.get(runtime);
   if (!installation) {
-    installation = install(runtime);
+    installation = new PhoneToolGuard(runtime);
     installations.set(runtime, installation);
   }
   installation.acquire();
@@ -93,169 +96,203 @@ export function installPhoneToolConnectionGuard(runtime) {
   };
 }
 
-function install(runtime) {
-  const { runSessionTool, withToolRemote, activeRemote, setMode } = runtime;
-  if (typeof runSessionTool !== 'function') throw new Error('DSH_PHONE_SESSION_TOOL_UNAVAILABLE');
-  const scope = new AsyncLocalStorage();
-  const keys = new WeakMap();
-  const operations = new Map();
-  let compatible = typeof withToolRemote === 'function' && typeof activeRemote === 'function';
-  let generation = 0;
-  let users = 0;
-  let inFlight = 0;
-  let rejectionCount = 0;
-  const selection = () => compatible ? activeRemote.call(runtime) : undefined;
-  function keyFor(remote) {
+function block(guard) {
+  return guard.blocked ??= guard.hadConnection ? 'PHONE_TARGET_CONNECTION_CHANGED' : 'PHONE_TARGET_NOT_CONNECTED';
+}
+
+function fingerprint(operation, input) {
+  return createHash('sha256').update(JSON.stringify([operation, Object.entries(input).sort()])).digest('hex');
+}
+
+class PhoneToolGuard {
+  scope = new AsyncLocalStorage();
+  keys = new WeakMap();
+  operations = new Map();
+  restoreMethods = [];
+  generation = 0;
+  users = 0;
+  inFlight = 0;
+  rejectionCount = 0;
+
+  constructor(runtime) {
+    this.runtime = runtime;
+    const { runSessionTool, withToolRemote, activeRemote, setMode } = runtime;
+    if (typeof runSessionTool !== 'function') throw new Error('DSH_PHONE_SESSION_TOOL_UNAVAILABLE');
+    this.upstream = runSessionTool.bind(runtime);
+    this.compatible = typeof withToolRemote === 'function' && typeof activeRemote === 'function';
+    this.selection = () => this.compatible ? activeRemote.call(runtime) : undefined;
+    const replace = (key, method) => this.restoreMethods.push(replaceRuntimeMethod(runtime, key, method));
+    if (this.compatible) {
+      try { replace('withToolRemote', this.carrier(withToolRemote)); }
+      catch { this.compatible = false; }
+    }
+    const installation = this;
+    try {
+      replace('runSessionTool', function (operation, input, signal) {
+        if (this !== runtime) return runSessionTool.call(this, operation, input, signal);
+        return installation.run(operation, input, signal);
+      });
+      if (typeof setMode === 'function') {
+        replace('setMode', function (mode, ...args) {
+          if (this === runtime && mode === 'local') installation.invalidate();
+          return setMode.call(this, mode, ...args);
+        });
+      }
+    } catch (error) {
+      this.restoreIfIdle();
+      throw error;
+    }
+  }
+
+  invalidate() {
+    this.generation++;
+    this.operations.clear();
+    this.rejectionCount = 0;
+  }
+
+  acquire() { this.users++; }
+
+  release() {
+    if (--this.users === 0) this.invalidate();
+    // 上游在异步预检才读取 withToolRemote，已进入的调用结束后再恢复。
+    this.restoreIfIdle();
+  }
+
+  restoreIfIdle() {
+    if (this.users > 0 || this.inFlight > 0) return;
+    for (const restore of this.restoreMethods.reverse()) restore();
+    installations.delete(this.runtime);
+  }
+
+  selectedKey() { return this.keyFor(this.selection()); }
+
+  keyFor(remote) {
     if (!remote) return null;
-    if (!keys.has(remote)) keys.set(remote, Symbol());
-    return keys.get(remote);
-  }
-  const isCurrent = guard => users > 0 && guard.generation === generation && guard.remote && selection() === guard.remote;
-  const block = guard => guard.blocked ??= guard.hadConnection ? 'PHONE_TARGET_CONNECTION_CHANGED' : 'PHONE_TARGET_NOT_CONNECTED';
-  const fingerprint = (operation, input) => createHash('sha256').update(JSON.stringify([operation, Object.entries(input).sort()])).digest('hex');
-
-  function invalidate() {
-    generation++;
-    operations.clear();
-    rejectionCount = 0;
+    if (!this.keys.has(remote)) this.keys.set(remote, Symbol());
+    return this.keys.get(remote);
   }
 
-  async function run(operation, input, signal, { expectedConnection, connectionChanged = false } = {}) {
+  isCurrent(guard) {
+    return this.users > 0 && guard.generation === this.generation && guard.remote && this.selection() === guard.remote;
+  }
+
+  capture(endpoint, hostId, { expectedConnection, connectionChanged = false } = {}) {
+    const selected = this.selection();
+    const forTarget = selected?.target.deviceId === hostId ? selected : undefined;
+    const key = this.keyFor(forTarget);
+    const wanted = expectedConnection === undefined ? key : expectedConnection;
+    return { endpoint, hostId, generation: this.generation, hadConnection: connectionChanged || wanted !== null,
+      remote: !connectionChanged && wanted === key ? forTarget : undefined };
+  }
+
+  async run(operation, input, signal, fence) {
     signal.throwIfAborted();
     const endpoint = protectedEndpoint(operation, input);
     const operationId = input?.operationId;
-    const old = operations.get(operationId);
+    const old = this.operations.get(operationId);
     if (operation === 'remote_get_operation') {
-      const upstream = await runSessionTool.call(runtime, operation, input, signal);
-      if (old && operations.get(operationId) === old) {
-        // 上游可能已经把尚未写入载体的结果记作普通拒绝。只在守卫已确定拦截时等原裁决。
+      const upstream = await this.upstream(operation, input, signal);
+      if (old && this.operations.get(operationId) === old) {
+        // 上游可能已把尚未派发的结果记作普通拒绝，仅在确认拦截时等原裁决。
         if (old.receipt) return old.receipt;
         if (old.guard?.blocked) return old.pending;
       }
       return upstream;
     }
-    if (old) {
-      if (old.fingerprint !== fingerprint(operation, input)) throw new Error('OPERATION_ID_CONFLICT');
-      if (!old.receipt) return old.pending;
-      // 先走公开的原生回查，让上游复核当前运行时和权限。
-      await runSessionTool.call(runtime, 'remote_get_operation', { operationId }, signal);
-      if (operations.get(operationId) !== old) throw new Error('REMOTE_AUTHORITY_CHANGED');
-      return old.receipt;
-    }
-    if (!endpoint) return runSessionTool.call(runtime, operation, input, signal);
-
-    const selected = selection();
-    const forTarget = selected?.target.deviceId === input.hostId ? selected : undefined;
-    const wanted = expectedConnection === undefined ? keyFor(forTarget) : expectedConnection;
-    const guard = { endpoint, hostId: input.hostId, generation, hadConnection: connectionChanged || wanted !== null,
-      remote: !connectionChanged && wanted === keyFor(forTarget) ? forTarget : undefined };
+    if (old) return this.replay(old, operation, input, signal);
+    if (!endpoint) return this.upstream(operation, input, signal);
+    const guard = this.capture(endpoint, input.hostId, fence);
     const entry = { fingerprint: fingerprint(operation, input), guard };
-    // 上游预检可能异步删除账本。先保留本地关联，避免同 ID 的并发调用重新派发。
-    operations.set(operationId, entry);
-    inFlight++;
-    entry.pending = scope.run(guard, async () => {
-      try {
-        let decision;
-        if (!compatible) {
-          const existing = await runSessionTool.call(runtime, 'remote_get_operation', { operationId }, signal);
-          if (existing?.status !== 'not_found') throw new Error('DSH_PHONE_CONNECTION_GUARD_UNAVAILABLE');
-          decision = phoneToolNotDispatched(input, 'DSH_PHONE_CONNECTION_GUARD_UNAVAILABLE');
-        } else {
-          try {
-            const result = await runSessionTool.call(runtime, operation, input, signal);
-            if (!guard.blocked || result?.status !== 'rejected') return result;
-            decision = { ...result, ...phoneToolNotDispatched(input, guard.blocked) };
-          } catch (error) {
-            // 固定上游只在确认未派发时抛出此前缀，已派发的结果继续用上游账本裁决。
-            if (!error?.message?.startsWith('REMOTE_PREFLIGHT_FAILED:') || !(guard.blocked || !isCurrent(guard))) throw error;
-            decision = phoneToolNotDispatched(input, block(guard));
-          }
-        }
-        // 本地容量只限制新增的未派发裁决。可用连接和上游已有回执不受影响。
-        if (operations.get(operationId) === entry) {
-          if (rejectionCount >= MAX_NOT_DISPATCHED_RECEIPTS) throw new Error('OPERATION_RECEIPT_LIMIT');
-          rejectionCount++;
-          entry.receipt = decision;
-        }
-        // 裁决只保存摘要，不保留已经退出的连接与异步调用上下文。
-        delete entry.guard;
-        delete entry.pending;
-        return decision;
-      } finally {
-        inFlight--;
-        if (!entry.receipt && operations.get(operationId) === entry) operations.delete(operationId);
-        restoreIfIdle();
-      }
-    });
+    // 先保留关联，避免上游异步预检期间同 ID 的并发调用重复派发。
+    this.operations.set(operationId, entry);
+    this.inFlight++;
+    entry.pending = this.scope.run(guard, () => this.dispatch(entry, operation, input, signal));
     return entry.pending;
   }
 
-  // 固定 0.6.11 没有公开的已选连接句柄或 Typert 派发检查。将私有兼容适配限制在这里。
-  function guardCarrier(hostId, signal, query) {
-    const guard = scope.getStore();
-    if (this !== runtime || !guard || guard.hostId !== hostId) return withToolRemote.call(this, hostId, signal, query);
-    if (!isCurrent(guard)) throw new Error(block(guard));
-    return withToolRemote.call(runtime, hostId, signal, (remote, active) => {
-      if (remote !== guard.remote || !isCurrent(guard)) throw new Error(block(guard));
-      const guardedClient = new Proxy(remote.client, {
-        get(target, key) {
-          if (key === 'rpc') return (method, params, ...options) => {
-            if (method === 'harness.remote.call' && params?.endpoint === guard.endpoint && !isCurrent(guard)) {
-              return Promise.resolve({ ok: false, error: { code: block(guard), message: '目标手机连接已变化', details: {} } });
-            }
-            return target.rpc(method, params, ...options);
-          };
-          const value = Reflect.get(target, key, target);
-          return typeof value === 'function' ? value.bind(target) : value;
-        },
-      });
-      return query({ ...remote, client: guardedClient }, active);
-    });
+  async replay(old, operation, input, signal) {
+    if (old.fingerprint !== fingerprint(operation, input)) throw new Error('OPERATION_ID_CONFLICT');
+    if (!old.receipt) return old.pending;
+    // 先通过公开回查让上游复核当前运行时和权限。
+    const { operationId } = input;
+    await this.upstream('remote_get_operation', { operationId }, signal);
+    if (this.operations.get(operationId) !== old) throw new Error('REMOTE_AUTHORITY_CHANGED');
+    return old.receipt;
   }
 
-  const restoreMethods = [];
-  function replace(key, value) {
-    const own = Object.getOwnPropertyDescriptor(runtime, key);
-    Object.defineProperty(runtime, key, { value, configurable: true, writable: true, enumerable: own?.enumerable ?? false });
-    restoreMethods.push(() => {
-      if (runtime[key] !== value) return;
-      if (own) Object.defineProperty(runtime, key, own);
-      else Reflect.deleteProperty(runtime, key);
-    });
+  preflightBlocked(error, guard) {
+    return error?.message?.startsWith('REMOTE_PREFLIGHT_FAILED:') && (guard.blocked || !this.isCurrent(guard));
   }
-  if (compatible) {
-    try { replace('withToolRemote', guardCarrier); }
-    catch { compatible = false; }
-  }
-  try {
-    replace('runSessionTool', function (operation, input, signal) {
-      if (this !== runtime) return runSessionTool.call(this, operation, input, signal);
-      return run(operation, input, signal);
-    });
-    if (typeof setMode === 'function') {
-      replace('setMode', function (mode, ...args) {
-        if (this === runtime && mode === 'local') invalidate();
-        return setMode.call(this, mode, ...args);
-      });
+
+  async dispatch(entry, operation, input, signal) {
+    const { operationId } = input;
+    const { guard } = entry;
+    try {
+      if (!this.compatible) {
+        const existing = await this.upstream('remote_get_operation', { operationId }, signal);
+        if (existing?.status !== 'not_found') throw new Error('DSH_PHONE_CONNECTION_GUARD_UNAVAILABLE');
+        return this.deny(entry, input, 'DSH_PHONE_CONNECTION_GUARD_UNAVAILABLE');
+      }
+      let result;
+      try {
+        result = await this.upstream(operation, input, signal);
+      } catch (error) {
+        // 该前缀只在固定上游确认未派发时出现，已派发的结果由上游账本裁决。
+        if (!this.preflightBlocked(error, guard)) throw error;
+        return this.deny(entry, input, block(guard));
+      }
+      if (!guard.blocked || result?.status !== 'rejected') return result;
+      return this.deny(entry, input, guard.blocked, result);
+    } finally {
+      this.finish(operationId, entry);
     }
-  } catch (error) {
-    for (const restore of restoreMethods.reverse()) restore();
-    throw error;
   }
-  function restoreIfIdle() {
-    if (users > 0 || inFlight > 0) return;
-    for (const restore of restoreMethods.reverse()) restore();
-    installations.delete(runtime);
+
+  finish(operationId, entry) {
+    this.inFlight--;
+    if (!entry.receipt && this.operations.get(operationId) === entry) this.operations.delete(operationId);
+    this.restoreIfIdle();
   }
-  return {
-    run,
-    invalidate,
-    selectedKey: () => keyFor(selection()),
-    acquire() { users++; },
-    release() {
-      if (--users === 0) invalidate();
-      // 固定上游在异步预检才读取 withToolRemote，等已进入的调用结束后再还原方法。
-      restoreIfIdle();
-    },
-  };
+
+  deny(entry, input, code, result) {
+    const decision = { ...result, ...phoneToolNotDispatched(input, code) };
+    // 容量只限制新增的未派发裁决，可用连接和上游已有回执不受影响。
+    if (this.operations.get(input.operationId) === entry) {
+      if (this.rejectionCount >= MAX_NOT_DISPATCHED_RECEIPTS) throw new Error('OPERATION_RECEIPT_LIMIT');
+      this.rejectionCount++;
+      entry.receipt = decision;
+    }
+    delete entry.guard;
+    delete entry.pending;
+    return decision;
+  }
+
+  carrier(withToolRemote) {
+    const installation = this;
+    return function (hostId, signal, query) {
+      const guard = installation.scope.getStore();
+      if (this !== installation.runtime || !guard || guard.hostId !== hostId) return withToolRemote.call(this, hostId, signal, query);
+      if (!installation.isCurrent(guard)) throw new Error(block(guard));
+      return withToolRemote.call(this, hostId, signal, (remote, active) => {
+        if (remote !== guard.remote || !installation.isCurrent(guard)) throw new Error(block(guard));
+        return query({ ...remote, client: installation.guardedClient(remote, guard) }, active);
+      });
+    };
+  }
+
+  guardedClient(remote, guard) {
+    const installation = this;
+    return new Proxy(remote.client, {
+      get(target, key) {
+        if (key === 'rpc') return (method, params, ...options) => {
+          if (method === 'harness.remote.call' && params?.endpoint === guard.endpoint && !installation.isCurrent(guard)) {
+            return Promise.resolve({ ok: false, error: { code: block(guard), message: '目标手机连接已变化', details: {} } });
+          }
+          return target.rpc(method, params, ...options);
+        };
+        const value = Reflect.get(target, key, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  }
 }

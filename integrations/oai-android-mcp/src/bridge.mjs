@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { inspectReceiptPage, queriedReceipt, shouldRecoverReceipt } from './bridge-receipt-history.mjs';
-import { MAX_RESULT_ARTIFACT_BYTES, inputs, receiptWithoutOldContent, scopedFileChunk, scopedFileIdentity } from './bridge-protocol.mjs';
+import { inputs, receiptWithoutOldContent } from './bridge-protocol.mjs';
+import { artifactError, parseResultArtifact, readResultBytes, validateReference } from './result-artifact.mjs';
 import { runPhoneSessionTool, selectedPhoneToolConnection, wasBlockedBeforeSend } from './phone-tool-connection.mjs';
 
 export { BRIDGE_PREFIX, parseLoopbackHttpOrigin, registerPhoneMcpRoute } from './bridge-route.mjs';
-const RESULT_ARTIFACT_CHUNK_BYTES = 256 * 1024;
 const operations = new Set(['ui.dump_tree', 'ui.capture_som', 'ui.tap', 'ui.long_press', 'ui.swipe', 'ui.input_text',
   'ui.global_action', 'ui.scroll', 'ui.drag', 'ui.launch_app', 'plugin.invoke']);
 const PASSTHROUGH_BRIDGE_ERRORS = new Set([
@@ -45,6 +45,33 @@ function sameConnection(before, after) {
     && before.selectedConnection === after.selectedConnection;
 }
 
+function requireArtifactAccess(runtime, taskSessionId) {
+  if (typeof runtime.withToolRemote !== 'function' || typeof runtime.remoteTypertGateway !== 'function'
+    || typeof runtime.sessionTools?.requireSession !== 'function') throw artifactError(taskSessionId);
+}
+
+function changedConnection(runtime, fence) {
+  return fence !== undefined && !sameConnection(fence, connectionSnapshot(runtime));
+}
+
+function recordCreatedSession(result, onSessionCreated) {
+  if (!onSessionCreated || result?.status !== 'accepted' || typeof result.sessionId !== 'string' || !result.sessionId) {
+    return false;
+  }
+  onSessionCreated(result.sessionId);
+  return true;
+}
+
+function checkWorkspace(discovery) {
+  const rows = discovery.workspaces ?? discovery.items ?? [];
+  if (!rows.some(row => row.workspaceId === 'phone-capabilities' && (row.backend === undefined || row.backend === 'harness'))) {
+    const unavailable = Array.isArray(discovery.unavailable) && discovery.unavailable.some(row => row.backend === 'harness');
+    const error = new Error(unavailable ? 'PHONE_WORKSPACE_UNAVAILABLE' : 'PHONE_WORKSPACE_MISSING');
+    error.category = unavailable ? 'target_unavailable' : 'target_missing';
+    throw error;
+  }
+}
+
 /** 经固定上游公开 runSessionTool 与受限 scoped 文件载体访问手机，始终显式传手机 target，不选择或切换桌面工作区。 */
 export class PhoneMcpBridge {
   #closed = false;
@@ -54,50 +81,41 @@ export class PhoneMcpBridge {
     await this.#current(signal);
     return this.epoch;
   }
+  #revoke() {
+    this.#closed = true;
+    this.authority.revoke?.();
+    throw new Error('BRIDGE_AUTHORITY_CHANGED');
+  }
+  #checkEpoch(runtime, epoch) {
+    if (this.#closed || (typeof this.runtime === 'function' && this.runtime() !== runtime)) this.#revoke();
+    if (this.epoch === undefined) this.epoch = epoch;
+    else if (epoch !== this.epoch) this.#revoke();
+  }
   async #current(signal, fence) {
     if (this.#closed) throw new Error('BRIDGE_AUTHORITY_CHANGED');
     const runtime = typeof this.runtime === 'function' ? this.runtime() : this.runtime;
     if (!runtime) {
-      if (this.epoch !== undefined) {
-        this.#closed = true;
-        this.authority.revoke?.();
-        throw new Error('BRIDGE_AUTHORITY_CHANGED');
-      }
+      if (this.epoch !== undefined) this.#revoke();
       throw new Error('BRIDGE_RUNTIME_UNAVAILABLE');
     }
     const epoch = await this.authority.snapshot(runtime, signal);
-    if (this.#closed || (typeof this.runtime === 'function' && this.runtime() !== runtime)) {
-      this.#closed = true;
-      this.authority.revoke?.();
-      throw new Error('BRIDGE_AUTHORITY_CHANGED');
-    }
-    if (this.epoch === undefined) this.epoch = epoch;
-    else if (epoch !== this.epoch) {
-      this.#closed = true;
-      this.authority.revoke?.();
-      throw new Error('BRIDGE_AUTHORITY_CHANGED');
-    }
+    this.#checkEpoch(runtime, epoch);
     // 单次调用内锁住连接目标与恢复代次，断开、换目标或重连时立即中止；不永久锁死后续新连接上的回执查询。
-    if (fence !== undefined) {
-      const current = connectionSnapshot(runtime);
-      if (!sameConnection(fence, current)) throw new Error('BRIDGE_CONNECTION_CHANGED');
-    }
+    if (changedConnection(runtime, fence)) throw new Error('BRIDGE_CONNECTION_CHANGED');
     return runtime;
   }
   async #tool(operation, args, signal, fence, { guardedWrite = false, onSessionCreated } = {}) {
     const runtime = await this.#current(signal);
-    const connectionChanged = fence !== undefined && !sameConnection(fence, connectionSnapshot(runtime));
+    const connectionChanged = changedConnection(runtime, fence);
     if (connectionChanged && !guardedWrite) throw new Error('BRIDGE_CONNECTION_CHANGED');
     const result = await runPhoneSessionTool(runtime, operation, args, signal, {
       expectedConnection: fence?.selectedConnection,
       connectionChanged,
     });
-    const created = onSessionCreated && result?.status === 'accepted' && typeof result.sessionId === 'string' && result.sessionId;
     // 先保存已受理的任务 ID。发 prompt 前仍须复核原连接，公开响应仍须复核授权。
-    if (created) onSessionCreated(result.sessionId);
-    const beforeSend = wasBlockedBeforeSend(result);
-    await this.#current(signal, created || beforeSend ? undefined : fence);
-    if (connectionChanged && !created && !beforeSend) throw new Error('BRIDGE_CONNECTION_CHANGED');
+    const keepReceipt = recordCreatedSession(result, onSessionCreated) || wasBlockedBeforeSend(result);
+    await this.#current(signal, keepReceipt ? undefined : fence);
+    if (connectionChanged && !keepReceipt) throw new Error('BRIDGE_CONNECTION_CHANGED');
     return result;
   }
   async #target(args, signal, requireConnected = false, fence = undefined) {
@@ -111,13 +129,7 @@ export class PhoneMcpBridge {
     }
     const discovery = await runtime.discoverToolWorkspaces(args.hostId, signal);
     await this.#current(signal, fence);
-    const rows = discovery.workspaces ?? discovery.items ?? [];
-    if (!rows.some(row => row.workspaceId === 'phone-capabilities' && (row.backend === undefined || row.backend === 'harness'))) {
-      const unavailable = Array.isArray(discovery.unavailable) && discovery.unavailable.some(row => row.backend === 'harness');
-      const error = new Error(unavailable ? 'PHONE_WORKSPACE_UNAVAILABLE' : 'PHONE_WORKSPACE_MISSING');
-      error.category = unavailable ? 'target_unavailable' : 'target_missing';
-      throw error;
-    }
+    checkWorkspace(discovery);
   }
   async call(operation, input, signal = new AbortController().signal) {
     if (!Object.hasOwn(inputs, operation)) throw new Error('BRIDGE_OPERATION_UNSUPPORTED');
@@ -226,12 +238,12 @@ export class PhoneMcpBridge {
     })();
     try { return await entry.pending; } finally { entry.pending = undefined; }
   }
-  async #observe(fixed, entry, request_id, signal, fence) {
-    entry.pending = this.#readResult(fixed, entry.taskSessionId, request_id, signal, fence);
+  async #observe(fixed, entry, requestId, signal, fence) {
+    entry.pending = this.#readResult(fixed, entry.taskSessionId, requestId, signal, fence);
     try { return await entry.pending; } finally { entry.pending = undefined; }
   }
-  #notDispatched(fixed, taskSessionId, request_id) {
-    const receipt = this.#ledger.get(request_id)?.notDispatched;
+  #notDispatched(fixed, taskSessionId, requestId) {
+    const receipt = this.#ledger.get(requestId)?.notDispatched;
     return receipt?.taskSessionId === taskSessionId && receipt.hostId === fixed.hostId ? receipt : undefined;
   }
   async #send(fixed, taskSessionId, request, signal, fence, { resolveArtifact = true, saveNotDispatched } = {}) {
@@ -252,120 +264,41 @@ export class PhoneMcpBridge {
     }
     return this.#readResult(fixed, taskSessionId, request.request_id, signal, fence, { allowStatusLookup: !statusQuery, resolveArtifact });
   }
-  async #readResultArtifactBytes(fixed, taskSessionId, path, expectedBytes, expectedVersion, signal, fence) {
-    const runtime = await this.#current(signal, fence);
-    if (typeof runtime.withToolRemote !== 'function' || typeof runtime.remoteTypertGateway !== 'function'
-      || typeof runtime.sessionTools?.requireSession !== 'function') {
-      throw Object.assign(new Error('BRIDGE_ARTIFACT_INTEGRITY_FAILED'), { taskSessionId, state: 'outcome_unknown' });
-    }
-    // 自动读取长回执只通过受限 workspaceFiles 载体在内存中读块校验，绝不调用 remote_download_file 在用户 Downloads 留下副本。
+  async #readResultArtifactBytes(fixed, taskSessionId, ref, signal, fence) {
+    const current = () => this.#current(signal, fence);
+    const runtime = await current();
+    requireArtifactAccess(runtime, taskSessionId);
     try {
-      const bytes = await runtime.withToolRemote(fixed.hostId, signal, async (remote, active) => {
-        active.throwIfAborted();
-        await this.#current(signal, fence);
-        if (!remote?.features?.remoteGateway) {
-          throw Object.assign(new Error('BRIDGE_ARTIFACT_INTEGRITY_FAILED'), { taskSessionId, state: 'outcome_unknown' });
-        }
-        const gateway = runtime.remoteTypertGateway(remote);
-        if (!gateway || typeof gateway.invoke !== 'function') {
-          throw Object.assign(new Error('BRIDGE_ARTIFACT_INTEGRITY_FAILED'), { taskSessionId, state: 'outcome_unknown' });
-        }
-        await runtime.sessionTools.requireSession(gateway, { ...fixed, sessionId: taskSessionId }, active);
-        const call = async (method, extra = {}) => {
-          active.throwIfAborted();
-          await this.#current(signal, fence);
-          const value = await gateway.invoke({
-            namespace: 'workspaceFiles',
-            method,
-            args: { workspaceFileScopeId: taskSessionId, path, ...extra },
-            signal: active,
-          });
-          active.throwIfAborted();
-          await this.#current(signal, fence);
-          return value;
-        };
-        const before = scopedFileIdentity.parse(await call('stat'));
-        if (before.bytes !== expectedBytes || before.version !== expectedVersion) {
-          throw Object.assign(new Error('BRIDGE_ARTIFACT_INTEGRITY_FAILED'), { taskSessionId, state: 'outcome_unknown' });
-        }
-        const chunks = [];
-        let offset = 0;
-        for (;;) {
-          const length = Math.min(RESULT_ARTIFACT_CHUNK_BYTES, Math.max(1, before.bytes - offset));
-          const chunk = scopedFileChunk.parse(await call('readBytes', { range: { offset, length } }));
-          if (chunk.absolutePath !== before.absolutePath
-            || chunk.version !== before.version
-            || chunk.bytes !== before.bytes
-            || chunk.offset !== offset
-            || chunk.data.length > length
-            || offset + chunk.data.length > before.bytes
-            || (chunk.eof ? offset + chunk.data.length !== before.bytes : chunk.data.length === 0)) {
-            throw Object.assign(new Error('BRIDGE_ARTIFACT_INTEGRITY_FAILED'), { taskSessionId, state: 'outcome_unknown' });
-          }
-          chunks.push(Buffer.from(chunk.data.buffer, chunk.data.byteOffset, chunk.data.byteLength));
-          offset += chunk.data.length;
-          if (chunk.eof) break;
-        }
-        const after = scopedFileIdentity.parse(await call('stat'));
-        if (after.absolutePath !== before.absolutePath || after.version !== before.version || after.bytes !== before.bytes) {
-          throw Object.assign(new Error('BRIDGE_ARTIFACT_INTEGRITY_FAILED'), { taskSessionId, state: 'outcome_unknown' });
-        }
-        active.throwIfAborted();
-        await this.#current(signal, fence);
-        return Buffer.concat(chunks, before.bytes);
-      });
-      await this.#current(signal, fence);
+      const bytes = await readResultBytes(runtime, fixed, taskSessionId, ref, signal, current);
+      await current();
       return bytes;
     } catch (error) {
       if (signal.aborted) throw error;
       if (error instanceof Error && PASSTHROUGH_BRIDGE_ERRORS.has(error.message)) throw error;
-      await this.#current(signal, fence);
+      await current();
       if (error instanceof Error && (error.code ?? error.message) === 'CONTROL_ARTIFACT_UNAVAILABLE') return null;
-      throw Object.assign(new Error('BRIDGE_ARTIFACT_INTEGRITY_FAILED'), { taskSessionId, state: 'outcome_unknown' });
+      throw artifactError(taskSessionId);
     }
   }
-  async #resolveResultArtifact(fixed, taskSessionId, request_id, summary, signal, fence) {
+  async #resolveResultArtifact(fixed, taskSessionId, requestId, summary, signal, fence) {
     const ref = summary.resultArtifact;
     if (!ref || typeof ref !== 'object') return { ...fixed, taskSessionId, ...summary };
-    const path = ref.path;
-    const expectedBytes = ref.bytes;
-    const expectedVersion = ref.version;
-    if (typeof path !== 'string' || !/^artifacts\/[A-Za-z0-9_-]+$/u.test(path)
-      || (ref.artifactId !== undefined && path !== `artifacts/${ref.artifactId}`)
-      || !Number.isSafeInteger(expectedBytes) || expectedBytes < 0 || expectedBytes > MAX_RESULT_ARTIFACT_BYTES
-      || typeof expectedVersion !== 'string' || !/^sha256:[0-9a-f]{64}$/u.test(expectedVersion)) {
-      throw Object.assign(new Error('BRIDGE_ARTIFACT_INTEGRITY_FAILED'), { taskSessionId, state: 'outcome_unknown' });
+    validateReference(ref, taskSessionId);
+    const rawBytes = await this.#readResultArtifactBytes(fixed, taskSessionId, ref, signal, fence);
+    if (rawBytes !== null) {
+      const full = parseResultArtifact(rawBytes, ref, taskSessionId, requestId);
+      return { ...fixed, taskSessionId, ...full, resultArtifact: ref };
     }
-    const rawBytes = await this.#readResultArtifactBytes(fixed, taskSessionId, path, expectedBytes, expectedVersion, signal, fence);
-    if (rawBytes === null) {
-      // 文件不可用本身不证明撤权或成功。只回读同一请求一次，不再读取任何文件引用。
-      if (summary.state === 'completed' && summary.execution?.status === 'succeeded') {
-        signal.throwIfAborted();
-        const refreshed = await this.#readResult(fixed, taskSessionId, request_id, signal, fence, { resolveArtifact: false });
-        signal.throwIfAborted();
-        const checked = receiptWithoutOldContent.safeParse(refreshed);
-        if (checked.success && checked.data.request_id === request_id && checked.data.taskSessionId === taskSessionId) {
-          return { ...fixed, ...checked.data };
-        }
-      }
-      throw Object.assign(new Error('BRIDGE_ARTIFACT_INTEGRITY_FAILED'), { taskSessionId, state: 'outcome_unknown' });
+    // 文件不可用本身不证明撤权或成功，只回读同一请求一次，不再读取任何文件引用。
+    if (summary.state !== 'completed' || summary.execution?.status !== 'succeeded') throw artifactError(taskSessionId);
+    signal.throwIfAborted();
+    const refreshed = await this.#readResult(fixed, taskSessionId, requestId, signal, fence, { resolveArtifact: false });
+    signal.throwIfAborted();
+    const checked = receiptWithoutOldContent.safeParse(refreshed);
+    if (!checked.success || checked.data.request_id !== requestId || checked.data.taskSessionId !== taskSessionId) {
+      throw artifactError(taskSessionId);
     }
-    if (rawBytes.length !== expectedBytes) {
-      throw Object.assign(new Error('BRIDGE_ARTIFACT_INTEGRITY_FAILED'), { taskSessionId, state: 'outcome_unknown' });
-    }
-    const actualVersion = `sha256:${createHash('sha256').update(rawBytes).digest('hex')}`;
-    if (actualVersion !== expectedVersion) {
-      throw Object.assign(new Error('BRIDGE_ARTIFACT_INTEGRITY_FAILED'), { taskSessionId, state: 'outcome_unknown' });
-    }
-    let full;
-    try { full = JSON.parse(rawBytes.toString('utf8')); }
-    catch { throw Object.assign(new Error('BRIDGE_ARTIFACT_INTEGRITY_FAILED'), { taskSessionId, state: 'outcome_unknown' }); }
-    if (!full || typeof full !== 'object' || Array.isArray(full)
-      || full.request_id !== request_id
-      || (full.taskSessionId !== undefined && full.taskSessionId !== taskSessionId)) {
-      throw Object.assign(new Error('BRIDGE_RECEIPT_IDENTITY_MISMATCH'), { taskSessionId, state: 'outcome_unknown' });
-    }
-    return { ...fixed, taskSessionId, ...full, resultArtifact: ref };
+    return { ...fixed, ...checked.data };
   }
   async #readResult(fixed, taskSessionId, requestId, signal, fence, { allowStatusLookup = true, resolveArtifact = true } = {}) {
     const notDispatched = this.#notDispatched(fixed, taskSessionId, requestId);

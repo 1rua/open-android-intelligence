@@ -3,10 +3,8 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { BRIDGE_PREFIX, parseLoopbackHttpOrigin } from './bridge.mjs';
+import { fixed, id, inputs, requestId } from './bridge-protocol.mjs';
 
-const id = z.string().min(1).max(256);
-const requestId = z.string().regex(/^[A-Za-z0-9_-]{16,128}$/u);
-const fixed = { hostId: id, backend: z.literal('harness'), workspaceId: z.literal('phone-capabilities') };
 const task = { ...fixed, taskSessionId: id };
 const server = new McpServer({ name: 'oai-android-mcp-server', version: '1.0.0' });
 const parsedBase = parseLoopbackHttpOrigin(process.env.OAI_ANDROID_BRIDGE_URL);
@@ -20,12 +18,17 @@ async function bridge(operation, args) {
     response = await fetch(new URL(`${BRIDGE_PREFIX}/${operation}`, base), { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(60000),
       headers: { 'content-type': 'application/json', authorization: `Bearer ${bearer}` }, body: JSON.stringify(args) });
   } catch { throw new Error('BRIDGE_UNAVAILABLE'); }
+  return readResponse(response);
+}
+
+async function readResponse(response) {
   let result;
   try { result = await response.json(); } catch { throw new Error(response.ok ? 'BRIDGE_INVALID_RESPONSE' : `BRIDGE_HTTP_${response.status}`); }
   if (!result?.ok) {
-    const code = typeof result?.error?.code === 'string' ? result.error.code : `BRIDGE_HTTP_${response.status}`;
+    const { code: errorCode, taskSessionId } = result?.error ?? {};
+    const code = typeof errorCode === 'string' ? errorCode : `BRIDGE_HTTP_${response.status}`;
     const error = new Error(code);
-    if (typeof result?.error?.taskSessionId === 'string') error.taskSessionId = result.error.taskSessionId;
+    if (typeof taskSessionId === 'string') error.taskSessionId = taskSessionId;
     error.httpStatus = response.status;
     throw error;
   }
@@ -50,13 +53,13 @@ function register(name, title, description, schema, operation, map = value => va
     }
   });
 }
-register('android_bridge_status', '手机桥状态', '读取当前 DSH 本机手机桥是否可用；只返回非敏感连接状态。', z.object({}), 'status');
-register('android_list_devices', '列出手机', '列出当前账号已授权且公开 phone-capabilities 工作区的手机。', z.object({}), 'list_devices');
-register('android_list_capabilities', '手机能力状态', '读取指定手机可用性；执行时仍由手机已验证能力和本机授权裁决。', z.object(fixed), 'capabilities');
+register('android_bridge_status', '手机桥状态', '读取当前 DSH 本机手机桥是否可用；只返回非敏感连接状态。', inputs.status, 'status');
+register('android_list_devices', '列出手机', '列出当前账号已授权且公开 phone-capabilities 工作区的手机。', inputs.list_devices, 'list_devices');
+register('android_list_capabilities', '手机能力状态', '读取指定手机可用性；执行时仍由手机已验证能力和本机授权裁决。', inputs.capabilities, 'capabilities');
 register('android_request_status', '查询请求回执', '从当前 control-bus 查询指定原任务的最小持久回执；不会恢复旧任务。', z.object({ ...task, request_id: requestId, targetRequestId: requestId }), 'request_status');
-register('android_request_result', '读取当前任务结果', '读取当前进程仍存在的原任务结构化结果；正文失效时不会恢复或重放请求。', z.object({ ...task, targetRequestId: requestId }), 'request_result');
+register('android_request_result', '读取当前任务结果', '读取当前进程仍存在的原任务结构化结果；正文失效时不会恢复或重放请求。', inputs.request_result, 'request_result');
 register('android_cancel_request', '取消指定请求', '仅取消原 taskSessionId 内的 targetRequestId；不会取消同任务其他请求。', z.object({ ...task, request_id: requestId, targetRequestId: requestId }), 'cancel', undefined, false);
-register('android_read_artifact', '读取任务产物', '经原生受限文件面下载同一任务的 artifactId。', z.object({ ...task, artifactId: z.string().regex(/^[A-Za-z0-9_-]+$/u) }), 'read_artifact');
+register('android_read_artifact', '读取任务产物', '经原生受限文件面下载同一任务的 artifactId。', inputs.read_artifact, 'read_artifact');
 const snapshot = z.string().min(1);
 function control(name, title, op, args, optionalTask = false, readOnly = false) {
   register(name, title, `${title}。后续调用必须保留明确的 taskSessionId 与 snapshotId，本机确认不会由远端自动回答。`,

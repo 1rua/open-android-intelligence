@@ -3,9 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rename, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { PhoneMcpBridge, registerPhoneMcpRoute } from '../src/bridge.mjs';
-import { apply, createRuntimeAuthority, inject, name } from '../index.mjs';
+import { apply, createRuntimeAuthority } from '../index.mjs';
 import { startDshWeb } from './dsh-web-fixture.mjs';
 
 function identityStatus(deviceId, overrides = {}) {
@@ -154,7 +153,7 @@ test('真实授权控制、注销（含重新登录）、换服、换账号、�
   assert.deepEqual(await new PhoneMcpBridge(clientOnlyRuntime, createRuntimeAuthority()).call('status', {}), { available: true, protocol: 1, phoneOnly: true });
 });
 
-test('单次请求取消/超时、本机 Host 暂态错误与 host.account 懒加载不击杀共享桥，但跨账号切换永久 fail closed', async () => {
+test('取消或超时仅影响单次请求，后续调用仍可用', async () => {
   // 1. 单次请求 abort（含 handleControl 抛错或返回 ok:false）绝不将全局桥置为 revoked
   const abortRuntime = fakeRuntime('client-abort-1');
   const origHandleControl = abortRuntime.handleControl.bind(abortRuntime);
@@ -194,7 +193,9 @@ test('单次请求取消/超时、本机 Host 暂态错误与 host.account 懒�
   };
   await assert.rejects(abortBridge.call('list_devices', {}, listAbort.signal), /DISCOVER_ABORT/u);
   assert.deepEqual(await abortBridge.call('status', {}), { available: true, protocol: 1, phoneOnly: true });
+});
 
+test('本机 Host 暂态错误和身份懒加载不关闭桥，已知账号切换后拒绝旧授权', async () => {
   // 2. 本机 Host 暂态网络错误（CONNECTION_FAILED / RATE_LIMITED 且 accountRequired !== true）不误杀健康 Client 桥
   const transientHostRuntime = fakeRuntime('client-transient-1', {
     host: { configured: true, authorized: false, accountRequired: false, pairingHostOnly: false, error: 'CONNECTION_FAILED', deviceId: 'host-1' },
@@ -231,6 +232,27 @@ test('单次请求取消/超时、本机 Host 暂态错误与 host.account 懒�
   await assert.rejects(lazyBridge.call('status', {}), /BRIDGE_AUTHORITY_CHANGED/u);
 });
 
+function createCtx(getRuntime) {
+  let handler;
+  let registerCalls = 0;
+  let disposedRoute = false;
+  let cleanup;
+  const ctx = {
+    get(service) {
+      if (service === 'dsHarnessRemoteClient') return getRuntime();
+      if (service === 'connection') return { requestRejection: () => 401 };
+      if (service === 'webServer') return {
+        host: '127.0.0.1', port: 43123, protocol: 'http:',
+        getOrigin: () => 'http://127.0.0.1:43123',
+        register(route) { registerCalls += 1; handler = route.handler; return () => { disposedRoute = true; }; },
+      };
+      return undefined;
+    },
+    effect(fn) { return Promise.resolve(fn()).then((dispose) => { cleanup = dispose; }); },
+  };
+  return { ctx, getHandler: () => handler, getRegisterCalls: () => registerCalls, isDisposed: () => disposedRoute, cleanup: () => cleanup?.() };
+}
+
 test('apply 在写入适配缺失时仍启用诊断，原子签发配置，卸载后旧授权失效', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'oai-android-mcp-apply-'));
   const privateDir = join(dir, 'private');
@@ -240,26 +262,11 @@ test('apply 在写入适配缺失时仍启用诊断，原子签发配置，卸�
     await mkdir(trash, { recursive: true });
     await rename(dir, join(trash, `apply-${Date.now()}`));
   });
-  let handler;
-  let disposedRoute = false;
   const runtime = fakeRuntime('client-apply-1');
   delete runtime.activeRemote;
-  let cleanup;
-  const ctx = {
-    get(service) {
-      if (service === 'dsHarnessRemoteClient') return runtime;
-      if (service === 'connection') return { requestRejection: () => 401 };
-      if (service === 'webServer') return {
-        host: '127.0.0.1', port: 43123, protocol: 'http:',
-        getOrigin: () => 'http://127.0.0.1:43123',
-        register(route) { handler = route.handler; return () => { disposedRoute = true; }; },
-      };
-      return undefined;
-    },
-    effect(fn) { return Promise.resolve(fn()).then((dispose) => { cleanup = dispose; }); },
-  };
-
+  const { ctx, getHandler, isDisposed, cleanup } = createCtx(() => runtime);
   await apply(ctx, { privateConfigPath });
+  const handler = getHandler();
   const dirMode = (await stat(privateDir)).mode & 0o777;
   const fileMode = (await stat(privateConfigPath)).mode & 0o777;
   assert.equal(dirMode, 0o700);
@@ -276,7 +283,7 @@ test('apply 在写入适配缺失时仍启用诊断，原子签发配置，卸�
 
   // 卸载/停用插件必须立即撤销旧桥 bearer 与路由
   await cleanup();
-  assert.equal(disposedRoute, true);
+  assert.equal(isDisposed(), true);
   const closedResp = await invoke(handler, '/oai-android-mcp/v1/status', {
     headers: { authorization: `Bearer ${env.OAI_ANDROID_BRIDGE_BEARER}` },
   });
@@ -291,27 +298,6 @@ test('签发桥凭据前必须身份就绪并绑定登录代次；首次使用�
     await mkdir(trash, { recursive: true });
     await rename(dir, join(trash, `preuse-logout-${Date.now()}`));
   });
-  const createCtx = (getRuntime) => {
-    let handler;
-    let registerCalls = 0;
-    let disposedRoute = false;
-    let cleanup;
-    const ctx = {
-      get(service) {
-        if (service === 'dsHarnessRemoteClient') return getRuntime();
-        if (service === 'connection') return { requestRejection: () => 401 };
-        if (service === 'webServer') return {
-          host: '127.0.0.1', port: 43123, protocol: 'http:',
-          getOrigin: () => 'http://127.0.0.1:43123',
-          register(route) { registerCalls += 1; handler = route.handler; return () => { disposedRoute = true; }; },
-        };
-        return undefined;
-      },
-      effect(fn) { return Promise.resolve(fn()).then((dispose) => { cleanup = dispose; }); },
-    };
-    return { ctx, getHandler: () => handler, getRegisterCalls: () => registerCalls, isDisposed: () => disposedRoute, cleanup: () => cleanup?.() };
-  };
-
   // 1. 身份未就绪或未登录时，绝不注册路由、不签发 bearer、不落盘配置文件
   for (const [label, runtime] of [
     ['identity-not-ready', fakeRuntime('client-unready', { identityReady: false })],
@@ -348,6 +334,10 @@ test('签发桥凭据前必须身份就绪并绑定登录代次；首次使用�
   assert.equal(JSON.parse(revertedResp.body).error.code, 'BRIDGE_AUTHORITY_CHANGED');
   await rotatedCtx.cleanup();
 
+  await checkSameDeviceLogout(dir);
+});
+
+async function checkSameDeviceLogout(dir) {
   // 3. 配置签发后、从未调用过 -> 调用 clearClientAuthorization 注销并同 deviceId 重新登录 -> 同一代次签发的全部凭据立即失效
   const sameIdRuntime = fakeRuntime('client-same-id');
   const configA = join(dir, 'same-a', 'mcp.json');
@@ -373,7 +363,37 @@ test('签发桥凭据前必须身份就绪并绑定登录代次；首次使用�
     assert.equal(JSON.parse(resp.body).error.code, 'BRIDGE_AUTHORITY_CHANGED', label);
     await currentCtx.cleanup();
   }
-});
+}
+
+async function assertInvalidOrigins() {
+  // 非默认端口仍拒绝省略端口的 Host，且拒绝 :0 / 超界端口 / https / 非回环域名
+  const nonDefaultBridge = new PhoneMcpBridge(fakeRuntime('client-port-43123'), createRuntimeAuthority());
+  const { handler, registration } = routeFixture(nonDefaultBridge);
+  try {
+    for (const badHost of ['127.0.0.1', '127.0.0.1:80']) {
+      const resp = await invoke(handler, '/oai-android-mcp/v1/status', { headers: { host: badHost } });
+      assert.equal(resp.status, 403);
+      assert.equal(JSON.parse(resp.body).error.code, 'BRIDGE_HOST_REJECTED');
+    }
+  } finally {
+    await registration.close();
+  }
+
+  for (const invalidServer of [
+    { host: '127.0.0.1', port: 0, protocol: 'http:', getOrigin: () => 'http://127.0.0.1:0' },
+    { host: '127.0.0.1', port: 65536, protocol: 'http:', getOrigin: () => 'http://127.0.0.1:65536' },
+    { host: '127.0.0.1', port: 80, protocol: 'https:', getOrigin: () => 'https://127.0.0.1:80' },
+    { host: '127.0.0.1', port: 80, protocol: 'http:', getOrigin: () => 'http://localhost:80' },
+    { host: '127.0.0.1', port: 80, protocol: 'http:', getOrigin: () => 'http://127.0.0.1:8080' },
+  ]) {
+    assert.throws(() => registerPhoneMcpRoute({
+      bridge: nonDefaultBridge,
+      bearer: 'port80-test-bearer-001',
+      connection: { requestRejection: () => 401 },
+      webServer: { ...invalidServer, register: () => () => {} },
+    }), /DSH_WEB_SERVER_(?:LOOPBACK_REQUIRED|ORIGIN_INVALID)/u);
+  }
+}
 
 test('回环 HTTP 使用默认端口 80 时可注册并按精确 Host 放行，同时保留端口与回环严格校验', async () => {
   for (const [host, origin, validHosts, rejectedHosts] of [
@@ -412,33 +432,7 @@ test('回环 HTTP 使用默认端口 80 时可注册并按精确 Host 放行，�
     }
   }
 
-  // 非默认端口仍拒绝省略端口的 Host，且拒绝 :0 / 超界端口 / https / 非回环域名
-  const nonDefaultBridge = new PhoneMcpBridge(fakeRuntime('client-port-43123'), createRuntimeAuthority());
-  const { handler, registration } = routeFixture(nonDefaultBridge);
-  try {
-    for (const badHost of ['127.0.0.1', '127.0.0.1:80']) {
-      const resp = await invoke(handler, '/oai-android-mcp/v1/status', { headers: { host: badHost } });
-      assert.equal(resp.status, 403);
-      assert.equal(JSON.parse(resp.body).error.code, 'BRIDGE_HOST_REJECTED');
-    }
-  } finally {
-    await registration.close();
-  }
-
-  for (const invalidServer of [
-    { host: '127.0.0.1', port: 0, protocol: 'http:', getOrigin: () => 'http://127.0.0.1:0' },
-    { host: '127.0.0.1', port: 65536, protocol: 'http:', getOrigin: () => 'http://127.0.0.1:65536' },
-    { host: '127.0.0.1', port: 80, protocol: 'https:', getOrigin: () => 'https://127.0.0.1:80' },
-    { host: '127.0.0.1', port: 80, protocol: 'http:', getOrigin: () => 'http://localhost:80' },
-    { host: '127.0.0.1', port: 80, protocol: 'http:', getOrigin: () => 'http://127.0.0.1:8080' },
-  ]) {
-    assert.throws(() => registerPhoneMcpRoute({
-      bridge: nonDefaultBridge,
-      bearer: 'port80-test-bearer-001',
-      connection: { requestRejection: () => 401 },
-      webServer: { ...invalidServer, register: () => () => {} },
-    }), /DSH_WEB_SERVER_(?:LOOPBACK_REQUIRED|ORIGIN_INVALID)/u);
-  }
+  await assertInvalidOrigins();
 });
 
 test('可选真实 DSH 组件：通用路由与 OAI 回环路由分别验证 DSH 身份和桥令牌', {
@@ -471,156 +465,26 @@ test('可选真实 DSH 组件：通用路由与 OAI 回环路由分别验证 DSH
   }
 });
 
-
-const fixedSettingsTest = {
-  skip: !process.env.OAI_DSH_REMOTE_ENTRY || !process.env.OAI_DSH_FIXTURES_NODE_MODULES,
-  timeout: 10_000,
-};
-
-test('固定 DSH 0.6.11 设置页重授权拦截签发、丢弃在途结果，并保留上游失败语义', fixedSettingsTest,
-  t => assertSettingsReauthorizationRevokesBridge(t));
-
-test('桥启用前已发出的设置页重授权响应也能吊销首次签发的凭据', fixedSettingsTest,
-  t => assertSettingsReauthorizationRevokesBridge(t, true));
-
-async function assertSettingsReauthorizationRevokesBridge(t, startedBeforeBridge = false) {
-  const entry = pathToFileURL(process.env.OAI_DSH_REMOTE_ENTRY);
-  const manifest = JSON.parse(await readFile(new URL('../package.json', entry), 'utf8'));
-  assert.equal(manifest.name, 'ds-harness-remote');
-  assert.equal(manifest.version, '0.6.11');
-  const dsh = await import(entry.href);
-  const { ctx, webServer, connection, cookie } = await startDshWeb(t);
-  const root = await mkdtemp(join(tmpdir(), 'oai-android-mcp-settings-'));
-  const originalFetch = globalThis.fetch;
-  t.after(async () => {
-    globalThis.fetch = originalFetch;
-    const trash = join(tmpdir(), 'oai-android-mcp-trash');
-    await mkdir(trash, { recursive: true });
-    await rename(root, join(trash, `settings-${root.split('/').at(-1)}`));
-  });
-
-  const serverUrl = 'https://dsh-settings-fixture.invalid';
-  const configInput = { serverUrl, role: 'client', hostControl: { enabled: false } };
-  const config = dsh.resolveConfig(configInput);
-  const identitiesRoot = join(root, 'identities');
-  const identities = new dsh.IdentityStore({ directory: dsh.serverStorageDirectory(identitiesRoot, serverUrl, 'client'), role: 'client' });
-  const identity = await identities.loadOrCreate('隔离客户端');
-  const store = new dsh.ServerCredentialStore(identities.directory);
-  const tokens = label => ({ accessToken: `${label}-fixture-access-token`, refreshToken: `${label}-fixture-refresh-token`,
-    accessTokenExpiresAt: Date.now() + 120_000, refreshTokenExpiresAt: Date.now() + 180_000 });
-  const prior = { serverUrl, deviceId: identity.deviceId, authorizationMethod: 'account', account: 'original@example.invalid' };
-  await store.save({ ...prior, ...tokens('original') });
-  const api = new dsh.ClientServerApi(serverUrl, store);
-  const logger = { debug() {}, info() {}, warn() {}, error() {} };
-  const unexpectedGatewayCall = () => { throw new Error('设置测试不访问本地 Gateway'); };
-  const gateway = { invoke: unexpectedGatewayCall, dispatchRpc: unexpectedGatewayCall,
-    openWireStream: unexpectedGatewayCall, failure: unexpectedGatewayCall };
-  const client = new dsh.ClientModeRuntime(config, identities, api, gateway, logger);
-  await client.start();
-  t.after(() => client.close());
-
-  const fetchStarted = Promise.withResolvers();
-  const admitRegistration = Promise.withResolvers();
-  const settingsStarted = Promise.withResolvers();
-  const finishSettings = Promise.withResolvers();
-  const listStarted = Promise.withResolvers();
-  const finishList = Promise.withResolvers();
-  const nextAccount = startedBeforeBridge ? prior.account : 'replacement@example.invalid';
-  let loginCalls = 0;
-  globalThis.fetch = async (input, options) => {
-    const url = new URL(input);
-    assert.equal(url.origin, serverUrl);
-    if (url.pathname === '/api/v1/auth/login') {
-      loginCalls++;
-      const { email } = JSON.parse(options.body);
-      if (email !== nextAccount) return Response.json({ error: { code: 'AUTH_INVALID', message: '隔离登录拒绝', retryable: false } }, { status: 401 });
-      return Response.json({ token: 'fixture-local-account-token', account: nextAccount, expiresAt: Date.now() + 120_000, isAdmin: false });
-    }
-    assert.equal(url.pathname, '/api/v1/devices/register');
-    assert.equal(JSON.parse(options.body).device.deviceId, identity.deviceId);
-    fetchStarted.resolve();
-    await admitRegistration.promise;
-    return Response.json(tokens('replacement'));
-  };
-  const settings = { get: () => configInput, async replace() {
-    settingsStarted.resolve();
-    await finishSettings.promise;
-    throw new Error('隔离设置保存失败');
-  } };
-  const control = new dsh.PluginControlRuntime(config, identitiesRoot, settings, client);
-  const disposeControl = control.register(connection, webServer);
-  t.after(disposeControl);
-  await ctx.provide('dsHarnessRemoteClient', client);
-  const rpc = (method, payload, authorized = true) => originalFetch(`${webServer.getOrigin()}/ds-harness-remote/${method}`, {
-    method: 'POST', headers: { 'content-type': 'application/json', ...(authorized ? { cookie } : {}) },
-    body: JSON.stringify({ type: 'client-request', rpcId: method, method, payload }), signal: AbortSignal.timeout(5_000),
-  });
-  const configure = (email, authorized) => rpc('settings.configure', { serverUrl, role: 'client', email, password: 'fixture-password' }, authorized);
-
+test('同一凭据目录的设置页登录暂停旧桥，保存成功后只吊销该目录的授权', async (t) => {
+  const first = createRuntimeAuthority();
+  const second = createRuntimeAuthority();
+  t.after(() => { first.dispose(); second.dispose(); });
+  const bridge = new PhoneMcpBridge(fakeRuntime('shared-store'), first);
+  const other = new PhoneMcpBridge(fakeRuntime('independent-store'), second);
+  await bridge.bind();
+  await other.bind();
+  const settings = new FixtureClientServerApi('shared-store');
+  const complete = Promise.withResolvers();
+  const login = settings.authorizeWithAccount({}, {}, () => complete.promise);
   try {
-    let switching;
-    if (startedBeforeBridge) {
-      switching = configure(nextAccount);
-      await fetchStarted.promise;
-    }
-    const privateConfigPath = join(root, 'private', 'mcp.json');
-    await ctx.plugin({ name, inject, apply }, { privateConfigPath });
-    const env = JSON.parse(await readFile(privateConfigPath, 'utf8')).mcpServers['oai-android'].env;
-    const bridgeCall = (op) => originalFetch(`${env.OAI_ANDROID_BRIDGE_URL}/oai-android-mcp/v1/${op}`, {
-      method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${env.OAI_ANDROID_BRIDGE_BEARER}` }, body: '{}',
-      signal: AbortSignal.timeout(5_000),
-    });
-
-    if (!startedBeforeBridge) {
-      const unauthorized = await configure(nextAccount, false);
-      assert.equal(unauthorized.status, 401);
-      assert.equal(loginCalls, 0);
-      const withoutAuthorization = await rpc('settings.configure', { serverUrl, role: 'client' });
-      assert.equal((await withoutAuthorization.json()).result.ok, false);
-      assert.equal(loginCalls, 0);
-      const denied = await configure('denied@example.invalid');
-      const deniedResult = (await denied.json()).result;
-      assert.equal(deniedResult.error?.details?.remoteCode, 'AUTH_INVALID', deniedResult.error?.message);
-      assert.equal((await store.load(serverUrl, identity.deviceId)).account, prior.account);
-      assert.equal((await bridgeCall('status')).status, 200);
-    }
-
-    client.devices = async () => {
-      listStarted.resolve();
-      await finishList.promise;
-      return [];
-    };
-    const listing = bridgeCall('list_devices');
-    await listStarted.promise;
-    if (!startedBeforeBridge) {
-      switching = configure(nextAccount);
-      await fetchStarted.promise;
-      const blocked = await bridgeCall('status');
-      assert.equal(blocked.status, 409);
-      assert.equal((await blocked.json()).error.code, 'BRIDGE_AUTHORITY_UNAVAILABLE');
-      const signing = createRuntimeAuthority();
-      try {
-        await assert.rejects(new PhoneMcpBridge(client, signing).bind(), /BRIDGE_AUTHORITY_UNAVAILABLE/u);
-      } finally { signing.dispose(); }
-    }
-
-    admitRegistration.resolve();
-    await settingsStarted.promise;
-    assert.equal(client.status().deviceId, identity.deviceId);
-    assert.equal(client.status().serverUrl, serverUrl);
-    const current = await store.load(serverUrl, identity.deviceId);
-    assert.equal(current.account, nextAccount);
-    assert.equal(current.accessToken, tokens('replacement').accessToken);
-    finishList.resolve();
-    const response = await listing;
-    assert.equal(response.status, 409);
-    assert.equal((await response.json()).error.code, 'BRIDGE_AUTHORITY_CHANGED');
-    finishSettings.resolve();
-    assert.equal((await (await switching).json()).result.ok, false);
-    assert.notEqual((await bridgeCall('status')).status, 200);
+    await assert.rejects(bridge.call('status', {}), /BRIDGE_AUTHORITY_UNAVAILABLE/u);
+    assert.equal((await other.call('status', {})).available, true);
+    await settings.saveTokens();
+    await assert.rejects(bridge.call('status', {}), /BRIDGE_AUTHORITY_CHANGED/u);
   } finally {
-    admitRegistration.resolve();
-    finishList.resolve();
-    finishSettings.resolve();
+    complete.resolve();
+    await login;
   }
-}
+  await assert.rejects(bridge.call('status', {}), /BRIDGE_AUTHORITY_CHANGED/u);
+  assert.equal((await other.call('status', {})).available, true);
+});

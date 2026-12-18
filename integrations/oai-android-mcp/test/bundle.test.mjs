@@ -89,6 +89,27 @@ test('npm 打包结果包含入口、Stdio 与 patch', { skip: !process.env.npm_
   assert.ok([...paths].every((path) => !path.startsWith('test/')), 'tests must not be published');
 });
 
+async function createProfile(t) {
+  const profile = await mkdtemp(join(process.env.TMPDIR ?? '/tmp', 'oai-android-mcp-profile-'));
+  const packageScope = join(profile, 'node_modules', '@open-android-intelligence');
+  await mkdir(packageScope, { recursive: true });
+  await symlink(packageDir, join(packageScope, 'oai-android-mcp-server'), 'dir');
+  await writeFile(join(profile, 'package.json'), JSON.stringify({
+    name: 'oai-android-mcp-bundle-test',
+    private: true,
+    dependencies: { [serverName]: `file:${packageDir}` },
+    dsh: { profile: { bundles: [serverName] } },
+  }, null, 2));
+  await writeFile(join(profile, 'cordis.patch.yml'), '[]\n');
+  await writeFile(join(profile, 'cordis.yml'), '[]\n');
+  t.after(async () => {
+    const trash = join(process.env.TMPDIR ?? '/tmp', 'oai-android-mcp-trash');
+    await mkdir(trash, { recursive: true });
+    await rename(profile, join(trash, `profile-${Date.now()}`));
+  });
+  return profile;
+}
+
 test('固定内核 PluginManager 接受本地目录为 Bundle 并解析停用行', { skip: !process.env.OAI_DSH_FIXTURES_NODE_MODULES }, async (t) => {
   const fixtures = process.env.OAI_DSH_FIXTURES_NODE_MODULES;
   const fixtureUrl = (path) => pathToFileURL(join(fixtures, path)).href;
@@ -111,24 +132,7 @@ test('固定内核 PluginManager 接受本地目录为 Bundle 并解析停用行
   assert.equal(inspection.bundle, true);
   assert.equal(inspection.name, serverName);
 
-  const profile = await mkdtemp(join(process.env.TMPDIR ?? '/tmp', 'oai-android-mcp-profile-'));
-  const packageScope = join(profile, 'node_modules', '@open-android-intelligence');
-  await mkdir(packageScope, { recursive: true });
-  await symlink(packageDir, join(packageScope, 'oai-android-mcp-server'), 'dir');
-  await writeFile(join(profile, 'package.json'), JSON.stringify({
-    name: 'oai-android-mcp-bundle-test',
-    private: true,
-    dependencies: { [serverName]: `file:${packageDir}` },
-    dsh: { profile: { bundles: [serverName] } },
-  }, null, 2));
-  await writeFile(join(profile, 'cordis.patch.yml'), '[]\n');
-  await writeFile(join(profile, 'cordis.yml'), '[]\n');
-  t.after(async () => {
-    const trash = join(process.env.TMPDIR ?? '/tmp', 'oai-android-mcp-trash');
-    await mkdir(trash, { recursive: true });
-    await rename(profile, join(trash, `profile-${Date.now()}`));
-  });
-
+  const profile = await createProfile(t);
   const loaded = appBoot.loadProfileDirectory('dsh', profile, installAnchor);
   assert.equal(loaded.layers.length, 1);
   assert.deepEqual(loaded.layers[0].patchPaths, [join(profile, 'node_modules', serverName, 'cordis.patch.yml')]);
