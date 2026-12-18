@@ -3,6 +3,7 @@
 Unit tests for the E2E Multi-Agent Orchestrator (e2e/android-cli/run-e2e-orchestrator.py)
 """
 
+import importlib.util
 import json
 import os
 import sys
@@ -16,12 +17,12 @@ ORCHESTRATOR_PATH = ROOT_DIR / "e2e" / "android-cli"
 if str(ORCHESTRATOR_PATH) not in sys.path:
     sys.path.insert(0, str(ORCHESTRATOR_PATH))
 
-import importlib.util
 spec = importlib.util.spec_from_file_location("run_e2e_orchestrator", ORCHESTRATOR_PATH / "run-e2e-orchestrator.py")
 orchestrator_module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = orchestrator_module
 spec.loader.exec_module(orchestrator_module)
 
+from gateway_fixture import install_gateway_fixture
 from run_e2e_orchestrator import (
     AgentRole,
     AndroidCliBridge,
@@ -39,21 +40,19 @@ from run_e2e_orchestrator import (
 
 class TestE2EOrchestrator(unittest.TestCase):
     def setUp(self):
-        # The account CLI now lives in the standalone plugin repository; the
-        # orchestrator refuses to run without this, which is the point.
-        os.environ.setdefault(
-            "HERMES_PLUGIN_ROOT", str(ROOT_DIR / ".hermes-gateway-plugin"),
-        )
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.temp_storage = Path(self.temp_dir.name) / "storage"
+        # 专用隔离目录保留所有 Git 现场，避免影响用户工作树或真实插件的账号存储。
+        trash = ROOT_DIR / ".worktrees/trash"
+        trash.mkdir(parents=True, exist_ok=True)
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="cli-orchestrator-", dir=trash))
+        self.temp_storage = self.temp_dir / "storage"
+        self.enterContext(patch("run_e2e_orchestrator.PROJECT_ROOT", self.temp_dir))
         self.orchestrator = E2EOrchestrator(
             batch_id="TEST_BATCH_001",
             dry_run=True,
             storage_root=self.temp_storage,
         )
-
-    def tearDown(self):
-        self.temp_dir.cleanup()
+        if not os.environ.get("HERMES_PLUGIN_ROOT"):
+            install_gateway_fixture(self, self.orchestrator, self.temp_storage)
 
     def test_orchestrator_initialization(self):
         self.assertEqual(self.orchestrator.batch_id, "TEST_BATCH_001")
@@ -137,7 +136,7 @@ class TestE2EOrchestrator(unittest.TestCase):
         self.assertIn("sseTimeToFirstTokenMs", res.metrics)
 
     def test_diagnostic_ticket_and_reporting(self):
-        # Run all stages
+        # 覆盖各阶段的演练结果和报告归档。
         self.orchestrator.run_stage_1()
         self.orchestrator.run_stage_2()
         self.orchestrator.run_stage_3()
@@ -154,6 +153,7 @@ class TestE2EOrchestrator(unittest.TestCase):
             data = json.load(f)
 
         self.assertEqual(data["batchId"], "TEST_BATCH_001")
+        self.assertTrue(data["dryRun"])
         self.assertEqual(data["passed"], 4)
         self.assertEqual(data["failed"], 0)
         self.assertEqual(data["passRatePercent"], 100.0)
@@ -206,55 +206,47 @@ class TestE2EOrchestrator(unittest.TestCase):
         self.assertEqual(module_to_priority("apps/android/gateway-client"), WorktreePriority.CLIENT.value)
         self.assertEqual(module_to_priority("apps/android/journeys"), WorktreePriority.TESTS.value)
 
-    def test_multi_agent_worktree_repair_and_topological_merge(self):
-        tickets = [
-            DiagnosticTicket(
-                ticket_id="TICKET-T1",
-                stage=E2EStage.STAGE_4_BIDIRECTIONAL_MSG,
-                severity="P2",
-                error_summary="Test layer issue",
-                root_cause_module="apps/android/journeys",
-                evidence_paths=[],
-                suggested_fix="Fix test manifest",
-                assigned_agent="Agent-Fix",
-            ),
-            DiagnosticTicket(
-                ticket_id="TICKET-C1",
-                stage=E2EStage.STAGE_1_PLUGIN_INSTALL,
-                severity="P0",
-                error_summary="Contract schema issue",
-                root_cause_module="gateway-contract/schemas",
-                evidence_paths=[],
-                suggested_fix="Fix contract schema",
-                assigned_agent="Agent-Fix",
-            ),
-            DiagnosticTicket(
-                ticket_id="TICKET-G1",
-                stage=E2EStage.STAGE_2_ACCOUNT_PROVISION,
-                severity="P1",
-                error_summary="Gateway adapter issue",
-                root_cause_module="hermes-gateway-plugin",
-                evidence_paths=[],
-                suggested_fix="Fix adapter storage",
-                assigned_agent="Agent-Fix",
-            ),
-            DiagnosticTicket(
-                ticket_id="TICKET-A1",
-                stage=E2EStage.STAGE_3_PAIRING_HANDSHAKE,
-                severity="P0",
-                error_summary="Client UI state issue",
-                root_cause_module="apps/android/app",
-                evidence_paths=[],
-                suggested_fix="Fix login state",
-                assigned_agent="Agent-Fix",
-            ),
+    def repair_tickets(self):
+        cases = [
+            ("T1", E2EStage.STAGE_4_BIDIRECTIONAL_MSG, "P2", "测试清单", "apps/android/journeys", "核对场景"),
+            ("C1", E2EStage.STAGE_1_PLUGIN_INSTALL, "P0", "契约字段", "gateway-contract/schemas", "核对约束"),
+            ("G1", E2EStage.STAGE_2_ACCOUNT_PROVISION, "P1", "网关适配", "hermes-gateway-plugin", "核对存储"),
+            ("A1", E2EStage.STAGE_3_PAIRING_HANDSHAKE, "P0", "客户端状态", "apps/android/app", "核对登录"),
+        ]
+        return [
+            DiagnosticTicket(f"TICKET-{key}", stage, severity, summary, module, [], fix, AgentRole.FIX.value)
+            for key, stage, severity, summary, module, fix in cases
         ]
 
-        # Execute multi-worktree parallel repair pipeline
+    def test_missing_external_gateway_fails_without_fabricating_credentials(self):
+        with patch.dict(os.environ, {"HERMES_PLUGIN_ROOT": ""}):
+            self.assertEqual(self.orchestrator.run_stage_1().status, TestStatus.FAILED)
+            result = self.orchestrator.run_stage_2()
+            self.assertEqual(result.status, TestStatus.FAILED)
+            self.assertFalse(result.metrics.get("accountCreated"))
+            self.assertIsNotNone(result.ticket)
+        report = self.orchestrator.generate_final_report().read_text()
+        self.assertIn("FAILED", report)
+        self.assertNotIn("时延达标", report)
+
+    def test_invalid_conformance_counts_fail(self):
+        from cli_gateway import matched_vectors
+        for output in (
+            "openclaw-typescript: 66/66 pass",
+            "openclaw-typescript: 66/66 pass\nhermes-python: 65/66 pass",
+            "openclaw-typescript: 66/66 pass\nhermes-python: 65/65 pass",
+            "openclaw-typescript: 0/0 pass\nhermes-python: 0/0 pass",
+        ):
+            self.assertEqual(matched_vectors(output), 0)
+
+    def test_multi_agent_worktree_repair_and_topological_merge(self):
+        tickets = self.repair_tickets()
+
+        # 按依赖层次验证并行修复结果。
         results = self.orchestrator.run_multi_agent_worktree_repair_flow(tickets)
         self.assertEqual(len(results), 4)
 
-        # Confirm topological ordering during merge: CONTRACT (1) -> GATEWAY (2) -> CLIENT (3) -> TESTS (4)
+        # 先契约，再网关、客户端和测试。
         priorities = [t.priority for t in results]
         self.assertEqual(priorities, [1, 2, 3, 4])
         self.assertEqual(results[0].ticket_id, "TICKET-C1")
@@ -271,10 +263,11 @@ class TestE2EOrchestrator(unittest.TestCase):
         self.assertEqual(res.status, TestStatus.PASSED)
         self.assertEqual(res.details.get("account"), "custom_user")
         self.assertTrue(res.metrics.get("passwordDigestVerification"))
+        self.assertNotIn("CustomSecretPassword123!", str(res))
 
-    def test_worktree_manager_real_git_workflow(self):
+    def prepare_git_conflict(self):
         """测试真实 Git Worktree 分配、补丁提交、拓扑合并与冲突安全回滚（涵盖无 mock 的真实 Git 场景）"""
-        repo_dir = Path(self.temp_dir.name) / "git_test_repo"
+        repo_dir = self.temp_dir / "git_test_repo"
         repo_dir.mkdir(parents=True, exist_ok=True)
 
         runner = CommandRunner(cwd=repo_dir)
@@ -314,7 +307,15 @@ class TestE2EOrchestrator(unittest.TestCase):
         ticket_ok.resolution_status="RESOLVED"
         self.assertTrue(ok_committed)
 
-        # 2. 冲突分支：修改 README.md 第一行
+        ticket_conflict, wt_conflict_dir = self.create_conflict_branch(mgr)
+        readme.write_text("value = 3\n", encoding="utf-8")
+        runner.run("git add -A")
+        runner.run('git commit -m "提交: 主干并发修改产生冲突"')
+        return runner, mgr, ticket_ok, ticket_conflict, wt_conflict_dir
+
+    def create_conflict_branch(self, mgr):
+
+        # 冲突分支与主分支修改同一行源码。
         ticket_conflict = DiagnosticTicket(
             ticket_id="TICKET-REAL-2",
             stage=E2EStage.STAGE_2_ACCOUNT_PROVISION,
@@ -332,11 +333,10 @@ class TestE2EOrchestrator(unittest.TestCase):
         conflict_committed = mgr.commit_fix(wt_conflict_dir,"修复: 实际源文件冲突")
         ticket_conflict.resolution_status="RESOLVED"
         self.assertTrue(conflict_committed)
+        return ticket_conflict, wt_conflict_dir
 
-        # 在主干也修改 README.md 造成与分支的物理代码冲突
-        readme.write_text("value = 3\n", encoding="utf-8")
-        runner.run("git add -A")
-        runner.run('git commit -m "提交: 主干并发修改产生冲突"')
+    def test_worktree_manager_real_git_workflow(self):
+        runner, mgr, ticket_ok, ticket_conflict, wt_conflict_dir = self.prepare_git_conflict()
 
         # 3. 执行拓扑合并
         merged = mgr.merge_in_topological_order([ticket_ok, ticket_conflict])
@@ -360,13 +360,13 @@ class TestE2EOrchestrator(unittest.TestCase):
         self.assertTrue(wt_conflict_dir.exists())
 
     def test_actual_worker_process_and_failed_regression_gate(self):
-        repo=Path(self.temp_dir.name)/"worker-repo";repo.mkdir()
+        repo=self.temp_dir/"worker-repo";repo.mkdir()
         runner=CommandRunner(cwd=repo)
         for command in (["git","init","-b","main"],["git","config","user.name","Worker Test"],["git","config","user.email","test@example.com"]):
             self.assertEqual(0,runner.run(command)[0])
         (repo/"code.py").write_text("value = 0\n")
         (repo/".gitignore").write_text(".worktrees/\nartifacts/\n")
-        runner.run(["git","add","-A"]);runner.run(["git","commit","-m","initial"])
+        runner.run(["git","add","-A"]);runner.run(["git","commit","-m","测试: 初始化隔离仓库"])
         manager=MultiAgentWorktreeManager(runner,repo)
         manager.regression_command=[sys.executable,"-c","exec(open('code.py').read()); assert value == 1"]
         # An ordinary subprocess exercises the production worker protocol;
@@ -485,6 +485,7 @@ class TestE2EOrchestrator(unittest.TestCase):
         self.assertTrue(success)
         mock_runner.run.assert_called_once()
         cmd = mock_runner.run.call_args[0][0]
+        self.assertEqual(cmd[:4], ["adb", "shell", "input", "text"])
         # 验证关键字符转义
         self.assertIn("Hello%sWorld\\!%sIt\\'s%sme%s\\&%syou", cmd)
 

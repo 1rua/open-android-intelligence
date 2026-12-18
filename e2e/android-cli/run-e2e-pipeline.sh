@@ -11,10 +11,6 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 export LC_ALL="C.UTF-8"
 export LANG="C.UTF-8"
 
-# 优先使用项目内固定工具链
-export PATH="${HOME}/.local/bin:${REPO_ROOT}/.toolchains/android-sdk/platform-tools:${PATH}"
-export ANDROID_HOME="${REPO_ROOT}/.toolchains/android-sdk"
-export ANDROID_SDK_ROOT="${ANDROID_HOME}"
 # 优先使用项目内固定工具链，否则回退至系统已有环境变量
 if [ -d "${REPO_ROOT}/.toolchains/android-sdk" ]; then
     export ANDROID_HOME="${REPO_ROOT}/.toolchains/android-sdk"
@@ -32,7 +28,4 @@ echo "Root: ${REPO_ROOT}"
 echo "Time: $(date '+%Y-%m-%d %H:%M:%S')"
 echo "=============================================================================="
 
-chmod +x "${SCRIPT_DIR}/run-e2e-orchestrator.py"
-
-python3 "${SCRIPT_DIR}/run-e2e-orchestrator.py" "$@"
-
+exec python3 "${SCRIPT_DIR}/run-e2e-orchestrator.py" "$@"
