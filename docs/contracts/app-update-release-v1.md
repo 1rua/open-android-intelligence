@@ -11,6 +11,20 @@ App 自身的版本检测使用 GitHub Release；它与设备插件的作者签�
 
 正式版使用不可调试的 `FullRelease`，开发预览版使用 `FullDebug`。为了使设备端安装与更新无需卸载重装，两类发布工作流统一复用 GitHub Secrets 中的发行密钥环境变量（`OAI_RELEASE_*`）进行签名，使预览版与正式版产物拥有完全一致的证书身份。本地未配置发行密钥的环境则继续回退至仓库固定的公共调试签名。更新界面按实际签名证书哈希核对，签名一致时确认支持无缝直接升级。发布流程不卸载现有 App、不修改现有账号和设备数据。
 
+## ARM64 下载与安装占用
+
+正式版、开发预览和可下载的 CI 安装包均只发布 `arm64-v8a` 单一完整 APK。支持的系统最低版本仍为 Android 12。检查更新时读取设备支持的全部架构，缺少 ARM64 时直接提示不支持，保留原安装和数据。历史客户端没有此判断，仍可能显示新版本提示。Play 保留原分发限制。x86_64 模拟器使用单独的本地调试构建。
+
+通过 `-Poai.distributionApk=true` 构建分发包。保留六个官方签名插件并启用代码和资源缩减。将重压缩、对齐和最终签名放在同一构建任务中，逐项核对输入输出内容及签名身份。预览和 CI 下载包保留调试属性，正式版拒绝调试属性。最终可安装文件上限为 30,000,000 字节，CI 上传归档单独使用 9 级压缩。
+
+交付时在专用 ARM64 测试机逐个验收。先确认干净安装、首次启动完成，六个内置插件均已注册。设置 `ANDROID_SERIAL` 和 `APK` 指向测试机及对应的完整签名包，在仓库根目录执行以下命令。
+
+```sh
+node apps/android/tools/measure-installed-apk.mjs --serial "$ANDROID_SERIAL" --apk "$APK" --physical --clean-install --initialized
+```
+
+脚本通过临时只读探针比对设备上的 APK 与输入文件，记录系统应用与数据字节数。两项合计上限为 80,000,000 字节，缓存已计入数据。零数据、覆盖升级、独立副本和模拟器均不能证明正式成品的干净安装占用。覆盖升级另行检查签名、版本递增以及账号、授权、会话和附件保留，不清空任何用户数据。
+
 ## 构建版本与更新顺序
 
 `apps/android/app/version.properties` 中的 `versionName` 是当前 Android App 包的唯一 `X.Y.Z` 来源，Gradle 从该文件设置 APK 的 `versionName`。`apps/android/tools/extract_package_version.py` 根据应用配置格式提取严格的 `X.Y.Z`；它也支持 Node/RN/Electron 的 `package.json`、Flutter `pubspec.yaml`、Gradle `versionName`、iOS `Info.plist` 与 Rust/Tauri `Cargo.toml`。发布工作流显式选择 Android 配置，避免根目录协议包的 `package.json` 覆盖 App 版本。正式和开发 Tag 均由提取出的包版本拼成，工作流不从 Git Tag 推导或进位 X.Y.Z。
