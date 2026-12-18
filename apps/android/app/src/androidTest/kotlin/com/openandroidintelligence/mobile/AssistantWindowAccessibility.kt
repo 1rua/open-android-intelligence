@@ -1,12 +1,14 @@
 package com.openandroidintelligence.mobile
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import androidx.annotation.RequiresApi
 import androidx.annotation.StringRes
 import androidx.test.platform.app.InstrumentationRegistry
@@ -28,9 +30,13 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
     private val automation = instrumentation.uiAutomation
 
     fun checkExpandedConversation() {
+        val original = automation.serviceInfo
+        val originalFlags = original.flags
+        original.flags = originalFlags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        automation.serviceInfo = original
         val intent = Intent(host, AssistantActivity::class.java).setAction(Intent.ACTION_ASSIST)
-        instrumentation.runOnMainSync { host.startActivity(intent) }
         try {
+            instrumentation.runOnMainSync { host.startActivity(intent) }
             val ready = awaitAssistantWindow { root ->
                 root.named(UiR.string.assistant_handle_content_desc) != null &&
                     root.named(UiR.string.assistant_compact_action_screen_crop) != null
@@ -46,11 +52,30 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
             checkHierarchy(advisory)
             advisory.button(UiR.string.assistant_notice_dismiss_desc)
         } finally {
-            if (automation.rootInActiveWindow?.named(UiR.string.assistant_compact_action_screen_crop) != null) {
-                assertTrue("应能返回测试窗口", automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
-                automation.waitForIdle(300, 5_000)
+            try {
+                returnToHost()
+            } finally {
+                original.flags = originalFlags
+                automation.serviceInfo = original
             }
         }
+    }
+
+    private fun returnToHost() {
+        // 即使首帧断言失败也应收起测试拉起的跨进程浮窗，避免键盘事件落入遗留任务。
+        if (host.hasWindowFocus() || foregroundRoot() == null) return
+        assertTrue("应能返回测试窗口", automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+        automation.waitForIdle(300, 5_000)
+    }
+
+    private fun foregroundRoot(): AccessibilityNodeInfo? {
+        // 宿主和助理包名相同。每次取样均重新读取当前获得输入焦点的应用窗口。
+        automation.clearCache()
+        val focused = automation.windows.firstOrNull {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused
+        }
+        val root = focused?.root ?: automation.rootInActiveWindow
+        return root?.takeIf { it.packageName?.toString() == host.packageName }
     }
 
     private fun checkHandle(root: AccessibilityNodeInfo) {
@@ -80,12 +105,19 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
     /** 首次连接主进程后，助理才会开放交接和输入操作。仅从应用自己的前台窗口取样。 */
     private fun awaitAssistantWindow(ready: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo {
         val deadline = SystemClock.elapsedRealtime() + 20_000
+        var snapshot = "无应用窗口"
         do {
-            val root = automation.rootInActiveWindow
-            if (root?.packageName?.toString() == host.packageName && ready(root)) return root
+            val root = foregroundRoot()
+            if (root != null) {
+                if (ready(root)) return root
+                // 仅记录固定控件是否出现，不输出正文、草稿或窗口内容。
+                val handle = root.named(UiR.string.assistant_handle_content_desc) != null
+                val crop = root.named(UiR.string.assistant_compact_action_screen_crop) != null
+                snapshot = "可见节点数=${root.visibleNodes().count()}，手柄=$handle，圈选=$crop"
+            }
             SystemClock.sleep(100)
         } while (SystemClock.elapsedRealtime() < deadline)
-        throw AssertionError("未在应用前台窗口读到所需的助理无障碍节点")
+        throw AssertionError("未在应用前台窗口读到所需的助理无障碍节点，$snapshot")
     }
 
     private fun AccessibilityNodeInfo.button(@StringRes label: Int): AccessibilityNodeInfo {

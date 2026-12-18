@@ -22,11 +22,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assert
@@ -48,8 +50,10 @@ import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.tryPerformAccessibilityChecks
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
@@ -120,6 +124,7 @@ class AccessibilityGateInstrumentedTest {
         appearance.assertIsDisplayed()
     }
 
+    @OptIn(ExperimentalTestApi::class)
     @Test fun settingsSwitchExposesStateAndRespondsToKeyboardFocus() {
         compose.enableAccessibilityChecks()
         val title = resourceText(UiR.string.settings_streaming_haptic_feedback)
@@ -142,7 +147,8 @@ class AccessibilityGateInstrumentedTest {
             instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_TAB)
         }
         switch.assertIsFocused().tryPerformAccessibilityChecks()
-        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_ENTER)
+        // 保留系统 Tab 获取的焦点，由同一测试窗口分发完整回车按下和抬起事件。
+        switch.performKeyInput { pressKey(Key.Enter) }
         switch.assertIsOff()
     }
 
