@@ -77,10 +77,9 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
 
     private fun clearControlCache(): ScreenAccessibilityService {
         val accessibility = service()
-        val cleared = try { Build.VERSION.SDK_INT >= 33 && accessibility.clearCache() }
-        catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE") }
-        catch (_: RuntimeException) { throw ScreenOperationException("SCREEN_STALE_REFERENCE") }
+        val cleared = screenCall({ failScreenRead(it, "SCREEN_STALE_REFERENCE") }) {
+            Build.VERSION.SDK_INT >= 33 && accessibility.clearCache()
+        }
         if (!cleared) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
         return accessibility
     }
@@ -90,74 +89,74 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
     private fun readWindows(protection: LocalUiCaptureProtection?): ScreenWindowCapture {
         val service = service()
         val result = ArrayList<ScreenTreeWindow>()
-        val states = ArrayList<ScreenWindowState>()
+        var handedOff = false
         try {
-            val windows = service.windows
-            try {
-                for (window in windows) {
-                    val root = try { window.root } catch (_: RuntimeException) { null }
-                    var adopted = false
-                    try {
-                        val id = window.id
-                        val type = window.type
-                        val layer = window.layer
-                        val active = window.isActive
-                        val focused = window.isFocused
-                        val rect = Rect()
-                        window.getBoundsInScreen(rect)
-                        val packageName = try { root?.packageName?.toString() } catch (_: RuntimeException) { null }
-                        val bounds = rect.toScreenBounds()
-                        states += ScreenWindowState(id, type, layer, active, focused, bounds, packageName)
-                        if (type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && root != null &&
-                            result.size < ScreenTreeReader.MAX_WINDOWS + 1) {
-                            result += ScreenTreeWindow(
-                                ScreenWindow(id, type, layer, active, focused, bounds),
-                                AndroidTreeNode(root, requireCompleteChildren = protection != null),
-                                packageName,
-                            )
-                            adopted = true
-                        }
-                    } finally {
-                        if (!adopted) root?.let(::recycle)
+            return screenCall({ failScreenRead(it) }) {
+                val states = collectWindows(service, result, protection != null)
+                val observed = if (states.isEmpty()) {
+                    // 仅列表为空时回退。活动根不能证明整屏完整，也不允许建立窗口基线。
+                    if (protection != null) throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
+                    addActiveRoot(service, result)
+                    null
+                } else {
+                    ScreenAccessibilityConnection.classifyWindows(service, states).also {
+                        if (protection != null) requireRedaction(states, it, protection)
                     }
                 }
-            } finally {
-                @Suppress("DEPRECATION")
-                windows.forEach { it.recycle() }
+                ScreenWindowCapture(result, observed).also { handedOff = true }
             }
-            // 仅系统列表为空时读取活动根，避免把已过滤的浮层或不可读窗口重新引入业务树。
-            if (windows.isEmpty()) {
-                if (protection != null) throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
-                val root = service.rootInActiveWindow
-                if (root != null) {
-                    try {
-                        val rect = Rect(); root.getBoundsInScreen(rect)
-                        result += ScreenTreeWindow(ScreenWindow(root.windowId, 1, 0, true, true, rect.toScreenBounds()),
-                            AndroidTreeNode(root), root.packageName?.toString())
-                    } catch (failure: Exception) {
-                        recycle(root)
-                        throw failure
-                    }
-                }
-                // 活跃窗口回退不是同一轮系统窗口枚举，不能据此建立乐观指纹基线。
-                return ScreenWindowCapture(result, observed = null)
-            }
-            val observed = ScreenAccessibilityConnection.classifyWindows(service, states)
-            // 整屏取帧会包含树外的像素。只豁免已确认归属且整个窗口落在保护区域内的本机浮层。
-            if (protection != null && states.any { state ->
-                    if (state.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) {
-                        state.id !in observed.ownOverlayIds || !protection.covers(state.bounds)
-                    } else state.packageName.isNullOrBlank()
-                }) throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
-            return ScreenWindowCapture(result, observed)
-        } catch (failure: Exception) {
-            result.forEach { it.root.close() }
-            throw when (failure) {
-                is ScreenOperationException -> failure
-                is SecurityException -> ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE")
-                else -> ScreenOperationException("SCREEN_READ_FAILED")
-            }
+        } finally {
+            if (!handedOff) result.forEach { it.root.close() }
         }
+    }
+
+    /** 业务窗口和指纹共享一次枚举。每个根只允许被树接管或在此释放一次。 */
+    private fun collectWindows(service: ScreenAccessibilityService, result: MutableList<ScreenTreeWindow>,
+        requireChildren: Boolean): List<ScreenWindowState> {
+        val windows = service.windows
+        return try {
+            windows.map { window ->
+                val root = screenOr(null) { window.root }
+                var adopted = false
+                try {
+                    val state = window.snapshotState(screenOr(null) { root?.packageName?.toString() })
+                    if (state.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && root != null &&
+                        result.size < ScreenTreeReader.MAX_WINDOWS + 1) {
+                        val info = ScreenWindow(state.id, state.type, state.layer, state.active, state.focused, state.bounds)
+                        result += ScreenTreeWindow(info, AndroidTreeNode(root, requireChildren), state.packageName)
+                        adopted = true
+                    }
+                    state
+                } finally {
+                    if (!adopted) root?.let(::recycleWindowInfo)
+                }
+            }
+        } finally {
+            windows.forEach(::recycleWindowInfo)
+        }
+    }
+
+    private fun addActiveRoot(service: ScreenAccessibilityService, result: MutableList<ScreenTreeWindow>) {
+        val root = service.rootInActiveWindow ?: return
+        var adopted = false
+        try {
+            val rect = Rect()
+            root.getBoundsInScreen(rect)
+            result += ScreenTreeWindow(ScreenWindow(root.windowId, AccessibilityWindowInfo.TYPE_APPLICATION,
+                0, true, true, rect.toScreenBounds()), AndroidTreeNode(root), root.packageName?.toString())
+            adopted = true
+        } finally {
+            if (!adopted) recycleWindowInfo(root)
+        }
+    }
+
+    private fun requireRedaction(states: List<ScreenWindowState>, observed: ObservedWindows, protection: LocalUiCaptureProtection) {
+        // 整屏取帧会包含树外像素，只豁免已确认归属且整个窗口落在保护区域内的本机浮层。
+        if (states.any { state ->
+                if (state.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) {
+                    state.id !in observed.ownOverlayIds || !protection.covers(state.bounds)
+                } else state.packageName.isNullOrBlank()
+            }) throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
     }
 
     override fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long,
@@ -180,10 +179,10 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
         val children = ArrayList<ScreenTreeNode>()
         try {
             requireCapturedApplication(applicationWindow, expected, capture)
-            val root = capture.windows.singleOrNull { it.window.id == expected.windowId }?.root
-                ?: throw ScreenOperationException("SCREEN_STALE_REFERENCE")
-            return perform(locateNode(root, indices, children))
-        } catch (failure: ScreenOperationException) { throw failure }
+            val target = locateNode(capture.rootOf(expected.windowId), indices, children)
+            return perform(target)
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (failure: ScreenOperationException) { throw failure }
         catch (failure: ScreenAuthorizationException) { throw failure }
         catch (failure: SecurityException) {
             throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE").apply { initCause(failure) }
@@ -196,6 +195,9 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
             capture.windows.forEach { it.root.close() }
         }
     }
+
+    private fun ScreenWindowCapture.rootOf(id: Int) = windows.singleOrNull { it.window.id == id }?.root
+        ?: throw ScreenOperationException("SCREEN_STALE_REFERENCE")
 
     private fun nodeIndices(nodeId: String): List<String> {
         val parts = nodeId.substringAfter(':', "").split('.')
@@ -267,7 +269,7 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
             fun belongsToTarget(node: AccessibilityNodeInfo?): Boolean {
                 if (node == null) return false
                 return try { node.windowId == expected.id && node.packageName?.toString() == expected.packageName }
-                finally { recycle(node) }
+                finally { recycleWindowInfo(node) }
             }
             belongsToTarget(currentService.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)) &&
                 belongsToTarget(currentService.rootInActiveWindow)
@@ -291,14 +293,13 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
         if (!dispatchStroke(hold, 500, generation, dispatch, completesAction = false)) return false
         // The hold may already have triggered an application's long-click. A failure
         // before/during the continuation must never claim that no operation happened.
-        try {
+        return screenCall({ throw ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN").initCause(it) }) {
             val movement = hold.continueStroke(path, 0, durationMs, false)
             if (!dispatchStroke(movement, durationMs, generation, dispatch, completesAction = true)) {
                 throw ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN")
             }
-            return true
-        } catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { throw ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN") }
+            true
+        }
     }
 
     private suspend fun dispatchStroke(stroke: GestureDescription.StrokeDescription, durationMs: Long,
@@ -328,16 +329,16 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
                         dispatch.perform(checkTarget = { if (!dispatch.rechecksApplication) checkGeneration(generation) }) {
                             accessibility.dispatchGesture(gesture, callback, handler)
                         }
-                    } catch (_: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE") }
+                    } catch (failure: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE").initCause(failure) }
                     dispatched = accepted
                     if (!accepted && continuation.isActive) continuation.resume(false)
                     // Android cannot recall an accepted stroke. Cancellation cleanup retains
                     // control ownership until the system callback or a bounded fallback.
                 }
             }
-        } catch (_: TimeoutCancellationException) {
+        } catch (failure: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            throw ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN")
+            throw ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN").initCause(failure)
         } finally {
             if (!currentCoroutineContext().isActive && dispatched && !settled.isCompleted) {
                 withContext(NonCancellable) {
@@ -356,7 +357,7 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
                 accessibility.performGlobalAction(nativeAction)
             }.also { if (it) dispatch.confirm() }
         }
-        catch (_: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE") }
+        catch (failure: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE").initCause(failure) }
     }
 
     override fun launch(packageName: String, generation: Long, dispatch: ScreenDispatch): Boolean {
@@ -370,8 +371,8 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
                 accessibility.startActivity(intent)
                 true
             }.also { if (it) dispatch.confirm() }
-        } catch (_: SecurityException) { throw ScreenOperationException("SCREEN_APP_LAUNCH_DENIED") }
-        catch (_: android.content.ActivityNotFoundException) { throw ScreenOperationException("SCREEN_APP_NOT_FOUND") }
+        } catch (failure: SecurityException) { throw ScreenOperationException("SCREEN_APP_LAUNCH_DENIED").initCause(failure) }
+        catch (failure: android.content.ActivityNotFoundException) { throw ScreenOperationException("SCREEN_APP_NOT_FOUND").initCause(failure) }
     }
 
     private fun checkGeneration(expected: Long) {
@@ -400,14 +401,14 @@ internal class AndroidTreeNode(
     override val password get() = raw.isPassword
     override val childCount get() = raw.childCount
     override fun child(index: Int): ScreenTreeNode? {
-        val child = try { raw.getChild(index) } catch (failure: RuntimeException) {
-            if (requireCompleteChildren) throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
+        val child = screenCall({ failure ->
+            if (requireCompleteChildren) throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE").initCause(failure)
             throw failure
-        }
+        }) { raw.getChild(index) }
         if (child == null && requireCompleteChildren) throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
         return child?.let { AndroidTreeNode(it, requireCompleteChildren) }
     }
-    override fun close() = recycle(raw)
+    override fun close() = recycleWindowInfo(raw)
 }
 
 private fun LocalUiCaptureProtection.covers(bounds: ScreenBounds): Boolean =
@@ -416,5 +417,3 @@ private fun LocalUiCaptureProtection.covers(bounds: ScreenBounds): Boolean =
     }
 
 private fun Rect.toScreenBounds() = ScreenBounds(left, top, right, bottom)
-@Suppress("DEPRECATION")
-private fun recycle(node: AccessibilityNodeInfo) { node.recycle() }

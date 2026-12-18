@@ -22,51 +22,46 @@ internal fun ScreenNode.isPassiveStatusPresentation(): Boolean =
 internal fun ScreenNode.isNetworkSpeedLabel(): Boolean =
     resourceId == NETWORK_SPEED_LABEL && className == TEXT_VIEW && isPassiveStatusPresentation()
 
-@Suppress("DEPRECATION")
 internal fun AccessibilityEvent.isNetworkSpeedTextEvent(): Boolean {
-    if (packageName?.toString() != SYSTEM_UI) return false
-    if (eventType != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED &&
-        (eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED || contentChangeTypes != AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT)) return false
-    val node = try { source } catch (_: RuntimeException) { null } ?: return false
-    return try { node.windowId == windowId && node.isNetworkSpeedLabel() } catch (_: RuntimeException) { false }
-    finally { node.recycle() }
+    if (packageName?.toString() != SYSTEM_UI || !isStatusTextChange(allowDescription = false)) return false
+    return matchesStatusSource { node ->
+        node.windowId >= 0 && node.childCount == 0 && node.viewIdResourceName == NETWORK_SPEED_LABEL &&
+            node.className?.toString() == TEXT_VIEW
+    }
 }
 
 /** 只延后已核实的无交互状态栏文本和图标说明事件，不读取事件正文。 */
-@Suppress("DEPRECATION")
 internal fun AccessibilityEvent.isPassiveStatusPresentationEvent(): Boolean {
-    if (packageName?.toString() != SYSTEM_UI || isPassword) return false
-    if (eventType != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED &&
-        (eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
-            (contentChangeTypes != AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT &&
-                contentChangeTypes != AccessibilityEvent.CONTENT_CHANGE_TYPE_CONTENT_DESCRIPTION))) return false
-    val node = try { source } catch (_: RuntimeException) { null } ?: return false
-    return try {
-        node.windowId == windowId && node.packageName?.toString() == SYSTEM_UI && node.childCount == 0 &&
-            !node.isClickable && !node.isLongClickable && !node.isScrollable && !node.isEditable &&
-            !node.isFocused && !node.isSelected && !node.isPassword
-    } catch (_: RuntimeException) { false }
-    finally { node.recycle() }
+    if (packageName?.toString() != SYSTEM_UI || isPassword || !isStatusTextChange(allowDescription = true)) return false
+    return matchesStatusSource { it.childCount == 0 }
 }
 
-@Suppress("DEPRECATION")
 internal fun AccessibilityEvent.isStatusBarSubtreeEvent(): Boolean {
     if (eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
         contentChangeTypes != AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE || packageName?.toString() != SYSTEM_UI || isPassword) return false
-    val node = try { source } catch (_: RuntimeException) { null } ?: return false
-    return try {
-        node.windowId == windowId && node.packageName?.toString() == SYSTEM_UI &&
-            node.viewIdResourceName == STATUS_BAR_ROOT && node.className?.toString() == "android.widget.FrameLayout" &&
-            !node.isClickable && !node.isLongClickable && !node.isScrollable && !node.isEditable &&
-            !node.isFocused && !node.isSelected && !node.isPassword
-    } catch (_: RuntimeException) { false }
-    finally { node.recycle() }
+    return matchesStatusSource { node ->
+        node.viewIdResourceName == STATUS_BAR_ROOT && node.className?.toString() == "android.widget.FrameLayout"
+    }
 }
 
-private fun AccessibilityNodeInfo.isNetworkSpeedLabel(): Boolean =
-    windowId >= 0 && packageName?.toString() == SYSTEM_UI && viewIdResourceName == NETWORK_SPEED_LABEL &&
-        className?.toString() == TEXT_VIEW && childCount == 0 && !isClickable && !isLongClickable &&
-        !isScrollable && !isEditable && !isFocused && !isSelected && !isPassword
+private fun AccessibilityEvent.isStatusTextChange(allowDescription: Boolean) =
+    eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED ||
+        eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+        (contentChangeTypes == AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT ||
+            allowDescription && contentChangeTypes == AccessibilityEvent.CONTENT_CHANGE_TYPE_CONTENT_DESCRIPTION)
+
+private inline fun AccessibilityEvent.matchesStatusSource(matches: (AccessibilityNodeInfo) -> Boolean) =
+    screenOr(false) {
+        val node = source ?: return@screenOr false
+        try {
+            node.windowId == windowId && node.packageName?.toString() == SYSTEM_UI && node.isPassive() && matches(node)
+        } finally {
+            recycleWindowInfo(node)
+        }
+    }
+
+private fun AccessibilityNodeInfo.isPassive() =
+    !isClickable && !isLongClickable && !isScrollable && !isEditable && !isFocused && !isSelected && !isPassword
 
 /** 只对包含已识别标记的状态栏建立前台动作证明。 */
 internal fun isVerifiedStatusBar(window: ScreenWindow, packageName: String?, nodes: List<ScreenNode>): Boolean {

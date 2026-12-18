@@ -12,9 +12,12 @@ import android.view.WindowManager
 import android.view.WindowMetrics
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import com.openandroidintelligence.capability.ScreenCaptureFailure
+import com.openandroidintelligence.capability.ScreenCaptureOutcome
 import com.openandroidintelligence.control.*
 import com.openandroidintelligence.control.remote.*
 import java.util.concurrent.Executor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.*
 import org.junit.After
@@ -41,6 +44,7 @@ import org.robolectric.util.ReflectionHelpers
 class SomScreenshotApiRouteTest {
     @Before fun prepare() { Dispatchers.setMain(UnconfinedTestDispatcher()); displayCalls = 0; windowCalls = 0 }
     @After fun restore() {
+        windowFailure = AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR
         windowsForRead = null
         activeRootFallback = null
         PhoneLocalControlUiRegistry.current = null
@@ -60,7 +64,8 @@ class SomScreenshotApiRouteTest {
         @Implementation(minSdk = 34) protected fun takeScreenshotOfWindow(windowId: Int, executor: Executor,
             callback: AccessibilityService.TakeScreenshotCallback) {
             assertEquals(17, windowId)
-            windowCalls++; executor.execute { callback.onFailure(AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR) }
+            windowCalls++
+            executor.execute { callback.onFailure(windowFailure) }
         }
     }
 
@@ -80,6 +85,36 @@ class SomScreenshotApiRouteTest {
         @Implementation override fun getRoot(): AccessibilityNodeInfo? {
             if (window.id == UNREADABLE_WINDOW) throw IllegalStateException("合成根读取失败")
             return super.getRoot()
+        }
+    }
+
+    @Test @Config(sdk = [34]) fun 指定窗口受保护时保留系统原因且不重试整屏() = runTest {
+        withService { service ->
+            // 系统错误码 6 对应无法截取受保护窗口。
+            windowFailure = 6
+            val outcome = AndroidAccessibilityScreenshotRuntime(service, 17).takeScreenshot()
+            assertEquals(ScreenCaptureOutcome.Failure(ScreenCaptureFailure.SECURE_WINDOW), outcome)
+            assertEquals(1, windowCalls)
+            assertEquals(0, displayCalls)
+        }
+    }
+
+    @Test @Config(sdk = [33, 34]) fun 本机确认浮层存在时普通整屏截图必须在系统调用前拒绝() = runTest {
+        withService { service ->
+            val outcome = AndroidAccessibilityScreenshotRuntime(service).takeScreenshot()
+            assertEquals(ScreenCaptureOutcome.Failure(ScreenCaptureFailure.CAPTURE_FAILED), outcome)
+            assertEquals(0, displayCalls)
+            assertEquals(0, windowCalls)
+        }
+    }
+
+    @Test @Config(sdk = [33]) fun 读取窗口期间取消不得改写成截图失败() = runTest {
+        withService { service ->
+            windowsForRead = { throw CancellationException("cancelled") }
+            val failure = runCatching { captureFailure(service) }.exceptionOrNull()
+            assertTrue(failure is CancellationException)
+            assertEquals(0, displayCalls)
+            assertEquals(0, windowCalls)
         }
     }
 
@@ -273,6 +308,7 @@ class SomScreenshotApiRouteTest {
         private const val UNREADABLE_WINDOW = 19
         private var windowsForRead: (() -> List<AccessibilityWindowInfo>)? = null
         private var activeRootFallback: (() -> AccessibilityNodeInfo)? = null
+        private var windowFailure = AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR
         private var displayCalls = 0
         private var windowCalls = 0
     }

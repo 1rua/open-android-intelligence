@@ -4,13 +4,11 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.graphics.*
 import android.os.Build
-import android.util.Log
 import com.openandroidintelligence.control.*
 import com.openandroidintelligence.control.remote.*
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
@@ -121,17 +119,7 @@ class NativePhoneScreen internal constructor(
     private suspend fun readControlObservation(mayRead: () -> Boolean): ScreenSnapshot? = withContext(Dispatchers.Main.immediate) {
         currentCoroutineContext().ensureActive()
         if (availability() != null || !mayRead()) return@withContext null
-        try {
-            backend.read()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: IllegalStateException) {
-            Log.w("NativePhoneScreen", "无法在屏幕动作后读取观察", failure)
-            null
-        } catch (failure: SecurityException) {
-            Log.w("NativePhoneScreen", "无法在屏幕动作后读取观察", failure)
-            null
-        }
+        screenOr(null) { backend.read() }
     }
 
     private suspend fun awaitControlLayout() {
@@ -150,27 +138,37 @@ class NativePhoneScreen internal constructor(
             if (ready == null) throw ControlRequestException("SCREEN_LOCAL_UI_LAYOUT_TIMEOUT")
         }
     }
-    private suspend fun captureSom(request: PhoneExecutionContext, revalidate: () -> Unit): PhoneControlResult {
+
+    private suspend fun readSomSnapshot(captureDisplay: Boolean, localUi: PhoneLocalControlUi?,
+        protection: LocalUiCaptureProtection?): Pair<ScreenSnapshot, Long?> = withContext(Dispatchers.Main.immediate) {
         val query = ScreenReadQuery(maxNodes = 512, maxDepth = 32)
+        val rawGeneration = (backend as? AndroidScreenBackend)?.captureGeneration()
+        if (!captureDisplay) return@withContext backend.read(query) to rawGeneration
+        if (localUi == null || protection?.ready != true)
+            throw ControlRequestException("SCREEN_OVERLAY_EXCLUSION_UNSUPPORTED")
+        val read = readDisplaySom ?: throw ControlRequestException("SCREEN_REDACTION_UNPROVABLE")
+        val snapshot = read(query, protection)
+        if (PhoneLocalControlUiRegistry.current !== localUi || localUi.captureProtection() != protection)
+            throw ControlRequestException("SCREEN_LOCAL_UI_CHANGED")
+        snapshot to rawGeneration
+    }
+
+    private fun requireFreshFrame(frame: SomFrame, requestedAt: Long, protection: LocalUiCaptureProtection?) {
+        if (frame.capturedAtUptimeMs < requestedAt || frame.capturedAtUptimeMs > SystemClock.uptimeMillis())
+            throw ControlRequestException("SCREEN_CAPTURE_STALE_FRAME")
+        if (!frame.overlayExcluded && (protection?.ready != true || frame.capturedAtUptimeMs < protection.changedAtUptimeMs))
+            throw ControlRequestException("SCREEN_LOCAL_UI_CHANGED")
+    }
+
+    private suspend fun captureSom(request: PhoneExecutionContext, revalidate: () -> Unit): PhoneControlResult {
         val captureDisplay = Build.VERSION.SDK_INT < 34
         val localUi = PhoneLocalControlUiRegistry.current
         val protection = withContext(Dispatchers.Main.immediate) {
             if (captureDisplay) localUi?.awaitCaptureProtection(request.scope.key.storageKey)
             else localUi?.captureProtection()
         }
-        suspend fun readSnapshot(): Pair<ScreenSnapshot, Long?> = withContext(Dispatchers.Main.immediate) {
-            val rawGeneration = (backend as? AndroidScreenBackend)?.captureGeneration()
-            if (!captureDisplay) return@withContext backend.read(query) to rawGeneration
-            if (localUi == null || protection?.ready != true)
-                throw ControlRequestException("SCREEN_OVERLAY_EXCLUSION_UNSUPPORTED")
-            val read = readDisplaySom ?: throw ControlRequestException("SCREEN_REDACTION_UNPROVABLE")
-            val snapshot = read(query, protection)
-            if (PhoneLocalControlUiRegistry.current !== localUi || localUi.captureProtection() != protection)
-                throw ControlRequestException("SCREEN_LOCAL_UI_CHANGED")
-            snapshot to rawGeneration
-        }
         currentCoroutineContext().ensureActive(); guard(revalidate)
-        val baseline = readSnapshot()
+        val baseline = readSomSnapshot(captureDisplay, localUi, protection)
         val snapshot = baseline.first
         if (snapshot.truncated) throw ControlRequestException("SCREEN_REDACTION_UNPROVABLE")
         if (captureDisplay && protection?.display != snapshot.display)
@@ -178,7 +176,7 @@ class NativePhoneScreen internal constructor(
         suspend fun finalGuard() {
             currentCoroutineContext().ensureActive()
             guard(revalidate)
-            val current = readSnapshot()
+            val current = readSomSnapshot(captureDisplay, localUi, protection)
             if (current != baseline) throw ControlRequestException("SNAPSHOT_STALE")
         }
         request.beforeDispatch(); guard(revalidate)
@@ -186,34 +184,39 @@ class NativePhoneScreen internal constructor(
         val frame = frameSource.capture(snapshot)
         return frame.use {
             finalGuard()
-            if (frame.capturedAtUptimeMs < requestedAt || frame.capturedAtUptimeMs > SystemClock.uptimeMillis())
-                throw ControlRequestException("SCREEN_CAPTURE_STALE_FRAME")
-            if (!frame.overlayExcluded && (protection?.ready != true || frame.capturedAtUptimeMs < protection.changedAtUptimeMs))
-                throw ControlRequestException("SCREEN_LOCAL_UI_CHANGED")
-            val pendingEncoding = java.util.concurrent.atomic.AtomicReference<SomRenderedImage?>()
-            var published = false
-            try {
-                val rendered = withContext(Dispatchers.Default) {
-                    currentCoroutineContext().ensureActive()
-                    SomImageRenderer.render(context, snapshot, frame, if (frame.overlayExcluded) emptyList() else requireNotNull(protection).maskedRegions)
-                        .also { pendingEncoding.set(it) }
-                }
-                finalGuard()
-                val artifactId = UUID.randomUUID().toString()
-                val version = MessageDigest.getInstance("SHA-256").digest(rendered.bytes).joinToString("") { "%02x".format(it) }
-                val result = PhoneControlResult(objectValue(snapshotMap(request.scope.task, snapshot) + mapOf(
-                    "mapping" to rendered.mapping, "semanticNodeCount" to snapshot.nodes.size,
-                    "markedNodeCount" to rendered.mapping.size,
-                    "coverage" to if (rendered.mapping.isEmpty()) "no_nodes" else "partial",
-                    "imageOffsetX" to frame.capturedBounds.left, "imageOffsetY" to frame.capturedBounds.top)),
-                    listOf(ControlArtifact(artifactId, "image/webp", version, rendered.bytes)))
-                currentCoroutineContext().ensureActive()
-                guard(revalidate)
-                published = true
-                result
-            } finally { pendingEncoding.getAndSet(null)?.let { if (!published) it.bytes.fill(0) } }
+            requireFreshFrame(frame, requestedAt, protection)
+            publishFrame(request, snapshot, frame, protection, ::finalGuard, revalidate)
         }
     }
+
+    private suspend fun publishFrame(
+        request: PhoneExecutionContext, snapshot: ScreenSnapshot, frame: SomFrame, protection: LocalUiCaptureProtection?,
+        finalGuard: suspend () -> Unit, revalidate: () -> Unit,
+    ): PhoneControlResult {
+        val pendingEncoding = java.util.concurrent.atomic.AtomicReference<SomRenderedImage?>()
+        var published = false
+        return try {
+            val rendered = withContext(Dispatchers.Default) {
+                currentCoroutineContext().ensureActive()
+                SomImageRenderer.render(context, snapshot, frame, if (frame.overlayExcluded) emptyList() else requireNotNull(protection).maskedRegions)
+                    .also { pendingEncoding.set(it) }
+            }
+            finalGuard()
+            val artifactId = UUID.randomUUID().toString()
+            val version = MessageDigest.getInstance("SHA-256").digest(rendered.bytes).joinToString("") { "%02x".format(it) }
+            val result = PhoneControlResult(objectValue(snapshotMap(request.scope.task, snapshot) + mapOf(
+                "mapping" to rendered.mapping, "semanticNodeCount" to snapshot.nodes.size,
+                "markedNodeCount" to rendered.mapping.size,
+                "coverage" to if (rendered.mapping.isEmpty()) "no_nodes" else "partial",
+                "imageOffsetX" to frame.capturedBounds.left, "imageOffsetY" to frame.capturedBounds.top)),
+                listOf(ControlArtifact(artifactId, "image/webp", version, rendered.bytes)))
+            currentCoroutineContext().ensureActive()
+            guard(revalidate)
+            published = true
+            result
+        } finally { pendingEncoding.getAndSet(null)?.let { if (!published) it.bytes.fill(0) } }
+    }
+
     private fun snapshotMap(task: ControlTaskScope, screen: ScreenSnapshot): Map<String, Any?> {
         val id = UUID.randomUUID().toString()
         snapshots[id] = SnapshotReference(task, screen.revision, screen.foregroundRevision)

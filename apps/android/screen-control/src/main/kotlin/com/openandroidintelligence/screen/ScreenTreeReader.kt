@@ -59,36 +59,53 @@ internal class ScreenTreeReader {
         val snapshot by lazy(LazyThreadSafetyMode.NONE, buildSnapshot)
     }
 
-    fun observe(
-        windows: List<ScreenTreeWindow>, display: ScreenDisplay, generation: Long,
-        foregroundPackage: String?, activeWindowId: Int?,
-        controlGeneration: Long? = null,
-        foregroundGeneration: Long? = null,
-        foregroundWindows: List<ScreenWindowState> = emptyList(),
-        dragSelection: Map<String, Boolean> = emptyMap(),
-    ): Observation {
-        val out = ArrayList<ScreenNode>()
-        var visited = 0
-        var truncated = windows.size > MAX_WINDOWS
-        var activeTreeComplete = false
-        var windowComplete = true
-        fun truncateWindow() { truncated = true; windowComplete = false }
-        fun walk(node: ScreenTreeNode, windowId: Int, path: String, depth: Int, parent: String?) {
-            if (visited >= MAX_VISITED || out.size >= MAX_NODES) { truncateWindow(); return }
+    private data class Traversal(val nodes: List<ScreenNode>, val truncated: Boolean, val activeTreeComplete: Boolean)
+
+    private fun ScreenNode.hasContent(): Boolean =
+        text != null || description != null || resourceId != null ||
+            clickable || longClickable || scrollable || editable || password
+
+    /** 每轮单独统计节点和窗口完整性，保留全局预算和每个窗口的局部截断标志。 */
+    private inner class Walk(private val windows: List<ScreenTreeWindow>) {
+        private val out = ArrayList<ScreenNode>()
+        private var visited = 0
+        private var truncated = windows.size > MAX_WINDOWS
+        private var windowComplete = true
+        private val exhausted get() = visited >= MAX_VISITED || out.size >= MAX_NODES
+
+        private fun truncateWindow() {
+            truncated = true
+            windowComplete = false
+        }
+
+        fun read(activeWindowId: Int?): Traversal {
+            var activeTreeComplete = false
+            for (window in windows.take(MAX_WINDOWS)) {
+                if (exhausted) { truncateWindow(); break }
+                windowComplete = true
+                walk(window.root, window.window.id, "0", 0, null)
+                if (window.window.id == activeWindowId) activeTreeComplete = windowComplete
+            }
+            return Traversal(out, truncated, activeTreeComplete)
+        }
+
+        private fun walk(node: ScreenTreeNode, windowId: Int, path: String, depth: Int, parent: String?) {
+            if (exhausted) { truncateWindow(); return }
             visited++
             val nodeId = "w$windowId:$path"
             val record = describe(node, nodeId, windowId, parent, depth)
-            if (node.visible && record.bounds.right > record.bounds.left && record.bounds.bottom > record.bounds.top &&
-                (record.text != null || record.description != null || record.resourceId != null ||
-                    record.clickable || record.longClickable || record.scrollable || record.editable || record.password)) {
-                out += record
-            }
+            if (node.visible && record.bounds.right > record.bounds.left &&
+                record.bounds.bottom > record.bounds.top && record.hasContent()) out += record
             if (depth >= MAX_DEPTH) { if (node.childCount > 0) truncateWindow(); return }
-            // childCount itself can be enormous even when getChild returns null.
+            walkChildren(node, windowId, path, depth, nodeId)
+        }
+
+        private fun walkChildren(node: ScreenTreeNode, windowId: Int, path: String, depth: Int, nodeId: String) {
+            // 即使每次取子节点都失败，也必须限制尝试次数。
             val children = node.childCount.coerceAtMost(MAX_VISITED - visited)
             if (children < node.childCount) truncateWindow()
             for (index in 0 until children) {
-                if (visited >= MAX_VISITED || out.size >= MAX_NODES) { truncateWindow(); return }
+                if (exhausted) { truncateWindow(); return }
                 val child = node.child(index)
                 if (child == null) {
                     visited++
@@ -99,12 +116,17 @@ internal class ScreenTreeReader {
                 finally { child.close() }
             }
         }
-        for (window in windows.take(MAX_WINDOWS)) {
-            if (visited >= MAX_VISITED || out.size >= MAX_NODES) { truncateWindow(); break }
-            windowComplete = true
-            walk(window.root, window.window.id, "0", 0, null)
-            if (window.window.id == activeWindowId) activeTreeComplete = windowComplete
-        }
+    }
+
+    fun observe(
+        windows: List<ScreenTreeWindow>, display: ScreenDisplay, generation: Long,
+        foregroundPackage: String?, activeWindowId: Int?,
+        controlGeneration: Long? = null,
+        foregroundGeneration: Long? = null,
+        foregroundWindows: List<ScreenWindowState> = emptyList(),
+        dragSelection: Map<String, Boolean> = emptyMap(),
+    ): Observation {
+        val (out, truncated, activeTreeComplete) = Walk(windows).read(activeWindowId)
         val nodeMaps = out.map { it.toMap() }
         val screenWindows = windows.take(MAX_WINDOWS).map { it.window }
         val metadata = mapOf("display" to display.toMap(), "foregroundPackage" to foregroundPackage?.take(MAX_TEXT),
@@ -120,21 +142,8 @@ internal class ScreenTreeReader {
         val verifiedStatusBars = if (foregroundGeneration != null && activeTreeComplete && windows.size <= MAX_WINDOWS) {
             windows.filter { isVerifiedStatusBar(it.window, it.packageName, out) }.mapTo(mutableSetOf()) { it.window.id }
         } else emptySet()
-        val foregroundRevision = if (verifiedStatusBars.isNotEmpty()) {
-            Json.sha256(Json.of(metadata + mapOf(
-                "nodes" to nodeMaps.mapIndexedNotNull { index, fields ->
-                    val node = out[index]
-                    if (node.windowId in verifiedStatusBars && node.isPassiveStatusPresentation()) return@mapIndexedNotNull null
-                    val previousSelection = dragSelection[node.nodeId]
-                    if (previousSelection == null || previousSelection == node.selected) fields else fields + ("selected" to previousSelection)
-                },
-                "statusBarIds" to verifiedStatusBars.sorted(),
-                "targetWindows" to foregroundWindows.map {
-                    listOf(it.id, it.type, it.layer, it.active, it.focused, it.bounds.toMap(), it.packageName)
-                },
-                "foregroundGeneration" to foregroundGeneration,
-            )))
-        } else null
+        val foregroundRevision = foregroundRevision(metadata, out, nodeMaps, verifiedStatusBars,
+            foregroundGeneration, foregroundWindows, dragSelection)
         return Observation(display, out, foregroundRevision, verifiedStatusBars, speedWindows) {
             val hash = Json.sha256(Json.of(metadata))
             val controlHash = if (speedWindows.isEmpty()) hash else {
@@ -150,17 +159,48 @@ internal class ScreenTreeReader {
         }
     }
 
+    private fun foregroundRevision(
+        metadata: Map<String, Any?>, out: List<ScreenNode>, nodeMaps: List<Map<String, Any?>>,
+        verifiedStatusBars: Set<Int>, foregroundGeneration: Long?, foregroundWindows: List<ScreenWindowState>,
+        dragSelection: Map<String, Boolean>,
+    ): String? {
+        if (verifiedStatusBars.isEmpty()) return null
+        return Json.sha256(Json.of(metadata + mapOf(
+            "nodes" to nodeMaps.mapIndexedNotNull { index, fields ->
+                val node = out[index]
+                if (node.windowId in verifiedStatusBars && node.isPassiveStatusPresentation()) return@mapIndexedNotNull null
+                val previousSelection = dragSelection[node.nodeId]
+                if (previousSelection == null || previousSelection == node.selected) fields else fields + ("selected" to previousSelection)
+            },
+            "statusBarIds" to verifiedStatusBars.sorted(),
+            "targetWindows" to foregroundWindows.map {
+                listOf(it.id, it.type, it.layer, it.active, it.focused, it.bounds.toMap(), it.packageName)
+            },
+            "foregroundGeneration" to foregroundGeneration,
+        )))
+    }
+
+    private fun ScreenNode.matches(query: ScreenReadQuery): Boolean {
+        val filter = query.text
+        val requiredDescription = query.description
+        return depth <= query.maxDepth &&
+            (filter == null || text?.contains(filter, ignoreCase = true) == true ||
+                description?.contains(filter, ignoreCase = true) == true) &&
+            (query.resourceId == null || resourceId == query.resourceId) &&
+            (requiredDescription == null || description?.contains(requiredDescription, ignoreCase = true) == true)
+    }
+
     fun select(snapshot: ScreenSnapshot, query: ScreenReadQuery): ScreenSnapshot {
-        val text = query.text
-        val description = query.description
-        val candidates = if (query.operation == "state") emptyList() else snapshot.nodes.filter { node ->
-            node.depth <= query.maxDepth &&
-                (text == null || node.text?.contains(text, ignoreCase = true) == true ||
-                    node.description?.contains(text, ignoreCase = true) == true) &&
-                (query.resourceId == null || node.resourceId == query.resourceId) &&
-                (description == null || node.description?.contains(description, ignoreCase = true) == true)
-        }
+        val candidates = if (query.operation == "state") emptyList() else snapshot.nodes.filter { it.matches(query) }
         val base = snapshot.copy(nodes = emptyList(), changed = query.previousHash?.let { it != snapshot.hash })
+        val selected = selectWithinBudget(candidates, query, base)
+        val result = base.copy(nodes = selected, truncated = snapshot.truncated ||
+            (query.operation != "state" && (selected.size < candidates.size || snapshot.nodes.any { it.depth > query.maxDepth })))
+        if (encodedSize(result.toMap()) > query.maxBytes) throw ScreenOperationException("SCREEN_RESULT_TOO_LARGE")
+        return result
+    }
+
+    private fun selectWithinBudget(candidates: List<ScreenNode>, query: ScreenReadQuery, base: ScreenSnapshot): List<ScreenNode> {
         val limit = minOf(candidates.size, query.maxNodes)
         val selected = ArrayList<ScreenNode>(limit)
         var replyBytes = if (limit > 0) encodedSize(base.toMap()) else 0
@@ -172,10 +212,7 @@ internal class ScreenTreeReader {
             replyBytes += addedBytes
             selected += node
         }
-        val result = base.copy(nodes = selected, truncated = snapshot.truncated ||
-            (query.operation != "state" && (selected.size < candidates.size || snapshot.nodes.any { it.depth > query.maxDepth })))
-        if (encodedSize(result.toMap()) > query.maxBytes) throw ScreenOperationException("SCREEN_RESULT_TOO_LARGE")
-        return result
+        return selected
     }
 
     private fun encodedSize(fields: Map<String, Any?>) = Json.canonical(Json.of(fields)).toByteArray(Charsets.UTF_8).size

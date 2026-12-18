@@ -19,7 +19,6 @@ import com.openandroidintelligence.capability.accessibilityScreenshotFailure
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executor
 import kotlin.coroutines.resume
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
@@ -55,31 +54,7 @@ class AndroidAccessibilityScreenshotRuntime(
             ?: throw ControlRequestException("SCREEN_WINDOW_UNAVAILABLE")
         else ScreenBounds(0, 0, snapshot.display.widthPixels, snapshot.display.heightPixels)
         return ScreenshotBufferOwner().use { owner ->
-            val pending = withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) {
-                withContext(Dispatchers.Main.immediate) {
-                    suspendCancellableCoroutine<Pending> { continuation ->
-                        val callback = object : AccessibilityService.TakeScreenshotCallback {
-                            override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
-                                owner.resume(continuation, FrameHolder(result), result.hardwareBuffer)
-                            }
-                            override fun onFailure(errorCode: Int) {
-                                if (continuation.isActive) continuation.resume(BitmapHolder(accessibilityScreenshotFailure(errorCode)))
-                            }
-                        }
-                        try {
-                            if (excluded) service.takeScreenshotOfWindow(requireNotNull(targetWindowId), Executor { it.run() }, callback)
-                            else {
-                                @Suppress("DEPRECATION")
-                                val display = context.getSystemService(WindowManager::class.java)?.defaultDisplay?.displayId
-                                    ?: throw ControlRequestException("SCREEN_DISPLAY_UNAVAILABLE")
-                                service.takeScreenshot(display, Executor { it.run() }, callback)
-                            }
-                        } catch (_: RuntimeException) {
-                            if (continuation.isActive) continuation.resume(BitmapHolder(ScreenCaptureFailure.CAPTURE_FAILED))
-                        }
-                    }
-                }
-            }
+            val pending = owner.requestFrame(service, windowOnly = excluded, som = true)
             val result = (pending as? FrameHolder)?.result ?: throw ControlRequestException("SCREEN_CAPTURE_FAILED")
             val wrapped = Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
                 ?: throw ControlRequestException("SCREEN_CAPTURE_ENCODING_FAILED")
@@ -103,11 +78,9 @@ class AndroidAccessibilityScreenshotRuntime(
     override fun hasScreenshotCapability(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
         val service = ScreenAccessibilityConnection.service ?: return false
-        return try {
+        return screenOr(false) {
             val capabilities = service.serviceInfo?.capabilities ?: 0
             capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT != 0
-        } catch (_: RuntimeException) {
-            false
         }
     }
 
@@ -122,61 +95,10 @@ class AndroidAccessibilityScreenshotRuntime(
             return ScreenCaptureOutcome.Failure(ScreenCaptureFailure.UNSUPPORTED)
         }
 
-        val displayId = runCatching {
-            @Suppress("DEPRECATION")
-            context.getSystemService(WindowManager::class.java)?.defaultDisplay?.displayId
-        }.getOrNull() ?: Display.DEFAULT_DISPLAY
-
         // 所有者从请求前活到编码返回之后，覆盖 Main/超时作用域丢弃成功结果的窗口。
         return ScreenshotBufferOwner().use { bufferOwner ->
-            val outcome = withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) {
-                withContext(Dispatchers.Main.immediate) {
-                    suspendCancellableCoroutine { continuation ->
-                        // 回调只交接结果，不在主线程编码；成功缓冲区先登记再恢复协程。
-                        val executor = Executor { it.run() }
-                        try {
-                            val callback = object : AccessibilityService.TakeScreenshotCallback {
-                                    override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
-                                        // resume 的取消回调处理恢复前被取消的结果；即使已超时后
-                                        // 才收到系统回调，也由同一个所有者关闭缓冲区。
-                                        bufferOwner.resume(
-                                            continuation,
-                                            FrameHolder(result),
-                                            result.hardwareBuffer,
-                                        )
-                                    }
-
-                                    override fun onFailure(errorCode: Int) {
-                                        if (continuation.isActive) {
-                                            continuation.resume(
-                                                BitmapHolder(accessibilityScreenshotFailure(errorCode)),
-                                            )
-                                        }
-                                    }
-                                }
-                            if (targetWindowId != null && Build.VERSION.SDK_INT >= 34)
-                                service.takeScreenshotOfWindow(targetWindowId, executor, callback)
-                            else {
-                                if (com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry.current?.protectedBounds != null)
-                                    throw IllegalStateException("SCREEN_OVERLAY_EXCLUSION_UNSUPPORTED")
-                                service.takeScreenshot(displayId, executor, callback)
-                            }
-                        } catch (_: RuntimeException) {
-                            // 服务刚好被系统解绑时可能抛异常：如实报告为断连，不伪装成取帧失败。
-                            if (continuation.isActive) {
-                                continuation.resume(
-                                    BitmapHolder(
-                                        if (isServiceConnected()) ScreenCaptureFailure.CAPTURE_FAILED
-                                        else ScreenCaptureFailure.SERVICE_DISCONNECTED,
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            when (val pending: Pending? = outcome) {
+            when (val pending = bufferOwner.requestFrame(service, windowOnly = targetWindowId != null && Build.VERSION.SDK_INT >= 34,
+                som = false)) {
                 // 编码 finally 负责正常消费后的释放；若结果在到达编码前被丢弃，
                 // 外层 use 负责释放，二者共享同一个只关闭一次的所有者。
                 is FrameHolder -> encodeScreenshot(pending.result, bufferOwner)
@@ -187,6 +109,48 @@ class AndroidAccessibilityScreenshotRuntime(
         }
     }
 
+    /** 两条取帧路径共用超时和缓冲区交接，系统确认前不得把硬件缓冲区交给编码器。 */
+    private suspend fun ScreenshotBufferOwner.requestFrame(
+        service: ScreenAccessibilityService, windowOnly: Boolean, som: Boolean,
+    ): Pending? = withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) {
+        withContext(Dispatchers.Main.immediate) {
+            suspendCancellableCoroutine<Pending> { continuation ->
+                val callback = object : AccessibilityService.TakeScreenshotCallback {
+                    override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                        resume(continuation, FrameHolder(result), result.hardwareBuffer)
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        if (continuation.isActive) continuation.resume(BitmapHolder(accessibilityScreenshotFailure(errorCode)))
+                    }
+                }
+                screenCall({ failure ->
+                    val reason = if (!som && !isServiceConnected()) ScreenCaptureFailure.SERVICE_DISCONNECTED
+                        else ScreenCaptureFailure.CAPTURE_FAILED
+                    screenFailure(failure, Unit)
+                    if (continuation.isActive) continuation.resume(BitmapHolder(reason))
+                }) {
+                    val executor = Executor { it.run() }
+                    if (windowOnly) {
+                        service.takeScreenshotOfWindow(requireNotNull(targetWindowId), executor, callback)
+                    } else {
+                        service.takeScreenshot(displayId(som), executor, callback)
+                    }
+                }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun displayId(som: Boolean): Int {
+        val display = screenOr(null) { context.getSystemService(WindowManager::class.java)?.defaultDisplay?.displayId }
+        // 旧版整屏标记截图只接受已复核过的屏幕，普通截图在本机浮层存在时拒绝整屏取帧。
+        if (som) return display ?: throw ControlRequestException("SCREEN_DISPLAY_UNAVAILABLE")
+        if (com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry.current?.protectedBounds != null)
+            throw IllegalStateException("SCREEN_OVERLAY_EXCLUSION_UNSUPPORTED")
+        return display ?: Display.DEFAULT_DISPLAY
+    }
+
     /** 把系统返回的硬件缓冲区转成 PNG；缓冲区无论如何都要关闭，避免泄漏图形内存。 */
     private suspend fun encodeScreenshot(
         result: AccessibilityService.ScreenshotResult,
@@ -194,20 +158,19 @@ class AndroidAccessibilityScreenshotRuntime(
     ): ScreenCaptureOutcome {
         val buffer = result.hardwareBuffer
         return try {
-            withContext(Dispatchers.IO) {
-                val bitmap = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)
-                    ?: return@withContext ScreenCaptureOutcome.Failure(ScreenCaptureFailure.CAPTURE_FAILED)
-                val encoded = encodePng(bitmap)
-                if (encoded != null) {
-                    ScreenCaptureOutcome.Success(encoded)
-                } else {
-                    ScreenCaptureOutcome.Failure(ScreenCaptureFailure.CAPTURE_FAILED)
+            screenOr(ScreenCaptureOutcome.Failure(ScreenCaptureFailure.CAPTURE_FAILED)) {
+                withContext(Dispatchers.IO) {
+                    val bitmap = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)
+                        ?: return@withContext ScreenCaptureOutcome.Failure(ScreenCaptureFailure.CAPTURE_FAILED)
+                    try {
+                        val encoded = encodePng(bitmap)
+                        if (encoded != null) ScreenCaptureOutcome.Success(encoded)
+                        else ScreenCaptureOutcome.Failure(ScreenCaptureFailure.CAPTURE_FAILED)
+                    } finally {
+                        bitmap.recycle()
+                    }
                 }
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: RuntimeException) {
-            ScreenCaptureOutcome.Failure(ScreenCaptureFailure.CAPTURE_FAILED)
         } finally {
             bufferOwner.close()
         }
@@ -229,10 +192,6 @@ class AndroidAccessibilityScreenshotRuntime(
                 currentCoroutineContext().ensureActive()
                 ScreenCapture.copyOf(output.toByteArray(), software.width, software.height)
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: RuntimeException) {
-            null
         } finally {
             // 只有在确实复制过时才单独回收副本，避免对同一个位图重复回收。
             if (software !== bitmap) software.recycle()

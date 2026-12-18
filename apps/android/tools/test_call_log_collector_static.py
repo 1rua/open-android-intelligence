@@ -3,9 +3,15 @@
 
 import json
 import re
+import sys
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+# 仓库根目录的 unittest 模块入口与直接运行脚本共享同一套检查。
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
 
 from call_log_source_checks import (
     _on_stop_job_uses_fresh_runtime_factory,
@@ -16,7 +22,7 @@ from call_log_source_checks import (
 )
 from call_log_stop_samples import accepted_overrides, rejected_overrides, retry_decoys
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = TOOLS_DIR.parent
 CALL_LOG_ROOT = ROOT / "call-log-collector"
 SETTINGS_GRADLE = ROOT / "settings.gradle.kts"
 APP_BUILD_GRADLE = ROOT / "app" / "build.gradle.kts"

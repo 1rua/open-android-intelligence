@@ -50,24 +50,39 @@ class PhoneControlOverlay(
         check(android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
         val display = currentDisplay() ?: return null
         if (historyDisplay != null && historyDisplay != display) geometryProvable = false
-        val current = view
-        if (current != null) {
-            val params = current.layoutParams as? WindowManager.LayoutParams
-            fun hasExternalDrawing(node: View): Boolean = node.elevation != 0f || node.translationZ != 0f ||
-                node.translationX != 0f || node.translationY != 0f || node.rotation != 0f || node.scaleX != 1f || node.scaleY != 1f ||
-                (node is android.view.ViewGroup && (0 until node.childCount).any { hasExternalDrawing(node.getChildAt(it)) })
-            if (params == null || params.windowAnimations != 0 || params.dimAmount != 0f || params.blurBehindRadius != 0 ||
-                params.flags and WindowManager.LayoutParams.FLAG_SECURE == 0 || hasExternalDrawing(current)) geometryProvable = false
-        }
-        if (current != null && current.isLaidOut && !current.isLayoutRequested && current.width > 0 && current.height > 0) {
-            val at = IntArray(2); current.getLocationOnScreen(at)
-            val actual = ScreenBounds(at[0], at[1], at[0] + current.width, at[1] + current.height)
-            if (actual != bounds) recordBounds(actual, display)
+        view?.let { current ->
+            if (!hasSecureGeometry(current)) geometryProvable = false
+            if (hasStableLayout(current)) updateBounds(current, display)
         }
         return LocalUiCaptureProtection(protectionGeneration, display, changedAt,
             if (historyBottom > 0) listOf(ScreenBounds(0, 0, display.widthPixels, historyBottom)) else emptyList(),
-            geometryProvable && historyDisplay == display && (!protecting || bounds != null))
+            canMask(display))
     }
+
+    private fun canMask(display: ScreenDisplay) =
+        geometryProvable && historyDisplay == display && (!protecting || bounds != null)
+
+    private fun hasSecureGeometry(current: View): Boolean {
+        val params = current.layoutParams as? WindowManager.LayoutParams ?: return false
+        return params.windowAnimations == 0 && params.dimAmount == 0f && params.blurBehindRadius == 0 &&
+            params.flags and WindowManager.LayoutParams.FLAG_SECURE != 0 && !hasExternalDrawing(current)
+    }
+
+    private fun hasExternalDrawing(node: View): Boolean =
+        node.elevation != 0f || node.translationZ != 0f || node.translationX != 0f || node.translationY != 0f ||
+            node.rotation != 0f || node.scaleX != 1f || node.scaleY != 1f ||
+            (node is android.view.ViewGroup && (0 until node.childCount).any { hasExternalDrawing(node.getChildAt(it)) })
+
+    private fun hasStableLayout(current: View) =
+        current.isLaidOut && !current.isLayoutRequested && current.width > 0 && current.height > 0
+
+    private fun updateBounds(current: View, display: ScreenDisplay) {
+        val location = IntArray(2)
+        current.getLocationOnScreen(location)
+        val (x, y) = location
+        recordBounds(ScreenBounds(x, y, x + current.width, y + current.height), display)
+    }
+
     override suspend fun awaitCaptureProtection(requestId: String): LocalUiCaptureProtection = withContext(Dispatchers.Main.immediate) {
         val ownedView = view ?: throw ControlRequestException("SCREEN_LOCAL_UI_NOT_READY")
         var result: LocalUiCaptureProtection? = null
@@ -90,17 +105,23 @@ class PhoneControlOverlay(
         protectionChanges.value = protectionGeneration
     }
     @Suppress("DEPRECATION")
-    private fun currentDisplay(): ScreenDisplay? = try {
+    private fun currentDisplay(): ScreenDisplay? = screenCall({ failure ->
+        geometryProvable = false
+        screenFailure(failure, null)
+    }) {
         val metrics = manager.maximumWindowMetrics.bounds
         ScreenDisplay(metrics.width(), metrics.height(), manager.defaultDisplay.rotation)
             .takeIf { it.widthPixels > 0 && it.heightPixels > 0 }
-    } catch (_: RuntimeException) { geometryProvable = false; null }
+    }
+
+    private fun ScreenBounds.inside(display: ScreenDisplay) =
+        left >= 0 && top >= 0 && right <= display.widthPixels && bottom <= display.heightPixels && right > left && bottom > top
+
     private fun recordBounds(actual: ScreenBounds, display: ScreenDisplay) {
         // 内容触发重新布局时，只有实际保护区域或显示变化才淘汰在途截图。
         if (bounds == actual && historyDisplay == display) return
         if (historyDisplay == null) historyDisplay = display
-        if (historyDisplay != display || actual.left < 0 || actual.top < 0 || actual.right > display.widthPixels ||
-            actual.bottom > display.heightPixels || actual.right <= actual.left || actual.bottom <= actual.top) geometryProvable = false
+        if (historyDisplay != display || !actual.inside(display)) geometryProvable = false
         bounds = actual
         historyBottom = maxOf(historyBottom, actual.bottom)
         changedProtection()
@@ -155,7 +176,12 @@ class PhoneControlOverlay(
     }
 
     private fun confirmationParameters(raw: String?): JsonValue.JObject {
-        val parameters = try { raw?.let { JsonFields.obj(Json.parse(it)) } } catch (_: JsonError) { null }
+        val parameters = try {
+            raw?.let { JsonFields.obj(Json.parse(it)) }
+        } catch (failure: JsonError) {
+            // 错误可能携带短信字段，不能在诊断中暴露原始文本。
+            screenFailure(failure, null)
+        }
         return parameters ?: unavailableParameters()
     }
 
@@ -223,30 +249,27 @@ class PhoneControlOverlay(
             }
         layout.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             if (view === layout) {
-                val location = IntArray(2); layout.getLocationOnScreen(location)
                 val display = currentDisplay()
-                if (display != null) recordBounds(ScreenBounds(location[0], location[1], location[0] + layout.width, location[1] + layout.height), display)
+                if (display != null) updateBounds(layout, display)
                 else geometryProvable = false
             }
         }
         try {
             requirePresentationCurrent()
             manager.addView(layout, params)
-        } catch (_: WindowManager.BadTokenException) {
+        } catch (failure: WindowManager.BadTokenException) {
             layout.deactivate()
-            throw ControlRequestException("LOCAL_CONFIRMATION_UI_UNAVAILABLE")
-        } catch (_: WindowManager.InvalidDisplayException) {
+            throw ControlRequestException("LOCAL_CONFIRMATION_UI_UNAVAILABLE").initCause(failure)
+        } catch (failure: WindowManager.InvalidDisplayException) {
             layout.deactivate()
-            throw ControlRequestException("LOCAL_CONFIRMATION_UI_UNAVAILABLE")
+            throw ControlRequestException("LOCAL_CONFIRMATION_UI_UNAVAILABLE").initCause(failure)
         }
         view = layout
-        // addView 可能与断线并发。在当前主线程调用返回之前撤下失权的窗口。
-        try { requirePresentationCurrent() }
-        catch (failure: Exception) {
-            owner?.let { request ->
-                runCatching { release(request) }.onFailure(failure::addSuppressed)
-            }
-            throw failure
+        // addView 可能与断线并发。撤下窗口时的异常由 use 附到原失败上，不覆盖原取消或拒绝。
+        var retained = false
+        AutoCloseable { if (!retained) owner?.let(::release) }.use {
+            requirePresentationCurrent()
+            retained = true
         }
     }
 

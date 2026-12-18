@@ -22,6 +22,12 @@ internal class ScreenshotBufferOwner : AutoCloseable {
 
     override fun close() {
         // close 也可能由任意线程上的取消回调调用；释放异常不能逃出该回调。
-        buffer.getAndSet(null)?.let { owned -> runCatching { owned.close() } }
+        val owned = buffer.getAndSet(null) ?: return
+        try {
+            screenOr(Unit) { owned.close() }
+        } catch (failure: kotlinx.coroutines.CancellationException) {
+            // 外层任务的取消已由协程传播，关闭时不能用另一份取消异常覆盖它。
+            screenFailure(failure, Unit)
+        }
     }
 }

@@ -102,11 +102,11 @@ internal class LocalOverlayWindowObserver(
     fun attachedWindowId(): Int? {
         val view = registeredView?.takeIf { it.isAttachedToWindow } ?: return null
         registeredWindowId?.let { return it }
-        return runCatching {
+        return screenOr(null) {
             val node = view.createAccessibilityNodeInfo()
             try { node.windowId.takeIf { it in 0 until Int.MAX_VALUE } }
             finally { recycleWindowInfo(node) }
-        }.getOrNull().also { registeredWindowId = it }
+        }.also { registeredWindowId = it }
     }
 
     override fun removeViewImmediate(view: View) {
@@ -170,7 +170,7 @@ object ScreenAccessibilityConnection {
         // system-bound instance for a later explicit local authorization.
         clearWindowState()
         changed()
-        listeners.forEach { runCatching { it() } }
+        notifyDisconnected()
     }
     internal fun disconnect(service: ScreenAccessibilityService) {
         val current = reference.get()
@@ -179,8 +179,12 @@ object ScreenAccessibilityConnection {
         ScreenHostRegistry.setAccessibilityConnected(false)
         clearWindowState()
         changed()
-        listeners.forEach { runCatching { it() } }
+        notifyDisconnected()
     }
+    private fun notifyDisconnected() {
+        listeners.forEach { listener -> screenOr(Unit, listener) }
+    }
+
     /** Called for feedback interruption as well as an actual service disconnect. */
     fun addDisconnectListener(listener: () -> Unit): AutoCloseable {
         listeners += listener
@@ -217,45 +221,53 @@ object ScreenAccessibilityConnection {
         isPassiveStatusEvent: () -> Boolean = { false },
         observe: () -> ObservedWindows?,
     ) {
-        // 外部应用的内容变化不满足本机浮层或系统状态栏例外，直接使旧快照失效。
-        val foreignContentChange = eventType != AccessibilityEvent.TYPE_WINDOWS_CHANGED &&
-            eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && eventPackage != null &&
-            eventPackage != SYSTEM_UI && eventPackage != service?.packageName
-        val shouldObserve = synchronized(windowStateLock) {
-            // 曾卸载的另一个窗口可能已被第三方复用，有待核实的 ID 时仍检查归属。
-            val otherDetachedWindow = detachedOverlayId?.let { it != windowId } == true
-            val statusEventWithBaseline = eventPackage == SYSTEM_UI && verifiedStatusBars != null
-            (snapshotTargets != null || statusEventWithBaseline) && (!foreignContentChange || otherDetachedWindow)
-        }
-        val observed = if (shouldObserve) observe() else null
+        val foreign = isForeignContent(eventType, eventPackage)
+        val observed = if (shouldObserve(eventPackage, windowId, foreign)) observe() else null
         val statusWindow = observed?.targets?.any { it.id == windowId && it.isStatusBar() } == true
         val statusText = statusWindow && isStatusTextEvent()
-        if (requiresInvalidation(eventType, eventPackage, windowId, observed, statusText)) {
-            // 系统可能同时上报网速文字和状态栏根变化。取帧仍须失效，操控执行前重新读全量快照比对。
-            var canDefer = false
-            var canDeferForeground = false
-            if (statusWindow) {
-                val (knownSpeedBar, knownStatusBar) = synchronized(windowStateLock) {
-                    val knownSpeed = snapshotTargets == observed?.targets && windowId in snapshotNetworkSpeedWindows
-                    val knownBar = verifiedStatusBars?.let { it.targets == observed?.targets && windowId in it.ids } == true
-                    knownSpeed to knownBar
-                }
-                val knownSubtree = (knownSpeedBar || knownStatusBar) && isStatusSubtreeEvent()
-                canDefer = knownSpeedBar && knownSubtree
-                canDeferForeground = knownStatusBar && (statusText || knownSubtree || isPassiveStatusEvent())
-            }
-            if (!canDefer && !canDeferForeground) synchronized(windowStateLock) {
-                snapshotTargets = null
-                observedAuxiliary = null
-                snapshotNetworkSpeedWindows = emptySet()
-                verifiedStatusBars = null
-                if (foreignContentChange && detachedOverlayId == windowId) detachedOverlayId = null
-            }
-            changed(eventType, deferControlCheck = canDefer, deferForegroundCheck = canDefer || canDeferForeground)
-        } else if (statusText) {
+        if (!requiresInvalidation(eventType, eventPackage, windowId, observed, statusText)) {
             // 已核实的状态栏叶文字只推进捕获代次，使旧帧和截断快照过期。
-            changed(deferControlCheck = true)
+            if (statusText) changed(deferControlCheck = true)
+            return
         }
+        val (deferControl, deferForeground) = if (statusWindow) {
+            statusBarChecks(windowId, observed, statusText, isStatusSubtreeEvent, isPassiveStatusEvent)
+        } else false to false
+        if (!deferControl && !deferForeground) invalidateSnapshot(foreign, windowId)
+        changed(eventType, deferControlCheck = deferControl, deferForegroundCheck = deferControl || deferForeground)
+    }
+
+    private fun invalidateSnapshot(foreign: Boolean, windowId: Int) = synchronized(windowStateLock) {
+        snapshotTargets = null
+        observedAuxiliary = null
+        snapshotNetworkSpeedWindows = emptySet()
+        verifiedStatusBars = null
+        if (foreign && detachedOverlayId == windowId) detachedOverlayId = null
+    }
+
+    private fun isForeignContent(type: Int, source: String?) =
+        type != AccessibilityEvent.TYPE_WINDOWS_CHANGED && type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            source != null && source != SYSTEM_UI && source != service?.packageName
+
+    private fun shouldObserve(eventPackage: String?, windowId: Int, foreign: Boolean) = synchronized(windowStateLock) {
+        // 曾卸载的另一个窗口可能已被第三方复用，有待核实的 ID 时仍检查归属。
+        val otherDetachedWindow = detachedOverlayId?.let { it != windowId } == true
+        val statusEventWithBaseline = eventPackage == SYSTEM_UI && verifiedStatusBars != null
+        (snapshotTargets != null || statusEventWithBaseline) && (!foreign || otherDetachedWindow)
+    }
+
+    /** 系统可能同时上报网速文字和状态栏根变化。取帧仍须失效，操控执行前重新读全量快照比对。 */
+    private fun statusBarChecks(windowId: Int, observed: ObservedWindows?, statusText: Boolean,
+        subtree: () -> Boolean, passive: () -> Boolean): Pair<Boolean, Boolean> {
+        val (knownSpeedBar, knownStatusBar) = synchronized(windowStateLock) {
+            val knownSpeed = snapshotTargets == observed?.targets && windowId in snapshotNetworkSpeedWindows
+            val knownBar = verifiedStatusBars?.let { it.targets == observed?.targets && windowId in it.ids } == true
+            knownSpeed to knownBar
+        }
+        val knownSubtree = (knownSpeedBar || knownStatusBar) && subtree()
+        val control = knownSpeedBar && knownSubtree
+        val foreground = knownStatusBar && (statusText || knownSubtree || passive())
+        return control to foreground
     }
 
     /**
@@ -269,68 +281,67 @@ object ScreenAccessibilityConnection {
         observed: ObservedWindows?,
         statusText: Boolean = false,
     ): Boolean {
-        val currentServicePackage = service?.packageName
+        val observedEvent = observed?.let { WindowEvent(eventType, eventPackage, windowId, it, service?.packageName) }
         return synchronized(windowStateLock) {
-            if (observed == null) {
+            if (observedEvent == null) {
                 observedAuxiliary = null
                 return@synchronized true
             }
-            val windowsChanged = eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
-            val structural = windowsChanged || eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-            val targetEvent = observed.targets.any { it.id == windowId }
-            val liveOverlay = windowId in observed.ownOverlayIds
-            val detachedOverlay = detachedOverlayId == windowId
-            val ownedOverlayEvent = !targetEvent && (liveOverlay || detachedOverlay) &&
-                (structural || eventPackage == null || eventPackage == currentServicePackage)
+            observedEvent.invalidates(statusText)
+        }
+    }
+
+    /** 在同一把锁内比较本次事件和上次快照，并推进辅助窗口基线。 */
+    private class WindowEvent(
+        val type: Int, val packageName: String?, val id: Int, val observed: ObservedWindows, val servicePackage: String?,
+    ) {
+        private val targetEvent = observed.targets.any { it.id == id }
+        private val liveOverlay = id in observed.ownOverlayIds
+        private val windowsChanged = type == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+
+        private fun isOwnedOverlay(detached: Boolean) = !targetEvent && (liveOverlay || detached) &&
+            (windowsChanged || type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                packageName == null || packageName == servicePackage)
+
+        private fun isAuxiliaryChange(changed: Boolean, previous: Set<ScreenWindowState>?) =
+            windowsChanged && !targetEvent && changed && (id !in 1 until Int.MAX_VALUE ||
+                previous?.any { it.id == id } == true || observed.auxiliary.any { it.id == id })
+
+        fun invalidates(statusText: Boolean): Boolean {
+            val detachedOverlay = detachedOverlayId == id
+            val ownedOverlayEvent = isOwnedOverlay(detachedOverlay)
             val previousAuxiliary = observedAuxiliary
-            val targetUnchanged = snapshotTargets?.let { it == observed.targets } == true
+            val targetUnchanged = snapshotTargets == observed.targets
             val auxiliaryChanged = previousAuxiliary != null && previousAuxiliary != observed.auxiliary
-            val auxiliaryEvent = windowsChanged && !targetEvent && auxiliaryChanged &&
-                (windowId !in 1 until Int.MAX_VALUE || previousAuxiliary?.any { it.id == windowId } == true ||
-                    observed.auxiliary.any { it.id == windowId })
+            val auxiliaryEvent = isAuxiliaryChange(auxiliaryChanged, previousAuxiliary)
             observedAuxiliary = observed.auxiliary
             // 只有完整业务树中核实过的网速窗口才可豁免操控代次和布局事件。
-            val verifiedStatusText = statusText && windowId in snapshotNetworkSpeedWindows
+            val verifiedStatusText = statusText && id in snapshotNetworkSpeedWindows
             val invalidate = !targetUnchanged || !(ownedOverlayEvent || auxiliaryEvent || verifiedStatusText)
             if (snapshotTargets != null && Log.isLoggable(SCREEN_TRACE, Log.DEBUG)) {
                 val rootlessTargets = observed.targets.count { it.packageName == null }
                 val rootlessOverlays = observed.auxiliary.count { it.packageName == null }
-                Log.d(SCREEN_TRACE, "WINDOW_EVENT type=$eventType sameTargets=$targetUnchanged ownedOverlay=$ownedOverlayEvent " +
+                Log.d(SCREEN_TRACE, "WINDOW_EVENT type=$type sameTargets=$targetUnchanged ownedOverlay=$ownedOverlayEvent " +
                     "liveOverlay=$liveOverlay detachedOverlay=$detachedOverlay auxiliaryChanged=$auxiliaryChanged " +
                     "rootlessOwned=$rootlessOverlays rootlessTargets=$rootlessTargets statusText=$verifiedStatusText invalidate=$invalidate")
             }
-            invalidate
+            return invalidate
         }
     }
 
-    /** 读取当前窗口的保守指纹；任一步异常都返回 null，由调用方按未知事件失效。 */
-    internal fun observeWindows(activeService: ScreenAccessibilityService): ObservedWindows? {
-        val current = try { activeService.windows.orEmpty() } catch (_: RuntimeException) { return null }
-        val states = ArrayList<ScreenWindowState>()
-        try {
-            for (window in current) {
-                val rect = Rect()
-                window.getBoundsInScreen(rect)
-                val root = try { window.root } catch (_: RuntimeException) { null }
-                val rootPackage = try { root?.packageName?.toString() }
+    /** 读取当前窗口的保守指纹。无法正常枚举时按未知事件失效。 */
+    internal fun observeWindows(activeService: ScreenAccessibilityService): ObservedWindows? = screenOr(null) {
+        val current = activeService.windows.orEmpty()
+        val states = try {
+            current.map { window ->
+                val root = screenOr(null) { window.root }
+                try { window.snapshotState(root?.packageName?.toString()) }
                 finally { root?.let(::recycleWindowInfo) }
-                val state = ScreenWindowState(
-                    id = window.id,
-                    type = window.type,
-                    layer = window.layer,
-                    active = window.isActive,
-                    focused = window.isFocused,
-                    bounds = ScreenBounds(rect.left, rect.top, rect.right, rect.bottom),
-                    packageName = rootPackage,
-                )
-                states += state
             }
-        } catch (_: RuntimeException) {
-            return null
         } finally {
             current.forEach(::recycleWindowInfo)
         }
-        return classifyWindows(activeService, states)
+        classifyWindows(activeService, states)
     }
 
     /** 快照和事件共用浮层判定。根为空时只使用本服务已知的确切窗口 ID。 */
@@ -409,12 +420,19 @@ private fun ScreenWindowState.isCompatibleOwnOverlay(ownPackage: String): Boolea
     type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && id in 0 until Int.MAX_VALUE &&
         (packageName == null || packageName == ownPackage)
 
+internal fun AccessibilityWindowInfo.snapshotState(packageName: String?): ScreenWindowState {
+    val rect = Rect()
+    getBoundsInScreen(rect)
+    return ScreenWindowState(id, type, layer, isActive, isFocused,
+        ScreenBounds(rect.left, rect.top, rect.right, rect.bottom), packageName)
+}
+
 @Suppress("DEPRECATION")
-private fun recycleWindowInfo(value: AccessibilityWindowInfo) =
+internal fun recycleWindowInfo(value: AccessibilityWindowInfo) =
     recycleAccessibilityResource("SCREEN_WINDOW_RECYCLE_FAILED", value::recycle)
 
 @Suppress("DEPRECATION")
-private fun recycleWindowInfo(value: AccessibilityNodeInfo) =
+internal fun recycleWindowInfo(value: AccessibilityNodeInfo) =
     recycleAccessibilityResource("SCREEN_NODE_RECYCLE_FAILED", value::recycle)
 
 /** 兼容旧版 Android 对重复回收抛出的状态异常，诊断只记录固定分类。 */
