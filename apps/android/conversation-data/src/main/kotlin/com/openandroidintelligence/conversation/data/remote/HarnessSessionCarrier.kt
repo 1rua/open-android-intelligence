@@ -12,7 +12,6 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.concurrent.ConcurrentHashMap
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -250,11 +249,9 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
 
     override fun questionControlFrames(): Flow<JsonValue> = flow {
         questionConnectionLocks(channel).harnessControl.withLock {
-            try {
+            remoteOperation {
                 stream("session/control", obj()).collect { emit(it) }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
+            }.onFailure {
                 // 旧 Host 的控制流不可用时，保留原有消息和审批订阅。
                 GatewayLog.protocolEvidence("question.control", mapOf("code" to "QUESTION_CONTROL_UNAVAILABLE"))
             }
@@ -364,13 +361,11 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         val previous = modelWrites.put(sessionId, completion)
         var failure: Exception? = null
         try {
-            previous?.join()
-            val result = invoke("session/selectModel", obj("request" to obj(*request.toTypedArray())))
-            return result.at("selected").harnessSelectionOrNull()
-                ?: throw RemoteSessionException("REMOTE_MODEL_NOT_CONFIRMED")
-        } catch (cause: Exception) {
-            failure = cause
-            throw cause
+            return runCatching {
+                previous?.join()
+                val result = invoke("session/selectModel", obj("request" to obj(*request.toTypedArray())))
+                result.at("selected").harnessSelectionOrNull() ?: throw RemoteSessionException("REMOTE_MODEL_NOT_CONFIRMED")
+            }.onFailure { failure = it as? Exception }.getOrThrow()
         } finally {
             fun finish() {
                 // 已等待的请求保留原回执；处理回执后重新提交的消息读取最新登记。
@@ -409,70 +404,6 @@ internal fun sessionHistoryPage(result: JsonValue): RemoteHistoryPage {
     } else null
     val activeTurnId = result.text("activeTurnId")?.takeIf { it.isNotBlank() }
     return RemoteHistoryPage(records, next, cursor, activeTurnId, activityKnown = true)
-}
-
-/** Harness session/page 允许省略可选 activeTurnId；缺失时必须结合流式基线与 turn 生命周期判定活跃态。 */
-internal fun harnessHistoryPage(result: JsonValue): RemoteHistoryPage {
-    val base = sessionHistoryPage(result)
-    val explicitField = result.at("activeTurnId")
-    if (explicitField != null) {
-        val activeTurnId = (explicitField as? JsonValue.JString)?.value?.takeIf { it.isNotBlank() }
-        if (activeTurnId != null || explicitField is JsonValue.JNull) {
-            return base.copy(activeGenerationId = activeTurnId, activityKnown = true, explicitActiveGenerationId = activeTurnId)
-        }
-    }
-    var openTurn: String? = null
-    var openTurnNumber: String? = null
-    var sawTurnEnd = false
-    var activityAfterLastTurnEnd = false
-    base.records.forEachIndexed { index, record ->
-        val event = record.at("event") ?: record
-        when (event.text("type")) {
-            "turn/start" -> {
-                val data = event.at("data")
-                val turnId = data?.text("turnId")?.takeIf { it.isNotBlank() }
-                val turnNumber = data?.number("turn")?.toString()
-                openTurn = turnId ?: turnNumber ?: "event:${event.number("seq") ?: index}"
-                openTurnNumber = turnNumber
-                activityAfterLastTurnEnd = true
-            }
-            "turn/end" -> {
-                val data = event.at("data")
-                val endedId = data?.text("turnId")?.takeIf { it.isNotBlank() }
-                val endedNumber = data?.number("turn")?.toString()
-                val matchesOpen = openTurn == null ||
-                    (endedId == null && endedNumber == null) ||
-                    endedId == openTurn ||
-                    endedNumber == openTurn ||
-                    (endedNumber != null && endedNumber == openTurnNumber)
-                if (matchesOpen) {
-                    openTurn = null
-                    openTurnNumber = null
-                }
-                sawTurnEnd = true
-                activityAfterLastTurnEnd = false
-            }
-            "user/message", "assistant/message", "tool/call", "tool/result" -> {
-                if (sawTurnEnd) activityAfterLastTurnEnd = true
-            }
-        }
-    }
-    val activeAttempt = result.at("assistantStream")?.at("activeAttempt") as? JsonValue.JObject
-    if (activeAttempt != null) {
-        val attemptTurn = openTurn
-            ?: activeAttempt.number("turn")?.toString()
-            ?: activeAttempt.text("attemptId")?.takeIf { it.isNotBlank() }
-        if (attemptTurn != null) {
-            return base.copy(activeGenerationId = attemptTurn, activityKnown = true)
-        }
-    }
-    if (openTurn != null) {
-        return base.copy(activeGenerationId = openTurn, activityKnown = true)
-    }
-    if (sawTurnEnd && !activityAfterLastTurnEnd) {
-        return base.copy(activeGenerationId = null, activityKnown = true)
-    }
-    return base.copy(activeGenerationId = null, activityKnown = false)
 }
 
 internal fun parseSelection(value: JsonValue): RemoteModelSelection = RemoteModelSelection(

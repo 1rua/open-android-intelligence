@@ -31,23 +31,35 @@ internal fun remoteConversationFailure(value: JsonValue, fallbackCode: String? =
     val rawText = fields.firstNotNullOfOrNull { it.stringValue()?.takeIf(String::isNotBlank) }
         ?: first("rawText", "rawError", "errorText", "raw", "text")
     val shown = listOfNotNull(code, message, reason, rawText).toSet()
-    val details = buildList {
-        val keys = listOf("detail", "details", "data", "additionalDetails", "codexErrorInfo", "httpStatusCode",
-            "status", "statusCode", "requestId", "request_id", "codex_error_info",
-            "message", "reason", "code", "rawText", "rawError", "errorText", "raw", "text")
-        for (node in fields) {
-            for (key in keys) {
-                if (node == value && node != error && key in setOf("status", "requestId", "request_id")) continue
-                val field = node.present(key) ?: continue
-                // 上游子树已按字段展开，仅保留外层附带的其他详情。
-                val detail = if (key == "details" && field is JsonValue.JObject && upstream != null) {
-                    JsonValue.JObject(field.fields.filter { it.first != "upstream" }).takeIf { it.fields.isNotEmpty() }
-                } else field
-                detail?.diagnosticText()?.takeUnless { it in shown }?.let(::add)
-            }
-        }
-    }.distinct().joinToString("\n").takeIf(String::isNotBlank)
+    val details = failureDetails(fields, value, error, upstream, shown)
     return ConversationFailure(ConversationFailureOrigin.REMOTE, code, message, reason, details, rawText)
+}
+
+private fun failureDetails(
+    fields: List<JsonValue>, value: JsonValue, error: JsonValue, upstream: JsonValue?, shown: Set<String>,
+): String? = buildList {
+    val keys = listOf("detail", "details", "data", "additionalDetails", "codexErrorInfo", "httpStatusCode",
+        "status", "statusCode", "requestId", "request_id", "codex_error_info",
+        "message", "reason", "code", "rawText", "rawError", "errorText", "raw", "text")
+    for (node in fields) {
+        for (key in keys) {
+            if (skipEnvelopeField(node, value, error, key)) continue
+            val field = node.present(key) ?: continue
+            // 上游子树已按字段展开，仅保留外层附带的其他详情。
+            val detail = if (key == "details" && field is JsonValue.JObject && upstream != null) {
+                JsonValue.JObject(field.fields.filter { it.first != "upstream" }).takeIf { it.fields.isNotEmpty() }
+            } else field
+            detail?.diagnosticText()?.takeUnless { it in shown }?.let(::add)
+        }
+    }
+}.distinct().joinToString("\n").takeIf(String::isNotBlank)
+
+private fun skipEnvelopeField(node: JsonValue, value: JsonValue, error: JsonValue, key: String) =
+    node == value && node != error && key in setOf("status", "requestId", "request_id")
+
+/** 只有普通的远端读写错误可交给调用方呈现，取消及系统错误继续传递。 */
+internal inline fun <T> remoteOperation(block: () -> T): Result<T> = runCatching(block).onFailure { failure ->
+    if (failure is kotlinx.coroutines.CancellationException || failure !is Exception) throw failure
 }
 
 internal fun Throwable.conversationFailure(): ConversationFailure? = when (this) {

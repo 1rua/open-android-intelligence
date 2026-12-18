@@ -42,39 +42,61 @@ internal class RemoteApprovalInbox(private val clock: () -> Long) {
     fun accept(conversationId: String, sessionId: String, frame: RemoteFollowFrame): List<VerifiedConversationEvent> {
         val value = frame.value
         if (frame.approvalJournal) {
-            val call = journals.getOrPut(conversationId, ::RemoteApprovalJournal).accept(value) ?: return emptyList()
-            return reconcile(CallKey(conversationId, call))
+            return acceptJournal(conversationId, value)
         }
         val source = frame.approvalSource ?: return emptyList()
         when (value.text("type")) {
             "waterfall" -> {
-                if (value.text("event") != "approval/request" || value.text("agentId") != sessionId) return emptyList()
-                val handle = value.text("eventId") ?: return emptyList()
-                val body = value.at("request") ?: return emptyList()
-                val call = body.text("callId")?.takeIf { it.isNotBlank() }?.let { CallKey(conversationId, it) }
-                return request(Key(conversationId, source.identity, handle), source, body, standardOptions, Waterfall(call))
+                return waterfallRequest(conversationId, sessionId, source, value)
             }
             "cancel" -> {
-                if (!matchesSession(value, sessionId)) return emptyList()
-                val handle = value.text("eventId") ?: return emptyList()
-                val entry = byKey[Key(conversationId, source.identity, handle)] ?: return emptyList()
-                if (entry.deliveryClosed || entry.terminal != null) return emptyList()
-                // 清理会通知未胜出的订阅，也可能来自宿主取消。两种情况无法从这一帧区分。
-                entry.deliveryClosed = true
-                entry.awaitingJournal = false
-                return listOf(resolution(entry, ApprovalOutcome.UNKNOWN, decidedAt = null))
+                return cancelRequest(conversationId, sessionId, source, value)
             }
         }
         val event = value.at("event") ?: value
         val type = event.text("type") ?: value.text("event")
         val body = event.at("data") ?: value.at("payload") ?: event
         if (type in resolutionTypes) {
-            if (!matchesSession(body, sessionId)) return emptyList()
-            val handle = body.text("approvalId") ?: body.text("requestHandle") ?: return emptyList()
-            val outcome = approvalOutcome(body.text("outcome") ?: body.text("decision")) ?: return emptyList()
-            val entry = byKey[Key(conversationId, source.identity, handle)] ?: return emptyList()
-            return listOfNotNull(resolve(entry, outcome, approvalDecisionTime(body)))
+            return resolveRequest(conversationId, sessionId, source, body)
         }
+        return acceptRequest(conversationId, sessionId, source, value, type, body)
+    }
+
+    private fun acceptJournal(conversationId: String, value: JsonValue): List<VerifiedConversationEvent> {
+        val call = journals.getOrPut(conversationId, ::RemoteApprovalJournal).accept(value) ?: return emptyList()
+        return reconcile(CallKey(conversationId, call))
+    }
+
+    private fun waterfallRequest(conversationId: String, sessionId: String, source: RemoteApprovalSource, value: JsonValue): List<VerifiedConversationEvent> {
+        if (value.text("event") != "approval/request" || value.text("agentId") != sessionId) return emptyList()
+        val handle = value.text("eventId") ?: return emptyList()
+        val body = value.at("request") ?: return emptyList()
+        val call = body.text("callId")?.takeIf { it.isNotBlank() }?.let { CallKey(conversationId, it) }
+        return request(Key(conversationId, source.identity, handle), source, body, standardOptions, Waterfall(call))
+    }
+
+    private fun cancelRequest(conversationId: String, sessionId: String, source: RemoteApprovalSource, value: JsonValue): List<VerifiedConversationEvent> {
+        if (!matchesSession(value, sessionId)) return emptyList()
+        val handle = value.text("eventId") ?: return emptyList()
+        val entry = byKey[Key(conversationId, source.identity, handle)] ?: return emptyList()
+        if (entry.deliveryClosed || entry.terminal != null) return emptyList()
+        // 清理会通知未胜出的订阅，也可能来自宿主取消。两种情况无法从这一帧区分。
+        entry.deliveryClosed = true
+        entry.awaitingJournal = false
+        return listOf(resolution(entry, ApprovalOutcome.UNKNOWN, decidedAt = null))
+    }
+
+    private fun resolveRequest(conversationId: String, sessionId: String, source: RemoteApprovalSource, body: JsonValue): List<VerifiedConversationEvent> {
+        if (!matchesSession(body, sessionId)) return emptyList()
+        val handle = body.text("approvalId") ?: body.text("requestHandle") ?: return emptyList()
+        val outcome = approvalOutcome(body.text("outcome") ?: body.text("decision")) ?: return emptyList()
+        val entry = byKey[Key(conversationId, source.identity, handle)] ?: return emptyList()
+        return listOfNotNull(resolve(entry, outcome, approvalDecisionTime(body)))
+    }
+
+    private fun acceptRequest(
+        conversationId: String, sessionId: String, source: RemoteApprovalSource, value: JsonValue, type: String?, body: JsonValue,
+    ): List<VerifiedConversationEvent> {
         val method = value.text("method")
         // 问答需要答案内容。当前答复接口的二选一对问答都会结算为取消。
         if (method == "cursor/ask_question") return emptyList()
@@ -105,8 +127,7 @@ internal class RemoteApprovalInbox(private val clock: () -> Long) {
         if (call != null) byCall.getOrPut(call) { mutableSetOf() }.add(entry)
         val now = clock()
         val conversationId = ConversationId(key.conversationId)
-        val command = value.text("command") ?: value.text("toolName")
-            ?: value.at("toolCall")?.text("title") ?: value.text("title") ?: Json.canonical(value)
+        val command = approvalCommand(value)
         val reason = value.text("reason") ?: ""
         val eventId = "approval:${entry.id.value}"
         if (options.isEmpty()) return listOf(VerifiedConversationEvent.ApprovalTextFallback(eventId, now, conversationId,
@@ -115,6 +136,9 @@ internal class RemoteApprovalInbox(private val clock: () -> Long) {
             requestedAt = now, expiresAt = Long.MAX_VALUE)
         return listOf(VerifiedConversationEvent.ApprovalRequested(eventId, now, request, conversationId)) + call?.let(::reconcile).orEmpty()
     }
+
+    private fun approvalCommand(value: JsonValue): String = value.text("command") ?: value.text("toolName")
+        ?: value.at("toolCall")?.text("title") ?: value.text("title") ?: Json.canonical(value)
 
     private fun reconcile(call: CallKey): List<VerifiedConversationEvent.ApprovalResolved> {
         val candidates = byCall[call] ?: return emptyList()
@@ -149,20 +173,13 @@ internal class RemoteApprovalInbox(private val clock: () -> Long) {
     suspend fun submit(id: ApprovalId, choice: ApprovalChoice, isCurrent: (String) -> Boolean): ApprovalSubmissionResult {
         val (entry, source) = synchronized(this) {
             val bound = byId[id] ?: return ApprovalSubmissionResult(ApprovalSubmissionOutcome.NOT_FOUND)
-            if (!isCurrent(bound.key.conversationId)) {
-                return ApprovalSubmissionResult(ApprovalSubmissionOutcome.NOT_FOUND, errorCode = "APPROVAL_SCOPE_MISMATCH")
-            }
-            bound.terminal?.let { return it }
-            if (bound.deliveryClosed) return unknownApprovalResult("APPROVAL_DELIVERY_CLOSED")
-            if (choice !in bound.choices) return ApprovalSubmissionResult(ApprovalSubmissionOutcome.UNSUPPORTED)
-            bound.receipt?.let { return it }
-            if (bound.submitting) return unknownApprovalResult("APPROVAL_SUBMISSION_IN_FLIGHT")
+            submissionBlocker(bound, choice, isCurrent)?.let { return it }
             bound.submitting = true
             bound to bound.source
         }
         val key = entry.key
         var attempted = false
-        val result = try {
+        val result = runCatching {
             currentCoroutineContext().ensureActive()
             if (!isCurrent(key.conversationId)) {
                 ApprovalSubmissionResult(ApprovalSubmissionOutcome.NOT_FOUND, errorCode = "APPROVAL_SCOPE_MISMATCH")
@@ -170,21 +187,36 @@ internal class RemoteApprovalInbox(private val clock: () -> Long) {
                 attempted = true
                 source.submit(key.handle, RemoteLocalIds.decode(key.conversationId), choice)
             }
-        } catch (cancelled: CancellationException) {
-            synchronized(this) {
-                entry.submitting = false
-                if (attempted) entry.receipt = unknownApprovalResult("APPROVAL_DELIVERY_UNKNOWN")
+        }.getOrElse { failure ->
+            if (failure is CancellationException) {
+                synchronized(this) {
+                    entry.submitting = false
+                    if (attempted) entry.receipt = unknownApprovalResult("APPROVAL_DELIVERY_UNKNOWN")
+                }
+                throw failure
             }
-            throw cancelled
-        } catch (failure: RemoteRpcException) {
-            failure.toApprovalResult()
-        } catch (failure: RemoteSessionException) {
-            approvalRejection(failure.code)
-        } catch (_: Exception) {
-            // 缺少传输层证据时，无法安全地判断宿主是否已接到决策。
-            unknownApprovalResult("APPROVAL_DELIVERY_UNKNOWN")
+            approvalFailure(failure)
         }
         return finish(entry, result)
+    }
+
+    private fun submissionBlocker(bound: Entry, choice: ApprovalChoice, isCurrent: (String) -> Boolean): ApprovalSubmissionResult? {
+        if (!isCurrent(bound.key.conversationId)) {
+            return ApprovalSubmissionResult(ApprovalSubmissionOutcome.NOT_FOUND, errorCode = "APPROVAL_SCOPE_MISMATCH")
+        }
+        bound.terminal?.let { return it }
+        if (bound.deliveryClosed) return unknownApprovalResult("APPROVAL_DELIVERY_CLOSED")
+        if (choice !in bound.choices) return ApprovalSubmissionResult(ApprovalSubmissionOutcome.UNSUPPORTED)
+        bound.receipt?.let { return it }
+        if (bound.submitting) return unknownApprovalResult("APPROVAL_SUBMISSION_IN_FLIGHT")
+        return null
+    }
+
+    private fun approvalFailure(failure: Throwable): ApprovalSubmissionResult = when (failure) {
+        is RemoteRpcException -> failure.toApprovalResult()
+        is RemoteSessionException -> approvalRejection(failure.code)
+        is Exception -> unknownApprovalResult("APPROVAL_DELIVERY_UNKNOWN")
+        else -> throw failure
     }
 
     @Synchronized

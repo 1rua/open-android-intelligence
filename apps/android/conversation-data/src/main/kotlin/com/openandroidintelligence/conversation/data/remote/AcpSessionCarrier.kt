@@ -14,7 +14,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
@@ -278,19 +277,14 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
                     }
                 }
                 try {
-                    val baseline = rpc.invoke("attention.follow", obj("enabled" to true), timeoutMs = 5_000)
-                    var revision = baseline.number("revision") ?: return@withLock
-                    onReady()
-                    for (event in events) {
-                        val next = event.number("revision") ?: continue
-                        if (next < revision) continue
-                        revision = next
-                        cursorQuestionRemoval(event)?.let { send(it) }
+                    remoteOperation {
+                        val baseline = rpc.invoke("attention.follow", obj("enabled" to true), timeoutMs = 5_000)
+                        val initial = baseline.number("revision") ?: return@withLock
+                        onReady()
+                        collectRemovals(events, initial) { send(it) }
+                    }.onFailure {
+                        GatewayLog.protocolEvidence("question.attention", mapOf("code" to "QUESTION_ATTENTION_UNAVAILABLE"))
                     }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    GatewayLog.protocolEvidence("question.attention", mapOf("code" to "QUESTION_ATTENTION_UNAVAILABLE"))
                 } finally {
                     onReady()
                     listener.cancel()
@@ -299,6 +293,18 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
                     }
                 }
             }
+        }
+    }
+
+    private suspend fun collectRemovals(
+        events: Channel<JsonValue>, initial: Long, publish: suspend (RemoteQuestionUpdate.Ended) -> Unit,
+    ) {
+        var revision = initial
+        for (event in events) {
+            val next = event.number("revision") ?: continue
+            if (next < revision) continue
+            revision = next
+            cursorQuestionRemoval(event)?.let { publish(it) }
         }
     }
 
@@ -357,18 +363,26 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
             val frame = event.data.at("frame") ?: return@mapNotNull null
             if (frame.text("method") != "session/update") return@mapNotNull null
             val params = frame.at("params") ?: return@mapNotNull null
-            val sessionId = params.text("sessionId")?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-            val streamId = event.data.text("streamId")?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-            // 显式订阅 ID 不携带会话标识，公告以帧内的会话为准。
-            if (streamId.startsWith("session:") && streamId != "session:$sessionId") return@mapNotNull null
-            val update = params.at("update") ?: return@mapNotNull null
-            if (update.text("sessionUpdate") != "available_commands_update") return@mapNotNull null
-            try {
-                RemoteCommandAnnouncement(sessionId, RemoteCommandCatalog.decode(update))
-            } catch (cause: RemoteSessionException) {
-                GatewayLog.protocolEvidence("command.catalog", mapOf("code" to cause.code))
-                null
-            }
+            decodeAnnouncement(params, event.data)
+        }
+    }
+
+    private fun decodeAnnouncement(params: JsonValue, data: JsonValue): RemoteCommandAnnouncement? {
+        val sessionId = params.text("sessionId")?.takeIf { it.isNotEmpty() } ?: return null
+        val streamId = data.text("streamId")?.takeIf { it.isNotEmpty() } ?: return null
+        // 显式订阅 ID 不携带会话标识，公告以帧内的会话为准。
+        if (streamId.startsWith("session:") && streamId != "session:$sessionId") return null
+        return decodeCommands(params, sessionId)
+    }
+
+    private fun decodeCommands(params: JsonValue, sessionId: String): RemoteCommandAnnouncement? {
+        val update = params.at("update") ?: return null
+        if (update.text("sessionUpdate") != "available_commands_update") return null
+        return try {
+            RemoteCommandAnnouncement(sessionId, RemoteCommandCatalog.decode(update))
+        } catch (cause: RemoteSessionException) {
+            GatewayLog.protocolEvidence("command.catalog", mapOf("code" to cause.code))
+            null
         }
     }
 
