@@ -10,11 +10,10 @@ upstream_commit: fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc
 
 # OAI 手机控制 RPC v1
 
-本契约是[架构重构规格](../specs/2026-11-13-dsh-remote-architecture-refactor.md)的目标接口，
+本契约是 [PROJECT.md](../../PROJECT.md) 所述 DSH Remote 架构的目标接口，
 供原生 DSH 工具、电脑本机 Bridge、Stdio MCP 和 Android 实现共用。
 `accepted` 表示设计已经确认；仓内已有运行时实现，最终同提交互操作、权限门禁和真机验收仍待完成。
-当前实现与验收证据见[验收索引](../reviews/2026-11-14-dsh-remote-acceptance-index.zh-CN.md)。
-上游接口事实与证据见[固定基线](../architecture/2026-11-13-dsh-remote-baseline.zh-CN.md)。
+上游接口基准与实现细节以仓库源码及对应测试为准（历史规格与验收索引详见 Git 历史）。
 
 ## 1. 权威与会话边界
 
@@ -91,7 +90,7 @@ ui.tap --request-id f4b76bb2-d134-419f-a948-65059486660b {"snapshotId":"snapshot
 | `request.status` | `targetRequestId`、`targetTaskSessionId`；经当前 control-bus 查询该可信拥有者的原最小回执，不恢复旧任务 | `android_request_status` |
 | `request.cancel` | `targetRequestId`；仅取消同一任务内该可信拥有者的指定请求，返回原请求的真实状态 | `android_cancel_request` |
 
-主动推送精确寻址当前账号中已选的 Host、Agent、工作区与会话，工作台当前选择保持原样。设置保存稳定身份，按用户展开动作读目录。每类推送内每个 Agent 选择一个目标会话。见[目标选择规格](../specs/2026-12-04-device-capability-authorization-ui-and-sms-send.md#推送目标)。
+主动推送精确寻址当前账号中已选的 Host、Agent、工作区与会话，工作台当前选择保持原样。设置保存稳定身份，按用户展开动作读目录。每类推送内每个 Agent 选择一个目标会话（历史目标选择规格见 Git 历史）。
 
 通知和短信分别受本机推送开关、范围、系统权限、账号身份、目标 Host 公钥和当前连接约束。手机在认证的 Remote 通道上向已选的原会话提交一条完整的中文消息。Harness 和 ACP 使用 `session/prompt`，Codex 使用 `turn/start`。每条消息只有一个文本块。通知包含「【通知】」、来源、可选标题、当地时间和数字时区偏移、完整正文。短信包含「【短信】」、发件人、当地时间和数字时区偏移、完整正文。保留原始正文中的空格和换行。超出上游或本机允许的大小时，按目标明确记录失败，不能截断或拆成多条消息重发。
 
@@ -121,7 +120,7 @@ ui.tap --request-id f4b76bb2-d134-419f-a948-65059486660b {"snapshotId":"snapshot
 
 `plugin.invoke` 使用 `pluginId: "org.openandroidintelligence.sms"`、手机目录返回的版本化 `capabilityId` 及 `method: "send"`。MCP 的 `android_send_sms` 复用同一调用、任务归属和回执。`params` 仅接受必选字符串 `recipient`、`text` 和可选非负整数 `subscriptionId`。边界由[发送 Schema](../../plugins/schemas/sms-send.json)和[短信插件声明](../../plugins/sms/manifest.json)定义。
 
-显式提供 `subscriptionId` 时，Android 只使用该活动订阅。无效值、不可用或绑定变化均在派发前拒绝，只有字段缺省才解析系统默认短信卡。系统默认卡必须有效且活动。实际选中的订阅绑定到请求，并在系统调用前复核。同一显式订阅不受系统默认卡切换影响。只读拒绝发送，手动在系统发送前取得本机确认，自动在本机策略允许且 `SEND_SMS`、`READ_PHONE_STATE` 和提供者就绪时执行。手动和自动均须核验实际调用身份、任务会话、授权代次、权限及最终系统发送栅栏。适用的后台和锁屏门禁仍独立生效。见[短信发送规格](../specs/2026-12-04-device-capability-authorization-ui-and-sms-send.md#短信发送)。
+显式提供 `subscriptionId` 时，Android 只使用该活动订阅。无效值、不可用或绑定变化均在派发前拒绝，只有字段缺省才解析系统默认短信卡。系统默认卡必须有效且活动。实际选中的订阅绑定到请求，并在系统调用前复核。同一显式订阅不受系统默认卡切换影响。只读拒绝发送，手动在系统发送前取得本机确认，自动在本机策略允许且 `SEND_SMS`、`READ_PHONE_STATE` 和提供者就绪时执行。手动和自动均须核验实际调用身份、任务会话、授权代次、权限及最终系统发送栅栏。适用的后台和锁屏门禁仍独立生效（历史短信发送规格见 Git 历史）。
 
 Android 在消费持久派发许可后，将本机授权终检与短信系统提交串行于安装策略写入。系统回执在锁外按分段汇总，`sent` 表示所有分段均收到系统发送成功回调。提交后切换本机模式，仍向原请求的有效连接交付已确认的原生分段统计。账本记录执行栅栏后，`not_started` 需要可信发送端口提供未派发证据。进入系统发送后，回执缺失、取消或中断且无法确定副作用时使用 `SMS_SEND_OUTCOME_UNKNOWN`，持久账本记录 `outcome_unknown/unknown`。调用者用原请求与任务引用查询回执，同一请求的重放仅返回已有状态，未知结果禁止自动重发。
 
