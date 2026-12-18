@@ -58,13 +58,13 @@ class AndroidCallLogCapabilityProvider(
         } catch (failure: CallLogProviderException) {
             failed(scope.policyRevision, failure.failure, started, readCount, acceptedCount)
         } catch (failure: CallLogPermissionRequiredException) {
-            failed(scope.policyRevision, CallLogProviderFailure.PERMISSION_REQUIRED, started, readCount, acceptedCount)
+            failed(scope.policyRevision, diagnosed(failure, CallLogProviderFailure.PERMISSION_REQUIRED), started, readCount, acceptedCount)
         } catch (failure: SecurityException) {
-            failed(scope.policyRevision, CallLogProviderFailure.PERMISSION_REQUIRED, started, readCount, acceptedCount)
+            failed(scope.policyRevision, diagnosed(failure, CallLogProviderFailure.PERMISSION_REQUIRED), started, readCount, acceptedCount)
         } catch (failure: CallLogInvalidRowException) {
-            failed(scope.policyRevision, CallLogProviderFailure.INVALID_ROW, started, readCount, acceptedCount)
+            failed(scope.policyRevision, diagnosed(failure, CallLogProviderFailure.INVALID_ROW), started, readCount, acceptedCount)
         } catch (failure: CallLogQueryException) {
-            failed(scope.policyRevision, CallLogProviderFailure.QUERY_FAILED, started, readCount, acceptedCount)
+            failed(scope.policyRevision, diagnosed(failure, CallLogProviderFailure.QUERY_FAILED), started, readCount, acceptedCount)
         }
     }
 
@@ -75,25 +75,11 @@ class AndroidCallLogCapabilityProvider(
         try {
             val fence = requireCurrentPolicy(scope)
             requireReady()
-            val state = syncState.snapshot() ?: throw CallLogSyncStateCorrupted()
-            if (state.policyRevision != scope.policyRevision) {
-                throw CallLogProviderException(CallLogProviderFailure.POLICY_STALE)
-            }
+            val state = currentState(scope)
             val rows = reader.query(CallLogQuery(fence.policy.historyPolicy, fence.policy.directions, state.cursor))
                 .take(fence.policy.historyPolicy.maxRecords)
             readCount = rows.size
-            val events = rows.map { row ->
-                val record = row.toPayload(scope, fence.policy.directions)
-                val cursor = record.metadata.toCallLogCursor()
-                cursor to CapabilityEvent(
-                    capability = MobileDataCapability.CALLS,
-                    eventId = "call:${state.sourceEpoch}:${cursor.providerId}",
-                    record = record,
-                    policyRevision = scope.policyRevision,
-                )
-            }.sortedWith(compareBy<Pair<CallLogCursor, CapabilityEvent<CallsPayload>>> { it.first.startedAtEpochMs }
-                .thenBy { it.first.providerId })
-                .map { it.second }
+            val events = orderedEvents(rows, scope, state, fence)
             acceptedCount = events.size
             requireUnchanged(fence, scope)
             events.forEach { event -> emit(event) }
@@ -105,18 +91,45 @@ class AndroidCallLogCapabilityProvider(
             audit(scope.policyRevision, failure.failure.auditCode(), readCount, acceptedCount, 0, started)
             throw failure
         } catch (failure: CallLogPermissionRequiredException) {
-            throwProvider(scope, CallLogProviderFailure.PERMISSION_REQUIRED, started, readCount, acceptedCount)
+            throwProvider(scope, diagnosed(failure, CallLogProviderFailure.PERMISSION_REQUIRED), started, readCount, acceptedCount)
         } catch (failure: SecurityException) {
-            throwProvider(scope, CallLogProviderFailure.PERMISSION_REQUIRED, started, readCount, acceptedCount)
+            throwProvider(scope, diagnosed(failure, CallLogProviderFailure.PERMISSION_REQUIRED), started, readCount, acceptedCount)
         } catch (failure: CallLogInvalidRowException) {
-            throwProvider(scope, CallLogProviderFailure.INVALID_ROW, started, readCount, acceptedCount)
+            throwProvider(scope, diagnosed(failure, CallLogProviderFailure.INVALID_ROW), started, readCount, acceptedCount)
         } catch (failure: CallLogQueryException) {
-            throwProvider(scope, CallLogProviderFailure.QUERY_FAILED, started, readCount, acceptedCount)
+            throwProvider(scope, diagnosed(failure, CallLogProviderFailure.QUERY_FAILED), started, readCount, acceptedCount)
         } catch (failure: CallLogSyncStateCorrupted) {
             audit(scope.policyRevision, CallLogAuditResultCode.CALL_LOG_SYNC_STATE_CORRUPTED, readCount, acceptedCount, 0, started)
-            throw CallLogProviderException(CallLogProviderFailure.QUERY_FAILED)
+            throw diagnosed(failure, CallLogProviderException(CallLogProviderFailure.QUERY_FAILED))
         }
     }
+
+    private fun currentState(scope: AuthorizedAutoSendScope): CallLogSyncState {
+        val state = syncState.snapshot() ?: throw CallLogSyncStateCorrupted()
+        if (state.policyRevision != scope.policyRevision) {
+            throw CallLogProviderException(CallLogProviderFailure.POLICY_STALE)
+        }
+        return state
+    }
+
+    private fun orderedEvents(
+        rows: List<CallLogRow>,
+        scope: AuthorizedAutoSendScope,
+        state: CallLogSyncState,
+        fence: PolicyFence,
+    ): List<CapabilityEvent<CallsPayload>> =
+        rows.map { row ->
+            val record = row.toPayload(scope, fence.policy.directions)
+            val cursor = record.metadata.toCallLogCursor()
+            cursor to CapabilityEvent(
+                capability = MobileDataCapability.CALLS,
+                eventId = "call:${state.sourceEpoch}:${cursor.providerId}",
+                record = record,
+                policyRevision = scope.policyRevision,
+            )
+        }.sortedWith(compareBy<Pair<CallLogCursor, CapabilityEvent<CallsPayload>>> { it.first.startedAtEpochMs }
+            .thenBy { it.first.providerId })
+            .map { it.second }
 
     private fun requireCurrentPolicy(scope: AuthorizedReadScope): PolicyFence = policyFence(scope.filter, scope.policyRevision)
 
@@ -179,10 +192,10 @@ class AndroidCallLogCapabilityProvider(
             durationSeconds = durationSeconds,
             numberPresentation = numberPresentation,
         )
-    } catch (_: IllegalArgumentException) {
-        throw CallLogInvalidRowException()
-    } catch (_: ArithmeticException) {
-        throw CallLogInvalidRowException()
+    } catch (failure: IllegalArgumentException) {
+        throw diagnosed(failure, CallLogInvalidRowException())
+    } catch (failure: ArithmeticException) {
+        throw diagnosed(failure, CallLogInvalidRowException())
     }
 
     private fun complete(
@@ -226,7 +239,7 @@ class AndroidCallLogCapabilityProvider(
         acknowledgedCount: Int,
         started: Long,
     ) {
-        try {
+        bestEffortAudit {
             auditSink.record(
                 CallLogAuditEvent(
                     policyRevision = revision,
@@ -237,8 +250,6 @@ class AndroidCallLogCapabilityProvider(
                     latencyBucket = callLogLatencyBucket((elapsedRealtimeMs() - started).coerceAtLeast(0L)),
                 ),
             )
-        } catch (_: Exception) {
-            // Fixed allowlisted audit fields are best effort; fatal Errors still propagate.
         }
     }
 

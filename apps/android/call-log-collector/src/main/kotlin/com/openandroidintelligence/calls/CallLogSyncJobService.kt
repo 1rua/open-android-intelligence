@@ -3,7 +3,6 @@ package com.openandroidintelligence.calls
 import android.app.job.JobParameters
 import android.app.job.JobService
 import android.content.Intent
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,12 +22,8 @@ internal class CallLogJobExecution(
     }
 
     suspend fun run(work: suspend () -> Boolean) {
-        try {
+        callOperation({ completeIfActive(retryPending = diagnosed(it, true)) }) {
             completeIfActive(work())
-        } catch (failure: CancellationException) {
-            throw failure
-        } catch (_: Exception) {
-            completeIfActive(retryPending = true)
         }
     }
 
@@ -42,13 +37,7 @@ internal class CallLogJobExecution(
 /** Maps only recoverable stop-retry lookup failures to the deny-first result. */
 internal fun retryCallLogJobAfterStop(
     runtimeFactory: () -> CallLogRuntime,
-): Boolean = try {
-    runtimeFactory().retryAfterStop()
-} catch (failure: CancellationException) {
-    throw failure
-} catch (_: Exception) {
-    false
-}
+): Boolean = callOr(false) { runtimeFactory().retryAfterStop() }
 
 /** Runs one freshly authorized call-log batch for the periodic local job. */
 class CallLogSyncJobService : JobService() {

@@ -52,7 +52,7 @@ class AndroidCallLogReader private constructor(
             arguments += it.providerId.toString()
         }
 
-        val cursor = try {
+        val cursor = callOperation({ throw it.asQueryFailure() }) {
             queryExecutor.query(
                 CallLogProviderTarget.CALLS,
                 PROJECTION,
@@ -61,55 +61,41 @@ class AndroidCallLogReader private constructor(
                 SORT_ORDER,
                 request.history.maxRecords,
             )
-        } catch (_: SecurityException) {
-            throw CallLogPermissionRequiredException()
-        } catch (_: Exception) {
-            throw CallLogQueryException()
         }
         return cursor?.let { providerCursor ->
             readAndClose(providerCursor, request.history.maxRecords)
         }.orEmpty()
     }
 
+    private fun Exception.asQueryFailure(): RuntimeException = diagnosed(
+        this,
+        if (this is SecurityException) CallLogPermissionRequiredException() else CallLogQueryException(),
+    )
+
     private fun readAndClose(cursor: Cursor, maxRecords: Int): List<CallLogRow> {
-        var rows: List<CallLogRow>? = null
-        var readFailure: Exception? = null
         var readCompleted = false
         try {
-            try {
-                rows = readRows(cursor, maxRecords)
-            } catch (failure: SecurityException) {
-                readFailure = CallLogPermissionRequiredException()
-            } catch (failure: CallLogPermissionRequiredException) {
-                readFailure = failure
-            } catch (failure: CallLogInvalidRowException) {
-                readFailure = failure
-            } catch (failure: CallLogQueryException) {
-                readFailure = failure
-            } catch (_: Exception) {
-                readFailure = CallLogQueryException()
+            val result = callOperation({ Result.failure(it.asQueryFailure()) }) {
+                try {
+                    Result.success(readRows(cursor, maxRecords))
+                } catch (failure: android.database.CursorIndexOutOfBoundsException) {
+                    Result.failure(failure.asQueryFailure())
+                } catch (failure: CallLogInvalidRowException) {
+                    Result.failure(failure)
+                } catch (failure: CallLogPermissionRequiredException) {
+                    Result.failure(failure)
+                } catch (failure: CallLogQueryException) {
+                    Result.failure(failure)
+                }
             }
             readCompleted = true
+            return result.getOrThrow()
         } finally {
-            val closeFailure = try {
-                cursor.close()
-                null
-            } catch (_: SecurityException) {
-                CallLogPermissionRequiredException()
-            } catch (_: Exception) {
-                CallLogQueryException()
-            }
-            if (readCompleted && closeFailure != null) {
-                throw closeFailure
-            }
-        }
-
-        when (val failure = readFailure) {
-            null -> return rows.orEmpty()
-            is CallLogInvalidRowException -> throw failure
-            is CallLogPermissionRequiredException -> throw failure
-            is CallLogQueryException -> throw failure
-            else -> throw CallLogQueryException()
+            // 读取与关闭均失败时只交付脱敏后的关闭错误，不能掩盖取消或致命异常。
+            callOperation({ failure ->
+                if (readCompleted) throw failure.asQueryFailure()
+                diagnosed(failure, Unit)
+            }) { cursor.close() }
         }
     }
 
@@ -143,26 +129,12 @@ class AndroidCallLogReader private constructor(
         private val numberPresentation = cursor.getColumnIndexOrThrow(CallLog.Calls.NUMBER_PRESENTATION)
 
         fun read(cursor: Cursor): CallLogRow {
-            val rawProviderId: Long
-            val rawType: Int
-            val rawDate: Long
-            val rawDuration: Long
-            val rawNumber: String?
-            val rawNumberPresentation: Int
-            try {
-                rawProviderId = cursor.getLong(providerId)
-                rawType = cursor.getInt(type)
-                rawDate = cursor.getLong(date)
-                rawDuration = cursor.getLong(duration)
-                rawNumber = cursor.getString(number)
-                rawNumberPresentation = cursor.getInt(numberPresentation)
-            } catch (failure: SecurityException) {
-                throw CallLogPermissionRequiredException()
-            } catch (failure: CallLogPermissionRequiredException) {
-                throw failure
-            } catch (_: Exception) {
-                throw CallLogQueryException()
-            }
+            val rawProviderId = cursor.getLong(providerId)
+            val rawType = cursor.getInt(type)
+            val rawDate = cursor.getLong(date)
+            val rawDuration = cursor.getLong(duration)
+            val rawNumber = cursor.getString(number)
+            val rawNumberPresentation = cursor.getInt(numberPresentation)
             return try {
                 CallLogRow(
                     providerId = rawProviderId,
@@ -174,8 +146,10 @@ class AndroidCallLogReader private constructor(
                 )
             } catch (failure: CallLogInvalidRowException) {
                 throw failure
-            } catch (_: Exception) {
-                throw CallLogInvalidRowException()
+            } catch (failure: IllegalArgumentException) {
+                throw diagnosed(failure, CallLogInvalidRowException())
+            } catch (failure: ArithmeticException) {
+                throw diagnosed(failure, CallLogInvalidRowException())
             }
         }
     }

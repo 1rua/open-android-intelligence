@@ -227,18 +227,8 @@ class PersistentCallLogSettingsAuthority(
         }
     }
 
-    private fun restore(): CallLogSettingsSnapshot {
-        val bytes = try {
-            persistence.read()
-        } catch (_: Exception) {
-            return CORRUPTED_DEFAULT
-        }
-        if (bytes == null) return DEFAULT
-        return try {
-            CallLogSettingsCodec.decode(bytes)
-        } catch (_: Exception) {
-            CORRUPTED_DEFAULT
-        }
+    private fun restore(): CallLogSettingsSnapshot = callOr(CORRUPTED_DEFAULT) {
+        persistence.read()?.let(CallLogSettingsCodec::decode) ?: DEFAULT
     }
 
     private companion object {
@@ -326,61 +316,65 @@ internal object CallLogSettingsCodec {
         input.readFully(storedMagic)
         require(storedMagic.contentEquals(magic)) { "call-log settings format mismatch" }
         when (input.readUnsignedByte()) {
-            DISABLED_TAG -> CallLogSettingsSnapshot(
-                phase = CallLogSettingsPhase.Disabled,
-                authorizationRevision = input.readULong(),
-                epochExhausted = input.readCanonicalBoolean(),
-                policyRevisionFloor = input.readULong(),
-            ).also { state ->
-                val fresh = state.authorizationRevision == 0uL && state.policyRevisionFloor == 0uL
-                val postRevocation = state.authorizationRevision > 0uL && state.policyRevisionFloor > 0uL
-                require((fresh && !state.epochExhausted) || postRevocation) {
-                    "disabled revision tuple is invalid"
-                }
-            }
-            ENABLED_TAG -> {
-                val authorizationRevision = input.readULong()
-                val exhausted = input.readCanonicalBoolean()
-                val policyRevisionFloor = input.readULong()
-                require(authorizationRevision > 0u) { "enabled authorization revision must be positive" }
-                CallLogSettingsSnapshot(
-                    phase = CallLogSettingsPhase.Enabled(input.readPolicy()),
-                    authorizationRevision = authorizationRevision,
-                    epochExhausted = exhausted,
-                    policyRevisionFloor = policyRevisionFloor,
-                ).also { state ->
-                    val policy = (state.phase as CallLogSettingsPhase.Enabled).policy
-                    require(policyRevisionFloor > 0u && policy.policyRevision == policyRevisionFloor) {
-                        "enabled policy revision floor mismatch"
-                    }
-                }
-            }
-            REVOKING_TAG -> {
-                val authorizationRevision = input.readULong()
-                val exhausted = input.readCanonicalBoolean()
-                val policyRevisionFloor = input.readULong()
-                val targetEpoch = input.readULong()
-                val targetRevision = input.readULong()
-                val target = if (input.readCanonicalBoolean()) input.readPolicy() else null
-                require(authorizationRevision > 0u) { "revoking authorization revision must be positive" }
-                require(targetRevision > 0u) { "revoking target policy revision must be positive" }
-                require(policyRevisionFloor == targetRevision) {
-                    "revoking policy revision floor mismatch"
-                }
-                require(target == null || target.policyRevision == targetRevision) {
-                    "call-log revocation target policy revision mismatch"
-                }
-                CallLogSettingsSnapshot(
-                    phase = CallLogSettingsPhase.Revoking(targetEpoch, targetRevision, target),
-                    authorizationRevision = authorizationRevision,
-                    epochExhausted = exhausted,
-                    policyRevisionFloor = policyRevisionFloor,
-                )
-            }
+            DISABLED_TAG -> readDisabled(input)
+            ENABLED_TAG -> readEnabled(input)
+            REVOKING_TAG -> readRevoking(input)
             else -> throw IllegalArgumentException("unknown call-log settings phase")
         }.also {
             require(input.available() == 0) { "call-log settings trailing bytes" }
         }
+    }
+
+    private fun readDisabled(input: DataInputStream) = CallLogSettingsSnapshot(
+        phase = CallLogSettingsPhase.Disabled,
+        authorizationRevision = input.readULong(),
+        epochExhausted = input.readCanonicalBoolean(),
+        policyRevisionFloor = input.readULong(),
+    ).also { state ->
+        val fresh = state.authorizationRevision == 0uL && state.policyRevisionFloor == 0uL
+        val postRevocation = state.authorizationRevision > 0uL && state.policyRevisionFloor > 0uL
+        require((fresh && !state.epochExhausted) || postRevocation) { "disabled revision tuple is invalid" }
+    }
+
+    private fun readEnabled(input: DataInputStream): CallLogSettingsSnapshot {
+        val authorizationRevision = input.readULong()
+        val exhausted = input.readCanonicalBoolean()
+        val policyRevisionFloor = input.readULong()
+        require(authorizationRevision > 0u) { "enabled authorization revision must be positive" }
+        return CallLogSettingsSnapshot(
+            phase = CallLogSettingsPhase.Enabled(input.readPolicy()),
+            authorizationRevision = authorizationRevision,
+            epochExhausted = exhausted,
+            policyRevisionFloor = policyRevisionFloor,
+        ).also { state ->
+            val policy = (state.phase as CallLogSettingsPhase.Enabled).policy
+            require(policyRevisionFloor > 0u && policy.policyRevision == policyRevisionFloor) {
+                "enabled policy revision floor mismatch"
+            }
+        }
+    }
+
+    private fun readRevoking(input: DataInputStream): CallLogSettingsSnapshot {
+        val authorizationRevision = input.readULong()
+        val exhausted = input.readCanonicalBoolean()
+        val policyRevisionFloor = input.readULong()
+        val targetEpoch = input.readULong()
+        val targetRevision = input.readULong()
+        val target = if (input.readCanonicalBoolean()) input.readPolicy() else null
+        require(authorizationRevision > 0u) { "revoking authorization revision must be positive" }
+        require(targetRevision > 0u) { "revoking target policy revision must be positive" }
+        require(policyRevisionFloor == targetRevision) {
+            "revoking policy revision floor mismatch"
+        }
+        require(target == null || target.policyRevision == targetRevision) {
+            "call-log revocation target policy revision mismatch"
+        }
+        return CallLogSettingsSnapshot(
+            phase = CallLogSettingsPhase.Revoking(targetEpoch, targetRevision, target),
+            authorizationRevision = authorizationRevision,
+            epochExhausted = exhausted,
+            policyRevisionFloor = policyRevisionFloor,
+        )
     }
 
     private fun DataOutputStream.writePolicy(policy: CallLogLocalPolicy) {

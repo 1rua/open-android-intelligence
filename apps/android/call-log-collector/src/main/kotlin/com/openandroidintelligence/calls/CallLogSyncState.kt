@@ -2,13 +2,11 @@ package com.openandroidintelligence.calls
 
 import com.openandroidintelligence.encrypted.store.AesGcmEncryptedBlobStore
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
-import com.openandroidintelligence.encrypted.store.EncryptedBlobCorrupted
 import com.openandroidintelligence.encrypted.store.EncryptedOutboxPersistence
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
-import kotlinx.coroutines.CancellationException
 
 data class CallLogSyncState(
     val sourceEpoch: ULong,
@@ -104,19 +102,11 @@ class EncryptedCallLogSyncStateStore(
             override fun write(ciphertext: ByteArray) = persistence.write(ciphertext)
             override fun clear() = persistence.clear()
         }
-        val decoded = try {
+        val decoded = callOperation({ throw diagnosed(it, CallLogSyncStateCorrupted()) }) {
             AesGcmEncryptedBlobStore(oneReadPersistence, keyProvider.getOrCreate())
                 .readPlaintext()
                 ?.let(::decode)
                 ?: throw CallLogSyncStateCorrupted()
-        } catch (failure: CancellationException) {
-            throw failure
-        } catch (_: EncryptedBlobCorrupted) {
-            throw CallLogSyncStateCorrupted()
-        } catch (_: CallLogSyncStateCorrupted) {
-            throw CallLogSyncStateCorrupted()
-        } catch (_: Exception) {
-            throw CallLogSyncStateCorrupted()
         }
         current = decoded
         loaded = true
@@ -140,7 +130,7 @@ class EncryptedCallLogSyncStateStore(
         bytes.toByteArray()
     }
 
-    private fun decode(value: ByteArray): CallLogSyncState = try {
+    private fun decode(value: ByteArray): CallLogSyncState =
         DataInputStream(ByteArrayInputStream(value)).use { input ->
             check(input.readUTF() == MAGIC)
             val epoch = input.readLong().toULong()
@@ -150,9 +140,6 @@ class EncryptedCallLogSyncStateStore(
             check(input.available() == 0)
             CallLogSyncState(epoch, cursor, policyRevision)
         }
-    } catch (_: Exception) {
-        throw CallLogSyncStateCorrupted()
-    }
 
     private companion object {
         const val MAGIC = "OPEN_ANDROID_INTELLIGENCE_CALL_SYNC_STATE_V1"

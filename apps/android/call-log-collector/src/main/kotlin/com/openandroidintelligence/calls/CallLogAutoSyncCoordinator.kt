@@ -1,6 +1,9 @@
 package com.openandroidintelligence.calls
 
+import com.openandroidintelligence.capability.AuthorizedAutoSendScope
 import com.openandroidintelligence.capability.AuthorizedAutoSendSubscription
+import com.openandroidintelligence.capability.CallsPayload
+import com.openandroidintelligence.capability.CapabilityEvent
 import com.openandroidintelligence.capability.MAX_CALL_LOG_BATCH_RECORDS
 import com.openandroidintelligence.capability.MobileDataCapability
 import com.openandroidintelligence.capability.requireAutoSendScope
@@ -15,22 +18,22 @@ import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-enum class CallLogSyncFailure {
-    SOURCE_DISABLED,
-    PERMISSION_REQUIRED,
-    PLATFORM_UNSUPPORTED,
-    CAPTURE_FAILURE,
-    INVALID_PROVIDER_ROW,
-    OUTBOX_FULL,
-    OUTBOX_CORRUPTED,
-    SYNC_STATE_CORRUPTED,
-    CURSOR_NOT_DURABLE,
-    POLICY_REVOKED,
-    PAIRING_UNAVAILABLE,
-    UNSUPPORTED_CAPABILITY,
-    TRANSPORT_FAILURE,
-    ACK_REJECTED,
-    CANCELLED,
+enum class CallLogSyncFailure(internal val auditResult: CallLogAuditResultCode) {
+    SOURCE_DISABLED(CallLogAuditResultCode.CALL_LOG_DISABLED),
+    PERMISSION_REQUIRED(CallLogAuditResultCode.CALL_LOG_PERMISSION_REQUIRED),
+    PLATFORM_UNSUPPORTED(CallLogAuditResultCode.CALL_LOG_PLATFORM_UNSUPPORTED),
+    CAPTURE_FAILURE(CallLogAuditResultCode.CALL_LOG_QUERY_FAILED),
+    INVALID_PROVIDER_ROW(CallLogAuditResultCode.CALL_LOG_INVALID_ROW),
+    OUTBOX_FULL(CallLogAuditResultCode.CALL_LOG_OUTBOX_FULL),
+    OUTBOX_CORRUPTED(CallLogAuditResultCode.CALL_LOG_OUTBOX_CORRUPTED),
+    SYNC_STATE_CORRUPTED(CallLogAuditResultCode.CALL_LOG_SYNC_STATE_CORRUPTED),
+    CURSOR_NOT_DURABLE(CallLogAuditResultCode.CALL_LOG_CURSOR_NOT_DURABLE),
+    POLICY_REVOKED(CallLogAuditResultCode.CALL_LOG_POLICY_REVOKED),
+    PAIRING_UNAVAILABLE(CallLogAuditResultCode.CALL_LOG_PAIRING_UNAVAILABLE),
+    UNSUPPORTED_CAPABILITY(CallLogAuditResultCode.CALL_LOG_UNSUPPORTED_CAPABILITY),
+    TRANSPORT_FAILURE(CallLogAuditResultCode.CALL_LOG_TRANSPORT_FAILURE),
+    ACK_REJECTED(CallLogAuditResultCode.CALL_LOG_ACK_REJECTED),
+    CANCELLED(CallLogAuditResultCode.CALL_LOG_CANCELLED),
 }
 
 data class CallLogSyncRunResult(
@@ -64,258 +67,167 @@ class CallLogAutoSyncCoordinator(
         subscription: AuthorizedAutoSendSubscription,
     ): CallLogSyncRunResult = runMutex.withLock {
         val started = elapsedRealtimeMs()
-        val revision = subscription.request.policyRevision
-        var captured = 0
-        var enqueued = 0
-
-        fun terminal(
-            acknowledged: Int,
-            retained: Int,
-            failure: CallLogSyncFailure?,
-        ): CallLogSyncRunResult = finish(
-            revision = revision,
-            started = started,
-            captured = captured,
-            enqueued = enqueued,
-            acknowledged = acknowledged,
-            retained = retained,
-            failure = failure,
-        )
-
-        val scope = try {
-            subscription.requireAutoSendScope(MobileDataCapability.CALLS)
-        } catch (_: CancellationException) {
-            return@withLock terminal(0, 0, CallLogSyncFailure.CANCELLED)
-        } catch (_: Exception) {
-            return@withLock terminal(0, 0, CallLogSyncFailure.POLICY_REVOKED)
+        val batch = Batch()
+        val result = try {
+            synchronize(subscription, batch)
+        } catch (failure: CancellationException) {
+            batch.failed(diagnosed(failure, CallLogSyncFailure.CANCELLED))
         }
-        val state = try {
-            stateStore.snapshot()
-        } catch (_: CancellationException) {
-            return@withLock terminal(0, 0, CallLogSyncFailure.CANCELLED)
-        } catch (_: Exception) {
-            return@withLock terminal(0, 0, CallLogSyncFailure.SYNC_STATE_CORRUPTED)
-        } ?: return@withLock terminal(0, 0, CallLogSyncFailure.SYNC_STATE_CORRUPTED)
-        if (state.policyRevision != scope.policyRevision) {
-            return@withLock terminal(0, 0, CallLogSyncFailure.POLICY_REVOKED)
+        bestEffortAudit {
+            auditSink.record(
+                CallLogAuditEvent(
+                    policyRevision = subscription.request.policyRevision,
+                    resultCode = result.failure?.auditResult ?: CallLogAuditResultCode.COMPLETE,
+                    readCount = result.captured,
+                    acceptedCount = result.enqueued,
+                    acknowledgedCount = result.acknowledged,
+                    latencyBucket = callLogLatencyBucket((elapsedRealtimeMs() - started).coerceAtLeast(0L)),
+                ),
+            )
         }
-
-        val pending = try {
-            outbox.recoverUnacknowledged()
-        } catch (_: CancellationException) {
-            return@withLock terminal(0, 0, CallLogSyncFailure.CANCELLED)
-        } catch (_: Exception) {
-            return@withLock terminal(0, 0, CallLogSyncFailure.OUTBOX_CORRUPTED)
-        }
-        val decodedPending = ArrayList<Pair<CapabilityDurableEvent, DecodedCallLogRecord>>(pending.size)
-        var previousCursor: CallLogCursor? = null
-        for (durable in pending) {
-            val decoded = try {
-                codec.decode(durable.eventWire)
-            } catch (_: CancellationException) {
-                return@withLock terminal(0, pending.size, CallLogSyncFailure.CANCELLED)
-            } catch (_: Exception) {
-                return@withLock terminal(0, pending.size, CallLogSyncFailure.OUTBOX_CORRUPTED)
-            }
-            val outerMatchesWire =
-                durable.capability == CALL_LOG_CAPABILITY &&
-                    durable.eventId == "call:${decoded.sourceEpoch}:${decoded.cursor.providerId}" &&
-                    durable.recordId == decoded.recordId &&
-                    durable.recordId == "call:${decoded.cursor.providerId}" &&
-                    durable.policyRevision == decoded.policyRevision &&
-                    decoded.captureRevision == decoded.policyRevision
-            val wireMatchesCurrentAuthority =
-                decoded.sourceEpoch == state.sourceEpoch &&
-                    decoded.policyRevision == state.policyRevision &&
-                    decoded.policyRevision == scope.policyRevision
-            val insertionOrderIsValid = previousCursor == null || decoded.cursor > previousCursor
-            if (!outerMatchesWire || !wireMatchesCurrentAuthority || !insertionOrderIsValid) {
-                return@withLock terminal(0, pending.size, CallLogSyncFailure.OUTBOX_CORRUPTED)
-            }
-            val allowed = try {
-                currentPolicyGate.allows(durable)
-            } catch (_: CancellationException) {
-                return@withLock terminal(0, pending.size, CallLogSyncFailure.CANCELLED)
-            } catch (_: Exception) {
-                false
-            }
-            if (!allowed) {
-                return@withLock terminal(0, pending.size, CallLogSyncFailure.POLICY_REVOKED)
-            }
-            decodedPending += durable to decoded
-            previousCursor = decoded.cursor
-        }
-
-        val maximumPendingCursor = decodedPending.lastOrNull()?.second?.cursor
-        if (maximumPendingCursor != null && (state.cursor == null || maximumPendingCursor > state.cursor)) {
-            val repaired = try {
-                stateStore.advance(state.sourceEpoch, maximumPendingCursor, scope.policyRevision)
-            } catch (_: CancellationException) {
-                return@withLock terminal(0, pending.size, CallLogSyncFailure.CANCELLED)
-            } catch (_: Exception) {
-                false
-            }
-            if (!repaired) {
-                val blocked = decodedPending
-                    .filter { (_, decoded) -> state.cursor == null || decoded.cursor > state.cursor }
-                    .mapTo(linkedSetOf()) { (durable) -> durable.eventId }
-                val dispatch = try {
-                    dispatcher.dispatchPending(blocked)
-                } catch (_: CancellationException) {
-                    return@withLock terminal(0, pending.size, CallLogSyncFailure.CANCELLED)
-                } catch (_: Exception) {
-                    return@withLock terminal(0, pending.size, CallLogSyncFailure.CURSOR_NOT_DURABLE)
-                }
-                return@withLock terminal(
-                    dispatch.acknowledged,
-                    dispatch.retained,
-                    selectTerminalFailure(CallLogSyncFailure.CURSOR_NOT_DURABLE, dispatch.failure),
-                )
-            }
-        }
-
-        var collectionFailure: CallLogSyncFailure? = null
-        val blockedEventIds = linkedSetOf<String>()
-        try {
-            provider.observeAutoSend(scope).take(MAX_CALL_LOG_BATCH_RECORDS).collect { providerEvent ->
-                captured += 1
-                val durable = try {
-                    require(providerEvent.capability == MobileDataCapability.CALLS)
-                    require(providerEvent.policyRevision == scope.policyRevision)
-                    val cursor = providerEvent.record.metadata.toCallLogCursor()
-                    val eventId = "call:${state.sourceEpoch}:${cursor.providerId}"
-                    require(providerEvent.eventId == eventId)
-                    require(providerEvent.record.metadata.recordId == "call:${cursor.providerId}")
-                    CapabilityDurableEvent(
-                        eventId = eventId,
-                        capability = CALL_LOG_CAPABILITY,
-                        recordId = providerEvent.record.metadata.recordId,
-                        policyRevision = scope.policyRevision,
-                        eventWire = codec.encode(
-                            eventId,
-                            providerEvent.record,
-                            state.sourceEpoch,
-                            scope.policyRevision,
-                        ),
-                    ).also { encoded ->
-                        val decoded = codec.decode(encoded.eventWire)
-                        require(encoded.capability == CALL_LOG_CAPABILITY)
-                        require(encoded.eventId == eventId)
-                        require(encoded.recordId == decoded.recordId)
-                        require(decoded.recordId == "call:${cursor.providerId}")
-                        require(decoded.cursor == cursor)
-                        require(decoded.sourceEpoch == state.sourceEpoch)
-                        require(decoded.captureRevision == scope.policyRevision)
-                        require(decoded.policyRevision == scope.policyRevision)
-                        require(encoded.policyRevision == decoded.policyRevision)
-                    }
-                } catch (failure: CancellationException) {
-                    throw failure
-                } catch (_: Exception) {
-                    collectionFailure = CallLogSyncFailure.CAPTURE_FAILURE
-                    throw CallLogCollectionHalted()
-                }
-
-                val allowed = try {
-                    currentPolicyGate.allows(durable)
-                } catch (failure: CancellationException) {
-                    throw failure
-                } catch (_: Exception) {
-                    false
-                }
-                if (!allowed) {
-                    collectionFailure = CallLogSyncFailure.POLICY_REVOKED
-                    throw CallLogCollectionHalted()
-                }
-                try {
-                    val accepted = outbox.enqueueAccepted(durable)
-                    if (accepted != durable) {
-                        blockedEventIds += durable.eventId
-                        collectionFailure = CallLogSyncFailure.OUTBOX_CORRUPTED
-                        throw CallLogCollectionHalted()
-                    }
-                    enqueued += 1
-                } catch (failure: CancellationException) {
-                    throw failure
-                } catch (_: CapabilityOutboxFull) {
-                    collectionFailure = CallLogSyncFailure.OUTBOX_FULL
-                    throw CallLogCollectionHalted()
-                } catch (halted: CallLogCollectionHalted) {
-                    throw halted
-                } catch (_: Exception) {
-                    blockedEventIds += durable.eventId
-                    collectionFailure = CallLogSyncFailure.OUTBOX_CORRUPTED
-                    throw CallLogCollectionHalted()
-                }
-
-                val cursor = providerEvent.record.metadata.toCallLogCursor()
-                val advanced = try {
-                    stateStore.advance(state.sourceEpoch, cursor, scope.policyRevision)
-                } catch (_: CancellationException) {
-                    blockedEventIds += durable.eventId
-                    throw CancellationException()
-                } catch (_: Exception) {
-                    false
-                }
-                if (!advanced) {
-                    blockedEventIds += durable.eventId
-                    collectionFailure = CallLogSyncFailure.CURSOR_NOT_DURABLE
-                    throw CallLogCollectionHalted()
-                }
-            }
-        } catch (_: CancellationException) {
-            return@withLock terminal(0, pending.size + enqueued, CallLogSyncFailure.CANCELLED)
-        } catch (_: CallLogCollectionHalted) {
-            // The closed failure was selected at the exact capture cut.
-        } catch (failure: CallLogProviderException) {
-            collectionFailure = failure.failure.toSyncFailure()
-        } catch (_: Exception) {
-            collectionFailure = CallLogSyncFailure.CAPTURE_FAILURE
-        }
-
-        val dispatch = try {
-            dispatcher.dispatchPending(blockedEventIds)
-        } catch (_: CancellationException) {
-            return@withLock terminal(0, pending.size + enqueued, CallLogSyncFailure.CANCELLED)
-        } catch (_: Exception) {
-            return@withLock terminal(0, pending.size + enqueued, CallLogSyncFailure.TRANSPORT_FAILURE)
-        }
-        terminal(
-            acknowledged = dispatch.acknowledged,
-            retained = dispatch.retained,
-            failure = selectTerminalFailure(collectionFailure, dispatch.failure),
-        )
+        result
     }
 
     suspend fun withSyncQuiesced(block: suspend () -> Unit) {
         runMutex.withLock { block() }
     }
 
-    private fun finish(
-        revision: ULong,
-        started: Long,
-        captured: Int,
-        enqueued: Int,
-        acknowledged: Int,
-        retained: Int,
-        failure: CallLogSyncFailure?,
+    private class Batch {
+        var captured = 0
+        var enqueued = 0
+        var pending = 0
+        val blocked = linkedSetOf<String>()
+
+        fun failed(failure: CallLogSyncFailure) =
+            CallLogSyncRunResult(captured, enqueued, 0, pending + enqueued, failure)
+    }
+
+    private suspend fun synchronize(
+        subscription: AuthorizedAutoSendSubscription,
+        batch: Batch,
     ): CallLogSyncRunResult {
-        val result = CallLogSyncRunResult(captured, enqueued, acknowledged, retained, failure)
-        try {
-            auditSink.record(
-                CallLogAuditEvent(
-                    policyRevision = revision,
-                    resultCode = failure.toAuditResult(),
-                    readCount = captured,
-                    acceptedCount = enqueued,
-                    acknowledgedCount = acknowledged,
-                    latencyBucket = callLogLatencyBucket((elapsedRealtimeMs() - started).coerceAtLeast(0L)),
-                ),
-            )
-        } catch (_: Exception) {
-            // The fixed-field audit record is best effort and cannot change durable state.
+        val scope = callOr(null) { subscription.requireAutoSendScope(MobileDataCapability.CALLS) }
+            ?: return batch.failed(CallLogSyncFailure.POLICY_REVOKED)
+        val state = callOr(null) { stateStore.snapshot() }
+            ?: return batch.failed(CallLogSyncFailure.SYNC_STATE_CORRUPTED)
+        if (state.policyRevision != scope.policyRevision) return batch.failed(CallLogSyncFailure.POLICY_REVOKED)
+
+        val pending = callOr(null) { outbox.recoverUnacknowledged() }
+            ?: return batch.failed(CallLogSyncFailure.OUTBOX_CORRUPTED)
+        batch.pending = pending.size
+        val repair = reconcile(state, pending, batch)
+        if (repair == CallLogSyncFailure.CURSOR_NOT_DURABLE) return dispatch(batch, repair, repair)
+        if (repair != null) return batch.failed(repair)
+        val collectionFailure = collect(scope, state, batch)
+        return dispatch(batch, collectionFailure, CallLogSyncFailure.TRANSPORT_FAILURE)
+    }
+
+    private suspend fun dispatch(
+        batch: Batch,
+        priorFailure: CallLogSyncFailure?,
+        dispatchError: CallLogSyncFailure,
+    ): CallLogSyncRunResult {
+        val result = callOr(null) { dispatcher.dispatchPending(batch.blocked) }
+            ?: return batch.failed(dispatchError)
+        return CallLogSyncRunResult(
+            batch.captured, batch.enqueued, result.acknowledged, result.retained,
+            selectTerminalFailure(priorFailure, result.failure),
+        )
+    }
+
+    private fun reconcile(
+        state: CallLogSyncState,
+        pending: List<CapabilityDurableEvent>,
+        batch: Batch,
+    ): CallLogSyncFailure? {
+        var previous: CallLogCursor? = null
+        for (event in pending) {
+            val record = callOr(null) { decodeVerified(event, state) }
+                ?: return CallLogSyncFailure.OUTBOX_CORRUPTED
+            if (previous != null && record.cursor <= previous) return CallLogSyncFailure.OUTBOX_CORRUPTED
+            if (!callOr(false) { currentPolicyGate.allows(event) }) return CallLogSyncFailure.POLICY_REVOKED
+            if (state.cursor == null || record.cursor > state.cursor) batch.blocked += event.eventId
+            previous = record.cursor
         }
-        return result
+        // 未持久化的尾部禁止发送，已确认游标之前的部分可以继续分发。
+        if (batch.blocked.isEmpty()) return null
+        if (!advance(state, checkNotNull(previous))) return CallLogSyncFailure.CURSOR_NOT_DURABLE
+        batch.blocked.clear()
+        return null
+    }
+
+    private fun advance(state: CallLogSyncState, cursor: CallLogCursor) = callOr(false) {
+        stateStore.advance(state.sourceEpoch, cursor, state.policyRevision)
+    }
+
+    private fun decodeVerified(event: CapabilityDurableEvent, state: CallLogSyncState): DecodedCallLogRecord {
+        val decoded = codec.decode(event.eventWire)
+        require(event.capability == CALL_LOG_CAPABILITY)
+        require(event.eventId == "call:${decoded.sourceEpoch}:${decoded.cursor.providerId}")
+        require(event.recordId == decoded.recordId)
+        require(decoded.recordId == "call:${decoded.cursor.providerId}")
+        require(event.policyRevision == decoded.policyRevision)
+        require(decoded.captureRevision == decoded.policyRevision)
+        require(decoded.sourceEpoch == state.sourceEpoch)
+        require(decoded.policyRevision == state.policyRevision)
+        return decoded
+    }
+
+    private suspend fun collect(
+        scope: AuthorizedAutoSendScope,
+        state: CallLogSyncState,
+        batch: Batch,
+    ): CallLogSyncFailure? = callOperation({ failure ->
+        if (failure is CallLogProviderException) failure.failure.toSyncFailure()
+        else diagnosed(failure, CallLogSyncFailure.CAPTURE_FAILURE)
+    }) {
+        try {
+            provider.observeAutoSend(scope).take(MAX_CALL_LOG_BATCH_RECORDS).collect { event ->
+                batch.captured++
+                val durable = encodeVerified(event, state)
+                if (!callOr(false) { currentPolicyGate.allows(durable) }) {
+                    throw CallLogCollectionHalted(CallLogSyncFailure.POLICY_REVOKED)
+                }
+                accept(durable, batch)
+                if (!advance(state, event.record.metadata.toCallLogCursor())) {
+                    batch.blocked += durable.eventId
+                    throw CallLogCollectionHalted(CallLogSyncFailure.CURSOR_NOT_DURABLE)
+                }
+            }
+            null
+        } catch (halted: CallLogCollectionHalted) {
+            halted.reason
+        }
+    }
+
+    private fun encodeVerified(event: CapabilityEvent<CallsPayload>, state: CallLogSyncState): CapabilityDurableEvent {
+        require(event.capability == MobileDataCapability.CALLS)
+        require(event.policyRevision == state.policyRevision)
+        val cursor = event.record.metadata.toCallLogCursor()
+        val eventId = "call:${state.sourceEpoch}:${cursor.providerId}"
+        require(event.eventId == eventId)
+        require(event.record.metadata.recordId == "call:${cursor.providerId}")
+        val durable = CapabilityDurableEvent(
+            eventId = eventId,
+            capability = CALL_LOG_CAPABILITY,
+            recordId = event.record.metadata.recordId,
+            policyRevision = state.policyRevision,
+            eventWire = codec.encode(eventId, event.record, state.sourceEpoch, state.policyRevision),
+        )
+        require(decodeVerified(durable, state).cursor == cursor)
+        return durable
+    }
+
+    private suspend fun accept(event: CapabilityDurableEvent, batch: Batch) {
+        val accepted = callOperation({ failure ->
+            if (failure is CapabilityOutboxFull) throw CallLogCollectionHalted(CallLogSyncFailure.OUTBOX_FULL)
+            diagnosed(failure, null)
+        }) { outbox.enqueueAccepted(event) }
+        if (accepted != event) {
+            batch.blocked += event.eventId
+            throw CallLogCollectionHalted(CallLogSyncFailure.OUTBOX_CORRUPTED)
+        }
+        batch.enqueued++
     }
 }
 
@@ -350,25 +262,6 @@ private fun selectTerminalFailure(
     }
 }
 
-private fun CallLogSyncFailure?.toAuditResult(): CallLogAuditResultCode = when (this) {
-    null -> CallLogAuditResultCode.COMPLETE
-    CallLogSyncFailure.SOURCE_DISABLED -> CallLogAuditResultCode.CALL_LOG_DISABLED
-    CallLogSyncFailure.PERMISSION_REQUIRED -> CallLogAuditResultCode.CALL_LOG_PERMISSION_REQUIRED
-    CallLogSyncFailure.PLATFORM_UNSUPPORTED -> CallLogAuditResultCode.CALL_LOG_PLATFORM_UNSUPPORTED
-    CallLogSyncFailure.CAPTURE_FAILURE -> CallLogAuditResultCode.CALL_LOG_QUERY_FAILED
-    CallLogSyncFailure.INVALID_PROVIDER_ROW -> CallLogAuditResultCode.CALL_LOG_INVALID_ROW
-    CallLogSyncFailure.OUTBOX_FULL -> CallLogAuditResultCode.CALL_LOG_OUTBOX_FULL
-    CallLogSyncFailure.OUTBOX_CORRUPTED -> CallLogAuditResultCode.CALL_LOG_OUTBOX_CORRUPTED
-    CallLogSyncFailure.SYNC_STATE_CORRUPTED -> CallLogAuditResultCode.CALL_LOG_SYNC_STATE_CORRUPTED
-    CallLogSyncFailure.CURSOR_NOT_DURABLE -> CallLogAuditResultCode.CALL_LOG_CURSOR_NOT_DURABLE
-    CallLogSyncFailure.POLICY_REVOKED -> CallLogAuditResultCode.CALL_LOG_POLICY_REVOKED
-    CallLogSyncFailure.PAIRING_UNAVAILABLE -> CallLogAuditResultCode.CALL_LOG_PAIRING_UNAVAILABLE
-    CallLogSyncFailure.UNSUPPORTED_CAPABILITY -> CallLogAuditResultCode.CALL_LOG_UNSUPPORTED_CAPABILITY
-    CallLogSyncFailure.TRANSPORT_FAILURE -> CallLogAuditResultCode.CALL_LOG_TRANSPORT_FAILURE
-    CallLogSyncFailure.ACK_REJECTED -> CallLogAuditResultCode.CALL_LOG_ACK_REJECTED
-    CallLogSyncFailure.CANCELLED -> CallLogAuditResultCode.CALL_LOG_CANCELLED
-}
-
 private const val CALL_LOG_CAPABILITY = "calls.metadata"
 
-private class CallLogCollectionHalted : RuntimeException(null, null, false, false)
+private class CallLogCollectionHalted(val reason: CallLogSyncFailure) : RuntimeException(null, null, false, false)

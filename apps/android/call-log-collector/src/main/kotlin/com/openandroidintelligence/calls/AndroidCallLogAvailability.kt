@@ -37,15 +37,24 @@ class AndroidCallLogAvailability private constructor(
         !seams.localEnabled() -> CapabilityAvailability.DISABLED
         !seams.providerAvailable() -> CapabilityAvailability.PLATFORM_UNSUPPORTED
         !seams.permissionGranted() -> CapabilityAvailability.PERMISSION_REQUIRED
-        else -> try {
-            seams.probe()
-            CapabilityAvailability.READY
-        } catch (_: CallLogPermissionRequiredException) {
-            CapabilityAvailability.PERMISSION_REQUIRED
-        } catch (_: SecurityException) {
-            CapabilityAvailability.PERMISSION_REQUIRED
-        } catch (_: Exception) {
-            CapabilityAvailability.PLATFORM_UNSUPPORTED
+        else -> callOperation({ failure ->
+            val result = if (failure is SecurityException) {
+                CapabilityAvailability.PERMISSION_REQUIRED
+            } else {
+                CapabilityAvailability.PLATFORM_UNSUPPORTED
+            }
+            diagnosed(failure, result)
+        }) {
+            try {
+                seams.probe()
+                CapabilityAvailability.READY
+            } catch (failure: CallLogPermissionRequiredException) {
+                diagnosed(failure, CapabilityAvailability.PERMISSION_REQUIRED)
+            } catch (failure: CallLogQueryException) {
+                diagnosed(failure, CapabilityAvailability.PLATFORM_UNSUPPORTED)
+            } catch (failure: CallLogInvalidRowException) {
+                diagnosed(failure, CapabilityAvailability.PLATFORM_UNSUPPORTED)
+            }
         }
     }
 

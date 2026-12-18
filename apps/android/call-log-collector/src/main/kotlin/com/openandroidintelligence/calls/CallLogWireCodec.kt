@@ -50,19 +50,8 @@ class DeterministicCallLogEventCodec : CallLogEventCodec {
                 "{\"state\":\"released\",\"value\":${jsonString(value.value)}}"
             }
         }
-        val direction = when (metadata.direction) {
-            CallDirection.INCOMING -> "incoming"
-            CallDirection.OUTGOING -> "outgoing"
-            CallDirection.MISSED -> "missed"
-            CallDirection.REJECTED -> "rejected"
-        }
-        val presentation = when (metadata.numberPresentation) {
-            CallNumberPresentation.ALLOWED -> "allowed"
-            CallNumberPresentation.RESTRICTED -> "restricted"
-            CallNumberPresentation.UNKNOWN -> "unknown"
-            CallNumberPresentation.PAYPHONE -> "payphone"
-            CallNumberPresentation.UNAVAILABLE -> "unavailable"
-        }
+        val direction = metadata.direction.wireName()
+        val presentation = metadata.numberPresentation.wireName()
         return ("{\"kind\":\"upsert\",\"record_id\":${jsonString(metadata.recordId)}," +
             "\"source_epoch\":${jsonString(sourceEpoch.toString())},\"record_revision\":\"1\"," +
             "\"cursor_started_at_epoch_ms\":${jsonString(metadata.startedAtEpochMs.toString())}," +
@@ -90,18 +79,38 @@ class DeterministicCallLogEventCodec : CallLogEventCodec {
                 append(character); append(value[index + 1]); index += 2; continue
             }
             require(!character.isLowSurrogate()) { "WIRE_RECORD_UNREPRESENTABLE" }
-            when (character) {
-                '"' -> append("\\\"")
-                '\\' -> append("\\\\")
-                '\b' -> append("\\b")
-                '\u000C' -> append("\\f")
-                '\n' -> append("\\n")
-                '\r' -> append("\\r")
-                '\t' -> append("\\t")
-                else -> if (character.code < 0x20) append("\\u%04x".format(character.code)) else append(character)
-            }
+            appendEscaped(character)
             index += 1
         }
         append('"')
     }
+
+    private fun StringBuilder.appendEscaped(character: Char) {
+        when (character) {
+            '"' -> append("\\\"")
+            '\\' -> append("\\\\")
+            '\b' -> append("\\b")
+            '\u000C' -> append("\\f")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            '\t' -> append("\\t")
+            else -> if (character.code < 0x20) append("\\u%04x".format(character.code)) else append(character)
+        }
+    }
+}
+
+// 按已发布的值编码，新枚举必须先获得协议定义。
+private fun CallDirection.wireName(): String = when (this) {
+    CallDirection.INCOMING -> "incoming"
+    CallDirection.OUTGOING -> "outgoing"
+    CallDirection.MISSED -> "missed"
+    CallDirection.REJECTED -> "rejected"
+}
+
+private fun CallNumberPresentation.wireName(): String = when (this) {
+    CallNumberPresentation.ALLOWED -> "allowed"
+    CallNumberPresentation.RESTRICTED -> "restricted"
+    CallNumberPresentation.UNKNOWN -> "unknown"
+    CallNumberPresentation.PAYPHONE -> "payphone"
+    CallNumberPresentation.UNAVAILABLE -> "unavailable"
 }

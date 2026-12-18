@@ -360,6 +360,23 @@ class AndroidCallLogReaderTest {
         assertTrue(cursor.closed)
     }
 
+    @Test
+    fun queryCancellationClosesTheCursorWithoutReplacingTheSignal() {
+        val cancelled = kotlinx.coroutines.CancellationException("已取消")
+        val cursor = CursorDouble(
+            columns = COLUMNS,
+            rows = emptyList(),
+            moveFailure = cancelled,
+            closeFailure = IllegalStateException("清理失败"),
+        )
+        val reader = AndroidCallLogReader { _, _, _, _, _, _ -> cursor.value }
+        val failure = assertThrows(kotlinx.coroutines.CancellationException::class.java) {
+            reader.query(allDirectionsQuery())
+        }
+        assertSame(cancelled, failure)
+        assertTrue(cursor.closed)
+    }
+
     private fun allDirectionsQuery(maxRecords: Int = 10): CallLogQuery = CallLogQuery(
         history = CallHistoryPolicy(fromEpochMs = null, maxRecords = maxRecords),
         directions = CallDirection.entries.toSet(),

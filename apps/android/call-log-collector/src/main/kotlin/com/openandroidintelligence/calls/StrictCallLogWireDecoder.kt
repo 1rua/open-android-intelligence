@@ -34,7 +34,7 @@ class StrictCallLogWireDecoder(private val wire: ByteArray) {
 
         requireFormat(recordId == "call:$cursorProvider")
         requireFormat(cursorStarted == started && capturedAt == observed && captureRevision == policyRevision)
-        try { requireFormat(ended == callEndEpochMs(started, duration)) } catch (_: ArithmeticException) { throw CallLogWireFormatException() }
+        try { requireFormat(ended == callEndEpochMs(started, duration)) } catch (failure: ArithmeticException) { throw diagnosed(failure, CallLogWireFormatException()) }
         return DecodedCallLogRecord(recordId, sourceEpoch, CallLogCursor(cursorStarted, cursorProvider), captureRevision, policyRevision)
     }
 
@@ -64,7 +64,7 @@ class StrictCallLogWireDecoder(private val wire: ByteArray) {
             val decoded = try {
                 Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
                     .decode(ByteBuffer.wrap(raw.toByteArray())).toString()
-            } catch (_: CharacterCodingException) { throw CallLogWireFormatException() }
+            } catch (failure: CharacterCodingException) { throw diagnosed(failure, CallLogWireFormatException()) }
             requireValidUnicodeScalars(decoded)
             result.append(decoded); raw.reset()
         }
@@ -74,19 +74,23 @@ class StrictCallLogWireDecoder(private val wire: ByteArray) {
                 '"'.code -> { flushRaw(); return result.toString() }
                 '\\'.code -> {
                     flushRaw(); if (index >= wire.size) throw CallLogWireFormatException()
-                    when (val escape = wire[index++].toInt() and 0xff) {
-                        '"'.code, '\\'.code, '/'.code -> result.append(escape.toChar())
-                        'b'.code -> result.append('\b'); 'f'.code -> result.append('\u000C'); 'n'.code -> result.append('\n')
-                        'r'.code -> result.append('\r'); 't'.code -> result.append('\t')
-                        'u'.code -> result.appendCodePoint(readEscapedCodePoint())
-                        else -> throw CallLogWireFormatException()
-                    }
+                    appendEscaped(result)
                 }
                 in 0..0x1f -> throw CallLogWireFormatException()
                 else -> raw.write(current)
             }
         }
         throw CallLogWireFormatException()
+    }
+
+    private fun appendEscaped(result: StringBuilder) {
+        when (val escape = wire[index++].toInt() and 0xff) {
+            '"'.code, '\\'.code, '/'.code -> result.append(escape.toChar())
+            'b'.code -> result.append('\b'); 'f'.code -> result.append('\u000C'); 'n'.code -> result.append('\n')
+            'r'.code -> result.append('\r'); 't'.code -> result.append('\t')
+            'u'.code -> result.appendCodePoint(readEscapedCodePoint())
+            else -> throw CallLogWireFormatException()
+        }
     }
 
     fun readCanonicalULong(): ULong {

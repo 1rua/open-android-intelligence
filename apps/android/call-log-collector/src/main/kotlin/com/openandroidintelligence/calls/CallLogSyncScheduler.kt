@@ -11,7 +11,6 @@ import com.openandroidintelligence.capability.CapabilityAvailability
 import com.openandroidintelligence.capability.LocalCallLogAutoSendAuthorizer
 import com.openandroidintelligence.capability.LocalCallLogAutoSendRequest
 import com.openandroidintelligence.capability.LocalCallLogAutoSendState
-import kotlinx.coroutines.CancellationException
 
 /** Platform-neutral schedule control owned only by local settings composition. */
 interface CallLogJobScheduler {
@@ -51,26 +50,14 @@ class AndroidCallLogSyncScheduler private constructor(
             cancel()
             return
         }
-        val scheduled = try {
-            jobs.schedulePeriodic(
-                ScheduledPeriodicCallLogJob(JOB_ID, periodMs, persisted = false),
-            )
-        } catch (failure: CancellationException) {
-            throw failure
-        } catch (_: Exception) {
-            throw CallLogJobSchedulingException()
+        val scheduled = callOperation({ throw diagnosed(it, CallLogJobSchedulingException()) }) {
+            jobs.schedulePeriodic(ScheduledPeriodicCallLogJob(JOB_ID, periodMs, persisted = false))
         }
         if (!scheduled) throw CallLogJobSchedulingException()
     }
 
     override fun cancel() {
-        try {
-            jobs.cancel(JOB_ID)
-        } catch (failure: CancellationException) {
-            throw failure
-        } catch (_: Exception) {
-            throw CallLogJobSchedulingException()
-        }
+        callOperation({ throw diagnosed(it, CallLogJobSchedulingException()) }) { jobs.cancel(JOB_ID) }
     }
 
     companion object {
@@ -123,16 +110,9 @@ class CallLogRuntime(
             ?: return CallLogScheduledRunResult(ran = false, retryPending = false)
         val currentRunner = runner
             ?: return CallLogScheduledRunResult(ran = false, retryPending = true)
-        return try {
+        return callOr(CallLogScheduledRunResult(ran = true, retryPending = true)) {
             val result = currentRunner.runOnce(subscription)
-            CallLogScheduledRunResult(
-                ran = true,
-                retryPending = result.retained > 0 || result.failure != null,
-            )
-        } catch (failure: CancellationException) {
-            throw failure
-        } catch (_: Exception) {
-            CallLogScheduledRunResult(ran = true, retryPending = true)
+            CallLogScheduledRunResult(ran = true, retryPending = result.retained > 0 || result.failure != null)
         }
     }
 
@@ -143,63 +123,18 @@ class CallLogRuntime(
     }
 
     private fun currentSubscription(): AuthorizedAutoSendSubscription? {
-        var settingsFailed = false
-        val snapshot = try {
-            settings.snapshot()
-        } catch (failure: CancellationException) {
-            throw failure
-        } catch (_: Exception) {
-            settingsFailed = true
-            null
-        }
-        var availabilityFailed = false
-        val currentAvailability = try {
-            availability.current()
-        } catch (failure: CancellationException) {
-            throw failure
-        } catch (_: Exception) {
-            availabilityFailed = true
-            null
-        }
-        var stateFailed = false
-        val currentState = try {
-            state.snapshot()
-        } catch (failure: CancellationException) {
-            throw failure
-        } catch (_: Exception) {
-            stateFailed = true
-            null
-        }
-        if (settingsFailed || availabilityFailed || stateFailed) return null
-
+        // 即使其中一项失效，也要重新读取全部本机证据。
+        val snapshot = callOr(null) { settings.snapshot() }
+        val currentAvailability = callOr(null) { availability.current() }
+        val currentState = callOr(null) { state.snapshot() }
         val currentSettings = snapshot ?: return null
-        if (currentSettings.corrupted || currentSettings.epochExhausted) return null
-        val policy = (currentSettings.phase as? CallLogSettingsPhase.Enabled)?.policy ?: return null
-        if (
-            policy.syncInterval == CallLogSyncInterval.MANUAL ||
-            !policy.autoSendEnabled ||
-            currentAvailability != CapabilityAvailability.READY ||
-            currentState == null ||
-            currentState.policyRevision != policy.policyRevision
-        ) {
+        val policy = scheduledPolicy(currentSettings) ?: return null
+        if (currentAvailability != CapabilityAvailability.READY || currentState?.policyRevision != policy.policyRevision) {
             return null
         }
-
-        val confirmed = try {
-            settings.snapshot()
-        } catch (failure: CancellationException) {
-            throw failure
-        } catch (_: Exception) {
-            return null
-        }
+        val confirmed = callOr(null) { settings.snapshot() }
         if (confirmed != currentSettings) return null
-        val grant = try {
-            settings.capabilityGrant()
-        } catch (failure: CancellationException) {
-            throw failure
-        } catch (_: Exception) {
-            return null
-        }
+        val grant = callOr(null) { settings.capabilityGrant() }
         return localAuthorizer.authorize(
             request = LocalCallLogAutoSendRequest(
                 policyRevision = policy.policyRevision,
@@ -211,6 +146,12 @@ class CallLogRuntime(
             ),
             availability = currentAvailability,
         )
+    }
+
+    private fun scheduledPolicy(snapshot: CallLogSettingsSnapshot): CallLogLocalPolicy? {
+        if (snapshot.corrupted || snapshot.epochExhausted) return null
+        val policy = (snapshot.phase as? CallLogSettingsPhase.Enabled)?.policy ?: return null
+        return policy.takeIf { it.autoSendEnabled && it.syncInterval != CallLogSyncInterval.MANUAL }
     }
 
     companion object {
