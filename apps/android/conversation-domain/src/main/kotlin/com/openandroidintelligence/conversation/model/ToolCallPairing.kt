@@ -146,17 +146,7 @@ object ToolCallPairing {
         existing: NativeExecutionStep,
         incoming: NativeExecutionStep,
     ): NativeExecutionStep {
-        val existingTerminal = isTerminalStatus(existing.status)
-        val incomingTerminal = isTerminalStatus(incoming.status)
-        val preferIncoming = when {
-            existingTerminal && !incomingTerminal -> false
-            !existingTerminal && incomingTerminal -> true
-            incoming.revision > existing.revision -> true
-            incoming.revision < existing.revision -> false
-            existing.status == NativeExecutionStatus.UNKNOWN && incoming.status == NativeExecutionStatus.RUNNING -> true
-            existing.output.isNullOrBlank() && !incoming.output.isNullOrBlank() -> true
-            else -> false
-        }
+        val preferIncoming = prefersNewerSnapshot(existing, incoming)
         return if (preferIncoming) {
             mergeSteps(existing = existing, incoming = incoming)
         } else {
@@ -166,5 +156,14 @@ object ToolCallPairing {
                 orderSequence = existing.orderSequence ?: incoming.orderSequence,
             )
         }
+    }
+
+    private fun prefersNewerSnapshot(existing: NativeExecutionStep, incoming: NativeExecutionStep): Boolean {
+        val existingTerminal = isTerminalStatus(existing.status)
+        val incomingTerminal = isTerminalStatus(incoming.status)
+        if (existingTerminal != incomingTerminal) return incomingTerminal
+        if (incoming.revision != existing.revision) return incoming.revision > existing.revision
+        if (existing.status == NativeExecutionStatus.UNKNOWN && incoming.status == NativeExecutionStatus.RUNNING) return true
+        return existing.output.isNullOrBlank() && !incoming.output.isNullOrBlank()
     }
 }

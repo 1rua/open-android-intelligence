@@ -2,12 +2,6 @@ package com.openandroidintelligence.conversation.ports
 
 import com.openandroidintelligence.conversation.model.*
 import java.io.InputStream
-import java.io.FilterInputStream
-import java.io.IOException
-import java.io.OutputStream
-import java.io.PipedInputStream
-import java.io.PipedOutputStream
-import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 
@@ -138,116 +132,6 @@ data class PendingSubmissionIntent(
     val attachments: List<AttachmentDraftId> = emptyList(),
 )
 
-fun interface AttachmentContentSource {
-    /** Returns a new stream on every call. The caller owns and closes the stream. */
-    fun openStream(): InputStream
-
-    /** Stream producers such as Bitmap.compress can bypass a complete encoded ByteArray. */
-    fun writeTo(output: OutputStream) {
-        openStream().use { input ->
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-                val read = input.read(buffer)
-                if (read == -1) break
-                if (read == 0) {
-                    val single = input.read()
-                    if (single == -1) break
-                    output.write(single)
-                } else {
-                    output.write(buffer, 0, read)
-                }
-            }
-        }
-    }
-
-    companion object {
-        fun fromWriter(writer: (OutputStream) -> Unit): AttachmentContentSource = object : AttachmentContentSource {
-            override fun openStream(): InputStream {
-                val input = PipedInputStream(64 * 1024)
-                val output = PipedOutputStream(input)
-                val failure = AtomicReference<Throwable?>(null)
-                val producer = Thread({
-                    try {
-                        writer(output)
-                    } catch (cause: Throwable) {
-                        failure.set(cause)
-                    } finally {
-                        // Publish the error before EOF can wake the reader.
-                        runCatching { output.close() }
-                    }
-                }, "attachment-source-writer").apply {
-                    isDaemon = true
-                    start()
-                }
-                return object : FilterInputStream(input) {
-                    override fun read(): Int = try {
-                        super.read().also { if (it == -1) rethrowProducerFailure(failure.get()) }
-                    } catch (cause: IOException) {
-                        throwProducerFailureOr(failure.get(), cause)
-                    }
-
-                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int = try {
-                        super.read(buffer, offset, length).also { if (it == -1) rethrowProducerFailure(failure.get()) }
-                    } catch (cause: IOException) {
-                        throwProducerFailureOr(failure.get(), cause)
-                    }
-
-                    override fun close() {
-                        super.close()
-                        producer.interrupt()
-                        try {
-                            producer.join(1_000L)
-                        } catch (cause: InterruptedException) {
-                            Thread.currentThread().interrupt()
-                            throw IOException("ATTACHMENT_SOURCE_CANCELLED", cause)
-                        }
-                    }
-                }
-            }
-        }
-
-        private fun rethrowProducerFailure(failure: Throwable?) {
-            if (failure != null) throw IOException("ATTACHMENT_READ_FAILED", failure)
-        }
-
-        private fun throwProducerFailureOr(failure: Throwable?, fallback: IOException): Nothing =
-            throw IOException("ATTACHMENT_READ_FAILED", failure ?: fallback)
-    }
-}
-
-data class LocalAttachmentSelection(
-    val filename: String,
-    val mediaType: String,
-    val contentSource: AttachmentContentSource,
-    /** Bounded, optional display preview; never the upload payload. */
-    val previewBytes: ByteArray? = null,
-    val recoverAfterRestart: Boolean = true,
-)
-
-data class StagedAttachmentContent(val id: String, val sizeBytes: Long, val sha256Hex: String)
-
-interface LocalAttachmentStagingStore {
-    fun stage(
-        selection: LocalAttachmentSelection,
-        onBytesStaged: (Long) -> Unit = {},
-        isCancelled: () -> Boolean = { false },
-    ): StagedAttachmentContent
-
-    fun openStream(stagedId: String): InputStream
-    fun delete(stagedId: String)
-    fun cleanupExpired(nowMillis: Long, maxAgeMillis: Long)
-    fun cleanup()
-}
-
-data class AttachmentDraftState(
-    val draftId: AttachmentDraftId,
-    val state: AttachmentState,
-    val progress: Float = 0f,
-    val transferredBytes: Long = 0,
-    val totalBytes: Long? = null,
-    val errorMessage: String? = null,
-)
-
 data class AgentCommand(
     val command: String,
     val description: String,
@@ -255,168 +139,6 @@ data class AgentCommand(
 )
 
 data class AgentCommandCatalog(val version: CatalogVersion, val commands: List<AgentCommand>)
-
-sealed interface VerifiedConversationEvent {
-    val eventId: String
-    val occurredAt: Long
-
-    data class MessageAccepted(
-        override val eventId: String,
-        override val occurredAt: Long,
-        val messageId: String,
-        val correlationId: String,
-        val conversationId: ConversationId? = null,
-        /** Legacy Gateway acceptance also means delivered; native Core can acknowledge admission only. */
-        val agentReceived: Boolean = true,
-    ) : VerifiedConversationEvent
-
-    data class MessageStatus(
-        override val eventId: String,
-        override val occurredAt: Long,
-        val conversationId: ConversationId,
-        val messageId: String,
-        val clientMessageId: ClientMessageId,
-        val status: AgentMessageStatus,
-        val revision: Long,
-        val errorCode: AgentMessageErrorCode?,
-        val generationId: String? = null,
-        val failure: ConversationFailure? = null,
-    ) : VerifiedConversationEvent
-    data class GenerationCancelled(
-        override val eventId: String,
-        override val occurredAt: Long,
-        val generationId: String,
-        val conversationId: ConversationId? = null,
-        /** 本机确认附件消息尚未派发时，按该消息身份恢复草稿。 */
-        val undispatchedAttachmentClientId: ClientMessageId? = null,
-    ) : VerifiedConversationEvent
-    data class CommandResult(
-        override val eventId: String,
-        override val occurredAt: Long,
-        val command: String,
-        /** 只有 [CommandOutcome.CREATED_CONVERSATION] 与有效 [conversationId] 同时出现才可切换会话。 */
-        val outcome: CommandOutcome = CommandOutcome.OUTCOME_UNKNOWN,
-        val sourceConversationId: ConversationId? = null,
-        val sourceMessageId: String? = null,
-        val conversationId: ConversationId? = null,
-    ) : VerifiedConversationEvent
-
-    data class TitleUpdated(
-        override val eventId: String,
-        override val occurredAt: Long,
-        val conversationId: ConversationId,
-        val newTitle: String,
-    ) : VerifiedConversationEvent
-
-    /** Account-wide metadata changed; fetch committed organization and history again. */
-    data class ConversationsChanged(
-        override val eventId: String,
-        override val occurredAt: Long,
-        val conversationId: ConversationId? = null,
-        val deleted: Boolean = false,
-    ) : VerifiedConversationEvent
-
-    data class TimelineUpsert(
-        override val eventId: String,
-        override val occurredAt: Long,
-        val revision: Long,
-        val message: TimelineMessage,
-        /** 仅供临时呈现区分实时正文与历史同步，不进入消息持久化。 */
-        val presentationOrigin: StreamPresentationOrigin = StreamPresentationOrigin.SNAPSHOT,
-        /** 与持久回复一同生效的临时投影撤回。 */
-        val projectionRetractions: Map<String, Long> = emptyMap(),
-    ) : VerifiedConversationEvent
-
-    /** Native execution facts have their own revision domain, separate from message content. */
-    data class ExecutionStepsUpdated(
-        override val eventId: String,
-        override val occurredAt: Long,
-        val conversationId: ConversationId,
-        val generationId: String,
-        val executionRevision: Long,
-        val steps: List<NativeExecutionStep>,
-        val clientMessageId: String? = null,
-        val userMessageId: String? = null,
-        /** 仅供临时呈现区分实时执行与快照同步，不影响执行步骤事实。 */
-        val presentationOrigin: StreamPresentationOrigin = StreamPresentationOrigin.SNAPSHOT,
-    ) : VerifiedConversationEvent
-
-    /** 单轮次文件变动汇总更新（支持协议原生权威 Diff 或聚合结果）。 */
-    data class TurnFileChangesUpdated(
-        override val eventId: String,
-        override val occurredAt: Long,
-        val conversationId: ConversationId,
-        val generationId: String,
-        val summary: TurnFileChangeSummary,
-    ) : VerifiedConversationEvent
-
-    data class TimelineTombstoned(
-        override val eventId: String,
-        override val occurredAt: Long,
-        val messageId: String,
-        val revision: Long,
-        val conversationId: ConversationId? = null,
-        /** 仅撤下临时展示，不产生正文或附件删除事实。 */
-        val projectionOnly: Boolean = false,
-    ) : VerifiedConversationEvent
-
-    data class SnapshotInvalidated(
-        override val eventId: String,
-        override val occurredAt: Long,
-        val snapshotRevision: Long,
-        val conversationId: ConversationId? = null,
-    ) : VerifiedConversationEvent
-
-    /**
-     * The Gateway asked the phone to decide one command execution (§7.2).
-     *
-     * This is a request, not a message: it never becomes a chat bubble and no
-     * user turn is spent on it. [request] carries the tiers the Gateway offers,
-     * which is the only set the UI may draw.
-     */
-    data class ApprovalRequested(
-        override val eventId: String,
-        override val occurredAt: Long,
-        val request: ApprovalRequest,
-        val conversationId: ConversationId? = null,
-    ) : VerifiedConversationEvent
-
-    /**
-     * How one approval ended (§7.2).
-     *
-     * The Gateway owns every terminal outcome, including `timeout` and
-     * `withdrawn`: a card may grey itself out on its own countdown, but only
-     * this event is allowed to say what actually happened.
-     */
-    data class ApprovalResolved(
-        override val eventId: String,
-        override val occurredAt: Long,
-        val approvalId: ApprovalId,
-        val outcome: ApprovalOutcome,
-        val decidedAt: Long? = null,
-        val conversationId: ConversationId? = null,
-    ) : VerifiedConversationEvent
-
-    /** 保留无法显示为审批卡的操作，供用户通过宿主入口处理。 */
-    data class ApprovalTextFallback(
-        override val eventId: String,
-        override val occurredAt: Long,
-        val conversationId: ConversationId,
-        val approvalId: ApprovalId? = null,
-        val command: String,
-        val reason: String = "",
-        val commands: List<String> = emptyList(),
-        val diagnosticCode: String? = null,
-        val anchorMessageId: String? = null,
-    ) : VerifiedConversationEvent
-
-    /** A phone-held queue item changed state without becoming a new Agent turn yet. */
-    data class PendingDeliveryUpdated(
-        override val eventId: String,
-        override val occurredAt: Long,
-        val delivery: PendingDelivery,
-    ) : VerifiedConversationEvent
-}
 
 data class MirrorScope(
     val profileId: String,
@@ -441,33 +163,41 @@ interface MessageOutcomeQuery {
     suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage?
 }
 
-/** Expose a complete account history, never a partial first page or a mixed revision. */
+/** 每一页都必须属于同一目录版本，游标过期时整次重读。 */
 suspend fun ConversationRepository.completeConversations(scope: ConversationScope): ConversationPage {
     repeat(3) { attempt ->
-        val conversations = linkedMapOf<String, ConversationSummary>()
-        val cursors = mutableSetOf<String>()
-        var cursor: String? = null
-        var revision: Long? = null
-        var first = true
-        var authoritative = true
-        try {
-            do {
-                val page = listConversations(scope, PageRequest(cursor, 100))
-                if (!first && page.snapshotRevision != revision) error("CURSOR_EXPIRED")
-                first = false
-                revision = page.snapshotRevision
-                authoritative = authoritative && page.authoritative
-                page.conversations.forEach { conversations[it.id.value] = it }
-                cursor = page.nextCursor
-                check(cursor == null || cursors.add(cursor)) { "CONVERSATIONS_CURSOR_CYCLE" }
-            } while (cursor != null)
-            return ConversationPage(conversations.values.toList(), null, revision, authoritative)
-        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-        catch (cause: Exception) {
-            if (attempt == 2 || !cause.message.orEmpty().contains("CURSOR_EXPIRED")) throw cause
-        }
+        runCatching { readConversationPages(scope) }.fold(
+            onSuccess = { return it },
+            onFailure = { cause ->
+                if (cause is kotlinx.coroutines.CancellationException || cause !is Exception) throw cause
+                if (attempt == 2 || !cause.message.orEmpty().contains("CURSOR_EXPIRED")) throw cause
+            },
+        )
     }
     error("CONVERSATIONS_RESYNC_FAILED")
+}
+
+private suspend fun ConversationRepository.readConversationPages(scope: ConversationScope): ConversationPage {
+
+    val conversations = linkedMapOf<String, ConversationSummary>()
+    val cursors = mutableSetOf<String>()
+    var cursor: String? = null
+    var revision: Long? = null
+    var first = true
+    var authoritative = true
+
+    do {
+        val page = listConversations(scope, PageRequest(cursor, 100))
+        if (!first && page.snapshotRevision != revision) error("CURSOR_EXPIRED")
+        first = false
+        revision = page.snapshotRevision
+        authoritative = authoritative && page.authoritative
+        page.conversations.forEach { conversations[it.id.value] = it }
+        cursor = page.nextCursor
+        check(cursor == null || cursors.add(cursor)) { "CONVERSATIONS_CURSOR_CYCLE" }
+    } while (cursor != null)
+    return ConversationPage(conversations.values.toList(), null, revision, authoritative)
+
 }
 
 interface AgentCommandCatalogRepository {
