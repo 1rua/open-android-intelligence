@@ -340,85 +340,45 @@ def create_remote_tag(repo: str, release_tag: str, target_sha: str, options: Syn
     return invoke_with_retry(f"POST refs/tags/{release_tag}", _post, options)
 
 
-def _git_auth_header(token: str) -> str:
-    encoded = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
-    return f"AUTHORIZATION: basic {encoded}"
+def _git_tag_command(options: SyncOptions, operation: str, *args: str) -> str:
+    encoded = base64.b64encode(f"x-access-token:{options.token}".encode("utf-8")).decode("ascii")
+    result = run_command(["git", "-c", f"http.extraheader=AUTHORIZATION: basic {encoded}", operation, *args])
+    output = mask_secret(result.stdout.strip(), options.token)
+    error = mask_secret(result.stderr.strip(), options.token)
+    print(f"[sync-release-tag] git {operation} returncode={result.returncode}")
+    for name, value in (("stdout", output), ("stderr", error)):
+        if value:
+            print(f"[sync-release-tag] git {operation} {name}: {value}")
+    if not result.returncode:
+        return output
+    combined = f"{output}\n{error}"
+    detail = error or output
+    if matches_any_pattern(combined, POLICY_GIT_PATTERNS):
+        raise PolicyRejectionError(f"Git {operation} 被远端策略或权限拒绝：{detail}")
+    if matches_any_pattern(combined, TRANSIENT_ERROR_PATTERNS):
+        raise TransientApiError(f"Git {operation} 遇到瞬态网络错误：{detail}")
+    raise TagSyncError(f"Git {operation} 失败：{detail}")
 
 
-def push_tag_via_git_fallback(
-    repo: str,
-    release_tag: str,
-    target_sha: str,
-    options: SyncOptions,
-) -> None:
-    """当 GitHub REST API 持续返回瞬态故障时，使用 Git Smart-HTTP 原子强制推送兜底（同样支持瞬态重试）。"""
+def push_tag_via_git_fallback(repo: str, release_tag: str, target_sha: str, options: SyncOptions) -> None:
+    """仅在接口持续瞬态故障时通过 Git 推送，随后核对精确的远端标签。"""
     remote_url = f"https://github.com/{repo}.git"
-    auth_header = _git_auth_header(options.token)
-    print(f"[sync-release-tag] 切换至 Git Smart-HTTP 兜底更新 refs/tags/{release_tag} -> {target_sha}")
+    expected_ref = f"refs/tags/{release_tag}"
+    print(f"[sync-release-tag] 切换至 Git Smart-HTTP 兜底更新 {expected_ref} -> {target_sha}")
 
-    def _git_push_and_verify() -> None:
-        push_proc = run_command(
-            [
-                "git",
-                "-c",
-                f"http.extraheader={auth_header}",
-                "push",
-                "--force",
-                remote_url,
-                f"{target_sha}:refs/tags/{release_tag}",
-            ]
-        )
-        push_out = mask_secret(push_proc.stdout.strip(), options.token)
-        push_err = mask_secret(push_proc.stderr.strip(), options.token)
-        print(f"[sync-release-tag] git push returncode={push_proc.returncode}")
-        if push_out:
-            print(f"[sync-release-tag] git push stdout: {push_out}")
-        if push_err:
-            print(f"[sync-release-tag] git push stderr: {push_err}")
-        if push_proc.returncode != 0:
-            combined = f"{push_out}\n{push_err}"
-            if matches_any_pattern(combined, POLICY_GIT_PATTERNS):
-                raise PolicyRejectionError(
-                    f"Git 推送 refs/tags/{release_tag} 被远端策略或权限拒绝：{push_err or push_out}"
-                )
-            if matches_any_pattern(combined, TRANSIENT_ERROR_PATTERNS):
-                raise TransientApiError(
-                    f"Git 兜底推送 refs/tags/{release_tag} 遇到瞬态网络错误：{push_err or push_out}"
-                )
-            raise TagSyncError(f"Git 兜底推送 refs/tags/{release_tag} 失败：{push_err or push_out}")
-
-        verify_proc = run_command(
-            [
-                "git",
-                "-c",
-                f"http.extraheader={auth_header}",
-                "ls-remote",
-                remote_url,
-                f"refs/tags/{release_tag}",
-            ]
-        )
-        verify_out = mask_secret(verify_proc.stdout.strip(), options.token)
-        verify_err = mask_secret(verify_proc.stderr.strip(), options.token)
-        print(f"[sync-release-tag] git ls-remote returncode={verify_proc.returncode} output={verify_out}")
-        if verify_proc.returncode != 0:
-            combined = f"{verify_out}\n{verify_err}"
-            if matches_any_pattern(combined, TRANSIENT_ERROR_PATTERNS):
-                raise TransientApiError(f"校验远端标签 {release_tag} 遇到瞬态网络错误：{verify_err or verify_out}")
-            raise TagSyncError(f"校验远端标签 {release_tag} 失败：{verify_err or verify_out}")
-
+    def push_and_verify() -> None:
+        _git_tag_command(options, "push", "--force", remote_url, f"{target_sha}:{expected_ref}")
+        output = _git_tag_command(options, "ls-remote", remote_url, expected_ref)
         matched_sha = None
-        expected_ref = f"refs/tags/{release_tag}"
-        for line in verify_out.splitlines():
+        for line in output.splitlines():
             fields = line.split()
             if len(fields) >= 2 and fields[1] == expected_ref:
                 matched_sha = fields[0]
                 break
         if matched_sha != target_sha:
-            raise TagSyncError(
-                f"远端标签校验不一致：refs/tags/{release_tag} 期望 {target_sha}，实际 {matched_sha or '缺失'}"
-            )
+            raise TagSyncError(f"远端标签校验不一致：{expected_ref} 期望 {target_sha}，实际 {matched_sha or '缺失'}")
 
-    invoke_with_retry(f"git push refs/tags/{release_tag}", _git_push_and_verify, options)
+    invoke_with_retry(f"git push {expected_ref}", push_and_verify, options)
 
 
 def sync_release_tag(

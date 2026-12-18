@@ -316,7 +316,7 @@ class AppReleaseMetadataTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "complete Git history"):
             release.prepare(argparse.Namespace())
 
-    def test_workflows_are_branch_scoped_and_use_package_versions(self):
+    def test_preview_workflow_is_branch_scoped_and_uses_package_version(self):
         dev_workflow = (release.REPOSITORY_ROOT / ".github/workflows/dev-release.yml").read_text(encoding="utf-8")
         self.assertIn("branches: [dev]", dev_workflow)
         self.assertIn("extract_package_version.py --platform android", dev_workflow)
@@ -359,6 +359,7 @@ class AppReleaseMetadataTest(unittest.TestCase):
         self.assertIn("body_path: ${{ runner.temp }}/release-assets/release-notes.md", dev_workflow)
         self.assertNotIn("--tag", dev_workflow)
 
+    def test_stable_workflow_is_branch_scoped_and_uses_package_version(self):
         release_workflow = (release.REPOSITORY_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertIn("workflow_dispatch", release_workflow)
         self.assertNotIn("pull_request_target", release_workflow)
