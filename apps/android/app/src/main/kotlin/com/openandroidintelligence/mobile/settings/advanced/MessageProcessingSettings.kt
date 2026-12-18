@@ -38,9 +38,8 @@ internal fun MessageProcessingSettings(runtime: LocalSettingsRuntime?, remoteRun
     MessageProcessingEditor(
         preferences = preferences,
         onSaveDelay = { delayMillis ->
-            if (remoteRuntime != null) { preferences.write(delayMillis); remoteRuntime.reloadDebounceSettings() }
-            else if (runtime != null) { preferences.write(delayMillis); runtime.reloadMessageProcessing() }
-            else preferences.write(delayMillis)
+            preferences.write(delayMillis)
+            if (remoteRuntime != null) remoteRuntime.reloadDebounceSettings() else runtime?.reloadMessageProcessing()
         },
     )
 }
@@ -62,7 +61,14 @@ internal fun MessageProcessingEditor(
             failed = false
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
+        } catch (failure: IllegalStateException) {
+            android.util.Log.w("MessageProcessing", "DEBOUNCE_SAVE_FAILED", failure)
+            failed = true
+        } catch (failure: IllegalArgumentException) {
+            android.util.Log.w("MessageProcessing", "DEBOUNCE_VALUE_INVALID", failure)
+            failed = true
+        } catch (failure: SecurityException) {
+            android.util.Log.w("MessageProcessing", "DEBOUNCE_ACCESS_DENIED", failure)
             failed = true
         } finally {
             // SharedPreferences.commit() 失败时内存值也可能已变。回读并明确提示失败，
