@@ -211,6 +211,27 @@ class FixedRemoteServerTest {
         }
     }
 
+    private class SwitchGates(private val hosts: List<RemoteStaticIdentity>) {
+        val oldCleanupEntered = CountDownLatch(1)
+        val releaseOldCleanup = CountDownLatch(1)
+        val newAuthenticated = CountDownLatch(1)
+        val releaseNewAuthentication = CountDownLatch(1)
+        val pauseOld = java.util.concurrent.atomic.AtomicBoolean(true)
+        fun authenticated(peer: AuthenticatedRemotePeer) {
+            if (peer.scope.hostDeviceId == hosts[1].deviceId.value) {
+                newAuthenticated.countDown()
+                check(releaseNewAuthentication.await(5, TimeUnit.SECONDS)) { "等待释放新Host认证屏障超时" }
+            }
+        }
+
+        fun closed(connection: RemoteRpcConnectionScope) {
+            if (connection.hostDeviceId == hosts[0].deviceId.value && pauseOld.compareAndSet(true, false)) {
+                oldCleanupEntered.countDown()
+                check(releaseOldCleanup.await(5, TimeUnit.SECONDS)) { "等待释放旧Host清理屏障超时" }
+            }
+        }
+    }
+
     @Test fun 旧隧道清理暂停后新Host完成握手不能误领旧连接异常() = runBlocking {
         Server().use { server ->
             val login = server.login()
@@ -227,25 +248,11 @@ class FixedRemoteServerTest {
             val identity = RemoteStaticIdentityFactory.generate(RemoteDeviceId(UUID.randomUUID().toString()))
             val clientScope = hostScope.copy(role = RemoteRole.CLIENT)
             val credential = server.api.registerAccountRole(clientScope, identity, login.token)
-            val oldCleanupEntered = CountDownLatch(1)
-            val releaseOldCleanup = CountDownLatch(1)
-            val newAuthenticated = CountDownLatch(1)
-            val releaseNewAuthentication = CountDownLatch(1)
-            val pauseOld = java.util.concurrent.atomic.AtomicBoolean(true)
+            val gates = SwitchGates(hosts)
             val client = RemoteSignalService(context, parent, server.api, clientScope, credential, {},
                 { id, _ -> hostPeers.single { it.device.deviceId == id } },
-                onAuthenticatedPeer = { peer ->
-                    if (peer.scope.hostDeviceId == hosts[1].deviceId.value) {
-                        newAuthenticated.countDown()
-                        check(releaseNewAuthentication.await(5, TimeUnit.SECONDS)) { "等待释放新Host认证屏障超时" }
-                    }
-                },
-                onPeerClosed = { connection, _ ->
-                    if (connection.hostDeviceId == hosts[0].deviceId.value && pauseOld.compareAndSet(true, false)) {
-                        oldCleanupEntered.countDown()
-                        check(releaseOldCleanup.await(5, TimeUnit.SECONDS)) { "等待释放旧Host清理屏障超时" }
-                    }
-                })
+                onAuthenticatedPeer = gates::authenticated,
+                onPeerClosed = { connection, _ -> gates.closed(connection) })
             var closing: Deferred<Unit>? = null
             var opening: Deferred<RemoteRpcChannel>? = null
             try {
@@ -253,18 +260,18 @@ class FixedRemoteServerTest {
                 val old = client.connect(hostPeers[0])
                 assertTrue(old.invoke("harness.transport.describe", obj(), timeoutMs = 3000) is JsonValue.JObject)
                 closing = async(Dispatchers.IO) { old.close() }
-                assertTrue(oldCleanupEntered.await(5, TimeUnit.SECONDS))
+                assertTrue(gates.oldCleanupEntered.await(5, TimeUnit.SECONDS))
                 opening = async(Dispatchers.Default) { client.connect(hostPeers[1]) }
-                assertTrue(newAuthenticated.await(5, TimeUnit.SECONDS))
-                releaseOldCleanup.countDown()
+                assertTrue(gates.newAuthenticated.await(5, TimeUnit.SECONDS))
+                gates.releaseOldCleanup.countDown()
                 withTimeout(5000) { closing!!.await() }
-                releaseNewAuthentication.countDown()
+                gates.releaseNewAuthentication.countDown()
                 val next = withTimeout(5000) { opening!!.await() }
                 assertEquals(hosts[1].deviceId.value, next.scope.hostDeviceId)
                 assertTrue(next.invoke("harness.transport.describe", obj(), timeoutMs = 3000) is JsonValue.JObject)
                 assertTrue("旧隧道退休不能关闭共享控制连接", client.connected)
             } finally {
-                releaseOldCleanup.countDown(); releaseNewAuthentication.countDown()
+                gates.releaseOldCleanup.countDown(); gates.releaseNewAuthentication.countDown()
                 closing?.cancel(); opening?.cancel()
                 client.close(); hostServices.forEach { it.close() }; parent.cancel()
             }
