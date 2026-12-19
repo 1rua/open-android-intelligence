@@ -52,11 +52,11 @@ internal fun approvalOutcome(token: String?): ApprovalOutcome? = when (token) {
     else -> ApprovalOutcome.of(token).takeUnless { it == ApprovalOutcome.UNKNOWN }
 }
 
-internal fun approvalDecisionTime(value: JsonValue, field: String = "decidedAt"): Long? = try {
-    value.number(field)?.takeIf { it > 0 }
-} catch (_: ArithmeticException) {
-    null
-}
+internal fun approvalDecisionTime(value: JsonValue, field: String = "decidedAt"): Long? =
+    runCatching { value.number(field)?.takeIf { it > 0 } }.getOrElse { failure ->
+        if (failure !is ArithmeticException) throw failure
+        null
+    }
 
 internal fun unknownApprovalResult(code: String) =
     ApprovalSubmissionResult(ApprovalSubmissionOutcome.OUTCOME_UNKNOWN, errorCode = code)
@@ -67,6 +67,23 @@ private fun decodeApprovalReceipt(
     sessionId: String,
     choice: ApprovalChoice,
 ): ApprovalSubmissionResult? {
+    val value = unwrapApproval(receipt)
+    val body = value.at("data") ?: value
+    val error = value.at("error")
+    val details = error?.at("details")
+    val decision = details?.at("approval") ?: details ?: body.at("approval") ?: body
+    if (!matchesDecision(decision, handle, sessionId)) return unknownApprovalResult("APPROVAL_RECEIPT_SCOPE_MISMATCH")
+
+    val token = decision.at("decision") ?: decision.at("outcome")
+    val outcome = approvalOutcome(token?.stringValue())
+    val decidedAt = approvalDecisionTime(decision)
+    if (approvalRejected(value, error, body)) {
+        return approvalRejection(error?.text("code") ?: value.text("code"), outcome, decidedAt)
+    }
+    return decodeDecision(value, body, token, outcome, decidedAt, choice)
+}
+
+private fun unwrapApproval(receipt: JsonValue): JsonValue {
     // RPC 桥和业务端各自可能包一层 ok/value。显式否定的回执不能被折叠为空 ACK。
     var value = receipt
     repeat(2) {
@@ -74,21 +91,21 @@ private fun decodeApprovalReceipt(
             value = value.at("value") ?: if ((value as JsonValue.JObject).fields.size == 1) JsonValue.JNull else value
         }
     }
-    val body = value.at("data") ?: value
-    val error = value.at("error")
-    val details = error?.at("details")
-    val decision = details?.at("approval") ?: details ?: body.at("approval") ?: body
-    if (listOf("approvalId" to handle, "conversationId" to sessionId, "sessionId" to sessionId).any { (key, expected) ->
-            decision.at(key) != null && decision.text(key) != expected
-        }
-    ) return unknownApprovalResult("APPROVAL_RECEIPT_SCOPE_MISMATCH")
+    return value
+}
 
-    val token = decision.at("decision") ?: decision.at("outcome")
-    val outcome = approvalOutcome(token?.stringValue())
-    val decidedAt = approvalDecisionTime(decision)
-    if ((error != null && error != JsonValue.JNull) || value.flag("ok") == false || value.flag("success") == false || body.flag("accepted") == false) {
-        return approvalRejection(error?.text("code") ?: value.text("code"), outcome, decidedAt)
+private fun matchesDecision(decision: JsonValue, handle: String, sessionId: String) =
+    listOf("approvalId" to handle, "conversationId" to sessionId, "sessionId" to sessionId).none { (key, expected) ->
+        decision.at(key) != null && decision.text(key) != expected
     }
+
+private fun approvalRejected(value: JsonValue, error: JsonValue?, body: JsonValue): Boolean =
+    (error != null && error != JsonValue.JNull) || value.flag("ok") == false ||
+        value.flag("success") == false || body.flag("accepted") == false
+
+private fun decodeDecision(
+    value: JsonValue, body: JsonValue, token: JsonValue?, outcome: ApprovalOutcome?, decidedAt: Long?, choice: ApprovalChoice,
+): ApprovalSubmissionResult? {
     if (token != null && outcome == null) return unknownApprovalResult("APPROVAL_INVALID_RECEIPT")
     if (outcome != null) return settledApproval(outcome, decidedAt)
     if (body.flag("resolved") == true) return settledApproval(choice.toOutcome(), decidedAt)

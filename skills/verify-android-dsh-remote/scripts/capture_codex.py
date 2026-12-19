@@ -73,7 +73,7 @@ NUMBERS = """
     maxWaitMs pending sent subscribers operation durationMs devices online sentBytes receivedBytes
 """.split()
 ANDROID_CATEGORIES = {
-    "channel": frozenset(("control", "relay")), "role": frozenset(("CLIENT", "VIRTUAL_HOST", "PUSH", "PREFETCH")),
+    "channel": frozenset(("control", "relay")), "role": frozenset(("CLIENT", "PREFETCH")),
     "route": ROUTES, "source": frozenset("""
         CONTROL REMOTE_ERROR SELECTION RTC RELAY RPC DECRYPT SEND LOCAL NEGOTIATION
     """.split()),

@@ -42,13 +42,13 @@ def test_ui_checks_are_required_for_android_prs():
     assert "MaterialTokenGuardTest" in checks
     assert "ConversationScreenshotTest" in checks
     assert "AssistantScreenshotTest" in checks
-    assert "PluginScreenshotTest" in checks
     assert "AppScreenshotTest" in checks
     assert "-Poai.composeChecks=true" in checks
     assert "oai.recordScreenshots" not in checks
     device = str(jobs["android-accessibility"]["steps"])
     assert "connectedFullDebugAndroidTest" in device
     assert "AccessibilityGateInstrumentedTest" in device
+    assert "smsChoicesExposeOneSelectionAndDispatchOnlyThroughTheHost" in device
     assert "android_ui_checks.py report" in device
 
 
@@ -88,7 +88,7 @@ def test_design_system_rechecks_all_consumers():
     classifier = load("impact")
     plan = classifier.classify([("M", "apps/android/design-system/src/main/kotlin/Theme.kt")])
     assert not plan["unknown"]
-    assert {"android-platform", "android-conversation", "android-plugins"} <= set(active_lanes(plan))
+    assert {"android-platform", "android-conversation"} <= set(active_lanes(plan))
 
 
 def test_first_enrollment_rejects_legacy_exemptions(tmp_path):

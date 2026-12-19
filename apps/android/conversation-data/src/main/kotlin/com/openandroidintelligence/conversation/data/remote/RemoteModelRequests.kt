@@ -1,0 +1,64 @@
+package com.openandroidintelligence.conversation.data.remote
+
+import com.openandroidintelligence.conversation.model.*
+import com.openandroidintelligence.conversation.ports.*
+import com.openandroidintelligence.conversation.remote.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import com.openandroidintelligence.conversation.data.remote.RemoteConversationRepository.CodexModelRequests
+import com.openandroidintelligence.conversation.data.remote.RemoteConversationRepository.CodexCatalogSnapshot
+
+internal suspend fun RemoteConversationRepository.modelCatalogInternal(sessionId: String): RemoteModelCatalog {
+    current()
+    val nativeId = RemoteLocalIds.decode(sessionId)
+    if (carrier.backend != "codex") return carrier.models(nativeId).also { current() }
+    val requests = codexModelRequests.computeIfAbsent(sessionId) { CodexModelRequests() }
+    val request = synchronized(requests) { (++requests.sequence).also { requests.latestCatalogRequest = it } }
+    val catalog = carrier.models(nativeId)
+    return synchronized(requests) {
+        current()
+        rememberCatalog(requests, request, catalog)
+        val selected = models[sessionId] ?: return@synchronized catalog
+        // 最新刷新可调整比它更早发起的点选，回执顺序不能改变该优先级。
+        val canUpdateSelection = request == requests.latestCatalogRequest && requests.appliedSelection < request
+        val available = catalog.availableCodexSelection(selected)
+        if (canUpdateSelection) {
+            if (available == null) models.remove(sessionId) else models[sessionId] = available
+        }
+        if (available == null) catalog else catalog.copy(selected = if (canUpdateSelection) available else selected)
+    }
+}
+
+private fun RemoteConversationRepository.rememberCatalog(requests: CodexModelRequests, request: Long, catalog: RemoteModelCatalog) {
+    if (request > (requests.latestCompletedCatalog?.request ?: 0L)) {
+        requests.latestCompletedCatalog = CodexCatalogSnapshot(request, catalog)
+    }
+}
+
+internal suspend fun RemoteConversationRepository.selectModelInternal(sessionId: String, selection: RemoteModelSelection): RemoteModelSelection {
+    current()
+    val nativeId = RemoteLocalIds.decode(sessionId)
+    if (carrier.backend != "codex") {
+        val confirmed = carrier.selectModel(nativeId, selection)
+        current()
+        // 原生 DSH 由 Host 保存会话模型，其他后端继续使用各自的发送参数。
+        if (carrier.backend != "harness") models[sessionId] = confirmed
+        return confirmed
+    }
+    val requests = codexModelRequests.computeIfAbsent(sessionId) { CodexModelRequests() }
+    val request = synchronized(requests) { ++requests.sequence }
+    val validated = carrier.selectModel(nativeId, selection)
+    return synchronized(requests) {
+        current()
+        if (request > requests.appliedSelection) {
+            // 点选的线程校验可能比更新的目录回执更晚返回。
+            val completed = requests.latestCompletedCatalog
+            val available = if (completed != null && completed.request > request) {
+                completed.catalog.availableCodexSelection(validated) ?: throw RemoteSessionException("REMOTE_MODEL_UNAVAILABLE")
+            } else validated
+            models[sessionId] = available
+            requests.appliedSelection = request
+        }
+        models[sessionId] ?: validated
+    }
+}

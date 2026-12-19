@@ -133,7 +133,7 @@
     <string name="conn_action_unpair_device">解除设备配对</string>
     <string name="conn_desc_unpair_device">取消手机与服务器配对，清理当前账号本地数据</string>
     <string name="conn_dialog_logout_title">退出当前账号？</string>
-    <string name="conn_dialog_logout_message">将保留已存账号、配对和本地聊天记录。该账号的远程任务与通知推送将暂停。</string>
+    <string name="conn_dialog_logout_message">将保留已存账号、配对和本地聊天记录。该账号的远程任务将暂停。</string>
     <string name="conn_dialog_remove_account_title">移除本机账号？</string>
     <string name="conn_dialog_remove_account_message">将移除「%1$s」在手机上的登录与聊天数据；服务器端数据不受影响。\n先返回账号管理，再确认要移除的账号。</string>
     <string name="conn_action_go_to_account_management">进入账号管理</string>
@@ -153,21 +153,10 @@
     <string name="conn_reachability_unreachable">无法连接服务器</string>
     <string name="conn_reachability_security_blocked">安全校验阻止</string>
     <string name="conn_section_core_capabilities">此服务器支持的功能</string>
-    <string name="conn_cap_device_execution">设备端任务执行</string>
-    <string name="conn_cap_view_after_connected">连接后可查看</string>
-    <string name="conn_cap_core_not_enabled">当前服务器未开启</string>
-    <string name="conn_cap_plugin_not_ready">插件服务未就绪</string>
-    <string name="conn_cap_supported_requires_auth">已支持，执行需授权</string>
-
     <!-- 会话能力与任务通知 -->
     <string name="conn_cap_enabled">已启用</string>
     <string name="conn_cap_unsupported">服务端不支持</string>
     <string name="conn_cap_undeclared">未声明</string>
-    <string name="conn_push_channel_unavailable">未接入推送通道，通知推送不可用</string>
-    <string name="conn_push_mirror_undeclared">服务端未声明支持会话同步，通知推送不可用</string>
-    <string name="conn_push_mirror_unsupported">服务端不支持会话同步，通知推送不可用</string>
-    <string name="conn_push_ready">推送通道与会话镜像均已就绪</string>
-    <string name="conn_push_pairing_missing">未绑定活动配对，授权暂不可用</string>
     <string name="conn_reply_notifications_unavailable">当前版本未接入任务回复通知</string>
     <string name="conn_reply_notifications_permission">系统尚未允许通知；打开开关会请求权限，或前往系统设置手动允许</string>
     <string name="conn_reply_notifications_ready">任务进行中与完成时会通知你，可直接在通知里查看并回复</string>

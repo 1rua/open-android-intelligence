@@ -1,6 +1,5 @@
 package com.openandroidintelligence.mobile.diagnostics
 
-import com.openandroidintelligence.mobile.plugins.installNativeCrashQuarantine
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -18,13 +17,12 @@ class AppCrashLogHandlerTest {
     @get:Rule val temporary = TemporaryFolder()
 
     @Test
-    fun quarantineFailureStillWritesCrashAndThenDelegatesTheOriginalCause() {
+    fun writesCrashAndDelegatesTheOriginalCause() {
         val directory = temporary.newFolder()
         val store = RuntimeLogStore(directory, RuntimeLogProcess.MAIN)
         val other = RuntimeLogStore(directory, RuntimeLogProcess.ASSISTANT_KEEPER)
         val steps = mutableListOf<String>()
         val cause = IllegalStateException("示例原异常")
-        val quarantineFailure = UnsupportedOperationException("示例隔离异常")
         val thread = Thread.currentThread()
         withPrevious({ actualThread, actualCause ->
             assertSame(thread, actualThread)
@@ -35,38 +33,8 @@ class AppCrashLogHandlerTest {
             steps += "系统处理"
         }) {
             AppCrashLogHandler.install(store)
-            installNativeCrashQuarantine {
-                steps += "插件隔离"
-                assertTrue(other.snapshot().records.isEmpty())
-                throw quarantineFailure
-            }
-
-            assertSame(quarantineFailure, assertThrows(UnsupportedOperationException::class.java) { dispatch(cause) })
-            assertEquals(listOf("插件隔离", "系统处理"), steps)
-        }
-    }
-
-    @Test
-    fun blockedPluginQuarantineStillReachesSystemHandlerWithCrashRecord() {
-        val store = RuntimeLogStore(temporary.newFolder(), RuntimeLogProcess.MAIN)
-        val systemCalled = CountDownLatch(1)
-        val enteredQuarantine = CountDownLatch(1)
-        val monitorHeldByOtherThread = Any()
-        withPrevious({ _, _ -> systemCalled.countDown() }) {
-            AppCrashLogHandler.install(store)
-            installNativeCrashQuarantine {
-                enteredQuarantine.countDown()
-                synchronized(monitorHeldByOtherThread) { Unit }
-            }
-
-            val crashing = Thread { dispatch(IllegalStateException()) }.apply { isDaemon = true }
-            synchronized(monitorHeldByOtherThread) {
-                crashing.start()
-                assertTrue(enteredQuarantine.await(3, TimeUnit.SECONDS))
-                assertTrue(systemCalled.await(3, TimeUnit.SECONDS))
-                assertEquals(RuntimeLogEvent.UNCAUGHT_EXCEPTION, store.snapshot().records.single().event)
-            }
-            crashing.join(3_000)
+            dispatch(cause)
+            assertEquals(listOf("系统处理"), steps)
         }
     }
 

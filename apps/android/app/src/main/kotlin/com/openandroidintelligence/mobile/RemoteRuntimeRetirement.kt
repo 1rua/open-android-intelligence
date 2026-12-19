@@ -1,0 +1,190 @@
+package com.openandroidintelligence.mobile
+
+import com.openandroidintelligence.mobile.diagnostics.WorkbenchConnectionTrace.CloseReason
+import com.openandroidintelligence.conversation.data.remote.*
+import com.openandroidintelligence.conversation.model.*
+import com.openandroidintelligence.conversation.ports.*
+import com.openandroidintelligence.conversation.remote.*
+import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.encrypted.store.*
+import com.openandroidintelligence.gateway.remote.rpc.*
+import com.openandroidintelligence.mobile.assistant.*
+import com.openandroidintelligence.mobile.conversations.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+
+internal suspend fun RemoteRuntime.detachOnlineWorkspaceInPlace(nextHealth: StreamHealth) {
+    clearChannelTransport()
+    quickControl.clearQuickControlBinding()
+    hotRepository?.detachOnline(nextHealth)
+    hotAttachments?.detach()
+    hotMediaSource?.detach()
+    hotCatalog?.detach()
+    mutableController.value?.setRemoteConversationOnline(false)
+    ownerConversationScope?.let { nativeConversationNotifications.disconnectEndpoint(it.profileId, it.accountId, it.gatewayId) }
+    retireOnlineHandlesOnly()
+    refreshBackgroundWork()
+}
+
+internal suspend fun RemoteRuntime.retireOnlineHandlesOnly() {
+    quickControl.clearQuickControlBinding()
+    modelSequence.incrementAndGet()
+    reconcileObserver?.cancelAndJoin(); reconcileObserver = null
+    hotCatalog?.detach()
+    ownerMediaSource?.close(); ownerMediaSource = null
+    val oldSurfaces = synchronized(assistantSurfaceLock) {
+        surfaceRepository = null
+        assistantControllers.values.forEach { it.setRemoteConversationOnline(false) }
+        assistantSurfaces.values.mapNotNull { surface ->
+            surface.repo.detachOnline()
+            surface.catalog.detach()
+            surface.online.also { surface.online = null }
+        }
+    }
+    val oldRepository = repository
+    repository = null
+    mutableAssistantVersion.update { it + 1 }
+    oldSurfaces.forEach { it.close() }
+    oldRepository?.close()
+}
+
+internal fun RemoteRuntime.attachAssistantSurfaces(
+    repository: RemoteConversationRepository,
+    mirror: EncryptedConversationMirror,
+    media: EncryptedHistoryMediaCache,
+) {
+    val attached = synchronized(assistantSurfaceLock) {
+        surfaceRepository = repository
+        assistantSurfaces.mapNotNull { (token, surface) ->
+            val controller = assistantControllers[token] ?: return@mapNotNull null
+            val repo = repository.openSurface(surface.active::get)
+            surface.online = repo
+            surface.catalog.attach(repo.commandCatalog)
+            surface.repo.attachOnline(MirroredConversationRepository(repo, mirror, media))
+            controller.applyOnlineCapabilities(repo.capabilities)
+            controller
+        }
+    }
+    // 先换掉底层通道再按原对话重开 follow，原稿与已显示的消息仍由同一个控制器持有。
+    attached.forEach(WorkbenchController::retryTimeline)
+    mutableAssistantVersion.update { it + 1 }
+}
+
+/** 关闭当前工作区控制器与镜像上下文，但保留底层 Host 通道以供同 Agent/同 Host 复用。 */
+internal suspend fun RemoteRuntime.retireWorkspaceContextKeepingChannel() {
+    mainSessionDiagnostics?.retire()
+    withContext(NonCancellable) {
+        quickControl.clearQuickControlBinding()
+        val cleanup = RemoteWorkspaceCleanup()
+        modelSequence.incrementAndGet()
+        val main = controller.value
+        val retiringAssistantWorkspace = detachWorkspaceForRetirement(main)
+        stopRetiringWorkspaceObservers(cleanup)
+        retireWorkspaceAssistants(retiringAssistantWorkspace, cleanup)
+        releaseWorkspaceHandles(main, cleanup)
+        cleanup.throwIfFailed()
+    }
+    currentCoroutineContext().ensureActive()
+}
+
+private fun RemoteRuntime.detachWorkspaceForRetirement(main: WorkbenchController?): AssistantConversationWorkspace? {
+    val retiring = synchronized(assistantSurfaceLock) {
+        assistantWorkspace.also {
+            assistantWorkspace = null
+            assistantIdentity = null
+            surfaceRepository = null
+        }
+    }
+    mutableAssistantVersion.update { it + 1 }
+    main?.setRemoteConversationOnline(false, 0L)
+    assistantControllers.values.forEach { it.setRemoteConversationOnline(false) }
+    hotRepository?.detachOnline(StreamHealth.IDLE)
+    hotAttachments?.detach()
+    hotMediaSource?.detach()
+    hotCatalog?.detach()
+    workspaceHydration.clearFreshness()
+    return retiring
+}
+
+private suspend fun RemoteRuntime.stopRetiringWorkspaceObservers(cleanup: RemoteWorkspaceCleanup) {
+    cleanup.close { ownerMediaSource?.close() }
+    ownerMediaSource = null
+    cleanup.close { ownerMedia?.retireConnection() }
+    ownerConversationScope?.let { nativeConversationNotifications.disconnectEndpoint(it.profileId, it.accountId, it.gatewayId) }
+    synchronized(backgroundOwnership) {
+        ownerActive = false
+        keepAlive.stop()
+    }
+    workObserver?.cancelAndJoin()
+    workObserver = null
+    reconcileObserver?.cancelAndJoin()
+    reconcileObserver = null
+}
+
+private suspend fun RemoteRuntime.retireWorkspaceAssistants(workspace: AssistantConversationWorkspace?, cleanup: RemoteWorkspaceCleanup) {
+    // 助手借用主工作台的镜像，先等待助手完成在途发送的收尾。
+    cleanup.close { workspace?.closeAndAwait() }
+    assistantControllers.values.forEach { assistant -> cleanup.close { assistant.closeAndAwait() } }
+    assistantControllers.clear()
+    val surfaces = synchronized(assistantSurfaceLock) {
+        assistantSurfaces.values.toList().also { assistantSurfaces.clear() }
+    }
+    surfaces.forEach { surface ->
+        surface.repo.detachOnline(StreamHealth.IDLE)
+        surface.catalog.detach()
+        cleanup.close { surface.online?.close() }
+    }
+    assistantWrappers.values.forEach { wrapper -> cleanup.close { wrapper.close(scope).join() } }
+    assistantWrappers.clear()
+}
+
+private suspend fun RemoteRuntime.releaseWorkspaceHandles(main: WorkbenchController?, cleanup: RemoteWorkspaceCleanup) {
+    cleanup.close { main?.closeAndAwait() }
+    cleanup.close { repository?.close() }
+    repository = null
+    workspaceOwnerJob?.cancelAndJoin()
+    workspaceOwnerJob = null
+    swappableWorkspace = null
+    activeThreadRef = null
+    cleanup.close { ownerAttachmentDraftState?.close() }
+    ownerAttachmentDraftState = null
+    synchronized(assistantHandoffLock) {
+        preparedHandoffs.values.forEach { it.expiryJob?.cancel() }
+        preparedHandoffs.clear()
+        handoffReceivers.clear()
+    }
+    ownerMirror = null
+    ownerMedia = null
+    ownerConversationScope = null
+    mutableAssistantVersion.update { it + 1 }
+}
+
+internal suspend fun RemoteRuntime.closeChannelOnly(reason: String? = null, closeReason: CloseReason? = null) {
+    quickControl.clearQuickControlBinding()
+    modelSequence.incrementAndGet()
+    activeCarriers = emptyList()
+    workspaceHydration.clearFreshness()
+    val oldChannel = synchronized(stateLock) {
+        remotePhone?.channelChanged(null)
+        channel.also { channel = null }
+    }
+    if (closeReason != null) connectionTrace.closeRequested(oldChannel, closeReason)
+    clearChannelTransport()
+    oldChannel?.close()
+    if (oldChannel != null) diagnostics?.disconnected(reason)
+}
+
+/** 仅在退出登录、认证失败或重登替换时清空工作台控制器与全部通道。 */
+internal suspend fun RemoteRuntime.retireAllAndClearController() {
+    mainSessionDiagnostics?.retire(clearSelection = true)
+    val cleanup = RemoteWorkspaceCleanup()
+    try {
+        cleanup.close { retireWorkspaceContextKeepingChannel() }
+    } finally {
+        // 认证终态必须先撤掉控制器，关闭部分句柄失败也要尝试退役通道。
+        mutableController.value = null
+        cleanup.close { closeChannelOnly() }
+        handledNetworkLossEpoch.updateAndGet { maxOf(it, networkLossEpoch.get()) }
+    }
+    cleanup.throwIfFailed()
+}

@@ -316,7 +316,7 @@ class AppReleaseMetadataTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "complete Git history"):
             release.prepare(argparse.Namespace())
 
-    def test_workflows_are_branch_scoped_and_use_package_versions(self):
+    def test_preview_workflow_is_branch_scoped_and_uses_package_version(self):
         dev_workflow = (release.REPOSITORY_ROOT / ".github/workflows/dev-release.yml").read_text(encoding="utf-8")
         self.assertIn("branches: [dev]", dev_workflow)
         self.assertIn("extract_package_version.py --platform android", dev_workflow)
@@ -339,11 +339,8 @@ class AppReleaseMetadataTest(unittest.TestCase):
         self.assertIn("workflow_dispatch", dev_triggers)
         self.assertNotIn("allow-unsafe-pr-checkout:", dev_workflow)
         self.assertNotIn("should-release", dev_workflow)
-        self.assertIn("sign-plugin-packages:", dev_workflow)
         self.assertIn("build-and-publish:", dev_workflow)
-        self.assertIn("actions/download-artifact@v8", dev_workflow)
-        self.assertIn("signed-plugins-$GITHUB_RUN_ATTEMPT", dev_workflow)
-        self.assertIn("needs.sign-plugin-packages.outputs.signed-artifact-name", dev_workflow)
+        self.assertIn("bash apps/android/tools/build_distribution_apk.sh debug", dev_workflow)
         build_and_publish_job = dev_workflow.split("  build-and-publish:", 1)[1]
         self.assertIn("contents: write", build_and_publish_job)
         self.assertIn("pull-requests: read", build_and_publish_job)
@@ -359,6 +356,7 @@ class AppReleaseMetadataTest(unittest.TestCase):
         self.assertIn("body_path: ${{ runner.temp }}/release-assets/release-notes.md", dev_workflow)
         self.assertNotIn("--tag", dev_workflow)
 
+    def test_stable_workflow_is_branch_scoped_and_uses_package_version(self):
         release_workflow = (release.REPOSITORY_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertIn("workflow_dispatch", release_workflow)
         self.assertNotIn("pull_request_target", release_workflow)
@@ -369,8 +367,6 @@ class AppReleaseMetadataTest(unittest.TestCase):
         self.assertIn("cancel-in-progress: false", release_workflow)
         self.assertIn("contents: write", release_workflow)
         self.assertIn("pull-requests: read", release_workflow)
-        self.assertIn("sign-plugin-packages:", release_workflow)
-        self.assertIn("signed-plugins-$GITHUB_RUN_ATTEMPT", release_workflow)
         self.assertIn("stable-apk-inputs-$GITHUB_RUN_ATTEMPT", release_workflow)
         self.assertIn("stable-release-assets-$GITHUB_RUN_ATTEMPT", release_workflow)
         stable_build_job = release_workflow.split("  build-stable-apk:", 1)[1].split("  verify-stable-apk:", 1)[0]

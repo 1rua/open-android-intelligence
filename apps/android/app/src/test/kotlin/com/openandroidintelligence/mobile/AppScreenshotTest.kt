@@ -43,23 +43,10 @@ import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
-import com.openandroidintelligence.kernel.AndroidAuditStore
-import com.openandroidintelligence.kernel.CapabilityProviderSelector
-import com.openandroidintelligence.kernel.DeveloperTrustMode
-import com.openandroidintelligence.kernel.HostEnvelope
-import com.openandroidintelligence.kernel.InMemoryAuditSink
-import com.openandroidintelligence.kernel.InMemoryPairingGrantStore
-import com.openandroidintelligence.kernel.NativePluginLoader
-import com.openandroidintelligence.kernel.PairingGrantStateHolder
-import com.openandroidintelligence.kernel.PhoneLimits
-import com.openandroidintelligence.kernel.PluginKernel
 import com.openandroidintelligence.mobile.onboarding.screens.WelcomeScreen
-import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
-import com.openandroidintelligence.kernel.CapabilityPolicy
-import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
-import com.openandroidintelligence.mobile.push.PushConfiguration
-import com.openandroidintelligence.mobile.push.SmsPushSection
-import com.openandroidintelligence.mobile.push.SmsPushSettings
+import com.openandroidintelligence.mobile.phone.CapabilityAuthorizationMode
+import com.openandroidintelligence.mobile.phone.CapabilityPolicy
+import com.openandroidintelligence.mobile.phone.BuiltInDeviceCapability
 import com.openandroidintelligence.mobile.settings.capabilities.CapabilityDetailLayout
 import com.openandroidintelligence.mobile.settings.capabilities.DeviceCapabilityReadiness
 import com.openandroidintelligence.mobile.settings.capabilities.DeviceCapabilitiesScreen
@@ -163,7 +150,7 @@ class AppScreenshotTest {
         var advances = 0
         mount {
             PermissionsScreen(
-                entries = buildVisiblePermissions(setOf("kernel.sms.send")),
+                entries = buildVisiblePermissions(setOf("sms.send")),
                 statuses = mapOf("camera" to PermissionStatus.DENIED, "sms-send" to PermissionStatus.BLOCKED),
                 onRequestPermission = { error("翻页不能申请权限") },
                 onOpenSystemSettings = { error("翻页不能打开系统设置") },
@@ -201,17 +188,14 @@ class AppScreenshotTest {
     }
 
     @Test fun smsModesKeepTheSwitchOnWhileChoosingAnAction() {
-        val policy = androidx.compose.runtime.mutableStateOf(CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY))
+        val policy = androidx.compose.runtime.mutableStateOf(CapabilityPolicy(enabled = true, mode = CapabilityAuthorizationMode.READ_ONLY))
         var changes = 0
-        val config = PushConfiguration(sms = SmsPushSettings(enabled = true))
         mount(dark = true, dynamic = true) {
             CapabilityDetailLayout(
                 BuiltInDeviceCapability.SMS, policy.value, DeviceCapabilityReadiness(true, setOf("sms")),
                 editable = true, presentation = SettingsPresentation.SCREEN, onBack = {},
                 onPolicyChange = { changes++; policy.value = it },
-            ) {
-                SmsPushSection(config, directory = null, saving = false, onConfigurationChange = { error("不应触发推送") })
-            }
+            )
         }
         captureGesture("capability-sms-dark", compose.onNodeWithTag("capability-mode:sms:AUTOMATIC")) { changes }
         assertEquals(CapabilityAuthorizationMode.AUTOMATIC, policy.value.mode)
@@ -221,11 +205,10 @@ class AppScreenshotTest {
     @Test fun notificationReadScopeHasOneApplicationPicker() {
         mount {
             CapabilityDetailLayout(
-                BuiltInDeviceCapability.NOTIFICATION, CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY),
+                BuiltInDeviceCapability.NOTIFICATION, CapabilityPolicy(enabled = true, mode = CapabilityAuthorizationMode.READ_ONLY),
                 DeviceCapabilityReadiness(true, setOf("notifications")), editable = true,
                 presentation = SettingsPresentation.SCREEN, onBack = {}, onPolicyChange = {},
-                coreFooter = { NotificationReadScopeInlineSection(SettingsPresentation.SCREEN) },
-                configuration = {},
+                coreFooter = { NotificationReadScopeInlineSection(SettingsPresentation.SCREEN, settingsEnvironment().phoneSettings.notificationScope) },
             )
         }
         compose.onNodeWithTag("notification-select-apps").assertIsDisplayed()
@@ -236,28 +219,13 @@ class AppScreenshotTest {
         val environment = settingsEnvironment()
         val selected = mutableListOf<BuiltInDeviceCapability>()
         mount {
-            DeviceCapabilitiesScreen(environment, SettingsPresentation.SCREEN, {}, { selected.add(it) }, {})
+            DeviceCapabilitiesScreen(environment, SettingsPresentation.SCREEN, {}, { selected.add(it) })
         }
         captureGesture("capability-list-light", compose.onNodeWithTag("capability-entry:sms")) { selected.size }
         assertEquals(listOf(BuiltInDeviceCapability.SMS), selected)
     }
 
-    private fun settingsEnvironment(): PlatformSettingsEnvironment {
-        val trustMode = DeveloperTrustMode()
-        val sink = InMemoryAuditSink()
-        val audit = AndroidAuditStore(sink)
-        val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
-        return PlatformSettingsEnvironment(
-            trustMode = trustMode, audit = audit, auditSink = sink, allowDeveloperTrustMode = false,
-            kernel = PluginKernel(
-                hostEnvelope = HostEnvelope(primitives = emptySet()), phoneLimits = PhoneLimits(primitives = emptySet()),
-                runtimes = emptyMap(), audit = audit, trustMode = trustMode, nativeLoader = NativePluginLoader(trustMode),
-                providerSelector = CapabilityProviderSelector(phoneDefaults = emptyMap()),
-                grants = { grants.currentKernelGrant(it) },
-            ),
-            pairingGrants = grants, appearance = AppearancePreferences(context),
-        )
-    }
+    private fun settingsEnvironment(): PlatformSettingsEnvironment = nativeTestSettings()
 
     private fun mount(
         dark: Boolean = false,

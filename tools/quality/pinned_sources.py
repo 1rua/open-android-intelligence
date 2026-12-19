@@ -4,7 +4,7 @@ from hashlib import sha256
 from pathlib import PurePosixPath
 
 REMOTE_MANIFESTS = (
-    "integrations/oai-android-mcp/test/fixtures/dsh-remote/source.json",
+    "tools/remote-interop/plugin-fixtures/dsh-remote/source.json",
     "tools/remote/fixtures/dsh-remote/source.json",
     "tools/remote/fixtures/media-upstream/source.json",
     "tools/remote-interop/fixtures/source.json",

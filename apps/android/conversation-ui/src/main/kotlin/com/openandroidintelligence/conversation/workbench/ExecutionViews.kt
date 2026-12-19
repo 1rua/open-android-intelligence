@@ -267,7 +267,7 @@ private fun ExecutionStepsList(
     processAttachmentsSlot: @Composable (TimelineEntry) -> Unit,
 ) {
     run.steps.forEachIndexed { index, step ->
-        if (step is ExecutionStep.ToolCall && !step.hasVisibleCard) return@forEachIndexed
+        if (step.hiddenToolCard()) return@forEachIndexed
         val presentationKey = step.renderKey(run.segmentKey)
         key(presentationKey ?: "${step.entryKey}:$index") {
             when (step) {
@@ -303,6 +303,8 @@ private fun ExecutionStepsList(
         }
     }
 }
+
+private fun ExecutionStep.hiddenToolCard() = this is ExecutionStep.ToolCall && !hasVisibleCard
 
 @Composable
 internal fun OrderedRealtimeGroupsContent(

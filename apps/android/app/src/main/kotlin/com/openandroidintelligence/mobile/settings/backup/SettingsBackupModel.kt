@@ -3,16 +3,15 @@ package com.openandroidintelligence.mobile.settings.backup
 import com.openandroidintelligence.mobile.ServiceAddress
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
-import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
-import com.openandroidintelligence.kernel.CapabilityPolicy
-import com.openandroidintelligence.kernel.SmsScopeMode
+import com.openandroidintelligence.mobile.phone.CapabilityAuthorizationMode
+import com.openandroidintelligence.mobile.phone.CapabilityPolicy
 import com.openandroidintelligence.mobile.conversations.DebouncePreferences
 
 /**
  * 可迁移的客户端偏好数据模型。
  *
- * 每一节都只描述用户可见的偏好。授权开关（能力总开关「是否启用」、开发者信任模式、
- * 系统权限、主动推送开关）刻意不在模型里，因此导入路径没有任何字段可以「顺手打开」
+ * 每一节都只描述用户可见的偏好。授权开关（能力总开关「是否启用」、
+ * 系统权限）刻意不在模型里，因此导入路径没有任何字段可以「顺手打开」
  * 一项权限——这是需求第 3 条在类型层面的保证，而不是运行时的额外判断。
  */
 
@@ -27,7 +26,6 @@ enum class BackupSection(val wireName: String) {
     CAPABILITIES("capabilities"),
     UPDATES("updates"),
     NOTIFICATION_COLLECTION("notificationCollection"),
-    DEVICE_PUSH("devicePushFilters"),
     ;
 
     companion object {
@@ -359,7 +357,6 @@ data class SettingsBackupSections(
     val capabilities: CapabilitiesSection? = null,
     val updates: UpdatesSection? = null,
     val notificationCollection: NotificationCollectionSection? = null,
-    val devicePush: DevicePushSection? = null,
 ) {
     fun encode(): Map<String, JsonValue.JObject> = buildMap {
         appearance?.let { put(BackupSection.APPEARANCE.wireName, it.encode()) }
@@ -371,7 +368,6 @@ data class SettingsBackupSections(
         capabilities?.let { put(BackupSection.CAPABILITIES.wireName, it.encode()) }
         updates?.let { put(BackupSection.UPDATES.wireName, it.encode()) }
         notificationCollection?.let { put(BackupSection.NOTIFICATION_COLLECTION.wireName, it.encode()) }
-        devicePush?.let { put(BackupSection.DEVICE_PUSH.wireName, it.encode()) }
     }
 
     val isEmpty: Boolean get() = encode().isEmpty()
@@ -396,7 +392,6 @@ data class SettingsBackupSections(
                 updates = document.sections[BackupSection.UPDATES.wireName]?.let(UpdatesSection::decode),
                 notificationCollection = document.sections[BackupSection.NOTIFICATION_COLLECTION.wireName]
                     ?.let(NotificationCollectionSection::decode),
-                devicePush = document.sections[BackupSection.DEVICE_PUSH.wireName]?.let(DevicePushSection::decode),
             )
     }
 }
@@ -410,7 +405,6 @@ internal object BackupFieldSets {
     val MESSAGE_PROCESSING = setOf("delayMillis", "global", "cores")
     val CONVERSATION = setOf("organizations")
     val NOTIFICATION_COLLECTION = setOf("packageIds")
-    val DEVICE_PUSH = setOf("scope", "retentionHours", "maxEvents", "maxQueueBytes")
     val CONNECTION = setOf("gatewayUrl")
     val AGENTS = setOf("selectedByProfile")
     val CAPABILITIES = setOf("policies")
@@ -426,7 +420,6 @@ internal object BackupFieldSets {
         BackupSection.CAPABILITIES.wireName to CAPABILITIES,
         BackupSection.UPDATES.wireName to UPDATES,
         BackupSection.NOTIFICATION_COLLECTION.wireName to NOTIFICATION_COLLECTION,
-        BackupSection.DEVICE_PUSH.wireName to DEVICE_PUSH,
     )
 }
 
@@ -441,88 +434,5 @@ data class NotificationCollectionSection(
         fun decode(section: JsonValue.JObject): NotificationCollectionSection = NotificationCollectionSection(
             packageIds = BackupFields.strings(section, "packageIds").orEmpty(),
         )
-    }
-}
-
-data class PushScopeValue(
-    val packageIds: List<String>,
-    val notificationKeywords: List<String>,
-    val senderAddresses: List<String>,
-    val smsScopeMode: String,
-    val smsKeywords: List<String>,
-) {
-    fun encode(): JsonValue.JObject = JsonValue.JObject(
-        listOf(
-            "packageIds" to Json.of(packageIds),
-            "notificationKeywords" to Json.of(notificationKeywords),
-            "senderAddresses" to Json.of(senderAddresses),
-            "smsScopeMode" to Json.of(smsScopeMode),
-            "smsKeywords" to Json.of(smsKeywords),
-        ),
-    )
-
-    fun summary(): String = "主动推送范围：${packageIds.size} 个通知来源、${senderAddresses.size} 个短信号码，" +
-        "开关状态与登录凭据不在备份内"
-
-    companion object {
-        fun decode(section: JsonValue.JObject): PushScopeValue = PushScopeValue(
-            packageIds = scopeValues(section, "packageIds"),
-            notificationKeywords = scopeValues(section, "notificationKeywords"),
-            senderAddresses = scopeValues(section, "senderAddresses"),
-            smsScopeMode = requireOneOf(
-                BackupFields.string(section, "smsScopeMode") ?: throw formatError("devicePushFilters.scope.smsScopeMode", "缺失。"),
-                SmsScopeMode.entries.map { it.name }, "devicePushFilters.scope.smsScopeMode",
-            ),
-            smsKeywords = scopeValues(section, "smsKeywords"),
-        )
-
-        private fun scopeValues(section: JsonValue.JObject, key: String): List<String> =
-            BackupFields.strings(section, key) ?: throw formatError("devicePushFilters.scope.$key", "缺失。")
-    }
-}
-
-data class DevicePushSection(
-    val scope: PushScopeValue,
-    val retentionHours: Int,
-    val maxEvents: Int,
-    val maxQueueBytes: Int,
-) {
-    fun encode(): JsonValue.JObject = JsonValue.JObject(
-        listOf(
-            "scope" to scope.encode(),
-            "retentionHours" to Json.of(retentionHours),
-            "maxEvents" to Json.of(maxEvents),
-            "maxQueueBytes" to Json.of(maxQueueBytes),
-        ),
-    )
-
-    fun summary(): String = scope.summary() + "；保留 $retentionHours 小时，上限 $maxEvents 条"
-
-    companion object {
-        /** 与 `PushConfiguration` 的 `require` 完全一致：越界值在导入前就拒绝，不让它走到写入阶段。 */
-        private const val MIN_RETENTION = 1
-        private const val MAX_RETENTION = 168
-        private const val MIN_EVENTS = 1
-        private const val MAX_EVENTS = 4_096
-        private const val MIN_QUEUE_BYTES = 4_096
-        private const val MAX_QUEUE_BYTES = 8 * 1_024 * 1_024
-
-        fun decode(section: JsonValue.JObject): DevicePushSection {
-            val scope = BackupFields.objectOrNull(section, "scope")?.let(PushScopeValue::decode)
-                ?: throw formatError("devicePushFilters.scope", "缺失。")
-            val retention = BackupFields.int(section, "retentionHours") ?: 72
-            if (retention !in MIN_RETENTION..MAX_RETENTION) {
-                throw formatError("devicePushFilters.retentionHours", "超出 $MIN_RETENTION–$MAX_RETENTION 小时。")
-            }
-            val events = BackupFields.int(section, "maxEvents") ?: 1_000
-            if (events !in MIN_EVENTS..MAX_EVENTS) {
-                throw formatError("devicePushFilters.maxEvents", "超出 $MIN_EVENTS–$MAX_EVENTS 条。")
-            }
-            val bytes = BackupFields.int(section, "maxQueueBytes") ?: 4 * 1_024 * 1_024
-            if (bytes !in MIN_QUEUE_BYTES..MAX_QUEUE_BYTES) {
-                throw formatError("devicePushFilters.maxQueueBytes", "超出允许的队列容量。")
-            }
-            return DevicePushSection(scope, retention, events, bytes)
-        }
     }
 }

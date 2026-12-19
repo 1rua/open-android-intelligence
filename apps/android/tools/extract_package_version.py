@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import plistlib
 import re
 import sys
 import tomllib
 from pathlib import Path
-
 
 VERSION_PATTERN = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 IGNORED_PARTS = {".git", ".gradle", "build", "dist", "node_modules", "target", "third_party"}
@@ -99,98 +99,76 @@ def _cargo_version(path: Path) -> str | None:
 
 
 def _usable_files(root: Path, pattern: str) -> list[Path]:
-    return sorted(
-        path for path in root.rglob(pattern)
-        if not any(part in IGNORED_PARTS for part in path.relative_to(root).parts)
-        and not any(part.startswith(".") for part in path.relative_to(root).parts)
-    )
+    # 在遍历前跳过产物目录和隐藏目录，避免为了找清单递归进入依赖缓存。
+    found = []
+    for directory, subdirs, names in os.walk(root):
+        subdirs[:] = [name for name in subdirs if name not in IGNORED_PARTS and not name.startswith(".")]
+        if pattern in names:
+            found.append(Path(directory) / pattern)
+    return sorted(found)
 
 
-def _first_value(paths: list[Path], reader) -> str | None:
+def _first_value(paths, reader) -> str | None:
     for path in paths:
-        if path.is_file():
-            value = reader(path)
-            if value is not None:
-                return value
+        if path.is_file() and (value := reader(path)) is not None:
+            return value
     return None
 
 
-def extract_package_version(root: Path, platform: str | None = None) -> str:
-    root = root.resolve()
+def _android_paths(root: Path):
+    for directory in ("apps/android/app", "android/app", "app", ""):
+        for filename in ("build.gradle.kts", "build.gradle"):
+            yield root / directory / filename
 
-    android_paths = [
-        root / "apps/android/app/build.gradle.kts",
-        root / "apps/android/app/build.gradle",
-        root / "android/app/build.gradle.kts",
-        root / "android/app/build.gradle",
-        root / "app/build.gradle.kts",
-        root / "app/build.gradle",
-        root / "build.gradle.kts",
-        root / "build.gradle",
-    ]
-    if platform not in (None, "android"):
-        raise ValueError(f"Unsupported application platform: {platform}")
-    if platform == "android":
-        android_version = _first_value(android_paths, _gradle_version)
-        if android_version is None:
-            raise ValueError("No Android application version file found")
-        return android_version
 
-    # 自动检测时优先采用根目录清单；多应用仓库由调用方明确指定平台。
-    root_version = _first_value([root / "package.json"], _json_version)
-    if root_version is not None:
-        return root_version
+def _plist_paths(root: Path):
+    yield root / "Info.plist"
+    ios = (root / "ios", root / "apps/ios")
+    for directory in ios:
+        yield directory / "Info.plist"
+    for directory in ios:
+        yield from _usable_files(directory, "Info.plist")
 
-    android_version = _first_value(android_paths, _gradle_version)
-    if android_version is not None:
-        return android_version
-    root_version = _first_value([root / "pubspec.yaml"], _yaml_version)
-    if root_version is not None:
-        return root_version
 
-    plist_paths = [
-        root / "Info.plist",
-        root / "ios/Info.plist",
-        root / "apps/ios/Info.plist",
-    ]
-    if (root / "ios").is_dir():
-        plist_paths.extend(_usable_files(root / "ios", "Info.plist"))
-    if (root / "apps/ios").is_dir():
-        plist_paths.extend(_usable_files(root / "apps/ios", "Info.plist"))
-    plist_version = _first_value(plist_paths, _plist_version)
-    if plist_version is not None:
-        return plist_version
-
-    cargo_paths = [
-        root / "src-tauri/Cargo.toml",
-        root / "tauri/Cargo.toml",
-        root / "app/src-tauri/Cargo.toml",
-        root / "Cargo.toml",
-    ]
-    cargo_version = _first_value(cargo_paths, _cargo_version)
-    if cargo_version is not None:
-        return cargo_version
-
+def _fallback_version(root: Path) -> str:
     # 支持把单个应用清单放在 apps/<name> 或包根目录的轻量仓库。
-    readers = (
+    for pattern, reader in (
         ("package.json", _json_version),
         ("pubspec.yaml", _yaml_version),
         ("Info.plist", _plist_version),
         ("Cargo.toml", _cargo_version),
-    )
-    for pattern, reader in readers:
-        matches = []
-        for path in _usable_files(root, pattern):
-            value = reader(path)
-            if value is not None:
-                matches.append((path, value))
-        if len(matches) == 1:
-            return matches[0][1]
+    ):
+        matches = [(path, value) for path in _usable_files(root, pattern) if (value := reader(path)) is not None]
         if len(matches) > 1:
             locations = ", ".join(str(path.relative_to(root)) for path, _ in matches)
             raise ValueError(f"Multiple application version files found: {locations}")
-
+        if matches:
+            return matches[0][1]
     raise ValueError("No supported application version file found")
+
+
+def extract_package_version(root: Path, platform: str | None = None) -> str:
+    root = root.resolve()
+    if platform not in (None, "android"):
+        raise ValueError(f"Unsupported application platform: {platform}")
+    if platform == "android":
+        android_version = _first_value(_android_paths(root), _gradle_version)
+        if android_version is None:
+            raise ValueError("No Android application version file found")
+        return android_version
+
+    # 自动检测优先级固定，不能让后续清单掩盖更高优先级清单中的非法版本。
+    cargo = (root / directory / "Cargo.toml" for directory in ("src-tauri", "tauri", "app/src-tauri", ""))
+    for paths, reader in (
+        ([root / "package.json"], _json_version),
+        (_android_paths(root), _gradle_version),
+        ([root / "pubspec.yaml"], _yaml_version),
+        (_plist_paths(root), _plist_version),
+        (cargo, _cargo_version),
+    ):
+        if (value := _first_value(paths, reader)) is not None:
+            return value
+    return _fallback_version(root)
 
 
 def main() -> None:

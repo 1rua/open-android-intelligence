@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Focused checks for fail-closed device target selection."""
 
+import argparse
 import importlib.util
-from pathlib import Path
 import unittest
-
+from pathlib import Path
+from unittest.mock import patch
 
 path = Path(__file__).with_name("collect-first-draw.py")
 spec = importlib.util.spec_from_file_location("draw_collector", path)
@@ -13,6 +14,18 @@ spec.loader.exec_module(collector)
 
 
 class DrawCollectorTest(unittest.TestCase):
+    def test_wrong_instance_api_installed_package_or_digest_stops_before_interaction(self):
+        args = argparse.Namespace(label="check", apk_sha256="a" * 64)
+        expected = ["oai-local-first-20261103", "35", "package:app.apk", "a" * 64 + "  app.apk"]
+        for index, failure in [(0, "another"), (1, "34"), (2, "package:a\npackage:b"), (3, ""), (3, "b" * 64)]:
+            answers = expected[:index] + [failure]
+            with self.subTest(failure=failure), patch.object(collector, "adb", side_effect=answers) as adb:
+                with self.assertRaises(SystemExit):
+                    collector.verify_target(argparse.ArgumentParser(), args)
+                self.assertEqual(adb.call_count, len(answers))
+        with patch.object(collector, "adb", side_effect=expected):
+            self.assertEqual(collector.verify_target(argparse.ArgumentParser(), args), args.apk_sha256)
+
     def test_center_uses_visible_node_bounds(self):
         self.assertEqual(collector.center({"bounds": "[10,20][30,60]"}), ("20", "40"))
 

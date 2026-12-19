@@ -14,7 +14,7 @@ import kotlinx.coroutines.withContext
 /**
  * 助手草稿复用会话的上传器，但不会变成主工作台可恢复的草稿。
  *
- * 语义与气泡通知的草稿协调器一致：只暴露本协调器自己准备过的草稿，
+ * 助手和气泡各自创建实例，只暴露本协调器自己准备过的草稿，
  * 关闭时只清理自己名下仍未提交的暂存内容。
  */
 internal class AssistantAttachmentDraftCoordinator(

@@ -60,7 +60,7 @@ elif command[:1] == ["logcat"]:
             print(f"{time.time():.6f} 303 45 D OaiConnection: {{PRIVATE_BROKEN_JSON", flush=True)
     elif mode != "empty":
         stamp = max(marker + 0.0001, time.time())
-        allowed = dict(type="TUNNEL_READY", reason="NOISE", result="AUTHENTICATED", route="LAN", generation=7,
+        allowed = dict(type="TUNNEL_READY", reason="NOISE", result="AUTHENTICATED", route="LAN", generation=7, role="CLIENT",
                        linkDigest="b6d47614d3c1b085be8619e8", bootId="secret-boot", token="private-token",
                        body="private-prompt-192.0.2.44", nested={"password": "private-password"})
         for timestamp, pid, tag, payload in (
@@ -80,8 +80,8 @@ elif command[:1] == ["logcat"]:
             (stamp, 303, "OaiConnection", dict(type="RTC_CHANNEL_END", reason="RTC_CLOSED", result="CLOSED",
                                                sentBytes=256, receivedBytes=511)),
             (stamp, 303, "OaiConnection", dict(type="HISTORY_PREFETCH_JOB", reason="NETWORK_CHANGED",
-                                               result="ENDED", attempt=4, durationMs=500)),
-            (stamp, 303, "OaiConnection", dict(type="WS_ROLE_CLOSED", reason="DEVICE_REVOKED", result="closed")),
+                                               result="ENDED", attempt=4, durationMs=500, role="PREFETCH")),
+            (stamp, 303, "OaiConnection", dict(type="WS_ROLE_CLOSED", reason="DEVICE_REVOKED", result="closed", role="PRIVATE_ROLE")),
             (stamp, 303, "OaiConnection", dict(type="STREAM_CLEANUP", reason="STREAM_CLOSE", result="FAILED")),
             (stamp, 303, "OaiConnection", dict(type="WORKBENCH_RECONNECT_FINISHED", reason="ASSISTANT_VISIBLE",
                                                result="RESTORED", attempt=5, ticket="secret-ticket")),
@@ -169,6 +169,7 @@ class CaptureCodexTest(unittest.TestCase):
                          ["RTC_CLOSED", "CONNECTION_FAILED", "CONNECTION_REPLACED"])
         self.assertEqual(host[4]["closedBy"], "host")
         self.assertEqual(host[6]["count"], 3)
+        self.assertEqual([e["role"] for e in android if "role" in e], ["CLIENT", "PREFETCH"])
         self.assertEqual(android[3]["result"], "ONLINE")
         self.assertEqual(android[4]["online"], 1)
         self.assertEqual(android[5]["receivedBytes"], 511)

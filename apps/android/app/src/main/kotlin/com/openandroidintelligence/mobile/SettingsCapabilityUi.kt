@@ -21,13 +21,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.conversation.components.SettingsListItem
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
-import com.openandroidintelligence.conversation.components.SettingsSwitchItem
 import com.openandroidintelligence.conversation.components.SettingsNavigationItem
 import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
@@ -35,15 +32,6 @@ import com.openandroidintelligence.ui.resources.R as UiR
 
 /** 操作提示条关闭按钮的 contentDescription，界面测试据此定位。 */
 const val NOTICE_DISMISS_LABEL = "关闭操作提示"
-
-/**
- * 宿主是否装配了通知采集通道。
- *
- * 现状：已装配（Wave 1 按 D6 注入 `:notification-control`/`:notification-host`，
- * 监听服务在 Manifest 声明、经系统「通知使用权」显式授予；registry 未装配时
- * 端口 deny-first，设置子页如实呈现「未装配」）。
- */
-const val PUSH_CHANNEL_WIRED = true
 
 fun replyNotificationPresentation(wired: Boolean, systemAllowed: Boolean): CapabilityPresentation = when {
     !wired -> CapabilityPresentation(false, UiR.string.conn_reply_notifications_unavailable)
@@ -113,25 +101,6 @@ internal fun LiveUpdatesSettingsItem() {
                 }
             }
         },
-    )
-}
-
-/**
- * 设置页「系统通知推送」条目的呈现结论：
- * 需要「宿主装配了推送通道」+「网关同意会话镜像」+「存在活动配对」同时成立。
- */
-fun notificationPushCapabilityPresentation(
-    grantsBound: Boolean,
-    mirrorAgreed: Boolean?,
-    pushChannelWired: Boolean = PUSH_CHANNEL_WIRED,
-): CapabilityPresentation = when {
-    !grantsBound -> CapabilityPresentation(
-        enabled = false,
-        supporting = UiR.string.conn_push_pairing_missing,
-    )
-    else -> notificationPushPresentation(
-        pushChannelWired = pushChannelWired,
-        mirrorAgreed = mirrorAgreed,
     )
 }
 
@@ -223,46 +192,4 @@ fun NegotiatedCapabilitiesGroup(
             }
         }
     }
-}
-
-/**
- * 「系统通知推送」授权条目：
- * 推送通道未装配或会话镜像未协商一致时明确不可用。
- */
-@Composable
-fun NotificationPushCapabilityItem(
-    checked: Boolean,
-    presentation: CapabilityPresentation,
-    onCheckedChange: (Boolean) -> Unit,
-    modifier: Modifier = Modifier,
-    icon: ImageVector? = null,
-) {
-    SettingsSwitchItem(
-        headline = "Agent 任务通知",
-        supporting = stringResource(presentation.supporting),
-        checked = checked,
-        enabled = presentation.enabled,
-        icon = icon,
-        onCheckedChange = onCheckedChange,
-        modifier = modifier.testTag("notification-push-capability-item"),
-    )
-}
-
-/** Human-readable next steps for the actual device publication or Android blocking code. */
-internal fun deviceCapabilityReasonLabel(reason: String): String {
-    val code = reason.takeIf { Regex("[A-Z][A-Z0-9_]{0,127}").matches(it) }
-        ?: return "尚未提供可识别的阻塞原因"
-    val description = when (code) {
-        "LOCAL_AUTHORIZATION_CHANGED" -> "本机设置已变化，正在同步最新设置"
-        "PAIRING_BINDING_CHANGED", "DEVICE_SESSION_CHANGED" -> "连接已变化，等待当前连接重新同步"
-        "GRANT_STALE", "CAPABILITY_PUBLICATION_STALE" -> "状态已更新，正在重新读取"
-        "NETWORK_ERROR" -> "网络暂不可用，连接恢复后自动重试"
-        "LOCAL_AUTHORIZATION_STATE_INCOMPLETE", "INSTALLATION_CAPABILITY_MIGRATION_FAILED",
-        "LOCAL_AUTHORIZATION_MODEL_UNSUPPORTED", "LOCAL_AUTHORIZATION_UPDATE_INCOMPLETE", "LOCAL_AUTHORIZATION_AUDIT_FAILED", "LOCAL_AUTHORIZATION_MIGRATION_REQUIRED" ->
-            "无法读取本机授权设置，请检查存储或升级应用后重试"
-        "LOCAL_CAPABILITY_DISABLED" -> "已关闭"
-        "CAPABILITY_DIGEST_MISMATCH", "CAPABILITY_BINDING_INVALID", "PAIRING_INVALID" -> "状态校验未通过，请检查 OAI Core 版本"
-        else -> "当前阻塞原因"
-    }
-    return "$description（$code）"
 }

@@ -139,90 +139,51 @@ private fun reduceVisible(
     when (event) {
         AssistantUiEvent.SessionShown -> AssistantUiState.Visible()
 
-        // 草稿文本与附件列表的权威都不在这里；状态机只负责界面形态。
         is AssistantUiEvent.DraftChanged,
-        AssistantUiEvent.AttachmentAdded ->
-            state
-
-        is AssistantUiEvent.SendRequested ->
-            if (event.accepted) {
-                // 只有真正接收的消息才值得展开；失败时保留紧凑形态与可重试的输入。
-                // 定格截图是全屏临时模式：消息已进时间线就必须离开它，否则界面会停在
-                // 一张旧截图上、看不见刚发出的对话。
-                state.copy(
-                    surface = AssistantSurfaceState.EXPANDED_CONVERSATION,
-                    overlay = AssistantOverlay.NONE,
-                )
-            } else {
-                state
-            }
-
-        AssistantUiEvent.SelectionRequested ->
-            state.copy(overlay = AssistantOverlay.SELECTING_SCREEN)
-
-        AssistantUiEvent.SelectionCropped,
-        AssistantUiEvent.SelectionCancelled,
-        AssistantUiEvent.RecordingCancelled ->
-            state.copy(
-                // 这几个事件只结束「用户主动进入的裁剪页 / 录音」，不能顺手把定格截图
-                // 也关掉：定格只由 ScreenshotUnavailable、返回键或一次被接收的发送离开。
-                overlay = when (state.overlay) {
-                    AssistantOverlay.SELECTING_SCREEN,
-                    AssistantOverlay.RECORDING_VOICE -> AssistantOverlay.NONE
-                    else -> state.overlay
-                },
-            )
-
-        AssistantUiEvent.ScreenshotAvailable ->
-            // 会话刚唤起、还没开始输入、也没有别的覆盖层时才进入定格：用户已经展开对话
-            // 或在录音时强行全屏会打断他们正在做的事。
-            if (state.overlay == AssistantOverlay.NONE &&
-                state.surface == AssistantSurfaceState.COMPACT_INPUT
-            ) {
-                state.copy(overlay = AssistantOverlay.FROZEN_SCREENSHOT)
-            } else {
-                state
-            }
-
-        AssistantUiEvent.ScreenshotUnavailable ->
-            if (state.overlay == AssistantOverlay.FROZEN_SCREENSHOT) {
-                state.copy(overlay = AssistantOverlay.NONE)
-            } else {
-                state
-            }
-
-        // 定格态保持：用户可以在同一张截图上连续圈选多个区域。
+        AssistantUiEvent.AttachmentAdded,
         AssistantUiEvent.ScreenSelectionCommitted -> state
 
-        AssistantUiEvent.RecordingStarted ->
-            state.copy(overlay = AssistantOverlay.RECORDING_VOICE)
-
-        AssistantUiEvent.VoiceSent ->
-            // 语音消息已被发送：结束录音覆盖层，并按"发送成功才展开"展示对话。
-            state.copy(
-                surface = AssistantSurfaceState.EXPANDED_CONVERSATION,
-                overlay = AssistantOverlay.NONE,
-            )
-
-        AssistantUiEvent.BackPressed ->
-            when (state.overlay) {
-                // 定格截图态按返回 = 结束会话，与平台默认一致（AOSP
-                // `VoiceInteractionSession.onBackPressed()` 的实现就是直接 hide()）。
-                // 不能只清覆盖层：定格态背后的紧凑输入栏没有任何圈选入口
-                // （系统本次唤起的截图已经用掉，界面也不再有圈选按钮），
-                // 用户会停在一个「看得见下层 App、却既不能画圈也不能输入」的中间态，
-                // 必须再按一次返回才退出。
-                AssistantOverlay.FROZEN_SCREENSHOT -> AssistantUiState.Terminated
-                // 其余覆盖层（单次裁剪页、录音）退出后仍有完整可用的界面，保持两段式。
-                AssistantOverlay.SELECTING_SCREEN,
-                AssistantOverlay.RECORDING_VOICE,
-                -> state.copy(overlay = AssistantOverlay.NONE)
-                AssistantOverlay.NONE -> AssistantUiState.Terminated
-            }
-
-        // 会话被系统隐藏或结束：界面不再渲染，重新出现要等下一次 SessionShown。
+        // 文本和语音都只在发送获接纳后展开并退出临时覆盖层。
+        is AssistantUiEvent.SendRequested, AssistantUiEvent.VoiceSent -> state.afterSend(event)
+        AssistantUiEvent.BackPressed -> state.back()
         AssistantUiEvent.SessionHidden -> AssistantUiState.Terminated
+
+        AssistantUiEvent.SelectionRequested -> state.copy(overlay = AssistantOverlay.SELECTING_SCREEN)
+        AssistantUiEvent.RecordingStarted -> state.copy(overlay = AssistantOverlay.RECORDING_VOICE)
+        AssistantUiEvent.SelectionCropped,
+        AssistantUiEvent.SelectionCancelled,
+        AssistantUiEvent.RecordingCancelled -> state.leaveTransientOverlay()
+
+        AssistantUiEvent.ScreenshotAvailable,
+        AssistantUiEvent.ScreenshotUnavailable -> state.onScreenshot(event == AssistantUiEvent.ScreenshotAvailable)
     }
+
+private fun AssistantUiState.Visible.afterSend(event: AssistantUiEvent): AssistantUiState.Visible {
+    if (event is AssistantUiEvent.SendRequested && !event.accepted) return this
+    return copy(surface = AssistantSurfaceState.EXPANDED_CONVERSATION, overlay = AssistantOverlay.NONE)
+}
+
+private fun AssistantUiState.Visible.leaveTransientOverlay() = copy(
+    // 单次裁剪和录音的结束事件不能关闭定格画面。
+    overlay = when (overlay) {
+        AssistantOverlay.SELECTING_SCREEN, AssistantOverlay.RECORDING_VOICE -> AssistantOverlay.NONE
+        else -> overlay
+    },
+)
+
+// 只在紧凑输入且没有覆盖层时进入定格，避免中断录音或已展开的会话。
+private fun AssistantUiState.Visible.onScreenshot(available: Boolean) = when {
+    !available && overlay == AssistantOverlay.FROZEN_SCREENSHOT -> copy(overlay = AssistantOverlay.NONE)
+    available && overlay == AssistantOverlay.NONE && surface == AssistantSurfaceState.COMPACT_INPUT ->
+        copy(overlay = AssistantOverlay.FROZEN_SCREENSHOT)
+    else -> this
+}
+
+private fun AssistantUiState.Visible.back(): AssistantUiState = when (overlay) {
+    // 定格页面退出后没有再次圈选的入口，按返回直接结束本次会话。
+    AssistantOverlay.FROZEN_SCREENSHOT, AssistantOverlay.NONE -> AssistantUiState.Terminated
+    AssistantOverlay.SELECTING_SCREEN, AssistantOverlay.RECORDING_VOICE -> copy(overlay = AssistantOverlay.NONE)
+}
 
 /**
  * 记录展开起点：只在已经展开且尚未记录时写入一次。

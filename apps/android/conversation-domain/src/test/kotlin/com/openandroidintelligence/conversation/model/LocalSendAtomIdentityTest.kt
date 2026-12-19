@@ -7,7 +7,7 @@ import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.fail
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 /**
@@ -188,12 +188,10 @@ class LocalSendAtomIdentityTest {
 
     @Test
     fun strictAcceptedStillRejectsSilentIdentityRewrites() {
-        try {
-            atom("server_1").accepted("server_2")
-            fail("accepted() 必须继续拒绝身份改写，避免创建路径悄悄换 id")
-        } catch (_: IllegalStateException) {
-            // 期望：创建/受理路径仍保持强不变量。
-        }
+        assertThrows(
+            "accepted() 必须继续拒绝身份改写，避免创建路径悄悄换 id",
+            IllegalStateException::class.java,
+        ) { atom("server_1").accepted("server_2") }
     }
 
     /**

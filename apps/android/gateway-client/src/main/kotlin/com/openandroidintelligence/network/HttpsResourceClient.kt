@@ -80,7 +80,9 @@ class HttpsResourceClient internal constructor(private val base: OkHttpClient) {
                             val result = HttpsResourceResponse(it.code, it.headers.toList(), output.toByteArray())
                             if (continuation.isActive) continuation.resume(result)
                         }
-                    } catch (failure: Exception) {
+                    } catch (failure: IOException) {
+                        if (continuation.isActive) continuation.resumeWithException(failure)
+                    } catch (failure: IllegalStateException) {
                         if (continuation.isActive) continuation.resumeWithException(failure)
                     }
                 }

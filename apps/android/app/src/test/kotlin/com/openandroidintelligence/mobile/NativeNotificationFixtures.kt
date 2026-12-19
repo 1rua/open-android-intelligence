@@ -1,11 +1,15 @@
 package com.openandroidintelligence.mobile
 
+import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonFields
+import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.mobile.conversations.nativeNotificationInput
 
 internal fun notificationReply(
@@ -46,39 +50,49 @@ internal fun notificationFact(
     type: String,
     payload: String,
 ): NativeNotificationInput? {
-    val body = com.openandroidintelligence.gateway.schema.JsonFields.obj(
-        com.openandroidintelligence.gateway.schema.Json.parse(payload)) ?: error("测试事实格式无效")
-    fun text(name: String) = com.openandroidintelligence.gateway.schema.JsonFields.string(body, name)
-    fun number(name: String) = com.openandroidintelligence.gateway.schema.JsonFields.long(body, name)
-    val conversation = ConversationId(text("conversationId") ?: error("测试会话身份缺失"))
-    val fact: VerifiedConversationEvent = when (type) {
-        "conversation.message.delta", "conversation.message.completed" -> {
-            if (text("channel") !in setOf(null, "final", "commentary") || text("visibility") !in setOf(null, "public") ||
-                com.openandroidintelligence.gateway.schema.JsonFields.bool(body, "isPrivate") == true) return null
-            val parts = com.openandroidintelligence.gateway.schema.JsonFields.array(
-                com.openandroidintelligence.gateway.schema.JsonFields.field(body, "parts"))?.items?.mapNotNull { value ->
-                val part = com.openandroidintelligence.gateway.schema.JsonFields.obj(value) ?: return@mapNotNull null
-                when (com.openandroidintelligence.gateway.schema.JsonFields.string(part, "type")) {
-                    "text" -> MessagePart.Text(com.openandroidintelligence.gateway.schema.JsonFields.string(part, "text").orEmpty())
-                    "attachment" -> MessagePart.Attachment(com.openandroidintelligence.conversation.model.AttachmentDraftId(
-                        com.openandroidintelligence.gateway.schema.JsonFields.string(part, "attachmentId") ?: return@mapNotNull null))
-                    else -> null
-                }
-            } ?: listOfNotNull(text("text")?.let { MessagePart.Text(it) })
-            VerifiedConversationEvent.TimelineUpsert(eventId, time, number("revision") ?: 0,
-                TimelineMessage(text("messageId") ?: "reply", text("sender") ?: "assistant", parts, number("timestamp") ?: time,
-                    if (type.endsWith("delta")) "STREAMING" else "CONFIRMED", conversation, generationId = text("generationId")))
-        }
-        "conversation.message.status" -> VerifiedConversationEvent.MessageStatus(eventId, time, conversation,
-            text("messageId") ?: "user", ClientMessageId(text("clientMessageId") ?: "client"),
-            AgentMessageStatus.entries.first { it.wireValue == text("status") }, number("revision") ?: 0, null, text("generationId"))
+    val body = JsonFields.obj(Json.parse(payload)) ?: error("测试事实格式无效")
+    val fixture = NotificationEventFixture(body, eventId, time)
+    val event = fixture.event(type) ?: return null
+    return nativeNotificationInput(profile, account, JsonFields.string(body, "agentId"), event)
+}
+
+private class NotificationEventFixture(val body: JsonValue.JObject, val eventId: String, val time: Long) {
+    private fun text(name: String) = JsonFields.string(body, name)
+    private fun number(name: String) = JsonFields.long(body, name)
+    private val conversation = ConversationId(text("conversationId") ?: error("测试会话身份缺失"))
+    fun event(type: String): VerifiedConversationEvent? = when (type) {
+        "conversation.message.delta", "conversation.message.completed" -> message(type)
+        "conversation.message.status" -> status()
         "conversation.generation.cancelled" -> VerifiedConversationEvent.GenerationCancelled(eventId, time, text("generationId").orEmpty(), conversation)
         "conversation.title.updated" -> VerifiedConversationEvent.TitleUpdated(eventId, time, conversation, text("title") ?: text("newTitle").orEmpty())
         "conversation.deleted", "conversation.updated" -> VerifiedConversationEvent.ConversationsChanged(eventId, time, conversation,
-            deleted = type.endsWith("deleted") || com.openandroidintelligence.gateway.schema.JsonFields.bool(body, "deleted") == true)
-        else -> return null
+            deleted = type.endsWith("deleted") || JsonFields.bool(body, "deleted") == true)
+        else -> null
     }
-    return nativeNotificationInput(profile, account, text("agentId"), fact)
+
+    private fun status() = VerifiedConversationEvent.MessageStatus(eventId, time, conversation,
+        text("messageId") ?: "user", ClientMessageId(text("clientMessageId") ?: "client"),
+        AgentMessageStatus.entries.first { it.wireValue == text("status") }, number("revision") ?: 0, null, text("generationId"))
+
+    private fun message(type: String): VerifiedConversationEvent? {
+        if (text("channel") !in setOf(null, "final", "commentary") || text("visibility") !in setOf(null, "public") ||
+            JsonFields.bool(body, "isPrivate") == true) return null
+        return VerifiedConversationEvent.TimelineUpsert(eventId, time, number("revision") ?: 0,
+            TimelineMessage(text("messageId") ?: "reply", text("sender") ?: "assistant", parts(), number("timestamp") ?: time,
+                if (type.endsWith("delta")) "STREAMING" else "CONFIRMED", conversation, generationId = text("generationId")))
+    }
+
+    private fun parts(): List<MessagePart> =
+        JsonFields.array(
+            JsonFields.field(body, "parts"))?.items?.mapNotNull { value ->
+            val part = JsonFields.obj(value) ?: return@mapNotNull null
+            when (JsonFields.string(part, "type")) {
+                "text" -> MessagePart.Text(JsonFields.string(part, "text").orEmpty())
+                "attachment" -> MessagePart.Attachment(AttachmentDraftId(
+                    JsonFields.string(part, "attachmentId") ?: return@mapNotNull null))
+                else -> null
+            }
+        } ?: listOfNotNull(text("text")?.let { MessagePart.Text(it) })
 }
 
 internal fun ReplyCompletionObserver.accept(input: NativeNotificationInput?) { input?.let { accept(it) } }

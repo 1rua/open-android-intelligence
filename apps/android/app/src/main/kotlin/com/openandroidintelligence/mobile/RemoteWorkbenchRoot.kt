@@ -6,8 +6,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.ExperimentalSharedTransitionApi
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
@@ -37,7 +35,6 @@ import androidx.compose.ui.semantics.testTagsAsResourceId
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.conversation.motion.AppSharedTransitionHost
 import com.openandroidintelligence.conversation.motion.AppTransitions
-import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.motion.ProvideSharedVisibilityScope
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.workbench.WorkbenchNavigationHost
@@ -45,8 +42,6 @@ import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.mobile.assistant.clearAssistantHandoff
-import com.openandroidintelligence.mobile.screen.rememberScreenCaptureAuthorization
-import com.openandroidintelligence.plugin.ui.NativeUiProvider
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
 import kotlinx.coroutines.launch
@@ -89,7 +84,7 @@ internal fun RemoteWorkbenchRoot(
         ) {
             RemoteRootScaffold(
                 app, runtime, loginEntry, activity, appearance, dark, controller,
-                agentConn, settings, onSettingsChange = { settings = it }, picks, voiceInput, snackbar, notice,
+                agentConn, settings, onSettingsChange = { settings = it }, picks, voiceInput, snackbar,
             )
         }
     }
@@ -164,25 +159,18 @@ private fun RemoteRootScaffold(
     picks: ConversationAttachmentPickers,
     voiceInput: RemoteVoiceInputController,
     snackbar: SnackbarHostState,
-    notice: (String) -> Unit,
 ) {
     val onboarding by app.onboardingPreferences.state.collectAsState()
     val workspaceCtx by runtime.workspaceContext.collectAsState()
-    val requestScreenCaptureAuthorization = rememberScreenCaptureAuthorization(app, activity, notice)
-    val pluginRevision by app.pluginHost.revision.collectAsState()
-    val nativeUi = remember(pluginRevision) { app.pluginHost.nativeUiProvider() }
-    var displayedNativeUi by remember { mutableStateOf(nativeUi) }
-    LaunchedEffect(nativeUi, settings) { if (!settings) displayedNativeUi = nativeUi }
-
     AppSharedTransitionHost(Modifier.fillMaxSize().semantics { testTagsAsResourceId = true }) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
             Box(Modifier.fillMaxSize()) {
                 if (onboarding.shouldShow) {
                     RemoteOnboardingHost(app, onboarding, appearance, activity)
                 } else {
-                    RemotePrimarySurfaceHost(
+                    RemoteLoginOrWorkbenchTransition(
                         app, runtime, loginEntry, activity, dark, controller, agentConn, workspaceCtx,
-                        displayedNativeUi, settings, onSettingsChange, picks, voiceInput, requestScreenCaptureAuthorization,
+                        settings, onSettingsChange, picks, voiceInput,
                     )
                 }
                 RemotePairingDialog(loginEntry)
@@ -208,45 +196,6 @@ private fun RemoteRootSnackbar(
 }
 
 @Composable
-private fun RemotePrimarySurfaceHost(
-    app: OpenAndroidIntelligenceApplication,
-    runtime: RemoteRuntime,
-    loginEntry: RemoteLoginEntryBridge,
-    activity: ComponentActivity,
-    dark: Boolean,
-    controller: WorkbenchController?,
-    agentConn: AgentConnectionState,
-    workspaceCtx: WorkspaceContextState,
-    displayedNativeUi: Pair<String, NativeUiProvider>?,
-    settings: Boolean,
-    onSettingsChange: (Boolean) -> Unit,
-    picks: ConversationAttachmentPickers,
-    voiceInput: RemoteVoiceInputController,
-    requestScreenCaptureAuthorization: () -> Unit,
-) {
-    val reduceMotion = LocalMotionPolicy.current.isReduced
-    AnimatedContent(
-        targetState = displayedNativeUi,
-        transitionSpec = { fadeIn(MotionSpecs.fade(reduceMotion)) togetherWith fadeOut(MotionSpecs.fade(reduceMotion)) },
-        label = "native-plugin-surface",
-    ) { activeNative ->
-        ProvideSharedVisibilityScope {
-            if (activeNative != null) {
-                RemoteNativePluginHost(
-                    app, activeNative, controller, workspaceCtx.activeWorkspace?.origin?.value.orEmpty(),
-                    settings && displayedNativeUi == activeNative, onSettingsChange, requestScreenCaptureAuthorization,
-                )
-            } else {
-                RemoteLoginOrWorkbenchTransition(
-                    app, runtime, loginEntry, activity, dark, controller, agentConn, workspaceCtx,
-                    displayedNativeUi, settings, onSettingsChange, picks, voiceInput, requestScreenCaptureAuthorization,
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun RemoteLoginOrWorkbenchTransition(
     app: OpenAndroidIntelligenceApplication,
     runtime: RemoteRuntime,
@@ -256,12 +205,10 @@ private fun RemoteLoginOrWorkbenchTransition(
     controller: WorkbenchController?,
     agentConn: AgentConnectionState,
     workspaceCtx: WorkspaceContextState,
-    displayedNativeUi: Pair<String, NativeUiProvider>?,
     settings: Boolean,
     onSettingsChange: (Boolean) -> Unit,
     picks: ConversationAttachmentPickers,
     voiceInput: RemoteVoiceInputController,
-    requestScreenCaptureAuthorization: () -> Unit,
 ) {
     val reduceMotion = LocalMotionPolicy.current.isReduced
     val loginEntryState by loginEntry.state.collectAsState()
@@ -280,12 +227,12 @@ private fun RemoteLoginOrWorkbenchTransition(
             if (!onWorkbench || current == null) {
                 RemoteLoginHostSection(
                     app, runtime, loginEntry, loginEntryState, clientConnection, agentConn, activity,
-                    settings && controller == null && displayedNativeUi == null, onSettingsChange, requestScreenCaptureAuthorization,
+                    settings && controller == null, onSettingsChange,
                 )
             } else {
                 RemoteActiveWorkbenchSection(
                     app, runtime, current, agentConn, workspaceCtx, dark, picks, voiceInput,
-                    settings && displayedNativeUi == null, onSettingsChange, requestScreenCaptureAuthorization,
+                    settings, onSettingsChange,
                 )
             }
         }

@@ -49,6 +49,10 @@ object Json {
         is Long -> JsonValue.JNumber(value.toString())
         is Double -> JsonValue.JNumber(ecmascriptNumber(value))
         is Float -> JsonValue.JNumber(ecmascriptNumber(value.toDouble()))
+        else -> collection(value)
+    }
+
+    private fun collection(value: Any): JsonValue = when (value) {
         is Map<*, *> -> JsonValue.JObject(value.entries.map { (k, v) -> k.toString() to of(v) })
         is Iterable<*> -> JsonValue.JArray(value.map { of(it) })
         is Array<*> -> JsonValue.JArray(value.map { of(it) })
@@ -85,20 +89,22 @@ object Json {
 
     private fun writeString(value: String, out: StringBuilder) {
         out.append('"')
-        for (char in value) {
-            when {
-                char == '"' -> out.append("\\\"")
-                char == '\\' -> out.append("\\\\")
-                char == '\b' -> out.append("\\b")
-                char == '\u000C' -> out.append("\\f")
-                char == '\n' -> out.append("\\n")
-                char == '\r' -> out.append("\\r")
-                char == '\t' -> out.append("\\t")
-                char.code < 0x20 -> out.append("\\u%04x".format(char.code))
-                else -> out.append(char)
-            }
-        }
+        for (char in value) writeCharacter(char, out)
         out.append('"')
+    }
+
+    private fun writeCharacter(char: Char, out: StringBuilder) {
+        when {
+            char == '"' -> out.append("\\\"")
+            char == '\\' -> out.append("\\\\")
+            char == '\b' -> out.append("\\b")
+            char == '\u000C' -> out.append("\\f")
+            char == '\n' -> out.append("\\n")
+            char == '\r' -> out.append("\\r")
+            char == '\t' -> out.append("\\t")
+            char.code < 0x20 -> out.append("\\u%04x".format(char.code))
+            else -> out.append(char)
+        }
     }
 
     /** Keys sort by UTF-16 code unit, which is what JCS requires. */

@@ -11,7 +11,6 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const moduleDirectories = [
   'tools/remote-server/node_modules',
   'tools/remote-interop/node_modules',
-  'integrations/oai-android-mcp/node_modules',
   'node_modules',
 ];
 

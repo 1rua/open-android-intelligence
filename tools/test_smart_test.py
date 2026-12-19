@@ -79,100 +79,51 @@ def test_settings_renames_keep_ui_and_pr_indirect_dependencies(changed_file):
         if argument != "./gradlew"
     ]
     for task in (":app:testFullDebugUnitTest", ":app:testPlayDebugUnitTest",
-                 ":platform-kernel:testDebugUnitTest", ":notification-host:testDebugUnitTest", ":sms-collector:testDebugUnitTest"):
+                 ":core-model:testDebugUnitTest", ":encrypted-store:testDebugUnitTest", ":gateway-client:testDebugUnitTest"):
         assert task in android
     assert len(android) == len(set(android))
 
 
 def test_settings_pr_indirect_failure_propagates():
     runner = load_runner()
-    runner.run_command = lambda command, **kwargs: 13 if ":notification-host:testDebugUnitTest" in command else 0
+    runner.run_command = lambda command, **kwargs: 13 if ":encrypted-store:testDebugUnitTest" in command else 0
     impact = runner.analyze_impact(["apps/android/app/src/main/kotlin/example/settings/SettingsNavHost.kt"])
     assert runner.execute_strategy("full", impact) == 13
 
 
-def test_kernel_edits_include_kernel_regressions():
+def test_model_edits_include_model_regressions():
     runner = load_runner()
     commands = []
     runner.run_command = lambda command, **kwargs: commands.append(command) or 0
-    impact = runner.analyze_impact(["apps/android/platform-kernel/src/main/PairingGrantState.kt"])
+    impact = runner.analyze_impact(["apps/android/core-model/src/main/AssistantAudioContracts.kt"])
     assert runner.execute_strategy("pr", impact) == 0
-    assert any(":platform-kernel:testDebugUnitTest" in command for command in commands)
+    assert any(":core-model:testDebugUnitTest" in command for command in commands)
 
 
-@pytest.mark.parametrize("level", ["fast", "pr"])
-@pytest.mark.parametrize("changed_file", [
-    "plugins/sms/src/lib.rs",
-    "plugins/sms/manifest.json",
-    "plugins/schemas/sms.json",
-    "plugin-tooling/src/manifest.ts",
-    "plugin-tooling/src/reference-build-policy.ts",
-    "plugin-tooling/src/bundled-plugins.ts",
-    "plugin-tooling/src/build-references.ts",
-])
-def test_plugin_edits_run_plugin_tooling_tests_after_the_root_lock_gate(changed_file, level):
+@pytest.mark.parametrize("level", ["fast", "pr", "full"])
+def test_skill_edits_run_real_node_tests_after_the_root_lock_gate(level):
     runner = load_runner()
     commands = []
     runner.run_command = lambda command, **kwargs: commands.append(command) or 0
+    impact = runner.analyze_impact(["integrations/skills/oai-phone-control/scripts/phone.mjs"])
 
-    impact = runner.analyze_impact([changed_file])
-    assert impact["affects_plugins"]
     assert runner.execute_strategy(level, impact) == 0
-
     assert commands[0] == ["npm", "run", "lock:check"]
-    assert ["npm", "test", "--prefix", "plugin-tooling"] in commands
+    assert commands.count(["npm", "run", "test:phone-skill"]) == 1
 
 
-@pytest.mark.parametrize("level", ["fast", "pr"])
-def test_plugin_tooling_test_failure_is_returned_to_the_caller(level):
-    runner = load_runner()
-    commands = []
-
-    def execute(command, **kwargs):
-        commands.append(command)
-        return 17 if command == ["npm", "test", "--prefix", "plugin-tooling"] else 0
-
-    runner.run_command = execute
-    impact = runner.analyze_impact(["plugin-tooling/src/bundled-plugins.ts"])
-
-    assert runner.execute_strategy(level, impact) == 17
-    assert commands[0] == ["npm", "run", "lock:check"]
-    assert commands[-1] == ["npm", "test", "--prefix", "plugin-tooling"]
-
-
-def test_combined_plugin_and_android_edits_run_both_relevant_suites():
+def test_combined_android_and_skill_edits_run_both_relevant_suites():
     runner = load_runner()
     commands = []
     runner.run_command = lambda command, **kwargs: commands.append(command) or 0
     impact = runner.analyze_impact([
-        "plugins/screen-control/manifest.json",
-        "apps/android/platform-kernel/src/main/PairingGrantState.kt",
+        "integrations/skills/oai-phone-control/scripts/exchange.mjs",
+        "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/phone/PhoneActions.kt",
     ])
-
-    assert runner.execute_strategy("pr", impact) == 0
-    assert ["npm", "test", "--prefix", "plugin-tooling"] in commands
-    assert any(":platform-kernel:testDebugUnitTest" in command for command in commands)
-
-
-def test_unrelated_android_edit_does_not_run_plugin_tests():
-    runner = load_runner()
-    commands = []
-    runner.run_command = lambda command, **kwargs: commands.append(command) or 0
-    impact = runner.analyze_impact(["apps/android/app/src/main/SettingsViewModel.kt"])
-
-    assert runner.execute_strategy("pr", impact) == 0
-    assert any(":app:testFullDebugUnitTest" in command for command in commands)
-    assert ["npm", "test", "--prefix", "plugin-tooling"] not in commands
-
-
-def test_full_level_always_runs_plugin_tests_without_plugin_changes():
-    runner = load_runner()
-    commands = []
-    runner.run_command = lambda command, **kwargs: commands.append(command) or 0
-    impact = runner.analyze_impact(["README.md"])
-
-    assert runner.execute_strategy("full", impact) == 0
-    assert ["npm", "test", "--prefix", "plugin-tooling"] in commands
+    assert runner.execute_strategy("pr", impact, ["phone"]) == 0
+    assert ["npm", "run", "test:phone-skill"] in commands
+    assert any(":gateway-client:testDebugUnitTest" in command for command in commands)
+    assert any("--tests=DeviceCapabilityPermissionsTest" in command for command in commands)
 
 
 def test_android_ci_covers_connection_account_and_settings_regressions():
@@ -259,14 +210,14 @@ def test_full_runs_remote_and_phone_without_retired_services():
     impact = runner.analyze_impact(["tools/remote/projection-scope.test.mjs"])
     assert runner.execute_strategy("full", impact) == 0
     assert ["npm", "test", "--prefix", "tools/remote-server"] in commands
-    assert ["npm", "run", "test:phone-mcp"] in commands
+    assert ["npm", "run", "test:phone-skill"] in commands
     assert not any("oai-core" in " ".join(command) or "session-adapter" in " ".join(command) for command in commands)
 
 
-def test_control_ports_remote_change_executes_gateway_and_conversation_pr_tasks():
+def test_remote_change_executes_gateway_and_conversation_pr_tasks():
     runner = load_runner()
     impact = runner.analyze_impact([
-        "apps/android/control-ports/src/main/kotlin/com/openandroidintelligence/control/remote/TaskScope.kt",
+        "apps/android/gateway-client/src/main/kotlin/com/openandroidintelligence/gateway/remote/rpc/RemoteRpcChannel.kt",
     ])
     tasks = [task for invocation in runner.android_test_invocations("pr", impact) for task in invocation]
     assert ":gateway-client:testDebugUnitTest" in tasks
@@ -275,25 +226,25 @@ def test_control_ports_remote_change_executes_gateway_and_conversation_pr_tasks(
     assert ":app:testFullDebugUnitTest" in tasks
 
 
-def test_phone_mcp_routes_without_legacy_adapter_and_propagates_failure():
+def test_phone_skill_routes_without_legacy_adapter_and_propagates_failure():
     runner = load_runner()
     commands = []
-    runner.run_command = lambda command, **kwargs: commands.append(command) or (31 if "test:phone-mcp:unit" in command else 0)
-    impact = runner.analyze_impact(["integrations/oai-android-mcp/src/stdio.mjs"])
-    assert impact["affects_phone_mcp"]
+    runner.run_command = lambda command, **kwargs: commands.append(command) or (31 if "test:phone-skill" in command else 0)
+    impact = runner.analyze_impact(["integrations/skills/oai-phone-control/scripts/phone.mjs"])
+    assert impact["affects_remote"]
     assert runner.execute_strategy("fast", impact) == 31
-    assert commands[-1] == ["npm", "run", "test:phone-mcp:unit"]
+    assert commands[-1] == ["npm", "run", "test:phone-skill"]
 
 
 @pytest.mark.parametrize("level", ["pr", "full"])
 def test_remote_admission_runs_real_phone_interop_and_propagates_failure(level):
     runner = load_runner()
     commands = []
-    runner.run_command = lambda command, **kwargs: commands.append(command) or (43 if "test:phone-mcp" in command else 0)
+    runner.run_command = lambda command, **kwargs: commands.append(command) or (43 if "test:phone-skill" in command else 0)
     impact = runner.analyze_impact(["tools/remote/media-source.test.mjs"])
     assert runner.execute_strategy(level, impact) == 43
-    assert commands[-1] == ["npm", "run", "test:phone-mcp"]
-    assert ["npm", "run", "test:phone-mcp:unit"] not in commands
+    assert commands[-1] == ["npm", "run", "test:phone-skill"]
+    assert commands.count(["npm", "run", "test:phone-skill"]) == 1
 
 
 @pytest.mark.parametrize("level", ["fast", "pr", "full"])
@@ -321,7 +272,8 @@ def test_unknown_path_expands_local_and_ci_scope():
     assert impact["is_full_required"]
     assert impact["affects_remote"]
     assert impact["affects_android_gateway"]
-    assert impact["affects_android_control"]
+    assert impact["affects_android_platform"]
+    assert impact["affects_android_storage"]
 
 
 @pytest.mark.parametrize("path", [

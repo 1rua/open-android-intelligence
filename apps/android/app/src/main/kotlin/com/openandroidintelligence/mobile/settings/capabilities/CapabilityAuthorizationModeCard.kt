@@ -16,9 +16,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.conversation.theme.Dimensions
-import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
-import com.openandroidintelligence.kernel.CapabilityPolicy
-import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
+import com.openandroidintelligence.mobile.phone.CapabilityAuthorizationMode
+import com.openandroidintelligence.mobile.phone.CapabilityPolicy
+import com.openandroidintelligence.mobile.phone.BuiltInDeviceCapability
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Surface
 import com.openandroidintelligence.mobile.settings.SettingsAdaptiveSingleChoiceSelector

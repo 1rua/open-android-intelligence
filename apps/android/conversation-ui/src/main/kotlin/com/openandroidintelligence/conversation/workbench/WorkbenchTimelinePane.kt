@@ -96,7 +96,6 @@ internal data class WorkbenchMainPaneConfig(
     val onRequestRename: () -> Unit,
     val header: @Composable () -> Unit,
     val olderHistoryNotice: @Composable (String, () -> Unit) -> Unit,
-    val pluginCards: @Composable () -> Unit,
 )
 
 @Composable
@@ -123,7 +122,7 @@ internal fun rememberWorkbenchMainPaneConfig(
         onFinishRecording = params.onFinishRecording, onPasteImages = params.onPasteImages,
         onOpenSettingsFromTopBar = onOpenSettings,
         onOpenAttachments = onOpenAttachments,
-        onRequestRename = onRequestRename, header = params.header, pluginCards = params.pluginCards,
+        onRequestRename = onRequestRename, header = params.header,
         olderHistoryNotice = params.olderHistoryNotice,
     )
 }
@@ -299,7 +298,6 @@ private fun WorkbenchTimelineArea(config: WorkbenchMainPaneConfig, modifier: Mod
     Box(modifier) {
         if (showWelcome) {
             Column(Modifier.fillMaxSize()) {
-                config.pluginCards()
                 ConversationWelcome(
                     onCreate = if (state.activeThreadId == null) config.controller::createThread else null,
                     catalog = state.catalog,
@@ -391,14 +389,14 @@ private fun WorkbenchHistoryRows(
         ),
         verticalArrangement = Arrangement.spacedBy(Dimensions.TimelineSpacing),
     ) {
-        workbenchPluginCardsItem(config)
+        openingHistoryStatusItem(config)
         workbenchTimelineDisplayItems(config, downloadAction, openPreview, openFileDiff, onTailSizeChanged)
         workbenchTimelineTailStatusItems(config)
     }
 }
 
-private fun LazyListScope.workbenchPluginCardsItem(config: WorkbenchMainPaneConfig) {
-    item(key = "protected_plugin_cards") {
+private fun LazyListScope.openingHistoryStatusItem(config: WorkbenchMainPaneConfig) {
+    item(key = "opening_history_status") {
         Box(Modifier.animateItem(fadeInSpec = null, placementSpec = MotionSpecs.morph(config.reduceMotion))) {
             Column {
                 if (config.state.openingSubmissionRows.isNotEmpty() || config.state.agentQuestions.isNotEmpty() ||
@@ -406,7 +404,6 @@ private fun LazyListScope.workbenchPluginCardsItem(config: WorkbenchMainPaneConf
                 ) {
                     OpeningHistoryStatus(config.state.timeline, config.controller::retryTimeline)
                 }
-                config.pluginCards()
             }
         }
     }

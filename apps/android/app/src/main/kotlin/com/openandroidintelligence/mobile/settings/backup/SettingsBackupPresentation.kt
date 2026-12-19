@@ -26,7 +26,6 @@ internal fun SettingsBackupSections.summaries(context: Context): List<String> = 
     capabilities?.let { add(it.summary()) }
     updates?.let { add(it.summary()) }
     notificationCollection?.let { add(it.summary(context)) }
-    devicePush?.let { add(it.summary()) }
 }
 
 /** 旧异常只保留兼容消息；新错误码在展示时读取当前语言的资源。 */

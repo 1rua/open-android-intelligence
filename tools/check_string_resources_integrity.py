@@ -121,7 +121,6 @@ def check_rule_4_plurals(elem: ET.Element, res_name: str, file_path: Path, line:
         return violations
 
     quantities_seen: set[str] = set()
-    has_other = False
 
     for it in items:
         qty = it.get("quantity")
@@ -144,15 +143,12 @@ def check_rule_4_plurals(elem: ET.Element, res_name: str, file_path: Path, line:
             violations.append(ResourceViolation("RULE_4_PLURAL_QTY_DUPLICATE", file_path, line, res_name, f"重复定义了修饰词 quantity='{qty}'。"))
         quantities_seen.add(qty)
 
-        if qty == "other":
-            has_other = True
-
         # 同时对 <item> 内部的文本应用 Rule 1 与 Rule 2
         item_text = "".join(it.itertext())
         violations.extend(check_rule_1_placeholders(item_text, f"{res_name}[{qty}]", file_path, line))
         violations.extend(check_rule_2_escapes(item_text, True, f"{res_name}[{qty}]", file_path, line))
 
-    if not has_other:
+    if "other" not in quantities_seen:
         violations.append(
             ResourceViolation(
                 "RULE_4_PLURAL_MISSING_OTHER",
@@ -166,12 +162,19 @@ def check_rule_4_plurals(elem: ET.Element, res_name: str, file_path: Path, line:
     return violations
 
 
+def find_approx_line(lines: list[str], name: str) -> int:
+    for idx, l in enumerate(lines, 1):
+        if f'name="{name}"' in l or f"name='{name}'" in l:
+            return idx
+    return 1
+
+
 def validate_resource_file(file_path: Path, id_registry: dict[str, list[tuple[Path, int]]]) -> list[ResourceViolation]:
     """校验单个 XML 资源文件，并登记其声明的所有 ID 用于跨文件唯一性核验。"""
     violations: list[ResourceViolation] = []
     try:
         content = file_path.read_text(encoding="utf-8")
-    except Exception as e:
+    except (OSError, UnicodeError) as e:
         violations.append(ResourceViolation("XML_FILE_READ_ERROR", file_path, 1, file_path.name, f"文件读取失败: {e}"))
         return violations
 
@@ -188,48 +191,22 @@ def validate_resource_file(file_path: Path, id_registry: dict[str, list[tuple[Pa
     # 为精准定位行号，记录各 tag 的行号偏移
     lines = content.splitlines()
 
-    def find_approx_line(name: str) -> int:
-        for idx, l in enumerate(lines, 1):
-            if f'name="{name}"' in l or f"name='{name}'" in l:
-                return idx
-        return 1
-
-    # 1. 扫描 <string>
-    for elem in root.findall("string"):
-        name = elem.get("name")
-        if not name:
-            violations.append(ResourceViolation("XML_NAME_MISSING", file_path, 1, "unknown", "<string> 元素缺少 'name' 属性"))
-            continue
-
-        line_num = find_approx_line(name)
-        id_registry[name].append((file_path, line_num))
-
-        formatted = elem.get("formatted", "true").lower() != "false"
-        text = "".join(elem.itertext())
-
-        violations.extend(check_rule_1_placeholders(text, name, file_path, line_num))
-        violations.extend(check_rule_2_escapes(text, formatted, name, file_path, line_num))
-
-    # 2. 扫描 <plurals>
-    for elem in root.findall("plurals"):
-        name = elem.get("name")
-        if not name:
-            violations.append(ResourceViolation("XML_NAME_MISSING", file_path, 1, "unknown", "<plurals> 元素缺少 'name' 属性"))
-            continue
-
-        line_num = find_approx_line(name)
-        id_registry[name].append((file_path, line_num))
-        violations.extend(check_rule_4_plurals(elem, name, file_path, line_num))
-
-    # 3. 扫描 <string-array>
-    for elem in root.findall("string-array"):
-        name = elem.get("name")
-        if not name:
-            violations.append(ResourceViolation("XML_NAME_MISSING", file_path, 1, "unknown", "<string-array> 元素缺少 'name' 属性"))
-            continue
-
-        line_num = find_approx_line(name)
-        id_registry[name].append((file_path, line_num))
+    # 按类型分组保留错误输出顺序，所有名称统一登记后再按类型检查内容。
+    for tag in ("string", "plurals", "string-array"):
+        for elem in root.findall(tag):
+            name = elem.get("name")
+            if not name:
+                violations.append(ResourceViolation("XML_NAME_MISSING", file_path, 1, "unknown", f"<{tag}> 元素缺少 'name' 属性"))
+                continue
+            line = find_approx_line(lines, name)
+            id_registry[name].append((file_path, line))
+            if tag == "plurals":
+                violations.extend(check_rule_4_plurals(elem, name, file_path, line))
+            elif tag == "string":
+                formatted = elem.get("formatted", "true").lower() != "false"
+                text = "".join(elem.itertext())
+                violations.extend(check_rule_1_placeholders(text, name, file_path, line))
+                violations.extend(check_rule_2_escapes(text, formatted, name, file_path, line))
 
     return violations
 
@@ -240,7 +217,6 @@ def validate_directories(res_dirs: list[Path]) -> list[ResourceViolation]:
     # 模块维度的 ID 注册表: module_path -> (res_id -> [(file, line), ...])
     module_registries: dict[Path, dict[str, list[tuple[Path, int]]]] = defaultdict(lambda: defaultdict(list))
 
-    total_files = 0
     for res_dir in res_dirs:
         if not res_dir.is_dir():
             continue
@@ -256,7 +232,6 @@ def validate_directories(res_dirs: list[Path]) -> list[ResourceViolation]:
 
         xml_files = sorted(list(res_dir.glob("*.xml")))
         for xml_file in xml_files:
-            total_files += 1
             v = validate_resource_file(xml_file, module_registries[module_root])
             all_violations.extend(v)
 
@@ -272,60 +247,68 @@ def validate_directories(res_dirs: list[Path]) -> list[ResourceViolation]:
     return all_violations
 
 
-def validate_resource_references(source_paths: list[Path], res_dirs: list[Path]) -> list[ResourceViolation]:
-    """校对真实源码引用；复用中文扫描器的词法视图，忽略注释与字符串中的示例。"""
+def read_namespace(build_file: Path, namespace_cache: dict[Path, str | None]) -> str | None:
+    if build_file in namespace_cache:
+        return namespace_cache[build_file]
+    content = build_file.read_text(encoding="utf-8")
+    code = mask_kotlin_non_code(content)
+    for match in re.finditer(r'\bnamespace\s*=\s*"([\w.]+)"', content):
+        if code[match.start()] == "n":
+            namespace_cache[build_file] = match.group(1)
+            return match.group(1)
+    namespace_cache[build_file] = None
+    return None
+
+
+def resource_namespaces(res_dirs: list[Path]):
+    """本轮检查共享一次模块命名空间缓存。"""
     namespace_definitions: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     namespace_cache: dict[Path, str | None] = {}
-
-    def read_namespace(build_file: Path) -> str | None:
-        if build_file in namespace_cache:
-            return namespace_cache[build_file]
-        content = build_file.read_text(encoding="utf-8")
-        code = mask_kotlin_non_code(content)
-        for match in re.finditer(r'\bnamespace\s*=\s*"([\w.]+)"', content):
-            if code[match.start()] == "n":
-                namespace_cache[build_file] = match.group(1)
-                return match.group(1)
-        namespace_cache[build_file] = None
-        return None
 
     def namespace_for_path(path: Path) -> str | None:
         for parent in path.parents:
             build_file = parent / "build.gradle.kts"
             if build_file.is_file():
-                return read_namespace(build_file)
+                return read_namespace(build_file, namespace_cache)
         return None
 
     # 即便某模块的 values/ 被全部移除，其 R 仍属于本工程，引用必须报缺项。
     for build_file in DEFAULT_SCAN_DIR.glob("*/build.gradle.kts"):
-        namespace = read_namespace(build_file)
+        namespace = read_namespace(build_file, namespace_cache)
         if namespace:
             namespace_definitions.setdefault(namespace, defaultdict(set))
 
     for res_dir in res_dirs:
         namespace = namespace_for_path(res_dir)
         if namespace:
-            namespace_definitions.setdefault(namespace, defaultdict(set))
-        for xml_file in sorted(res_dir.glob("*.xml")):
-            try:
-                root = ET.fromstring(xml_file.read_text(encoding="utf-8"))
-            except (OSError, ET.ParseError):
-                # XML 读取或语法问题由同一入口的 validate_directories 报告。
-                continue
-            for element in root:
-                resource_type = element.get("type") if element.tag == "item" else element.tag
-                if resource_type in {"string-array", "integer-array"}:
-                    resource_type = "array"
-                name = element.get("name")
-                if resource_type in {"string", "plurals", "array"} and name:
-                    if namespace:
-                        namespace_definitions[namespace][resource_type].add(name)
+            collect_definitions(res_dir, namespace_definitions[namespace])
+    return namespace_definitions, namespace_for_path
 
+
+def collect_definitions(res_dir: Path, definitions: dict[str, set[str]]) -> None:
+    for xml_file in sorted(res_dir.glob("*.xml")):
+        try:
+            root = ET.fromstring(xml_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ET.ParseError):
+            # XML 读取和语法问题由同一入口的 validate_directories 报告。
+            continue
+        for element in root:
+            resource_type = element.get("type") if element.tag == "item" else element.tag
+            if resource_type in {"string-array", "integer-array"}:
+                resource_type = "array"
+            name = element.get("name")
+            if resource_type in {"string", "plurals", "array"} and name:
+                definitions[resource_type].add(name)
+
+
+def validate_resource_references(source_paths: list[Path], res_dirs: list[Path]) -> list[ResourceViolation]:
+    """校对真实源码引用，复用中文扫描器的词法视图，忽略注释与字符串中的示例。"""
+    namespace_definitions, namespace_for_path = resource_namespaces(res_dirs)
     violations: list[ResourceViolation] = []
     for source in kotlin_source_files(source_paths):
         try:
             text = source.read_text(encoding="utf-8")
-        except OSError as error:
+        except (OSError, UnicodeError) as error:
             violations.append(ResourceViolation("KOTLIN_FILE_READ_ERROR", source, 1, source.name, f"源码读取失败: {error}"))
             continue
         code = mask_kotlin_non_code(text)
@@ -333,31 +316,37 @@ def validate_resource_references(source_paths: list[Path], res_dirs: list[Path])
         source_namespace = namespace_for_path(source)
         if source_namespace:
             namespace_definitions.setdefault(source_namespace, defaultdict(set))
-        for match in RESOURCE_REFERENCE_PATTERN.finditer(code):
-            owner = re.sub(r"\s+", "", match.group(1))
-            namespace = aliases.get(owner, owner[:-2] if owner.endswith(".R") else None)
-            if owner == "R" and namespace is None:
-                namespace = source_namespace
-            if namespace is not None and namespace not in namespace_definitions:
-                # 第三方库与系统资源由其 AAR/Android SDK 提供，不属于本仓库 XML。
-                continue
-            if namespace is None and owner != "R":
-                continue
-            resource_type, name = match.group(2, 3)
-            if namespace is None:
-                line = text.count("\n", 0, match.start()) + 1
-                violations.append(ResourceViolation(
-                    "RULE_5_RESOURCE_NAMESPACE_UNKNOWN", source, line, f"{resource_type}.{name}",
-                    "无法确认隐式 R 所属模块的 namespace，不能使用其他模块的资源作为兜底。",
-                ))
-                continue
-            available = namespace_definitions[namespace]
-            if name not in available[resource_type]:
-                line = text.count("\n", 0, match.start()) + 1
-                violations.append(ResourceViolation(
-                    "RULE_5_MISSING_RESOURCE", source, line, f"{resource_type}.{name}",
-                    f"源码引用 {owner}.{resource_type}.{name}，但默认 values/ 中没有对应 XML 定义。",
-                ))
+        violations.extend(check_references(source, text, code, aliases, source_namespace, namespace_definitions))
+    return violations
+
+
+def check_references(source, text, code, aliases, source_namespace, namespace_definitions):
+    violations = []
+    for match in RESOURCE_REFERENCE_PATTERN.finditer(code):
+        owner = re.sub(r"\s+", "", match.group(1))
+        namespace = aliases.get(owner, owner[:-2] if owner.endswith(".R") else None)
+        if owner == "R" and namespace is None:
+            namespace = source_namespace
+        if namespace is not None and namespace not in namespace_definitions:
+            # 第三方库与系统资源由其 AAR/Android SDK 提供，不属于本仓库 XML。
+            continue
+        if namespace is None and owner != "R":
+            continue
+        resource_type, name = match.group(2, 3)
+        if namespace is None:
+            line = text.count("\n", 0, match.start()) + 1
+            violations.append(ResourceViolation(
+                "RULE_5_RESOURCE_NAMESPACE_UNKNOWN", source, line, f"{resource_type}.{name}",
+                "无法确认隐式 R 所属模块的 namespace，不能使用其他模块的资源作为兜底。",
+            ))
+            continue
+        available = namespace_definitions[namespace]
+        if name not in available[resource_type]:
+            line = text.count("\n", 0, match.start()) + 1
+            violations.append(ResourceViolation(
+                "RULE_5_MISSING_RESOURCE", source, line, f"{resource_type}.{name}",
+                f"源码引用 {owner}.{resource_type}.{name}，但默认 values/ 中没有对应 XML 定义。",
+            ))
     return violations
 
 

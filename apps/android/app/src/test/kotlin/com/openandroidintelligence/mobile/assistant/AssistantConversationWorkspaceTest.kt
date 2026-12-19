@@ -19,6 +19,7 @@ import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.state.WorkbenchController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -102,6 +103,29 @@ class AssistantConversationWorkspaceTest {
         } finally {
             workspace.close()
             job.cancel()
+        }
+    }
+
+    @Test fun 单个会话释放回调被取消仍关闭其余会话并传播取消() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val repository = Repository()
+        val released = mutableSetOf<String>()
+        val workspace = AssistantConversationWorkspace("profile-a", "account-a", "agent-a", scope,
+            create = { repository.controller(scope) },
+            onSessionReleased = { token ->
+                released += token
+                if (released.size == 1) throw CancellationException("cancelled")
+            })
+        try {
+            val sessions = listOf("first", "second").map(workspace::open)
+            val failure = runCatching { workspace.closeAndAwait() }.exceptionOrNull()
+            assertTrue(failure is CancellationException)
+            assertTrue(released == setOf("first", "second"))
+            assertTrue(sessions.none { it.state.value.isOnline })
+            assertFalse(workspace.hasActiveWork.value)
+        } finally {
+            workspace.close()
+            scope.cancel()
         }
     }
 

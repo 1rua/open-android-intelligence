@@ -50,26 +50,3 @@ data class CapabilityPresentation(
     val enabled: Boolean,
     @param:StringRes val supporting: Int,
 )
-
-/** 推送需要宿主接入采集通道，并且协商通过会话镜像能力。 */
-fun notificationPushPresentation(
-    pushChannelWired: Boolean,
-    mirrorAgreed: Boolean?,
-): CapabilityPresentation = when {
-    !pushChannelWired -> CapabilityPresentation(
-        enabled = false,
-        supporting = UiR.string.conn_push_channel_unavailable,
-    )
-    mirrorAgreed == null -> CapabilityPresentation(
-        enabled = false,
-        supporting = UiR.string.conn_push_mirror_undeclared,
-    )
-    !mirrorAgreed -> CapabilityPresentation(
-        enabled = false,
-        supporting = UiR.string.conn_push_mirror_unsupported,
-    )
-    else -> CapabilityPresentation(
-        enabled = true,
-        supporting = UiR.string.conn_push_ready,
-    )
-}

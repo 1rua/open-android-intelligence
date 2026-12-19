@@ -7,8 +7,8 @@ import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.encrypted.store.AndroidKeystoreOutboxKeyProvider
 import com.openandroidintelligence.encrypted.store.EncryptedAttachmentStagingStore
 import com.openandroidintelligence.gateway.schema.*
-import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
-import com.openandroidintelligence.mobile.plugins.digestName
+import com.openandroidintelligence.mobile.storage.EncryptedDocuments
+import com.openandroidintelligence.mobile.storage.digestName
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File

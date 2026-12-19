@@ -5,7 +5,6 @@ import com.openandroidintelligence.gateway.remote.auth.safeRoleErrorCode
 import com.openandroidintelligence.gateway.remote.identity.RemoteRole
 import com.openandroidintelligence.gateway.remote.protocol.RemoteBase64Url
 import com.openandroidintelligence.gateway.remote.protocol.RemoteControlFrame
-import com.openandroidintelligence.gateway.remote.runtime.RemoteHostControl
 import com.openandroidintelligence.gateway.remote.runtime.optionalText
 import com.openandroidintelligence.gateway.remote.runtime.obj
 import com.openandroidintelligence.gateway.remote.runtime.requiredText
@@ -57,7 +56,7 @@ internal suspend fun acceptHostCandidate(
 private fun rejectionCode(failure: Exception): String {
     val code = (failure as? RemoteRpcException)?.let { safeRoleErrorCode(it.code, "PEER_AUTHORIZATION_FAILED") }
         ?: "PEER_AUTHORIZATION_FAILED"
-    Log.w(RemoteHostControl.TAG, "PEER_AUTHORIZATION $code")
+    Log.w("OAI-Remote", "PEER_AUTHORIZATION $code")
     // 对端只接收可采取行动的固定分类，手机的凭据错误不离开本机。
     return when (code) {
         "PEER_IDENTITY_MISMATCH", "MEMBERSHIP_REQUIRED" -> code

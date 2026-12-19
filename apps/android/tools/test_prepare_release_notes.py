@@ -1,8 +1,9 @@
 import json
 import os
-from pathlib import Path
+import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import prepare_release_notes as notes
@@ -82,10 +83,10 @@ class PrepareReleaseNotesTest(unittest.TestCase):
         self.assertIn("2026-10-23 23:00:00 +0800", result)
         self.assertIn("### 变更说明\n\nInitial release notes", result)
 
-    @patch.object(notes.subprocess, "check_output", side_effect=Exception("Git error"))
-    def test_append_build_metadata_falls_back_on_error(self, _check_output):
-        result = notes.append_build_metadata("Plain notes")
-        self.assertEqual(result, "Plain notes")
+    def test_append_build_metadata_falls_back_on_error(self):
+        for failure in (OSError("Git error"), subprocess.CalledProcessError(1, ["git"]), UnicodeError("Git encoding")):
+            with self.subTest(failure=failure), patch.object(notes.subprocess, "check_output", side_effect=failure):
+                self.assertEqual(notes.append_build_metadata("Plain notes"), "Plain notes")
 
 
 if __name__ == "__main__":

@@ -43,7 +43,11 @@ class RemoteAgentQuestionRepositoryTest {
 
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
             calls += method to params
-            return when (params.text("endpoint") ?: params.text("method") ?: method) {
+            return respond(params.text("endpoint") ?: params.text("method") ?: method)
+        }
+
+        private suspend fun respond(endpoint: String): JsonValue =
+            when (endpoint) {
                 "session/page" -> obj("ok" to true, "value" to obj("cursor" to 0, "records" to emptyList<JsonValue>()))
                 "agent.acp.transfer.commit" -> obj("kind" to "inline", "response" to obj(
                     "events" to emptyList<JsonValue>(),
@@ -54,7 +58,6 @@ class RemoteAgentQuestionRepositoryTest {
                 "session/prompt" -> promptReceipt?.await() ?: obj("ok" to true)
                 else -> obj("ok" to true)
             }
-        }
 
         suspend fun frame(value: JsonValue, prefix: String = "harness.remote", endpoint: String? = "session/follow") {
             val stream = streamId(prefix, endpoint)

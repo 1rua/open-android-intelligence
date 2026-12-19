@@ -2,10 +2,13 @@ package com.openandroidintelligence.mobile.updates
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.openandroidintelligence.mobile.BuildConfig
 import java.security.MessageDigest
+import java.io.IOException
+import java.util.logging.Logger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -68,14 +71,18 @@ class AppUpdateViewModel(
         _uiState.value = _uiState.value.copy(isChecking = true, result = null)
         checking = scope.launch {
             val saved = withContext(ioDispatcher) {
-                runCatching { preferences.writeChannel(channel) }.getOrDefault(false)
+                saveChannel(channel)
             }
             val result = try {
                 withContext(ioDispatcher) { checkUpdate(channel) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
-                AppUpdateResult.Unavailable(AppUpdateFailure.SERVICE)
+            } catch (failure: IOException) {
+                updateUnavailable(AppUpdateFailure.NETWORK, failure)
+            } catch (failure: IllegalStateException) {
+                updateUnavailable(AppUpdateFailure.SERVICE, failure)
+            } catch (failure: SecurityException) {
+                updateUnavailable(AppUpdateFailure.SERVICE, failure)
             }
             _uiState.value = AppUpdateUiState(
                 channel = channel,
@@ -83,6 +90,21 @@ class AppUpdateViewModel(
                 preferenceSaveFailed = !saved,
             )
         }
+    }
+
+    private fun saveChannel(channel: AppUpdateChannel): Boolean = try {
+        preferences.writeChannel(channel)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: IllegalStateException) {
+        channelWriteFailed(failure)
+    } catch (failure: SecurityException) {
+        channelWriteFailed(failure)
+    }
+
+    private fun channelWriteFailed(failure: Exception): Boolean {
+        Logger.getLogger("AppUpdate").warning("CHANNEL_WRITE_FAILED:" + failure.javaClass.simpleName)
+        return false
     }
 }
 
@@ -102,6 +124,7 @@ fun installedAppBuild(context: Context): InstalledAppBuild {
         applicationId = context.packageName,
         distribution = BuildConfig.FLAVOR,
         signingCertificateSha256 = fingerprint,
+        supportedAbis = Build.SUPPORTED_ABIS.toSet(),
     )
 }
 

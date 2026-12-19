@@ -1,3 +1,0 @@
-> Task :app:testPlayDebugUnitTest
-BUILD SUCCESSFUL in 1m 38s
-442 actionable tasks: 183 executed, 259 from cache

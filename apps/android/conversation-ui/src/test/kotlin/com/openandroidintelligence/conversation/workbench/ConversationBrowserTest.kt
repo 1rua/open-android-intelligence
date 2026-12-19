@@ -202,6 +202,15 @@ class ConversationBrowserTest {
             }
         }
 
+        dragProjectThread()
+
+        compose.runOnIdle {
+            // 文件夹内排为 b、a、d，文件夹外的会话仍占第 2 个位置。
+            assertEquals(listOf("b", "outside", "a", "d"), savedOrder)
+        }
+    }
+
+    private fun dragProjectThread() {
         compose.onNodeWithText("全部会话").performClick()
         compose.onNode(hasText("Project") and hasAnyAncestor(isPopup())).performClick()
         compose.onNodeWithTag("conversation:a").assertIsDisplayed()
@@ -215,11 +224,6 @@ class ConversationBrowserTest {
             advanceEventTime(600)
             moveTo(center + Offset(0f, verticalDelta))
             up()
-        }
-
-        compose.runOnIdle {
-            // The folder order becomes [b, a, d], while the outside conversation stays in slot 1.
-            assertEquals(listOf("b", "outside", "a", "d"), savedOrder)
         }
     }
 
@@ -271,6 +275,45 @@ class ConversationBrowserTest {
         val organization = mutableStateOf(ConversationOrganization())
         val calls = mutableListOf<String>()
 
+        mountFolderActions(organization, calls)
+
+        compose.onNodeWithContentDescription("管理文件夹").performClick()
+        compose.onNodeWithText("新建文件夹").performClick()
+        compose.onAllNodes(isDialog()).assertCountEquals(1)
+        compose.onNodeWithText("管理文件夹").assertDoesNotExist()
+        compose.onNodeWithText("取消").performClick()
+        compose.onNodeWithText("管理文件夹").assertIsDisplayed()
+        compose.onNodeWithText("新建文件夹").performClick()
+        compose.onAllNodes(isDialog()).assertCountEquals(1)
+        compose.onNode(hasSetTextAction() and hasAnyAncestor(isDialog())).performTextInput("Work")
+        compose.onNodeWithText("确定").performClick()
+        compose.onNodeWithText("完成").performClick()
+
+        compose.onNodeWithContentDescription("管理文件夹").performClick()
+        compose.onNodeWithContentDescription("重命名文件夹 Work").performClick()
+        compose.onAllNodes(isDialog()).assertCountEquals(1)
+        compose.onNode(hasSetTextAction() and hasAnyAncestor(isDialog())).performTextReplacement("Projects")
+        compose.onNodeWithText("确定").performClick()
+        compose.onNodeWithText("完成").performClick()
+
+        compose.onNodeWithContentDescription("管理会话 Inbox").performClick()
+        compose.onNodeWithText("移动到文件夹").performClick()
+        compose.onNodeWithText("Projects").performClick()
+
+        compose.onNodeWithContentDescription("管理文件夹").performClick()
+        compose.onNodeWithContentDescription("删除文件夹 Projects").performClick()
+        compose.onAllNodes(isDialog()).assertCountEquals(1)
+        compose.onNodeWithText("删除").performClick()
+
+        compose.runOnIdle {
+            assertEquals(
+                listOf("create:Work", "rename:new:Projects", "assign:inbox:new", "delete:new"),
+                calls,
+            )
+        }
+    }
+
+    private fun mountFolderActions(organization: androidx.compose.runtime.MutableState<ConversationOrganization>, calls: MutableList<String>) {
         compose.setContent {
             MaterialTheme {
                 Box(Modifier.size(360.dp, 800.dp)) {
@@ -312,41 +355,6 @@ class ConversationBrowserTest {
                     )
                 }
             }
-        }
-
-        compose.onNodeWithContentDescription("管理文件夹").performClick()
-        compose.onNodeWithText("新建文件夹").performClick()
-        compose.onAllNodes(isDialog()).assertCountEquals(1)
-        compose.onNodeWithText("管理文件夹").assertDoesNotExist()
-        compose.onNodeWithText("取消").performClick()
-        compose.onNodeWithText("管理文件夹").assertIsDisplayed()
-        compose.onNodeWithText("新建文件夹").performClick()
-        compose.onAllNodes(isDialog()).assertCountEquals(1)
-        compose.onNode(hasSetTextAction() and hasAnyAncestor(isDialog())).performTextInput("Work")
-        compose.onNodeWithText("确定").performClick()
-        compose.onNodeWithText("完成").performClick()
-
-        compose.onNodeWithContentDescription("管理文件夹").performClick()
-        compose.onNodeWithContentDescription("重命名文件夹 Work").performClick()
-        compose.onAllNodes(isDialog()).assertCountEquals(1)
-        compose.onNode(hasSetTextAction() and hasAnyAncestor(isDialog())).performTextReplacement("Projects")
-        compose.onNodeWithText("确定").performClick()
-        compose.onNodeWithText("完成").performClick()
-
-        compose.onNodeWithContentDescription("管理会话 Inbox").performClick()
-        compose.onNodeWithText("移动到文件夹").performClick()
-        compose.onNodeWithText("Projects").performClick()
-
-        compose.onNodeWithContentDescription("管理文件夹").performClick()
-        compose.onNodeWithContentDescription("删除文件夹 Projects").performClick()
-        compose.onAllNodes(isDialog()).assertCountEquals(1)
-        compose.onNodeWithText("删除").performClick()
-
-        compose.runOnIdle {
-            assertEquals(
-                listOf("create:Work", "rename:new:Projects", "assign:inbox:new", "delete:new"),
-                calls,
-            )
         }
     }
 

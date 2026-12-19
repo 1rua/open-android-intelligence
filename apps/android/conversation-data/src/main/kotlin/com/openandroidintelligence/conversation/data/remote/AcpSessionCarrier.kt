@@ -14,7 +14,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
@@ -123,14 +122,9 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         return RemoteSessionPage(result.requiredArray("items").map(::sessionRow))
     }
 
-    /** 推送选择和投递核对共用固定 Host 支持的最大会话目录。 */
-    suspend fun pushSessions(workspace: RemoteWorkspace): List<RemoteSessionRow> = pushSessionRows(workspace).map(::sessionRow)
-
-    suspend fun containsSession(workspace: RemoteWorkspace, sessionId: String): Boolean =
-        pushSessionRows(workspace).any { it.text("conversationId") == sessionId }
-
-    private suspend fun pushSessionRows(workspace: RemoteWorkspace): List<JsonValue> =
-        workspaceSessionList(workspace, ACP_SESSION_LIST_MAX).rowsFor(workspace)
+    /** 历史预取按固定 Host 支持的最大目录范围读取会话。 */
+    internal suspend fun prefetchSessions(workspace: RemoteWorkspace): List<RemoteSessionRow> =
+        workspaceSessionList(workspace, ACP_SESSION_LIST_MAX).rowsFor(workspace).map(::sessionRow)
 
     internal suspend fun prefetchDirectoryPage(workspace: RemoteWorkspace, cursor: String?, limit: Int): RemoteSessionPage {
         val offset = if (cursor == null) 0 else cursor.toIntOrNull()?.takeIf { it in 0..ACP_SESSION_OFFSET_MAX }
@@ -278,19 +272,14 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
                     }
                 }
                 try {
-                    val baseline = rpc.invoke("attention.follow", obj("enabled" to true), timeoutMs = 5_000)
-                    var revision = baseline.number("revision") ?: return@withLock
-                    onReady()
-                    for (event in events) {
-                        val next = event.number("revision") ?: continue
-                        if (next < revision) continue
-                        revision = next
-                        cursorQuestionRemoval(event)?.let { send(it) }
+                    remoteOperation {
+                        val baseline = rpc.invoke("attention.follow", obj("enabled" to true), timeoutMs = 5_000)
+                        val initial = baseline.number("revision") ?: return@withLock
+                        onReady()
+                        collectRemovals(events, initial) { send(it) }
+                    }.onFailure {
+                        GatewayLog.protocolEvidence("question.attention", mapOf("code" to "QUESTION_ATTENTION_UNAVAILABLE"))
                     }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    GatewayLog.protocolEvidence("question.attention", mapOf("code" to "QUESTION_ATTENTION_UNAVAILABLE"))
                 } finally {
                     onReady()
                     listener.cancel()
@@ -299,6 +288,18 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
                     }
                 }
             }
+        }
+    }
+
+    private suspend fun collectRemovals(
+        events: Channel<JsonValue>, initial: Long, publish: suspend (RemoteQuestionUpdate.Ended) -> Unit,
+    ) {
+        var revision = initial
+        for (event in events) {
+            val next = event.number("revision") ?: continue
+            if (next < revision) continue
+            revision = next
+            cursorQuestionRemoval(event)?.let { publish(it) }
         }
     }
 
@@ -357,28 +358,28 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
             val frame = event.data.at("frame") ?: return@mapNotNull null
             if (frame.text("method") != "session/update") return@mapNotNull null
             val params = frame.at("params") ?: return@mapNotNull null
-            val sessionId = params.text("sessionId")?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-            val streamId = event.data.text("streamId")?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-            // 显式订阅 ID 不携带会话标识，公告以帧内的会话为准。
-            if (streamId.startsWith("session:") && streamId != "session:$sessionId") return@mapNotNull null
-            val update = params.at("update") ?: return@mapNotNull null
-            if (update.text("sessionUpdate") != "available_commands_update") return@mapNotNull null
-            try {
-                RemoteCommandAnnouncement(sessionId, RemoteCommandCatalog.decode(update))
-            } catch (cause: RemoteSessionException) {
-                GatewayLog.protocolEvidence("command.catalog", mapOf("code" to cause.code))
-                null
-            }
+            decodeAnnouncement(params, event.data)
         }
     }
 
-    /** 独立的推送连接用请求编号关联终态。普通聊天沿用原有请求格式。 */
-    internal suspend fun pushPrompt(
-        sessionId: String, requestId: String, content: List<JsonValue>, beforeDispatch: suspend () -> Unit,
-    ): JsonValue = call("session/prompt", obj(
-        "backend" to backend, "sessionId" to sessionId, "prompt" to content,
-        "_meta" to obj("openandroidintelligence/clientRequestId" to requestId),
-    ), beforeDispatch = beforeDispatch)
+    private fun decodeAnnouncement(params: JsonValue, data: JsonValue): RemoteCommandAnnouncement? {
+        val sessionId = params.text("sessionId")?.takeIf { it.isNotEmpty() } ?: return null
+        val streamId = data.text("streamId")?.takeIf { it.isNotEmpty() } ?: return null
+        // 显式订阅 ID 不携带会话标识，公告以帧内的会话为准。
+        if (streamId.startsWith("session:") && streamId != "session:$sessionId") return null
+        return decodeCommands(params, sessionId)
+    }
+
+    private fun decodeCommands(params: JsonValue, sessionId: String): RemoteCommandAnnouncement? {
+        val update = params.at("update") ?: return null
+        if (update.text("sessionUpdate") != "available_commands_update") return null
+        return try {
+            RemoteCommandAnnouncement(sessionId, RemoteCommandCatalog.decode(update))
+        } catch (cause: RemoteSessionException) {
+            GatewayLog.protocolEvidence("command.catalog", mapOf("code" to cause.code))
+            null
+        }
+    }
 
     override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue =
         sendPrompt(sessionId, content)

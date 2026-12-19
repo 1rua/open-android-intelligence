@@ -5,14 +5,13 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityCorruptedException
+import com.openandroidintelligence.gateway.remote.auth.readProtectedCredential
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityLockedException
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityPersistence
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityProtector
-import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityStore
 import com.openandroidintelligence.gateway.remote.auth.safeRoleErrorCode
 import com.openandroidintelligence.gateway.remote.identity.RemoteIdentityScope
 import com.openandroidintelligence.gateway.remote.identity.RemoteRole
-import com.openandroidintelligence.gateway.remote.identity.RemoteRoleCredential
 import com.openandroidintelligence.gateway.remote.protocol.RemoteBase64Url
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
@@ -20,7 +19,8 @@ import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.File
-import java.io.FileNotFoundException
+import com.openandroidintelligence.gateway.remote.rpc.remoteOperation
+import com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.security.KeyStore
@@ -70,7 +70,7 @@ data class RemoteActiveAccount(val origin: String, val accountId: String, val ep
 internal const val REMOTE_HOST_STANDBY_RECORD = "remote-host-standby-v1"
 
 /**
- * 两个角色与活动账号/撤销代际位于同一个加密 AtomicFile 信封，所有读改写受文件锁保护。
+ * 设备凭据与活动账号/撤销代际位于同一个加密 AtomicFile 信封，所有读改写受文件锁保护。
  * 退出先提交 inactive 与更高代际；角色清理失败或进程重启都不能重新恢复旧活动账号。
  */
 class RemoteCredentialVault internal constructor(
@@ -130,9 +130,6 @@ class RemoteCredentialVault internal constructor(
         save(state.copy(records = state.records + (key to RemoteBase64Url.encode(value))))
     }
 
-    /** 只向投递层公开绑定核验结果。设备票据和密钥留在账号层。 */
-    fun matchesPushClientTrust(account: RemoteActiveAccount, client: String, clientKey: String, host: String, hostKey: String): Boolean =
-        RemotePushClientCredentialStore(this).matches(account, client, clientKey, host, hostKey)
     fun beginLoginAttempt(): String { loginFence.block(); return loginFence.allowNewAttempt() }
     fun cancelLoginAttempt(id: String) = loginFence.cancelAttempt(id)
     fun requireLoginAttempt(id: String) = loginFence.requirePending(id)
@@ -143,19 +140,16 @@ class RemoteCredentialVault internal constructor(
             !processFailClosed(it) && (it.loginAttemptId == null || loginFence.authorized(it.loginAttemptId))
         }
     }
-    internal data class RoleFailures(val clientRegistration: String? = null, val hostRegistration: String? = null,
-        val hostStop: RemoteHostFailure? = null, val clientStop: String? = null)
+    internal data class RoleFailures(val clientRegistration: String? = null, val clientStop: String? = null)
 
     internal fun roleFailures(account: RemoteActiveAccount): RoleFailures = locked {
         val state = load()
         check(state.active == account) { "REMOTE_AUTHORIZATION_SUPERSEDED" }
-        val terminal = try { loadRoleTerminal(account) } catch (_: Exception) {
-            val failedClosed = RemoteHostFailure(RemoteHostFailureStage.CONTROL, ROLE_TERMINAL_UNAVAILABLE)
-            return@locked state.failures.copy(clientStop = state.failures.clientStop ?: ROLE_TERMINAL_UNAVAILABLE,
-                hostStop = state.failures.hostStop ?: failedClosed)
+        val terminal = remoteOperation { loadRoleTerminal(account) }.getOrElse {
+            recordRemoteFailure(ROLE_TERMINAL_UNAVAILABLE, it)
+            return@locked state.failures.copy(clientStop = state.failures.clientStop ?: ROLE_TERMINAL_UNAVAILABLE)
         }
-        state.failures.copy(clientStop = terminal?.client ?: state.failures.clientStop,
-            hostStop = terminal?.host ?: state.failures.hostStop)
+        state.failures.copy(clientStop = terminal?.client ?: state.failures.clientStop)
     }
     internal fun stopClientUntilLogin(account: RemoteActiveAccount, code: String) = locked {
         val state = load()
@@ -163,53 +157,6 @@ class RemoteCredentialVault internal constructor(
         val safe = safeRoleErrorCode(code, "CONNECTION_FAILED")
         val updated = state.copy(failures = state.failures.copy(clientStop = safe))
         persistRoleTerminal(updated, account, { it.copy(client = safe) })
-    }
-    internal fun stopHostUntilLogin(account: RemoteActiveAccount, failure: RemoteHostFailure) = locked {
-        val state = load()
-        if (state.active != account) return@locked
-        val safe = failure.copy(code = safeRoleErrorCode(failure.code, "CONTROL_CONNECTION_FAILED"))
-        val updated = state.copy(failures = state.failures.copy(hostStop = safe))
-        persistRoleTerminal(updated, account, { it.copy(host = safe) })
-    }
-    internal sealed interface HostRegistrationCommitResult {
-        data object Committed : HostRegistrationCommitResult
-        data object NotEligible : HostRegistrationCommitResult
-        data object CredentialsLocked : HostRegistrationCommitResult
-        data object ExistingHostConflict : HostRegistrationCommitResult
-        data object IdentityConflict : HostRegistrationCommitResult
-    }
-    /**
-     * 首次 Host 注册补偿只在仍有效的同一授权 epoch 内执行，并把 Host 凭据与清除暂态注册标记合并成一次提交。
-     * 提交结果区分暂锁、冲突与失去资格，供运行时决定是否保留同一次注册响应。
-     */
-    internal fun completeHostRegistration(account: RemoteActiveAccount, credential: RemoteRoleCredential): HostRegistrationCommitResult = locked {
-        if (!authorizationCurrent(account)) return@locked HostRegistrationCommitResult.NotEligible
-        val state = try { load() }
-        catch (_: RemoteIdentityLockedException) { return@locked HostRegistrationCommitResult.CredentialsLocked }
-        if (state.active != account || state.failures.clientRegistration != null ||
-            state.failures.clientStop != null || state.failures.hostStop != null ||
-            state.failures.hostRegistration !in RETRYABLE_HOST_REGISTRATION_ERRORS) return@locked HostRegistrationCommitResult.NotEligible
-        val terminal = try { loadRoleTerminal(account) } catch (_: Exception) { return@locked HostRegistrationCommitResult.NotEligible }
-        if (terminal?.client != null || terminal?.host != null) return@locked HostRegistrationCommitResult.NotEligible
-
-        val clientScope = RemoteIdentityScope(account.origin, account.accountId, RemoteRole.CLIENT)
-        val hostScope = RemoteIdentityScope(account.origin, account.accountId, RemoteRole.HOST)
-        if (state.records.containsKey(hostScope.storageKey)) return@locked HostRegistrationCommitResult.ExistingHostConflict
-        val clientCredential = try { RemoteIdentityStore(ReadOnlyRecords(state.records), protector).load(clientScope) }
-        catch (_: RemoteIdentityLockedException) { return@locked HostRegistrationCommitResult.CredentialsLocked }
-        catch (_: Exception) { return@locked HostRegistrationCommitResult.NotEligible } ?: return@locked HostRegistrationCommitResult.NotEligible
-        if (clientCredential.identity.deviceId == credential.identity.deviceId ||
-            MessageDigest.isEqual(clientCredential.identity.publicKey, credential.identity.publicKey)) {
-            return@locked HostRegistrationCommitResult.IdentityConflict
-        }
-
-        val failures = state.failures.copy(hostRegistration = null)
-        val snapshot = HostRegistrationCommit(state, failures, hostScope.storageKey, ::save)
-        val registrationStore = RemoteIdentityStore(snapshot, protector)
-        val ticket = registrationStore.beginRegistration(account.origin, account.accountId)
-        try { registrationStore.commitRegistration(ticket, hostScope, credential) }
-        catch (_: RemoteIdentityLockedException) { return@locked HostRegistrationCommitResult.CredentialsLocked }
-        if (snapshot.committed()) HostRegistrationCommitResult.Committed else HostRegistrationCommitResult.NotEligible
     }
     /** 仅用于角色终态围栏本身也不可用时；账号级失败关闭，下一次显式登录建立新 epoch。 */
     internal fun failClosed(account: RemoteActiveAccount) = locked {
@@ -219,29 +166,28 @@ class RemoteCredentialVault internal constructor(
     private fun revokeActiveLocked(): Long {
         saveRevocation(true)
         val state = load(); val next = Math.addExact(state.epoch, 1)
-        val records = state.active?.let { state.records - RemotePushClientCredentialStore.credentialKey(it) } ?: state.records
-        save(state.copy(epoch = next, active = null, records = records - REMOTE_HOST_STANDBY_RECORD, failures = RoleFailures()))
+        save(state.copy(epoch = next, active = null, records = state.records.withoutActiveAccess(), failures = RoleFailures()))
         saveRevocation(false)
         return next
     }
     fun activate(origin: String, accountId: String, expectedEpoch: Long, loginAttemptId: String? = null,
-        clientRegistrationError: String? = null, hostRegistrationError: String? = null): RemoteActiveAccount = locked {
+        clientRegistrationError: String? = null): RemoteActiveAccount = locked {
         check(!revocationPending()) { "REMOTE_LOGOUT_INCOMPLETE" }
         val state = load()
         check(state.epoch == expectedEpoch) { "REMOTE_AUTHORIZATION_SUPERSEDED" }
         loginAttemptId?.let(loginFence::requirePending)
         val account = RemoteActiveAccount(origin, accountId, expectedEpoch, loginAttemptId)
-        // 角色登记失败时同步清除该角色的旧票据，避免上次取消登录的凭据随另一角色激活。
-        val records = state.records - listOfNotNull(
-            clientRegistrationError?.let { RemoteIdentityScope(origin, accountId, RemoteRole.CLIENT).storageKey },
-            hostRegistrationError?.let { RemoteIdentityScope(origin, accountId, RemoteRole.HOST).storageKey },
-        )
-        save(state.copy(active = account, records = records, failures = RoleFailures(clientRegistrationError, hostRegistrationError)))
-        try { loginAttemptId?.let(loginFence::complete) }
-        catch (failure: Exception) {
-            // 本临界区内没有其他账号提交；失败时只清除此尝试，撤销终态仍独立阻止重启恢复。
-            runCatching { save(state.copy(active = null)) }
-            throw failure
+        val records = if (clientRegistrationError == null) state.records else
+            state.records - RemoteIdentityScope(origin, accountId, RemoteRole.CLIENT).storageKey
+        save(state.copy(active = account, records = records, failures = RoleFailures(clientRegistrationError)))
+        var activated = false
+        try {
+            loginAttemptId?.let(loginFence::complete)
+            activated = true
+        } finally {
+            if (!activated) remoteOperation { save(state.copy(active = null)) }.onFailure {
+                recordRemoteFailure("LOGIN_ROLLBACK_FAILED", it)
+            }
         }
         account
     }
@@ -251,80 +197,56 @@ class RemoteCredentialVault internal constructor(
     private fun authorizationCurrent(account: RemoteActiveAccount): Boolean =
         !revocationPending() && !processFailClosed(account) &&
             (account.loginAttemptId == null || loginFence.authorized(account.loginAttemptId))
-    private fun revocationPending(): Boolean = try {
-        revocation.openRead().use { it.read() != 0 }
-    } catch (_: FileNotFoundException) { revocation.baseFile.exists() }
+    private fun revocationPending(): Boolean = revocation.readCredential({ revocation.baseFile.exists() }) {
+        it.firstOrNull()?.toInt() != 0
+    }
     private fun saveRevocation(pending: Boolean) {
-        val stream = revocation.startWrite()
-        try {
+        revocation.writeCredential { stream ->
             stream.write(if (pending) 1 else 0); revocation.finishWrite(stream)
             // AtomicFile.finishWrite 在部分平台只记录替换错误；重新读取确认，不能据此误报退出成功。
             check(revocation.baseFile.isFile && revocation.openRead().use { it.readBytes().contentEquals(byteArrayOf(if (pending) 1 else 0)) }) { "REMOTE_LOGOUT_INCOMPLETE" }
         }
-        catch (failure: Exception) { revocation.failWrite(stream); throw failure }
     }
     private data class RoleTerminal(val epoch: Long, val account: String,
-        val client: String? = null, val host: RemoteHostFailure? = null)
+        val client: String? = null)
     private fun loadRoleTerminal(account: RemoteActiveAccount): RoleTerminal? {
-        val bytes = try { roleTerminal.openRead().use { it.readBytes() } }
-        catch (_: FileNotFoundException) {
+        val bytes = roleTerminal.readCredential({
             check(!roleTerminal.baseFile.exists()) { ROLE_TERMINAL_UNAVAILABLE }
             return null
-        }
+        }) { it }
         val value = RemoteWireJson.decode(bytes).objectValue()
         check(value.longValue("v") == 1L) { ROLE_TERMINAL_UNAVAILABLE }
         val epoch = value.longValue("epoch")
         val accountFingerprint = value.requiredText("account")
         check(epoch >= 0 && accountFingerprint.matches(Regex("[0-9a-f]{64}"))) { ROLE_TERMINAL_UNAVAILABLE }
-        fun code(name: String): String? = value.optionalText(name)?.also {
-            check(it != INVALID_ROLE_ERROR && safeRoleErrorCode(it, INVALID_ROLE_ERROR) == it) { ROLE_TERMINAL_UNAVAILABLE }
-        }
-        val host = value.value("host").let { row ->
-            if (row == JsonValue.JNull) null else row.objectValue().let {
-                val code = it.requiredText("code")
-                check(code != INVALID_ROLE_ERROR && safeRoleErrorCode(code, INVALID_ROLE_ERROR) == code) { ROLE_TERMINAL_UNAVAILABLE }
-                RemoteHostFailure(RemoteHostFailureStage.valueOf(it.requiredText("stage")), code)
-            }
-        }
-        val terminal = RoleTerminal(epoch, accountFingerprint, code("client"), host)
+        val terminal = RoleTerminal(epoch, accountFingerprint, value.optionalText("client")?.let(::checkTerminalCode))
         check(epoch <= account.epoch) { ROLE_TERMINAL_UNAVAILABLE }
         return terminal.takeIf { it.epoch == account.epoch && it.account == accountKey(account) }
     }
+
+    private fun checkTerminalCode(code: String): String {
+        check(code != INVALID_ROLE_ERROR && safeRoleErrorCode(code, INVALID_ROLE_ERROR) == code) { ROLE_TERMINAL_UNAVAILABLE }
+        return code
+    }
+
     private fun updateRoleTerminal(account: RemoteActiveAccount, update: (RoleTerminal) -> RoleTerminal) {
-        val current = try { loadRoleTerminal(account) } catch (_: Exception) {
-            // 围栏损坏或超前时不能猜测旧状态，直接把本 epoch 两个角色一起失败关闭后原子重写。
-            RoleTerminal(account.epoch, accountKey(account), ROLE_TERMINAL_UNAVAILABLE,
-                RemoteHostFailure(RemoteHostFailureStage.CONTROL, ROLE_TERMINAL_UNAVAILABLE))
+        val current = remoteOperation { loadRoleTerminal(account) }.getOrElse {
+            recordRemoteFailure(ROLE_TERMINAL_UNAVAILABLE, it)
+            // 损坏记录无法证明当前授权仍然有效。
+            RoleTerminal(account.epoch, accountKey(account), ROLE_TERMINAL_UNAVAILABLE)
         } ?: RoleTerminal(account.epoch, accountKey(account))
         saveRoleTerminal(update(current))
     }
     private fun persistRoleTerminal(updated: State, account: RemoteActiveAccount, update: (RoleTerminal) -> RoleTerminal) {
-        val terminalPersisted = try { updateRoleTerminal(account, update); true }
-        catch (_: RemoteRpcException) { false }
-        if (terminalPersisted) {
-            // 围栏已能独立保证恢复；加密信封只作为兼容缓存，不因缓存写失败影响另一角色。
-            runCatching { save(updated) }
-        } else {
-            try { save(updated) }
-            catch (_: RemoteRpcException) { failClosedLocked(account) }
-        }
+        val terminalPersisted = remoteOperation { updateRoleTerminal(account, update) }
+            .onFailure { recordRemoteFailure(ROLE_TERMINAL_UNAVAILABLE, it) }.isSuccess
+        val stored = remoteOperation { save(updated) }.onFailure { recordRemoteFailure(ROLE_TERMINAL_UNAVAILABLE, it) }
+        if (!terminalPersisted && stored.isFailure) failClosedLocked(account)
     }
     private fun saveRoleTerminal(state: RoleTerminal) {
         val bytes = Json.canonical(obj("v" to 1, "epoch" to state.epoch, "account" to state.account,
-            "client" to state.client, "host" to state.host?.let { obj("stage" to it.stage.name, "code" to it.code) })).encodeToByteArray()
-        var stream: FileOutputStream? = null
-        try {
-            stream = roleTerminal.startWrite()
-            stream.write(bytes)
-            commitRoleTerminal(roleTerminal, stream)
-            check(roleTerminal.baseFile.isFile)
-            val committed = roleTerminal.openRead().use { it.readBytes() }
-            try { check(committed.contentEquals(bytes)) }
-            finally { committed.fill(0) }
-        } catch (_: Exception) {
-            stream?.let { runCatching { roleTerminal.failWrite(it) } }
-            throw RemoteRpcException(ROLE_TERMINAL_UNAVAILABLE)
-        } finally { bytes.fill(0) }
+            "client" to state.client)).encodeToByteArray()
+        roleTerminal.commitCredential(bytes, ROLE_TERMINAL_UNAVAILABLE, commitRoleTerminal)
     }
     private fun failClosedLocked(account: RemoteActiveAccount): Nothing {
         markFailClosed(account)
@@ -335,82 +257,55 @@ class RemoteCredentialVault internal constructor(
         // 旧连接的清理回调可能晚于新账号登录。持锁读取到其他代次时，只封住旧账号。
         val current = runCatching { load() }.getOrNull()
         if (current != null && current.active != account) return
-        var markerStaged = false
-        var inactiveSaved = false
-        try { saveRevocation(true); markerStaged = true } catch (_: Exception) { Unit }
-        try {
+        val markerStaged = remoteOperation { saveRevocation(true) }.onFailure {
+            recordRemoteFailure("REMOTE_REVOCATION_MARKER_FAILED", it)
+        }.isSuccess
+        val inactiveSaved = remoteOperation {
             val state = current ?: return
-            val records = state.records - RemotePushClientCredentialStore.credentialKey(account)
+            val records = state.records.withoutActiveAccess()
             save(state.copy(epoch = Math.addExact(state.epoch, 1), active = null, records = records, failures = RoleFailures()))
-            inactiveSaved = true
-        } catch (_: Exception) { Unit }
-        if (markerStaged && inactiveSaved) runCatching { saveRevocation(false) }
+        }.onFailure { recordRemoteFailure("REMOTE_REVOCATION_SAVE_FAILED", it) }.isSuccess
+        if (markerStaged && inactiveSaved) remoteOperation { saveRevocation(false) }
+            .onFailure { recordRemoteFailure("REMOTE_REVOCATION_RELEASE_FAILED", it) }
     }
     private fun accountKey(account: RemoteActiveAccount): String = MessageDigest.getInstance("SHA-256")
         .digest("${account.origin}\u0000${account.accountId}\u0000${account.epoch}".encodeToByteArray())
         .joinToString("") { "%02x".format(it.toInt() and 0xff) }
     private fun processKey(account: RemoteActiveAccount) = "${lockFile.canonicalPath}\u0000${accountKey(account)}"
     private fun processFailClosed(account: RemoteActiveAccount) = processKey(account) in processFailedClosed
-    /** 只短暂借用已受控的凭据快照解码；Store 的写入能力由单独适配器受限暴露。 */
-    private class ReadOnlyRecords(private val records: Map<String, String>) : RemoteIdentityPersistence {
-        override fun read(scopeKey: String): ByteArray? = records[scopeKey]?.let(RemoteBase64Url::decode)
-        override fun writeAtomic(scopeKey: String, value: ByteArray): Unit = error("REMOTE_CLIENT_READ_INVALID")
-        override fun clear(scopeKey: String): Unit = error("REMOTE_CLIENT_READ_INVALID")
-    }
-    /** 单次 Host 写入适配器复用 Store 的 peer pin 合并与编码，并原子合并清除暂态注册标记。 */
-    private class HostRegistrationCommit(private val state: State, private val failures: RoleFailures,
-        private val hostScopeKey: String, private val commit: (State) -> Unit) : RemoteIdentityPersistence {
-        private var written = false
-        override fun read(scopeKey: String): ByteArray? = state.records[scopeKey]?.let(RemoteBase64Url::decode)
-        override fun writeAtomic(scopeKey: String, value: ByteArray) {
-            check(scopeKey == hostScopeKey && !written) { "REMOTE_HOST_REGISTRATION_WRITE_INVALID" }
-            written = true
-            commit(state.copy(records = state.records + (scopeKey to RemoteBase64Url.encode(value)), failures = failures))
-        }
-        override fun clear(scopeKey: String): Unit = error("REMOTE_HOST_REGISTRATION_CLEAR_INVALID")
-        fun committed() = written
-    }
+    private fun Map<String, String>.withoutActiveAccess() =
+        filterKeys { it != REMOTE_HOST_STANDBY_RECORD && !it.startsWith(ACCOUNT_RECORD_PREFIX) && !it.startsWith("push-client:") }
+
     private data class State(val epoch: Long = 0, val active: RemoteActiveAccount? = null, val records: Map<String, String> = emptyMap(),
         val failures: RoleFailures = RoleFailures())
     private fun load(): State {
-        val ciphertext = try { atomic.openRead().use { it.readBytes() } } catch (_: FileNotFoundException) { return State() }
+        val ciphertext = atomic.readCredential({ return State() }) { it }
         if (!protector.hasKey(master)) throw RemoteIdentityLockedException()
-        val plain = try { protector.open(master, ciphertext, aad) } catch (_: Exception) { throw RemoteIdentityCorruptedException() }
-        return try {
-            val value = RemoteWireJson.decode(plain).objectValue()
-            check(value.longValue("v") == 1L)
-            val epoch = value.longValue("epoch"); check(epoch >= 0)
-            val active = value.value("active").let { row -> if (row == JsonValue.JNull) null else row.objectValue().let {
-                RemoteActiveAccount(it.requiredText("origin"), it.requiredText("accountId"), epoch, it.optionalText("loginAttemptId"))
-            } }
-            val records = value.value("records").objectValue().fields.associate { (key, v) -> key to (v as JsonValue.JString).value }
-            State(epoch, active, records, RoleFailures(value.optionalText("clientRegistrationError"),
-                value.optionalText("hostRegistrationError"), value.optionalText("hostStop")?.let { code ->
-                    RemoteHostFailure(RemoteHostFailureStage.valueOf(value.requiredText("hostStopStage")), code)
-                }, value.optionalText("clientStop")))
-        } catch (_: Exception) { throw RemoteIdentityCorruptedException() } finally { plain.fill(0) }
+        val plain = readProtectedCredential { protector.open(master, ciphertext, aad) }
+        return try { readProtectedCredential { decodeState(plain) } } finally { plain.fill(0) }
+    }
+
+    private fun decodeState(plain: ByteArray): State {
+        val value = RemoteWireJson.decode(plain).objectValue()
+        check(value.longValue("v") == 1L)
+        val epoch = value.longValue("epoch"); check(epoch >= 0)
+        val active = value.value("active").let { row -> if (row == JsonValue.JNull) null else row.objectValue().let {
+            RemoteActiveAccount(it.requiredText("origin"), it.requiredText("accountId"), epoch, it.optionalText("loginAttemptId"))
+        } }
+        val records = value.value("records").objectValue().fields.associate { (key, v) -> key to ((v as? JsonValue.JString) ?: error("INVALID_MESSAGE")).value }
+        return State(epoch, active, records, RoleFailures(value.optionalText("clientRegistrationError"), value.optionalText("clientStop")))
     }
     private fun save(state: State) {
         val plain = Json.canonical(obj("v" to 1, "epoch" to state.epoch,
-            "clientRegistrationError" to state.failures.clientRegistration, "hostRegistrationError" to state.failures.hostRegistration,
-            "hostStop" to state.failures.hostStop?.code, "hostStopStage" to state.failures.hostStop?.stage?.name,
+            "clientRegistrationError" to state.failures.clientRegistration,
             "clientStop" to state.failures.clientStop, "active" to state.active?.let { obj("origin" to it.origin, "accountId" to it.accountId, "loginAttemptId" to it.loginAttemptId) }, "records" to state.records)).encodeToByteArray()
-        val cipher = try { protector.seal(master, plain, aad) }
-        catch (_: Exception) { throw RemoteRpcException("REMOTE_CREDENTIAL_PERSISTENCE_FAILED") }
-        finally { plain.fill(0) }
-        var stream: FileOutputStream? = null
-        try {
-            stream = atomic.startWrite()
-            stream.write(cipher)
-            commitCredentials(atomic, stream)
-            check(atomic.baseFile.isFile)
-            val committed = atomic.openRead().use { it.readBytes() }
-            try { check(committed.contentEquals(cipher)) }
-            finally { committed.fill(0) }
-        } catch (_: Exception) {
-            stream?.let { runCatching { atomic.failWrite(it) } }
-            throw RemoteRpcException("REMOTE_CREDENTIAL_PERSISTENCE_FAILED")
-        } finally { cipher.fill(0) }
+        val cipher = try {
+            remoteOperation { protector.seal(master, plain, aad) }.getOrElse {
+                recordRemoteFailure(ROLE_TERMINAL_UNAVAILABLE, it)
+                throw RemoteRpcException(ROLE_TERMINAL_UNAVAILABLE)
+            }
+        } finally { plain.fill(0) }
+        atomic.commitCredential(cipher, ROLE_TERMINAL_UNAVAILABLE, commitCredentials)
     }
     private fun <T> locked(block: () -> T): T = synchronized(monitor) {
         RandomAccessFile(lockFile, "rw").use { file -> file.channel.lock().use { block() } }
@@ -418,7 +313,6 @@ class RemoteCredentialVault internal constructor(
     companion object {
         private const val ROLE_TERMINAL_UNAVAILABLE = "REMOTE_CREDENTIAL_PERSISTENCE_FAILED"
         private const val INVALID_ROLE_ERROR = "__INVALID_REMOTE_ROLE_ERROR__"
-        internal val RETRYABLE_HOST_REGISTRATION_ERRORS = setOf("CONNECTION_FAILED", "RATE_LIMITED", "INTERNAL_ERROR")
         private val monitors = ConcurrentHashMap<String, Any>()
         private val transactions = ConcurrentHashMap<String, Mutex>()
         private val processFailedClosed = ConcurrentHashMap.newKeySet<String>()

@@ -29,7 +29,7 @@ internal class LiveUpdateNotifications(
             setSound(null, null)
         })
         // A disconnected stream cannot attest that a remote task is still running.
-        val active = session.status == NativeConversationStatus.QUEUED || session.status == NativeConversationStatus.RUNNING
+        val active = session.status.showsLiveUpdate
         if (!active || !settings.enabled.value || !settings.canPostLiveUpdates()) {
             cancel(session.target)
             return false
@@ -42,7 +42,8 @@ internal class LiveUpdateNotifications(
             }
             manager.notify(liveUpdateTag(session.target), 0, notification)
             return true
-        } catch (_: SecurityException) {
+        } catch (failure: SecurityException) {
+            logReplyFailure("LIVE_UPDATE_DENIED", failure)
             cancel(session.target)
             settings.refreshPermission()
             return false
@@ -106,3 +107,11 @@ internal fun cancelLiveUpdateNotifications(context: Context) {
     val manager = context.getSystemService(NotificationManager::class.java)
     manager.activeNotifications.filter { it.notification.channelId == LIVE_UPDATE_CHANNEL_ID }.forEach { manager.cancel(it.tag, it.id) }
 }
+
+/** 通知故障只记录处理阶段和异常类型，避免记录账号、正文或跳转地址。 */
+internal fun logReplyFailure(stage: String, failure: Throwable) {
+    android.util.Log.w("ReplyNotifications", "$stage ${failure.javaClass.simpleName}")
+}
+
+internal val NativeConversationStatus.showsLiveUpdate: Boolean
+    get() = this == NativeConversationStatus.QUEUED || this == NativeConversationStatus.RUNNING

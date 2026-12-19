@@ -90,14 +90,7 @@ internal fun AgentQuestionCardView(
     onAction: ((AgentQuestionAction) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
-    val pending = card.state == AgentQuestionState.PENDING
-    val expired = questionDeadlineReached(card.deadlineAtMillis.takeIf { pending })
-    val queuedRetry = card.state == AgentQuestionState.QUEUED && card.canEditAnswers
-    val showForm = pending || queuedRetry || card.state == AgentQuestionState.SUBMITTING
-    val editable = card.canEditAnswers && actionsAvailable && onAction != null && !expired && !card.replyUnsupported
-    val cancellable = pending && actionsAvailable && onAction != null && !expired && card.canCancel
-    val title = card.form.title?.takeUnless(String::isBlank)
-        ?: if (showForm) null else card.form.questions.firstOrNull()?.let { it.title?.takeUnless(String::isBlank) ?: it.prompt }
+    val current = questionControls(card, actionsAvailable, onAction != null)
     var drafts by rememberSaveable(card.conversationId, card.id.value, card.requestedAt, stateSaver = questionDraftSaver) {
         mutableStateOf(emptyMap<String, AgentQuestionAnswer>())
     }
@@ -113,51 +106,96 @@ internal fun AgentQuestionCardView(
             modifier = Modifier.padding(Dimensions.SpaceMedium),
             verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
         ) {
-            Text(
-                text = title ?: stringResource(UiR.string.agent_question_title),
-                modifier = Modifier.semantics { heading() },
-                style = MaterialTheme.typography.titleSmall,
-                maxLines = if (showForm) Int.MAX_VALUE else 2,
-                overflow = if (showForm) TextOverflow.Clip else TextOverflow.Ellipsis,
-            )
-            Text(
-                text = stringResource(questionStatus(card, expired, actionsAvailable)),
-                modifier = Modifier.testTag(AgentQuestionCardTags.STATUS).semantics { liveRegion = LiveRegionMode.Polite },
-                style = MaterialTheme.typography.bodySmall,
-                color = if (pending && card.retryableError && (editable || cancellable)) MaterialTheme.colorScheme.error
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (card.state == AgentQuestionState.SUBMITTING) {
-                LinearProgressIndicator(Modifier.fillMaxWidth().testTag(AgentQuestionCardTags.PROGRESS))
+            QuestionHeader(card, current, actionsAvailable)
+            if (current.showForm) {
+                QuestionForm(card, drafts, current.editable) { answer -> drafts = drafts + (answer.questionId to answer) }
             }
-            if (showForm) {
-                QuestionForm(card, drafts, editable) { answer -> drafts = drafts + (answer.questionId to answer) }
-            }
-            if (pending || queuedRetry) {
-                val answers = card.form.questions.map { item ->
-                    val answer = drafts[item.id] ?: AgentQuestionAnswer(item.id)
-                    answer.copy(customText = answer.customText?.takeUnless(String::isBlank))
-                }
-                if (card.canSubmit && !card.replyUnsupported) {
-                    Button(
-                        modifier = Modifier.fillMaxWidth().testTag(AgentQuestionCardTags.SUBMIT),
-                        enabled = editable && card.form.accepts(answers),
-                        onClick = { onAction?.invoke(AgentQuestionAction.Answer(answers)) },
-                    ) {
-                        Text(stringResource(if (queuedRetry) UiR.string.agent_question_resubmit else UiR.string.agent_question_submit))
-                    }
-                }
-                if (cancellable) {
-                    TextButton(
-                        modifier = Modifier.fillMaxWidth().testTag(AgentQuestionCardTags.CANCEL),
-                        onClick = { onAction?.invoke(AgentQuestionAction.Cancel) },
-                    ) { Text(stringResource(UiR.string.agent_question_cancel)) }
-                }
+            if (current.pending || current.queuedRetry) {
+                QuestionActions(card, drafts, current, onAction)
             } else if (card.state == AgentQuestionState.ANSWERED) {
                 AnswerSummary(card)
             }
         }
     }
+}
+
+private class QuestionControls(
+    val pending: Boolean,
+    val expired: Boolean,
+    val queuedRetry: Boolean,
+    val showForm: Boolean,
+    val editable: Boolean,
+    val cancellable: Boolean,
+)
+
+@Composable
+private fun questionControls(card: AgentQuestionCard, available: Boolean, hasHandler: Boolean): QuestionControls {
+    val pending = card.state == AgentQuestionState.PENDING
+    val expired = questionDeadlineReached(card.deadlineAtMillis.takeIf { pending })
+    val queuedRetry = card.state == AgentQuestionState.QUEUED && card.canEditAnswers
+    val enabled = available && hasHandler && !expired
+    return QuestionControls(
+        pending, expired, queuedRetry,
+        showForm = pending || queuedRetry || card.state == AgentQuestionState.SUBMITTING,
+        editable = enabled && card.canEditAnswers && !card.replyUnsupported,
+        cancellable = enabled && pending && card.canCancel,
+    )
+}
+
+@Composable
+private fun QuestionHeader(card: AgentQuestionCard, current: QuestionControls, actionsAvailable: Boolean) {
+    val showForm = current.showForm
+    val title = questionTitle(card, showForm)
+    Text(
+        text = title ?: stringResource(UiR.string.agent_question_title),
+        modifier = Modifier.semantics { heading() },
+        style = MaterialTheme.typography.titleSmall,
+        maxLines = if (showForm) Int.MAX_VALUE else 2,
+        overflow = if (showForm) TextOverflow.Clip else TextOverflow.Ellipsis,
+    )
+    Text(
+        text = stringResource(questionStatus(card, current.expired, actionsAvailable)),
+        modifier = Modifier.testTag(AgentQuestionCardTags.STATUS).semantics { liveRegion = LiveRegionMode.Polite },
+        style = MaterialTheme.typography.bodySmall,
+        color = if (current.pending && card.retryableError && (current.editable || current.cancellable)) MaterialTheme.colorScheme.error
+            else MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    if (card.state == AgentQuestionState.SUBMITTING) {
+        LinearProgressIndicator(Modifier.fillMaxWidth().testTag(AgentQuestionCardTags.PROGRESS))
+    }
+}
+
+@Composable
+private fun QuestionActions(
+    card: AgentQuestionCard,
+    drafts: Map<String, AgentQuestionAnswer>,
+    current: QuestionControls,
+    onAction: ((AgentQuestionAction) -> Unit)?,
+) {
+    val answers = card.form.questions.map { item ->
+        val answer = drafts[item.id] ?: AgentQuestionAnswer(item.id)
+        answer.copy(customText = answer.customText?.takeUnless(String::isBlank))
+    }
+    if (card.canSubmit && !card.replyUnsupported) {
+        Button(
+            modifier = Modifier.fillMaxWidth().testTag(AgentQuestionCardTags.SUBMIT),
+            enabled = current.editable && card.form.accepts(answers),
+            onClick = { onAction?.invoke(AgentQuestionAction.Answer(answers)) },
+        ) {
+            Text(stringResource(if (current.queuedRetry) UiR.string.agent_question_resubmit else UiR.string.agent_question_submit))
+        }
+    }
+    if (current.cancellable) {
+        TextButton(
+            modifier = Modifier.fillMaxWidth().testTag(AgentQuestionCardTags.CANCEL),
+            onClick = { onAction?.invoke(AgentQuestionAction.Cancel) },
+        ) { Text(stringResource(UiR.string.agent_question_cancel)) }
+    }
+}
+
+private fun questionTitle(card: AgentQuestionCard, showForm: Boolean): String? {
+    return card.form.title?.takeUnless(String::isBlank)
+        ?: if (showForm) null else card.form.questions.firstOrNull()?.let { it.title?.takeUnless(String::isBlank) ?: it.prompt }
 }
 
 @Composable
@@ -214,33 +252,7 @@ private fun QuestionField(
             Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         }
         if (item.options.isNotEmpty()) {
-            val count = item.options.size + if (customChoice) 1 else 0
-            Column(
-                if (item.multiple) Modifier else Modifier.selectableGroup(),
-                verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
-            ) {
-                item.options.forEachIndexed { index, option ->
-                    val selected = option.id in answer.selectedOptionIds
-                    QuestionChoice(option.title, option.description, item.multiple, selected, editable, index, count) {
-                        val ids = when {
-                            !item.multiple -> listOf(option.id)
-                            selected -> answer.selectedOptionIds - option.id
-                            else -> answer.selectedOptionIds + option.id
-                        }
-                        onChange(answer.copy(selectedOptionIds = ids, customText = answer.customText.takeIf { item.multiple }))
-                    }
-                }
-                if (customChoice) {
-                    QuestionChoice(
-                        title = stringResource(UiR.string.agent_question_custom_choice),
-                        description = null,
-                        multiple = false,
-                        selected = answer.customText != null,
-                        enabled = editable, index = item.options.size, count = count,
-                        modifier = Modifier.testTag(AgentQuestionCardTags.customChoice(item.id)),
-                    ) { onChange(answer.copy(selectedOptionIds = emptyList(), customText = answer.customText.orEmpty())) }
-                }
-            }
+            QuestionChoices(item, answer, editable, customChoice, onChange)
         }
         if (item.allowsCustom && (!customChoice || answer.customText != null)) {
             OutlinedTextField(
@@ -250,6 +262,43 @@ private fun QuestionField(
                 label = { Text(stringResource(UiR.string.agent_question_custom_answer)) },
                 modifier = Modifier.fillMaxWidth().testTag(AgentQuestionCardTags.customInput(item.id)),
             )
+        }
+    }
+}
+
+@Composable
+private fun QuestionChoices(
+    item: AgentQuestionItem,
+    answer: AgentQuestionAnswer,
+    editable: Boolean,
+    customChoice: Boolean,
+    onChange: (AgentQuestionAnswer) -> Unit,
+) {
+    val count = item.options.size + if (customChoice) 1 else 0
+    Column(
+        if (item.multiple) Modifier else Modifier.selectableGroup(),
+        verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+    ) {
+        item.options.forEachIndexed { index, option ->
+            val selected = option.id in answer.selectedOptionIds
+            QuestionChoice(option.title, option.description, item.multiple, selected, editable, index, count) {
+                val ids = when {
+                    !item.multiple -> listOf(option.id)
+                    selected -> answer.selectedOptionIds - option.id
+                    else -> answer.selectedOptionIds + option.id
+                }
+                onChange(answer.copy(selectedOptionIds = ids, customText = answer.customText.takeIf { item.multiple }))
+            }
+        }
+        if (customChoice) {
+            QuestionChoice(
+                title = stringResource(UiR.string.agent_question_custom_choice),
+                description = null,
+                multiple = false,
+                selected = answer.customText != null,
+                enabled = editable, index = item.options.size, count = count,
+                modifier = Modifier.testTag(AgentQuestionCardTags.customChoice(item.id)),
+            ) { onChange(answer.copy(selectedOptionIds = emptyList(), customText = answer.customText.orEmpty())) }
         }
     }
 }
@@ -300,14 +349,7 @@ private fun questionDeadlineReached(deadlineAtMillis: Long?): Boolean {
 }
 
 private fun questionStatus(card: AgentQuestionCard, expired: Boolean, actionsAvailable: Boolean): Int = when (card.state) {
-    AgentQuestionState.PENDING -> when {
-        expired -> UiR.string.agent_question_deadline_reached
-        card.replyUnsupported -> UiR.string.agent_question_reply_unsupported
-        !actionsAvailable -> UiR.string.agent_question_offline
-        card.retryableError && (card.canSubmit || card.canCancel) -> UiR.string.agent_question_retryable
-        card.nextTurn && card.canSubmit -> UiR.string.agent_question_next_turn
-        else -> UiR.string.agent_question_pending
-    }
+    AgentQuestionState.PENDING -> pendingStatus(card, expired, actionsAvailable)
     AgentQuestionState.SUBMITTING -> UiR.string.agent_question_submitting
     AgentQuestionState.RECEIVED -> UiR.string.agent_question_received
     AgentQuestionState.CONFIRMING -> UiR.string.agent_question_confirming
@@ -315,4 +357,13 @@ private fun questionStatus(card: AgentQuestionCard, expired: Boolean, actionsAva
     AgentQuestionState.ANSWERED -> UiR.string.agent_question_answered
     AgentQuestionState.CANCELLED -> UiR.string.agent_question_cancelled
     AgentQuestionState.CLOSED -> UiR.string.agent_question_closed
+}
+
+private fun pendingStatus(card: AgentQuestionCard, expired: Boolean, actionsAvailable: Boolean): Int = when {
+    expired -> UiR.string.agent_question_deadline_reached
+    card.replyUnsupported -> UiR.string.agent_question_reply_unsupported
+    !actionsAvailable -> UiR.string.agent_question_offline
+    card.retryableError && (card.canSubmit || card.canCancel) -> UiR.string.agent_question_retryable
+    card.nextTurn && card.canSubmit -> UiR.string.agent_question_next_turn
+    else -> UiR.string.agent_question_pending
 }

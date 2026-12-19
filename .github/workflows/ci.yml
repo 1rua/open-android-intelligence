@@ -57,13 +57,12 @@ jobs:
         run: |
           npm install --global npm@11.16.0
           npm ci
-          npm ci --prefix plugin-tooling
           npm ci --prefix tools/remote-server
           npm ci --prefix tools/remote-interop
           python -m pip install pytest PyYAML==6.0.3
 
-      # 显示名称保留现有分支规则标识；实际只执行 Remote 与插件门禁。
-      - name: Remote 固定来源、插件签名与根工具检查
+      # 显示名称保留现有分支规则标识；实际只执行 Remote 与工具门禁。
+      - name: Remote 固定来源与根工具检查
         run: |
           npm run lock:check
           npm test
@@ -76,14 +75,12 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s apps/android/tools -p 'test_app_release_metadata.py'
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s apps/android/tools -p 'test_extract_package_version.py'
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s apps/android/tools -p 'test_prepare_release_notes.py'
-          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s apps/android/tools -p 'test_bundled_plugins.py'
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s apps/android/tools -p 'test_sync_release_tag.py'
 
-      - name: 固定服务端与手机 MCP 回归
+      - name: 固定服务端与手机 Skill 回归
         run: |
           npm test --prefix tools/remote-server
-          npm ci --prefix integrations/oai-android-mcp --ignore-scripts
-          npm run test:phone-mcp:unit
+          npm run test:phone-skill
           npm run test:remote
 
   android:
@@ -105,6 +102,9 @@ jobs:
 
       - uses: ./.github/actions/android-sdk
 
+      - name: 用 Android SDK 验证发布包压缩、验签和体积边界
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s apps/android/tools -p 'test_distribution_apk.py'
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
@@ -123,46 +123,19 @@ jobs:
             robolectric-${{ runner.os }}-
           save-always: true
 
-      # 编译产物是多个 app 测试的输入；缓存 workspace 避免每次全量重编。
-      - name: Cache the Rust plugin workspace
-        uses: actions/cache@v4
-        with:
-          path: |
-            plugins/target
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: plugins-${{ runner.os }}-${{ hashFiles('plugins/**/Cargo.toml', 'plugins/Cargo.lock', 'plugins/**/src/**') }}
-          restore-keys: |
-            plugins-${{ runner.os }}-
-
-      - name: Build real Rust WASM plugins for Android runtime regression
-        run: |
-          rustup toolchain install 1.90.0 --profile minimal --target wasm32-unknown-unknown
-          cargo +1.90.0 build --locked --target wasm32-unknown-unknown \
-            --release --manifest-path plugins/Cargo.toml --target-dir plugins/target
-
-      - name: Setup Node.js for notification delivery tests
+      - name: 安装 Remote 回归运行时
         uses: actions/setup-node@v4
         with:
           node-version: "24.18.0"
           cache: "npm"
-          cache-dependency-path: plugin-tooling/package-lock.json
+          cache-dependency-path: |
+            tools/remote-server/package-lock.json
+            tools/remote-interop/package-lock.json
 
-      # PR 场景没有生产私钥，这里用一次性随机 seed 作隔离测试作者，
-      # 一次性签出数据读取与屏幕能力六个包供 APK 内置校验使用。
-      - name: Build signed plugin packages with an isolated test author
+      - name: 安装固定 Remote 服务端与互通依赖
         run: |
-          npm ci --prefix plugin-tooling
           npm ci --prefix tools/remote-server
           npm ci --prefix tools/remote-interop
-          umask 077
-          OAI_PLUGIN_KEY_FILE="$RUNNER_TEMP/oai-test-plugin-seed.bin"
-          trap 'if [ -f "$OAI_PLUGIN_KEY_FILE" ]; then mkdir -p "$RUNNER_TEMP/open-android-intelligence-trash"; mv "$OAI_PLUGIN_KEY_FILE" "$RUNNER_TEMP/open-android-intelligence-trash/oai-test-plugin-seed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.bin"; fi' EXIT
-          python3 -c 'import secrets,sys;open(sys.argv[1],"wb").write(secrets.token_bytes(32))' "$OAI_PLUGIN_KEY_FILE"
-          mkdir -p "$RUNNER_TEMP/signed-plugins"
-          OPEN_ANDROID_INTELLIGENCE_PLUGIN_SIGNING_KEY_FILE="$OAI_PLUGIN_KEY_FILE" \
-            npm run build:android-plugins --prefix plugin-tooling -- "$RUNNER_TEMP/signed-plugins"
-          echo "OAI_BUNDLED_PLUGINS_DIR=$RUNNER_TEMP/signed-plugins" >> "$GITHUB_ENV"
 
       - name: Run Android Tasks
         working-directory: apps/android
@@ -175,20 +148,5 @@ jobs:
           # 再显式列一遍只会重复声明同一个任务。
           # 所有任务放在同一次调用里，复用同一份已编译产物与配置阶段。
           ./gradlew check :app:assembleFullDebug \
-            -Poai.requireBundledPlugins=true \
             -Poai.testParallelForks=2 \
             --stacktrace
-
-      - name: 同源码原生手机门面互通
-        run: |
-          npm ci --prefix integrations/oai-android-mcp --ignore-scripts
-          npm run test:phone-mcp:interop
-
-      # 六个插件资产必须逐一与签出的包逐字节一致；缺一个就说明内置链路断了。
-      - name: Verify the plugin packages reached the APK
-        run: |
-          for package in notifications sms call-log screen-reader screen-capture screen-control; do
-            python3 apps/android/tools/verify_bundled_plugins.py \
-              --apk apps/android/app/build/outputs/apk/full/debug/app-full-debug.apk \
-              --package "$package=$OAI_BUNDLED_PLUGINS_DIR/$package.alp"
-          done

@@ -14,12 +14,17 @@ object RemoteWireJson {
         val text = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
         parse(text)
-    } catch (_: Exception) { throw RemoteProtocolException("INVALID_WIRE_JSON") }
+    } catch (failure: java.nio.charset.CharacterCodingException) { invalidJson(failure) }
 
     fun parse(text: String): JsonValue = try {
         checkDepth(text)
         Json.parse(text).also(::validate)
-    } catch (_: Exception) { throw RemoteProtocolException("INVALID_WIRE_JSON") }
+    } catch (failure: IllegalArgumentException) { invalidJson(failure) }
+
+    private fun invalidJson(failure: Exception): Nothing {
+        com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure("INVALID_WIRE_JSON", failure)
+        throw RemoteProtocolException("INVALID_WIRE_JSON")
+    }
 
     fun validate(value: JsonValue) {
         val pending = ArrayDeque<JsonValue>()

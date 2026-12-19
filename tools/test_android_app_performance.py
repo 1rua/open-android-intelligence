@@ -53,9 +53,8 @@ def test_duplicates_fail_even_when_count_looks_correct(tmp_path):
     assert summary["test_manifest"]["duplicates"] == [{"classname": "a", "name": "same"}]
 
 
-def test_existing_full_skip_is_preserved_and_new_skip_fails(tmp_path):
-    expected = [(classname, name, "<skipped/>") for classname, name in sorted(perf.EXPECTED_FULL_SKIPS)]
-    baseline_results = xml_results(tmp_path / "old" / "testFullDebugUnitTest", [("a", "first", ""), *expected])
+def test_all_full_skips_fail(tmp_path):
+    baseline_results = xml_results(tmp_path / "old" / "testFullDebugUnitTest", [("a", "first", "")])
     baseline, code = full_summary(baseline_results, None, None)
     assert code == 0
     baseline_path = tmp_path / "baseline.json"
@@ -63,25 +62,19 @@ def test_existing_full_skip_is_preserved_and_new_skip_fails(tmp_path):
     same, code = full_summary(baseline_results, None, None, baseline_path)
     assert code == 0
     assert same["test_manifest"]["sha256"] == baseline["test_manifest"]["sha256"]
-    changed = xml_results(tmp_path / "new" / "testFullDebugUnitTest", [("a", "first", "<skipped/>"), *expected])
+    changed = xml_results(tmp_path / "new" / "testFullDebugUnitTest", [("a", "first", "<skipped/>")])
     result, code = full_summary(changed, None, None, baseline_path)
     assert code == 1
     assert result["comparison"]["new_skips"] == [("a", "first")]
 
 
-@pytest.mark.parametrize("classname,name", [
-    ("com.openandroidintelligence.mobile.plugins.SmsSendOutcomeHostBusTest",
-     "aRestrictedChannelDeniesRemoteSmsBeforeConfirmationOrSystemSend"),
-    ("com.openandroidintelligence.mobile.plugins.SmsSendPluginHostTest",
-     "aRestrictedChannelCannotRegisterOrEnableAnInstalledSignedSmsPackage"),
-])
 @pytest.mark.parametrize("variant", ["testFullDebugUnitTest", "testPlayDebugUnitTest", "unknown"])
-def test_restricted_channel_skips_require_exact_full_variant_and_identity(tmp_path, classname, name, variant):
+def test_all_variants_reject_skipped_phone_cases(tmp_path, variant):
+    classname, name = "com.openandroidintelligence.mobile.phone.PhoneActionsTest", "readNotifications"
     results = xml_results(tmp_path / variant, [(classname, name, "<skipped/>")])
     summary, code = perf.build_summary(results, None, variant_metrics(tmp_path / "metrics", f":app:{variant}"))
-    assert code == (0 if variant == "testFullDebugUnitTest" else 1)
-    if code:
-        assert summary["unexpected_skips"] == [{"classname": classname, "name": name, "status": "skipped"}]
+    assert code == 1
+    assert summary["unexpected_skips"] == [{"classname": classname, "name": name, "status": "skipped"}]
 
 
 @pytest.mark.parametrize("command,directory", [
@@ -134,21 +127,6 @@ def test_variant_does_not_treat_separate_test_filter_values_as_tasks(test_filter
     })
     assert validation["status"] == "passed"
     assert validation["task"] == ":app:testFullDebugUnitTest"
-
-
-@pytest.mark.parametrize("classname,name", [
-    ("com.openandroidintelligence.mobile.plugins.SmsSendOutcomeHostBusTest", "anotherMethod"),
-    ("com.openandroidintelligence.mobile.plugins.SmsSendPluginHostTest", "anotherMethod"),
-    ("com.openandroidintelligence.mobile.plugins.SmsSendOutcomeHostBusTest",
-     "aRestrictedChannelDeniesRemoteSmsBeforeConfirmationOrSystemSendCopy"),
-    ("com.openandroidintelligence.mobile.plugins.SmsSendPluginHostTestCopy",
-     "aRestrictedChannelCannotRegisterOrEnableAnInstalledSignedSmsPackage"),
-])
-def test_full_skip_allowlist_rejects_other_methods_and_lookalike_names(tmp_path, classname, name):
-    results = xml_results(tmp_path / "testFullDebugUnitTest", [(classname, name, "<skipped/>")])
-    summary, code = full_summary(results, None, None)
-    assert code == 1
-    assert summary["unexpected_skips"] == [{"classname": classname, "name": name, "status": "skipped"}]
 
 
 def test_missing_identity_fails_and_extra_suite_does_not_add_identity(tmp_path):

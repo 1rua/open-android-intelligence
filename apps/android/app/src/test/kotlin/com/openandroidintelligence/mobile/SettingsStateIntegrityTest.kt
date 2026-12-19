@@ -24,7 +24,6 @@ class SettingsStateIntegrityTest {
             SettingsCategory.entries.map { context.getString(it.labelRes) },
         )
         assertEquals(SettingsRoutes.PAIRING, settingsOwner(SettingsRoutes.NOTIFICATIONS))
-        assertEquals(SettingsRoutes.PAIRING, settingsOwner(SettingsRoutes.PLUGINS))
         assertEquals(SettingsRoutes.PAIRING, settingsOwner("settings/device-capability/sms"))
         assertEquals(SettingsRoutes.ADVANCED, settingsOwner(SettingsRoutes.APP_UPDATES))
         assertEquals(SettingsRoutes.ADVANCED, settingsOwner(SettingsRoutes.BACKUP))

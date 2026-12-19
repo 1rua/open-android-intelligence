@@ -17,16 +17,7 @@ def validate_pr_source(
     head_repo_id: Optional[str] = None,
     is_fork: bool = False,
 ) -> Tuple[bool, str]:
-    """
-    校验 PR 来源分支和仓库身份。
-
-    规则约束：
-    1. 目标分支 (base_ref) 必须为 'main'。
-    2. 来源分支 (head_ref) 必须为 'dev'。
-    3. 目标仓库 (base_repo) 与来源仓库 (head_repo) 必须一致且非空。
-    4. 严禁 Fork 仓库发起的 PR (is_fork 必须为 False)。
-    5. 若传入仓库 ID，则两端 ID 必须完全一致。
-    """
+    """只允许同仓库、同身份的 dev 向 main 发起合并请求。"""
     base_ref_clean = (base_ref or "").strip()
     head_ref_clean = (head_ref or "").strip()
     base_repo_clean = (base_repo or "").strip()
@@ -57,12 +48,9 @@ def validate_pr_source(
         return False, "非法来源仓库: 拒绝来自 Fork 仓库的合并请求！"
 
     if base_repo_id is not None and head_repo_id is not None:
-        base_id_str = str(base_repo_id).strip()
-        head_id_str = str(head_repo_id).strip()
+        base_id_str, head_id_str = str(base_repo_id).strip(), str(head_repo_id).strip()
         if base_id_str and head_id_str and base_id_str != head_id_str:
-            return False, (
-                f"非法来源仓库: 仓库 ID 不匹配 (base: {base_id_str}, head: {head_id_str})！"
-            )
+            return False, f"非法来源仓库: 仓库 ID 不匹配 (base: {base_id_str}, head: {head_id_str})！"
 
     return True, (
         f"校验通过: 允许合法的本仓库 dev -> main 合并请求 "

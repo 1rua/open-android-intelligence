@@ -234,7 +234,7 @@ class RemotePrefetchNetworkTest {
         assertTrue(attempt.isCancelled)
         assertFalse(runtime.hasHistoryPrefetchLease)
         assertNull(runtime.account.value)
-        assertFalse(runtime.hostStandby.value)
+        assertFalse(runtime.standbyActive.value)
     }
 
     @Test fun `前台可在后台资格检查期间撤销连接租约`() = runBlocking {

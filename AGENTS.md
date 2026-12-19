@@ -8,7 +8,7 @@
 
 - **Fast**：日常改动执行 `npm run test:fast`，按 git diff 智能执行关联模块测试与轻量静态门禁；无代码变动禁止重复全量编译。
 - **PR**：发起最终 PR 前执行 `npm run test:pr`，覆盖直接/间接依赖模块、核心安全规则与契约兼容性。
-- **build**：最终全部推送 PR 后运行 `Android APK Artifact` workflow 进行编译测试， 默认不在本机执行编译测试。
+- **Full / Build**：正式发布前执行 `npm run test:full` 做全量模块回归与 APK 完整性校验；推送 PR 后由 `Android APK Artifact` workflow 执行编译产物构建，默认不在本机重复全量编译。
 - **CI**：严禁在 Agent 循环中轮询长时间 CI ， 设定后台异步任务或定时任务监控 CI 和审核评论；利用 Actions `concurrency` 自动终止旧 commit 的无意义构建。
 - **Gradle 多模块过滤与强跑边界**：`--tests` 会作用于同一 `./gradlew` 命令中的全部测试任务，定向用例须与全量模块测试分开执行；`--rerun` 仅紧邻修饰前一个任务，多任务强跑须逐任务加 `--rerun`。
 - **多语言环境与本机 JDK 边界**：`make bootstrap` 与本地验证须兼顾 Node 与 Python 开发依赖（`pyproject.toml` `[dev]`）；若本机默认 JDK 17 触发 `:app:testFullDebugUnitTest` 中 Robolectric SDK 36 用例报 `DefaultSdkProvider.java:170`（`requires Java 21`），属环境版本差异，本地拆分模块定向回归并如实说明，完整 SDK 36 回归交由 CI（Java 21）验证。
@@ -17,9 +17,12 @@
 
 - **禁止伪造实现与死状态**：禁止空函数、立即重置的假异步管道、死变量；未接真实数据源须明确呈现未连接/空状态。
 - **优先官方标准**：优先查看官方标准文档、搜索context7、参考现成项目实现，优先遵循官方文档标准或现成的第三方库实现，优先复用已实现的标准和代码，避免重复造轮子。
-- **文档入库**：设计规格、审查报告、技术方案等必须提交至仓库对应文档目录，禁止留在临时环境。
+- **活文档治理规范**：
+  - 审查结论发在 PR 评论，临时方案与进度放 Issue 或会话，**严禁向主分支提交 `docs/reviews/`、`docs/plans/`、`docs/reports/` 或 `YYYY-MM-DD-*.md` 流水文档**；
+  - 只有改变长期架构、核心产品需求或跨端接口契约时，才原地更新现有活文档（[PROJECT.md](PROJECT.md)、[CONTEXT.md](CONTEXT.md)、`docs/prd/`、`docs/contracts/`、[TEST_INFRA.md](TEST_INFRA.md)）；废弃功能必须同步删掉对应文档段落；
+  - 单份设计/契约文档保持精炼（建议不超过 300 行），避免过度防御式规格膨胀。
 - **修改自测铁律**：修改完毕禁止未经测试直接汇报，必须通过自动化测试。
-- **配置、脚本与版本声明对齐源码**：修改 `.env.example`、`Makefile`、`.github/workflows/*` 或文档版本徽章前，须对照 `apps/android/app/build.gradle.kts`、`pyproject.toml`、`rust-toolchain.toml`、`package.json` 核对变量名、相对路径解析基准目录与版本约束，且发布类 workflow 不得随意移除排队保护（`queue: max`）。
+- **配置、脚本与版本声明对齐源码**：修改 `.env.example`、`Makefile`、`.github/workflows/*` 或文档版本徽章前，须对照 `apps/android/app/build.gradle.kts`、`pyproject.toml`、`plugins/rust-toolchain.toml`、`package.json` 核对变量名、相对路径解析基准目录与版本约束，且发布类 workflow 不得随意移除排队保护（`queue: max`）。
 
 ### 4. 源码与测试质量
 

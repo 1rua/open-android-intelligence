@@ -25,12 +25,9 @@ import com.openandroidintelligence.gateway.remote.network.AuthenticatedRemotePee
 import com.openandroidintelligence.gateway.remote.network.RemoteHostDevice
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
-import com.openandroidintelligence.gateway.remote.runtime.RemoteHostConnectionState
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
-import com.openandroidintelligence.kernel.*
-import com.openandroidintelligence.mobile.plugins.thirdPartyOnlyHost
 import com.openandroidintelligence.ui.resources.R as UiR
 import java.util.concurrent.CopyOnWriteArrayList
 import javax.crypto.spec.SecretKeySpec
@@ -69,30 +66,9 @@ class RemoteWorkspaceUiDecouplingTest {
     }
 
     private fun newRuntime(): RemoteRuntime {
-        val audit = AndroidAuditStore(InMemoryAuditSink())
-        val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
-        val trust = DeveloperTrustMode()
-        val host = thirdPartyOnlyHost(context, grants, trust, NativePluginLoader(trust), "ui-decoupling-tests")
-        host.attach(
-            PluginKernel(
-                HostEnvelope(host.hostCapabilities),
-                PhoneLimits(host.phoneCapabilities),
-                host.runtimes,
-                audit,
-                trust,
-                host.nativeLoader,
-                host.selector,
-                grants::currentKernelGrant,
-                mediate = host::mediate,
-                authorizeInvocation = host::authorizeKernelInvocation,
-            )
-        )
         return RemoteRuntime(
             context = context,
             scope = scope,
-            pluginHost = host,
-            grants = grants,
-            confirmLocally = { _, _, _ -> false },
             accountFactory = { account },
             localDocumentKeyProvider = key,
             coldStartOnInit = false,
@@ -517,7 +493,6 @@ class RemoteWorkspaceUiDecouplingTest {
     private inner class FakeUiAccountConnection : RemoteAccountConnection {
         override val account = MutableStateFlow<RemoteActiveAccount?>(null)
         override val state = MutableStateFlow(RemoteAccountConnectionState.CONNECTED)
-        override val hostState = MutableStateFlow(RemoteHostConnectionState.ONLINE)
         val channels = CopyOnWriteArrayList<FakeUiChannel>()
         private val peers = mutableMapOf<String, AuthenticatedRemotePeer>()
         var beforeConnect: suspend (String) -> Unit = {}
@@ -533,7 +508,6 @@ class RemoteWorkspaceUiDecouplingTest {
             return RemoteLoginResult(
                 email,
                 RemoteRoleRegistration(RemoteRole.CLIENT, RemoteRoleRegistrationState.REGISTERED),
-                RemoteRoleRegistration(RemoteRole.HOST, RemoteRoleRegistrationState.REGISTERED),
             )
         }
         override suspend fun restore(): RemoteActiveAccount? = restorable?.also { account.value = it }

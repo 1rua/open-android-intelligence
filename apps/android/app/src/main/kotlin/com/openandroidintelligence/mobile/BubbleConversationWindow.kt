@@ -6,6 +6,26 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.mobile.assistant.AssistantConversationWorkspace
+import com.openandroidintelligence.mobile.assistant.BUBBLE_SESSION_TOKEN_PREFIX
+import kotlinx.coroutines.CancellationException
+
+internal fun ReplyNotificationTarget.bubbleSessionToken() = BUBBLE_SESSION_TOKEN_PREFIX + identityKey()
+
+/** 由真正持有控制器的工作区复核身份，避免工作区切换时借到其他账号的会话。 */
+internal fun AssistantConversationWorkspace.openBubble(target: ReplyNotificationTarget): WorkbenchController? {
+    if (!matches(target.profileId, target.accountId, target.agentId) || target.conversationId.isBlank()) return null
+    val controller = try {
+        open(target.bubbleSessionToken())
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (unavailable: IllegalStateException) {
+        android.util.Log.w("RemoteRuntime", "BUBBLE_OPEN_FAILED:" + unavailable.javaClass.simpleName)
+        return null
+    }
+    controller.openThread(target.conversationId)
+    return controller
+}
 
 /** 系统气泡持有独立的工作台，旋转时保留用户当前打开的会话、草稿与附件。 */
 internal class BubbleConversationWindow(private val savedState: SavedStateHandle) : ViewModel() {

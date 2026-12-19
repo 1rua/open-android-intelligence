@@ -22,37 +22,37 @@ def test_app_sections_narrow_to_the_touched_domain(impact):
         "onboarding/AssistantRole.kt",
         {"core", "settings"},
         ["AssistantRoleTest"],
-        {"android-device"},
+        {"android-platform"},
     ),
     (
         "onboarding/OnboardingState.kt",
         {"core", "settings"},
         ["OnboardingStateTest"],
-        {"android-device"},
+        {"android-platform"},
     ),
     (
         "onboarding/PermissionCatalog.kt",
         {"core", "settings"},
         ["PermissionCatalogTest"],
-        {"android-device"},
+        {"android-platform"},
     ),
     (
         "onboarding/data/RemoteTutorials.kt",
         {"core", "settings"},
         ["RemoteTutorialsTest"],
-        {"android-device"},
+        {"android-platform"},
     ),
     (
         "onboarding/motion/ButtonRevealTransition.kt",
         {"core", "settings"},
         ["ButtonRevealGeometryTest"],
-        {"android-device"},
+        {"android-platform"},
     ),
     (
         "updates/AppUpdateScreen.kt",
         {"core", "settings"},
         ["AppUpdateScreenTest"],
-        {"android-device"},
+        {"android-platform"},
     ),
     (
         "updates/AppUpdateViewModel.kt",
@@ -67,40 +67,10 @@ def test_app_sections_narrow_to_the_touched_domain(impact):
         set(),
     ),
     (
-        "screen/ScreenCapabilityController.kt",
-        {"core", "push-notifications"},
-        ["ScreenCapabilityPresentationTest"],
-        {"android-device"},
-    ),
-    (
-        "screen/ScreenCaptureSystemConsent.kt",
-        {"core", "push-notifications"},
-        ["ScreenCaptureSystemConsentTest"],
-        {"android-device"},
-    ),
-    (
-        "screen/DeviceAuthorizationCopy.kt",
-        {"core", "push-notifications"},
-        ["DeviceAuthorizationCopyTest"],
-        {"android-device"},
-    ),
-    (
-        "screen/AccessibilityServiceState.kt",
-        {"core", "push-notifications", "settings"},
-        ["AccessibilityServiceWiringTest", "NotificationScopeOwnershipTest"],
-        {"android-device"},
-    ),
-    (
-        "screen/TemporaryApprovalCopy.kt",
-        {"core", "push-notifications", "plugins"},
-        ["TemporaryApprovalCopyTest", "ProductionPluginHostTest", "ClientCapabilityAuthorizationTest"],
-        {"android-device"},
-    ),
-    (
-        "plugins/DeviceCapabilityPermissions.kt",
-        {"core", "plugins"},
-        ["ScreenCaptureGrantRoutingTest", "DeviceCapabilityPermissionsTest"],
-        {"android-device"},
+        "phone/shared/DeviceCapabilityPermissions.kt",
+        {"core", "phone"},
+        ["DeviceCapabilityPermissionsTest"],
+        {"android-gateway", "remote"},
     ),
 ])
 def test_production_source_selects_its_real_app_regressions(
@@ -161,14 +131,14 @@ def test_app_test_with_multiple_classes_selects_every_owner(impact, tmp_path, mo
     source = tmp_path / path
     source.parent.mkdir(parents=True)
     source.write_text(
-        "class AppUpdateViewModelTest {}\nclass PluginPackageInputTest {}\n",
+        "class AppUpdateViewModelTest {}\nclass DeviceCapabilityPermissionsTest {}\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(impact, "REPO_ROOT", tmp_path)
 
     result = impact.classify([("M", path)])
 
-    assert result["app_sections"] == {"core", "settings", "plugins"}
+    assert result["app_sections"] == {"core", "settings", "phone"}
 
 
 def test_missing_app_test_source_does_not_guess_its_only_class(impact, tmp_path, monkeypatch):
@@ -205,22 +175,27 @@ def test_unknown_scope_widens_app_sections(impact):
     assert result["app_sections"] == set(impact.APP_SECTIONS)
 
 
-def test_push_paths_win_over_broad_settings_hint(impact):
-    result = impact.classify([
-        ("M", "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/push/PushSettingsScreen.kt"),
-    ])
-    assert "push-notifications" in result["app_sections"]
+def test_phone_paths_win_over_broad_settings_hint(impact, tasks):
+    source = "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/phone/shared/PhoneSettings.kt"
+    result = impact.classify([("M", source)])
+    assert "phone" in result["app_sections"]
+    assert {"remote", "android-gateway"} <= active_lanes(result)
+    commands = tasks.phone_args()
+    assert commands[0] == ":app:testFullDebugUnitTest"
+    assert set(commands[1:]) == {f"--tests={name}" for name in tasks.read_regression_sections()["phone"]}
+    assert "--tests=DeviceCapabilityPermissionsTest" in commands
+    assert "--tests=PhoneScriptInteropTest" in commands
+    assert "--tests=PhoneActionsTest" in commands
 
 
 def test_ui_resources_change_runs_consumer_lanes_and_all_app_sections(impact):
-    """共享资源改动覆盖平台、对话、设备及允许执行的 App 回归。"""
+    """共享资源改动覆盖平台、对话和 App 手机能力回归。"""
     pair = ("M", "apps/android/ui-resources/src/main/res/values/strings_common.xml")
     pr_result = impact.classify([pair])
     pr_lanes = pr_result["lanes"]
     assert pr_lanes["fast"] is False
     assert pr_lanes["android-platform"] is True
     assert pr_lanes["android-conversation"] is True
-    assert pr_lanes["android-device"] is True
     assert pr_lanes["android-app"] is False
     assert pr_lanes["android-play"] is False
     assert pr_lanes["android-gateway"] is False
@@ -272,7 +247,7 @@ def test_pr_app_invocation_puts_the_task_before_its_filters(tasks):
 
 def test_regression_manifest_sections_are_complete_and_unique(tasks):
     sections = tasks.read_regression_sections()
-    assert set(sections) == {"core", "settings", "conversations", "plugins", "push-notifications"}
+    assert set(sections) == {"core", "settings", "conversations", "phone"}
     assert sections["core"], "the always-run core section must not be empty"
     entries = tasks.read_regression_manifest()
     assert len(entries) >= 60
@@ -289,7 +264,7 @@ def test_section_filter_always_includes_core(tasks):
         assert f"--tests={name}" in narrow
     for name in tasks.read_regression_sections()["settings"]:
         assert f"--tests={name}" in narrow
-    for name in tasks.read_regression_sections()["plugins"]:
+    for name in tasks.read_regression_sections()["phone"]:
         assert f"--tests={name}" not in narrow
 
 
@@ -342,7 +317,9 @@ def test_unknown_lane_is_rejected(tasks, capsys):
 def test_play_lane_enables_parallel_forks(tasks):
     arguments = tasks.play_args()
     assert arguments[0] == ":app:testPlayDebugUnitTest"
-    assert len([a for a in arguments if a.startswith("--tests=")]) >= 10
+    cases = [a.removeprefix("--tests=") for a in arguments if a.startswith("--tests=")]
+    assert len(cases) >= 10
+    assert set(cases) <= app_test_class_names()
 
 
 def test_app_compile_lane_targets_full_debug_and_unit_test_kotlin(tasks):

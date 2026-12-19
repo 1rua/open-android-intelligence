@@ -31,16 +31,16 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
-import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL
-import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.READ_ONLY
+import com.openandroidintelligence.mobile.phone.CapabilityAuthorizationMode.MANUAL
+import com.openandroidintelligence.mobile.phone.CapabilityAuthorizationMode.READ_ONLY
 import com.openandroidintelligence.mobile.AppearancePreferences
 import com.openandroidintelligence.mobile.AppearanceSettings
 import com.openandroidintelligence.mobile.onboarding.OnboardingFlow
 import com.openandroidintelligence.mobile.onboarding.OnboardingStage
 import com.openandroidintelligence.mobile.onboarding.OnboardingState
-import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
-import com.openandroidintelligence.mobile.plugins.DeviceCapabilityGrantInspector
-import com.openandroidintelligence.mobile.plugins.DeviceCapabilityGrantState
+import com.openandroidintelligence.mobile.phone.BuiltInDeviceCapability
+import com.openandroidintelligence.mobile.phone.DeviceCapabilityGrantInspector
+import com.openandroidintelligence.mobile.phone.DeviceCapabilityGrantState
 import com.openandroidintelligence.ui.resources.R as UiR
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

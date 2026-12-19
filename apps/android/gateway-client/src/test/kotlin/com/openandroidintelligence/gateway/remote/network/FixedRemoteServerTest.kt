@@ -1,9 +1,7 @@
 package com.openandroidintelligence.gateway.remote.network
 
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityProtector
-import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityStore
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentialVault
-import com.openandroidintelligence.gateway.remote.authproduction.RemotePushClientCredentialStore
 import com.openandroidintelligence.gateway.remote.identity.*
 import com.openandroidintelligence.gateway.remote.protocol.*
 import com.openandroidintelligence.gateway.remote.crypto.*
@@ -19,7 +17,6 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.emptyFlow
 import okhttp3.*
-import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -54,132 +51,6 @@ class FixedRemoteServerTest {
         override fun open(scopeKey: String, ciphertext: ByteArray, associatedData: ByteArray) = ciphertext.copyOf()
     }
 
-    @Test fun 现有手机Host登记独立推送Client并在工作台连接期间跨Host读取() = runBlocking {
-        Server().use { server ->
-            val login = server.login()
-            val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-            val vaultDir = File(context.noBackupFilesDir, "push-${UUID.randomUUID()}")
-            val protector = PlainProtector()
-            val vault = RemoteCredentialVault(vaultDir, protector)
-            val active = vault.activate(server.api.origin, login.accountId, vault.authorizationEpoch())
-            val hostScope = RemoteIdentityScope(server.api.origin, login.accountId, RemoteRole.HOST)
-            val ownedHost = server.api.registerAccountRole(hostScope, newPushTestIdentity(), login.token)
-            RemoteIdentityStore(vault, protector).save(hostScope, ownedHost)
-            val desktopA = openPushTestHost(server, parent, hostScope, login.token)
-            val desktopB = openPushTestHost(server, parent, hostScope, login.token)
-            val workbench = openPushTestWorkbench(server, parent, hostScope, login.token)
-            val runtime = RemoteAccountRuntime(context, parent, vault = vault, protector = protector, apiFactory = { server.api })
-            try {
-                val activeChat = workbench.connect(desktopA.peer)
-                val clientIds = listOf(desktopB, desktopA).map { desktop ->
-                    runtime.withPushHost(active, desktop.peer.device.deviceId) { lease ->
-                        assertEquals(desktop.peer.device.deviceId, lease.peer.scope.hostDeviceId)
-                        assertTrue("harness.remote.v3" in lease.channel.capabilities)
-                        assertWorkbenchChannel(activeChat)
-                        lease.peer.scope.clientDeviceId
-                    }
-                }
-                assertNotEquals(activeChat.scope.clientDeviceId, clientIds.first())
-                assertEquals(clientIds.first(), clientIds.last())
-                assertWorkbenchChannel(activeChat)
-                runtime.logout()
-                assertNull(vault.read(RemotePushClientCredentialStore.credentialKey(active)))
-                assertTrue(runCatching { runtime.withPushHost(active, desktopA.peer.device.deviceId) { Unit } }.isFailure)
-            } finally {
-                workbench.close()
-                desktopA.signal.close()
-                desktopB.signal.close()
-                parent.cancel()
-            }
-        }
-    }
-
-    private data class PushTestHost(val signal: RemoteSignalService, val peer: RemoteAuthorizedPeer)
-
-    private suspend fun openPushTestHost(
-        server: Server, parent: CoroutineScope, scope: RemoteIdentityScope, token: RemoteAccountAuthorizationToken,
-    ): PushTestHost {
-        val identity = newPushTestIdentity()
-        val credential = server.api.registerAccountRole(scope, identity, token)
-        val signal = RemoteSignalService(context, parent, server.api, scope, credential, {},
-            { id, _ -> server.api.peer(credential.tokens.accessToken, id) }, handler())
-        signal.startHost()
-        val device = RemoteHostDevice(identity.deviceId.value, "Desktop", "linux", "member", true)
-        return PushTestHost(signal, RemoteAuthorizedPeer(device, RemoteRole.HOST, identity.publicKey))
-    }
-
-    private suspend fun openPushTestWorkbench(
-        server: Server, parent: CoroutineScope, hostScope: RemoteIdentityScope, token: RemoteAccountAuthorizationToken,
-    ): RemoteSignalService {
-        val scope = hostScope.copy(role = RemoteRole.CLIENT)
-        val credential = server.api.registerAccountRole(scope, newPushTestIdentity(), token)
-        return RemoteSignalService(context, parent, server.api, scope, credential, {},
-            { id, _ -> server.api.peer(credential.tokens.accessToken, id) })
-    }
-
-    private suspend fun assertWorkbenchChannel(activeChat: RemoteRpcChannel) {
-        assertTrue(activeChat.invoke("harness.transport.describe", obj(), timeoutMs = 3000) is JsonValue.JObject)
-    }
-
-    private fun newPushTestIdentity() = RemoteStaticIdentityFactory.generate(RemoteDeviceId(UUID.randomUUID().toString()))
-
-    @Test fun 主机详情缺省在线字段时用在线端点建立推送通道且失败后继续复用身份() = runBlocking {
-        Server().use { server ->
-            val login = server.login()
-            val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-            val protector = PlainProtector()
-            val vault = RemoteCredentialVault(File(context.noBackupFilesDir, "push-${UUID.randomUUID()}"), protector)
-            val active = vault.activate(server.api.origin, login.accountId, vault.authorizationEpoch())
-            val hostScope = RemoteIdentityScope(server.api.origin, login.accountId, RemoteRole.HOST)
-            val phone = server.api.registerAccountRole(hostScope, newPushTestIdentity(), login.token)
-            RemoteIdentityStore(vault, protector).save(hostScope, phone)
-            val desktop = openPushTestHost(server, parent, hostScope, login.token)
-            val workbench = openPushTestWorkbench(server, parent, hostScope, login.token)
-            val hostId = desktop.peer.device.deviceId
-            val api = withoutPeerOnline(server.api, hostId)
-            val runtime = RemoteAccountRuntime(context, parent, vault = vault, protector = protector, apiFactory = { api })
-            try {
-                val activeChat = workbench.connect(desktop.peer)
-                val firstLease = runtime.withPushHost(active, hostId) { lease ->
-                    assertTrue(lease.isCurrent())
-                    assertWorkbenchChannel(activeChat)
-                    lease
-                }
-                assertFalse(firstLease.isCurrent())
-                val failure = runCatching {
-                    runtime.withPushHost(active, hostId) { throw RemoteRpcException("TEST_READ_FAILED") }
-                }.exceptionOrNull()
-                assertEquals("TEST_READ_FAILED", (failure as? RemoteRpcException)?.code)
-                runtime.withPushHost(active, hostId) { lease ->
-                    assertEquals(firstLease.peer.scope.clientDeviceId, lease.peer.scope.clientDeviceId)
-                    assertNotEquals(activeChat.scope.clientDeviceId, lease.peer.scope.clientDeviceId)
-                    assertNotEquals(firstLease.peer.scope.connectionId, lease.peer.scope.connectionId)
-                    assertEquals(firstLease.peer.peerFingerprint, lease.peer.peerFingerprint)
-                    assertWorkbenchChannel(lease.channel)
-                    assertWorkbenchChannel(activeChat)
-                }
-            } finally {
-                workbench.close()
-                desktop.signal.close()
-                parent.cancel()
-            }
-        }
-    }
-
-    /** 仅省略详情中的可选在线字段，在线端点和 Noise 握手仍走固定服务端。 */
-    private fun withoutPeerOnline(api: RemoteServerApi, hostId: String): RemoteServerApi {
-        val http = api.http.newBuilder().addInterceptor { chain ->
-            val request = chain.request()
-            val response = chain.proceed(request)
-            if (!response.isSuccessful || request.url.encodedPath != "/api/v1/devices/$hostId") return@addInterceptor response
-            val body = response.body ?: return@addInterceptor response
-            val descriptor = body.use { Json.parse(it.string()).objectValue() }
-            val withoutOnline = JsonValue.JObject(descriptor.fields.filterNot { it.first == "online" })
-            response.newBuilder().body(Json.canonical(withoutOnline).toResponseBody(body.contentType())).build()
-        }.build()
-        return RemoteServerApi(api.origin, http)
-    }
-
     @Test fun 固定真实服务端转发OAIHost的Relay选择并保留两个不同Client() = runBlocking {
         Server().use { server ->
             val login = server.login(); val parent = CoroutineScope(SupervisorJob()+Dispatchers.Default)
@@ -211,6 +82,27 @@ class FixedRemoteServerTest {
         }
     }
 
+    private class SwitchGates(private val hosts: List<RemoteStaticIdentity>) {
+        val oldCleanupEntered = CountDownLatch(1)
+        val releaseOldCleanup = CountDownLatch(1)
+        val newAuthenticated = CountDownLatch(1)
+        val releaseNewAuthentication = CountDownLatch(1)
+        val pauseOld = java.util.concurrent.atomic.AtomicBoolean(true)
+        fun authenticated(peer: AuthenticatedRemotePeer) {
+            if (peer.scope.hostDeviceId == hosts[1].deviceId.value) {
+                newAuthenticated.countDown()
+                check(releaseNewAuthentication.await(5, TimeUnit.SECONDS)) { "等待释放新Host认证屏障超时" }
+            }
+        }
+
+        fun closed(connection: RemoteRpcConnectionScope) {
+            if (connection.hostDeviceId == hosts[0].deviceId.value && pauseOld.compareAndSet(true, false)) {
+                oldCleanupEntered.countDown()
+                check(releaseOldCleanup.await(5, TimeUnit.SECONDS)) { "等待释放旧Host清理屏障超时" }
+            }
+        }
+    }
+
     @Test fun 旧隧道清理暂停后新Host完成握手不能误领旧连接异常() = runBlocking {
         Server().use { server ->
             val login = server.login()
@@ -227,25 +119,11 @@ class FixedRemoteServerTest {
             val identity = RemoteStaticIdentityFactory.generate(RemoteDeviceId(UUID.randomUUID().toString()))
             val clientScope = hostScope.copy(role = RemoteRole.CLIENT)
             val credential = server.api.registerAccountRole(clientScope, identity, login.token)
-            val oldCleanupEntered = CountDownLatch(1)
-            val releaseOldCleanup = CountDownLatch(1)
-            val newAuthenticated = CountDownLatch(1)
-            val releaseNewAuthentication = CountDownLatch(1)
-            val pauseOld = java.util.concurrent.atomic.AtomicBoolean(true)
+            val gates = SwitchGates(hosts)
             val client = RemoteSignalService(context, parent, server.api, clientScope, credential, {},
                 { id, _ -> hostPeers.single { it.device.deviceId == id } },
-                onAuthenticatedPeer = { peer ->
-                    if (peer.scope.hostDeviceId == hosts[1].deviceId.value) {
-                        newAuthenticated.countDown()
-                        check(releaseNewAuthentication.await(5, TimeUnit.SECONDS)) { "等待释放新Host认证屏障超时" }
-                    }
-                },
-                onPeerClosed = { connection, _ ->
-                    if (connection.hostDeviceId == hosts[0].deviceId.value && pauseOld.compareAndSet(true, false)) {
-                        oldCleanupEntered.countDown()
-                        check(releaseOldCleanup.await(5, TimeUnit.SECONDS)) { "等待释放旧Host清理屏障超时" }
-                    }
-                })
+                onAuthenticatedPeer = gates::authenticated,
+                onPeerClosed = { connection, _ -> gates.closed(connection) })
             var closing: Deferred<Unit>? = null
             var opening: Deferred<RemoteRpcChannel>? = null
             try {
@@ -253,18 +131,18 @@ class FixedRemoteServerTest {
                 val old = client.connect(hostPeers[0])
                 assertTrue(old.invoke("harness.transport.describe", obj(), timeoutMs = 3000) is JsonValue.JObject)
                 closing = async(Dispatchers.IO) { old.close() }
-                assertTrue(oldCleanupEntered.await(5, TimeUnit.SECONDS))
+                assertTrue(gates.oldCleanupEntered.await(5, TimeUnit.SECONDS))
                 opening = async(Dispatchers.Default) { client.connect(hostPeers[1]) }
-                assertTrue(newAuthenticated.await(5, TimeUnit.SECONDS))
-                releaseOldCleanup.countDown()
+                assertTrue(gates.newAuthenticated.await(5, TimeUnit.SECONDS))
+                gates.releaseOldCleanup.countDown()
                 withTimeout(5000) { closing!!.await() }
-                releaseNewAuthentication.countDown()
+                gates.releaseNewAuthentication.countDown()
                 val next = withTimeout(5000) { opening!!.await() }
                 assertEquals(hosts[1].deviceId.value, next.scope.hostDeviceId)
                 assertTrue(next.invoke("harness.transport.describe", obj(), timeoutMs = 3000) is JsonValue.JObject)
                 assertTrue("旧隧道退休不能关闭共享控制连接", client.connected)
             } finally {
-                releaseOldCleanup.countDown(); releaseNewAuthentication.countDown()
+                gates.releaseOldCleanup.countDown(); gates.releaseNewAuthentication.countDown()
                 closing?.cancel(); opening?.cancel()
                 client.close(); hostServices.forEach { it.close() }; parent.cancel()
             }

@@ -1,0 +1,167 @@
+package com.openandroidintelligence.conversation.state
+
+import com.openandroidintelligence.conversation.model.AttachmentDraft
+import com.openandroidintelligence.conversation.model.ComposerState
+import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+
+internal fun WorkbenchSession.submittedAttachmentIds(): Set<String> = submissionAttachmentIds(
+    waitingAttachmentSubmissions.values.map { it.submission.attachmentIds }, nativePendingSubmissions.values.map { it.attachmentIds },
+)
+
+internal fun WorkbenchSession.rememberComposerDraft() {
+    val state = mutableState.value
+    composerDrafts[activeThreadId] = SavedComposerDraft(activeThreadId, state.draft, draftRevision,
+        state.attachments.withoutAttachmentIds(state.inFlightAttachmentIds + submittedAttachmentIds()))
+}
+
+internal fun WorkbenchSession.editDraft(text: String) {
+    if (closed) { retiredDraftEditing?.invoke(text); return }
+    val previous = mutableState.value
+    val opensCommands = text.startsWith("/") && (!previous.draft.startsWith("/") ||
+        previous.catalog is Loadable.Idle || (text != previous.draft && (previous.catalog as? Loadable.Failed)?.retryable == true))
+    cancelUnfrozenSubmission()
+    draftRevision++
+    userDraftUpdate = true
+    try { update { it.copy(draft = text) } } finally { userDraftUpdate = false }
+    if (opensCommands) loadCatalog()
+}
+
+internal fun WorkbenchSession.editDraft(text: String, expectedEpoch: Long) {
+    if (expectedEpoch != mutableState.value.draftEpoch) return
+    if (closed) {
+        val version = retiredDraftVersion ?: mutableState.value.draftVersion
+        retiredDraftVersion = version + 1
+        retiredVersionedDraftEditing?.invoke(text, version) ?: retiredDraftEditing?.invoke(text)
+        return
+    }
+    editDraft(text)
+}
+
+internal fun WorkbenchSession.editDraftAtVersion(text: String, expectedVersion: Long) {
+    if (!closed && mutableState.value.draftVersion == expectedVersion) editDraft(text)
+}
+
+internal fun WorkbenchSession.redirectRetiredDraftEditing(editDraft: (String,Long) -> Unit) {
+    retiredVersionedDraftEditing = editDraft
+}
+
+internal fun WorkbenchSession.submitComposerDraft(text: String, expectedEpoch: Long,
+    delivery: com.openandroidintelligence.conversation.ports.MessageDeliveryMode): Long? {
+    if (closed || expectedEpoch != mutableState.value.draftEpoch) return null
+    if (mutableState.value.draft != text) editDraft(text, expectedEpoch)
+    sendDraft(delivery)
+    return mutableState.value.draftEpoch.takeIf { it != expectedEpoch }
+}
+
+/** 修改下一条草稿时，保留已进入时间线的上一条提交。 */
+internal fun WorkbenchSession.cancelUnfrozenSubmission() {
+    if (pendingSubmission?.optimisticEntry == null && mutableState.value.composer != ComposerState.WAITING_ATTACHMENTS)
+        cancelPendingSubmission()
+}
+
+internal fun WorkbenchSession.cancelPendingSubmission() = cancelPendingSubmission(pendingSubmission)
+
+internal fun WorkbenchSession.cancelPendingSubmission(cancelled: DraftSubmission?) {
+    if (cancelled?.recoveryTarget != null) { cancelLocalRecoveryDraft(); return }
+    cancelled?.let { removePendingSubmission(it.clientMessageId) }
+    if (pendingSubmission?.clientMessageId == cancelled?.clientMessageId) pendingSubmission = null
+    if (mutableState.value.composer == ComposerState.WAITING_ATTACHMENTS)
+        update { it.cancelWaitingDraft(cancelled, pendingSubmission != null, draftRevision, ::renderPendingTimeline) }
+}
+
+private fun WorkbenchSession.renderPendingTimeline(pending: List<TimelineEntry>) = renderTimeline(pending)
+
+private fun WorkbenchSession.removePendingSubmission(clientId: String) {
+    activeWork.cancelPending(clientId)
+    waitingAttachmentSubmissions.remove(clientId)
+    recoveredAttachmentSubmissions.entries.removeAll { (_, saved) -> saved.clientMessageId == clientId }
+}
+
+internal fun WorkbenchSession.sendDraft() = sendDraft(MessageDeliveryMode.NORMAL)
+
+internal fun WorkbenchSession.sendDraft(delivery: MessageDeliveryMode) { enqueueDraft(delivery) }
+
+internal fun WorkbenchSession.enqueueDraft(delivery: com.openandroidintelligence.conversation.ports.MessageDeliveryMode =
+    com.openandroidintelligence.conversation.ports.MessageDeliveryMode.NORMAL): String? {
+    val clickedAt = System.nanoTime()
+    if (!allowSending) { update { it.copy(notice=WorkbenchNotices.Offline) }; return null }
+    val recoveryTarget = localRecoveryTargetForClick(delivery)
+    if (!remoteSendSupported || (!remoteConversationOnline && recoveryTarget == null)) {
+        update { it.copy(notice="AGENT_OFFLINE") }
+        return null
+    }
+    val current = mutableState.value
+    if (!current.historyHydrated) {
+        update { it.copy(notice=WorkbenchNotices.Loading) }
+        return null
+    }
+    if (!current.canSend) return null
+    if (creationBlocksActiveThread()) {
+        // 等待创建时禁止将消息发回原会话。
+        update { it.copy(notice = "CONVERSATION_CREATING:SEND_BLOCKED") }
+        return null
+    }
+    val draftAttachments = current.editableAttachments
+    val effectiveDelivery = delivery.forGeneration(current.generation)
+    val selection = selectDraftSubmission(current.draft, draftAttachments, effectiveDelivery)
+    if (recoveryTarget != null && !isNewRecoveryDraft(selection)) return null
+    val frozen = selection.copy(recoveryTarget = recoveryTarget)
+    acceptDraft(frozen, current.generation, draftAttachments, clickedAt)
+    return frozen.clientMessageId
+}
+
+private fun WorkbenchSession.localRecoveryTargetForClick(delivery: MessageDeliveryMode): RecoverySendTarget? {
+    if (remoteConversationOnline || activeThreadId == null || delivery != MessageDeliveryMode.NORMAL) return null
+    if (!localSendRecovery.isActive) endLocalSendRecovery()
+    if (!isAssistantHandoffReady()) return null
+    return localSendRecovery.capture(scopeFactory(), threadEpoch)
+}
+
+private fun WorkbenchSession.acceptDraft(submission: DraftSubmission, generation: GenerationState, drafts: List<AttachmentDraft>, clickedAt: Long) {
+    attachmentTargetRevision++
+    val recoveryTarget = submission.recoveryTarget
+    if (recoveryTarget != null) localSendRecovery.keep(recoveryTarget.scope, submission, drafts)
+    else if (submission.delivery == MessageDeliveryMode.NORMAL) {
+        activeThreadId?.let { localTurnClientsByThread[it] = setOf(submission.clientMessageId) }
+    }
+    GatewayLog.protocolEvidence("send.clicked", mapOf("clientMessageId" to submission.clientMessageId,
+        "conversationId" to submission.conversationId, "clickedAtNs" to clickedAt))
+    publishFrozenDraft(submission, generation, drafts)
+    if (recoveryTarget == null) submitWhenAttachmentsVerified()
+}
+
+private fun WorkbenchSession.selectDraftSubmission(
+    text: String, attachments: List<AttachmentDraft>, delivery: MessageDeliveryMode,
+): DraftSubmission {
+    val ids = attachments.map { it.id.value }
+    val previous = failedSubmission?.takeIf {
+        it.text == text && it.attachmentIds == ids && it.conversationId == activeThreadId
+    }
+    if (previous != null && canReuseFailedDraft(previous, delivery)) return previous.copy(revision = draftRevision, delivery = delivery)
+    val recovered = activeThreadId?.let(::recoverableOrdinaryAtoms).orEmpty()
+        .matchFailedAttachmentDraft(delivery, text, ids, attachmentCoordinator)
+    return if (recovered != null) {
+        DraftSubmission(text, ids, draftRevision, activeThreadId, recovered.clientMessageId.value, delivery = delivery)
+    } else DraftSubmission(text, ids, draftRevision, activeThreadId, delivery = delivery)
+}
+
+private fun WorkbenchSession.isNewRecoveryDraft(submission: DraftSubmission): Boolean =
+    failedSubmission?.clientMessageId != submission.clientMessageId &&
+        submission.conversationId?.let { atomsFor(it)[submission.clientMessageId] } == null
+
+private fun WorkbenchSession.canReuseFailedDraft(submission: DraftSubmission, mode: MessageDeliveryMode): Boolean =
+    submission.canRetryWith(mode, draftRevision, submission.conversationId?.let { atomsFor(it)[submission.clientMessageId] })
+
+internal fun WorkbenchSession.selectCommand(command: String) {
+    val withSlash = if (command.startsWith("/")) command else "/$command"
+    update {
+        val rest = if (it.draft.contains(' ')) it.draft.substringAfter(' ') else ""
+        val newDraft = if (rest.isEmpty()) "$withSlash " else "$withSlash $rest"
+        it.copy(draft = newDraft)
+    }
+}
+
+internal fun WorkbenchSession.isNewConversationCommand(command: String): Boolean =
+    command.trim().trimStart('/').equals(NEW_CONVERSATION_COMMAND.trimStart('/'), ignoreCase = true)

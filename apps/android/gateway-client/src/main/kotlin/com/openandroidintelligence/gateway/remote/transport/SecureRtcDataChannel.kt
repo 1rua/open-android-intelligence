@@ -3,6 +3,8 @@ package com.openandroidintelligence.gateway.remote.transport
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog.RtcWarning
 import com.openandroidintelligence.gateway.remote.crypto.RemoteSecureChannel
 import com.openandroidintelligence.gateway.remote.rpc.closeRemoteConnectionResources
+import com.openandroidintelligence.gateway.remote.rpc.remoteOperation
+import com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure
 
 /** 同时拥有 cipher 和 carrier，禁止部分发送失败后继续使用已推进的 Noise nonce。 */
 class SecureRtcDataChannel(
@@ -22,9 +24,10 @@ class SecureRtcDataChannel(
         }
         var messageSubscription: AutoCloseable? = null
         var closeSubscription: AutoCloseable? = null
-        try {
+        remoteOperation {
             messageSubscription = carrier.onMessage { ciphertext ->
-                val message = try { secure.decryptMessage(ciphertext) } catch (_: Exception) {
+                val message = remoteOperation { secure.decryptMessage(ciphertext) }.getOrElse {
+                    recordRemoteFailure("SECURE_RTC_DECRYPT_FAILED", it)
                     close()
                     null
                 }
@@ -32,7 +35,11 @@ class SecureRtcDataChannel(
                     val callbacks = synchronized(lock) { if (closed) emptyList() else handlers.toList() }
                     callbacks.forEach { handler ->
                         synchronized(lock) { if (closed) return@onMessage }
-                        try { handler(message.copyOf()) } catch (_: Exception) { close(); return@onMessage }
+                        remoteOperation { handler(message.copyOf()) }.onFailure {
+                            recordRemoteFailure("SECURE_RTC_DELIVERY_FAILED", it)
+                            close()
+                            return@onMessage
+                        }
                     }
                 }
             }
@@ -45,7 +52,8 @@ class SecureRtcDataChannel(
                 if (closed) fail("SECURE_RTC_INITIALIZATION_FAILED")
                 closedSubscription = closeSubscription
             }
-        } catch (_: Exception) {
+        }.onFailure { failure ->
+            recordRemoteFailure("SECURE_RTC_INITIALIZATION_FAILED", failure)
             // onClose 可能在返回订阅句柄前同步关闭；局部句柄也必须清理，不能只依赖字段。
             closeRemoteConnectionResources(
                 { close() },

@@ -1,7 +1,6 @@
 """验证 GitHub Actions 如何消费任务计划并保留发布门禁。"""
 
 import shlex
-import subprocess
 
 import pytest
 from ci_planning_test_support import REPO_ROOT
@@ -41,7 +40,8 @@ def test_android_build_prepares_required_sdk_before_gradle(workflow, job):
 
     config = yaml.safe_load((REPO_ROOT / workflow).read_text(encoding="utf-8"))
     steps = config["jobs"][job]["steps"] if job else config["runs"]["steps"]
-    build = next(i for i, step in enumerate(steps) if "./gradlew" in step.get("run", ""))
+    build = next(i for i, step in enumerate(steps)
+                 if any(tool in step.get("run", "") for tool in ("./gradlew", "build_distribution_apk.sh")))
     packages = _android_sdk_packages(steps[:build])
     assert {"platform-tools", "platforms;android-37.1", "build-tools;36.0.0"} <= packages
 
@@ -58,21 +58,21 @@ def test_ci_workflow_gates_each_lane_on_its_own_output():
     gate_if = jobs["gate"].get("if") or ""
     assert gate_if.startswith("always()")
     for name, job in jobs.items():
-        if not name.startswith("android-") or name in {"android-setup", "android-preflight"}:
+        if not name.startswith("android-") or name == "android-preflight":
             continue
         condition = job.get("if") or ""
         assert "needs.changes.outputs." in condition, name
 
 
 def test_ci_gate_depends_on_every_android_prerequisite():
-    """汇总门禁直接依赖夹具构建，避免后续任务跳过掩盖构建失败。"""
+    """汇总门禁直接依赖所有工作，避免后续任务跳过掩盖失败。"""
     import yaml
 
     jobs = yaml.safe_load(
         (REPO_ROOT / ".github/workflows/remote-client.yml").read_text(encoding="utf-8")
     )["jobs"]
     gate_needs = set(jobs["gate"]["needs"])
-    assert "android-setup" in gate_needs
+    assert gate_needs == set(jobs) - {"gate"}
     assert "android-preflight" in gate_needs
     assert "android-app-compile" in gate_needs
     assert "changes" in gate_needs
@@ -98,58 +98,15 @@ def test_android_preflight_executes_i18n_gates_and_fast_tests_the_checkers():
     assert "tools/test_test_string_resources_integrity.py" in fast_arguments
 
 
-def test_clippy_policy_change_prepares_rust_before_lint(tmp_path):
+def test_daily_app_compile_runs_selected_phone_tests():
     import yaml
 
-    workflow = REPO_ROOT / ".github/workflows/remote-client.yml"
-    quality = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["quality"]
-    check = next(step["run"] for step in quality["steps"] if "QUALITY_BASE" in step.get("env", {}))
-    policy = tmp_path / "tools/quality/clippy.toml"
-    policy.parent.mkdir(parents=True)
-    subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
-    for limit in (4, 3):
-        policy.write_text(f"excessive-nesting-threshold = {limit}\n", encoding="utf-8")
-        subprocess.run(["git", "add", "--", str(policy.relative_to(tmp_path))], cwd=tmp_path, check=True)
-        # 两个提交之间只有 Clippy 配置发生变化。
-        commit = [
-            "git", "-c", "user.name=CI Test", "-c", "user.email=ci@example.invalid", "-c", "core.hooksPath=.githooks",
-            "commit", "--quiet", "-m", "测试: 调整 Clippy 规则",
-        ]
-        subprocess.run(commit, cwd=tmp_path, check=True)
-    python = tmp_path / ".toolchains/code-quality/venv/bin/python"
-    python.parent.mkdir(parents=True)
-    python.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-    python.chmod(0o755)
-    # 真实 Git 提交驱动工作流，仅替换工具安装与 lint 这两个外部步骤。
-    setup = 'QUALITY_BASE=HEAD^\nrustup() { touch rust-ready; }\nnpm() { test -f rust-ready; }\n'
-    result = subprocess.run(["bash", "-e", "-c", setup + check], cwd=tmp_path, capture_output=True, text=True, check=False)
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
-def test_artifact_consumers_cannot_outlive_their_producer():
-    """下载夹具的通道必须依赖其构建任务，并受相同开关控制。"""
-    import yaml
-
-    jobs = yaml.safe_load(
-        (REPO_ROOT / ".github/workflows/remote-client.yml").read_text(encoding="utf-8")
-    )["jobs"]
-    setup_condition = jobs["android-setup"]["if"]
-    for name, job in jobs.items():
-        uses_wasm = any(
-            "needs.android-setup.outputs.wasm" in str((step.get("with") or {}).get("wasm-artifact", ""))
-            for step in (job.get("steps") or [])
-        )
-        if uses_wasm:
-            assert "android-setup" in (job.get("needs") or []), name
-            # 消费者启用时，生产者也必须能被同一输出启用。
-            import re as _re
-
-            lane_outputs = set(_re.findall(r"needs\.changes\.outputs\.([a-z_]+)", job.get("if") or ""))
-            producer_outputs = set(_re.findall(r"needs\.changes\.outputs\.([a-z_]+)", setup_condition))
-            assert lane_outputs, f"{name} has no lane condition"
-            assert lane_outputs <= producer_outputs, (
-                f"{name} can run while android-setup is skipped: {lane_outputs - producer_outputs}"
-            )
+    jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/remote-client.yml").read_text())["jobs"]
+    action = yaml.safe_load((REPO_ROOT / ".github/actions/android-lane/action.yml").read_text())
+    lane = next(step for step in jobs["android-app-compile"]["steps"] if "with" in step and "lane" in step["with"])
+    assert "outputs.app_sections" in lane["with"]["app-sections"]
+    commands = "\n".join(step.get("run", "") for step in action["runs"]["steps"])
+    assert "--group phone" in commands and "--group app-compile" in commands
 
 
 def test_release_workflows_decouple_dev_preview_and_keep_stable_gate():
@@ -164,7 +121,6 @@ def test_release_workflows_decouple_dev_preview_and_keep_stable_gate():
         "group": "dev-release",
         "cancel-in-progress": True,
     }
-    assert "sign-plugin-packages" in dev_jobs
     assert "build-and-publish" in dev_jobs
     assert "verify-ci" not in (dev_jobs["build-and-publish"].get("needs") or [])
 
@@ -249,8 +205,8 @@ def test_full_ci_preserves_android_release_tool_regressions():
     jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     commands = "\n".join(step.get("run", "") for job in jobs.values() for step in job.get("steps", []))
     for filename in ("test_app_release_metadata.py", "test_extract_package_version.py",
-                     "test_prepare_release_notes.py", "test_bundled_plugins.py",
-                     "test_sync_release_tag.py"):
+                     "test_prepare_release_notes.py",
+                     "test_sync_release_tag.py", "test_distribution_apk.py"):
         assert f"unittest discover -s apps/android/tools -p '{filename}'" in commands
 
 
@@ -266,44 +222,27 @@ def test_remote_ci_installs_isolated_dependencies_before_remote_tests():
         for line in step.get("run", "").splitlines()
     ]
     before_tests = commands[:commands.index(["npm", "run", "test:remote"])]
-    for directory in ("tools/remote-interop", "integrations/oai-android-mcp"):
+    for directory in ("tools/remote-interop", "tools/remote-server"):
         assert any(cmd[:4] == ["npm", "ci", "--prefix", directory] for cmd in before_tests), directory
 
 
-def test_remote_ci_prepares_real_jvm_in_the_same_job_before_original_probe():
+@pytest.mark.parametrize(("workflow", "job"), [
+    ("remote-client", "remote"),
+    ("ci", "gateway-and-protocol"),
+])
+def test_remote_ci_runs_phone_and_chat_checks(workflow, job):
     import json
 
     import yaml
-    jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/remote-client.yml").read_text())["jobs"]
-    steps = jobs["remote"]["steps"]
-    unit = next(i for i, step in enumerate(steps) if step.get("run") == "npm run test:phone-mcp:unit")
-    media = next(i for i, step in enumerate(steps) if step.get("run") == "npm run test:remote")
-    interop = next(i for i, step in enumerate(steps) if step.get("with", {}).get("lane") == "phone-mcp-interop")
-    assert unit < interop and media < interop
-    action = yaml.safe_load((REPO_ROOT / ".github/actions/android-lane/action.yml").read_text())
-    action_steps = action["runs"]["steps"]
-    setup = next(i for i, step in enumerate(action_steps) if step.get("uses", "").startswith("gradle/actions/setup-gradle@"))
-    run = next(i for i, step in enumerate(action_steps) if "phone-mcp-interop.ts" in step.get("run", ""))
-    assert setup < run
-    assert any(step.get("with", {}).get("java-version") == "21" for step in action_steps[:run])
-    assert "platform-tools" in _android_sdk_packages(action_steps[:run])
+
+    jobs = yaml.safe_load((REPO_ROOT / f".github/workflows/{workflow}.yml").read_text())["jobs"]
+    commands = "\n".join(step.get("run", "") for step in jobs[job]["steps"])
+    assert "npm run test:phone-skill" in commands
+    assert "npm run test:remote" in commands
     scripts = json.loads((REPO_ROOT / "package.json").read_text())["scripts"]
-    assert scripts["test:phone-mcp"] == "npm run test:phone-mcp:unit && npm run test:phone-mcp:interop"
+    assert "phone-skill.test.mjs" in scripts["test:phone-skill"]
+    assert "phone-profile.test.mjs" in scripts["test:phone-skill"]
     assert "media-source.test.mjs" in scripts["test:remote"]
-    assert "phone-mcp-interop.test.mjs" in scripts["test:remote"]
-
-
-def test_full_ci_original_tools_runs_in_android_job_after_current_checkout_build():
-    import yaml
-    jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
-    node_commands = "\n".join(step.get("run", "") for step in jobs["gateway-and-protocol"]["steps"])
-    assert "npm run test:phone-mcp:unit" in node_commands
-    assert "npm run test:phone-mcp:interop" not in node_commands
-    assert "npm run test:remote" in node_commands
-    steps = jobs["android"]["steps"]
-    build = next(i for i, step in enumerate(steps) if "./gradlew check " in step.get("run", ""))
-    interop = next(i for i, step in enumerate(steps) if "npm run test:phone-mcp:interop" in step.get("run", ""))
-    assert build < interop
 
 
 def test_typecheck_excludes_only_pinned_typescript_and_keeps_probe_source():
@@ -315,6 +254,7 @@ def test_typecheck_excludes_only_pinned_typescript_and_keeps_probe_source():
         "tools/remote/fixtures/media-upstream/**/*.ts",
         "tools/remote-server/fixtures/**/*.ts",
         "tools/remote-interop/fixtures/**/*.ts",
+        "tools/remote-interop/plugin-fixtures/**/*.ts",
         "tools/remote-interop/release-fixtures/**/*.ts",
     }
 
@@ -366,7 +306,7 @@ def test_remote_client_concurrency_and_app_gate_wiring():
     assert "runs_android_preflight" in jobs["fast"]["if"]
     assert "runs_android_preflight" in jobs["remote-sources"]["if"]
 
-    # 5. android-app-compile 兜底日常 PR 的 :app 编译且不依赖 android-setup（WASM）
+    # 5. android-app-compile 兜底日常 PR 的 :app 编译
     assert "runs_android_app_compile" in jobs["changes"]["outputs"]
     compile_job = jobs["android-app-compile"]
     assert compile_job["if"].strip() == "needs.changes.outputs.runs_android_app_compile == 'true'"
@@ -430,3 +370,62 @@ def test_ci_skips_draft_prs_and_robolectric_cache_persists_on_failure():
     ]
     assert len(lane_cache_steps) == 1
     assert lane_cache_steps[0]["with"].get("save-always") is True
+
+
+@pytest.mark.parametrize(("workflow", "job", "variant"), [
+    ("android-apk", "apk", "debug"),
+    ("dev-release", "build-and-publish", "debug"),
+    ("release", "build-stable-apk", "release"),
+])
+def test_only_verified_distribution_apks_reach_uploads(workflow, job, variant):
+    """发布凭据只注入各自的步骤，上传必须经过统一的分发包检查。"""
+    import yaml
+
+    jobs = yaml.safe_load((REPO_ROOT / f".github/workflows/{workflow}.yml").read_text())["jobs"]
+    steps = jobs[job]["steps"]
+    build = next(i for i, s in enumerate(steps) if s.get("run") == f"bash apps/android/tools/build_distribution_apk.sh {variant}")
+    assert not steps[build].get("if")
+    assert "secrets.OAI_RELEASE_KEYSTORE_BASE64" in str(steps[build]["env"])
+    assert "secrets.OAI_RELEASE_" not in str(steps[build + 1:])
+    for config in jobs.values():
+        for step in config.get("steps", []):
+            if step.get("uses", "").startswith("actions/upload-artifact@"):
+                assert step["with"]["compression-level"] == 9
+                assert step["with"]["if-no-files-found"] == "error"
+    upload = next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/upload-artifact@"))
+    assert build < upload
+    if variant == "debug":
+        assert "release-assets/app-full-debug.apk" in steps[upload]["with"]["path"]
+        assert "release-assets/oai-update.json" in steps[upload]["with"]["path"]
+        assert "app_release_metadata.py manifest" in str(steps[build + 1:upload])
+    else:
+        verify = jobs["verify-stable-apk"]
+        assert "distribution_apk.py verify --variant release" in str(verify)
+        assert "secrets.OAI_RELEASE_" not in str(verify)
+        assert "verify-stable-apk" in jobs["publish-stable"]["needs"]
+
+
+def test_ordinary_android_ci_remains_independent_of_distribution():
+    """常规回归无需启用真机分发参数。"""
+    source = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+    assert "./gradlew check :app:assembleFullDebug" in source
+    assert "build_distribution_apk.sh" not in source
+    assert "-Poai.distributionApk" not in source
+    assert "secrets.OAI_RELEASE_" not in source
+
+
+def test_android_ci_uses_google_central_mirror_without_changing_local_sources():
+    """插件与应用均优先使用 Google Maven，只有 CI 在原站前查 Central 镜像。"""
+    source = (REPO_ROOT / "apps/android/settings.gradle.kts").read_text()
+    plugins, dependencies = source.split("dependencyResolutionManagement {")
+    assert "RepositoriesMode.FAIL_ON_PROJECT_REPOS" in dependencies
+    mirror = "https://maven-central.storage-download.googleapis.com/maven2/"
+    for repositories in (plugins, dependencies):
+        local, central = repositories.split("google()")
+        assert 'val ci = providers.environmentVariable("CI").orNull.equals("true", ignoreCase = true)' in local
+        assert "if (!ci)" in local and mirror not in local
+        ci, fallback = central.split("mavenCentral()")
+        assert ci.index("if (ci)") < ci.index(mirror) < ci.index("allowInsecureContinueWhenDisabled.set(true)")
+        assert mirror not in fallback and "maven.aliyun.com" not in central
+    assert source.count("allowInsecureContinueWhenDisabled") == 2
+    assert "isAllowInsecureProtocol" not in source

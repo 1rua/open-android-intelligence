@@ -34,17 +34,21 @@ internal class RemoteApprovalJournal {
                 return callId
             }
             "approval/decided" -> {
-                val ask = asks[id]?.takeUnless { it.settled } ?: return null
-                ask.settled = true
-                // 快照中的已结算记录不能证明其后收到的同 callId 实时请求也已结算。
-                if (!live) return null
-                approvalOutcome(data.text("outcome"))?.let { outcome ->
-                    ask.decision = Decision(outcome, approvalDecisionTime(data) ?: approvalDecisionTime(event, "time"))
-                }
-                return ask.callId
+                return settle(id, live, data, event)
             }
         }
         return null
+    }
+
+    private fun settle(id: String, live: Boolean, data: JsonValue, event: JsonValue): String? {
+        val ask = asks[id]?.takeUnless { it.settled } ?: return null
+        ask.settled = true
+        // 快照中的已结算记录不能证明其后收到的同 callId 实时请求也已结算。
+        if (!live) return null
+        approvalOutcome(data.text("outcome"))?.let { outcome ->
+            ask.decision = Decision(outcome, approvalDecisionTime(data) ?: approvalDecisionTime(event, "time"))
+        }
+        return ask.callId
     }
 
     fun decision(callId: String): Decision? = uniqueAsk(callId)?.decision

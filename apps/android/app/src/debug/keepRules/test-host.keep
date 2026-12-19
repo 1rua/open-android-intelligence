@@ -1,0 +1,3 @@
+# 测试 APK 在启动前通过伴生对象注入内容，调试宿主本身没有写入点。
+-keep class com.openandroidintelligence.mobile.StreamingReplyTestActivity { *; }
+-keep class com.openandroidintelligence.mobile.StreamingReplyTestActivity$Companion { *; }

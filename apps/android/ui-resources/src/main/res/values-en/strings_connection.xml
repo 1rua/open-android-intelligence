@@ -8,11 +8,6 @@
     <string name="conn_cap_enabled">Enabled</string>
     <string name="conn_cap_unsupported">Not supported by the server</string>
     <string name="conn_cap_undeclared">Not declared</string>
-    <string name="conn_push_channel_unavailable">Notification forwarding is unavailable because the push channel is not connected.</string>
-    <string name="conn_push_mirror_undeclared">The server has not declared support for conversation sync. Notification forwarding is unavailable.</string>
-    <string name="conn_push_mirror_unsupported">The server does not support conversation sync. Notification forwarding is unavailable.</string>
-    <string name="conn_push_ready">The push channel and conversation mirror are ready.</string>
-    <string name="conn_push_pairing_missing">Authorization is unavailable because there is no active pairing.</string>
     <string name="conn_reply_notifications_unavailable">This version does not support task reply notifications.</string>
     <string name="conn_reply_notifications_permission">Notifications are off. Turn this on to request permission or allow notifications in system settings.</string>
     <string name="conn_reply_notifications_ready">Get notifications during tasks and when they finish. You can read and reply directly in a notification.</string>

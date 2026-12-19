@@ -143,41 +143,17 @@ class BySemantics:
 
     def matches(self, node: SemanticNode) -> bool:
         """校验给定节点是否满足全部已设置的定位条件。"""
-        has_constraint = any(
-            item is not None
-            for item in (
-                self.tag,
-                self.tag_prefix,
-                self.desc,
-                self.desc_contains,
-                self.text,
-                self.text_contains,
-                self.clickable,
-                self.editable,
-                self.enabled,
-            )
-        )
-        if not has_constraint:
+        fields = ("tag", "desc", "text", "clickable", "editable", "enabled")
+        exact = {key: getattr(self, key) for key in fields if getattr(self, key) is not None}
+        if not exact and self.tag_prefix is None and self.desc_contains is None and self.text_contains is None:
             return False
-        if self.tag is not None and node.tag != self.tag:
+        if any(getattr(node, key) != value for key, value in exact.items()):
             return False
         if self.tag_prefix is not None and not node.tag.startswith(self.tag_prefix):
             return False
-        if self.desc is not None and node.desc != self.desc:
-            return False
         if self.desc_contains is not None and self.desc_contains not in node.desc:
             return False
-        if self.text is not None and node.text != self.text:
-            return False
-        if self.text_contains is not None and self.text_contains not in node.text:
-            return False
-        if self.clickable is not None and node.clickable != self.clickable:
-            return False
-        if self.editable is not None and node.editable != self.editable:
-            return False
-        if self.enabled is not None and node.enabled != self.enabled:
-            return False
-        return True
+        return self.text_contains is None or self.text_contains in node.text
 
     def describe(self) -> str:
         """生成简洁可读的定位器描述文本，用于日志与视觉留痕报告。"""
@@ -345,6 +321,10 @@ def _walk_json_node(node: Any) -> list[SemanticNode]:
     ):
         return pruned_children
 
+    return _json_node(node, pruned_children)
+
+
+def _json_node(node, pruned_children):
     raw_id = str(
         node.get("resourceId")
         or node.get("resource-id")
@@ -428,34 +408,18 @@ def format_pruned_summary(
     lines: list[str] = []
     shown = flat[: max(1, max_nodes)]
     for idx, node in enumerate(shown, start=1):
-        attrs: list[str] = []
-        if node.tag:
-            attrs.append(f"tag={node.tag}")
-        if node.text:
-            snippet = node.text.replace("\n", " ")
-            if len(snippet) > 48:
-                snippet = snippet[:45] + "..."
-            attrs.append(f"text={snippet!r}")
-        if node.desc:
-            snippet = node.desc.replace("\n", " ")
-            if len(snippet) > 48:
-                snippet = snippet[:45] + "..."
-            attrs.append(f"desc={snippet!r}")
-        flags: list[str] = []
-        if node.clickable:
-            flags.append("clickable")
-        if node.editable:
-            flags.append("editable")
-        if node.scrollable:
-            flags.append("scrollable")
-        if node.focused:
-            flags.append("focused")
-        if not node.enabled:
-            flags.append("disabled")
-        if node.checked:
-            flags.append("checked")
-        if node.selected:
-            flags.append("selected")
+        attrs = [f"tag={node.tag}"] if node.tag else []
+        for key, value in (("text", node.text), ("desc", node.desc)):
+            if value:
+                snippet = value.replace("\n", " ")
+                if len(snippet) > 48:
+                    snippet = snippet[:45] + "..."
+                attrs.append(f"{key}={snippet!r}")
+        flags = [name for name, present in (
+            ("clickable", node.clickable), ("editable", node.editable), ("scrollable", node.scrollable),
+            ("focused", node.focused), ("disabled", not node.enabled), ("checked", node.checked),
+            ("selected", node.selected),
+        ) if present]
         flag_part = f" [{','.join(flags)}]" if flags else ""
         attr_part = " ".join(attrs) if attrs else (node.cls or "node")
         lines.append(

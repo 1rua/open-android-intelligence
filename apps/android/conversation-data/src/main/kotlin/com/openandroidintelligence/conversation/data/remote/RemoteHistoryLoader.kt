@@ -1,0 +1,56 @@
+package com.openandroidintelligence.conversation.data.remote
+
+import com.openandroidintelligence.conversation.model.*
+import com.openandroidintelligence.conversation.ports.*
+import com.openandroidintelligence.conversation.remote.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+
+internal suspend fun RemoteConversationRepository.loadTimeline(
+    conversationId: String,
+    page: PageRequest,
+    notifySnapshot: Boolean,
+    read: (suspend (String) -> RemoteHistoryPage)? = null,
+): Pair<TimelinePage, RemoteReconciliationSnapshot> {
+    current()
+    ensureHistoryFollow(conversationId, page.cursor, notifySnapshot)
+    val shouldNotify = historyNotifiesSnapshot(notifySnapshot, page, carrier.backend)
+    // 身份围栏必须在远端历史读取前捕获，防止在途的旧快照覆盖更新的状态。
+    val prepared = if (shouldNotify) prepareTimelineSnapshot?.invoke(workspace.endpoint.key, conversationId) else null
+    val mediaRead = mediaSource?.beginHistoryRead()
+    val target = projection(conversationId)
+    val idleRead = synchronized(target) { target.idleHistory.begin(page.cursor, target.generationId, target.generationState) }
+    val nativeId = RemoteLocalIds.decode(conversationId)
+    val history = if (read == null) carrier.readTimelineHistory(nativeId, page) else read(nativeId)
+    current()
+    if (!history.historyAvailable) throw RemoteSessionException("REMOTE_HISTORY_NOT_RETURNED")
+    val candidates = history.codexArchiveFallbackRecords.keys.mapNotNull(history::codexArchiveFallbackMessageId).toSet()
+    val replay = withSessionLock(conversationId) {
+        val evidence = codexArchiveEvidence?.takeIf { candidates.isNotEmpty() }?.invoke(conversationId, candidates)?.also { current() }
+        val result = synchronized(target) {
+            target.replayTimelinePage(history, mediaRead, page.cursor, carrier.backend != "codex", evidence, idleRead)
+                .also { it.bindHarnessQuestions(conversationId, target, questions) }
+        }
+        reconcileHistoryTurn(conversationId, target, result)
+        activeConversationChanged()
+        result
+    }
+    if (replay.recovered != null) scheduleDeliveryRetry(conversationId)
+    val snapshot = RemoteReconciliationSnapshot(history.activeGenerationId, history.activityKnown, replay.messages)
+    history.publishReconciledSnapshot(shouldNotify, { hasPendingTurns(conversationId) }, target) {
+        if (prepareTimelineSnapshot != null) prepared?.invoke(snapshot)
+        else onTimelineSnapshot(workspace.endpoint.key, conversationId, snapshot)
+    }
+    return replay.page to snapshot
+}
+
+private suspend fun RemoteConversationRepository.reconcileHistoryTurn(id: String, target: RemoteTimelineProjection, replay: ReplayedRemoteTimeline) {
+    replay.eventsForPublication().forEach { publish(id, it) }
+    val recovered = replay.recovered ?: return
+    val ended = recovered.ended
+    if (ended != null) {
+        recordTurnEnd(id, target, ended, recovered = true)
+        return settleFollowTurnEnd(id, target, ended)
+    }
+    pending[id]?.awaitHistoryTerminal(target, recovered.generationId)
+}

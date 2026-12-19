@@ -1,5 +1,8 @@
 package com.openandroidintelligence.gateway.remote.transport
 
+import com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure
+import com.openandroidintelligence.gateway.remote.rpc.remoteOperation
+
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog.RtcWarning
 import kotlinx.coroutines.CancellationException
@@ -49,7 +52,10 @@ class NativeDataChannelPort internal constructor(
             handle.observe(object : NativeDataChannelHandle.Observer {
                 override fun onStateChanged() {
                     if (closed.get()) return
-                    val current = try { handle.state } catch (_: Exception) { RtcChannelState.CLOSED }
+                    val current = remoteOperation { handle.state }.getOrElse {
+                        recordRemoteFailure("RTC_STATE_FAILED", it)
+                        RtcChannelState.CLOSED
+                    }
                     dispatch { it.onStateChanged(identity, current) }
                 }
 
@@ -90,7 +96,10 @@ class NativeDataChannelPort internal constructor(
 
     override fun sendBinary(bytes: ByteArray): Boolean = synchronized(nativeLock) {
         if (closed.get() || handle.state != RtcChannelState.OPEN) return false
-        try { handle.send(ByteBuffer.wrap(bytes)) } catch (_: Exception) { false }
+        remoteOperation { handle.send(ByteBuffer.wrap(bytes)) }.getOrElse {
+            recordRemoteFailure("RTC_SEND_FAILED", it)
+            false
+        }
     }
 
     override fun close() {
@@ -153,11 +162,12 @@ class NativeDataChannelPort internal constructor(
 
     private fun dispatch(action: (RtcDataChannelPort.Observer) -> Unit) {
         if (closed.get()) return
-        try {
+        remoteOperation {
             synchronized(callbackLock) {
                 if (!closed.get()) listener.get()?.let(action)
             }
-        } catch (_: Exception) {
+        }.onFailure { failure ->
+            recordRemoteFailure("RTC_CALLBACK_FAILED", failure)
             closeAndNotify(propagateCancellation = false)
         }
     }

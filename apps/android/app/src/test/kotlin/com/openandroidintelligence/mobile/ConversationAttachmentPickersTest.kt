@@ -11,6 +11,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.mobile.assistant.AssistantAttachmentDraftCoordinator
 import java.io.ByteArrayInputStream
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.*
@@ -96,7 +97,7 @@ class ConversationAttachmentPickersTest {
                 override suspend fun cancelSubmission(intentId: String) = CancelSubmissionResult(true)
             }
             val open: (ReplyNotificationTarget) -> WorkbenchController = { selected ->
-                controller(scope, BubbleAttachmentDraftCoordinator(uploads)).also { it.openThread(selected.conversationId); opened += it }
+                controller(scope, AssistantAttachmentDraftCoordinator(uploads)).also { it.openThread(selected.conversationId); opened += it }
             }
             val release: (WorkbenchController) -> Unit = { released += it; it.close() }
             try {
@@ -335,6 +336,6 @@ class ConversationAttachmentPickersTest {
         override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("test"), emptyList())
     }, { ConversationScope("profile", "gateway", "account", "install") },
         attachmentCoordinator = attachments,
-        onClosed = { (attachments as? BubbleAttachmentDraftCoordinator)?.close(scope) },
+        onClosed = { (attachments as? AssistantAttachmentDraftCoordinator)?.close(scope) },
         replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false), mediaDispatcher = Dispatchers.Unconfined)
 }

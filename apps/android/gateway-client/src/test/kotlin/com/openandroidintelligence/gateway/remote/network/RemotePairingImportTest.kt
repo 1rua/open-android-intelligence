@@ -45,7 +45,7 @@ class RemotePairingImportTest {
         try {
             fixture.runtime.importPairing(fixture.imported())
             assertEquals(fixture.clientScope.accountId, fixture.runtime.account.value!!.accountId)
-            assertEquals(RemoteHostConnectionState.STOPPED, fixture.runtime.hostState.value)
+            assertTrue(fixture.runtime.hasTrustedHost(requireNotNull(fixture.runtime.account.value), fixture.peer.deviceId.value))
             assertNull(fixture.store.load(fixture.hostScope))
             val saved = fixture.store.load(fixture.clientScope)!!
             assertTrue(saved.identity.sameIdentity(fixture.identity)); assertTrue(saved.peers.single().matches(fixture.peer.publicKey))

@@ -26,9 +26,9 @@ class SerialSend : AutoCloseable {
     /** 先计入额度再复制受理内容，排队取消也清除副本，拒绝时不分配载荷。 */
     suspend fun <T> runOwned(payload: ByteArray, send: suspend (ByteArray) -> T): T {
         val ticket = reserve(payload.size)
-        val owned = try { payload.copyOf() } catch (failure: Throwable) {
-            release(ticket)
-            throw failure
+        var copied = false
+        val owned = try { payload.copyOf().also { copied = true } } finally {
+            if (!copied) release(ticket)
         }
         return try { runTicket(ticket) { send(owned) } } finally { owned.fill(0) }
     }

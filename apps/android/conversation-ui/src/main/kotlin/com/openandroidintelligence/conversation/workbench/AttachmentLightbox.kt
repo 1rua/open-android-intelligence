@@ -1,17 +1,7 @@
 package com.openandroidintelligence.conversation.workbench
 
-import androidx.compose.animation.core.AnimationState
-import androidx.compose.animation.core.FiniteAnimationSpec
-import androidx.compose.animation.core.animateTo
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculateCentroid
-import androidx.compose.foundation.gestures.calculatePan
-import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -32,41 +22,24 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChanged
-import androidx.compose.ui.input.pointer.util.VelocityTracker
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.onLongClick
-import androidx.compose.ui.semantics.semantics
 import com.openandroidintelligence.conversation.model.AttachmentLocalState
 import com.openandroidintelligence.conversation.model.OriginalImageState
 import com.openandroidintelligence.conversation.model.TimelineAttachment
-import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 
 /** 预览图节点的大图语义标签：长按菜单挂在这个节点上，宿主测试也按它查找。 */
 internal const val LightboxPreviewContentDescription = "大图预览"
@@ -78,7 +51,7 @@ internal const val LightboxRenderedImageTag = "attachment-lightbox-image"
 internal const val LightboxCloseContentDescription = "关闭大图预览"
 
 /** 长按图片动作的无障碍标签。 */
-private const val LightboxLongClickLabel = "显示大图操作菜单"
+internal const val LightboxLongClickLabel = "显示大图操作菜单"
 
 /** 遮罩透明度：压暗宿主界面但仍能看出背后是对话，提醒用户这是浮层而不是新页面。 */
 private const val ScrimAlpha = 0.94f
@@ -97,19 +70,9 @@ internal fun LightboxContent(
     val inWindow = windowCloseFocus != null
     val imageFocus = rememberLightboxMenuImageFocus(inWindow, menuOpen)
 
-    // 打开时若原图还没请求过，只请求一次；已有结果或失败时不再反复触发。
-    LaunchedEffect(attachment.draftId) {
-        if (attachment.originalState == OriginalImageState.IDLE) {
-            onRequestOriginal?.invoke(attachment.draftId)
-        }
-    }
-
+    RequestOriginal(attachment, onRequestOriginal)
     val bitmap = rememberLightboxBitmap(attachment)
-    val retryOriginal: (() -> Unit)? = if (attachment.originalState == OriginalImageState.FAILED) {
-        onRequestOriginal?.let { request -> { request(attachment.draftId) } }
-    } else {
-        null
-    }
+    val retryOriginal = retryOriginal(attachment, onRequestOriginal)
 
     val closeMenu = { menuOpen = false }
     val windowModifier = if (!inWindow) Modifier else Modifier.lightboxWindowFocus {
@@ -140,6 +103,21 @@ internal fun LightboxContent(
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)),
         )
     }
+}
+
+@Composable
+private fun RequestOriginal(attachment: TimelineAttachment, onRequestOriginal: ((String) -> Unit)?) {
+    // 打开时若原图还没请求过，只请求一次；已有结果或失败时不再反复触发。
+    LaunchedEffect(attachment.draftId) {
+        if (attachment.originalState == OriginalImageState.IDLE) {
+            onRequestOriginal?.invoke(attachment.draftId)
+        }
+    }
+}
+
+private fun retryOriginal(attachment: TimelineAttachment, onRequestOriginal: ((String) -> Unit)?): (() -> Unit)? {
+    if (attachment.originalState != OriginalImageState.FAILED) return null
+    return onRequestOriginal?.let { request -> { request(attachment.draftId) } }
 }
 
 /** 图片区：优先原图，未就绪/失败时保留预览并给出明确状态文案。 */
@@ -173,216 +151,37 @@ private fun LightboxImageStage(
                     .padding(horizontal = Dimensions.SpaceLarge),
             )
         } else {
-            originalStatusText(attachment, hasPreview = true)?.let { text ->
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(Dimensions.SpaceMedium),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
-                ) {
-                    StageStatusChip(
-                        text = text,
-                        showProgress = attachment.originalState == OriginalImageState.LOADING,
-                    )
-                    if (onRetryOriginal != null) {
-                        Surface(
-                            shape = RoundedCornerShape(AppRadius.Compact),
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        ) {
-                            TextButton(onClick = onRetryOriginal) {
-                                Text("重试加载原图")
-                            }
-                        }
-                    }
-                }
-            }
+            OriginalImageStatus(attachment, onRetryOriginal)
         }
 
         actions()
     }
 }
 
-/**
- * 可缩放/平移的图片本体。
- *
- * 语义节点固定是「大图预览」，即使解码失败也保留：长按菜单与无障碍焦点都挂
- * 在这个节点上，图片没有渲染出来也不能让用户失去可操作区域。
- */
 @Composable
-private fun ZoomableImageStage(
-    bitmap: ImageBitmap?,
-    reduceMotion: Boolean,
-    onLongPress: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    // 手势期间只写普通状态：pointerInput 的受限协程 scope 不允许调用任意 suspend 函数。
-    // 只有松手收尾的惯性动画才从外部协程动画到终点。
-    var scale by remember { mutableFloatStateOf(ImageViewerGeometry.MinScale) }
-    var offsetX by remember { mutableFloatStateOf(0f) }
-    var offsetY by remember { mutableFloatStateOf(0f) }
-    var viewport by remember { mutableStateOf(Size.Zero) }
-    var settleJob by remember { mutableStateOf<Job?>(null) }
-    val scope = rememberCoroutineScope()
-
-    // 换了图（预览 → 原图也算换）就回到 1x 居中，上一张的缩放不能带到下一张。
-    LaunchedEffect(bitmap) {
-        settleJob?.cancel()
-        scale = ImageViewerGeometry.MinScale
-        offsetX = 0f
-        offsetY = 0f
-    }
-    DisposableEffect(Unit) {
-        onDispose { settleJob?.cancel() }
-    }
-
-    fun contentSize(): Size {
-        val image = bitmap ?: return Size.Zero
-        return ImageViewerGeometry.fittedContentSize(
-            viewport = viewport,
-            intrinsic = Size(image.width.toFloat(), image.height.toFloat()),
-        )
-    }
-
-    Box(
-        modifier = modifier
-            .onSizeChanged { viewport = Size(it.width.toFloat(), it.height.toFloat()) }
-            .semantics {
-                contentDescription = LightboxPreviewContentDescription
-                // 长按菜单同时暴露为无障碍自定义动作：TalkBack 与测试都能稳定触发，
-                // 不依赖「按住多久」这种只能靠真实触摸复现的时序。
-                onLongClick(label = LightboxLongClickLabel) {
-                    onLongPress()
-                    true
-                }
-            }
-            .pointerInput(bitmap, reduceMotion) {
-                detectTapGestures(
-                    onDoubleTap = {
-                        if (bitmap != null) {
-                            settleJob?.cancel()
-                            val targetScale = ImageViewerGeometry.doubleTapTarget(scale)
-                            val spec: FiniteAnimationSpec<Float> = MotionSpecs.snappy(reduceMotion)
-                            settleJob = scope.launch {
-                                launch {
-                                    AnimationState(initialValue = scale)
-                                        .animateTo(targetScale, spec) { scale = value }
-                                }
-                                launch {
-                                    AnimationState(initialValue = offsetX)
-                                        .animateTo(0f, spec) { offsetX = value }
-                                }
-                                launch {
-                                    AnimationState(initialValue = offsetY)
-                                        .animateTo(0f, spec) { offsetY = value }
-                                }
-                            }
-                        }
-                    },
-                    onLongPress = { onLongPress() },
-                )
-            }
-            .pointerInput(bitmap, reduceMotion) {
-                // 单指拖拽与双指缩放走同一条事件循环：分开两个 detector 会互相抢事件，
-                // 也无法在释放瞬间拿到真实初速度。
-                awaitEachGesture {
-                    val tracker = VelocityTracker()
-                    val touchSlop = viewConfiguration.touchSlop
-                    var totalPan = Offset.Zero
-                    var dragging = false
-                    var canceled = false
-                    awaitFirstDown(requireUnconsumed = false)
-                    // 新手势接管：上一段惯性动画必须立刻让位，否则会继续写坐标。
-                    settleJob?.cancel()
-                    do {
-                        val event = awaitPointerEvent()
-                        if (event.changes.any { it.isConsumed }) {
-                            canceled = true
-                            break
-                        }
-                        val zoom = event.calculateZoom()
-                        val pan = event.calculatePan()
-                        if (bitmap != null && (zoom != 1f || pan != Offset.Zero)) {
-                            totalPan += pan
-                            if (!dragging) {
-                                val pointers = event.changes.count { it.pressed }
-                                dragging = pointers > 1 || totalPan.getDistance() > touchSlop
-                            }
-                            if (dragging) {
-                                val newScale = ImageViewerGeometry.clampScale(scale * zoom)
-                                val centroid = event.calculateCentroid(useCurrent = true)
-                                val anchor = Offset(viewport.width / 2f, viewport.height / 2f)
-                                val zoomed = if (newScale != scale) {
-                                    ImageViewerGeometry.zoomedOffset(
-                                        currentOffset = Offset(offsetX, offsetY),
-                                        centroid = centroid,
-                                        viewportCenter = anchor,
-                                        scaleFactor = newScale / scale,
-                                    )
-                                } else {
-                                    Offset(offsetX, offsetY)
-                                }
-                                scale = newScale
-                                val clamped = ImageViewerGeometry.clampOffset(
-                                    offset = zoomed + pan,
-                                    viewport = viewport,
-                                    content = contentSize(),
-                                    scale = newScale,
-                                )
-                                offsetX = clamped.x
-                                offsetY = clamped.y
-                                tracker.addPosition(event.changes.first().uptimeMillis, centroid)
-                                event.changes.forEach { if (it.positionChanged()) it.consume() }
-                            }
-                        }
-                    } while (event.changes.any { it.pressed })
-
-                    if (!canceled && dragging && bitmap != null) {
-                        val velocity = tracker.calculateVelocity()
-                        val target = ImageViewerGeometry.releaseTarget(
-                            offset = Offset(offsetX, offsetY),
-                            velocity = Offset(velocity.x, velocity.y),
-                            viewport = viewport,
-                            content = contentSize(),
-                            scale = scale,
-                            reduceMotion = reduceMotion,
-                        )
-                        settleJob?.cancel()
-                        if (reduceMotion) {
-                            // 减少动态：不投影速度、不做惯性，直接吸附到边界内的终点。
-                            offsetX = target.x
-                            offsetY = target.y
-                        } else {
-                            settleJob = scope.launch {
-                                launch {
-                                    AnimationState(initialValue = offsetX, initialVelocity = velocity.x)
-                                        .animateTo(target.x, MotionSpecs.MomentumSpring) { offsetX = value }
-                                }
-                                launch {
-                                    AnimationState(initialValue = offsetY, initialVelocity = velocity.y)
-                                        .animateTo(target.y, MotionSpecs.MomentumSpring) { offsetY = value }
-                                }
-                            }
-                        }
+private fun BoxScope.OriginalImageStatus(attachment: TimelineAttachment, onRetryOriginal: (() -> Unit)?) {
+    originalStatusText(attachment, hasPreview = true)?.let { text ->
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(Dimensions.SpaceMedium),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
+        ) {
+            StageStatusChip(
+                text = text,
+                showProgress = attachment.originalState == OriginalImageState.LOADING,
+            )
+            if (onRetryOriginal != null) {
+                Surface(
+                    shape = RoundedCornerShape(AppRadius.Compact),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ) {
+                    TextButton(onClick = onRetryOriginal) {
+                        Text("重试加载原图")
                     }
                 }
-            },
-        contentAlignment = Alignment.Center,
-    ) {
-        if (bitmap != null) {
-            Image(
-                bitmap = bitmap,
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        translationX = offsetX
-                        translationY = offsetY
-                    },
-            )
+            }
         }
     }
 }
@@ -492,5 +291,3 @@ private fun localStateText(localState: AttachmentLocalState): String = when (loc
     AttachmentLocalState.FAILED -> "本地保存失败，请检查手机存储空间或连接"
     AttachmentLocalState.SAVED -> "图片预览不可用"
 }
-
-/** 保存动作的文案随下载状态变化；失败文案必须包含「重试」，用户才知道还能再保存一次。 */

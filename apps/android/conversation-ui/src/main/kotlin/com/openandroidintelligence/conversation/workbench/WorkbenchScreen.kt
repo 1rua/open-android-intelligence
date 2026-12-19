@@ -117,7 +117,6 @@ fun WorkbenchScreen(
     isDarkTheme: Boolean = true,
     onToggleTheme: (() -> Unit)? = null,
     onLogout: () -> Unit,
-    pluginCards: @Composable () -> Unit = {},
     header: @Composable () -> Unit = {},
     onPasteImages: ((PastedImageContent) -> Unit)? = null,
     accountName: String = "",
@@ -164,7 +163,7 @@ fun WorkbenchScreen(
         onOpenSettings = onOpenSettings, onPickCamera = onPickCamera, onPickGallery = onPickGallery,
         onPickDocument = onPickDocument, onVoiceInput = onVoiceInput, onCancelRecording = onCancelRecording,
         onFinishRecording = onFinishRecording, onLogout = onLogout, onPasteImages = onPasteImages,
-        pluginCards = pluginCards, header = header, olderHistoryNotice = olderHistoryNotice, emptyTimelineMessage = "发送消息开始对话",
+        header = header, olderHistoryNotice = olderHistoryNotice, emptyTimelineMessage = "发送消息开始对话",
     )
     WorkbenchResponsiveHost(hostParams, availableWidthOverride, modifier)
 }
@@ -204,7 +203,6 @@ internal data class WorkbenchHostParams(
     val onFinishRecording: () -> Unit,
     val onLogout: () -> Unit,
     val onPasteImages: ((PastedImageContent) -> Unit)?,
-    val pluginCards: @Composable () -> Unit,
     val header: @Composable () -> Unit,
     val olderHistoryNotice: @Composable (String, () -> Unit) -> Unit,
     val emptyTimelineMessage: String,

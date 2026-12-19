@@ -5,19 +5,19 @@ import org.junit.Test
 
 class SettingsShortcutsTest {
     @Test fun nestedSameDepthShortcutsRestoreEachOriginWithoutAddingActivePages() {
-        var history = SettingsShortcutHistory().open("capability-a", "plugins")
-        history = history.open("plugins", "capability-b")
-        assertEquals("plugins", history.sourceFor("capability-b"))
+        var history = SettingsShortcutHistory().open("capability-a", "screen")
+        history = history.open("screen", "capability-b")
+        assertEquals("screen", history.sourceFor("capability-b"))
         history = history.pop()
-        assertEquals("capability-a", history.sourceFor("plugins"))
+        assertEquals("capability-a", history.sourceFor("screen"))
         history = history.pop()
         assertTrue(history.sources.isEmpty())
         assertTrue(history.targets.isEmpty())
     }
 
     @Test fun openingThePreviousOriginCollapsesTheReturnCycle() {
-        val history = SettingsShortcutHistory().open("plugins", "capability").open("capability", "plugins")
+        val history = SettingsShortcutHistory().open("screen", "capability").open("capability", "screen")
         assertTrue(history.sources.isEmpty())
-        assertNull(history.sourceFor("plugins"))
+        assertNull(history.sourceFor("screen"))
     }
 }

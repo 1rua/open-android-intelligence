@@ -6,17 +6,12 @@ import androidx.activity.BackEventCompat
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -32,22 +27,12 @@ import androidx.compose.ui.unit.dp
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.navigation.NavHostController
-import androidx.navigation.compose.NavHost
-import androidx.navigation.compose.composable
-import androidx.navigation.compose.rememberNavController
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.state.WorkbenchController
-import com.openandroidintelligence.encrypted.store.InMemoryOutboxPersistence
-import com.openandroidintelligence.kernel.*
-import com.openandroidintelligence.mobile.push.DevicePushRuntime
-import com.openandroidintelligence.mobile.push.EncryptedPushStateStore
-import com.openandroidintelligence.mobile.push.PushSystemAccess
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
-import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -122,7 +107,7 @@ class SettingsResponsiveHostRegressionTest {
                                 )
                             }
                         } else {
-                            PlatformSettingsDrawer(true, {}, environment, onRequestScreenCaptureAuthorization = {}) {}
+                            PlatformSettingsDrawer(true, {}, environment) {}
                         }
                     }
                 }
@@ -152,7 +137,7 @@ class SettingsResponsiveHostRegressionTest {
             CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(false)) {
                 MaterialTheme {
                     PlatformSettingsDrawer(
-                        open, { dismissals++; open = false }, environment, onRequestScreenCaptureAuthorization = {},
+                        open, { dismissals++; open = false }, environment,
                     ) { Text("登录页面") }
                 }
             }
@@ -285,14 +270,6 @@ class SettingsResponsiveHostRegressionTest {
         assertRealSettingsNavigation(840.dp, listOf(839.dp, 840.dp), reduceMotion = true)
     }
 
-    @Test fun loginSettingsMovesTheSameUnsavedPushDraftAndNavigationInBothDirections() {
-        assertPushDraftSurvivesResize(839.dp, listOf(840.dp, 839.dp, 840.dp), reduceMotion = false)
-    }
-
-    @Test fun loginSettingsMovesTheSameUnsavedPushDraftFromWideToCompactAndBack() {
-        assertPushDraftSurvivesResize(840.dp, listOf(839.dp, 840.dp, 839.dp), reduceMotion = true)
-    }
-
     private fun assertRealSettingsNavigation(initialWidth: Dp, widths: List<Dp>, reduceMotion: Boolean) {
         val environment = settingsEnvironment()
         val runtime: LocalSettingsRuntime? = null
@@ -309,7 +286,6 @@ class SettingsResponsiveHostRegressionTest {
                             open = open,
                             onDismiss = { dismissals++; open = false },
                             environment = environment,
-                            onRequestScreenCaptureAuthorization = {},
                         ) {
                             TextButton(onClick = { open = true }) { Text("打开设置") }
                         }
@@ -343,108 +319,6 @@ class SettingsResponsiveHostRegressionTest {
         }
     }
 
-    private fun assertPushDraftSurvivesResize(initialWidth: Dp, widths: List<Dp>, reduceMotion: Boolean) {
-        // 使用生产主动推送表单及 NavHost：未保存的保留时长、滚动和导航都在可移动内容内部。
-        // 独立内存队列只隔离 Android KeyStore 和账号，不向真实 Core 或设备发送请求。
-        val push = DevicePushRuntime(
-            EncryptedPushStateStore(
-                "resize-settings-test", InMemoryOutboxPersistence(), SecretKeySpec(ByteArray(32) { 1 }, "AES"),
-            ),
-            PushSystemAccess { true },
-        )
-        var width by mutableStateOf(initialWidth)
-        var open by mutableStateOf(false)
-        var disposals = 0
-        lateinit var navigation: NavHostController
-        compose.setContent {
-            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion)) {
-                MaterialTheme {
-                    Box(Modifier.size(width, 320.dp)) {
-                        PlatformSettingsDrawer(open = open, onDismiss = { open = false }, settingsContent = { presentation, onBack ->
-                            PushResizeNavigation(push, presentation, onBack, { navigation = it }) { disposals++ }
-                        }) {
-                            TextButton(onClick = { open = true }) { Text("打开设置") }
-                        }
-                    }
-                }
-            }
-        }
-        enterPushKeywordDraft()
-        val currentOffset = scrollOffset()
-        // 选择两种宿主都能到达的位置，避免内容变短后切换宿主触发合法的滚动上限钳制。
-        val targetOffset = 16f
-        compose.onNode(hasScrollAction() and !hasAnyAncestor(hasTestTag("settings-categories"))).performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, targetOffset - currentOffset) }
-        val originalNavigation = compose.runOnIdle { navigation }
-        val offset = scrollOffset()
-        assertEquals("编辑前须滚动生产表单", targetOffset, offset, 1f)
-        assertTrue(push.snapshot().configuration.sms.scope.keywords.isEmpty())
-        for (nextWidth in widths) {
-            compose.runOnIdle { width = nextWidth }
-            compose.onNodeWithTag("push-sms-enabled").assertExists()
-            // 不调用 performScrollTo，防止测试自己恢复丢失的滚动位置。
-            compose.onNodeWithTag("push-sms-input").assertTextContains("跨断点保留的草稿")
-            assertEquals("跨断点必须保持同一滚动位置", offset, scrollOffset(), 1f)
-            compose.runOnIdle {
-                assertSame("必须保留同一个导航控制器", originalNavigation, navigation)
-                assertEquals("push", navigation.currentDestination?.route)
-                assertEquals("设置内容不能被销毁重建", 0, disposals)
-                assertTrue("打开状态必须保留", open)
-            }
-            assertTrue(push.snapshot().configuration.sms.scope.keywords.isEmpty())
-        }
-        compose.onNodeWithContentDescription("返回").performClick()
-        compose.onNodeWithText("进入主动推送").assertIsDisplayed()
-        compose.runOnIdle { assertTrue("子页返回不能关闭面板", open) }
-        compose.onNodeWithText("关闭设置").performClick()
-        compose.onNodeWithText("打开设置").assertIsDisplayed()
-        for (nextWidth in widths) {
-            compose.runOnIdle { width = nextWidth }
-            compose.onNodeWithText("打开设置").assertIsDisplayed()
-            compose.onNodeWithText("短信主动推送").assertDoesNotExist()
-            compose.runOnIdle { assertFalse("已关闭设置不能因跨断点重新打开", open) }
-        }
-    }
-
-    private fun enterPushKeywordDraft() {
-        compose.onNodeWithText("打开设置").performClick()
-        compose.onNodeWithText("进入主动推送").performClick()
-        compose.waitUntil(5_000) { compose.onAllNodesWithTag("push-sms-enabled").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("push-sms-enabled").performScrollTo().performClick()
-        compose.waitUntil(5_000) { compose.onAllNodesWithTag("push-sms-mode-keywords").fetchSemanticsNodes().isNotEmpty() }
-        // 改变筛选模式立即生效，未添加的标签文本仍是草稿。
-        compose.onNodeWithTag("push-sms-mode-keywords").performScrollTo().performClick()
-        compose.waitUntil(5_000) { compose.onAllNodesWithTag("push-sms-input").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("push-sms-input").performScrollTo().performTextReplacement("跨断点保留的草稿")
-    }
-
-    @Composable
-    private fun PushResizeNavigation(
-        push: DevicePushRuntime,
-        presentation: SettingsPresentation,
-        onBack: () -> Unit,
-        onNavigation: (NavHostController) -> Unit,
-        onDisposed: () -> Unit,
-    ) {
-        val navController = rememberNavController()
-        SideEffect { onNavigation(navController) }
-        DisposableEffect(Unit) { onDispose { onDisposed() } }
-        NavHost(navController, startDestination = "overview") {
-            composable("overview") {
-                Column {
-                    TextButton(onClick = { navController.navigate("push") }) { Text("进入主动推送") }
-                    TextButton(onClick = onBack) { Text("关闭设置") }
-                }
-            }
-            composable("push") {
-                com.openandroidintelligence.mobile.settings.SettingsPageScaffold(
-                    "短信主动推送", presentation = presentation, onBack = { navController.popBackStack() },
-                ) { padding ->
-                    com.openandroidintelligence.mobile.push.PushSectionsTestContent(push, null, Modifier.padding(padding), presentation)
-                }
-            }
-        }
-    }
-
     private fun scrollOffset(): Float = compose.onNode(hasScrollAction() and !hasAnyAncestor(hasTestTag("settings-categories"))).fetchSemanticsNode()
         .config[SemanticsProperties.VerticalScrollAxisRange].value()
 
@@ -458,21 +332,7 @@ class SettingsResponsiveHostRegressionTest {
             { ConversationScope("profile", "gateway", "account", "installation") },
         )
 
-    private fun settingsEnvironment(): PlatformSettingsEnvironment {
-        val trustMode = DeveloperTrustMode()
-        val audit = AndroidAuditStore(InMemoryAuditSink())
-        val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
-        return PlatformSettingsEnvironment(
-            trustMode = trustMode, audit = audit, auditSink = InMemoryAuditSink(), allowDeveloperTrustMode = true,
-            kernel = PluginKernel(
-                hostEnvelope = HostEnvelope(primitives = emptySet()), phoneLimits = PhoneLimits(primitives = emptySet()),
-                runtimes = emptyMap(), audit = audit, trustMode = trustMode, nativeLoader = NativePluginLoader(trustMode),
-                providerSelector = CapabilityProviderSelector(phoneDefaults = emptyMap()),
-                grants = { grants.currentKernelGrant(it) },
-            ),
-            pairingGrants = grants, appearance = AppearancePreferences(context),
-        )
-    }
+    private fun settingsEnvironment(): PlatformSettingsEnvironment = nativeTestSettings()
 
     private class EmptyGateway : ConversationRepository {
         override suspend fun listConversations(scope: ConversationScope, page: PageRequest) = ConversationPage(emptyList(), null)

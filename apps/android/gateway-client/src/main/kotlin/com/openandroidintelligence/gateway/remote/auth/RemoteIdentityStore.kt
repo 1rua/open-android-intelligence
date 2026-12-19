@@ -9,9 +9,24 @@ import com.openandroidintelligence.gateway.remote.identity.RemoteStaticIdentity
 import com.openandroidintelligence.gateway.remote.identity.RemoteTokenPair
 import com.openandroidintelligence.gateway.remote.protocol.RemoteBase64Url
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
+import com.openandroidintelligence.gateway.remote.rpc.remoteOperation
+import com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
+
+internal inline fun <T> readProtectedCredential(block: () -> T): T = runCatching {
+    remoteOperation(block)
+}.getOrElse { failure ->
+    // 仅把截断、类型错误等记录损坏归入凭据错误，取消和其他异常继续向上传播。
+    if (failure is IndexOutOfBoundsException || failure is ClassCastException) corruptCredential(failure)
+    throw failure
+}.getOrElse(::corruptCredential)
+
+private fun corruptCredential(failure: Throwable): Nothing {
+    recordRemoteFailure("REMOTE_IDENTITY_CORRUPTED", failure)
+    throw RemoteIdentityCorruptedException()
+}
 
 /** 生产实现用加密文件/Keystore；接口要求 writeAtomic 不得半写入新凭据。 */
 interface RemoteIdentityPersistence {
@@ -93,11 +108,8 @@ class RemoteIdentityStore(
         if (key in revokedScopes) return null
         val ciphertext = persistence.read(key) ?: return null
         if (!protector.hasKey(key)) throw RemoteIdentityLockedException()
-        val plaintext = try { protector.open(key, ciphertext, scope.authenticatedData()) }
-        catch (_: Exception) { throw RemoteIdentityCorruptedException() }
-        return try { codec.decode(plaintext) }
-        catch (_: Exception) { throw RemoteIdentityCorruptedException() }
-        finally { plaintext.fill(0) }
+        val plaintext = readProtectedCredential { protector.open(key, ciphertext, scope.authenticatedData()) }
+        return try { readProtectedCredential { codec.decode(plaintext) } } finally { plaintext.fill(0) }
     }
 
     @Synchronized
@@ -148,8 +160,10 @@ class RemoteIdentityStore(
         pendingAccountCleanup += origin to accountId
         var failed = false
         scopes.forEach { scope ->
-            try { persistence.clear(scope.storageKey) }
-            catch (_: Exception) { failed = true }
+            remoteOperation { persistence.clear(scope.storageKey) }.onFailure {
+                recordRemoteFailure("REMOTE_CREDENTIAL_CLEANUP_FAILED", it)
+                failed = true
+            }
         }
         if (failed) throw RemoteCredentialCleanupException()
         pendingAccountCleanup -= origin to accountId

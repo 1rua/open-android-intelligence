@@ -23,7 +23,6 @@ import com.openandroidintelligence.conversation.components.SettingsTone
 import com.openandroidintelligence.conversation.components.SettingsSwitchItem
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
-import com.openandroidintelligence.gateway.remote.runtime.RemoteHostConnectionState
 import com.openandroidintelligence.gateway.remote.authproduction.AndroidRemoteIdentityProtector
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentialVault
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteInstallationIdentityStore
@@ -59,7 +58,7 @@ internal fun RemoteLoginAgentSelector(runtime: RemoteRuntime) {
             autoDiscoveredHost != sole.deviceId
         ) {
             autoDiscoveredHost = sole.deviceId
-            runtime.discover(sole)
+            runtime.inspectAvailableAgents(sole)
         }
     }
 
@@ -168,7 +167,6 @@ internal fun RemoteConnectionSettingsScreen(
 ) {
     val agentConn by runtime.agentConnection.collectAsState()
     val client by runtime.accountRuntime.state.collectAsState()
-    val host by runtime.accountRuntime.hostState.collectAsState()
     var confirmLogout by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
     val installation = remember(context) { RemoteInstallationIdentityStore(context) }
@@ -205,7 +203,7 @@ internal fun RemoteConnectionSettingsScreen(
             RemoteHostAndAgentSections(runtime, agentConn)
             AccountManagement(agentConn.account?.accountId) { confirmLogout = true }
             SectionLabel(stringResource(UiR.string.conn_section_security))
-            RemoteTransportSecurityCard(agentConn.account?.origin, client, host)
+            RemoteTransportSecurityCard(agentConn.account?.origin, client)
         }
     }
     if (confirmLogout) {
@@ -216,11 +214,11 @@ internal fun RemoteConnectionSettingsScreen(
     }
 }
 
-/** 开关只写入本次账号授权，设备能力和插件后台权限继续独立校验。 */
+/** 开关只写入本次账号授权，手机动作仍由本机权限决定。 */
 @Composable
 internal fun RemoteHostStandbySetting(connection: RemoteAccountConnection, account: RemoteActiveAccount?) {
     val active by connection.account.collectAsState()
-    val registered by connection.hostStandby.collectAsState()
+    val failure by connection.clientFailureSnapshot.collectAsState()
     val standby by connection.hostStandbyEnabled.collectAsState()
     val scope = rememberCoroutineScope()
     var pending by remember(account) { mutableStateOf(false) }
@@ -232,7 +230,7 @@ internal fun RemoteHostStandbySetting(connection: RemoteAccountConnection, accou
         headline = stringResource(UiR.string.remote_allow_background),
         supporting = if (failed) description + "\n" + stringResource(UiR.string.common_status_failed) else description,
         checked = checked,
-        enabled = current && (registered || checked) && !pending,
+        enabled = current && standbyEditable(failure?.account == account, checked, pending),
         onCheckedChange = { requested ->
             if (account != null && !pending) {
                 pending = true
@@ -245,6 +243,9 @@ internal fun RemoteHostStandbySetting(connection: RemoteAccountConnection, accou
         },
     )
 }
+
+private fun standbyEditable(failed: Boolean, checked: Boolean, pending: Boolean) =
+    BuildConfig.ALLOW_PHONE_CONTROL && (!failed || checked) && !pending
 
 @Composable
 private fun AccountManagement(accountId: String?, onLogout: () -> Unit) {
@@ -265,10 +266,9 @@ private fun AccountManagement(accountId: String?, onLogout: () -> Unit) {
 private fun RemoteTransportSecurityCard(
     origin: String?,
     client: RemoteAccountConnectionState,
-    host: RemoteHostConnectionState,
 ) {
     SettingsSegmentedList(1) {
-        val connected = client == RemoteAccountConnectionState.CONNECTED || host == RemoteHostConnectionState.ONLINE
+        val connected = client == RemoteAccountConnectionState.CONNECTED
         val address = origin?.let(ServiceAddress::parse).takeIf { connected }
         SettingsListItem(
             stringResource(UiR.string.conn_item_transport_encryption),
@@ -360,13 +360,11 @@ private suspend fun saveRemoteDeviceName(
 internal fun RemoteConnectionDiagnosticsScreen(runtime: RemoteRuntime, presentation: SettingsPresentation, onBack: () -> Unit) {
     val agentConn by runtime.agentConnection.collectAsState()
     val client by runtime.accountRuntime.state.collectAsState()
-    val host by runtime.accountRuntime.hostState.collectAsState()
     SettingsPageScaffold(stringResource(UiR.string.conn_item_diagnostics), presentation, onBack) { padding ->
         SettingsPageColumn(padding) {
             SectionLabel(stringResource(UiR.string.conn_section_status_diagnostics))
             SettingsSegmentedList(
                 { SettingsListItem(stringResource(UiR.string.remote_client_role), supporting = remoteClientLabel(client)) },
-                { SettingsListItem(stringResource(UiR.string.remote_host_role), supporting = remoteHostLabel(host)) },
                 {
                     SettingsListItem(
                         stringResource(UiR.string.conn_item_current_agent),
@@ -394,12 +392,4 @@ private fun remoteClientLabel(state: RemoteAccountConnectionState): String = str
     RemoteAccountConnectionState.CONNECTING -> UiR.string.remote_role_connecting
     RemoteAccountConnectionState.CONNECTED -> UiR.string.remote_role_connected
     RemoteAccountConnectionState.DISCONNECTED -> UiR.string.remote_role_disconnected
-})
-
-@Composable
-private fun remoteHostLabel(state: RemoteHostConnectionState): String = stringResource(when (state) {
-    RemoteHostConnectionState.STOPPED -> UiR.string.remote_role_stopped
-    RemoteHostConnectionState.CONNECTING -> UiR.string.remote_role_connecting
-    RemoteHostConnectionState.ONLINE -> UiR.string.remote_role_online
-    RemoteHostConnectionState.FAILED -> UiR.string.remote_role_failed
 })

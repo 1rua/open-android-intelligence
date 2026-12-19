@@ -4,6 +4,8 @@ import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.mobile.assistant.AssistantAttachmentDraftCoordinator
+import com.openandroidintelligence.mobile.assistant.AssistantConversationWorkspace
 import java.io.ByteArrayInputStream
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -16,8 +18,8 @@ class BubbleAttachmentDraftCoordinatorTest {
     @Test fun bubbleDraftsUseTheSharedUploaderWithoutAdoptingOrDeletingMainDrafts() = runBlocking {
         val delegate = Uploads()
         val mainDraft = delegate.prepare(selection("main.pdf"))
-        val bubble = BubbleAttachmentDraftCoordinator(delegate)
-        val anotherBubble = BubbleAttachmentDraftCoordinator(delegate)
+        val bubble = AssistantAttachmentDraftCoordinator(delegate)
+        val anotherBubble = AssistantAttachmentDraftCoordinator(delegate)
         assertTrue(bubble.restoredDrafts().isEmpty())
 
         val draft = bubble.prepare(selection("bubble.pdf"))
@@ -49,7 +51,7 @@ class BubbleAttachmentDraftCoordinatorTest {
         val uploads = Uploads()
         val host = Host()
         val main = controller(scope, host, uploads)
-        val bubble = controller(scope, host, BubbleAttachmentDraftCoordinator(uploads))
+        val bubble = controller(scope, host, AssistantAttachmentDraftCoordinator(uploads))
         try {
             main.openThread("main")
             main.editDraft("主窗口草稿")
@@ -94,7 +96,7 @@ class BubbleAttachmentDraftCoordinatorTest {
     @Test fun removingABubbleDraftDiscardsOnlyItsOwnSharedUpload() = runBlocking {
         val delegate = Uploads()
         val main = delegate.prepare(selection("main.pdf"))
-        val bubble = BubbleAttachmentDraftCoordinator(delegate)
+        val bubble = AssistantAttachmentDraftCoordinator(delegate)
         val own = bubble.prepare(selection("bubble.pdf"))
         bubble.discard(own.id.value)
         assertEquals(listOf(own.id.value), delegate.discarded)
@@ -107,20 +109,22 @@ class BubbleAttachmentDraftCoordinatorTest {
         val scope = CoroutineScope(job + Dispatchers.Unconfined)
         val uploads = Uploads()
         val mainDraft = uploads.prepare(selection("main.pdf"))
-        val coordinators = mutableListOf<BubbleAttachmentDraftCoordinator>()
-        val workspace = BubbleConversationWorkspace("profile", "account") { bubbleTarget ->
-            val attachments = BubbleAttachmentDraftCoordinator(uploads).also { coordinators += it }
-            controller(scope, Host(), attachments).also { it.openThread(bubbleTarget.conversationId) }
-        }
+        val coordinators = mutableListOf<AssistantAttachmentDraftCoordinator>()
+        val workspace = AssistantConversationWorkspace("profile", "account", null, scope, create = {
+            val attachments = AssistantAttachmentDraftCoordinator(uploads).also { coordinators += it }
+            controller(scope, Host(), attachments)
+        })
         try {
-            val first = workspace.open(ReplyNotificationTarget("profile", "account", "first"))!!
+            val firstTarget = ReplyNotificationTarget("profile", "account", "first")
+            val first = workspace.openBubble(firstTarget)!!
             first.addAttachment(selection("first.pdf"))
             val firstDraft = first.state.value.attachments.single().id.value
-            assertTrue(workspace.release(first))
+            workspace.release(firstTarget.bubbleSessionToken())
+            assertFalse(first.state.value.isOnline)
             coordinators.first().close(scope).join()
             assertEquals(listOf(firstDraft), uploads.discarded)
 
-            val second = workspace.open(ReplyNotificationTarget("profile", "account", "second"))!!
+            val second = workspace.openBubble(ReplyNotificationTarget("profile", "account", "second"))!!
             second.addAttachment(selection("second.pdf"))
             val secondDraft = second.state.value.attachments.single().id.value
             workspace.close()
@@ -135,7 +139,7 @@ class BubbleAttachmentDraftCoordinatorTest {
 
     @Test fun closingAnAlreadyCancelledSessionStillReclaimsItsBubbleUploadsExactlyOnce() = runBlocking {
         val uploads = Uploads()
-        val bubble = BubbleAttachmentDraftCoordinator(uploads)
+        val bubble = AssistantAttachmentDraftCoordinator(uploads)
         val draft = bubble.prepare(selection("bubble.pdf"))
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         scope.cancel()
@@ -148,14 +152,14 @@ class BubbleAttachmentDraftCoordinatorTest {
 
     @Test fun closingWhilePreparationCompletesReclaimsTheLateDraft() = runBlocking {
         val uploads = Uploads().apply { prepared = CompletableDeferred() }
-        val bubble = BubbleAttachmentDraftCoordinator(uploads)
+        val bubble = AssistantAttachmentDraftCoordinator(uploads)
         val preparing = async { bubble.prepare(selection("late.pdf")) }
         yield()
         bubble.close(this).join()
         uploads.prepared!!.complete(Unit)
         val failure = runCatching { preparing.await() }.exceptionOrNull()
         assertTrue(failure is CancellationException)
-        assertEquals("BUBBLE_ATTACHMENTS_CLOSED", failure?.message)
+        assertEquals("ASSISTANT_ATTACHMENTS_CLOSED", failure?.message)
         assertEquals(1, uploads.discarded.size)
         assertTrue(uploads.restoredDrafts().isEmpty())
     }
@@ -167,7 +171,7 @@ class BubbleAttachmentDraftCoordinatorTest {
         },
         { ConversationScope("profile", "gateway", "account", "install") },
         attachmentCoordinator = uploads,
-        onClosed = { (uploads as? BubbleAttachmentDraftCoordinator)?.close(scope) },
+        onClosed = { (uploads as? AssistantAttachmentDraftCoordinator)?.close(scope) },
         replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false),
         mediaDispatcher = Dispatchers.Unconfined,
     )

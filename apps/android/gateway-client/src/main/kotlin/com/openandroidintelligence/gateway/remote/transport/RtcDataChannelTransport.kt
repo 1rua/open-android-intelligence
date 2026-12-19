@@ -3,6 +3,8 @@ package com.openandroidintelligence.gateway.remote.transport
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog.RtcWarning
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.rpc.remoteOperation
+import com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure
 import com.openandroidintelligence.gateway.remote.rpc.closeRemoteConnectionResources
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -61,14 +63,16 @@ class RtcDataChannelTransport(
                     val message = incoming.decode(bytes) ?: return
                     message to messageHandlers.toList()
                 }
-            } catch (_: Exception) {
+            } catch (failure: RtcTransportException) {
+                recordRemoteFailure("RTC_CHUNK_INVALID", failure)
                 closeWithCode("RTC_CHUNK_INVALID")
                 return
             }
             // 不持有载体锁调用业务回调，避免业务关闭与 native 回调相互等待。
             for (handler in delivery.second) {
                 if (isClosed()) return
-                try { handler(delivery.first.copyOf()) } catch (_: Exception) {
+                remoteOperation { handler(delivery.first.copyOf()) }.onFailure { failure ->
+                    recordRemoteFailure("RTC_MESSAGE_HANDLER_FAILED", failure)
                     closeWithCode("RTC_MESSAGE_HANDLER_FAILED")
                     return
                 }
@@ -87,10 +91,11 @@ class RtcDataChannelTransport(
             fail("RTC_CHANNEL_BINDING_INVALID")
         }
         job.invokeOnCompletion { closeWithCode("RTC_OWNER_CANCELLED") }
-        try {
+        remoteOperation {
             port.observe(observer)
             observer.onStateChanged(identity, port.state)
-        } catch (_: Exception) {
+        }.onFailure { failure ->
+            recordRemoteFailure("RTC_ADOPTION_FAILED", failure)
             closeWithCode("RTC_ADOPTION_FAILED")
             fail("RTC_ADOPTION_FAILED")
         }
@@ -111,11 +116,11 @@ class RtcDataChannelTransport(
     ) = sends.runOwned(plaintext) { owned ->
         requireOpen()
         currentCoroutineContext().ensureActive()
-        try {
+        runCatching {
             val encrypted = encrypt(owned)
             currentCoroutineContext().ensureActive()
             sendFrames(encrypted)
-        } catch (failure: Exception) {
+        }.getOrElse { failure ->
             invalidateCipher()
             closeWithCode(if (failure is CancellationException) "RTC_SEND_CANCELLED" else "RTC_SEND_FAILED")
             throw failure
@@ -147,7 +152,7 @@ class RtcDataChannelTransport(
     }
 
     private suspend fun sendFrames(ciphertexts: List<ByteArray>) {
-        try {
+        runCatching {
             for (ciphertext in ciphertexts) {
                 requireOpen()
                 for (frame in outgoing.encode(ciphertext)) {
@@ -159,7 +164,8 @@ class RtcDataChannelTransport(
                 synchronized(lock) { sentBytes += ciphertext.size }
             }
             armWatchdog()
-        } catch (failure: Exception) {
+        }.onFailure { failure ->
+            if (failure !is Exception) throw failure
             closeWithCode(if (failure is CancellationException) "RTC_SEND_CANCELLED" else "RTC_SEND_FAILED")
             if (failure is CancellationException || failure is RtcTransportException) throw failure
             fail("RTC_SEND_FAILED")

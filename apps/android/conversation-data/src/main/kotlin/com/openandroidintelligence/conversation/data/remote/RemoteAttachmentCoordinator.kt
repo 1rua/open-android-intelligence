@@ -86,7 +86,7 @@ class RemoteAttachmentCoordinator(
         states[id] = MutableStateFlow(AttachmentDraftState(draft.id, draft.state))
         if (!selection.recoverAfterRestart) ephemeral += id
         jobs[id] = shared.localScope.launch {
-            try {
+            remoteOperation {
                 val context = currentCoroutineContext()
                 val staged = staging.stage(selection, { bytes -> states[id]?.value = AttachmentDraftState(draft.id,
                     AttachmentState.LOCAL_PREPARING, transferredBytes = bytes) }, { !context.isActive })
@@ -94,8 +94,7 @@ class RemoteAttachmentCoordinator(
                 drafts[id] = draft.copy(sizeBytes = staged.sizeBytes, sha256 = "sha256:${staged.sha256Hex}", state = AttachmentState.VERIFIED)
                 persist()
                 states[id]?.value = AttachmentDraftState(draft.id, AttachmentState.VERIFIED, 1f, staged.sizeBytes, staged.sizeBytes)
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { states[id]?.value = AttachmentDraftState(draft.id, AttachmentState.RETRYABLE_FAILURE, errorMessage = "ATTACHMENT_READ_FAILED") }
+            }.onFailure { readFailed(id) }
         }
         return draft
     }
@@ -109,12 +108,17 @@ class RemoteAttachmentCoordinator(
         if (uploads[draftId]?.phase?.let { it != RemoteAttachmentUploadPhase.CONFIRMED } == true) return
         val staged = content[draftId] ?: return
         jobs[draftId] = shared.localScope.launch {
-            try {
+            remoteOperation {
                 staging.openStream(staged.id).use { stream -> val buffer = ByteArray(64 * 1024); while (stream.read(buffer) >= 0) currentCoroutineContext().ensureActive() }
                 states[draftId]?.value = AttachmentDraftState(AttachmentDraftId(draftId), AttachmentState.VERIFIED)
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { states[draftId]?.value = AttachmentDraftState(AttachmentDraftId(draftId), AttachmentState.RETRYABLE_FAILURE, errorMessage = "ATTACHMENT_READ_FAILED") }
+            }.onFailure { readFailed(draftId) }
         }
+    }
+
+    private fun readFailed(draftId: String) {
+        states[draftId]?.value = AttachmentDraftState(
+            AttachmentDraftId(draftId), AttachmentState.RETRYABLE_FAILURE, errorMessage = "ATTACHMENT_READ_FAILED",
+        )
     }
     override suspend fun discard(draftId: String) { releaseAfterSubmit(draftId) }
     override suspend fun releaseAfterSubmit(draftId: String) {
@@ -153,74 +157,58 @@ class RemoteAttachmentCoordinator(
         current()
         val draft = drafts[draftId] ?: throw RemoteSessionException("ATTACHMENT_NOT_FOUND")
         val staged = content[draftId] ?: throw RemoteSessionException("ATTACHMENT_NOT_FOUND")
-        val image = draft.mediaType.startsWith("image/", ignoreCase = true)
-        if (image) {
-            val bytes = withContext(Dispatchers.IO) { staging.openStream(staged.id).use { it.readBytes() } }
-            try {
-                val base64 = Base64.getEncoder().encodeToString(bytes)
-                return listOf(
-                    obj(
-                        "type" to "image",
-                        "mimeType" to draft.mediaType,
-                        "mediaType" to draft.mediaType,
-                        "data" to base64,
-                        "source" to obj(
-                            "type" to "base64",
-                            "media_type" to draft.mediaType,
-                            "data" to base64,
-                        ),
-                    ),
-                )
-            } finally { bytes.fill(0) }
-        }
+        if (draft.mediaType.startsWith("image/", ignoreCase = true)) return inlineImage(staged, draft)
         if ("workspace.upload.v1" !in carrier.channel.capabilities) throw RemoteSessionException("WORKSPACE_UPLOAD_UNSUPPORTED")
-        val native = RemoteLocalIds.decode(localConversationId)
-        val publicSession = when (carrier.backend) {
-            "harness" -> native
-            "codex" -> "codex:$native"
-            "antigravity" -> "acp:$native"
-            else -> if (native.startsWith("${carrier.backend}:")) native else "${carrier.backend}:$native"
-        }
+        val publicSession = publicSessionId(carrier.backend, RemoteLocalIds.decode(localConversationId))
         val prior = uploads[draftId]
-        if (prior != null) {
-            if (prior.authority != authority || prior.conversationId != localConversationId ||
-                prior.sizeBytes != staged.sizeBytes || prior.sha256Hex != staged.sha256Hex) throw java.io.IOException("REMOTE_ATTACHMENT_SCOPE_MISMATCH")
-            if (prior.phase == RemoteAttachmentUploadPhase.CONFIRMED) return confirmedContent(localConversationId, draftId, prior)
-            // 公开 commit 只在原 peer 内幂等；无查询接口，也不能跨重启或跨连接重放 mutation。
-            if (prior.phase != RemoteAttachmentUploadPhase.COMMIT_UNKNOWN || prior.uploadId !in recoverableUploads ||
-                prior.connectionId != connection.connectionId || prior.connectionGeneration != connection.generation)
-                throw java.io.IOException("REMOTE_ATTACHMENT_OUTCOME_UNKNOWN")
-            return commit(localConversationId, publicSession, draftId, prior)
-        }
+        if (prior != null) return resumeUpload(localConversationId, draftId, publicSession, prior, staged)
+        return upload(localConversationId, draftId, publicSession, draft, staged)
+    }
+
+    private suspend fun inlineImage(staged: StagedAttachmentContent, draft: AttachmentDraft): List<JsonValue> {
+        val bytes = withContext(Dispatchers.IO) { staging.openStream(staged.id).use { it.readBytes() } }
+        try {
+            val base64 = Base64.getEncoder().encodeToString(bytes)
+            return listOf(
+                obj(
+                    "type" to "image",
+                    "mimeType" to draft.mediaType,
+                    "mediaType" to draft.mediaType,
+                    "data" to base64,
+                    "source" to obj(
+                        "type" to "base64",
+                        "media_type" to draft.mediaType,
+                        "data" to base64,
+                    ),
+                ),
+            )
+        } finally { bytes.fill(0) }
+    }
+
+    private suspend fun resumeUpload(
+        localConversationId: String, draftId: String, publicSession: String, prior: RemoteAttachmentUpload, staged: StagedAttachmentContent,
+    ): List<JsonValue> {
+        if (prior.authority != authority || prior.conversationId != localConversationId ||
+            prior.sizeBytes != staged.sizeBytes || prior.sha256Hex != staged.sha256Hex) throw java.io.IOException("REMOTE_ATTACHMENT_SCOPE_MISMATCH")
+        if (prior.phase == RemoteAttachmentUploadPhase.CONFIRMED) return confirmedContent(localConversationId, draftId, prior)
+        // 公开 commit 只在原 peer 内幂等；无查询接口，也不能跨重启或跨连接重放 mutation。
+        if (prior.phase != RemoteAttachmentUploadPhase.COMMIT_UNKNOWN || prior.uploadId !in recoverableUploads ||
+            prior.connectionId != connection.connectionId || prior.connectionGeneration != connection.generation)
+            throw java.io.IOException("REMOTE_ATTACHMENT_OUTCOME_UNKNOWN")
+        return commit(localConversationId, publicSession, draftId, prior)
+    }
+
+    private suspend fun upload(
+        localConversationId: String, draftId: String, publicSession: String, draft: AttachmentDraft, staged: StagedAttachmentContent,
+    ): List<JsonValue> {
         val record = RemoteAttachmentUpload(authority, localConversationId, UUID.randomUUID().toString(),
             connection.connectionId, connection.generation, RemoteAttachmentUploadPhase.PREPARING, staged.sizeBytes, staged.sha256Hex)
         uploads[draftId] = record
         persist()
         val upload = record.uploadId
-        val rpc = carrier.channel
         var commitDispatched = false
-        try {
-            val opened = rpc.invoke("workspace.upload.open", obj("sessionId" to publicSession, "uploadId" to upload,
-                "name" to draft.filename, "totalBytes" to staged.sizeBytes))
-            current()
-            val chunkBytes = opened.number("chunkBytes")?.takeIf { it in 1..65_536 }?.toInt()
-                ?: throw RemoteSessionException("REMOTE_UPLOAD_INVALID")
-            if (opened.text("uploadId") != upload) throw RemoteSessionException("REMOTE_UPLOAD_INVALID")
-            staging.openStream(staged.id).use { stream ->
-                val buffer = ByteArray(chunkBytes)
-                var offset = 0L
-                try {
-                    while (offset < staged.sizeBytes) {
-                        val count = withContext(Dispatchers.IO) { stream.read(buffer, 0, minOf(chunkBytes.toLong(), staged.sizeBytes - offset).toInt()) }
-                        if (count <= 0) throw RemoteSessionException("ATTACHMENT_READ_FAILED")
-                        val result = rpc.invoke("workspace.upload.chunk", obj("sessionId" to publicSession, "uploadId" to upload,
-                            "offset" to offset, "data" to Base64.getEncoder().encodeToString(buffer.copyOf(count))))
-                        current()
-                        offset += count
-                        if (result.text("uploadId") != upload || result.number("receivedBytes") != offset) throw RemoteSessionException("REMOTE_UPLOAD_INVALID")
-                    }
-                } finally { buffer.fill(0) }
-            }
+        return runCatching {
+            sendChunks(publicSession, upload, draft, staged)
             current()
             // 在发送 commit 前落盘，崩溃只能留下未知，不能留下可重新 create 的假失败。
             val unknown = record.copy(phase = RemoteAttachmentUploadPhase.COMMIT_UNKNOWN)
@@ -228,20 +216,53 @@ class RemoteAttachmentCoordinator(
             persist()
             recoverableUploads += upload
             commitDispatched = true
-            return commit(localConversationId, publicSession, draftId, unknown)
-        } catch (cause: Exception) {
-            if (!commitDispatched) {
-                // open/chunk 从不发布文件；仍只中止原上传，确认中止后才允许新的上传身份。
-                val aborted = withContext(NonCancellable) { runCatching {
-                    rpc.invoke("workspace.upload.abort", obj("sessionId" to publicSession, "uploadId" to upload), timeoutMs = 5_000)
-                }.isSuccess }
-                if (aborted) { uploads.remove(draftId); persist() }
-                else {
-                    markUnknown(draftId)
-                    if (cause !is CancellationException) throw java.io.IOException("REMOTE_ATTACHMENT_OUTCOME_UNKNOWN", cause)
-                }
-            }
+            commit(localConversationId, publicSession, draftId, unknown)
+        }.getOrElse { cause ->
+            if (cause is Exception && !commitDispatched) abortUpload(draftId, publicSession, upload, cause)
             throw cause
+        }
+    }
+
+    private suspend fun sendChunks(publicSession: String, upload: String, draft: AttachmentDraft, staged: StagedAttachmentContent) {
+        val rpc = carrier.channel
+        val opened = rpc.invoke("workspace.upload.open", obj("sessionId" to publicSession, "uploadId" to upload,
+            "name" to draft.filename, "totalBytes" to staged.sizeBytes))
+        current()
+        val chunkBytes = opened.number("chunkBytes")?.takeIf { it in 1..65_536 }?.toInt()
+            ?: throw RemoteSessionException("REMOTE_UPLOAD_INVALID")
+        if (opened.text("uploadId") != upload) throw RemoteSessionException("REMOTE_UPLOAD_INVALID")
+        writeUpload(publicSession, upload, staged, chunkBytes)
+    }
+
+    private suspend fun writeUpload(publicSession: String, upload: String, staged: StagedAttachmentContent, chunkBytes: Int) {
+        val rpc = carrier.channel
+        staging.openStream(staged.id).use { stream ->
+            val buffer = ByteArray(chunkBytes)
+            var offset = 0L
+            try {
+                while (offset < staged.sizeBytes) {
+                    val count = withContext(Dispatchers.IO) { stream.read(buffer, 0, minOf(chunkBytes.toLong(), staged.sizeBytes - offset).toInt()) }
+                    if (count <= 0) throw RemoteSessionException("ATTACHMENT_READ_FAILED")
+                    val result = rpc.invoke("workspace.upload.chunk", obj("sessionId" to publicSession, "uploadId" to upload,
+                        "offset" to offset, "data" to Base64.getEncoder().encodeToString(buffer.copyOf(count))))
+                    current()
+                    offset += count
+                    if (result.text("uploadId") != upload || result.number("receivedBytes") != offset) throw RemoteSessionException("REMOTE_UPLOAD_INVALID")
+                }
+            } finally { buffer.fill(0) }
+        }
+    }
+
+    private suspend fun abortUpload(draftId: String, publicSession: String, upload: String, cause: Exception) {
+        val rpc = carrier.channel
+        // open/chunk 从不发布文件；仍只中止原上传，确认中止后才允许新的上传身份。
+        val aborted = withContext(NonCancellable) { runCatching {
+            rpc.invoke("workspace.upload.abort", obj("sessionId" to publicSession, "uploadId" to upload), timeoutMs = 5_000)
+        }.isSuccess }
+        if (aborted) { uploads.remove(draftId); persist() }
+        else {
+            markUnknown(draftId)
+            if (cause !is CancellationException) throw java.io.IOException("REMOTE_ATTACHMENT_OUTCOME_UNKNOWN", cause)
         }
     }
 
@@ -253,7 +274,7 @@ class RemoteAttachmentCoordinator(
     }
 
     private suspend fun commit(localConversationId: String, publicSession: String, draftId: String, record: RemoteAttachmentUpload): List<JsonValue> {
-        try {
+        return runCatching {
             current()
             val result = carrier.channel.invoke("workspace.upload.commit", obj("sessionId" to publicSession, "uploadId" to record.uploadId))
             current()
@@ -267,13 +288,12 @@ class RemoteAttachmentCoordinator(
             drafts.computeIfPresent(draftId) { _, old -> old.copy(state = AttachmentState.VERIFIED, errorMessage = null) }
             persist()
             states[draftId]?.value = AttachmentDraftState(AttachmentDraftId(draftId), AttachmentState.VERIFIED)
-            return confirmedContent(localConversationId, draftId, confirmed)
-        } catch (cancelled: CancellationException) {
+            confirmedContent(localConversationId, draftId, confirmed)
+        }.getOrElse { failure ->
+            if (failure !is Exception) throw failure
             markUnknown(draftId)
-            throw cancelled
-        } catch (_: Exception) {
-            markUnknown(draftId)
-            throw java.io.IOException("REMOTE_ATTACHMENT_OUTCOME_UNKNOWN")
+            if (failure is CancellationException) throw failure
+            throw java.io.IOException("REMOTE_ATTACHMENT_OUTCOME_UNKNOWN", failure)
         }
     }
 

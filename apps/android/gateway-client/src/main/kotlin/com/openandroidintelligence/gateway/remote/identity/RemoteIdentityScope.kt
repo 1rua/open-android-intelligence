@@ -3,6 +3,7 @@ package com.openandroidintelligence.gateway.remote.identity
 import com.openandroidintelligence.gateway.remote.crypto.NoiseIkChannel
 import com.openandroidintelligence.gateway.remote.protocol.RemoteBase64Url
 import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure
 import java.net.URI
 import java.nio.CharBuffer
 import java.nio.charset.CharacterCodingException
@@ -31,7 +32,10 @@ data class RemoteIdentityScope(
         strictIdentityUtf8(origin)
         strictIdentityUtf8(accountId)
         require(origin.all { it.code in 0x21..0x7e }) { "REMOTE_ORIGIN_NOT_CANONICAL" }
-        val uri = try { URI(origin) } catch (_: Exception) { throw IllegalArgumentException("REMOTE_ORIGIN_INVALID") }
+        val uri = try { URI(origin) } catch (failure: java.net.URISyntaxException) {
+            recordRemoteFailure("REMOTE_ORIGIN_INVALID", failure)
+            throw IllegalArgumentException("REMOTE_ORIGIN_INVALID")
+        }
         require(uri.scheme in setOf("https", "http") && uri.host != null && uri.host == uri.host.lowercase(Locale.ROOT) &&
             uri.rawUserInfo == null && uri.rawPath.isNullOrEmpty() && uri.rawQuery == null && uri.rawFragment == null &&
             uri.port in -1..65535 && uri.port != (if (uri.scheme == "https") 443 else 80) &&
@@ -52,7 +56,8 @@ private fun strictIdentityUtf8(value: String): ByteArray = try {
         .onUnmappableCharacter(CodingErrorAction.REPORT)
         .encode(CharBuffer.wrap(value))
     ByteArray(encoded.remaining()).also(encoded::get)
-} catch (_: CharacterCodingException) {
+} catch (failure: CharacterCodingException) {
+    recordRemoteFailure("REMOTE_SCOPE_UNICODE_INVALID", failure)
     throw IllegalArgumentException("REMOTE_SCOPE_UNICODE_INVALID")
 }
 

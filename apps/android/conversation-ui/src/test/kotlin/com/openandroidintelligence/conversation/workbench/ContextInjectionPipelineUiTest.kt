@@ -59,6 +59,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import com.openandroidintelligence.conversation.state.Loadable
 
 /**
  * UI 与控制器全链路一致性回归测试：
@@ -93,9 +94,20 @@ class ContextInjectionPipelineUiTest {
     fun `本地发送回显与实时流和HTTP历史与本地冷启动四条路径投影完全一致且保留合法卡片`() {
         val threadId = "thread-consistency"
         val eventsFlow = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 32)
-        val sentMessages = mutableListOf<OutgoingMessage>()
 
-        val mixedServerMessages = listOf(
+        val messages = mixedMessages(threadId)
+        val fakePersistence = RestoredTimeline(threadId, messages)
+        val repo = LiveConversation(threadId, messages, eventsFlow)
+        val onlineController = openController(repo, fakePersistence, approvals = true)
+        val httpEntries = assertOnlineHistory(onlineController, threadId)
+        val wrappedDraft = assertLocalEcho(onlineController, repo)
+        assertPartialTag(onlineController, threadId, eventsFlow)
+        completeReply(threadId, eventsFlow)
+        assertLiveCards(onlineController)
+        assertColdHistory(threadId, fakePersistence, httpEntries, wrappedDraft)
+    }
+
+    private fun mixedMessages(threadId: String) = listOf(
             TimelineMessage("m-sys", "system", listOf(MessagePart.Text("System bootstrap")), 10L, conversationId = ConversationId(threadId)),
             TimelineMessage("m-dev", "developer", listOf(MessagePart.Text("Developer spec")), 15L, conversationId = ConversationId(threadId)),
             TimelineMessage("m-missing-sender", "", listOf(MessagePart.Text("Blank sender ghost")), 18L, conversationId = ConversationId(threadId)),
@@ -130,94 +142,105 @@ class ContextInjectionPipelineUiTest {
             ),
         )
 
-        var httpTimeline = mixedServerMessages
-        val fakePersistence = object : AwaitableWorkbenchPersistence {
-            var checkpoint: WorkbenchCheckpoint? = null
-            val sendAtoms = mutableMapOf<String, List<LocalSendAtom>>()
-            override fun load(): WorkbenchCheckpoint? = checkpoint
-            override fun save(checkpoint: WorkbenchCheckpoint) {
-                this.checkpoint = checkpoint
-            }
-            override fun loadSendAtoms(conversationId: String): List<LocalSendAtom> = sendAtoms[conversationId].orEmpty()
-            override fun saveSendAtoms(conversationId: String, atoms: List<LocalSendAtom>) {
-                sendAtoms[conversationId] = atoms
-            }
-            override suspend fun loadConversations() = ConversationPage(
-                listOf(ConversationSummary(ConversationId(threadId), "<system-reminder>x</system-reminder>\n一致性排查会话", 100L)),
-                null,
-            )
-            override suspend fun loadTimeline(conversationId: String) = TimelinePage(mixedServerMessages, null)
-            override suspend fun loadKnownMediaMessages(): List<TimelineMessage> = emptyList()
-            override suspend fun saveCheckpoint(checkpoint: WorkbenchCheckpoint) {
-                this.checkpoint = checkpoint
-            }
-            override suspend fun saveSendAtomsDurably(conversationId: String, atoms: List<LocalSendAtom>) {
-                sendAtoms[conversationId] = atoms
-            }
-            override suspend fun flush() = Unit
-            override suspend fun closeStore() = Unit
+    private class RestoredTimeline(
+        private val threadId: String,
+        private val mixedServerMessages: List<TimelineMessage>,
+    ) : AwaitableWorkbenchPersistence {
+        var checkpoint: WorkbenchCheckpoint? = null
+        val sendAtoms = mutableMapOf<String, List<LocalSendAtom>>()
+        override fun load(): WorkbenchCheckpoint? = checkpoint
+        override fun save(checkpoint: WorkbenchCheckpoint) {
+            this.checkpoint = checkpoint
         }
+        override fun loadSendAtoms(conversationId: String): List<LocalSendAtom> = sendAtoms[conversationId].orEmpty()
+        override fun saveSendAtoms(conversationId: String, atoms: List<LocalSendAtom>) {
+            sendAtoms[conversationId] = atoms
+        }
+        override suspend fun loadConversations() = ConversationPage(
+            listOf(ConversationSummary(ConversationId(threadId), "<system-reminder>x</system-reminder>\n一致性排查会话", 100L)),
+            null,
+        )
+        override suspend fun loadTimeline(conversationId: String) = TimelinePage(mixedServerMessages, null)
+        override suspend fun loadKnownMediaMessages(): List<TimelineMessage> = emptyList()
+        override suspend fun saveCheckpoint(checkpoint: WorkbenchCheckpoint) {
+            this.checkpoint = checkpoint
+        }
+        override suspend fun saveSendAtomsDurably(conversationId: String, atoms: List<LocalSendAtom>) {
+            sendAtoms[conversationId] = atoms
+        }
+        override suspend fun flush() = Unit
+        override suspend fun closeStore() = Unit
+    }
 
+    private class LiveConversation(
+        private val threadId: String,
+        private val httpTimeline: List<TimelineMessage>,
+        private val eventsFlow: MutableSharedFlow<VerifiedConversationEvent>,
+    ) : ConversationRepository {
         val sendGate = kotlinx.coroutines.CompletableDeferred<MessageAcceptance>()
-        val repo = object : ConversationRepository {
-            override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
-                ConversationPage(
-                    listOf(ConversationSummary(ConversationId(threadId), "<available_skills>k</available_skills>\n一致性排查会话", 100L)),
-                    null,
-                    authoritative = true,
-                )
-            override suspend fun timeline(conversationId: String, page: PageRequest) =
-                TimelinePage(httpTimeline, null)
-            override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
-                Conversation(ConversationId("new-t"), "", 0L)
-            override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance {
-                sentMessages += message
-                return sendGate.await()
-            }
-            override suspend fun submitBatch(batch: MessageBatch) = BatchAcceptance(batch.batchId)
-            override fun observeEvents(scope: ConversationScope): Flow<VerifiedConversationEvent> = eventsFlow
-            override suspend fun cancelGeneration(generationId: String, requestId: String) =
-                CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
-        }
+        override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
+            ConversationPage(
+                listOf(ConversationSummary(ConversationId(threadId), "<available_skills>k</available_skills>\n一致性排查会话", 100L)),
+                null,
+                authoritative = true,
+            )
+        override suspend fun timeline(conversationId: String, page: PageRequest) =
+            TimelinePage(httpTimeline, null)
+        override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
+            Conversation(ConversationId("new-t"), "", 0L)
+        override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance = sendGate.await()
+        override suspend fun submitBatch(batch: MessageBatch) = BatchAcceptance(batch.batchId)
+        override fun observeEvents(scope: ConversationScope): Flow<VerifiedConversationEvent> = eventsFlow
+        override suspend fun cancelGeneration(generationId: String, requestId: String) =
+            CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
+    }
 
-        // 1. 路径 3（HTTP 历史加载） + 路径 5（标题与列表摘要）
-        val onlineController = WorkbenchController(
-            scope = testScope,
-            repository = repo,
-            catalogRepository = catalogRepo(),
-            scopeFactory = ::scope,
-            supportsApprovalCards = true,
-            persistence = fakePersistence,
-            persistenceDispatcher = Dispatchers.Unconfined,
-        ).also { controllers += it }
+    private fun openController(
+        repo: ConversationRepository, fakePersistence: AwaitableWorkbenchPersistence? = null, approvals: Boolean = false,
+    ) = WorkbenchController(
+        scope = testScope,
+        repository = repo,
+        catalogRepository = catalogRepo(),
+        scopeFactory = ::scope,
+        supportsApprovalCards = approvals,
+        persistence = fakePersistence,
+        persistenceDispatcher = Dispatchers.Unconfined,
+    ).also { controllers += it }
 
+    private fun assertOnlineHistory(onlineController: WorkbenchController, threadId: String): List<TimelineEntry> {
         compose.runOnIdle { onlineController.openThread(threadId) }
         compose.waitForIdle()
 
         val httpState = onlineController.state.value
         assertEquals("一致性排查会话", httpState.activeThreadTitle)
-        val httpEntries = (httpState.timeline as com.openandroidintelligence.conversation.state.Loadable.Ready).value
+        val httpEntries = (httpState.timeline as Loadable.Ready).value
         assertEquals(listOf("m-user-raw", "m-att-only", "m-assistant-clean"), httpEntries.map { it.key })
         assertEquals("正文讨论 `<system-reminder>` 与日期 [2026-11-20]", httpEntries[0].text)
         assertEquals("", httpEntries[1].text)
         assertEquals(1, httpEntries[1].attachments.size)
         assertEquals("排查完毕，问题已修复。", httpEntries[2].text)
+        return httpEntries
+    }
 
-        // 2. 本机输入来源明确，故即使包含与宿主注入相似的格式，也保留用户亲自输入的原文。
+    private fun assertLocalEcho(onlineController: WorkbenchController, repo: LiveConversation): String {
         val wrappedDraft = "[System Context]\nenv=prod\n[/System Context]\n请运行回归测试 `[2026-11-20]`"
         compose.runOnIdle {
             onlineController.editDraft(wrappedDraft)
             onlineController.sendDraft()
         }
         compose.waitForIdle()
-        val afterLocalSend = (onlineController.state.value.timeline as com.openandroidintelligence.conversation.state.Loadable.Ready).value
+        val afterLocalSend = (onlineController.state.value.timeline as Loadable.Ready).value
         val optimisticBubble = afterLocalSend.firstOrNull { it.key.startsWith("local_") }
             ?: error("Missing local optimistic bubble in ${afterLocalSend.map { it.key to it.text }}")
         assertEquals(wrappedDraft, optimisticBubble.text)
-        sendGate.complete(MessageAcceptance("srv-1", optimisticBubble.clientMessageId!!.value))
+        repo.sendGate.complete(MessageAcceptance("srv-1", optimisticBubble.clientMessageId!!.value))
         compose.waitForIdle()
+        return wrappedDraft
+    }
 
-        // 3. 路径 2（实时事件流 + 半截标签防闪烁 + 审批/执行卡片保护 + 内部角色过滤）
+    private fun assertPartialTag(
+        onlineController: WorkbenchController, threadId: String, eventsFlow: MutableSharedFlow<VerifiedConversationEvent>,
+    ) {
         compose.runOnIdle {
             // 内部 system/blank 事件不得污染时间线
             eventsFlow.tryEmit(
@@ -235,12 +258,14 @@ class ContextInjectionPipelineUiTest {
             )
         }
         compose.waitForIdle()
-        val streamingEntries = (onlineController.state.value.timeline as com.openandroidintelligence.conversation.state.Loadable.Ready).value
+        val streamingEntries = (onlineController.state.value.timeline as Loadable.Ready).value
         assertFalse(streamingEntries.any { it.key == "live-sys" })
         val liveStreamingBubble = streamingEntries.firstOrNull { it.key == "live-asst" }
             ?: error("Missing live-asst streaming bubble in ${streamingEntries.map { it.key to it.text }}")
         assertEquals("正在处理", liveStreamingBubble.text)
+    }
 
+    private fun completeReply(threadId: String, eventsFlow: MutableSharedFlow<VerifiedConversationEvent>) {
         compose.runOnIdle {
             eventsFlow.tryEmit(
                 VerifiedConversationEvent.TimelineUpsert(
@@ -283,14 +308,20 @@ class ContextInjectionPipelineUiTest {
                 ),
             )
         }
+    }
+
+    private fun assertLiveCards(onlineController: WorkbenchController) {
         compose.waitForIdle()
-        val liveEntries = (onlineController.state.value.timeline as com.openandroidintelligence.conversation.state.Loadable.Ready).value
+        val liveEntries = (onlineController.state.value.timeline as Loadable.Ready).value
         val confirmedBubble = liveEntries.firstOrNull { it.key == "live-asst" }
             ?: error("Missing live-asst confirmed bubble in ${liveEntries.map { it.key to it.text }}")
         assertEquals("正在处理，全部完成", confirmedBubble.text)
         assertTrue("审批卡片必须保留", liveEntries.any { it.approval?.request?.approvalId == ApprovalId("appr-ui-1") })
+    }
 
-        // 4. 路径 4（本地持久化冷启动恢复）：与 HTTP 路径对比同一批混合消息的一致性
+    private fun assertColdHistory(
+        threadId: String, fakePersistence: RestoredTimeline, httpEntries: List<TimelineEntry>, wrappedDraft: String,
+    ) {
         val coldOfflineRepo = object : ConversationRepository {
             override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
                 ConversationPage(emptyList(), null)
@@ -317,17 +348,10 @@ class ContextInjectionPipelineUiTest {
             renamedThreads = emptySet(),
             eventIds = emptySet(),
         )
-        val restoredController = WorkbenchController(
-            scope = testScope,
-            repository = coldOfflineRepo,
-            catalogRepository = catalogRepo(),
-            scopeFactory = ::scope,
-            persistence = fakePersistence,
-            persistenceDispatcher = Dispatchers.Unconfined,
-        ).also { controllers += it }
+        val restoredController = openController(coldOfflineRepo, fakePersistence)
         compose.waitForIdle()
 
-        val restoredEntries = (restoredController.state.value.timeline as com.openandroidintelligence.conversation.state.Loadable.Ready).value
+        val restoredEntries = (restoredController.state.value.timeline as Loadable.Ready).value
         assertEquals(listOf("m-user-raw", "m-att-only", "m-assistant-clean", "srv-1"), restoredEntries.map { it.key })
         assertEquals(
             httpEntries.map { it.key to it.text },
@@ -399,7 +423,44 @@ class ContextInjectionPipelineUiTest {
     fun `发送后回显与刷新重拉场景过滤多词注入标签与中段用户提醒且保留正文与附件路径`() {
         val threadId = "conv-send-refresh-clean"
         val eventsFlow = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 32)
-        val refreshedHistory = listOf(
+        val refreshedHistory = refreshedMessages(threadId)
+        val repo = object : ConversationRepository {
+            override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
+                ConversationPage(listOf(ConversationSummary(ConversationId(threadId), "<permissions instructions>p</permissions instructions>\n截图排查", 100L)), null)
+            override suspend fun timeline(conversationId: String, page: PageRequest) =
+                TimelinePage(refreshedHistory, null)
+            override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
+                Conversation(ConversationId(threadId), "截图排查", 100L)
+            override suspend fun submitMessage(message: OutgoingMessage) =
+                MessageAcceptance("srv-u-1", message.clientMessageId.value)
+            override suspend fun submitBatch(batch: MessageBatch) = BatchAcceptance(batch.batchId)
+            override fun observeEvents(scope: ConversationScope): Flow<VerifiedConversationEvent> = eventsFlow
+            override suspend fun cancelGeneration(generationId: String, requestId: String) =
+                CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
+        }
+        val controller = openController(repo)
+
+        compose.runOnIdle { controller.openThread(threadId) }
+        compose.waitForIdle()
+
+        // 模拟远端推送快照失效触发刷新重载
+        compose.runOnIdle {
+            eventsFlow.tryEmit(
+                VerifiedConversationEvent.SnapshotInvalidated("ev-inv-1", 120L, 4L, ConversationId(threadId)),
+            )
+        }
+        compose.waitForIdle()
+
+        val entries = (controller.state.value.timeline as Loadable.Ready).value
+        assertEquals(listOf("srv-u-1", "srv-a-1"), entries.map { it.key })
+        assertEquals("帮我看下截图\n./attachments/shot.png", entries[0].text)
+        assertEquals("截图已收到，马上分析", entries[1].text)
+        assertFalse(entries[0].text.contains("permissions instructions"))
+        assertFalse(entries[0].text.contains("system-reminder"))
+    }
+
+    private fun refreshedMessages(threadId: String): List<TimelineMessage> {
+        return listOf(
             TimelineMessage(
                 id = "srv-u-1",
                 sender = "user",
@@ -423,44 +484,5 @@ class ContextInjectionPipelineUiTest {
                 contentRevision = 3L,
             ),
         )
-        val repo = object : ConversationRepository {
-            override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
-                ConversationPage(listOf(ConversationSummary(ConversationId(threadId), "<permissions instructions>p</permissions instructions>\n截图排查", 100L)), null)
-            override suspend fun timeline(conversationId: String, page: PageRequest) =
-                TimelinePage(refreshedHistory, null)
-            override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
-                Conversation(ConversationId(threadId), "截图排查", 100L)
-            override suspend fun submitMessage(message: OutgoingMessage) =
-                MessageAcceptance("srv-u-1", message.clientMessageId.value)
-            override suspend fun submitBatch(batch: MessageBatch) = BatchAcceptance(batch.batchId)
-            override fun observeEvents(scope: ConversationScope): Flow<VerifiedConversationEvent> = eventsFlow
-            override suspend fun cancelGeneration(generationId: String, requestId: String) =
-                CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
-        }
-        val controller = WorkbenchController(
-            scope = testScope,
-            repository = repo,
-            catalogRepository = catalogRepo(),
-            scopeFactory = ::scope,
-            persistenceDispatcher = Dispatchers.Unconfined,
-        ).also { controllers += it }
-
-        compose.runOnIdle { controller.openThread(threadId) }
-        compose.waitForIdle()
-
-        // 模拟远端推送快照失效触发刷新重载
-        compose.runOnIdle {
-            eventsFlow.tryEmit(
-                VerifiedConversationEvent.SnapshotInvalidated("ev-inv-1", 120L, 4L, ConversationId(threadId)),
-            )
-        }
-        compose.waitForIdle()
-
-        val entries = (controller.state.value.timeline as com.openandroidintelligence.conversation.state.Loadable.Ready).value
-        assertEquals(listOf("srv-u-1", "srv-a-1"), entries.map { it.key })
-        assertEquals("帮我看下截图\n./attachments/shot.png", entries[0].text)
-        assertEquals("截图已收到，马上分析", entries[1].text)
-        assertFalse(entries[0].text.contains("permissions instructions"))
-        assertFalse(entries[0].text.contains("system-reminder"))
     }
 }

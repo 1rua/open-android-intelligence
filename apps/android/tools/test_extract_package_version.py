@@ -1,8 +1,8 @@
 import json
-from pathlib import Path
 import plistlib
 import tempfile
 import unittest
+from pathlib import Path
 
 import extract_package_version as extractor
 
@@ -96,6 +96,17 @@ class ExtractPackageVersionTest(unittest.TestCase):
         (root / "package.json").write_text(json.dumps({"version": "1.2.3-beta.1"}), encoding="utf-8")
         with self.assertRaises(ValueError):
             extractor.extract_package_version(root)
+
+    def test_only_visible_source_manifests_participate_in_fallback(self):
+        root = workspace()
+        for directory in (".private", "node_modules", "packages/build", "apps/dist", "apps/.gradle", "app/source"):
+            package = root / directory
+            package.mkdir(parents=True)
+            version = "3.2.1" if directory == "app/source" else "9.9.9"
+            (package / "package.json").write_text(json.dumps({"version": version}), encoding="utf-8")
+        self.assertEqual(extractor.extract_package_version(root), "3.2.1")
+        with self.assertRaisesRegex(ValueError, "No Android application version file found"):
+            extractor.extract_package_version(root, platform="android")
 
     def test_rejects_ambiguous_fallback_manifests(self):
         root = workspace()

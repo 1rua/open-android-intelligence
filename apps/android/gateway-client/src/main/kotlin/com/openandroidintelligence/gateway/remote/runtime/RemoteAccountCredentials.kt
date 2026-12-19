@@ -28,7 +28,8 @@ internal class RemoteAccountCredentials(
         return vault.credentialTransaction {
             requireActive(active)
             val failures = vault.roleFailures(active)
-            val stopped = if (role == RemoteRole.CLIENT) failures.clientStop else failures.hostStop?.code
+            check(role == RemoteRole.CLIENT)
+            val stopped = failures.clientStop
             if (stopped != null) throw RemoteRpcException(stopped)
             val existing = store.load(identity) ?: throw RemoteRpcException("ACCOUNT_AUTH_REQUIRED")
             // 迟到的目录拒绝不能用新控制代际的刷新票换票，否则服务器会关闭仍有效的连接。

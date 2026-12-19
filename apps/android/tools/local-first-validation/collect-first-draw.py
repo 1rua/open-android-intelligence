@@ -4,16 +4,15 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import threading
 import time
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[4]
-EVIDENCE = ROOT / "docs/reviews/evidence/2026-11-03-android-local-first-sync"
 TOOLS = Path(__file__).resolve().parent
+EVIDENCE = TOOLS / "build/evidence"
 SERIAL = os.environ.get("ADB_SERIAL", "127.0.0.1:5563")
 ADB_SERVER_PORT = os.environ.get("ADB_SERVER_PORT", "5038")
 ADB = ["adb", "-P", ADB_SERVER_PORT, "-s", SERIAL]
@@ -34,17 +33,14 @@ def layout():
     for _ in range(3):
         try:
             result = run("android", "layout", "--device", SERIAL, "--flat", "--pretty", "--no-idle", timeout=20)
-        except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
-            time.sleep(1)
-            continue
-        try:
             value = json.loads(result)
             if isinstance(value, list):
                 return value
-        except ValueError:
-            pass
+            failure = ValueError("布局结果必须是数组")
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, json.JSONDecodeError) as error:
+            failure = error
         time.sleep(1)
-    raise RuntimeError("Android CLI did not return a valid layout")
+    raise RuntimeError("Android CLI did not return a valid layout") from failure
 
 
 def center(node):
@@ -128,6 +124,71 @@ def collect_log(stream, destination):
             destination.flush()
 
 
+def verify_target(parser, args):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", args.label) or not re.fullmatch(r"[0-9a-f]{64}", args.apk_sha256):
+        parser.error("invalid label or APK digest")
+    if adb("shell", "getprop", "ro.boot.qemu.avd_name") != "oai-local-first-20261103":
+        raise SystemExit("Refusing to touch a different device")
+    if adb("shell", "getprop", "ro.build.version.sdk") != "35":
+        raise SystemExit("Expected the isolated API 35 emulator")
+    installed = adb("shell", "pm", "path", "com.openandroidintelligence.mobile")
+    if not installed.startswith("package:") or "\n" in installed:
+        raise SystemExit("Could not identify exactly one installed APK")
+    digests = adb("shell", "sha256sum", installed.removeprefix("package:")).split()
+    if not digests:
+        raise SystemExit("Installed APK digest missing")
+    actual = digests[0]
+    if actual != args.apk_sha256:
+        raise SystemExit(f"Installed APK digest mismatch: {actual}")
+    return actual
+
+
+def stop_process(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+
+def remote_sample(title, identity, journal):
+    if identity is None:
+        raise RuntimeError(f"missing remote fixture: {title}")
+
+    def reads():
+        if not journal.exists():
+            return []
+        rows = (json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines())
+        return [row for row in rows if row.get("conversationId") == identity]
+
+    if reads():
+        raise RuntimeError(f"remote fixture already read: {title}")
+    select(title)
+    wait_for_text("synthetic-history-" + title)
+    if not any(row.get("count") == 1 for row in reads()):
+        raise RuntimeError(f"remote history was not observed: {title}")
+
+
+def collect_samples(args, remote_ids, journal):
+    if args.mode == "memory":
+        select("native-alice")
+        wait_for_text("baseline-synthetic-message-001")
+    for index in range(args.count):
+        if args.mode == "remote":
+            title = f"remote-{args.group}-{index:02d}"
+            remote_sample(title, remote_ids.get(title), journal)
+        else:
+            if args.mode == "local":
+                adb("shell", "am", "force-stop", "com.openandroidintelligence.mobile")
+                adb("shell", "am", "start", "-W", "-n", "com.openandroidintelligence.mobile/.MainActivityClassic")
+            title = "Synthetic second" if index % 2 == 0 or args.mode == "local" else "native-alice"
+            select(title)
+            wait_for_text("baseline-draft-retain-002" if title == "Synthetic second" else "baseline-synthetic-message-001")
+        print(json.dumps({"sample": index + 1, "mode": args.mode, "title": title, "visible": True}), flush=True)
+
+
 def main():
     global SERIAL, ADB_SERVER_PORT, ADB, ENV
     parser = argparse.ArgumentParser()
@@ -143,23 +204,12 @@ def main():
     ADB_SERVER_PORT = str(args.adb_port)
     ADB = ["adb", "-P", ADB_SERVER_PORT, "-s", SERIAL]
     ENV = {**os.environ, "ANDROID_ADB_SERVER_PORT": ADB_SERVER_PORT, "ADB_SERVER_PORT": ADB_SERVER_PORT}
-    if not re.fullmatch(r"[a-zA-Z0-9_-]+", args.label) or not re.fullmatch(r"[0-9a-f]{64}", args.apk_sha256):
-        parser.error("invalid label or APK digest")
     if not 1 <= args.count <= 23:
         parser.error("count must be between 1 and 23")
     if args.group == "baseline" and args.mode == "memory":
         parser.error("the unmodified baseline has no per-conversation memory snapshot path")
-    if adb("shell", "getprop", "ro.boot.qemu.avd_name") != "oai-local-first-20261103":
-        raise SystemExit("Refusing to touch a different device")
-    if adb("shell", "getprop", "ro.build.version.sdk") != "35":
-        raise SystemExit("Expected the isolated API 35 emulator")
-    installed = adb("shell", "pm", "path", "com.openandroidintelligence.mobile")
-    if not installed.startswith("package:") or "\n" in installed:
-        raise SystemExit("Could not identify exactly one installed APK")
-    actual = adb("shell", "sha256sum", installed.removeprefix("package:")).split()[0]
-    if actual != args.apk_sha256:
-        raise SystemExit(f"Installed APK digest mismatch: {actual}")
-
+    verify_target(parser, args)
+    EVIDENCE.mkdir(parents=True, exist_ok=True)
     journal = TOOLS / "build/synthetic-core-agent/adapter/history-observations.jsonl"
     fixture_path = TOOLS / "build/synthetic-core-agent/adapter/fixture-history.json"
     fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
@@ -172,40 +222,9 @@ def main():
         reader = threading.Thread(target=collect_log, args=(process.stdout, destination), daemon=True)
         reader.start()
         try:
-            if args.mode == "memory":
-                select("native-alice")
-                wait_for_text("baseline-synthetic-message-001")
-            for index in range(args.count):
-                if args.mode == "local":
-                    adb("shell", "am", "force-stop", "com.openandroidintelligence.mobile")
-                    adb("shell", "am", "start", "-W", "-n", "com.openandroidintelligence.mobile/.MainActivityClassic")
-                if args.mode == "remote":
-                    title = f"remote-{args.group}-{index:02d}"
-                    identity = remote_ids.get(title)
-                    if identity is None:
-                        raise RuntimeError(f"missing remote fixture: {title}")
-                    observed = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()] if journal.exists() else []
-                    if any(row.get("conversationId") == identity for row in observed):
-                        raise RuntimeError(f"remote fixture already read: {title}")
-                    expected = "synthetic-history-" + title
-                else:
-                    title = "Synthetic second" if index % 2 == 0 or args.mode == "local" else "native-alice"
-                    expected = "baseline-draft-retain-002" if title == "Synthetic second" else "baseline-synthetic-message-001"
-                select(title)
-                wait_for_text(expected)
-                if args.mode == "remote":
-                    observed = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
-                    if not any(row.get("conversationId") == identity and row.get("count") == 1 for row in observed):
-                        raise RuntimeError(f"remote history was not observed: {title}")
-                print(json.dumps({"sample": index + 1, "mode": args.mode, "title": title,
-                                  "visible": True}), flush=True)
+            collect_samples(args, remote_ids, journal)
         finally:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
+            stop_process(process)
             reader.join(timeout=5)
     print(json.dumps({"event": "collection_finished", "output": str(output.relative_to(ROOT))}), flush=True)
 

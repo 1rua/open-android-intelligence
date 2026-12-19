@@ -8,33 +8,19 @@ import com.openandroidintelligence.assistant.AssistantScreenImportIpc
 import com.openandroidintelligence.ui.resources.R as UiR
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_HANDOFF_RESULT_TIMEOUT_MILLIS
-import com.openandroidintelligence.conversation.assistant.AssistantAccountDto
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
-import com.openandroidintelligence.conversation.assistant.AssistantHandoffDto
-import com.openandroidintelligence.conversation.assistant.AssistantStateDto
-import com.openandroidintelligence.conversation.assistant.toAssistantDto
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_COMMAND
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_PAYLOAD_KEY
 import com.openandroidintelligence.conversation.assistant.AssistantQuestionCommand
 import com.openandroidintelligence.conversation.assistant.decodeQuestionCommand
 import com.openandroidintelligence.conversation.model.ApprovalChoice
-import com.openandroidintelligence.conversation.model.ComposerState
-import com.openandroidintelligence.conversation.model.GenerationState
-import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
-import com.openandroidintelligence.conversation.ports.AttachmentContentSource
-import com.openandroidintelligence.conversation.ports.LocalAttachmentSelection
-import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.state.WorkbenchUiState
-import com.openandroidintelligence.conversation.state.TimelineEntry
-import com.openandroidintelligence.core.model.MAX_ASSISTANT_AUDIO_BYTES
-import com.openandroidintelligence.core.model.MAX_ASSISTANT_AUDIO_DURATION_MS
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.RemoteRuntime
 import com.openandroidintelligence.mobile.diagnostics.RuntimeDiagnostics
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.combine
-import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.util.UUID
 import com.openandroidintelligence.mobile.assistant.AssistantBridgeClientState as Client
@@ -60,12 +46,14 @@ class AssistantBridgeService : Service() {
             val account = runtime.accountRuntime.account.value
             val client = Client(reply, UUID.randomUUID().toString(), AssistantClientScope(account?.accountId), account)
             clients.put(reply.binder, client)?.let(::releaseClient)
-            runCatching {
+            try {
                 reply.binder.linkToDeath({
                     handler.post {
                         if (clients.remove(reply.binder, client)) releaseClient(client)
                     }
                 }, 0)
+            } catch (failure: RemoteException) {
+                Log.w("AssistantBridge", "ASSISTANT_CLIENT_UNAVAILABLE", failure)
             }
             openSession(client, UUID.randomUUID().toString())
             publish(client)
@@ -125,199 +113,85 @@ class AssistantBridgeService : Service() {
 
     /** 执行一条控制命令；返回需要提示给用户的错误文案，成功时为 null。 */
     private fun handleCommand(client: Client, controller: WorkbenchController, command: String, b: Bundle): String? {
-        try {
-            when (command) {
-                "draft" -> {
-                    val text = b.getString("text") ?: ""
-                    require(text.length <= MAX_DRAFT_CHARS) { "DRAFT_TOO_LARGE" }
-                    controller.editDraft(text)
-                }
-                "cancel" -> controller.stopGeneration()
-                "attachment.remove" -> {
-                    val draftId = b.getString("draftId") ?: error("DRAFT_ID_REQUIRED")
-                    client.advanceAttachmentIntent(controller)
-                    controller.removeAttachment(draftId)
-                    client.removeComposerPreview(draftId)
-                }
-                ASSISTANT_QUESTION_COMMAND -> {
-                    val request = b.getString(ASSISTANT_QUESTION_PAYLOAD_KEY)?.let(::decodeQuestionCommand)
-                    if (request != null && runtime.assistantAccess().connected &&
-                        assistantQuestionActionAllowed(request, client.sessionToken, controller.state.value)
-                    ) {
-                        controller.submitQuestionAction(request.conversationId, request.navigationEpoch, request.questionId, request.action)
-                    }
-                }
-                "approval" -> {
-                    val approvalId = b.getString("approvalId") ?: error("APPROVAL_ID_REQUIRED")
-                    val choice = ApprovalChoice.of(b.getString("choice"))
-                    require(choice != ApprovalChoice.UNKNOWN) { "APPROVAL_CHOICE_INVALID" }
-                    controller.decideApproval(approvalId, choice)
-                }
-                // 时间线读取失败与未确认发送失败是两类不同的重试，必须由调用方明示。
-                "retry" -> when (b.getString("target")) {
-                    "timeline" -> controller.retryTimeline()
-                    "submission" -> controller.retryPendingSubmissions()
-                    else -> error("RETRY_TARGET_INVALID")
-                }
-                AssistantScreenImportIpc.COMMAND -> readScreenAttachment(client, controller, b)
-                "voice" -> readVoiceAttachment(client, controller, b)
-                "attachment" -> queueFileAttachments(client, controller, b)
-                else -> error("IPC_COMMAND_UNSUPPORTED")
-            }
-        } catch (_: Exception) {
-            return "操作未完成，请检查当前连接或对话"
-        }
-        return null
-    }
-
-    private fun readScreenAttachment(client: Client, controller: WorkbenchController, body: Bundle) {
-        val request = AssistantScreenImportIpc.readRequest(body)
-        val fd = body.parcelFileDescriptor("content")
-        if (request == null || request.sessionId != client.sessionToken) {
-            fd?.close()
-            return
-        }
-        val onPrepared = screenImportReply(client, controller, request)
-        if (fd == null) {
-            onPrepared(null)
-            error("CONTENT_REQUIRED")
-        }
-        val size = body.getInt("size")
-        if (size !in 1..AssistantScreenImportIpc.MAX_CONTENT_BYTES) {
-            fd.close()
-            onPrepared(null)
-            error("CONTENT_TOO_LARGE")
-        }
-        val filename = body.getString("filename")
-        val failureNotice = getString(UiR.string.assistant_screen_attachment_read_failed)
-        val batch = client.beginAttachmentImport(controller)
-        val finish: (String?) -> Unit = { draftId ->
-            if (draftId == null) batch.fail(failureNotice)
-            onPrepared(draftId)
-        }
-        enqueueAttachmentRead(client, controller, fd, size, failureNotice,
-            build = { assistantScreenImportSelection(filename, it) },
-            consume = { _, selection, bytes ->
-                batch.addScreenAttachment(selection, bytes, finish)
-                null
-            },
-            onReadFailed = {
-                finish(null)
-                batch.matches(client.sessionToken, controller)
-            },
-        ).invokeOnCompletion { batch.finishReading() }
-    }
-
-    private fun screenImportReply(client: Client, controller: WorkbenchController, request: AssistantScreenImportIpc.Request): (String?) -> Unit {
-        val token = client.token
-        return { draftId ->
-            handler.post {
-                if (clients[client.reply.binder] !== client || client.token != token ||
-                    client.sessionToken != request.sessionId || controllerFor(client) !== controller) return@post
-                try {
-                    client.reply.send(AssistantScreenImportIpc.resultMessage(request, token, draftId))
-                } catch (failure: RemoteException) {
-                    Log.w("AssistantBridge", "助手未收到截图导入结果", failure)
-                }
-            }
-        }
-    }
-
-    /**
-     * 原始语音：字节流 + 时长 + 媒体类型直达附件提交通道。
-     *
-     * 语音是**一次纯附件提交**，不占用文字草稿；被控制器拒绝（正在生成、会话切换等）
-     * 时退回草稿，并明确提示，而不是假装已经发送。
-     */
-    private fun readVoiceAttachment(client: Client, controller: WorkbenchController, b: Bundle) {
-        val fd = b.parcelFileDescriptor("content") ?: error("CONTENT_REQUIRED")
-        val size = b.getInt("size")
-        val durationMs = b.getLong("durationMs")
-        val mediaType = b.getString("mediaType").orEmpty()
-        if (size !in 1..MAX_ASSISTANT_AUDIO_BYTES.toInt()) { fd.close(); error("CONTENT_TOO_LARGE") }
-        if (durationMs !in 1L..MAX_ASSISTANT_AUDIO_DURATION_MS) { fd.close(); error("DURATION_INVALID") }
-        if (!mediaType.startsWith("audio/")) { fd.close(); error("CONTENT_TYPE_INVALID") }
-        enqueueAttachmentRead(client, controller, fd, size, "语音附件无法读取，请重新录制",
-            build = { bytes ->
-                LocalAttachmentSelection(
-                    filename = "assist-voice.${audioExtension(mediaType)}",
-                    mediaType = mediaType,
-                    // 每个 openStream 返回新的读流；字节由本次选择持有到草稿结束。上传失败重试
-                    // 仍需同一份原始字节，因此不能提前清零，内存副本随草稿释放而回收。
-                    contentSource = object : AttachmentContentSource {
-                        override fun openStream() = ByteArrayInputStream(bytes)
-                    },
-                    recoverAfterRestart = false,
-                )
-            },
-            consume = { target, selection, _ ->
-                if (target.sendVoiceAttachment(selection, target.state.value.activeThreadId)) null
-                else {
-                    // 没发出去就必须退回草稿，由草稿重新上传；不能假装已经发送。
-                    target.addAttachment(selection)
-                    "语音未能发送，已放入附件草稿"
-                }
-            },
-        )
-    }
-
-    private fun queueFileAttachments(client: Client, controller: WorkbenchController, body: Bundle) {
-        AssistantPickedAttachments(
-            context = applicationContext, jobs = jobs, client = client, controller = controller,
-            isCurrent = { clients[client.reply.binder] === client && controllerFor(client) === controller },
-            publish = { notice -> publish(client, notice) },
-        ).enqueue(body)
-    }
-
-    /**
-     * 在 IO 线程读取有长度限制的附件，十秒未读完即关闭管道。
-     * 作用域检查通过后，[consume] 接管读出的内容，提前拒绝时负责清零。
-     */
-    private fun enqueueAttachmentRead(
-        client: Client,
-        controller: WorkbenchController,
-        fd: ParcelFileDescriptor,
-        size: Int,
-        failureNotice: String,
-        build: (ByteArray) -> LocalAttachmentSelection,
-        consume: suspend (WorkbenchController, LocalAttachmentSelection, ByteArray) -> String?,
-        onReadFailed: () -> Boolean = { true },
-    ): Job = jobs.launch(Dispatchers.IO) {
-        var bytes: ByteArray? = null
-        var handedOff = false
-        val watchdog = Runnable { runCatching { fd.close() } }
-        handler.postDelayed(watchdog, ATTACHMENT_READ_TIMEOUT_MILLIS)
-        try {
-            val content = readAssistantAttachmentBytes(fd, size)
-            bytes = content
-            val selection = build(content)
-            withContext(Dispatchers.Main) {
-                check(clients[client.reply.binder] === client &&
-                    controllerFor(client) === controller &&
-                    client.controller === controller) { "ASSISTANT_SCOPE_CHANGED" }
-                // 字节已归 selection 所有（内容源/草稿负责消费或回收），这里不再清零。
-                handedOff = true
-                consume(controller, selection, content)?.let { notice -> publish(client, notice) }
-            }
+        return try {
+            dispatchCommand(client, controller, command, b)
+            null
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (failure: IOException) {
-            publishAttachmentReadFailure(client, controller, failureNotice, onReadFailed, failure)
         } catch (failure: IllegalStateException) {
-            publishAttachmentReadFailure(client, controller, failureNotice, onReadFailed, failure)
-        } finally {
-            handler.removeCallbacks(watchdog)
-            runCatching { fd.close() }
-            if (!handedOff) bytes?.fill(0)
+            commandFailure(failure)
+        } catch (failure: IllegalArgumentException) {
+            commandFailure(failure)
+        } catch (failure: IOException) {
+            commandFailure(failure)
+        } catch (failure: BadParcelableException) {
+            commandFailure(failure)
+        } catch (failure: SecurityException) {
+            commandFailure(failure)
         }
     }
 
-    private suspend fun publishAttachmentReadFailure(
-        client: Client, controller: WorkbenchController, notice: String, onReadFailed: () -> Boolean, failure: Exception,
-    ) = withContext(Dispatchers.Main) {
-        if (clients[client.reply.binder] !== client || controllerFor(client) !== controller) return@withContext
-        Log.w("AssistantBridge", "助理附件导入失败", failure)
-        if (onReadFailed()) publish(client, notice)
+    private fun commandFailure(failure: Exception): String {
+        Log.w("AssistantBridge", "ASSISTANT_COMMAND_FAILED:" + failure.javaClass.simpleName)
+        return "操作未完成，请检查当前连接或对话"
+    }
+
+    private fun dispatchCommand(client: Client, controller: WorkbenchController, command: String, b: Bundle) {
+        when (command) {
+            "draft" -> {
+                val text = b.getString("text") ?: ""
+                require(text.length <= MAX_DRAFT_CHARS) { "DRAFT_TOO_LARGE" }
+                controller.editDraft(text)
+            }
+            "cancel" -> controller.stopGeneration()
+            ASSISTANT_QUESTION_COMMAND -> answerQuestion(client, controller, b)
+            "approval" -> decideApproval(controller, b)
+            "retry" -> retry(controller, b)
+            else -> attachmentCommand(client, controller, command, b)
+        }
+    }
+
+    private fun answerQuestion(client: Client, controller: WorkbenchController, b: Bundle) {
+        val request = b.getString(ASSISTANT_QUESTION_PAYLOAD_KEY)?.let(::decodeQuestionCommand)
+        if (request != null && runtime.assistantAccess().connected &&
+            assistantQuestionActionAllowed(request, client.sessionToken, controller.state.value)
+        ) {
+            controller.submitQuestionAction(request.conversationId, request.navigationEpoch, request.questionId, request.action)
+        }
+    }
+
+    private fun decideApproval(controller: WorkbenchController, b: Bundle) {
+        val approvalId = b.getString("approvalId") ?: error("APPROVAL_ID_REQUIRED")
+        val choice = ApprovalChoice.of(b.getString("choice"))
+        require(choice != ApprovalChoice.UNKNOWN) { "APPROVAL_CHOICE_INVALID" }
+        controller.decideApproval(approvalId, choice)
+    }
+
+    // 时间线读取失败与未确认发送失败是两类不同的重试，必须由调用方明示。
+    private fun retry(controller: WorkbenchController, b: Bundle) {
+        when (b.getString("target")) {
+            "timeline" -> controller.retryTimeline()
+            "submission" -> controller.retryPendingSubmissions()
+            else -> error("RETRY_TARGET_INVALID")
+        }
+    }
+
+    private fun attachmentCommand(client: Client, controller: WorkbenchController, command: String, b: Bundle) {
+        val current = { clients[client.reply.binder] === client && controllerFor(client) === controller }
+        val report: (String?) -> Unit = { publish(client, it) }
+        fun streams() = AssistantStreamAttachments(this, jobs, handler, client, controller, current, report)
+        when (command) {
+            "attachment.remove" -> {
+                val draftId = b.getString("draftId") ?: error("DRAFT_ID_REQUIRED")
+                client.advanceAttachmentIntent(controller)
+                controller.removeAttachment(draftId)
+                client.removeComposerPreview(draftId)
+            }
+            AssistantScreenImportIpc.COMMAND -> streams().readScreenAttachment(b)
+            "voice" -> streams().readVoiceAttachment(b, "语音附件无法读取，请重新录制", "语音未能发送，已放入附件草稿")
+            "attachment" -> AssistantPickedAttachments(applicationContext, jobs, client, controller, current, report).enqueue(b)
+            else -> error("IPC_COMMAND_UNSUPPORTED")
+        }
     }
 
     /** 重发沿用已有请求代次，独立协程负责等待附件并准备交接。 */
@@ -432,18 +306,23 @@ class AssistantBridgeService : Service() {
             runtime.reattachAssistantSession(token) ?:
                 if (access.connected) runtime.createAssistantSessionController(token, identity) else null
         } else null
-        if (current !== client.controller) {
-            client.observer?.cancel()
-            client.controller = current
-            client.observer = current?.let { controller -> jobs.launch {
-                controller.state.collect { if (client.controller === controller) publish(client) }
-            } }
-        }
+        observeController(client, current)
         if (current != null && access.connected && client.sendNotice in setOf(
                 AssistantHandoffReasons.notConnected(this), AssistantHandoffReasons.workbenchNotReady(this),
             )
         ) client.sendNotice = null
         updatePresence(client)
+    }
+
+    private fun observeController(client: Client, current: WorkbenchController?) {
+        if (current === client.controller) return
+        client.observer?.cancel()
+        client.controller = current
+        client.observer = current?.let { controller ->
+            jobs.launch {
+                controller.state.collect { if (client.controller === controller) publish(client) }
+            }
+        }
     }
 
     private fun controllerFor(client: Client, access: RemoteRuntime.AssistantAccess = runtime.assistantAccess()): WorkbenchController? {
@@ -502,7 +381,8 @@ class AssistantBridgeService : Service() {
         val state = controller?.state?.value
         val retired = client.identity?.let { it != access.identity } == true
         val entries = visibleTimeline(client, state)
-        val dto = buildAssistantState(client, state, controller != null, retired, access.connected && !retired, error)
+        val appearance = (application as OpenAndroidIntelligenceApplication).appearancePreferences.settings.value
+        val dto = buildAssistantState(runtime, appearance, client, state, controller != null, retired, access.connected && !retired, error)
         sendAssistantStateFrame(
             client.token, dto, entries, client.protectedReplyId, client.reply::send,
             workbenchState = state, attachmentSlotAvailable = controller?.let { it.availableAttachmentSlots > 0 },
@@ -510,64 +390,6 @@ class AssistantBridgeService : Service() {
         ) {
             if (clients.remove(client.reply.binder, client)) releaseClient(client)
         }
-    }
-
-    private fun visibleTimeline(client: Client, state: WorkbenchUiState?): List<TimelineEntry> {
-        val entries = (state?.timeline as? Loadable.Ready)?.value.orEmpty()
-        val visibleEntries = state?.openingSubmissionRows.orEmpty().ifEmpty { entries }
-        if (client.protectedThreadId != state?.activeThreadId) {
-            client.protectedThreadId = state?.activeThreadId
-            client.protectedReplyId = null
-        }
-        visibleEntries.lastOrNull { !it.isUser && !it.executionFact &&
-            (it.isStreaming || it.presentation?.origin == StreamPresentationOrigin.LIVE)
-        }?.let { client.protectedReplyId = it.key }
-        return visibleEntries
-    }
-
-    private fun buildAssistantState(
-        client: Client, state: WorkbenchUiState?, shared: Boolean, retired: Boolean, connected: Boolean, error: String?,
-    ): AssistantStateDto {
-        val appearance = (application as OpenAndroidIntelligenceApplication).appearancePreferences.settings.value
-        val profileId = runtime.connectedProfileId
-        val accountId = runtime.connectedAccountId
-        val notice = (error ?: state?.notice ?: client.sendNotice.takeUnless { retired })?.let(::noticeFor)
-        return AssistantStateDto(
-            version = ASSISTANT_BRIDGE_VERSION,
-            revision = ++client.revision,
-            connected = connected,
-            sessionReady = shared,
-            sendReceipt = client.sendReceipt.takeUnless { retired },
-            account = assistantAccount(shared, profileId, accountId),
-            sessionId = client.sessionToken.takeUnless { retired },
-            generation = (state?.generation ?: GenerationState.IDLE).name,
-            generationId = state?.generationId,
-            composer = (state?.composer ?: ComposerState.EDITING).name,
-            creatingThread = state?.creatingThread == true,
-            draft = if (shared) state?.draft.orEmpty() else "",
-            activeThread = if (shared) state?.activeThreadId else null,
-            canRetryTimeline = state?.assistantTimelineRetryAvailable() == true,
-            questionNavigationEpoch = state?.takeIf { it.isOnline && it.activeThreadId != null }?.timelineRequestEpoch,
-            agentQuestions = state?.agentQuestions.orEmpty(),
-            turnFileChangesByGeneration = state?.turnFileChangesByGeneration.orEmpty()
-                .mapValues { (_, summary) -> summary.toAssistantDto() },
-            recentLiveTurnFileChangeGenerationIds = state?.recentLiveTurnFileChangeGenerationIds.orEmpty(),
-            notice = notice,
-            appearance = appearance.toAssistantDto(),
-            // 交接结果随状态帧下发：浮层据此决定打开主 App 还是保留自己。
-            // 代次一并下发，客户端才能区分「这一轮的回执」与「上一轮残留的终态」。
-            handoff = assistantHandoff(client, retired, accountId, profileId),
-        )
-    }
-
-    private fun assistantHandoff(
-        client: Client, retired: Boolean, accountId: String?, profileId: String?,
-    ): AssistantHandoffDto? = client.handoff.takeIf { client.sessionToken != null && !retired }
-        ?.toDto(accountId, profileId, client.handoffId.orEmpty())
-
-    private fun assistantAccount(shared: Boolean, profileId: String?, accountId: String?): AssistantAccountDto? {
-        if (!shared || profileId == null || accountId == null) return null
-        return AssistantAccountDto(profileId, accountId, runtime.connectedAgentName.orEmpty())
     }
 
     private val messenger = Messenger(handler)
@@ -619,19 +441,7 @@ class AssistantBridgeService : Service() {
 
     private companion object {
         const val MAX_CLIENTS = 4
-        const val ATTACHMENT_READ_TIMEOUT_MILLIS = 10_000L
     }
-}
-
-/** 语音媒体类型到文件扩展名；未知类型保持 m4a（AAC 容器），不编造格式。 */
-internal fun audioExtension(mediaType: String): String = when (mediaType.lowercase()) {
-    "audio/mp4", "audio/m4a", "audio/x-m4a" -> "m4a"
-    "audio/aac" -> "aac"
-    "audio/mpeg" -> "mp3"
-    "audio/ogg", "audio/opus" -> "ogg"
-    "audio/webm" -> "webm"
-    "audio/wav", "audio/x-wav" -> "wav"
-    else -> "m4a"
 }
 
 /** 助理会话 token 与控制器活动线程必须同时匹配。 */

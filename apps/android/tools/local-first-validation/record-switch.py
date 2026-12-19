@@ -4,11 +4,9 @@
 import argparse
 import importlib.util
 import json
-from pathlib import Path
-import re
 import subprocess
 import time
-
+from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("draw_collector", TOOLS / "collect-first-draw.py")
@@ -22,18 +20,8 @@ def main():
     parser.add_argument("--label", required=True)
     parser.add_argument("--apk-sha256", required=True)
     args = parser.parse_args()
-    if not re.fullmatch(r"[a-zA-Z0-9_-]+", args.label) or not re.fullmatch(r"[0-9a-f]{64}", args.apk_sha256):
-        parser.error("invalid label or APK digest")
-    if collector.adb("shell", "getprop", "ro.boot.qemu.avd_name") != "oai-local-first-20261103":
-        raise SystemExit("Refusing to touch a different device")
-    if collector.adb("shell", "getprop", "ro.build.version.sdk") != "35":
-        raise SystemExit("Expected the isolated API 35 emulator")
-    installed = collector.adb("shell", "pm", "path", "com.openandroidintelligence.mobile")
-    if not installed.startswith("package:") or "\n" in installed:
-        raise SystemExit("Could not identify exactly one installed APK")
-    actual = collector.adb("shell", "sha256sum", installed.removeprefix("package:")).split()[0]
-    if actual != args.apk_sha256:
-        raise SystemExit(f"Installed APK digest mismatch: {actual}")
+    actual = collector.verify_target(parser, args)
+    collector.EVIDENCE.mkdir(parents=True, exist_ok=True)
     node = collector.session_target(collector.layout(), args.title)
     x, y = collector.center(node)
     output = collector.EVIDENCE / f"terra-{args.label}.mp4"
@@ -58,13 +46,7 @@ def main():
         if process.returncode != 0:
             raise RuntimeError(f"screenrecord failed: {stderr or stdout}")
     finally:
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
+        collector.stop_process(process)
     collector.adb("pull", device_file, str(output))
     print(json.dumps({"event": "recorded", "output": str(output.relative_to(collector.ROOT)),
                       "target": args.title, "tapHostMonotonicStartNs": tap_started,

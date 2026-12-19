@@ -23,74 +23,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  sign-plugin-packages:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      signed-artifact-name: ${{ steps.artifact-name.outputs.name }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Setup Node.js for signed device packages
-        uses: actions/setup-node@v7
-        with:
-          node-version: "24.18.0"
-          cache: npm
-          cache-dependency-path: plugin-tooling/package-lock.json
-
-      # 内置插件各自是一个 crate,统一用锁定工具链编译 WASM。
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.90.0
-          targets: wasm32-unknown-unknown
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: plugins -> plugins/target
-
-      - name: Build the bundled plugin WASM
-        run: |
-          cargo +1.90.0 build --locked --target wasm32-unknown-unknown --release --manifest-path plugins/Cargo.toml -p open-android-intelligence-notifications -p open-android-intelligence-sms -p open-android-intelligence-call-log -p open-android-intelligence-screen-reader -p open-android-intelligence-screen-capture -p open-android-intelligence-screen-control
-          npm ci --prefix plugin-tooling
-
-      - name: Sign the bundled plugin packages
-        env:
-          OAI_PLUGIN_SIGNING_KEY_BASE64: ${{ secrets.OAI_PLUGIN_SIGNING_KEY_BASE64 }}
-        run: |
-          if [ -z "$OAI_PLUGIN_SIGNING_KEY_BASE64" ]; then
-            echo "::error::OAI_PLUGIN_SIGNING_KEY_BASE64 is required."
-            exit 1
-          fi
-          umask 077
-          OAI_PLUGIN_KEY_FILE="$RUNNER_TEMP/oai-plugin-seed.bin"
-          trap 'if [ -f "$OAI_PLUGIN_KEY_FILE" ]; then mkdir -p "$RUNNER_TEMP/open-android-intelligence-trash"; mv "$OAI_PLUGIN_KEY_FILE" "$RUNNER_TEMP/open-android-intelligence-trash/oai-plugin-seed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.bin"; fi' EXIT
-          printf '%s' "$OAI_PLUGIN_SIGNING_KEY_BASE64" | base64 --decode > "$OAI_PLUGIN_KEY_FILE"
-          mkdir -p "$RUNNER_TEMP/signed-plugins"
-          OPEN_ANDROID_INTELLIGENCE_PLUGIN_SIGNING_KEY_FILE="$OAI_PLUGIN_KEY_FILE" \
-            npm run build:android-plugins --prefix plugin-tooling -- "$RUNNER_TEMP/signed-plugins"
-
-      - name: Set signed artifact name
-        id: artifact-name
-        run: echo "name=signed-plugins-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-
-      # 整目录上传,artifact 内含 六个独立授权的 .alp。
-      - name: Upload the signed plugin packages
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.artifact-name.outputs.name }}
-          path: ${{ runner.temp }}/signed-plugins
-          if-no-files-found: error
-          retention-days: 1
-
   apk:
-    needs: sign-plugin-packages
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -132,74 +65,28 @@ jobs:
           # 上游 504 会直接把打包打成失败。
           cache-read-only: false
 
-      - name: Download the signed plugin packages
-        uses: actions/download-artifact@v8
-        with:
-          name: ${{ needs.sign-plugin-packages.outputs.signed-artifact-name }}
-          path: ${{ runner.temp }}/signed-plugins
-
-      - name: Set the bundled plugins directory
-        run: echo "OAI_BUNDLED_PLUGINS_DIR=$RUNNER_TEMP/signed-plugins" >> "$GITHUB_ENV"
-
-      - name: Prepare release signing key (optional)
-        working-directory: apps/android
+      - name: 构建并检查完整签名 APK
         env:
           OAI_RELEASE_KEYSTORE_BASE64: ${{ secrets.OAI_RELEASE_KEYSTORE_BASE64 }}
-          OAI_RELEASE_KEYSTORE: ${{ runner.temp }}/oai-release.keystore
           OAI_RELEASE_STORE_PASSWORD: ${{ secrets.OAI_RELEASE_STORE_PASSWORD }}
           OAI_RELEASE_KEY_ALIAS: ${{ secrets.OAI_RELEASE_KEY_ALIAS }}
           OAI_RELEASE_KEY_PASSWORD: ${{ secrets.OAI_RELEASE_KEY_PASSWORD }}
-        run: |
-          if [ -n "$OAI_RELEASE_KEYSTORE_BASE64" ]; then
-            test -n "$OAI_RELEASE_STORE_PASSWORD"
-            test -n "$OAI_RELEASE_KEY_ALIAS"
-            test -n "$OAI_RELEASE_KEY_PASSWORD"
-            umask 077
-            printf '%s' "$OAI_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$OAI_RELEASE_KEYSTORE"
-            echo "OAI_RELEASE_KEYSTORE=$OAI_RELEASE_KEYSTORE" >> "$GITHUB_ENV"
-            echo "OAI_RELEASE_STORE_PASSWORD=$OAI_RELEASE_STORE_PASSWORD" >> "$GITHUB_ENV"
-            echo "OAI_RELEASE_KEY_ALIAS=$OAI_RELEASE_KEY_ALIAS" >> "$GITHUB_ENV"
-            echo "OAI_RELEASE_KEY_PASSWORD=$OAI_RELEASE_KEY_PASSWORD" >> "$GITHUB_ENV"
-            echo "Using unified GitHub Secrets release key for artifact build."
-          fi
+        run: bash apps/android/tools/build_distribution_apk.sh debug
 
-      - name: Build Full Debug APK
-        working-directory: apps/android
-        env:
-          LC_ALL: C.UTF-8
-        run: |
-          trap 'if [ -n "$OAI_RELEASE_KEYSTORE" ] && [ -f "$OAI_RELEASE_KEYSTORE" ]; then mkdir -p "$RUNNER_TEMP/open-android-intelligence-trash"; mv "$OAI_RELEASE_KEYSTORE" "$RUNNER_TEMP/open-android-intelligence-trash/oai-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.keystore"; fi' EXIT
-          chmod +x gradlew
-          ./gradlew :app:assembleFullDebug -Poai.requireBundledPlugins=true --stacktrace
-
-      # 六个插件资产必须逐一与签出的包逐字节一致;缺一个就说明内置链路断了。
-      - name: Verify the bundled plugin packages
-        run: |
-          for package in notifications sms call-log screen-reader screen-capture screen-control; do
-            python3 apps/android/tools/verify_bundled_plugins.py \
-              --apk apps/android/app/build/outputs/apk/full/debug/app-full-debug.apk \
-              --package "$package=$OAI_BUNDLED_PLUGINS_DIR/$package.alp"
-          done
-
-      - name: Verify Debug Signing Identity
-        if: env.OAI_RELEASE_KEYSTORE == ''
-        env:
-          LC_ALL: C.UTF-8
-        run: bash apps/android/tools/verify-debug-signing.sh apps/android/app/build/outputs/apk/full/debug/app-full-debug.apk
-
-      - name: Verify APK and create update metadata
+      - name: 从最终 APK 生成更新清单
         run: |
           python3 apps/android/tools/app_release_metadata.py manifest \
             --metadata "$RUNNER_TEMP/oai-release-metadata.json" \
-            --apk apps/android/app/build/outputs/apk/full/debug/app-full-debug.apk \
-            --manifest "$RUNNER_TEMP/oai-update.json"
+            --apk "$RUNNER_TEMP/release-assets/app-full-debug.apk" \
+            --manifest "$RUNNER_TEMP/release-assets/oai-update.json"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7
         with:
           name: app-full-debug
           path: |
-            apps/android/app/build/outputs/apk/full/debug/app-full-debug.apk
-            ${{ runner.temp }}/oai-update.json
+            ${{ runner.temp }}/release-assets/app-full-debug.apk
+            ${{ runner.temp }}/release-assets/oai-update.json
           if-no-files-found: error
+          compression-level: 9
           retention-days: 14

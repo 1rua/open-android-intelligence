@@ -14,9 +14,9 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.tryPerformAccessibilityChecks
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
-import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.READ_ONLY
-import com.openandroidintelligence.kernel.CapabilityPolicy
-import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
+import com.openandroidintelligence.mobile.phone.CapabilityAuthorizationMode.READ_ONLY
+import com.openandroidintelligence.mobile.phone.CapabilityPolicy
+import com.openandroidintelligence.mobile.phone.BuiltInDeviceCapability
 import com.openandroidintelligence.mobile.settings.capabilities.CapabilityAuthorizationModeCard
 import org.junit.Assert.assertFalse
 

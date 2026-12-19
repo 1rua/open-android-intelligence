@@ -83,22 +83,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="目标 Android 设备序列号（默认自动选择唯一在线设备）",
     )
-    parser.add_argument(
-        "--auth-mode",
-        choices=("auto", "snapshot", "local-sim"),
-        default="auto",
-        help="免密与环境隔离策略（默认 auto）",
-    )
-    parser.add_argument(
-        "--avd",
-        default=None,
-        help="AVD 名称（用于 snapshot 模式回放）",
-    )
-    parser.add_argument(
-        "--snapshot",
-        default="oai_authenticated",
-        help="AVD 黄金快照名称（默认 oai_authenticated）",
-    )
+    _add_auth_arguments(parser)
     parser.add_argument(
         "--report-dir",
         default="build/reports/e2e",
@@ -121,6 +106,25 @@ def _build_parser() -> argparse.ArgumentParser:
         help="输出详细执行日志与异常堆栈（默认关闭以保持单行输出）",
     )
     return parser
+
+
+def _add_auth_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--auth-mode",
+        choices=("auto", "snapshot", "local-sim"),
+        default="auto",
+        help="免密与环境隔离策略（默认 auto）",
+    )
+    parser.add_argument(
+        "--avd",
+        default=None,
+        help="AVD 名称（用于 snapshot 模式回放）",
+    )
+    parser.add_argument(
+        "--snapshot",
+        default="oai_authenticated",
+        help="AVD 黄金快照名称（默认 oai_authenticated）",
+    )
 
 
 def _format_rel_path(path: Path, repo_root: Path) -> str:

@@ -3,6 +3,8 @@ package com.openandroidintelligence.gateway.remote.question
 import com.openandroidintelligence.conversation.model.AgentQuestionAction
 import com.openandroidintelligence.conversation.model.AgentQuestionForm
 import com.openandroidintelligence.conversation.model.AgentQuestionState
+import com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure
+import com.openandroidintelligence.gateway.remote.rpc.remoteOperation
 import com.openandroidintelligence.gateway.remote.runtime.obj
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
@@ -97,22 +99,23 @@ class HarnessQuestionAdapter(
                 }
             }
             "waterfall" -> acceptRequest(frame)
-            "cancel" -> {
-                val id = frame.text("eventId") ?: return@withLock
-                if (eventSource == null) return@withLock
-                retiredEventIds += id
-                val question = questions.values.firstOrNull { it.event?.id == id } ?: return@withLock
-                if (question.callId == null) {
-                    // 其他客户端的回复也会触发 cancel，不能据此判断本端操作结果。
-                    end(question, AgentQuestionState.CLOSED)
-                } else {
-                    revokeEvent(question)
-                    // 先撤下前台入口，再由后续投影确定该题还能否迟答。
-                    question.retraction = Retraction(projectionSequence)
-                    publish(question)
-                }
-            }
+            "cancel" -> cancelEvent(frame.text("eventId") ?: return@withLock)
             "remote-stream-closed" -> closeEventSourceLocked()
+        }
+    }
+
+    private suspend fun cancelEvent(id: String) {
+        if (eventSource == null) return
+        retiredEventIds += id
+        val question = questions.values.firstOrNull { it.event?.id == id } ?: return
+        if (question.callId == null) {
+            // 其他客户端的回复也会触发 cancel，不能据此判断本端操作结果。
+            end(question, AgentQuestionState.CLOSED)
+        } else {
+            revokeEvent(question)
+            // 先撤下前台入口，再由后续投影确定该题还能否迟答。
+            question.retraction = Retraction(projectionSequence)
+            publish(question)
         }
     }
 
@@ -125,9 +128,13 @@ class HarnessQuestionAdapter(
         val wait = request.field("wait")
         val callId = if (wait.flag("timed") == true) wait.text("callId") ?: return else null
         if (callId != null && callId in settledCalls) return
-        val key = if (callId == null) eventKey(id) else timedKey(callId)
+        presentRequest(request, Event(source, id), callId)
+    }
+
+    private suspend fun presentRequest(request: JsonValue?, event: Event, callId: String?) {
+        val key = if (callId == null) eventKey(event.id) else timedKey(callId)
         val existing = questions[key]
-        if (existing?.nextTurn == true || existing?.event?.id == id) return
+        if (existing?.nextTurn == true || existing?.event?.id == event.id) return
         val form = decodeQuestionForm(request) ?: return
         val question = existing ?: Question(key, callId, form).also { questions[key] = it }
         revokeEvent(question)
@@ -135,7 +142,6 @@ class HarnessQuestionAdapter(
         question.result = null
         question.form = form
         question.retraction = null
-        val event = Event(source, id)
         question.event = event
         if (callId != null) {
             event.claim = scope.launch { claimWait(question, event, callId) }
@@ -152,16 +158,18 @@ class HarnessQuestionAdapter(
                 applyBaseline(frame.field("projections"))
             }
             "baseline" -> applyBaseline(frame.field("value").field("projections").field(sessionId))
-            "projection" -> {
-                // Host 对缓存快照的投影补帧可省略会话标识，此时使用跟随流绑定的会话。
-                val scopedByFollow = fromSessionFollow && frame.field("sessionId") == null
-                if (!scopedByFollow && frame.text("sessionId") != sessionId) return@withLock
-                val changes = frame.rows("changes")
-                val view = if (changes != null) changes.lastOrNull { it.text("key") == PROJECTION_KEY }.field("val")
-                    else if (frame.text("key") == PROJECTION_KEY) frame.field("value") else null
-                applyProjection(view, frame.number("seq"))
-            }
+            "projection" -> acceptChanges(frame, fromSessionFollow)
         }
+    }
+
+    private suspend fun acceptChanges(frame: JsonValue, fromSessionFollow: Boolean) {
+        // Host 对缓存快照的投影补帧可省略会话标识，此时使用跟随流绑定的会话。
+        val scopedByFollow = fromSessionFollow && frame.field("sessionId") == null
+        if (!scopedByFollow && frame.text("sessionId") != sessionId) return
+        val changes = frame.rows("changes")
+        val view = if (changes != null) changes.lastOrNull { it.text("key") == PROJECTION_KEY }.field("val")
+            else if (frame.text("key") == PROJECTION_KEY) frame.field("value") else null
+        applyProjection(view, frame.number("seq"))
     }
 
     private suspend fun applyBaseline(block: JsonValue?) =
@@ -169,15 +177,25 @@ class HarnessQuestionAdapter(
 
     private suspend fun applyProjection(view: JsonValue?, sequence: Long?) {
         if (sequence != null && projectionSequence?.let { sequence < it } == true) return
-        val active = view.rows("active") ?: return
+        val activeByCall = activeQuestions(view.rows("active") ?: return) ?: return
         val settled = view.rows("settled") ?: return
-        // 不完整的活动列表不能作为关闭已有问题的依据。
+        if (sequence != null) projectionSequence = sequence
+        settleQuestions(settled)
+        for ((callId, row) in activeByCall) if (callId !in settledCalls) projectQuestion(callId, row)
+        closeMissingQuestions(activeByCall.keys, sequence)
+    }
+
+    // 不完整的活动列表不能作为关闭已有问题的依据。
+    private fun activeQuestions(active: List<JsonValue>): Map<String, JsonValue>? {
         val activeByCall = linkedMapOf<String, JsonValue>()
         for (row in active) {
-            val callId = row.text("callId") ?: return
-            if (row.text("state") !in setOf("open", "continued") || activeByCall.put(callId, row) != null) return
+            val callId = row.text("callId") ?: return null
+            if (row.text("state") !in setOf("open", "continued") || activeByCall.put(callId, row) != null) return null
         }
-        if (sequence != null) projectionSequence = sequence
+        return activeByCall
+    }
+
+    private suspend fun settleQuestions(settled: List<JsonValue>) {
         for (row in settled) {
             val callId = row.text("callId") ?: continue
             if (!settledCalls.add(callId)) continue
@@ -186,21 +204,24 @@ class HarnessQuestionAdapter(
             // 重开订阅后适配器可能没有旧问题，仓储仍可用同会话的调用标识结算原卡。
             emit(RemoteQuestionUpdate.Ended(key, AgentQuestionState.ANSWERED, decodeHarnessAnswers(row)))
         }
-        for ((callId, row) in activeByCall) {
-            if (callId in settledCalls) continue
-            val key = timedKey(callId)
-            val form = decodeQuestionForm(row) ?: questions[key]?.form ?: continue
-            val question = questions.getOrPut(key) { Question(key, callId, form) }
-            question.projected = true
-            question.form = form
-            if (row.text("state") == "continued" && !question.nextTurn) {
-                revokeEvent(question)
-                question.attempt = null
-                question.result = null
-                question.nextTurn = true
-            }
-            publish(question)
+    }
+
+    private suspend fun projectQuestion(callId: String, row: JsonValue) {
+        val key = timedKey(callId)
+        val form = decodeQuestionForm(row) ?: questions[key]?.form ?: return
+        val question = questions.getOrPut(key) { Question(key, callId, form) }
+        question.projected = true
+        question.form = form
+        if (row.text("state") == "continued" && !question.nextTurn) {
+            revokeEvent(question)
+            question.attempt = null
+            question.result = null
+            question.nextTurn = true
         }
+        publish(question)
+    }
+
+    private suspend fun closeMissingQuestions(activeByCall: Set<String>, sequence: Long?) {
         for (question in questions.values.toList()) {
             if (question.callId == null || question.callId in activeByCall) continue
             if (question.projected || question.retraction?.precedes(sequence) == true) {
@@ -226,7 +247,7 @@ class HarnessQuestionAdapter(
 
     private suspend fun claimWait(question: Question, event: Event, callId: String) {
         var opened = false
-        val rejectCode = try {
+        val claimFailure = remoteOperation {
             attachWait(obj("agentId" to sessionId, "callId" to callId)).takeWhile { frame ->
                 if (opened) return@takeWhile false
                 val remaining = frame.number("remainingMs")?.takeIf { it in 0L..Int.MAX_VALUE.toLong() }
@@ -247,12 +268,9 @@ class HarnessQuestionAdapter(
                     true
                 }
             }.collect()
-            null
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            if (opened) null else "ASK_ABORTED"
-        }
+        }.exceptionOrNull()
+        if (claimFailure != null) recordRemoteFailure("QUESTION_CLAIM_FAILED", claimFailure)
+        val rejectCode = if (claimFailure == null || opened) null else "ASK_ABORTED"
         mutex.withLock {
             if (!current(question, event)) return@withLock
             event.claim = null
@@ -281,33 +299,32 @@ class HarnessQuestionAdapter(
         }
     }
 
+    private fun blockedOffer(question: Question, offer: Presentation): RemoteQuestionResult? {
+        if (!scope.isActive || questions[question.key] !== question || question.presentation !== offer) {
+            return RemoteQuestionResult.CLOSED
+        }
+        question.result?.let { result ->
+            // 迟答由 Host 按 callId 去重。用户可以在回复被宿主丢弃后手动再交一次。
+            if (offer.event != null || result != RemoteQuestionResult.QUEUED) return result
+        }
+        return if (question.attempt != null) RemoteQuestionResult.CONFIRMING else null
+    }
+
+    private suspend fun canRespond(question: Question, event: Event?, action: AgentQuestionAction): Boolean {
+        if (event == null) return question.nextTurn && action != AgentQuestionAction.Cancel
+        if (!current(question, event) || !event.available) return false
+        if (event.deadline?.elapsed() != true) return true
+        expireWait(question, event, "ASK_TIMED_OUT")
+        return false
+    }
+
     private suspend fun respond(question: Question, offer: Presentation, action: AgentQuestionAction): RemoteQuestionResult {
         val event = offer.event
         val attempt = Any()
         val args = mutex.withLock {
-            if (!scope.isActive || questions[question.key] !== question || question.presentation !== offer) {
-                return RemoteQuestionResult.CLOSED
-            }
-            question.result?.let { result ->
-                // 迟答由 Host 按 callId 去重。用户可以在回复被宿主丢弃后手动再交一次。
-                if (event != null || result != RemoteQuestionResult.QUEUED) return result
-            }
-            if (question.attempt != null) return RemoteQuestionResult.CONFIRMING
-            if (event != null) {
-                if (!current(question, event) || !event.available) return RemoteQuestionResult.CLOSED
-                if (event.deadline?.elapsed() == true) {
-                    expireWait(question, event, "ASK_TIMED_OUT")
-                    return RemoteQuestionResult.CLOSED
-                }
-            } else if (!question.nextTurn || action == AgentQuestionAction.Cancel) {
-                return RemoteQuestionResult.CLOSED
-            }
-            val answer = if (action is AgentQuestionAction.Answer) {
-                question.form.encodeAnswers(action.answers) ?: return RemoteQuestionResult.UNSUPPORTED_ANSWER
-            } else null
-            val args = if (event == null) obj("agentId" to sessionId, "callId" to question.callId, "answer" to answer)
-            else eventArgs(event, if (answer == null) rejection("ASK_CANCELLED", "The user cancelled the question.")
-                else obj("kind" to "result", "value" to answer))
+            blockedOffer(question, offer)?.let { return it }
+            if (!canRespond(question, event, action)) return RemoteQuestionResult.CLOSED
+            val args = answerArgs(question, event, action) ?: return RemoteQuestionResult.UNSUPPORTED_ANSWER
             question.attempt = attempt
             args
         }
@@ -323,6 +340,15 @@ class HarnessQuestionAdapter(
             throw cancelled
         }
         return withContext(NonCancellable) { finishWrite(question, event, attempt, result) }
+    }
+
+    private fun answerArgs(question: Question, event: Event?, action: AgentQuestionAction): JsonValue.JObject? {
+        val answer = if (action is AgentQuestionAction.Answer) {
+            question.form.encodeAnswers(action.answers) ?: return null
+        } else null
+        return if (event == null) obj("agentId" to sessionId, "callId" to question.callId, "answer" to answer)
+        else eventArgs(event, if (answer == null) rejection("ASK_CANCELLED", "The user cancelled the question.")
+            else obj("kind" to "result", "value" to answer))
     }
 
     private suspend fun finishWrite(
@@ -348,23 +374,24 @@ class HarnessQuestionAdapter(
     private fun current(question: Question, event: Event): Boolean =
         scope.isActive && eventSource === event.source && questions[question.key] === question && question.event === event
 
+    private fun Question.availableEvent() = event?.takeIf { it.available && (callId == null || it.deadline != null) }
+
     private suspend fun publish(question: Question) {
         if (question.ended != null || question.result != null) return
-        val event = question.event?.takeIf {
-            it.available && (question.callId == null || it.deadline != null)
-        }
+        val event = question.availableEvent()
         if (event == null && !question.projected && question.presentation == null) return
         val offer = Presentation(question.form, event, question.nextTurn, event?.deadline?.wallMillis)
         if (question.presentation == offer) return
         question.presentation = offer
+        val canSubmit = offer.nextTurn || event != null
         emit(RemoteQuestionUpdate.Present(
             key = question.key,
             form = offer.form,
-            canSubmit = offer.nextTurn || event != null,
+            canSubmit = canSubmit,
             canCancel = event != null,
             nextTurn = offer.nextTurn,
             deadlineAtMillis = offer.deadlineAtMillis,
-            respond = if (offer.nextTurn || event != null) ({ action -> respond(question, offer, action) }) else null,
+            respond = if (canSubmit) ({ action -> respond(question, offer, action) }) else null,
             managedByProjection = question.callId != null,
         ))
     }
@@ -414,6 +441,10 @@ class HarnessQuestionAdapter(
             }
             payload = payload.field("value")
         }
+        return answerReceipt(payload, nextTurn)
+    }
+
+    private fun answerReceipt(payload: JsonValue?, nextTurn: Boolean): RemoteQuestionResult {
         return if (nextTurn) when (payload) {
             JsonValue.JBool(true) -> RemoteQuestionResult.QUEUED
             JsonValue.JBool(false) -> RemoteQuestionResult.CLOSED

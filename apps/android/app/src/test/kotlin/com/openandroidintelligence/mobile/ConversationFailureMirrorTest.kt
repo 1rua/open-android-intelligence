@@ -10,7 +10,7 @@ import com.openandroidintelligence.mobile.conversations.EncryptedConversationMir
 import com.openandroidintelligence.mobile.conversations.HotSwappableConversationRepository
 import com.openandroidintelligence.mobile.conversations.MirroredConversationRepository
 import com.openandroidintelligence.mobile.conversations.OfflineMirrorRepository
-import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
+import com.openandroidintelligence.mobile.storage.EncryptedDocuments
 import java.io.File
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.ExperimentalCoroutinesApi

@@ -1,0 +1,188 @@
+package com.openandroidintelligence.conversation.state
+
+import com.openandroidintelligence.conversation.model.AttachmentDraft
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+internal data class CheckpointFailureNotice(
+    val value: String,
+    val attempt: Long,
+    val draftVersion: Long,
+    val failure: Throwable,
+)
+
+internal enum class PersistenceFailurePhase { CHECKPOINT_WRITE, CREATION_FLUSH, ATTACHMENT_ARCHIVE, EVENT_COMMIT }
+
+/** 只记录白名单阶段和异常类型；异常 message 可能含正文或凭据，不能写进日志。 */
+private fun WorkbenchSession.recordPersistenceFailure(phase: PersistenceFailurePhase, failure: Throwable) {
+    val kind = when (failure) {
+        is java.io.IOException -> "IO"
+        is SecurityException -> "SECURITY"
+        is IllegalStateException -> "STATE"
+        else -> "OTHER"
+    }
+    if (persistenceFailureDiagnostics.put(phase, kind) != kind) {
+        GatewayLog.w("OaiPersistence", "phase=${phase.name} result=failed kind=$kind code=LOCAL_PERSISTENCE_FAILED")
+    }
+}
+
+/** 协程栈恢复可复制异常，但会保留原 cause；只按对象身份识别同一保存故障。 */
+private fun WorkbenchSession.originatedFromCheckpoint(failure: Throwable, origin: Throwable): Boolean {
+    val origins = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Throwable, Boolean>())
+    var current: Throwable? = origin
+    while (current != null && origins.add(current)) current = current.cause
+    val visited = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Throwable, Boolean>())
+    current = failure
+    while (current != null && visited.add(current)) {
+        if (current in origins) return true
+        current = current.cause
+    }
+    return false
+}
+
+/** 同源 checkpoint 转抛保留令牌；真正异源错误即使文案相同也接管通知。 */
+internal fun WorkbenchSession.reportOtherPersistenceFailure(phase: PersistenceFailurePhase, failure: Throwable) {
+    if (checkpointFailureNotice?.let { originatedFromCheckpoint(failure, it.failure) } == true) return
+    checkpointFailureNotice = null
+    recordPersistenceFailure(phase, failure)
+}
+
+internal fun WorkbenchSession.persistCheckpoint() {
+    val store=persistence ?: return
+    if (closed) return
+    val checkpoint = buildCheckpoint()
+    if (checkpointAlreadyRequested(checkpoint)) return
+    pendingCheckpoint = checkpoint
+    if (checkpointJob?.isActive == true) return
+    checkpointJob = workScope.launch(start=kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+        var writingCheckpoint: WorkbenchCheckpoint? = null
+        var writingAttempt = checkpointAttempt
+        timelineLoadResult {
+            while (true) {
+                val next = pendingCheckpoint ?: break
+                pendingCheckpoint = null
+                writingCheckpoint = next
+                writingAttempt = ++checkpointAttempt
+                writeCheckpoint(store, next)
+                savedCheckpoint = next
+                writingCheckpoint = null
+            }
+            finishCheckpointWrite(writingAttempt)
+        }.onFailure { failure ->
+            recordCheckpointWriteFailure(failure, writingAttempt, writingCheckpoint)
+        }
+    }
+}
+
+private fun WorkbenchSession.checkpointAlreadyRequested(checkpoint: WorkbenchCheckpoint): Boolean =
+    if (checkpointJob?.isActive == true) checkpoint == pendingCheckpoint
+    else checkpoint == savedCheckpoint && checkpointFailure == null
+
+private suspend fun WorkbenchSession.writeCheckpoint(store: WorkbenchPersistence, checkpoint: WorkbenchCheckpoint) =
+    withContext(persistenceDispatcher) {
+        val durable = store as? AwaitableWorkbenchPersistence
+        if (durable != null) durable.saveCheckpoint(checkpoint) else store.save(checkpoint)
+    }
+
+private fun WorkbenchSession.recordCheckpointWriteFailure(failure: Throwable, attempt: Long, checkpoint: WorkbenchCheckpoint?) {
+    checkpointFailure = failure
+    recordPersistenceFailure(PersistenceFailurePhase.CHECKPOINT_WRITE, failure)
+    val notice = "LOCAL_SAVE_FAILED:${errorCodeOf(failure)}"
+    checkpointFailureNotice = CheckpointFailureNotice(notice, attempt, checkpoint?.draftVersion ?: 0L, failure)
+    mutableState.update { it.copy(notice = notice) }
+}
+
+private fun WorkbenchSession.finishCheckpointWrite(writingAttempt: Long) {
+    checkpointFailure = null
+    if (persistenceFailureDiagnostics.remove(PersistenceFailurePhase.CHECKPOINT_WRITE) != null) {
+        GatewayLog.d("OaiPersistence", "phase=CHECKPOINT_WRITE result=recovered code=LOCAL_PERSISTENCE_RECOVERED")
+    }
+    checkpointFailureNotice?.let { failedNotice ->
+        // checkpoint 包含所有会话草稿；切换后的新快照也能恢复旧会话，不能只比较当前 threadId。
+        val recovered = writingAttempt > failedNotice.attempt &&
+            savedCheckpoint?.let { it.draftVersion >= failedNotice.draftVersion } == true
+        if (recovered) {
+            mutableState.update { current ->
+                if (current.notice == failedNotice.value) current.copy(notice = null) else current
+            }
+            checkpointFailureNotice = null
+        }
+    }
+}
+
+private fun WorkbenchSession.buildCheckpoint(): WorkbenchCheckpoint {
+    val ui = mutableState.value
+    rememberComposerDraft()
+    val pending = pendingSubmission ?: failedSubmission
+    // 只保留尚未被用户替换的单份旧草稿；明确编辑或选择会话后沿用原保存语义。
+    val deferred = retainedDeferredDraft(ui)
+    return WorkbenchCheckpoint((ui.threads as? Loadable.Ready)?.value.orEmpty(),
+        deferred?.threadId ?: activeThreadId, deferred?.title ?: ui.activeThreadTitle,
+        deferred?.messages ?: mirrored.values.toList(), deferred?.revisions ?: mirroredRevisions.toMap(),
+        deferred?.draft ?: ui.draft, deferred?.draftRevision ?: draftRevision,
+        checkpointAttachments(deferred?.attachments ?: ui.attachments, pending),
+        pending?.let(DraftSubmission::toSavedSubmission),
+        userRenamedThreads.toSet(), handledEventIds + committingEventIds, frozenBatches.values.toList()+collectingUnits.values.groupBy { it.first }.map { (id,units) -> SavedBatch("collecting",id,units.map { it.second },false) },
+        organization=ui.organization, threadsHydrated=ui.threads.isTimelinePublished(),
+        threadsSnapshotRevision=threadsSnapshotRevision, deletedThreadIds=deletedThreads.toSet(),
+        cancellations=cancelledGenerations.map { SavedCancellation(it.first,it.second) },
+        messageGenerations=messageGenerations.map { (key,value) -> SavedMessageGeneration(key.first,key.second,value.id,value.revision) },
+        pendingFolderAssignments=pendingFolderAssignments.map { SavedFolderAssignment(it.key,it.value) },
+        pendingConversationCreation=unconfirmedConversationCreation?.saved(),
+        draftExplicit=deferred?.draftExplicit ?: true,draftVersion=ui.draftVersion,
+        composerDrafts=composerDrafts.values.toList(),
+        pendingSubmissions=savedPendingSubmissions(),
+        localRecoveryDrafts = localSendRecovery.savedDrafts(scopeFactory()))
+}
+
+private fun WorkbenchSession.savedPendingSubmissions(): List<SavedSubmission> =
+    (waitingAttachmentSubmissions.values.map { it.submission } + recoveredAttachmentSubmissions.values)
+        .distinctBy { it.clientMessageId }.mapNotNull(DraftSubmission::toSavedSubmission)
+
+private fun WorkbenchSession.retainedDeferredDraft(ui: WorkbenchUiState): WorkbenchCheckpoint? =
+    deferredThreadCheckpoint?.takeIf { canKeepDeferredDraft(ui, it) }.also { deferredThreadCheckpoint = it }
+
+private fun WorkbenchSession.canKeepDeferredDraft(ui: WorkbenchUiState, checkpoint: WorkbenchCheckpoint): Boolean =
+    activeThreadId == null && ui.draft.isEmpty() && ui.attachments.isEmpty() && checkpoint.threadId !in deletedThreads
+
+private fun WorkbenchSession.checkpointAttachments(attachments: List<AttachmentDraft>, pending: DraftSubmission?): List<AttachmentDraft> =
+    if (pending?.voiceAttempt == null) attachments else attachments.withoutAttachmentIds(pending.attachmentIds)
+
+internal suspend fun WorkbenchSession.flushPendingPersistence() = persistenceLifecycleMutex.withLock {
+    currentCoroutineContext().ensureActive()
+    retirementFailure?.let { throw it }
+    if (!persistenceRetired) flushOpenPersistence()
+}
+
+internal suspend fun WorkbenchSession.flushOpenPersistence() {
+    currentCoroutineContext().ensureActive()
+    if (persistence==null) return
+    persistCheckpoint()
+    val saving = checkpointJob
+    saving?.join()
+    // 等待结束后仍须核对任务是否被取消，防止把未落盘的写入当作成功。
+    if (saving?.isCancelled == true) throw java.io.IOException("LOCAL_SAVE_INTERRUPTED")
+    checkpointFailure?.let { throw it }
+    withContext(persistenceDispatcher) { (persistence as? AwaitableWorkbenchPersistence)?.flush() }
+}
+
+internal fun WorkbenchSession.onMirrorRebuilt() {
+    sendAtomsEpoch++
+    timelineSnapshots.clear()
+    historyWindow.reset()
+    openingHistoryEpoch = threadEpoch.takeIf { activeThreadId != null }
+    unverifiedRecentHistoryEpoch = openingHistoryEpoch
+    openingPresentationIdentities.clear()
+    openingSubmissionClients.clear()
+    openingLiveFailureMessageIds.clear()
+    openingLiveFailureReceiptIds.clear()
+    handledEventIds.clear(); mirrored.clear(); mirroredArrivalOrder.clear(); streamPresentations.clear(); executionFacts.clear(); turnFileChanges.clear(); provisionalGenerationAliases.clear(); executionStepArrivalOrder.clear(); renderedEntryCache.clear(); mirroredRevisions.clear(); sendAtomsByThread.clear(); turnFailureRows.clear()
+    update { it.copy(historyHydrated=activeThreadId==null,timeline=if(activeThreadId==null) it.timeline else Loadable.Loading) }
+    refreshThreads(); activeThreadId?.let(::reloadTimeline)
+}

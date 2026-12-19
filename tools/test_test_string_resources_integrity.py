@@ -4,10 +4,11 @@ tools/test_string_resources_integrity.py 的配套单元测试。
 全面覆盖 Rule 1~4 核心规则及异常边界。
 """
 
-import sys
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))

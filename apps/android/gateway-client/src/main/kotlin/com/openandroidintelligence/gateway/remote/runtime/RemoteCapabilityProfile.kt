@@ -4,7 +4,7 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.JsonValue
 
-/** 工作台与推送对 Host 自报能力使用同一解析入口。 */
+/** 工作台、待命与历史预取对 Host 自报能力使用同一解析入口。 */
 internal suspend fun RemoteRpcChannel.withRemoteCapabilities(): RemoteRpcChannel {
     val describe = invoke("harness.transport.describe", obj()).objectValue()
     val values = describe.arrayValue("capabilities")

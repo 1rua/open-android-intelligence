@@ -38,13 +38,13 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.theme.Dimensions
-import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
-import com.openandroidintelligence.mobile.plugins.AndroidPermissionRequirement
-import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
-import com.openandroidintelligence.mobile.plugins.DeviceCapabilityGrantKind
-import com.openandroidintelligence.mobile.plugins.DeviceCapabilityPermissionRequests
-import com.openandroidintelligence.mobile.plugins.androidPermissionRequirements
-import com.openandroidintelligence.mobile.plugins.permissionActivity
+import com.openandroidintelligence.mobile.phone.CapabilityAuthorizationMode
+import com.openandroidintelligence.mobile.phone.AndroidPermissionRequirement
+import com.openandroidintelligence.mobile.phone.BuiltInDeviceCapability
+import com.openandroidintelligence.mobile.phone.DeviceCapabilityGrantKind
+import com.openandroidintelligence.mobile.phone.DeviceCapabilityPermissionRequests
+import com.openandroidintelligence.mobile.phone.androidPermissionRequirements
+import com.openandroidintelligence.mobile.phone.permissionActivity
 import com.openandroidintelligence.mobile.settings.SettingsCardDivider
 import com.openandroidintelligence.mobile.settings.SettingsStatusPill
 import com.openandroidintelligence.mobile.settings.SettingsTonalPillButton
@@ -58,8 +58,8 @@ internal fun builtInSystemPermissionRequirements(
     group: BuiltInDeviceCapability,
     mode: CapabilityAuthorizationMode,
 ): List<AndroidPermissionRequirement> {
-    val primitives = group.requiredOperations(mode).mapTo(linkedSetOf()) { it.primitive }
-    return androidPermissionRequirements(primitives).filterNot { it.grantKind == DeviceCapabilityGrantKind.MEDIA_PROJECTION }
+    val primitives = group.permissions(mode)
+    return androidPermissionRequirements(primitives)
 }
 
 /**
@@ -286,7 +286,6 @@ private fun openPermissionSettings(context: Context, kind: DeviceCapabilityGrant
             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
             Uri.fromParts("package", context.packageName, null),
         )
-        DeviceCapabilityGrantKind.MEDIA_PROJECTION -> return
     }
     val activity = context.permissionActivity()
     if (activity == null) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

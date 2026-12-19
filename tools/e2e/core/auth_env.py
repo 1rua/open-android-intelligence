@@ -61,7 +61,7 @@ def _discover_fallback_node_modules(repo_root: Path) -> list[Path]:
     """按仓库结构、全局 npm 和已安装 CLI 查找备选模块。"""
     paths = (
         "tools/remote-server/node_modules", "tools/remote-interop/node_modules",
-        "integrations/oai-android-mcp/node_modules", "node_modules",
+        "node_modules",
     )
     roots = [repo_root, resolve_main_repo_root(repo_root)]
     candidates = [root / path for root in roots if root is not None for path in paths]
@@ -132,7 +132,7 @@ def _read_first_json_line(
                     q.put(("line", stripped))
                     return
             q.put(("eof", None))
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             q.put(("err", str(exc)))
 
     thread = threading.Thread(target=_reader, daemon=True)
@@ -148,6 +148,8 @@ def _read_first_json_line(
             f"{label} 在 {timeout:.1f}s 内未就绪{f': {stderr_out.strip()}' if stderr_out else ''}"
         ) from exc
 
+    if kind == "err":
+        raise E2EAuthEnvironmentError(f"{label} 启动消息读取失败")
     if kind != "line" or not payload:
         stderr_out = proc.stderr.read() if proc.stderr is not None else ""
         raise E2EAuthEnvironmentError(
@@ -202,7 +204,8 @@ class AuthEnvironmentManager:
             return False
         try:
             devices = self.driver.list_connected_devices()
-        except Exception:
+        except (E2EDeviceError, OSError, subprocess.SubprocessError):
+            _LOGGER.debug("设备探测失败，当前快照不可用", exc_info=True)
             return False
         serial = getattr(self.driver, "serial", None)
         if serial:
@@ -215,7 +218,8 @@ class AuthEnvironmentManager:
             return False
         try:
             listing = self.driver.emu_command("avd", "snapshot", "list", timeout=8.0)
-        except Exception:
+        except (E2EDeviceError, OSError, subprocess.SubprocessError):
+            _LOGGER.debug("设备探测失败，当前快照不可用", exc_info=True)
             return False
         for line in listing.splitlines():
             tokens = line.strip().split()

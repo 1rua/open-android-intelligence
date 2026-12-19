@@ -1,7 +1,7 @@
 name: Remote Client and Android
 
-# Remote 固定来源、手机 MCP 与 Android 功能门禁按影响图并行运行。
-# 未知变更扩大完整矩阵；签名 WASM 资产只构建一次并由相关 lane 读取。
+# Remote 固定来源、手机 Skill 与 Android 功能门禁按影响图并行运行。
+# 未知变更扩大完整矩阵。
 # CI Gate 保留既有外部检查名称，发布仍验证同一提交的最新工作流结论。
 on:
   pull_request:
@@ -72,12 +72,10 @@ jobs:
       runs_remote: ${{ steps.impact.outputs.runs_remote }}
       runs_android_preflight: ${{ steps.impact.outputs.runs_android_preflight }}
       runs_android_app_compile: ${{ steps.impact.outputs.runs_android_app_compile }}
-      runs_android_device: ${{ steps.impact.outputs.runs_android_device }}
       runs_android_platform: ${{ steps.impact.outputs.runs_android_platform }}
-      runs_android_notifications: ${{ steps.impact.outputs.runs_android_notifications }}
+      runs_android_storage: ${{ steps.impact.outputs.runs_android_storage }}
       runs_android_conversation: ${{ steps.impact.outputs.runs_android_conversation }}
       runs_android_gateway: ${{ steps.impact.outputs.runs_android_gateway }}
-      runs_android_plugins: ${{ steps.impact.outputs.runs_android_plugins }}
       runs_android_app: ${{ steps.impact.outputs.runs_android_app }}
       runs_android_play: ${{ steps.impact.outputs.runs_android_play }}
       app_regressions_allowed: ${{ steps.impact.outputs.app_regressions_allowed }}
@@ -165,12 +163,11 @@ jobs:
       - name: 安装门禁验证依赖
         run: python3 -m pip install --quiet --disable-pip-version-check pytest PyYAML==6.0.3
 
-      - name: 安装根工具与插件工具依赖
+      - name: 安装根工具依赖
         run: |
           npm ci --prefer-offline --no-audit --fund=false
-          npm ci --prefix plugin-tooling --prefer-offline --no-audit --fund=false
 
-      - name: 根工具与插件签名回归
+      - name: 根工具与安装包预算回归
         run: |
           npm test
           npm run typecheck
@@ -229,9 +226,6 @@ jobs:
               QUALITY_BASE=$(git rev-parse --verify "${introduction:?没有质量门禁引入提交}^")
               ;;
           esac
-          if ! git diff --quiet "$QUALITY_BASE" HEAD -- plugins/ tools/quality/clippy.toml; then
-            rustup toolchain install 1.90.0 --profile minimal --component clippy --target wasm32-unknown-unknown
-          fi
           npm run lint -- --base "$QUALITY_BASE"
           .toolchains/code-quality/venv/bin/python -m unittest discover -s tools -p 'test_*quality*.py'
 
@@ -255,7 +249,7 @@ jobs:
         run: npm run lock:check
 
   remote:
-    name: Remote phone MCP and ACP observations
+    name: Remote 手机 Skill 与 ACP 回归
     needs: changes
     if: needs.changes.outputs.runs_remote == 'true'
     runs-on: ubuntu-latest
@@ -276,11 +270,10 @@ jobs:
       - name: 固定服务端OAI版本协商回归
         run: npm test --prefix tools/remote-server
 
-      - name: 安装独立手机 MCP 官方 SDK 依赖
-        run: npm ci --prefix integrations/oai-android-mcp --prefer-offline --no-audit --fund=false
-
-      - name: 手机 MCP 官方客户端与进程内桥回归
-        run: npm run test:phone-mcp:unit
+      - name: 验证手机 Skill 和隔离的本机端口配置
+        run: |
+          npm ci --prefer-offline --no-audit --fund=false
+          npm run test:phone-skill
 
       - name: 安装固定 Remote 互通探针依赖
         run: npm ci --prefix tools/remote-interop --prefer-offline --no-audit --fund=false
@@ -288,79 +281,10 @@ jobs:
       - name: 固定 ACP 投影及媒体原文回归
         run: npm run test:remote
 
-      - name: 当前源码编译与原生手机门面互通
-        uses: ./.github/actions/android-lane
-        with:
-          lane: phone-mcp-interop
-
-  # --- Android -------------------------------------------------------------
-  android-setup:
-    name: Android Fixtures
-    needs: changes
-    # 只有 plugins / app / play lane 会读取编译好的插件 WASM 载荷；其他模块 lane 不需要。
-    if: |
-      needs.changes.outputs.runs_android_plugins == 'true' ||
-      (needs.changes.outputs.app_regressions_allowed == 'true' &&
-       (needs.changes.outputs.runs_android_app == 'true' ||
-        needs.changes.outputs.runs_android_play == 'true'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    outputs:
-      wasm: ${{ steps.names.outputs.wasm }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      # 参考插件的真实编译产物是若干 app 测试的输入。编译一次、artifact 分发，
-      # 而不是让 8 个 lane 各自跑一遍 cargo。
-      #
-      # 签名包不在这里构建：PR 级测试用仓库内夹具（TestAlpPackages）构造同构的
-      # 签名包，只有发布与 APK 完整性校验才需要真实签名——那是 ci.yml / 发布
-      # 工作流的职责，放在 PR 关键路径上只会白等一次 npm ci + 签名。
-      - name: Cache the Rust plugin workspace
-        uses: actions/cache@v4
-        with:
-          path: |
-            plugins/target
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: plugins-${{ runner.os }}-${{ hashFiles('plugins/**/Cargo.toml', 'plugins/Cargo.lock', 'plugins/**/src/**') }}
-          restore-keys: |
-            plugins-${{ runner.os }}-
-
-      - name: Build the bundled plugin WASM
-        run: |
-          rustup toolchain install 1.90.0 --profile minimal --target wasm32-unknown-unknown
-          if ! cargo +1.90.0 build --locked --offline --target wasm32-unknown-unknown \
-              --release --manifest-path plugins/Cargo.toml --target-dir plugins/target; then
-            cargo +1.90.0 build --locked --target wasm32-unknown-unknown \
-              --release --manifest-path plugins/Cargo.toml --target-dir plugins/target
-          fi
-          for plugin in notifications sms call_log screen_reader screen_capture screen_control; do
-            artifact="plugins/target/wasm32-unknown-unknown/release/${plugin}.wasm"
-            if [ ! -s "$artifact" ]; then
-              echo "::error::Missing compiled Android fixture: $artifact"
-              exit 1
-            fi
-          done
-
-      - name: Name the fixture artifact
-        id: names
-        run: echo "wasm=wasm-fixtures-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
-
-      - name: Upload the WASM fixtures
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.names.outputs.wasm }}
-          path: plugins/target/wasm32-unknown-unknown/release/*.wasm
-          if-no-files-found: error
-          retention-days: 1
-
   android-preflight:
     name: Android Safety Gate
-    # 独立于 android-setup，也独立于各 lane：扫描约 20 秒，串到每个 lane 前面
-    # 只会把这 20 秒重复计 8 次到关键路径上。它作为独立门禁并行执行，
+    # 独立于模块测试通道：扫描约 20 秒，串到每个 lane 前面
+    # 会拖慢各项回归。它作为独立门禁并行执行，
     # 由 gate 汇总时卡住——违规时仍然必红，但不拖慢正常路径。
     needs: changes
     if: needs.changes.outputs.runs_android_preflight == 'true'
@@ -396,7 +320,7 @@ jobs:
           cache-read-only: ${{ github.event_name == 'workflow_dispatch' || (github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev') }}
 
       # 越权面扫描是每个 Android lane 的共同前提，且足够廉价：
-      # 让它先失败，比让 8 个 lane 各花几分钟才发现同一问题更省时间。
+      # 独立执行可让各测试通道共享同一个预检结果。
       - name: Forbidden-surface gate
         working-directory: apps/android
         run: |
@@ -427,7 +351,7 @@ jobs:
       - name: 核对全部 Compose 模块的交互规则
         working-directory: apps/android
         run: |
-          ./gradlew -Poai.composeChecks=true :design-system:lintDebug :conversation-ui:lintDebug :plugin-ui:lintDebug \
+          ./gradlew -Poai.composeChecks=true :design-system:lintDebug :conversation-ui:lintDebug \
             :assistant-holder:lintDebug :app:lintFullDebug :app:lintPlayDebug --continue
       - name: 验证控件和页面只使用允许的样式
         run: |
@@ -439,9 +363,6 @@ jobs:
           ./apps/android/gradlew -p apps/android :conversation-ui:testDebugUnitTest --tests=ConversationScreenshotTest --rerun
           python3 tools/ci/android_ui_checks.py report apps/android/conversation-ui/build/test-results/testDebugUnitTest \
             com.openandroidintelligence.conversation.visual.ConversationScreenshotTest
-          ./apps/android/gradlew -p apps/android :plugin-ui:testDebugUnitTest --tests=PluginScreenshotTest --rerun
-          python3 tools/ci/android_ui_checks.py report apps/android/plugin-ui/build/test-results/testDebugUnitTest \
-            com.openandroidintelligence.plugin.ui.PluginScreenshotTest
           ./apps/android/gradlew -p apps/android :assistant-holder:testDebugUnitTest --tests=AssistantScreenshotTest --rerun
           python3 tools/ci/android_ui_checks.py report apps/android/assistant-holder/build/test-results/testDebugUnitTest \
             com.openandroidintelligence.assistant.AssistantScreenshotTest
@@ -510,7 +431,7 @@ jobs:
               settingsNavigationChecksCategoryAndBackButton \
               settingsSwitchExposesStateAndRespondsToKeyboardFocus \
               unlabeledIconFailsAtfAndTheSameControlPassesWithALabel \
-              pluginChoicesExposeOneSelectionAndDispatchOnlyThroughTheHost \
+              smsChoicesExposeOneSelectionAndDispatchOnlyThroughTheHost \
               composerAnnouncesSendAndAttachmentActionsInDynamicColor \
               fileChangesOpenSwitchAndCloseTheDiff \
               attachmentLibraryExposesPickRetryRemoveAndCloseActions \
@@ -520,7 +441,6 @@ jobs:
               commandsAndQuickTaskControlsRemainAccessible \
               toolCallAnnouncesExpandedStateAndKeepsItsOutputReadable \
               permissionGuideCanBeSkippedWithoutGrantingAnyPermission \
-              sensitiveConfirmationHasAnAccessibleDenial \
               assistantActivityExposesTheExpandedSessionControls \
               welcomeTitleAndBodyKeepRenderedContrastInBothThemes
       - name: 保存设备执行结果
@@ -532,23 +452,8 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
-  android-device:
-    name: Android Device & Authorization
-    needs: changes
-    if: needs.changes.outputs.runs_android_device == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/android-lane
-        with:
-          lane: android-device
-          test-parallel-forks: '1'
-
   android-platform:
-    name: Android Platform Kernel
+    name: Android 基础与界面模块
     needs: changes
     if: needs.changes.outputs.runs_android_platform == 'true'
     runs-on: ubuntu-latest
@@ -562,10 +467,10 @@ jobs:
           lane: android-platform
           test-parallel-forks: '1'
 
-  android-notifications:
-    name: Android Settings & Notifications
+  android-storage:
+    name: Android 加密存储
     needs: changes
-    if: needs.changes.outputs.runs_android_notifications == 'true'
+    if: needs.changes.outputs.runs_android_storage == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -574,7 +479,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/android-lane
         with:
-          lane: android-notifications
+          lane: android-storage
           test-parallel-forks: '1'
 
   android-conversation:
@@ -607,29 +512,10 @@ jobs:
           lane: android-gateway
           test-parallel-forks: '1'
 
-  android-plugins:
-    name: Android Plugin Modules
-    # These tests execute the real compiled reference plugins
-    # (plugin-runtime-wasm/CompiledReferencePluginTest), so the lane needs the
-    # WASM fixture artifact and must follow android-setup.
-    needs: [changes, android-setup]
-    if: needs.changes.outputs.runs_android_plugins == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/android-lane
-        with:
-          lane: android-plugins
-          wasm-artifact: ${{ needs.android-setup.outputs.wasm }}
-          test-parallel-forks: '1'
-
   android-app-compile:
     name: Android App Compile Check
     # 日常 PR 跳过重型 App Robolectric 大回归时，独立并行校验 :app 主代码与测试源码均可编译，
-    # 避免带语法/签名错误的改动绿灯合入 dev 并打断 dev-release.yml。不依赖 Rust WASM 夹具。
+    # 避免带语法/签名错误的改动绿灯合入 dev 并打断 dev-release.yml。
     needs: changes
     if: needs.changes.outputs.runs_android_app_compile == 'true'
     runs-on: ubuntu-latest
@@ -641,11 +527,12 @@ jobs:
       - uses: ./.github/actions/android-lane
         with:
           lane: app-compile
+          app-sections: ${{ needs.changes.outputs.app_sections }}
           test-parallel-forks: '1'
 
   android-app:
     name: Android App Regressions
-    needs: [changes, android-setup]
+    needs: changes
     if: >-
       needs.changes.outputs.runs_android_app == 'true' &&
       needs.changes.outputs.app_regressions_allowed == 'true'
@@ -660,7 +547,6 @@ jobs:
       - uses: ./.github/actions/android-lane
         with:
           lane: app-pr
-          wasm-artifact: ${{ needs.android-setup.outputs.wasm }}
           app-sections: ${{ needs.changes.outputs.app_sections }}
           test-parallel-forks: ${{ inputs.app-forks || '4' }}
           app-jvm-mode: ${{ inputs.app-jvm-mode || 'isolated' }}
@@ -674,7 +560,7 @@ jobs:
 
   android-play:
     name: Android Play Variant
-    needs: [changes, android-setup]
+    needs: changes
     if: >-
       needs.changes.outputs.runs_android_play == 'true' &&
       needs.changes.outputs.app_regressions_allowed == 'true'
@@ -687,7 +573,6 @@ jobs:
       - uses: ./.github/actions/android-lane
         with:
           lane: play
-          wasm-artifact: ${{ needs.android-setup.outputs.wasm }}
           # 2 forks instead of 4: this lane's tests take ~50 s in total and the
           # lane is dominated by compilation, so extra forks buy almost nothing
           # while making the CPU scheduling visibly tighter. ColdStartConnectionTest
@@ -709,19 +594,14 @@ jobs:
       - quality
       - remote-sources
       - remote
-      # android-setup 必须在 gate 的依赖里：它失败时所有 android lane 都会
-      # 被 skip，若不显式依赖，gate 会把「夹具没构建出来」误判为通过。
-      - android-setup
       - android-preflight
       - android-ui
       - android-accessibility
       - android-app-compile
-      - android-device
       - android-platform
-      - android-notifications
+      - android-storage
       - android-conversation
       - android-gateway
-      - android-plugins
       - android-app
       - android-play
     runs-on: ubuntu-latest

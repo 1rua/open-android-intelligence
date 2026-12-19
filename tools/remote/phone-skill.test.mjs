@@ -1,0 +1,305 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHmac, randomUUID } from 'node:crypto';
+import { mkdtempSync, readFileSync, statSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { runPhone } from '../../integrations/skills/oai-phone-control/scripts/phone.mjs';
+
+const script = 'integrations/skills/oai-phone-control/scripts/phone.mjs';
+
+function invoke(args, input) {
+  const result = spawnSync(process.execPath, [script, ...args], { input, encoding: 'utf8', timeout: 4000 });
+  assert.equal(result.stderr, '');
+  return { code: result.status, ...JSON.parse(result.stdout) };
+}
+
+function fixture() {
+  const temp = mkdtempSync(join(tmpdir(), 'oai-skill-test-'));
+  return { temp, directory: join(temp, 'binding'), port: 0, deviceId: randomUUID() };
+}
+
+function sign(key, value) {
+  return createHmac('sha256', key).update(value).digest('hex');
+}
+
+async function start(runtime, op, args = {}, timeoutMs = 2500) {
+  let ready;
+  const bound = new Promise(resolve => { ready = resolve; });
+  const { deviceId, rebind } = runtime;
+  const result = runPhone({ op, args, timeoutMs, deviceId, rebind }, { ...runtime, onReady: ready });
+  const port = await Promise.race([bound, result]);
+  assert.equal(typeof port, 'number', JSON.stringify(port));
+  const post = async (path, body, headers = {}) => {
+    const response = await fetch(`http://127.0.0.1:${port}/oai/${path}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body),
+    });
+    const text = await response.text();
+    return { status: response.status, body: text && JSON.parse(text) };
+  };
+  return { port, post, result };
+}
+
+async function challenge(session, deviceId, key) {
+  const nonce = randomUUID();
+  const first = await session.post('claim', { deviceId, nonce, ...(!key && { bindingMissing: true }) });
+  assert.equal(first.status, 200);
+  const { challenge, bindingKey } = first.body;
+  if (key) assert.equal(bindingKey, undefined);
+  else key = Buffer.from(bindingKey, 'base64');
+  const proof = sign(key, `claim:${deviceId}:${nonce}:${challenge}`);
+  return { key, input: { deviceId, nonce, challenge, proof } };
+}
+
+async function claim(session, client) {
+  const reply = await session.post('claim', client.input);
+  assert.equal(reply.status, 200);
+  const { payload, proof } = reply.body;
+  const { nonce, challenge } = client.input;
+  assert.equal(proof, sign(client.key, `job:${nonce}:${challenge}:${payload}`));
+  return JSON.parse(Buffer.from(payload, 'base64'));
+}
+
+function chunks(receipt, key) {
+  const data = Buffer.from(JSON.stringify(receipt));
+  const size = 96 * 1024;
+  const total = Math.ceil(data.length / size);
+  const { requestId } = receipt;
+  return Array.from({ length: total }, (_, index) => {
+    const chunk = data.subarray(index * size, (index + 1) * size).toString('base64');
+    const proof = sign(key, `result:${requestId}:${index}:${total}:${chunk}`);
+    return { requestId, chunk, index, total, proof };
+  });
+}
+
+async function finish(session, receipt, key) {
+  for (const chunk of chunks(receipt, key)) {
+    const ack = await session.post('result', chunk);
+    assert.deepEqual(ack, { status: 200, body: {} });
+  }
+  return session.result;
+}
+
+async function bind(runtime) {
+  const session = await start(runtime, 'phone.status');
+  const client = await challenge(session, runtime.deviceId);
+  const job = await claim(session, client);
+  assert.equal(job.op, 'phone.status');
+  assert.deepEqual(job.args, {});
+  assert.ok(job.expiresAtMs > Date.now());
+  const receipt = { requestId: job.requestId, state: 'completed', result: { enabled: true } };
+  const result = await finish(session, receipt, client.key);
+  assert.deepEqual(result, { ...receipt, deviceId: runtime.deviceId });
+  await assert.rejects(session.post('claim', client.input), /fetch failed/);
+  return client;
+}
+
+test('命令行仅合并旧端口，保留已有选项并拒绝无效或超限列表', () => {
+  const args = ['ports', '-'];
+  assert.deepEqual(invoke(args, '[5173,3000]'), { code: 0, ports: [5173, 3000, 41783] });
+  assert.deepEqual(invoke(args, '[41783,3000]'), { code: 0, ports: [41783, 3000] });
+  assert.equal(invoke(args, '[80]').error, 'INVALID_PORTS');
+  assert.equal(invoke(args, JSON.stringify(Array.from({ length: 16 }, (_, i) => 3000 + i))).error, 'PORT_LIST_FULL');
+});
+
+test('未绑定时禁止敏感操作，拒绝未知动作、无目标取消以及命令行参数中的正文', async () => {
+  const runtime = fixture();
+  await assert.rejects(runPhone({ op: 'sms.send', args: {} }, runtime), /PHONE_STATUS_REQUIRED/);
+  assert.equal(invoke(['run.shell']).error, 'INVALID_OPERATION');
+  assert.equal(invoke(['request.cancel', '-'], '{}').error, 'INVALID_TARGET');
+  assert.equal(invoke(['phone.status', '--rebind']).error, 'REBIND_NEEDS_TARGET');
+  assert.deepEqual(invoke(['sms.send', '{"text":"测试"}']), {
+    code: 1, state: 'not_dispatched', error: 'USE_STDIN',
+  });
+  assert.equal(invoke(['sms.send', '-'], '{"text":"测试').error, 'INVALID_INPUT_OR_RESPONSE');
+});
+
+test('首次状态绑定后复核身份和双向签名，拒绝旧挑战、跨手机领取和错误回执', async () => {
+  const runtime = fixture();
+  const old = await bind(runtime);
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(join(runtime.directory, 'binding.json')).mode & 0o777, 0o600);
+  }
+  const session = await start(runtime, 'ui.dump_tree');
+  const other = { deviceId: randomUUID(), nonce: randomUUID() };
+  assert.equal((await session.post('claim', other)).status, 204);
+  assert.equal((await session.post('claim', other, { Origin: 'https://example.invalid' })).status, 403);
+  const client = await challenge(session, runtime.deviceId, old.key);
+  assert.equal((await session.post('claim', old.input)).status, 403);
+  assert.equal((await session.post('claim', { ...client.input, proof: '0'.repeat(64) })).status, 403);
+  const job = await claim(session, client);
+  assert.equal(job.op, 'ui.dump_tree');
+  assert.equal((await session.post('claim', client.input)).status, 204);
+  const receipt = { requestId: job.requestId, state: 'completed', result: { snapshotId: 'a' } };
+  const [valid] = chunks(receipt, client.key);
+  assert.equal((await session.post('result', { ...valid, requestId: randomUUID() })).status, 403);
+  assert.equal((await session.post('result', { ...valid, chunk: 'e30=' })).status, 403);
+  assert.deepEqual(await finish(session, receipt, client.key), { ...receipt, deviceId: runtime.deviceId });
+});
+
+test('大于一兆的截图跨片回传，拒绝乱序、容许确认丢失重传，输出私有 PNG 路径', async () => {
+  const runtime = fixture();
+  const { key } = await bind(runtime);
+  const session = await start(runtime, 'ui.capture_som', { annotate: false });
+  const job = await claim(session, await challenge(session, runtime.deviceId, key));
+  assert.deepEqual(job.args, { annotate: false });
+  const png = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(1024 * 1024)]);
+  const receipt = {
+    requestId: job.requestId, state: 'completed', result: { snapshotId: 'b' }, imageBase64: png.toString('base64'),
+  };
+  const parts = chunks(receipt, key);
+  assert.equal((await session.post('result', parts[1])).status, 409);
+  assert.equal((await session.post('result', parts[0])).status, 200);
+  const result = await finish(session, receipt, key);
+  assert.equal(result.result.snapshotId, 'b');
+  assert.equal(result.imageBase64, undefined);
+  assert.deepEqual(readFileSync(result.imagePath), png);
+  if (process.platform !== 'win32') assert.equal(statSync(result.imagePath).mode & 0o777, 0o600);
+});
+
+test('短信等待确认后通过原标识查询或精确取消，不将未知结果当成功', async () => {
+  const runtime = fixture();
+  const { key } = await bind(runtime);
+  const args = { recipient: '10000', text: '测试' };
+  const send = await start(runtime, 'sms.send', args);
+  const job = await claim(send, await challenge(send, runtime.deviceId, key));
+  assert.deepEqual(job.args, args);
+  const pending = await finish(send, { requestId: job.requestId, state: 'awaiting_confirmation' }, key);
+  assert.equal(pending.state, 'awaiting_confirmation');
+  for (const op of ['request.status', 'request.cancel']) {
+    const targetRequestId = job.requestId;
+    const next = await start(runtime, op, { targetRequestId });
+    const query = await claim(next, await challenge(next, runtime.deviceId, key));
+    assert.equal(query.op, op);
+    assert.notEqual(query.requestId, targetRequestId);
+    const receipt = { requestId: query.requestId, targetRequestId, state: 'outcome_unknown' };
+    assert.deepEqual(await finish(next, receipt, key), { ...receipt, deviceId: runtime.deviceId });
+  }
+});
+
+test('未领取超时、派发后超时和端口占用均退出，已派发返回原标识', async () => {
+  const runtime = fixture();
+  const { key } = await bind(runtime);
+  const idle = await start(runtime, 'phone.status', {}, 100);
+  assert.equal((await idle.result).state, 'not_dispatched');
+  const session = await start(runtime, 'phone.status', {}, 350);
+  const job = await claim(session, await challenge(session, runtime.deviceId, key));
+  const other = await runPhone({ op: 'phone.status', args: {}, timeoutMs: 500 }, { ...runtime, port: session.port });
+  assert.equal(other.error, 'PORT_BUSY');
+  const late = await session.result;
+  assert.equal(late.state, 'outcome_unknown');
+  assert.equal(late.requestId, job.requestId);
+  const next = createServer();
+  await new Promise(resolve => next.listen(session.port, '127.0.0.1', resolve));
+  next.close();
+});
+
+test('持久回执只剩完成状态时标明原结果不可用，目标不匹配则不采信', async () => {
+  const runtime = fixture();
+  const { key } = await bind(runtime);
+  for (const matches of [true, false]) {
+    const args = { targetRequestId: randomUUID() };
+    const session = await start(runtime, 'request.status', args);
+    const job = await claim(session, await challenge(session, runtime.deviceId, key));
+    const targetRequestId = matches ? args.targetRequestId : randomUUID();
+    const receipt = { requestId: job.requestId, state: 'completed', targetRequestId };
+    if (matches) {
+      const current = await finish(session, receipt, key);
+      assert.equal(current.resultAvailable, false);
+      assert.equal(current.targetRequestId, args.targetRequestId);
+    } else {
+      await assert.rejects(finish(session, receipt, key));
+      assert.equal((await session.result).error, 'TARGET_MISMATCH');
+    }
+  }
+});
+
+async function interruptedStatus(runtime) {
+  const session = await start(runtime, 'phone.status', {}, 350);
+  const candidate = await challenge(session, runtime.deviceId);
+  const job = await claim(session, candidate);
+  assert.equal(job.op, 'phone.status');
+  const late = await session.result;
+  assert.equal(late.state, 'outcome_unknown');
+  return candidate;
+}
+
+async function signedStatus(runtime, key) {
+  const session = await start(runtime, 'phone.status');
+  const client = await challenge(session, runtime.deviceId, key);
+  const job = await claim(session, client);
+  const receipt = { requestId: job.requestId, state: 'completed', result: { locked: false } };
+  assert.equal((await finish(session, receipt, client.key)).state, 'completed');
+  return client;
+}
+
+test('首次领取后手机尚未保存密钥，重查状态可恢复，旧候选密钥不重发', async () => {
+  const runtime = fixture();
+  const candidate = await interruptedStatus(runtime);
+  await assert.rejects(runPhone({ op: 'sms.send', args: {} }, runtime), /PHONE_STATUS_REQUIRED/);
+  const confirmed = await signedStatus(runtime);
+  assert.equal(confirmed.key.equals(candidate.key), false);
+  await signedStatus(runtime, confirmed.key);
+});
+
+test('手机已保存密钥但回执丢失，电脑重启后可凭新挑战完成首次绑定', async () => {
+  const runtime = fixture();
+  const candidate = await interruptedStatus(runtime);
+  await assert.rejects(runPhone({ op: 'ui.dump_tree', args: {} }, runtime), /PHONE_STATUS_REQUIRED/);
+  await signedStatus(runtime, candidate.key);
+  const session = await start(runtime, 'ui.dump_tree');
+  const job = await claim(session, await challenge(session, runtime.deviceId, candidate.key));
+  const receipt = { requestId: job.requestId, state: 'completed', result: { snapshotId: 'new' } };
+  assert.equal((await finish(session, receipt, candidate.key)).state, 'completed');
+});
+
+test('手机丢失密钥时不派发、不透露原密钥，明确重绑且回执到达前保留旧绑定', async () => {
+  const runtime = fixture();
+  const original = await bind(runtime);
+  const send = await start(runtime, 'sms.send', { text: '不会发送', recipient: '10000' });
+  const missing = { deviceId: runtime.deviceId, nonce: randomUUID(), bindingMissing: true };
+  assert.deepEqual(await send.post('claim', missing), { status: 204, body: '' });
+  const denied = await send.result;
+  assert.equal(denied.state, 'not_dispatched');
+  assert.equal(denied.error, 'PHONE_REBIND_REQUIRED');
+  const rebind = { ...runtime, rebind: true };
+  const interrupted = await interruptedStatus(rebind);
+  assert.equal(original.key.equals(interrupted.key), false);
+  await signedStatus(runtime, original.key);
+  const ordinary = await start(runtime, 'phone.status');
+  const retry = await challenge(ordinary, runtime.deviceId, interrupted.key);
+  assert.equal((await ordinary.post('claim', retry.input)).status, 204);
+  assert.equal((await ordinary.result).error, 'PHONE_REBIND_REQUIRED');
+  await signedStatus(rebind, interrupted.key);
+  await signedStatus(runtime, interrupted.key);
+});
+
+test('换手机被拒绝或回执损坏时不改变有效目标，授权后才能切换', async () => {
+  const runtime = fixture();
+  const old = await bind(runtime);
+  const other = { ...runtime, deviceId: randomUUID(), rebind: true };
+  const session = await start(other, 'phone.status');
+  const client = await challenge(session, other.deviceId);
+  const job = await claim(session, client);
+  const denied = { requestId: job.requestId, state: 'denied', error: 'PHONE_CONTROL_DISABLED' };
+  assert.equal((await finish(session, denied, client.key)).state, 'denied');
+  await signedStatus(runtime, old.key);
+  const broken = await start(other, 'phone.status');
+  const retry = await challenge(broken, other.deviceId, client.key);
+  const next = await claim(broken, retry);
+  await assert.rejects(finish(broken, { requestId: next.requestId, state: 'completed' }, retry.key));
+  assert.equal((await broken.result).error, 'MISSING_RESULT');
+  await signedStatus(runtime, old.key);
+  await signedStatus(other, client.key);
+  await assert.rejects(runPhone({ op: 'phone.status', args: {} }, runtime), /DEVICE_MISMATCH/);
+});
+
+test('手机仍有密钥且电脑无匹配记录时明确要求本机重新授权', async () => {
+  const runtime = fixture();
+  const session = await start(runtime, 'phone.status');
+  const claim = await session.post('claim', { deviceId: runtime.deviceId, nonce: randomUUID() });
+  assert.deepEqual(claim, { status: 204, body: '' });
+  assert.equal((await session.result).error, 'PHONE_REAUTHORIZATION_REQUIRED');
+});

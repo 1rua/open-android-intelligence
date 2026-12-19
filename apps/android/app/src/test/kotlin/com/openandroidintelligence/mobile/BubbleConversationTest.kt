@@ -9,14 +9,13 @@ import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.state.WorkbenchController
-import com.openandroidintelligence.kernel.*
+import com.openandroidintelligence.mobile.assistant.AssistantConversationWorkspace
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -48,18 +47,19 @@ class BubbleConversationTest {
         val scope = CoroutineScope(job + Dispatchers.Unconfined)
         val host = Host()
         val created = mutableListOf<WorkbenchController>()
-        val workspace = BubbleConversationWorkspace("profile-a", "account-a") { bubbleTarget ->
-            controller(scope, host).also { it.openThread(bubbleTarget.conversationId); created += it }
-        }
+        val workspace = AssistantConversationWorkspace("profile-a", "account-a", null, scope, create = {
+            controller(scope, host).also { created += it }
+        })
         try {
-            assertNull(workspace.open(target.copy(accountId = "foreign")))
-            assertNull(workspace.open(target.copy(profileId = "foreign")))
+            assertNull(workspace.openBubble(target.copy(accountId = "foreign")))
+            assertNull(workspace.openBubble(target.copy(profileId = "foreign")))
+            assertNull(workspace.openBubble(target.copy(agentId = "foreign")))
             assertTrue(created.isEmpty())
-            val bubble = workspace.open(target)!!
+            val bubble = workspace.openBubble(target)!!
             assertEquals("conv-a", bubble.state.value.activeThreadId)
             workspace.close()
             assertFalse(bubble.state.value.isOnline)
-            assertNull(workspace.open(target))
+            assertNull(workspace.openBubble(target))
         } finally { workspace.close(); job.cancel() }
     }
 
@@ -68,13 +68,11 @@ class BubbleConversationTest {
         val scope = CoroutineScope(job + Dispatchers.Unconfined)
         val host = Host()
         val main = controller(scope, host)
-        val workspace = BubbleConversationWorkspace("profile-a", "account-a") { bubbleTarget ->
-            controller(scope, host).also { it.openThread(bubbleTarget.conversationId) }
-        }
+        val workspace = AssistantConversationWorkspace("profile-a", "account-a", null, scope, create = { controller(scope, host) })
         try {
             main.openThread("main-thread")
             main.editDraft("主窗口草稿")
-            val bubble = workspace.open(target)!!
+            val bubble = workspace.openBubble(target)!!
             assertNotSame(main, bubble)
             assertEquals("", bubble.state.value.draft)
             bubble.editDraft("从气泡回复")
@@ -83,13 +81,15 @@ class BubbleConversationTest {
             assertEquals(listOf("conv-a" to "从气泡回复"), host.sent)
             assertEquals("main-thread", main.state.value.activeThreadId)
             assertEquals("主窗口草稿", main.state.value.draft)
-            assertFalse(workspace.release(bubble))
-            assertTrue("UI disposal must retain its own accepted task until a real terminal status", bubble.state.value.isOnline)
+            workspace.release(target.bubbleSessionToken())
+            assertTrue(workspace.hasActiveWork.value)
+            assertTrue("气泡关闭后已接受的发送任务仍由会话持有", bubble.state.value.isOnline)
             val sent = host.messages.single().second
             host.events.emit(VerifiedConversationEvent.MessageStatus("completed", 2, ConversationId("conv-a"), "accepted-message",
                 sent.clientMessageId, AgentMessageStatus.COMPLETED, 1, null))
             yield()
-            assertTrue(workspace.releaseIfIdle(bubble))
+            assertFalse(workspace.hasActiveWork.value)
+            assertNull(workspace.conversationFor(target.bubbleSessionToken()))
             assertFalse(bubble.state.value.isOnline)
             assertTrue(main.state.value.isOnline)
         } finally { workspace.close(); main.close(); job.cancel() }
@@ -172,35 +172,11 @@ class BubbleConversationTest {
         }
     }
 
-    private fun await(condition: () -> Boolean) {
-        val deadline = System.currentTimeMillis() + 15_000
-        while (System.currentTimeMillis() < deadline) {
-            shadowOf(android.os.Looper.getMainLooper()).idleFor(20, java.util.concurrent.TimeUnit.MILLISECONDS)
-            if (condition()) return
-            Thread.sleep(10)
-        }
-        assertTrue("Gateway operation did not finish", condition())
-    }
-
     private fun controller(scope: CoroutineScope, host: Host) = WorkbenchController(scope, host,
         object : AgentCommandCatalogRepository {
             override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("test"), emptyList())
         }, { ConversationScope("profile-a", "https://gateway.example", "account-a", "installation") },
         replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false), mediaDispatcher = Dispatchers.Unconfined)
-
-    /** Lets the test delay process observers while the session's Main work continues. */
-    private class PausableDispatcher : CoroutineDispatcher() {
-        @Volatile var paused = false
-        private val pending = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
-        override fun isDispatchNeeded(context: kotlin.coroutines.CoroutineContext) = paused
-        override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
-            if (paused) pending.add(block) else block.run()
-        }
-        fun resume() {
-            paused = false
-            while (true) (pending.poll() ?: return).run()
-        }
-    }
 
     private class Host : ConversationRepository {
         val sent = mutableListOf<Pair<String, String>>()
