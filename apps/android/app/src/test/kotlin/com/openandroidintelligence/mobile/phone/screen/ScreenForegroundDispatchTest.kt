@@ -6,6 +6,7 @@ import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
 import android.content.pm.ResolveInfo
 import android.graphics.Rect
+import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.openandroidintelligence.control.*
@@ -93,6 +94,39 @@ internal class ScreenForegroundDispatchTest : ScreenSnapshotFixture() {
         assertEquals(launch.packageName, shadowService.nextStartedActivity?.component?.packageName)
         assertNull(shadowService.nextStartedActivity)
         assertTrue(request.screenEffectConfirmation.isConfirmed)
+    }
+
+    @Test
+    @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 启动写入派发记录期间仅网速变化时按刷新后的窗口核验() = runTest {
+        val port = realScreenPort()
+        val launch = launcher()
+        val request = request("launch-during-speed-update")
+        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true)
+        val saved = port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
+        val dispatch = request.copy(beforeDispatch = {
+            dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false, missingAuxiliaryChild = true))
+        })
+        val result = port.execute(dispatch, ScreenCommand.Screen(snapshotId(saved), launch), {}, { false })
+        assertEquals(true, result.result["performed"])
+        assertEquals(launch.packageName, shadowService.nextStartedActivity?.component?.packageName)
+        assertNull(shadowService.nextStartedActivity)
+    }
+
+    @Test
+    @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 状态栏合并报告文字与说明变化时应用启动复核前台完整性() = runTest {
+        val port = realScreenPort()
+        val launch = launcher()
+        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true)
+        val saved = port.execute(request("combined-observe"), ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
+        val label = installTargetAndStatusBarWindows("9 KB/s", missingChild = false, missingAuxiliaryChild = true)
+        dispatchStatusEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, label,
+            AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT or AccessibilityEvent.CONTENT_CHANGE_TYPE_CONTENT_DESCRIPTION)
+        val result = port.execute(request("combined-launch"), ScreenCommand.Screen(snapshotId(saved), launch), {}, { false })
+        assertEquals(true, result.result["performed"])
+        assertEquals(launch.packageName, shadowService.nextStartedActivity?.component?.packageName)
+        assertNull(shadowService.nextStartedActivity)
     }
 
     @Test

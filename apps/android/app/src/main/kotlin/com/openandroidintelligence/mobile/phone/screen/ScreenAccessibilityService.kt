@@ -197,7 +197,7 @@ object ScreenAccessibilityConnection {
         if (service == null) return
         if (Log.isLoggable(SCREEN_TRACE, Log.DEBUG)) {
             val rootlessOverlays = observed?.auxiliary?.count { it.packageName == null } ?: 0
-            Log.d(SCREEN_TRACE, "SNAPSHOT generation=$generation windows=$businessWindowCount " +
+            Log.d(SCREEN_TRACE, "SNAPSHOT generation=$generation foregroundGeneration=$foregroundGeneration windows=$businessWindowCount " +
                 "fingerprint=${observed != null} rootlessOwned=$rootlessOverlays")
         }
         synchronized(windowStateLock) {
@@ -233,8 +233,16 @@ object ScreenAccessibilityConnection {
         val (deferControl, deferForeground) = if (statusWindow) {
             statusBarChecks(windowId, observed, statusText, isStatusSubtreeEvent, isPassiveStatusEvent)
         } else false to false
-        if (!deferControl && !deferForeground) invalidateSnapshot(foreign, windowId)
-        changed(eventType, deferControlCheck = deferControl, deferForegroundCheck = deferControl || deferForeground)
+        val deferred = deferControl || deferForeground
+        traceRecheck(observed, statusWindow, deferred)
+        if (!deferred) invalidateSnapshot(foreign, windowId)
+        changed(eventType, deferControlCheck = deferControl, deferForegroundCheck = deferred)
+    }
+
+    private fun traceRecheck(observed: ObservedWindows?, statusWindow: Boolean, deferred: Boolean) {
+        if (observed != null && Log.isLoggable(SCREEN_TRACE, Log.DEBUG)) {
+            Log.d(SCREEN_TRACE, "EVENT_RECHECK statusWindow=$statusWindow deferForeground=$deferred")
+        }
     }
 
     private fun invalidateSnapshot(foreign: Boolean, windowId: Int) = synchronized(windowStateLock) {
@@ -375,6 +383,18 @@ object ScreenAccessibilityConnection {
 
 /** 显式启用的本机诊断只记事件分类和代次，不记录界面正文、包名或坐标。 */
 internal const val SCREEN_TRACE = "OAI-Screen-Trace"
+
+/** 拒绝阶段只使用本机固定枚举，不携带快照、目标、用户数据或异常正文。 */
+internal enum class ScreenRejection {
+    REFERENCE, FINAL_REFERENCE, REFRESH, FINAL_FOCUS, CACHE, FRAME_CHANGE, MISSING_WINDOW, WINDOW_PROTECTION,
+    INCOMPLETE_FOREGROUND, UNKNOWN_WINDOW, INVALID_EDGE, INVALID_ROOT, EDGE_OVERFLOW, CHILD_READ, OPAQUE_MASK;
+
+    fun trace() {
+        if (ScreenAccessibilityConnection.service != null && Log.isLoggable(SCREEN_TRACE, Log.DEBUG)) {
+            Log.d(SCREEN_TRACE, "REJECT stage=$name")
+        }
+    }
+}
 
 internal data class ScreenWindowState(
     val id: Int,

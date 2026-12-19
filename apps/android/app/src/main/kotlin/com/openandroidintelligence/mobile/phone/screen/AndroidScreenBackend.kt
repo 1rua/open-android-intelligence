@@ -89,9 +89,11 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
             if (protection == null) runtime.windows() else runtime.windowsForDisplaySom(protection)
         }
         if (current.tree.gaps.isNotEmpty() && (current.activeApplication == null || current.observed == null)) {
+            ScreenRejection.INCOMPLETE_FOREGROUND.trace()
             throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
         }
-        return SomObservation(current.tree.snapshot, current.generation, current.tree.gaps)
+        val displayBars = if (protection != null) current.tree.verifiedStatusBarIds else emptySet()
+        return SomObservation(current.tree.snapshot, current.generation, current.tree.gaps, displayBars, current.tree.visibleBounds)
     }
 
     private fun traceGaps(tree: ScreenTreeReader.Observation) {
@@ -215,7 +217,13 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                 (needsScopedRevision || coordinateAction || action is ScreenAction.LaunchApp) && foregroundRevision != null &&
                     foregroundRevision == snapshot.foregroundRevision && captured.targets(action, it)
             }
-            if (needsScopedRevision && scopedApplication == null) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+            if (needsScopedRevision && scopedApplication == null) {
+                if (runtime is AndroidAccessibilityRuntime && Log.isLoggable(SCREEN_TRACE, Log.DEBUG)) {
+                    Log.d(SCREEN_TRACE, "ACTION_STALE foregroundMatched=${foregroundRevision == snapshot.foregroundRevision} " +
+                        "verified=${snapshot.foregroundRevision != null} application=${captured.activeApplication != null}")
+                }
+                throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+            }
             dispatch = ScreenDispatch(::submit, lease::confirmSystemEffect, rechecksApplication = scopedApplication != null)
         }
 
@@ -257,7 +265,10 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
             // 持久记录之后再读取真实窗口和前台子树。手势续段也须通过同一证明。
             val current = capture(dragSelection, runtime::freshControlWindows)
             if (current.activeApplication != application || current.tree.foregroundRevision != foregroundRevision ||
-                !current.targets(action, application)) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+                !current.targets(action, application)) {
+                ScreenRejection.REFRESH.trace()
+                throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+            }
             verified = current
             refresh?.invoke()
         }
@@ -266,6 +277,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
             // 坐标、系统导航和应用启动在最后一次授权复核后再核对窗口和焦点。
             val windows = if (recheckScopedTopology) runtime.freshControlTopology() else verified.observed
             if (windows?.targets != verified.observed?.targets || !verified.targets(action, application, windows)) {
+                ScreenRejection.FINAL_FOCUS.trace()
                 throw ScreenOperationException("SCREEN_STALE_REFERENCE")
             }
         }

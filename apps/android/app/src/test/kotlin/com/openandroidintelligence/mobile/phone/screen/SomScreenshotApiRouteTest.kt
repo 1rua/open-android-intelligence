@@ -267,6 +267,54 @@ class SomScreenshotApiRouteTest {
         }
     }
 
+    @Test @Config(sdk = [33]) @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun 系统条可见子节点超出窗口时一并遮挡且不泄露节点() = runTest {
+        withService { service ->
+            windowsForRead = { listOf(overhangingEdge(Rect(88, 48, 106, 72)), window(17, targetRoot())) }
+            val port = NativePhoneScreen(service, AndroidScreenBackend(runtime(service)), SomFrameSource(::displayFrame))
+            val result = port.execute(ScreenRequest("owner", "edge-overhang", {}), ScreenCommand.CaptureSom(false), {}, { true })
+            assertTrue((result.result["nodes"] as List<*>).isEmpty())
+            assertEquals(true, result.result["truncated"])
+            val image = checkNotNull(result.image)
+            val bitmap = BitmapFactory.decodeByteArray(image, 0, image.size)
+            try {
+                assertEquals(Color.BLACK, bitmap.getPixel(89, 49))
+                assertEquals(Color.BLACK, bitmap.getPixel(99, 70))
+                assertEquals(Color.GREEN, bitmap.getPixel(87, 60))
+                assertEquals(Color.GREEN, bitmap.getPixel(45, 80))
+            } finally { bitmap.recycle() }
+        }
+    }
+
+    @Test @Config(sdk = [33]) fun 越界到前台中心的系统条不能按侧边范围处理() = runTest {
+        assertRejectedBeforeCapture { listOf(overhangingEdge(Rect(10, 25, 98, 190)), window(17, targetRoot())) }
+        assertRejectedBeforeCapture {
+            val container = targetRoot().apply {
+                setBoundsInScreen(Rect(14, 50, 99, 70))
+                ReflectionHelpers.setField(Shadow.extract<ShadowAccessibilityNodeInfo>(this), "children",
+                    listOf<AccessibilityNodeInfo?>(null))
+            }
+            listOf(overhangingEdge(Rect(88, 50, 100, 70), container), window(17, targetRoot()))
+        }
+    }
+
+    private fun overhangingEdge(childBounds: Rect, container: AccessibilityNodeInfo? = null): AccessibilityWindowInfo {
+        val bounds = Rect(92, 50, 100, 70)
+        val root = targetRoot().apply {
+            packageName = SYSTEM_UI
+            setBoundsInScreen(bounds)
+            val label = targetRoot().apply {
+                packageName = SYSTEM_UI
+                text = "侧边文字"
+                setBoundsInScreen(childBounds)
+            }
+            ReflectionHelpers.setField(Shadow.extract<ShadowAccessibilityNodeInfo>(this), "children", listOf(label, container))
+        }
+        return window(53, root, AccessibilityWindowInfo.TYPE_SYSTEM, bounds).also {
+            Shadow.extract<WindowShadow>(it).setLayer(2)
+        }
+    }
+
     @Test @Config(sdk = [33]) fun 截图后缺失节点转移到另一窗口时拒绝交付() = runTest {
         withService { service ->
             var switched = false

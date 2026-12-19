@@ -41,6 +41,10 @@ internal data class ScreenTreeGap(
     val window: ScreenWindow, val packageName: String?, val rootBounds: ScreenBounds, val cause: TreeGapCause,
 )
 
+internal fun ScreenBounds.enclosing(other: ScreenBounds) = ScreenBounds(
+    minOf(left, other.left), minOf(top, other.top), maxOf(right, other.right), maxOf(bottom, other.bottom),
+)
+
 /**
  * Relay's flat multi-window representation and per-child finally ownership are retained.
  * OAI additionally bounds visited containers, recursion, text bytes and response bytes.
@@ -61,6 +65,7 @@ internal class ScreenTreeReader {
         val verifiedStatusBarIds: Set<Int>,
         val networkSpeedWindowIds: Set<Int>,
         val gaps: List<ScreenTreeGap>,
+        val visibleBounds: Map<Int, ScreenBounds>,
         buildSnapshot: () -> ScreenSnapshot,
     ) {
         // 派发前复核只用前台证明，无需重新编码会发给客户端的完整快照。
@@ -76,6 +81,7 @@ internal class ScreenTreeReader {
     /** 每轮单独统计节点和窗口完整性，保留全局预算和每个窗口的局部截断标志。 */
     private inner class Walk(private val windows: List<ScreenTreeWindow>) {
         private val out = ArrayList<ScreenNode>()
+        val visibleBounds = mutableMapOf<Int, ScreenBounds>()
         private var visited = 0
         private val gaps = mutableListOf<ScreenTreeGap>()
         private var gap: TreeGapCause? = null
@@ -103,8 +109,11 @@ internal class ScreenTreeReader {
             visited++
             val nodeId = "w$windowId:$path"
             val record = describe(node, nodeId, windowId, parent, depth)
-            if (node.visible && record.bounds.right > record.bounds.left &&
-                record.bounds.bottom > record.bounds.top && record.hasContent()) out += record
+            if (node.visible && record.bounds.right > record.bounds.left && record.bounds.bottom > record.bounds.top) {
+                // 没有文本和动作的容器也有可见像素。几何证明不能依赖导出的语义节点。
+                visibleBounds[windowId] = visibleBounds[windowId]?.enclosing(record.bounds) ?: record.bounds
+                if (record.hasContent()) out += record
+            }
             if (depth >= MAX_DEPTH) { if (node.childCount > 0) gap = TreeGapCause.MAX_DEPTH; return }
             walkChildren(node, windowId, path, depth, nodeId)
         }
@@ -135,7 +144,8 @@ internal class ScreenTreeReader {
         foregroundWindows: List<ScreenWindowState> = emptyList(),
         dragSelection: Map<String, Boolean> = emptyMap(),
     ): Observation {
-        val (out, gaps, activeTreeComplete) = Walk(windows).read(activeWindowId)
+        val walk = Walk(windows)
+        val (out, gaps, activeTreeComplete) = walk.read(activeWindowId)
         val truncated = gaps.isNotEmpty()
         val nodeMaps = out.map { it.toMap() }
         val screenWindows = windows.take(MAX_WINDOWS).map { it.window }
@@ -154,7 +164,7 @@ internal class ScreenTreeReader {
         } else emptySet()
         val foregroundRevision = foregroundRevision(metadata, out, nodeMaps, verifiedStatusBars,
             foregroundGeneration, foregroundWindows, dragSelection)
-        return Observation(display, out, foregroundRevision, verifiedStatusBars, speedWindows, gaps) {
+        return Observation(display, out, foregroundRevision, verifiedStatusBars, speedWindows, gaps, walk.visibleBounds) {
             val hash = Json.sha256(Json.of(metadata))
             val controlHash = if (speedWindows.isEmpty()) hash else {
                 val nodes = out.mapIndexed { index, node ->

@@ -23,32 +23,35 @@ internal fun ScreenNode.isNetworkSpeedLabel(): Boolean =
     resourceId == NETWORK_SPEED_LABEL && className == TEXT_VIEW && isPassiveStatusPresentation()
 
 internal fun AccessibilityEvent.isNetworkSpeedTextEvent(): Boolean {
-    if (packageName?.toString() != SYSTEM_UI || !isStatusTextChange(allowDescription = false)) return false
+    val textChange = eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED ||
+        eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && contentChangeTypes == AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT
+    if (packageName?.toString() != SYSTEM_UI || isPassword || !textChange) return false
     return matchesStatusSource { node ->
         node.windowId >= 0 && node.childCount == 0 && node.viewIdResourceName == NETWORK_SPEED_LABEL &&
             node.className?.toString() == TEXT_VIEW
     }
 }
 
-/** 只延后已核实的无交互状态栏文本和图标说明事件，不读取事件正文。 */
+/** 系统可将文字、说明和子树变更合并为一次事件。仅已核实的状态栏被动展示允许延后到派发前复核。 */
 internal fun AccessibilityEvent.isPassiveStatusPresentationEvent(): Boolean {
-    if (packageName?.toString() != SYSTEM_UI || isPassword || !isStatusTextChange(allowDescription = true)) return false
+    if (packageName?.toString() != SYSTEM_UI || isPassword) return false
+    if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) return matchesStatusSource { it.childCount == 0 }
+    val presentation = AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT or AccessibilityEvent.CONTENT_CHANGE_TYPE_CONTENT_DESCRIPTION
+    val allowed = presentation or AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE
+    if (eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED || contentChangeTypes and presentation == 0 ||
+        contentChangeTypes and allowed.inv() != 0) return false
+    if (contentChangeTypes and AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE != 0) return matchesStatusSource(::isStatusRoot)
     return matchesStatusSource { it.childCount == 0 }
 }
 
 internal fun AccessibilityEvent.isStatusBarSubtreeEvent(): Boolean {
     if (eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
         contentChangeTypes != AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE || packageName?.toString() != SYSTEM_UI || isPassword) return false
-    return matchesStatusSource { node ->
-        node.viewIdResourceName == STATUS_BAR_ROOT && node.className?.toString() == "android.widget.FrameLayout"
-    }
+    return matchesStatusSource(::isStatusRoot)
 }
 
-private fun AccessibilityEvent.isStatusTextChange(allowDescription: Boolean) =
-    eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED ||
-        eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
-        (contentChangeTypes == AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT ||
-            allowDescription && contentChangeTypes == AccessibilityEvent.CONTENT_CHANGE_TYPE_CONTENT_DESCRIPTION)
+private fun isStatusRoot(node: AccessibilityNodeInfo) =
+    node.viewIdResourceName == STATUS_BAR_ROOT && node.className?.toString() == "android.widget.FrameLayout"
 
 private inline fun AccessibilityEvent.matchesStatusSource(matches: (AccessibilityNodeInfo) -> Boolean) =
     screenOr(false) {

@@ -80,7 +80,10 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
         val cleared = screenCall({ failScreenRead(it, "SCREEN_STALE_REFERENCE") }) {
             Build.VERSION.SDK_INT >= 33 && accessibility.clearCache()
         }
-        if (!cleared) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+        if (!cleared) {
+            ScreenRejection.CACHE.trace()
+            throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+        }
         return accessibility
     }
 
@@ -95,7 +98,10 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
                 val states = collectWindows(service, result, protection != null)
                 val observed = if (states.isEmpty()) {
                     // 仅列表为空时回退。活动根不能证明整屏完整，也不允许建立窗口基线。
-                    if (protection != null) throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
+                    if (protection != null) {
+                        ScreenRejection.MISSING_WINDOW.trace()
+                        throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
+                    }
                     addActiveRoot(service, result)
                     null
                 } else {
@@ -156,7 +162,10 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
                 if (state.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) {
                     state.id !in observed.ownOverlayIds || !protection.covers(state.bounds)
                 } else state.packageName.isNullOrBlank()
-            }) throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
+            }) {
+            ScreenRejection.WINDOW_PROTECTION.trace()
+            throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
+        }
     }
 
     override fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long,
@@ -367,7 +376,8 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val accessibility = service()
         return try {
-            dispatch.perform(checkTarget = { checkGeneration(generation) }) {
+            // 已重新读取并核对前台的动作由执行器比较最新代次，不能再拿写入派发记录前的旧值拦截。
+            dispatch.perform(checkTarget = { if (!dispatch.rechecksApplication) checkGeneration(generation) }) {
                 accessibility.startActivity(intent)
                 true
             }.also { if (it) dispatch.confirm() }
@@ -402,7 +412,10 @@ internal class AndroidTreeNode(
     override val childCount get() = raw.childCount
     override fun child(index: Int): ScreenTreeNode? {
         val child = screenCall({ failure ->
-            if (requireCompleteChildren) throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE").initCause(failure)
+            if (requireCompleteChildren) {
+                ScreenRejection.CHILD_READ.trace()
+                throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE").initCause(failure)
+            }
             throw failure
         }) { raw.getChild(index) }
         // 系统明确返回空槽时，由遍历器记录所属窗口。读取异常仍按上面的错误路径拒绝。

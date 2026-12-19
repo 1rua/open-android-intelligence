@@ -3,7 +3,11 @@ package com.openandroidintelligence.screen
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.ContextWrapper
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.graphics.Rect
+import android.os.SystemClock
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.WindowMetrics
@@ -22,6 +26,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowAccessibilityNodeInfo
+import org.robolectric.shadows.ShadowAccessibilityWindowInfo
 import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
@@ -243,6 +251,132 @@ internal class ScreenSnapshotInvalidationTest : ScreenSnapshotFixture() {
         assertEquals(raw + 1, ScreenAccessibilityConnection.generation)
         assertEquals(control, ScreenAccessibilityConnection.controlGeneration)
         assertEquals(layout, ScreenAccessibilityConnection.layoutEvents.value)
+    }
+
+    @Test
+    @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun 整屏取帧时已完全遮蔽的状态栏文字说明及被动图标更新可通过复核() = runTest {
+        withLocalProtection()
+        installTargetAndStatusBarWindows("1 KB/s", missingChild = false)
+        val port = realScreenPort(gestureContext(), SomFrameSource { snapshot ->
+            val label = installTargetAndStatusBarWindows("9 KB/s", missingChild = false)
+            val updated = service.windows
+            val bar = updated.single { it.id == STATUS_BAR_WINDOW_ID }
+            val root = checkNotNull(bar.root)
+            Shadow.extract<ShadowAccessibilityNodeInfo>(root).addChild(AccessibilityNodeInfo.obtain().apply {
+                packageName = SYSTEM_UI
+                isVisibleToUser = true
+                contentDescription = "系统状态"
+                setBoundsInScreen(Rect(5, 1, 10, 9))
+            })
+            Shadow.extract<ShadowAccessibilityWindowInfo>(bar).setRoot(root)
+            shadowService.setWindows(updated)
+            dispatchStatusEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, label,
+                AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT or AccessibilityEvent.CONTENT_CHANGE_TYPE_CONTENT_DESCRIPTION)
+            displayFrame(snapshot)
+        })
+        val result = port.execute(request("masked-speed-refresh"), ScreenCommand.CaptureSom(false), {}, { true })
+        assertTrue((result.result["nodes"] as List<*>).isEmpty())
+        val image = checkNotNull(result.image)
+        val bitmap = BitmapFactory.decodeByteArray(image, 0, image.size)
+        try {
+            assertEquals(Color.BLACK, bitmap.getPixel(50, 5))
+            assertEquals(Color.BLACK, bitmap.getPixel(50, 195))
+            assertEquals(Color.GREEN, bitmap.getPixel(50, 15))
+        } finally { bitmap.recycle() }
+    }
+
+    @Test
+    @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 只要前台发生变化即使同时更新已遮蔽的状态栏也拒绝交付() = runTest {
+        withLocalProtection()
+        for (change in listOf("event", "active", "button", "password")) {
+            installTargetAndStatusBarWindows("1 KB/s", missingChild = false)
+            lateinit var frame: SomFrame
+            val port = realScreenPort(gestureContext(), SomFrameSource { snapshot ->
+                dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false, statusControl = change == "button"))
+                when (change) {
+                    "event" -> dispatchEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, TARGET_PACKAGE, TARGET_WINDOW_ID)
+                    "active" -> installTargetWindow(packageName = "org.example.other")
+                    "password" -> {
+                        val privateInput = window(TARGET_WINDOW_ID, AccessibilityWindowInfo.TYPE_APPLICATION, true, true,
+                            TARGET_PACKAGE) { isPassword = true }
+                        shadowService.setWindows(listOf(privateInput) + service.windows.filterNot { it.id == TARGET_WINDOW_ID })
+                    }
+                }
+                displayFrame(snapshot).also { frame = it }
+            })
+            val failure = runCatching {
+                port.execute(request("masked-change-$change"), ScreenCommand.CaptureSom(false), {}, { true })
+            }.exceptionOrNull()
+            assertEquals(change, "SNAPSHOT_STALE", (failure as? ControlRequestException)?.code)
+            assertTrue(frame.bitmap.isRecycled)
+        }
+    }
+
+    @Test
+    @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun 系统侧边栏外框比两个子节点窄二十五像素时遮蔽全部越界区域() = runTest {
+        val display = ScreenDisplay(1080, 2316, 0)
+        withLocalProtection(display)
+        val edge = window(53, AccessibilityWindowInfo.TYPE_SYSTEM, false, false, "org.example.edge",
+            Rect(1038, 439, 1080, 719)) {
+            // 纯容器根不导出，两个子节点向左超出系统报告的可触区域，第三个槽无法读取。
+            val labels = List(2) { index ->
+                AccessibilityNodeInfo.obtain().apply {
+                    isVisibleToUser = true
+                    text = "系统条$index"
+                    setBoundsInScreen(Rect(1013, 439, 1080, 719))
+                }
+            }
+            ReflectionHelpers.setField(Shadow.extract<ShadowAccessibilityNodeInfo>(this), "children", labels + listOf(null))
+        }
+        Shadow.extract<ShadowAccessibilityWindowInfo>(edge).setLayer(2)
+        val active = window(TARGET_WINDOW_ID, AccessibilityWindowInfo.TYPE_APPLICATION, true, true,
+            TARGET_PACKAGE, Rect(0, 0, 1080, 2316), text = "页面")
+        shadowService.setWindows(listOf(edge, active))
+        val port = realScreenPort(screenContext(display), SomFrameSource(::displayFrame))
+        val result = port.execute(request("edge-pixels"), ScreenCommand.CaptureSom(false), {}, { true })
+        assertEquals(1, (result.result["nodes"] as List<*>).size)
+        val image = checkNotNull(result.image)
+        val bitmap = BitmapFactory.decodeByteArray(image, 0, image.size)
+        try {
+            assertEquals(Color.GREEN, bitmap.getPixel(1012, 500))
+            assertEquals(Color.BLACK, bitmap.getPixel(1013, 500))
+            assertEquals(Color.BLACK, bitmap.getPixel(1079, 718))
+            assertEquals(Color.GREEN, bitmap.getPixel(1013, 719))
+        } finally { bitmap.recycle() }
+    }
+
+    private fun screenContext(display: ScreenDisplay): Context {
+        val application = RuntimeEnvironment.getApplication()
+        val manager = object : WindowManager by application.getSystemService(WindowManager::class.java) {
+            override fun getMaximumWindowMetrics() =
+                WindowMetrics(Rect(0, 0, display.widthPixels, display.heightPixels), WindowInsets.CONSUMED)
+        }
+        return object : ContextWrapper(application) {
+            override fun getSystemService(name: String): Any? =
+                if (name == Context.WINDOW_SERVICE) manager else super.getSystemService(name)
+        }
+    }
+
+    private fun withLocalProtection(display: ScreenDisplay = ScreenDisplay(100, 200, 0)) {
+        PhoneLocalControlUiRegistry.current = object : PhoneLocalControlUi {
+            override val protectedBounds = ScreenBounds(40, 190, 60, 200)
+            override fun captureProtection() = LocalUiCaptureProtection(1, display, 0, listOf(protectedBounds), true)
+            override suspend fun confirm(requestId: String, capability: String, localParameters: String?) = error("本用例只读")
+            override suspend fun executing(requestId: String) = error("本用例只验证端口")
+            override suspend fun finish(requestId: String) = error("本用例只验证端口")
+            override fun emergencyStop() = error("本用例不触发急停")
+        }
+    }
+
+    private fun displayFrame(snapshot: ScreenSnapshot): SomFrame {
+        val (width, height) = snapshot.display
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.GREEN) }
+        return SomFrame(bitmap, SystemClock.uptimeMillis(), snapshot.display, ScreenBounds(0, 0, width, height), false)
     }
 
     @Test

@@ -9,6 +9,10 @@ import { runPhone } from '../../integrations/skills/oai-phone-control/scripts/ph
 
 const settings = 'com.android.settings';
 const appWindow = 1;
+// 与 Android ScreenTreeReader 的语义节点、遍历次数和深度上限一致。
+const maxNodes = 512;
+const maxVisited = 2048;
+const maxDepth = 32;
 const queryTypes = [
   ['notifications.query', 'notification', 'notifications'],
   ['sms.query', 'sms', 'readSms'],
@@ -89,10 +93,34 @@ function allowed(status, policy, permission) {
   requireFact(status.permissions[permission], 'PERMISSION_UNAVAILABLE', 'BLOCKED');
 }
 
-function treeFields(tree) {
+function validNodeId(nodeId, windowId) {
+  const prefix = 'w' + windowId + ':';
+  if (!Number.isInteger(windowId) || typeof nodeId !== 'string' || !nodeId.startsWith(prefix)) return false;
+  const [root, ...indices] = nodeId.slice(prefix.length).split('.', maxDepth + 2);
+  if (root !== '0' || indices.length > maxDepth) return false;
+  // 根占一次。到第 i 个子节点前，至少已尝试其 i 个兄弟节点，空子节点也计入遍历次数。
+  let visits = 1;
+  for (const index of indices) {
+    if (!/^(?:0|[1-9]\d*)$/.test(index)) return false;
+    visits += Number(index) + 1;
+    if (visits > maxVisited) return false;
+  }
+  return true;
+}
+
+function checkNodeIds(nodes) {
+  const ids = new Set();
+  for (const node of nodes) {
+    requireFact(validNodeId(node?.nodeId, node?.windowId) && !ids.has(node.nodeId), 'INVALID_NODE_ID');
+    ids.add(node.nodeId);
+  }
+}
+
+function treeFields(tree, masked = false) {
   requireFact(typeof tree?.snapshotId === 'string' && tree.snapshotId.length > 0, 'SNAPSHOT_UNAVAILABLE');
-  requireFact(Array.isArray(tree.nodes) && tree.nodes.length > 0, 'EMPTY_TREE');
-  requireFact(typeof tree.truncated === 'boolean', 'INVALID_TREE');
+  requireFact(Array.isArray(tree.nodes) && (tree.nodes.length > 0 || masked), 'EMPTY_TREE');
+  requireFact(typeof tree.truncated === 'boolean' && tree.nodes.length <= maxNodes, 'INVALID_TREE');
+  checkNodeIds(tree.nodes);
   return { count: tree.nodes.length, truncated: tree.truncated };
 }
 
@@ -146,16 +174,47 @@ function imageFields(data) {
   return { width, height, bytes: data.length };
 }
 
+function markable(node, windowId) {
+  return node.windowId === windowId && node.enabled && !node.password &&
+    (node.clickable || node.longClickable || node.editable || node.scrollable);
+}
+
+// 手机先遮蔽、标号，再按回执字节上限导出节点。标号可以指向未导出的尾部，不能多于省略的数量。
+function checkMapping(result, omitted) {
+  const exported = new Map(result.nodes.map(node => [node.nodeId, node]));
+  const referenced = new Set();
+  let missing = 0;
+  for (const [index, { label, nodeId }] of result.mapping.entries()) {
+    requireFact(label === index + 1 && !referenced.has(nodeId), 'INVALID_MAPPING');
+    requireFact(validNodeId(nodeId, result.activeWindowId), 'INVALID_MAPPING');
+    referenced.add(nodeId);
+    const node = exported.get(nodeId);
+    if (node) requireFact(markable(node, result.activeWindowId), 'INVALID_MAPPING');
+    else missing++;
+  }
+  requireFact(missing <= omitted, 'INVALID_MAPPING');
+}
+
+function semanticFields(result, annotate) {
+  const total = result?.semanticNodeCount;
+  const fields = treeFields(result, result?.truncated === true && total === 0);
+  requireFact(result.annotated === annotate && Array.isArray(result.mapping), 'INVALID_ANNOTATION');
+  requireFact(Number.isInteger(total) && total <= maxNodes, 'INVALID_MAPPING');
+  requireFact(fields.truncated ? total >= fields.count : total === fields.count, 'INVALID_MAPPING');
+  return { ...fields, semanticNodeCount: total };
+}
+
 function captureFields(reply, scratch, annotate) {
   const { result, imagePath } = reply;
-  const fields = treeFields(result);
-  requireFact(result.annotated === annotate && Array.isArray(result.mapping), 'INVALID_ANNOTATION');
-  requireFact(result.semanticNodeCount === fields.count && result.markedNodeCount === result.mapping.length, 'INVALID_MAPPING');
+  const fields = semanticFields(result, annotate);
+  const total = fields.semanticNodeCount;
+  requireFact(result.markedNodeCount === result.mapping.length && result.mapping.length <= total, 'INVALID_MAPPING');
   if (!annotate) requireFact(!result.mapping.length, 'UNEXPECTED_ANNOTATION');
+  checkMapping(result, total - fields.count);
   const image = imageFields(imageBytes(imagePath, scratch));
   const window = result.windows?.find(item => item.id === result.activeWindowId);
   requireFact(matchesGeometry(image, result, window?.bounds), 'IMAGE_GEOMETRY_MISMATCH');
-  return { ...image, annotated: annotate, marked: result.mapping.length };
+  return { ...image, ...fields, annotated: annotate, marked: result.mapping.length };
 }
 
 function matchesGeometry(image, tree, bounds) {
@@ -203,7 +262,7 @@ function settingsList(tree, previous) {
 }
 
 async function observe(invoke) {
-  const tree = (await invoke('ui.dump_tree', { maxNodes: 512, maxDepth: 32 })).result;
+  const tree = (await invoke('ui.dump_tree', { maxNodes, maxDepth })).result;
   treeFields(tree);
   return tree;
 }
@@ -224,6 +283,7 @@ function sameWindow(before, after) {
 
 function activeContent(tree) {
   const nodes = tree.nodes.filter(item => item.windowId === tree.activeWindowId);
+  requireFact(nodes.length > 0, 'ACTIVE_CONTENT_UNAVAILABLE', 'BLOCKED');
   return JSON.stringify(nodes.map(n => [n.nodeId, n.resourceId, n.text, n.description, n.bounds, n.enabled, n.focused]));
 }
 

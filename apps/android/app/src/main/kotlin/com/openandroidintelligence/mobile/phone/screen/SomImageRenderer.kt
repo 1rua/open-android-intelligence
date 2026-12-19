@@ -93,7 +93,10 @@ internal object SomImageRenderer {
     /** 脱敏像素不随壁纸或外观变化，无法证明完全不透明时禁止编码。 */
     private fun opaqueMask(context: Context): Paint = Paint().apply {
         color = context.getColor(android.R.color.black)
-        if (Color.alpha(color) != 255) throw ControlRequestException("SCREEN_REDACTION_UNPROVABLE")
+        if (Color.alpha(color) != 255) {
+            ScreenRejection.OPAQUE_MASK.trace()
+            throw ControlRequestException("SCREEN_REDACTION_UNPROVABLE")
+        }
         style = Paint.Style.FILL
         isAntiAlias = false
     }

@@ -120,6 +120,130 @@ test('默认只读并最小查询，能验证标注与未标注的完整 PNG，�
   }
 });
 
+test('截图返回受字节限制时保留完整语义节点总数，允许对应未导出节点的标号', async () => {
+  for (const plain of [true, false]) {
+    const report = await check({ plain }, ({ op }, { result }) => {
+      if (op !== 'ui.capture_som') return;
+      result.truncated = true;
+      result.semanticNodeCount = 151;
+      if (!plain) result.mapping.push({ label: 2, nodeId: 'w8:0.147' });
+      result.markedNodeCount = result.mapping.length;
+    });
+    const capture = report.checks['ui.capture_som'];
+    assert.equal(report.verdict, 'VERIFIED');
+    assert.equal(capture.semanticNodeCount, 151);
+    assert.equal(capture.count, 4);
+    assert.equal(capture.truncated, true);
+    assert.equal(capture.marked, plain ? 0 : 2);
+  }
+});
+
+test('系统边条遮蔽导致截断时总数可以等于导出数，遮蔽后无可公开节点也不伪造标号', async () => {
+  for (const count of [0, 3]) {
+    const report = await check({ plain: true }, ({ op }, { result }) => {
+      if (op !== 'ui.capture_som') return;
+      result.nodes = result.nodes.slice(0, count);
+      result.truncated = true;
+      result.semanticNodeCount = count;
+    });
+    const capture = report.checks['ui.capture_som'];
+    assert.equal(report.verdict, 'VERIFIED');
+    assert.equal(capture.semanticNodeCount, count);
+    assert.equal(capture.count, count);
+    assert.equal(capture.marked, 0);
+  }
+});
+
+test('截断不能掩盖不实总数、错位标号、跨窗口标注或密码节点标注', async () => {
+  for (const changes of [
+    { semanticNodeCount: 513 },
+    { semanticNodeCount: 5, truncated: false },
+    { semanticNodeCount: 3 }, { semanticNodeCount: 4.1 }, { semanticNodeCount: '4' },
+    { markedNodeCount: 2 }, { mapping: [{ label: 2, nodeId: 'w8:0.1' }] },
+    { mapping: [{ label: 1, nodeId: 'w8:0.3' }] },
+    { semanticNodeCount: 5, mapping: [{ label: 1, nodeId: 'w29:0.1' }] },
+    { semanticNodeCount: 5, mapping: [{ label: 1, nodeId: 'w8:0.2' }, { label: 2, nodeId: 'w8:0.3' }], markedNodeCount: 2 },
+    { mapping: [{ label: 1, nodeId: 'w8:0.1' }, { label: 2, nodeId: 'w8:0.1' }], markedNodeCount: 2 },
+    { password: true },
+  ]) {
+    const report = await check({ control: true }, ({ op }, { result }) => {
+      if (op !== 'ui.capture_som') return;
+      Object.assign(result, { truncated: true }, changes);
+      if (changes.password) result.nodes[1].password = true;
+    });
+    assert.equal(report.verdict, 'FAILED');
+    assert.equal(report.checks['ui.capture_som'].reason, 'INVALID_MAPPING');
+    assert.deepEqual(report.effects, []);
+  }
+});
+
+test('未导出的标号仍受真实遍历次数、深度和路径格式约束', async () => {
+  for (const [path, valid] of [
+    ['0.999999999999', false], ['0.2047', false], ['0.2046.0', false], ['0.01', false],
+    ['0' + '.0'.repeat(33), false], ['0' + '.0'.repeat(32), true], ['0.2046', true],
+  ]) {
+    const report = await check({}, ({ op }, { result }) => {
+      if (op !== 'ui.capture_som') return;
+      result.truncated = true;
+      result.semanticNodeCount = 512;
+      result.nodes = [result.nodes[0]];
+      result.mapping = [{ label: 1, nodeId: 'w8:' + path }];
+    });
+    const capture = report.checks['ui.capture_som'];
+    assert.equal(capture.verdict, valid ? 'VERIFIED' : 'FAILED');
+    if (!valid) assert.equal(capture.reason, 'INVALID_MAPPING');
+  }
+});
+
+test('导出树和截图的节点标识必须唯一，且与自身窗口及遍历约束一致', async () => {
+  for (const step of ['ui.dump_tree', 'ui.capture_som']) {
+    for (const id of ['w8:0.1', 'w29:0.1', 'w8:0.2047']) {
+      const report = await check({ control: true }, ({ op }, { result }) => {
+        if (op === step) result.nodes[2].nodeId = id;
+      });
+      assert.equal(report.verdict, 'FAILED');
+      assert.equal(report.checks[step].reason, 'INVALID_NODE_ID');
+      assert.deepEqual(report.effects, []);
+    }
+  }
+});
+
+test('多窗口中的系统边条和后台按钮不参与设置列表判定，截断仍须有足够的活动页证据', async () => {
+  for (const flag of ['normal', 'dialog', 'password', 'no_list_content']) {
+    const report = await check({ control: true }, ({ op }, { result }) => {
+      if (op !== 'ui.dump_tree' || result.foregroundPackage !== target) return;
+      result.truncated = true;
+      result.windows.unshift({ type: -1, id: 29, active: false, focused: false });
+      result.windows.push({ type: 3, id: 30, active: false, focused: false });
+      result.nodes[3].resourceId = 'android:id/button1';
+      result.nodes[3].className = 'android.widget.ListView';
+      result.nodes[1].className = 'androidx.recyclerview.widget.RecyclerView';
+      if (flag === 'no_list_content') result.nodes.splice(2, 1);
+      result.nodes.push({ windowId: 17, nodeId: 'w17:0.2', className: 'android.widget.ImageButton',
+        resourceId: flag === 'dialog' ? 'android:id/button1' : 'com.android.settings:id/search_button',
+        password: flag === 'password' });
+    });
+    if (flag === 'normal') {
+      assert.equal(report.verdict, 'VERIFIED');
+      assert.deepEqual(report.checks.control.steps, ['opened', 'forward', 'backward', 'back']);
+    } else {
+      assert.equal(report.verdict, 'BLOCKED');
+      assert.deepEqual(report.effects.map(call => call.op), ['ui.launch_app']);
+    }
+  }
+});
+
+test('截断后只剩后台节点时不得把空的前台内容当成截图前后相同', async () => {
+  const report = await check({ control: true }, ({ op }, { result }) => {
+    if (op !== 'ui.dump_tree') return;
+    result.nodes = result.nodes.filter(node => node.windowId !== result.activeWindowId);
+    result.truncated = true;
+  });
+  assert.equal(report.verdict, 'BLOCKED');
+  assert.equal(report.checks.afterCapture.reason, 'ACTIVE_CONTENT_UNAVAILABLE');
+  assert.deepEqual(report.effects, []);
+});
+
 test('仅显式控制才打开设置，逐次核对活动列表与新快照，返回后再次读树', async () => {
   const report = await check({ control: true });
   assert.equal(report.verdict, 'VERIFIED');

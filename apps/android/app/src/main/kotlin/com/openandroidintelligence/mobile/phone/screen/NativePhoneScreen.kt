@@ -28,9 +28,14 @@ class NativePhoneScreen internal constructor(
     private val somQuery = ScreenReadQuery(maxNodes = ScreenTreeReader.MAX_NODES, maxDepth = ScreenTreeReader.MAX_DEPTH)
     @Volatile private var stopped = false
     internal fun snapshotPackage(owner: String, id: String): String {
-        val saved = latest.get()?.takeIf { it.owner == owner && it.id == id }
-            ?: throw ControlRequestException("SNAPSHOT_STALE")
+        val saved = reference(owner, id)
         return saved.packageName ?: throw ControlRequestException("SCREEN_WINDOW_UNAVAILABLE")
+    }
+
+    private fun reference(owner: String, id: String): SnapshotReference {
+        latest.get()?.takeIf { it.owner == owner && it.id == id }?.let { return it }
+        ScreenRejection.REFERENCE.trace()
+        throw ControlRequestException("SNAPSHOT_STALE")
     }
 
     fun availability(): String? = when {
@@ -65,8 +70,7 @@ class NativePhoneScreen internal constructor(
 
     private suspend fun control(context: ScreenRequest, operation: ScreenCommand.Screen, revalidate: () -> Unit,
         effectAuthority: ScreenEffectAuthority, mayRead: () -> Boolean): ScreenResponse {
-        val saved = latest.get()?.takeIf { it.owner == context.owner && it.id == operation.snapshotId }
-            ?: throw ControlRequestException("SNAPSHOT_STALE")
+        val saved = reference(context.owner, operation.snapshotId)
         var started = false
         return ScreenHostRegistry.controlLeases.withLease(
             requestId = "remote:${context.requestId}",
@@ -74,7 +78,10 @@ class NativePhoneScreen internal constructor(
             revalidate = { guard(revalidate) },
             recordDispatch = {
                 if (!started) {
-                    if (!latest.compareAndSet(saved, null)) throw ControlRequestException("SNAPSHOT_STALE")
+                    if (!latest.compareAndSet(saved, null)) {
+                        ScreenRejection.FINAL_REFERENCE.trace()
+                        throw ControlRequestException("SNAPSHOT_STALE")
+                    }
                     context.beforeDispatch()
                     started = true
                 }
@@ -184,7 +191,10 @@ class NativePhoneScreen internal constructor(
             currentCoroutineContext().ensureActive()
             guard(revalidate)
             val current = readSomSnapshot(captureDisplay, localUi, protection)
-            if (current != baseline) throw ControlRequestException("SNAPSHOT_STALE")
+            if (!baseline.sameFrame(current)) {
+                ScreenRejection.FRAME_CHANGE.trace()
+                throw ControlRequestException("SNAPSHOT_STALE")
+            }
         }
         guard(revalidate)
         val requestedAt = SystemClock.uptimeMillis()
