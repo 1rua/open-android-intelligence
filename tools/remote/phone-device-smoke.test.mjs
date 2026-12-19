@@ -1,62 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { writeFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { crc32, deflateSync } from 'node:zlib';
+import { marker, png, screen, settingsPage, status, target } from './phone-device-smoke-fixtures.mjs';
 import { runSmoke } from './phone-device-smoke.mjs';
 
-const marker = 'PRIVATE_USER_CONTENT_123456789';
-const target = 'com.android.settings';
 const writeOps = ['ui.launch_app', 'ui.scroll', 'ui.global_action'];
-
-function chunk(name, content) {
-  const block = Buffer.alloc(content.length + 12);
-  block.writeUInt32BE(content.length);
-  block.write(name, 4);
-  content.copy(block, 8);
-  block.writeUInt32BE(crc32(block.subarray(4, -4)), block.length - 4);
-  return block;
-}
-
-function png(temp) {
-  const dir = mkdtempSync(join(temp, 'oai-phone-'));
-  const path = join(dir, 'screen.png');
-  const header = Buffer.from('00000001000000010806000000', 'hex');
-  const pixels = deflateSync(Buffer.from('00ffffffff', 'hex'));
-  const data = Buffer.concat([
-    Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header), chunk('IDAT', pixels), chunk('IEND', Buffer.alloc(0)),
-  ]);
-  writeFileSync(path, data, { mode: 0o600, flag: 'wx' });
-  return path;
-}
-
-function status() {
-  const policies = {};
-  for (const key of ['screen', 'notification', 'sms', 'call']) policies[key] = { enabled: true, mode: 'automatic', marker };
-  return {
-    locked: false, emergencyStopped: false, policies, marker,
-    permissions: {
-      accessibility: true, notifications: true, readSms: true, readCallLog: true,
-      readPhoneState: false, sendSms: false, marker,
-    },
-  };
-}
-
-function screen(id, isSettings, scrolled) {
-  const win = isSettings ? 17 : 8;
-  const list = 'w' + win + ':0.1';
-  return {
-    display: { widthPixels: 1, heightPixels: 1 }, imageOffsetX: 0, imageOffsetY: 0,
-    snapshotId: 'private-snapshot-' + id, activeWindowId: win, truncated: false,
-    foregroundPackage: isSettings ? target : marker, windows: [{ id: win, type: 1, active: true, focused: true }],
-    nodes: [
-      { nodeId: 'w' + win + ':0', windowId: win, text: '设置' },
-      { nodeId: list, windowId: win, className: 'android.widget.ListView', enabled: true, scrollable: true, bounds: { top: 10 } },
-      { nodeId: list + '.0', windowId: win, text: marker, bounds: { top: scrolled ? 20 : 80 } },
-      { nodeId: 'w29:0', windowId: 29, text: marker, enabled: true, scrollable: true },
-    ],
-  };
-}
 
 // 仅替换连接外界的入口。用不同快照编号卡住错误复用、盲点或跨窗口派发。
 function remote(adjust = () => undefined) {
@@ -480,6 +428,50 @@ test('同一窗口的列表上沿可因标题收起和展开而移动，排除�
     const steps = mode === 'collapse' ? ['opened', 'forward', 'backward', 'back'] : ['opened'];
     assert.deepEqual(report.checks.control.steps, steps);
     assert.equal(report.verdict === 'VERIFIED', mode === 'collapse');
+  }
+});
+
+function pageAfterScroll(tree, mode, turns, fresh) {
+  const names = turns === 1 ? ['D', 'E', 'F', 'G'] : ['A', 'B', 'C'];
+  const returned = turns === 2 ? mode : null;
+  if (returned === 'wrongReturn') names[2] = 'Z';
+  const height = turns === 1 || returned === 'wrongLayout' ? 200 : 250;
+  settingsPage(tree, names, height);
+  if (turns !== 1 || !fresh) return;
+  if (mode === 'changed') tree.nodes[3].text = 'Z';
+  if (mode === 'dialog') tree.nodes[3].resourceId = 'android:id/button1';
+}
+
+test('整页切换只在后向一次回到原行和布局时确认往返，中途换页、弹窗或结果不明立即停止', async () => {
+  for (const mode of ['roundtrip', 'changed', 'dialog', 'wrongReturn', 'wrongLayout', 'unknown']) {
+    const report = await check({ control: true }, ({ op, args }, reply, calls) => {
+      if (op === 'ui.scroll' && args.direction === 'backward' && mode === 'unknown') reply.state = 'outcome_unknown';
+      const tree = reply.result;
+      if (op !== 'ui.dump_tree' || tree.foregroundPackage !== target) return;
+      const turns = calls.filter(c => c.op === 'ui.scroll').length;
+      pageAfterScroll(tree, mode, turns, calls.at(-2).op === 'phone.status');
+    });
+    const success = mode === 'roundtrip';
+    const expected = ['ui.launch_app', 'ui.scroll'];
+    if (!['changed', 'dialog'].includes(mode)) expected.push('ui.scroll');
+    if (success) expected.push('ui.global_action');
+    assert.equal(report.verdict === 'VERIFIED', success);
+    assert.deepEqual(report.effects.map(call => call.op), expected);
+    const scrolls = report.effects.filter(call => call.op === 'ui.scroll');
+    assert.deepEqual(scrolls.map(call => call.args.direction), ['forward', 'backward'].slice(0, scrolls.length));
+    assert.deepEqual(report.checks.control.steps, success ? ['opened', 'forward', 'backward', 'back'] : ['opened']);
+  }
+});
+
+test('文字单独刷新、单行、重复名称或锚点仍有交集时，不能据整页切换继续操作', async () => {
+  for (const [names, height] of [[['D', 'E'], 300], [['D'], 250], [['D', 'D'], 250], [['A', 'D'], 250]]) {
+    const report = await check({ control: true }, ({ op }, { result }, calls) => {
+      if (op !== 'ui.dump_tree' || result.foregroundPackage !== target) return;
+      if (calls.some(c => c.op === 'ui.scroll')) settingsPage(result, names, height);
+      else settingsPage(result, ['A', 'B'], 300);
+    });
+    assert.equal(report.checks.control.reason, 'SCROLL_NOT_OBSERVED');
+    assert.deepEqual(report.effects.map(call => call.op), ['ui.launch_app', 'ui.scroll']);
   }
 });
 

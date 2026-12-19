@@ -241,17 +241,33 @@ function activeNodes(tree) {
   return nodes;
 }
 
-// 同一个列表项在可见区域内可能复用不同节点路径。只匹配前后各出现一次的名称，排除重复行。
-function rowPositions(content, list) {
+// 同一个列表项在可见区域内可能复用不同节点路径。按唯一名称匹配，位置只在当前验收内使用。
+function listEvidence(content, list) {
   const rows = new Map();
+  const names = new Map();
   for (const node of content) {
     const name = node.text || node.description;
     const offset = node.bounds?.top - list.bounds?.top;
     if (!name || !Number.isFinite(offset)) continue;
     const key = JSON.stringify([node.resourceId, name]);
     rows.set(key, rows.has(key) ? null : offset);
+    const child = node.nodeId.slice(list.nodeId.length + 1).split('.')[0];
+    names.set(name, names.has(name) ? null : list.nodeId + '.' + child);
   }
-  return rows;
+  const direct = content.filter(n => n.parentId === list.nodeId && validBounds(n.bounds));
+  const tops = new Map(direct.map(n => [n.nodeId, n.bounds.top]));
+  const anchors = [...names].filter(([, id]) => tops.has(id)).map(([name, id]) => [name, tops.get(id)]);
+  const layout = JSON.stringify(direct.map(n => [n.bounds.top, n.bounds.bottom]));
+  const multiple = new Set(anchors.map(([, top]) => top)).size > 1;
+  const page = multiple && JSON.stringify([list.bounds, layout, anchors]);
+  return { rows, names: new Set(anchors.map(([name]) => name)), layout, page };
+}
+
+// 整页切换没有共同名称时，须有多行可辨认且行布局发生变化，文字刷新本身不算滚动。
+function replacedPage(before, after) {
+  return before.page && after.page && validBounds(before.window) && validBounds(before.bounds) &&
+    JSON.stringify(before.bounds) === JSON.stringify(after.bounds) && before.layout !== after.layout &&
+    [...before.names].every(name => !after.names.has(name));
 }
 
 function validBounds(bounds) {
@@ -297,7 +313,7 @@ function settingsList(tree, previous) {
   requireFact(home, 'SETTINGS_HOME_UNVERIFIED', 'BLOCKED');
   const content = nodes.filter(n => n.nodeId?.startsWith(list.nodeId + '.'));
   requireFact(content.length, 'LIST_CONTENT_UNAVAILABLE', 'BLOCKED');
-  return { identity, nodeId: list.nodeId, rows: rowPositions(content, list), bounds: list.bounds, window };
+  return { identity, nodeId: list.nodeId, bounds: list.bounds, window, ...listEvidence(content, list) };
 }
 
 async function observe(invoke) {
@@ -339,9 +355,11 @@ async function action(invoke, op, args) {
   return observe(invoke);
 }
 
-async function checkedList(invoke, last) {
+async function checkedList(invoke, last, roundTrip) {
   const tree = await freshTree(invoke, true);
-  return { tree, list: settingsList(tree, last) };
+  const list = settingsList(tree, last);
+  if (roundTrip) requireFact(list.page === last.page, 'PAGE_CHANGED', 'BLOCKED');
+  return { tree, list };
 }
 
 async function exerciseSettings(invoke, reference, steps) {
@@ -351,15 +369,22 @@ async function exerciseSettings(invoke, reference, steps) {
   const opened = await action(invoke, 'ui.launch_app', { packageName: settings, snapshotId: initial.snapshotId });
   let last = settingsList(opened);
   steps.push('opened');
+  let origin;
   for (const direction of ['forward', 'backward']) {
-    const { tree, list } = await checkedList(invoke, last);
+    const { tree, list } = await checkedList(invoke, last, origin);
     const after = await action(invoke, 'ui.scroll', { snapshotId: tree.snapshotId, nodeId: list.nodeId, direction });
-    const next = settingsList(after, list);
-    requireFact(observedScroll(list, next, direction), 'SCROLL_NOT_OBSERVED');
-    last = next;
+    last = settingsList(after, list);
+    if (origin) {
+      requireFact(last.page === origin, 'SCROLL_NOT_OBSERVED');
+      steps.push('forward');
+    } else if (!observedScroll(list, last, direction)) {
+      requireFact(direction === 'forward' && replacedPage(list, last), 'SCROLL_NOT_OBSERVED');
+      origin = list.page;
+      continue;
+    }
     steps.push(direction);
   }
-  const { tree } = await checkedList(invoke, last);
+  const { tree } = await checkedList(invoke, last, origin);
   const after = await action(invoke, 'ui.global_action', { snapshotId: tree.snapshotId, globalAction: 'back' });
   activeNodes(after);
   requireFact(after.foregroundPackage && after.foregroundPackage !== settings, 'BACK_NOT_OBSERVED');
