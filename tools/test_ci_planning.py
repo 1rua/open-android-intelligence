@@ -271,6 +271,8 @@ def test_github_output_uses_underscore_names(impact):
     "tools/remote/fixtures/media-upstream/LICENSE",
     "tools/remote/fixtures/media-upstream/packages/plugin/src/workspace-bridge.ts",
     "tools/remote/phone-skill.test.mjs",
+    "tools/remote/phone-device-smoke.mjs",
+    "tools/remote/phone-device-smoke.test.mjs",
     "tools/remote-interop/plugin-fixtures/dsh-remote/source.json",
     "tools/remote-interop/release-fixtures/source.json",
     "tools/remote-interop/harness-fixtures/source.json",

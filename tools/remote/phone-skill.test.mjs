@@ -98,6 +98,8 @@ async function bind(runtime) {
 
 test('命令行仅合并旧端口，保留已有选项并拒绝无效或超限列表', () => {
   const args = ['ports', '-'];
+  assert.deepEqual(invoke(args, '[]'), { code: 0, ports: [41783] });
+  assert.equal(invoke(args, 'null').error, 'INVALID_PORTS');
   assert.deepEqual(invoke(args, '[5173,3000]'), { code: 0, ports: [5173, 3000, 41783] });
   assert.deepEqual(invoke(args, '[41783,3000]'), { code: 0, ports: [41783, 3000] });
   assert.equal(invoke(args, '[80]').error, 'INVALID_PORTS');

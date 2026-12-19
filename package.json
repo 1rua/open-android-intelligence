@@ -16,7 +16,7 @@
     "lock:check": "node tools/check-remote-sources.mjs",
     "ci:plan": "python3 tools/ci/impact.py",
     "test:remote": "node --experimental-vm-modules --test tools/remote/projection-scope.test.mjs tools/remote/media-source.test.mjs tools/remote/upstream-protocol.test.mjs tools/remote-interop/control-lease.test.mjs",
-    "test:phone-skill": "node --test tools/remote/phone-skill.test.mjs tools/remote/phone-profile.test.mjs"
+    "test:phone-skill": "node --test tools/remote/phone-skill.test.mjs tools/remote/phone-profile.test.mjs tools/remote/phone-device-smoke.test.mjs"
   },
   "devDependencies": {
     "@material/material-color-utilities": "0.4.0",

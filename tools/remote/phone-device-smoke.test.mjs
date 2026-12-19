@@ -1,0 +1,307 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { crc32, deflateSync } from 'node:zlib';
+import { runSmoke } from './phone-device-smoke.mjs';
+
+const marker = 'PRIVATE_USER_CONTENT_123456789';
+const target = 'com.android.settings';
+const writeOps = ['ui.launch_app', 'ui.scroll', 'ui.global_action'];
+
+function chunk(name, content) {
+  const block = Buffer.alloc(content.length + 12);
+  block.writeUInt32BE(content.length);
+  block.write(name, 4);
+  content.copy(block, 8);
+  block.writeUInt32BE(crc32(block.subarray(4, -4)), block.length - 4);
+  return block;
+}
+
+function png(temp) {
+  const dir = mkdtempSync(join(temp, 'oai-phone-'));
+  const path = join(dir, 'screen.png');
+  const header = Buffer.from('00000001000000010806000000', 'hex');
+  const pixels = deflateSync(Buffer.from('00ffffffff', 'hex'));
+  const data = Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header), chunk('IDAT', pixels), chunk('IEND', Buffer.alloc(0)),
+  ]);
+  writeFileSync(path, data, { mode: 0o600, flag: 'wx' });
+  return path;
+}
+
+function status() {
+  const policies = {};
+  for (const key of ['screen', 'notification', 'sms', 'call']) policies[key] = { enabled: true, mode: 'automatic', marker };
+  return {
+    locked: false, emergencyStopped: false, policies, marker,
+    permissions: {
+      accessibility: true, notifications: true, readSms: true, readCallLog: true,
+      readPhoneState: false, sendSms: false, marker,
+    },
+  };
+}
+
+function screen(id, isSettings, scrolled) {
+  const win = isSettings ? 17 : 8;
+  const list = 'w' + win + ':0.1';
+  return {
+    display: { widthPixels: 1, heightPixels: 1 }, imageOffsetX: 0, imageOffsetY: 0,
+    snapshotId: 'private-snapshot-' + id, activeWindowId: win, truncated: false,
+    foregroundPackage: isSettings ? target : marker, windows: [{ id: win, type: 1, active: true, focused: true }],
+    nodes: [
+      { nodeId: 'w' + win + ':0', windowId: win, text: '设置' },
+      { nodeId: list, windowId: win, className: 'android.widget.ListView', enabled: true, scrollable: true },
+      { nodeId: list + '.0', windowId: win, text: marker + (scrolled ? '-2' : '-1') },
+      { nodeId: 'w29:0', windowId: 29, text: marker, enabled: true, scrollable: true },
+    ],
+  };
+}
+
+// 仅替换连接外界的入口。用不同快照编号卡住错误复用、盲点或跨窗口派发。
+function remote(adjust = () => undefined) {
+  const calls = [];
+  let settings = false;
+  let scrolled = false;
+  let last;
+  async function invoke(command, { temp }) {
+    const { op, args } = command;
+    calls.push(command);
+    const reply = { requestId: marker, deviceId: marker, state: 'completed' };
+    if (op === 'phone.status') reply.result = status();
+    else if (op.endsWith('.query')) reply.result = { records: [{ number: marker, body: marker }] };
+    else if (op === 'ui.dump_tree') {
+      last = screen(calls.length, settings, scrolled);
+      reply.result = last;
+    } else if (op === 'ui.capture_som') {
+      reply.imagePath = png(temp);
+      const mapping = args.annotate ? [{ label: 1, nodeId: 'w8:0.1' }] : [];
+      reply.result = { ...screen(calls.length, false, false), annotated: args.annotate,
+        mapping, markedNodeCount: mapping.length, semanticNodeCount: 4 };
+    } else {
+      assert.ok(writeOps.includes(op));
+      assert.equal(args.snapshotId, last.snapshotId);
+      if (op === 'ui.launch_app') settings = true;
+      if (op === 'ui.scroll') scrolled = args.direction === 'forward';
+      if (op === 'ui.global_action') settings = false;
+      reply.result = { performed: true, body: marker };
+    }
+    adjust(command, reply, calls);
+    return reply;
+  }
+  return { invoke, calls };
+}
+
+async function check(options, alter) {
+  const { invoke, calls } = remote(alter);
+  const report = await runSmoke(options, invoke);
+  const json = JSON.stringify(report);
+  for (const sensitive of [marker, 'private-snapshot', 'screen.png', 'w17:', '设置']) {
+    assert.equal(json.includes(sensitive), false);
+  }
+  assert.ok(calls.slice(1).every(call => call.deviceId === marker));
+  assert.ok(!calls.some(call => ['sms.send', 'ui.input_text', 'ui.tap'].includes(call.op)));
+  return { ...report, calls, effects: calls.filter(call => writeOps.includes(call.op)) };
+}
+
+test('默认只读并最小查询，能验证标注与未标注的完整 PNG，报告不包含隐私', async () => {
+  for (const plain of [false, true]) {
+    const report = await check({ plain });
+    assert.equal(report.verdict, 'VERIFIED');
+    assert.equal(report.checks.control.verdict, 'SKIPPED');
+    assert.deepEqual(report.effects, []);
+    assert.equal(report.checks['ui.capture_som'].annotated, !plain);
+    assert.equal(report.checks['ui.capture_som'].width, 1);
+    assert.equal(report.checks['ui.dump_tree'].count, 4);
+    for (const op of ['notifications.query', 'sms.query', 'call_log.query']) {
+      assert.deepEqual(report.checks[op], { verdict: 'VERIFIED', count: 1 });
+      assert.deepEqual(report.calls.find(call => call.op === op).args, { limit: 1 });
+    }
+  }
+});
+
+test('仅显式控制才打开设置，逐次核对活动列表与新快照，返回后再次读树', async () => {
+  const report = await check({ control: true });
+  assert.equal(report.verdict, 'VERIFIED');
+  assert.deepEqual(report.checks.control.steps, ['opened', 'forward', 'backward', 'back']);
+  assert.deepEqual(report.effects.map(e => e.op), ['ui.launch_app', 'ui.scroll', 'ui.scroll', 'ui.global_action']);
+  const [launch, forward, backward, back] = report.effects;
+  assert.equal(launch.args.packageName, target);
+  assert.equal(forward.args.direction, 'forward');
+  assert.equal(backward.args.direction, 'backward');
+  assert.equal(forward.args.nodeId, 'w17:0.1');
+  assert.equal(backward.args.nodeId, forward.args.nodeId);
+  assert.equal(back.args.globalAction, 'back');
+  assert.equal(report.calls.at(-1).op, 'ui.dump_tree');
+});
+
+test('锁屏与急停仅查状态，权限关闭时不读取对应数据，手动确认模式不触发写操作', async () => {
+  for (const flag of ['locked', 'emergencyStopped']) {
+    const report = await check({ control: true }, ({ op }, reply) => {
+      if (op === 'phone.status') reply.result[flag] = true;
+    });
+    assert.equal(report.verdict, 'BLOCKED');
+    assert.deepEqual(report.calls.map(c => c.op), ['phone.status']);
+  }
+  const report = await check({ control: true }, ({ op }, reply) => {
+    if (op !== 'phone.status') return;
+    reply.result.permissions.readSms = false;
+    reply.result.policies.screen.mode = 'manual';
+    reply.result.policies.call.enabled = false;
+  });
+  assert.equal(report.verdict, 'BLOCKED');
+  assert.equal(report.checks['sms.query'].verdict, 'BLOCKED');
+  assert.equal(report.checks['call_log.query'].verdict, 'BLOCKED');
+  assert.equal(report.checks['notifications.query'].verdict, 'VERIFIED');
+  assert.ok(!report.calls.some(c => c.op === 'sms.query' || c.op === 'call_log.query'));
+  assert.deepEqual(report.effects, []);
+});
+
+test('暂停或关闭后台待命时只保留固定原因，立即停止查询、观察和控制', async () => {
+  for (const [step, reason] of [
+    ['phone.status', 'PHONE_BACKGROUND_DISABLED'],
+    ['notifications.query', 'PHONE_BACKGROUND_DISABLED'],
+    ['ui.dump_tree', 'LOCAL_CONTROL_PAUSED'],
+    ['ui.capture_som', 'LOCAL_CONTROL_PAUSED'],
+    ['ui.launch_app', 'LOCAL_CONTROL_PAUSED'],
+  ]) {
+    const report = await check({ control: true }, ({ op }, reply) => {
+      if (op !== step) return;
+      reply.state = 'denied';
+      reply.error = reason;
+      reply.details = marker;
+    });
+    const key = step === 'ui.launch_app' ? 'control' : step;
+    assert.equal(report.verdict, 'BLOCKED');
+    assert.equal(report.checks[key].reason, reason);
+    assert.equal(report.checks[key].state, 'denied');
+    assert.equal(report.calls.at(-1).op, step);
+    assert.equal(report.calls.filter(call => call.op === step).length, 1);
+    if (step !== 'ui.launch_app') assert.deepEqual(report.effects, []);
+  }
+});
+
+test('启动动作派发后才暂停时保留未知结果，不能当成拒绝或重试', async () => {
+  const report = await check({ control: true }, ({ op }, reply) => {
+    if (op !== 'ui.launch_app') return;
+    reply.state = 'outcome_unknown';
+    reply.error = 'LOCAL_CONTROL_PAUSED';
+  });
+  assert.equal(report.verdict, 'FAILED');
+  assert.equal(report.checks.control.state, 'outcome_unknown');
+  assert.equal(report.checks.control.reason, 'LOCAL_CONTROL_PAUSED');
+  assert.deepEqual(report.effects.map(call => call.op), ['ui.launch_app']);
+  assert.equal(report.calls.at(-1).op, 'ui.launch_app');
+});
+
+test('前台窗口变化、确认弹窗、列表消失及未观察到滚动均禁止继续操作', async () => {
+  for (const change of ['package', 'window', 'dialog', 'prompt', 'security', 'hidden', 'unchanged']) {
+    const report = await check({ control: true }, ({ op }, { result }, calls) => {
+      if (op !== 'ui.dump_tree' || calls.at(-2).op !== 'ui.scroll') return;
+      if (change === 'package') result.foregroundPackage = marker;
+      if (change === 'window') result.activeWindowId++;
+      if (change === 'dialog') result.windows.push({ type: 2, focused: true });
+      if (change === 'prompt') result.nodes[0].resourceId = 'android:id/alertTitle';
+      if (change === 'security') result.nodes[0].text = '安全';
+      if (change === 'hidden') result.nodes[1].scrollable = false;
+      if (change === 'unchanged') result.nodes[2].text = marker + '-1';
+    });
+    assert.notEqual(report.verdict, 'VERIFIED');
+    assert.deepEqual(report.effects.map(e => e.op), ['ui.launch_app', 'ui.scroll']);
+    assert.deepEqual(report.checks.control.steps, ['opened']);
+  }
+});
+
+test('没有成功回执、返回未执行或返回结果不明均不重做动作', async () => {
+  for (const state of ['awaiting_confirmation', 'outcome_unknown', 'failed', 'denied', 'completed']) {
+    const report = await check({ control: true }, ({ op }, reply) => {
+      if (op !== 'ui.launch_app') return;
+      reply.state = state;
+      reply.result.performed = false;
+      reply.error = marker;
+    });
+    assert.notEqual(report.verdict, 'VERIFIED');
+    assert.deepEqual(report.effects.map(e => e.op), ['ui.launch_app']);
+    assert.equal(report.calls.at(-1).op, 'ui.launch_app');
+  }
+});
+
+test('损坏截图、设备切换、异常或缺失真实数据均不能冒充通过', async () => {
+  for (const issue of ['png', 'geometry', 'identity', 'exception', 'no_data']) {
+    const report = await check({ control: true }, ({ op }, reply) => {
+      if (op !== 'ui.capture_som') return;
+      if (issue === 'geometry') reply.result.display.widthPixels = 20;
+      if (issue === 'identity') reply.deviceId = 'different';
+      if (issue === 'exception') throw Error(marker);
+      if (issue === 'no_data') reply.result = {};
+      if (issue === 'png') writeFileSync(reply.imagePath, Buffer.from('89504e470d0a1a0a', 'hex'));
+    });
+    assert.equal(report.verdict, 'FAILED');
+    assert.deepEqual(report.effects, []);
+  }
+});
+
+test('截图遮蔽无法证明时清楚标记阻断，重新核对界面后每个动作都用独立新快照', async () => {
+  const report = await check({ control: true }, ({ op }, reply) => {
+    if (op === 'ui.capture_som') {
+      reply.state = 'failed';
+      reply.error = 'SCREEN_REDACTION_UNPROVABLE';
+    }
+  });
+  assert.equal(report.verdict, 'BLOCKED');
+  assert.equal(report.checks['ui.capture_som'].verdict, 'BLOCKED');
+  assert.equal(report.checks.afterCapture.sameWindow, true);
+  assert.equal(report.checks.control.verdict, 'VERIFIED');
+  assert.equal(report.effects.length, 4);
+  for (const effect of report.effects) {
+    const i = report.calls.indexOf(effect);
+    assert.equal(report.calls[i - 2].op, 'phone.status');
+    assert.equal(report.calls[i - 1].op, 'ui.dump_tree');
+    assert.equal(effect.args.snapshotId, 'private-snapshot-' + i);
+    assert.equal(report.calls[i + 1].op, 'ui.dump_tree');
+  }
+  assert.equal(new Set(report.effects.map(e => e.args.snapshotId)).size, 4);
+});
+
+test('截图期间或截图后切换应用、锁屏、内容变化、重复快照均阻止启动设置', async () => {
+  for (const change of ['capture', 'window', 'content', 'locked', 'repeated']) {
+    const report = await check({ control: true }, ({ op }, reply, calls) => {
+      const offset = calls.length - calls.findIndex(call => call.op === 'ui.capture_som');
+      if (op === 'ui.capture_som' && change === 'capture') reply.result.foregroundPackage = 'other';
+      if (offset === 2 && change === 'locked') reply.result.locked = true;
+      if (op !== 'ui.dump_tree' || offset !== 3) return;
+      if (change === 'window') reply.result.activeWindowId = 10;
+      if (change === 'content') reply.result.nodes[2].text = marker + 'changed';
+      if (change === 'repeated') reply.result.snapshotId = 'private-snapshot-5';
+    });
+    assert.equal(report.checks.afterCapture.verdict, 'BLOCKED');
+    assert.equal(report.checks.control.verdict, 'BLOCKED');
+    assert.deepEqual(report.effects, []);
+  }
+});
+
+test('操作前锁屏或设置列表发生变化时，不沿用上次观察结果滚动', async () => {
+  for (const change of ['locked', 'page', 'repeat']) {
+    const report = await check({ control: true }, ({ op }, reply, calls) => {
+      if (!calls.some(c => c.op === 'ui.launch_app')) return;
+      if (op === 'phone.status' && change === 'locked') reply.result.locked = true;
+      if (op !== 'ui.dump_tree' || calls.at(-2).op !== 'phone.status') return;
+      if (change === 'page') reply.result.nodes[2].text = marker + 'changed';
+      if (change === 'repeat') reply.result.snapshotId = 'private-snapshot-' + (calls.length - 2);
+    });
+    assert.deepEqual(report.effects.map(e => e.op), ['ui.launch_app']);
+    assert.equal(report.checks.control.verdict, 'BLOCKED');
+  }
+});
+
+test('手机明确拒绝过期快照时只记录一次失败，不以新快照重做启动', async () => {
+  const report = await check({ control: true }, ({ op }, reply) => {
+    if (op === 'ui.launch_app') {
+      reply.state = 'failed';
+      reply.error = 'SNAPSHOT_STALE';
+    }
+  });
+  assert.equal(report.checks.control.reason, 'SNAPSHOT_STALE');
+  assert.deepEqual(report.effects.map(e => e.op), ['ui.launch_app']);
+  assert.equal(report.calls.at(-1).op, 'ui.launch_app');
+});

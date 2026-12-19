@@ -2,20 +2,28 @@
 
 ## 本机端口配置
 
-在目标电脑已授权的本地 DSH Remote 设置界面或本地控制入口操作。不要读取 Remote 凭据、导出连接密钥、修改上游代码，或从远端修改该设置。
+仅在用户已授权的目标电脑上配置。每次请求只临时监听 `127.0.0.1:41783`。手机经已授权 Host 的 `loopback.call` 领取操作并回传结果，脚本退出即停止监听。端口许可会保留。停用时仅移除本 Skill 新增的端口。勿读取 Remote 凭据、提取浏览器会话、修改上游代码或从远端更改设置。
 
-如果本机控制入口不可用、用户已同意首次配置，且目标为默认 DSH Web 配置，可在电脑运行 `phone configure` 预览。只有输出 `ready` 才执行 `phone configure --apply`。它复用 DSH 现有的 YAML 库，检查系统用户目录下 `.dsh/cordis.patch.yml` 是否覆盖该条目，只向 `.dsh/profiles/web/cordis.patch.yml` 中唯一的 `ds-harness-remote` 条目下已有的 `config.loopback.ports` 增加一个数字。其余设置和注释原样保留。输出 `configured` 或 `already_configured` 后执行 `phone phone.status`，未热加载时让用户在方便时重启本地 Host。不要展示配置文件内容。权限不明确、条目不唯一、配置冲突或解析失败时停止写入，使用以下本机入口。
+### 优先在运行中的 Host 保存
 
-1. 在本机读取 `settings.get`，确认 `value.config.role` 为 `host`、`value.writable` 为真，取当前 `value.config.loopback.ports`。使用界面时打开 Host 的 Remote 访问设置，查看当前允许的预览端口。无法确认旧列表时停止修改。已包含 `41783` 可直接验证手机状态。
-2. 只把现有端口数组交给 `phone ports -`。下方的数组仅作示例。它返回合并后的 `{"ports":[3000,5173,41783]}`。已有 16 个不同端口且没有目标端口时请用户决定如何腾出位置。
-3. 通过本机 `settings.development.set` 仅提交该返回对象，或在本机界面追加 `41783` 并保存访问设置。再次读取原列表，确认原有端口和新端口均在。无权访问本机入口时请用户在电脑完成同一步骤，勿切换服务地址或修改其他选项。
-4. 运行 `phone phone.status`。每次请求期间脚本仅在电脑的 `127.0.0.1:41783` 临时监听，手机通过已授权 Host 的 `loopback.call` 领取、执行并分片回传。完成、超时或异常时脚本退出。端口许可会保留，停用时可在同一设置中仅移除本 Skill 新增的端口。
+若当前 Agent 已有授权的本机 Remote 控制入口，使用下面的接口。原版 0.6.11 的命令行没有端口设置命令。
 
-```sh
-phone ports - <<'JSON'
-[3000,5173]
-JSON
-```
+1. 调用 `settings.get`，确认 `value.config.role` 为 `host`、`value.config.enabled` 为真，读取 `value.config.loopback.ports`。已包含 `41783` 就直接验证连接。
+2. 仅当 `value.writable` 为真时，把当前端口数组通过标准输入传给 `phone ports -`。空数组 `[]` 会得到 `{"ports":[41783]}`。已有 16 个不同端口且没有目标端口时，停止并请用户决定如何腾出位置。
+3. 仅将合并后的对象交给 `settings.development.set`。再次调用 `settings.get`，确认旧端口和新端口都在。拒绝访问、设置只读、旧列表不明或写入结果不确定时停止修改。
+
+### 默认 DSH Web 的首次配置
+
+Agent 没有本机控制工具时，仅在用户已授权配置默认 DSH Web、没有额外启动覆盖层的情况下，执行 `phone configure` 预览。仅在返回 `ready` 后执行 `phone configure --apply`。脚本复用已安装的 YAML 库，检查用户主目录下的 `.dsh/cordis.patch.yml`，只修改 `.dsh/profiles/web/cordis.patch.yml`。
+
+- 已有唯一的原版 Host 条目时，保留现有配置、权限、注释和端口，按需补齐 `config.loopback.ports`。
+- 新装尚无覆盖条目时，只有默认 Web 套件和随包 Host 配置均与原版一致才添加覆盖项。无法核对权限、配置冲突或解析失败时停止，勿展示配置内容。
+
+### 验证连接
+
+本机接口保存会更新运行中的 Host。文件模式返回的 `configured` 或 `already_configured` 只确认文件已有端口。两种方式都要在手机 App 位于前台或已开启后台待命时执行一次 `phone phone.status --timeout 70`。端口曾被拒绝时，手机会在 60 秒后再检查。状态成功即可使用。
+
+超时后先核对目标电脑、手机连接和待命状态。若确认运行中的 Host 仍拒绝端口，优先使用已授权的本机接口保存。无法生效时报告阻断原因，禁止自动重启、循环改写配置或因单次超时重绑。
 
 ## 数据与屏幕参数
 

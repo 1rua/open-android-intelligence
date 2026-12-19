@@ -242,6 +242,11 @@ def test_remote_ci_runs_phone_and_chat_checks(workflow, job):
     scripts = json.loads((REPO_ROOT / "package.json").read_text())["scripts"]
     assert "phone-skill.test.mjs" in scripts["test:phone-skill"]
     assert "phone-profile.test.mjs" in scripts["test:phone-skill"]
+    # 自动回归只允许加载替换了设备入口的测试，不执行真机命令。
+    arguments = shlex.split(scripts["test:phone-skill"])
+    assert "tools/remote/phone-device-smoke.test.mjs" in arguments
+    assert "tools/remote/phone-device-smoke.mjs" not in arguments
+    assert "tools/remote/phone-device-smoke.mjs" not in commands
     assert "media-source.test.mjs" in scripts["test:remote"]
 
 
