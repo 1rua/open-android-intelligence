@@ -10,7 +10,6 @@ import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
-import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.encrypted.store.*
 import com.openandroidintelligence.gateway.remote.network.RemotePrefetchNetwork
 import com.openandroidintelligence.gateway.remote.rpc.*
@@ -137,7 +136,7 @@ internal suspend fun RemoteRuntime.runtimeRunHistoryPrefetch(version: String, ne
     historyPrefetch?.run(version, network, conditions)
 
 internal fun RemoteRuntime.allowsHistoryPrefetch(target: RemotePrefetchTarget): Boolean {
-    val userWork = foreground || hasForegroundConversationWork() || hasForegroundSelectionWork()
+    val userWork = foreground || accountRuntime.standbyActive.value || hasForegroundConversationWork() || hasForegroundSelectionWork()
     return !userWork && permitsHistoryPrefetchTarget(agentConnection.value, target)
 }
 
@@ -159,6 +158,7 @@ internal fun RemoteRuntime.runtimeOnAppForegrounded() {
     prepareForUi()
     accountRuntime.refreshControlConnection()
     synchronized(backgroundOwnership) { foreground = true }
+    remotePhone?.visibilityChanged(true)
     requestImmediateDataReconnect(ReconnectReason.APP_FOREGROUND)
     replyNotifications.refreshPermission()
     nativeConversationNotifications.refreshActive()
@@ -175,6 +175,7 @@ internal fun RemoteRuntime.runtimeOnAppBackgrounded() {
     historyPrefetch?.appVisible = false
     refreshBackgroundWork()
     synchronized(backgroundOwnership) { foreground = false }
+    remotePhone?.visibilityChanged(false)
     clientActivity.idle()
     replyNotifications.refreshPermission()
     nativeConversationNotifications.refreshActive()

@@ -336,7 +336,7 @@ class OnboardingSystemAccessTest {
     private fun assertSingleRequest(card: String, permission: String) {
         shadowOf(app).checkActivities(false)
         shadowOf(app).denyPermissions(permission)
-        showPermissions(primitives = setOf("kernel.sms.send"))
+        showPermissions(primitives = setOf("sms.send"))
         compose.runOnIdle { assertEquals(null, shadowOf(activity).lastRequestedPermission) }
         cardButton(card, UiR.string.perm_action_enable).performScrollTo().performClick()
         compose.runOnIdle {
@@ -408,7 +408,7 @@ class OnboardingSystemAccessTest {
                             state = OnboardingState(stage = OnboardingStage.PERMISSIONS),
                             appearanceSettings = AppearanceSettings(),
                             appearancePreferences = preferences,
-                            pluginPrimitives = primitives,
+                            devicePermissions = primitives,
                             onStageChange = onStageChange,
                             onGatewaySelected = {},
                             onFinished = {},

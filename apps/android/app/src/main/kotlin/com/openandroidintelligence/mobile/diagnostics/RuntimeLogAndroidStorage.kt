@@ -1,7 +1,7 @@
 package com.openandroidintelligence.mobile.diagnostics
 
 import android.system.ErrnoException
-import com.openandroidintelligence.plugin.pkg.DirectoryDurability
+import com.openandroidintelligence.encrypted.store.DirectoryDurability
 import java.io.File
 import java.io.IOException
 

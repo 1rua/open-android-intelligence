@@ -17,8 +17,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -29,12 +27,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
@@ -42,10 +38,8 @@ import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.conversation.workbench.WorkbenchScreen
 import com.openandroidintelligence.design.components.AppLoadingIndicator
-import com.openandroidintelligence.mobile.screen.rememberScreenCaptureAuthorization
 import com.openandroidintelligence.ui.resources.R as UiR
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.launch
 
 /** 系统气泡保留独立任务和草稿，聊天内容与普通通知共用主工作台。 */
 class BubbleConversationActivity : ComponentActivity() {
@@ -201,19 +195,13 @@ private fun BubbleWindowWorkbench(
     val active = state.activeThreadId?.let { target.copy(conversationId = it) }
     val selected = sessions.firstOrNull { it.target == active }
     LaunchedEffect(controller, state.activeThreadId) { window.rememberSelection(controller, state.activeThreadId) }
-    val snackbar = remember { SnackbarHostState() }
-    val scope = rememberCoroutineScope()
-    val requestCapture = rememberScreenCaptureAuthorization(app, LocalContext.current as ComponentActivity) {
-        scope.launch { snackbar.showSnackbar(it, withDismissAction = true) }
-    }
     Box(Modifier.fillMaxSize()) {
         BubbleChat(
             controller, selected?.status, picks, Modifier.fillMaxSize(),
             title = selected?.title.orEmpty(), accountName = target.accountId,
             gatewayLabel = runtime.workspaceContext.value.activeWorkspace?.origin?.value.orEmpty(),
             agentName = runtime.connectedAgentName, onClose = onClose, onLogout = { runtime.logout() },
-        ) { presentation, close, open -> RemoteSettings(app, requestCapture, presentation, close, hostOpen = open) }
-        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
+        ) { presentation, close, open -> RemoteSettings(app, presentation, close, hostOpen = open) }
     }
 }
 

@@ -8,18 +8,13 @@ import com.openandroidintelligence.gateway.remote.rpc.*
 import kotlinx.coroutines.*
 
 internal fun RemoteAccountRuntime.revokeLocal() {
-    pushClient.cancel()
     var old = mutableAccount.value
-    val closingHost = synchronized(selectionLock) {
-        hostRegistrationRecoveryJob?.cancel(); hostRegistrationRecoveryJob = null; hostRegistrationRecoveryEpoch = null
-        standbyAwaitingForeground = null
+    synchronized(selectionLock) {
         selectionGeneration.incrementAndGet(); pendingConnect?.cancel(); pendingConnect = null
-        resetHostStandby()
+        hostStandbyPolicy.publish(false)
         mutableAccount.value = null
         mutableClientFailure.value = null
         mutableState.value = RemoteAccountConnectionState.DISCONNECTED
-        publishHost(RemoteHostConnectionState.STOPPED, null)
-        host.also { host = null }
     }
     val closingClient = synchronized(selectionLock) {
         val closingSupervisor = detachClientControlLocked()
@@ -45,7 +40,6 @@ internal fun RemoteAccountRuntime.revokeLocal() {
         .onFailure { recordRemoteFailure("ACCOUNT_REVOCATION_FAILED", it) }.isSuccess
     val closed = remoteOperation {
         closeRemoteConnectionResources(
-            { closingHost?.stop(); Unit },
             { closingClient?.first?.close(); Unit },
             { closingClient?.second?.cancel(); Unit },
             *closingPeers.map { peer -> { peerClosed(peer.scope, "CLIENT_CLOSED") } }.toTypedArray(),
@@ -62,6 +56,7 @@ internal fun RemoteAccountRuntime.persistClientTerminal(active: RemoteActiveAcco
         vault.stopClientUntilLogin(active, code)
         synchronized(selectionLock) {
             if (mutableAccount.value == active) {
+                hostStandbyPolicy.publish(false)
                 mutableClientFailure.value = RemoteClientFailure(active, code)
                 mutableState.value = RemoteAccountConnectionState.DISCONNECTED
                 if (clientAvailable.isCompleted) clientAvailable = CompletableDeferred()
@@ -73,27 +68,21 @@ internal fun RemoteAccountRuntime.persistClientTerminal(active: RemoteActiveAcco
         failClosedActive(active)
     }
 }
-/** 角色围栏与账号级撤销都不可写时，只能立即关闭两个角色，避免内存状态放开未持久化终态。 */
+/** 角色围栏与账号级撤销都不可写时，只能立即关闭 Client，避免内存状态放开未持久化终态。 */
 internal fun RemoteAccountRuntime.failClosedActive(active: RemoteActiveAccount) {
     runCatching { vault.failClosed(active) }
-    var closingHost: RemoteHostControl? = null
     var closingClient: RemoteSignalService? = null
     var closingClientSupervisor: CompletableJob? = null
     var closingPeers: List<AuthenticatedRemotePeer> = emptyList()
     synchronized(selectionLock) {
         if (mutableAccount.value == active) {
-            hostRegistrationRecoveryJob?.cancel(); hostRegistrationRecoveryJob = null; hostRegistrationRecoveryEpoch = null
-            standbyAwaitingForeground = null
             selectionGeneration.incrementAndGet()
             pendingConnect?.cancel(); pendingConnect = null
             mutableAccount.value = null
             mutableClientFailure.value = RemoteClientFailure(active, "REMOTE_CREDENTIAL_PERSISTENCE_FAILED")
             mutableState.value = RemoteAccountConnectionState.SIGNED_OUT
             mutableHosts.value = emptyList()
-            resetHostStandby()
-            publishHost(RemoteHostConnectionState.FAILED,
-                RemoteHostFailure(RemoteHostFailureStage.CONTROL, "REMOTE_CREDENTIAL_PERSISTENCE_FAILED"))
-            closingHost = host.also { host = null }
+            hostStandbyPolicy.publish(false)
             closingClient = client.also { client = null }
             closingClientSupervisor = detachClientControlLocked()
             if (clientAvailable.isCompleted) clientAvailable = CompletableDeferred()
@@ -105,7 +94,6 @@ internal fun RemoteAccountRuntime.failClosedActive(active: RemoteActiveAccount) 
     runCatching {
         closeRemoteConnectionResources(
             { closingClientSupervisor?.cancel(); Unit },
-            { closingHost?.stop(); Unit },
             { closingClient?.close(); Unit },
             *closingPeers.map { peer -> { peerClosed(peer.scope, "CLIENT_CLOSED") } }.toTypedArray(),
         )
@@ -128,14 +116,7 @@ internal fun RemoteAccountRuntime.requireActive(active: RemoteActiveAccount) {
 }
 internal fun RemoteAccountRuntime.current(): RemoteActiveAccount = mutableAccount.value?.also(::requireActive) ?: throw RemoteRpcException("ACCOUNT_AUTH_REQUIRED")
 internal fun RemoteAccountRuntime.rejectRole(active: RemoteActiveAccount, role: RemoteRole, code: String) {
-    if (role == RemoteRole.CLIENT) {
-        persistClientTerminal(active, code)
-        synchronized(selectionLock) { client.takeIf { mutableAccount.value == active } }?.credentialRejected(code)
-    } else {
-        val failure = RemoteHostFailure(RemoteHostFailureStage.CREDENTIAL, code)
-        if (hostTerminal(active, failure, persist = true) == RemoteTerminalPersistence.FAILED_CLOSED) {
-            throw RemoteRpcException("REMOTE_CREDENTIAL_PERSISTENCE_FAILED")
-        }
-        synchronized(selectionLock) { host.takeIf { mutableAccount.value == active } }?.credentialRejected(code)
-    }
+    check(role == RemoteRole.CLIENT)
+    persistClientTerminal(active, code)
+    synchronized(selectionLock) { client.takeIf { mutableAccount.value == active } }?.credentialRejected(code)
 }

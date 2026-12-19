@@ -29,41 +29,7 @@ jobs:
       # main 的完整回归由 ci.yml 承担（也是 branch protection 里的必需检查）。
       required-workflow: ci.yml
 
-  sign-plugin-packages:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      signed-artifact-name: ${{ steps.artifact-name.outputs.name }}
-    steps:
-      - name: Checkout release commit
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: ./.github/actions/android-plugins
-        with:
-          signing-key-base64: ${{ secrets.OAI_PLUGIN_SIGNING_KEY_BASE64 }}
-
-      - name: Set signed artifact name
-        id: artifact-name
-        run: echo "name=signed-plugins-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-
-      # 整目录上传,artifact 内含 六个独立授权的 .alp。
-      - name: Upload the signed plugin packages
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.artifact-name.outputs.name }}
-          path: ${{ runner.temp }}/signed-plugins
-          if-no-files-found: error
-          compression-level: 9
-          retention-days: 1
-
   build-stable-apk:
-    needs: sign-plugin-packages
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -119,12 +85,6 @@ jobs:
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/main' && github.event_name != 'workflow_dispatch' }}
 
-      - name: Download the signed plugin packages
-        uses: actions/download-artifact@v8
-        with:
-          name: ${{ needs.sign-plugin-packages.outputs.signed-artifact-name }}
-          path: ${{ runner.temp }}/signed-plugins
-
       - name: 构建并检查完整签名 APK
         env:
           OAI_RELEASE_KEYSTORE_BASE64: ${{ secrets.OAI_RELEASE_KEYSTORE_BASE64 }}
@@ -133,10 +93,9 @@ jobs:
           OAI_RELEASE_KEY_PASSWORD: ${{ secrets.OAI_RELEASE_KEY_PASSWORD }}
         run: bash apps/android/tools/build_distribution_apk.sh release
 
-      - name: 提供独立复验所需的构建信息和六个原始插件
+      - name: 提供独立复验所需的构建信息
         run: |
           cp "$RUNNER_TEMP/oai-release-metadata.json" "$RUNNER_TEMP/stable-apk-inputs/"
-          cp "$RUNNER_TEMP/signed-plugins/"*.alp "$RUNNER_TEMP/stable-apk-inputs/"
 
       - name: Set APK input artifact name
         id: artifact-name
@@ -182,11 +141,10 @@ jobs:
 
       - uses: ./.github/actions/android-sdk
 
-      - name: 独立复验正式包及六个内置插件
+      - name: 独立复验正式包
         run: |
           python3 apps/android/tools/distribution_apk.py verify --variant release \
-            --apk "$RUNNER_TEMP/stable-apk-inputs/app-full-release.apk" \
-            --plugins "$RUNNER_TEMP/stable-apk-inputs"
+            --apk "$RUNNER_TEMP/stable-apk-inputs/app-full-release.apk"
 
       - name: Prepare release notes from the merged PR
         env:

@@ -30,7 +30,7 @@ internal fun RemoteRuntime.runtimeRestoreSessionIfAvailable(): Job {
 
 private suspend fun RemoteRuntime.restoreForegroundSession() {
     if (agentConnection.value.busy) return
-    // 后台待命可能只启动了 Host。已有本地选择时，账号恢复也要纳入宽限重试。
+    // 后台待命只恢复了账号连接。已有本地选择时，账号恢复也要纳入宽限重试。
     val peeked = accountRuntime.peekRestorableAccount()
     if (peeked != null && recoverSavedSelection(peeked, publishAccount = true)) return
     updateLayerStates(agentTransform = { it.copy(busy = true) })

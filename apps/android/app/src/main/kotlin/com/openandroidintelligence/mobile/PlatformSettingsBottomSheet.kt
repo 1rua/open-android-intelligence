@@ -53,7 +53,6 @@ internal fun PlatformSettingsDrawer(
     onDismiss: () -> Unit,
     environment: PlatformSettingsEnvironment,
     runtime: LocalSettingsRuntime? = null,
-    onRequestScreenCaptureAuthorization: () -> Unit,
     content: @Composable () -> Unit,
 ) {
     PlatformSettingsDrawer(
@@ -65,7 +64,6 @@ internal fun PlatformSettingsDrawer(
                 runtime = runtime,
                 onBack = onBack,
                 presentation = presentation,
-                onRequestScreenCaptureAuthorization = onRequestScreenCaptureAuthorization,
                 hostOpen = open,
             )
         },

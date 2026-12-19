@@ -31,12 +31,12 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
-import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
-import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.AUTOMATIC
-import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL
-import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.READ_ONLY
-import com.openandroidintelligence.kernel.CapabilityPolicy
-import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
+import com.openandroidintelligence.mobile.phone.CapabilityAuthorizationMode
+import com.openandroidintelligence.mobile.phone.CapabilityAuthorizationMode.AUTOMATIC
+import com.openandroidintelligence.mobile.phone.CapabilityAuthorizationMode.MANUAL
+import com.openandroidintelligence.mobile.phone.CapabilityAuthorizationMode.READ_ONLY
+import com.openandroidintelligence.mobile.phone.CapabilityPolicy
+import com.openandroidintelligence.mobile.phone.BuiltInDeviceCapability
 import com.openandroidintelligence.ui.resources.R as UiR
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

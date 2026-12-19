@@ -1,118 +1,61 @@
-# DSH Remote 手机操控协议与工具参考
+# 本机配置和操作参考
 
-本文档汇总 `ds-harness-remote` 手机操作名、MCP 工具映射、插件参数与错误码。2026-12-04 的短信发送和推送规则见 [OAI 手机控制 RPC v1](../../../../docs/contracts/oai-control-rpc-v1.md)。运行时使用目标手机实际暴露的能力版本和回执。
+## 本机端口配置
 
----
+在目标电脑已授权的本地 DSH Remote 设置界面或本地控制入口操作。不要读取 Remote 凭据、导出连接密钥、修改上游代码，或从远端修改该设置。
 
-## 1. 控制信封与 CLI 简写格式
+如果本机控制入口不可用、用户已同意首次配置，且目标为默认 DSH Web 配置，可在电脑运行 `phone configure` 预览。只有输出 `ready` 才执行 `phone configure --apply`。它复用 DSH 现有的 YAML 库，检查系统用户目录下 `.dsh/cordis.patch.yml` 是否覆盖该条目，只向 `.dsh/profiles/web/cordis.patch.yml` 中唯一的 `ds-harness-remote` 条目下已有的 `config.loopback.ports` 增加一个数字。其余设置和注释原样保留。输出 `configured` 或 `already_configured` 后执行 `phone phone.status`，未热加载时让用户在方便时重启本地 Host。不要展示配置文件内容。权限不明确、条目不唯一、配置冲突或解析失败时停止写入，使用以下本机入口。
 
-发往 Virtual Host（`backend: "harness"`, `workspaceId: "phone-capabilities"`）的 `session/prompt` 正文只接受两种等效格式，不允许 `sh`、`eval`、环境变量展开或管道：
+1. 在本机读取 `settings.get`，确认 `value.config.role` 为 `host`、`value.writable` 为真，取当前 `value.config.loopback.ports`。使用界面时打开 Host 的 Remote 访问设置，查看当前允许的预览端口。无法确认旧列表时停止修改。已包含 `41783` 可直接验证手机状态。
+2. 只把现有端口数组交给 `phone ports -`。下方的数组仅作示例。它返回合并后的 `{"ports":[3000,5173,41783]}`。已有 16 个不同端口且没有目标端口时请用户决定如何腾出位置。
+3. 通过本机 `settings.development.set` 仅提交该返回对象，或在本机界面追加 `41783` 并保存访问设置。再次读取原列表，确认原有端口和新端口均在。无权访问本机入口时请用户在电脑完成同一步骤，勿切换服务地址或修改其他选项。
+4. 运行 `phone phone.status`。每次请求期间脚本仅在电脑的 `127.0.0.1:41783` 临时监听，手机通过已授权 Host 的 `loopback.call` 领取、执行并分片回传。完成、超时或异常时脚本退出。端口许可会保留，停用时可在同一设置中仅移除本 Skill 新增的端口。
 
-### 1.1 JSON 信封（严格三字段）
-
-```json
-{
-  "request_id": "f4b76bb2-d134-419f-a948-65059486660b",
-  "op": "ui.tap",
-  "args": {
-    "snapshotId": "snapshot-a",
-    "nodeId": "12"
-  }
-}
+```sh
+phone ports - <<'JSON'
+[3000,5173]
+JSON
 ```
 
-### 1.2 CLI 简写
+## 数据与屏幕参数
 
-```text
-ui.tap --request-id f4b76bb2-d134-419f-a948-65059486660b {"snapshotId":"snapshot-a","nodeId":"12"}
-```
+无参操作省略 `-`。其余参数用标准输入传一个对象，不附加协议外壳。以手机实际允许的范围为准。
 
-- `request_id` 正则：`^[A-Za-z0-9_-]{16,128}$`（推荐直接复用 `remote_send_message` 的 `operationId`）。
-- 手机会基于 `op` 与规范化 `args` 计算 `SHA-256` 摘要；同 `request_id` 携带不同任务或参数会返回 `REQUEST_ID_CONFLICT`。
+| 命令 | 参数 |
+| --- | --- |
+| `phone.status` | 无参，检查绑定、设备与能力状态 |
+| `notifications.query` | 可选 `limit`、`query`、`receivedAfter`、`packageIds` 包名数组 |
+| `sms.query` | 可选 `limit`、`query`、`receivedAfter`、`senders` 发件人数组 |
+| `call_log.query` | 可选 `limit`、`query`、`receivedAfter`、`directions` 数组，取值 `incoming`、`outgoing`、`missed` |
+| `sms.send` | `recipient`、`text`，可选整数 `subscriptionId` 指定 SIM 订阅。仅在用户未指定时使用系统默认卡 |
+| `ui.dump_tree` | 可选 `operation` 为 `snapshot`、`search` 或 `state`，可用 `text`、`resourceId`、`description`、`previousHash`、`maxNodes`、`maxDepth`、`maxBytes` |
+| `ui.capture_som` | 可选布尔参数 `annotate`。默认标注编号，传 `false` 时只保留隐私遮蔽。打开 `imagePath` 对应的临时 PNG。按敏感数据处理，勿擅自外发 |
+| `ui.tap`、`ui.long_press` | `snapshotId`，另选 `nodeId` 或成对的 `x`、`y`。长按可加 `durationMs` |
+| `ui.swipe`、`ui.drag` | `snapshotId`、`x`、`y`、`endX`、`endY`，可选 `durationMs` |
+| `ui.scroll` | `snapshotId`、`nodeId`、`direction`，方向为 `forward`、`backward`、`up`、`down`、`left` 或 `right` |
+| `ui.input_text` | `snapshotId`、可编辑的 `nodeId`、`text`，先核对目标字段 |
+| `ui.global_action` | `snapshotId`、`globalAction`，取值 `back`、`home`、`recents`、`notifications` 或 `quickSettings` |
+| `ui.launch_app` | `snapshotId`、`packageName` |
+| `request.status`、`request.cancel` | `targetRequestId` 填原请求标识，检查返回的目标标识 |
 
----
+查询条数 `limit` 取 1 至 100，`receivedAfter` 用含时区的 ISO 日期时间。遇到 `truncated` 需说明结果不完整，可收窄范围再查询。
 
-## 2. 操作码（`op`）与 `android_*` MCP 工具全表
+## 处理结果
 
-### 2.1 发现、回执、取消与文件
+退出码 0 表示命令完成，1 表示本机参数或绑定检查失败，2 表示未取得完成回执。即使退出码非零也要读结果中的 `state`、`error` 和 `requestId`。
 
-下表的固定目标为 `hostId`、`backend: "harness"`、`workspaceId: "phone-capabilities"`。原生工具用 `sessionId` 选择会话，MCP 用 `taskSessionId` 指定原任务。查询与取消各自使用新的 `request_id`。
+- `not_dispatched` 表示本次操作未发给手机。出现 `PORT_BUSY` 时等当前命令退出，勿结束未知进程。出现 `PHONE_TIMEOUT` 时核对电脑、端口和手机连接。
+- `denied`、`failed`、`cancelled` 要按实际情况报告，停止依赖本次结果的动作。手机锁屏、用户拒绝或急停时尊重本机决定。
+- `awaiting_confirmation` 请用户在手机确认后查询原请求。查询或取消都有独立的 `requestId`，再次查询仍使用原操作的 `targetRequestId`。
+- `outcome_unknown` 或 `ALREADY_DISPATCHED` 表示不能断言未执行。即使再次查询拿不到正文，也不要自动补发短信或重复手势。
+- 查询结果若带有 `resultAvailable: false`，只代表手机保存了该请求的最终状态，原始结果已不可用。
 
-| 用途 | 原生 DSH 操作 / 信封 `op` | 外部 Stdio MCP 工具 | 关键参数与说明 |
-| --- | --- | --- | --- |
-| 检查本机桥 | （不适用，原生直连） | `android_bridge_status` | `{}`；返回 `{ available, protocol, phoneOnly }` |
-| 列出手机 | `remote_list_hosts` + `remote_list_workspaces` | `android_list_devices` | 筛选同时在线且公开 `harness / phone-capabilities` 的手机 |
-| 查询能力目录 | `phone.capabilities` 发往 `control-bus`，`args` 为空对象 | `android_list_capabilities` 传固定目标 | 检查回执 `result` 中的 `inventoryComplete`、`inventory` 和 `nativeScreen.available` |
-| 创建独立任务 | `remote_create_session` 传固定目标和 `operationId` | 首次读树或截图可自动创建 | 原生工具完全省略 `preset`，无需列预设 |
-| 查持久回执 | `request.status` 发往 `control-bus`，`args` 传 `targetRequestId`、`targetTaskSessionId` | `android_request_status` 传固定目标、`taskSessionId`、`targetRequestId` 和新的 `request_id` | 原请求的最小回执位于查询回执的 `result` 内，不恢复旧任务 |
-| 读内存结果 | `remote_read_session` 传固定目标和原 `sessionId` | `android_request_result` 传固定目标、`taskSessionId` 和 `targetRequestId` | 原生工具首次和刷新省略 `cursor`，仅向前翻旧页时传返回的 `nextCursor` |
-| 精确取消 | `request.cancel` 发往原会话，`args` 传 `targetRequestId` | `android_cancel_request` 传固定目标、`taskSessionId`、`targetRequestId` 和新的 `request_id` | 绕过动作队列，不取消同任务其他请求 |
-| 下载任务产物 | `remote_download_file` 传固定目标、原 `sessionId` 和回执中的 `path`（`artifacts/<artifactId>`） | `android_read_artifact` 传固定目标、`taskSessionId` 和裸 `artifactId`，去掉 `artifacts/` 前缀 | 仅限原任务与当前持有者。原生工具遇到 `resultArtifact` 要下载并核对 JSON 的字节数、版本、请求与任务。MCP 桥已自动校验并解析 `resultArtifact` |
+## 恢复绑定
 
-### 2.2 屏幕感知与控制（`ui.*`）
+电脑只在当前系统用户的 `.oai-phone-control` 私有目录保存目标标识和此 Skill 的随机绑定密钥。不要显示、复制或提交绑定文件。已绑定手机每次核验双方身份，校验失败不会自动替换。
 
-> 屏幕控制动作（`ui.tap` 至 `ui.launch_app`）在 MCP 中必须传显式 `taskSessionId`，且所有 `ui.*` 控制动作均需最新 `snapshotId`。
+首次绑定若在手机保存前或回传时断线，可重新执行只读的 `phone phone.status --device <目标ID>`。电脑会先等待该手机的完整签名状态回执，再确认绑定，期间不能调用其他能力。
 
-| `op` | MCP 工具 | `args` 字段与校验规则 |
-| --- | --- | --- |
-| `ui.dump_tree` | `android_get_ui_tree` | 可选：`operation`（`snapshot` \| `search` \| `state`，默认 `snapshot`）、`maxNodes`（1..512，默认 128）、`maxDepth`（0..32，默认 24）、`maxBytes`（4096..48000，默认 48000）、`text`、`resourceId`、`description`、`previousHash`；首次可省 `taskSessionId` |
-| `ui.capture_som` | `android_capture_som_screenshot` | `{}`（严格空对象）；首次可省 `taskSessionId`；Android 34+ 窗口排除悬浮窗后绘制 Canvas SoM 并输出 WebP artifact；低于 API 34 返回 `SCREEN_OVERLAY_EXCLUSION_UNSUPPORTED` |
-| `ui.tap` | `android_tap` | 必选 `snapshotId`；`nodeId` 与 `(x, y)` 二选一互斥（坐标非负整数） |
-| `ui.long_press` | `android_long_press` | 必选 `snapshotId`；`nodeId` 与 `(x, y)` 二选一互斥；可选 `durationMs`（50..3000，默认 600） |
-| `ui.swipe` | `android_swipe` | 必选 `snapshotId`、`x`、`y`、`endX`、`endY`；可选 `durationMs`（50..3000，默认 400） |
-| `ui.drag` | `android_drag` | 必选 `snapshotId`、`x`、`y`、`endX`、`endY`；可选 `durationMs`（50..3000，默认 800） |
-| `ui.input_text` | `android_input_text` | 必选 `snapshotId`、`nodeId`、`text`（最长 4096 字符，允许空串） |
-| `ui.scroll` | `android_scroll` | 必选 `snapshotId`、`nodeId`、`direction`（`forward` \| `backward` \| `up` \| `down` \| `left` \| `right`） |
-| `ui.global_action` | `android_system_nav` | 必选 `snapshotId`、`globalAction`（`back` \| `home` \| `recents` \| `notifications` \| `quickSettings`） |
-| `ui.launch_app` | `android_launch_app` | 必选 `snapshotId`、`packageName`（标准包名格式，长度 <= 256） |
-
----
-
-## 3. 离散数据能力（`plugin.invoke`）与 Schema
-
-通过 `plugin.invoke` 调用已验证 `.alp` 插件（要求 `pluginId`、`capabilityId`、`method`、`params` 四字段精确匹配，且 `method` 必须等于 `capabilityId` 去掉 `@version` 后的最后一段）。
-
-### 3.1 常用插件能力与 MCP 封装
-
-| MCP 工具 / 场景 | `pluginId` | `capabilityId` | `method` | `params` Schema（`additionalProperties: false`） |
-| --- | --- | --- | --- | --- |
-| `android_query_sms` | `org.openandroidintelligence.sms` | `org.openandroidintelligence.sms.query@1.0.0` | `query` | `limit` (1..100)、`query` (<=2048)、`receivedAfter` (ISO date-time)、`senders` (string[], <=100 项)。读取取决于 `READ_SMS` 和本机查询许可，返回正文 |
-| `android_read_notifications` | `org.openandroidintelligence.notifications` | `org.openandroidintelligence.notifications.query@1.0.0` | `query` | `limit` (1..100)、`query` (<=2048)、`receivedAfter` (ISO date-time)、`packageIds` (包名数组, <=100 项)。系统通知使用权及本机读取白名单生效，返回标题和正文 |
-| `android_query_call_log` | `org.openandroidintelligence.call-log` | `org.openandroidintelligence.call-log.query@1.0.0` | `query` | `limit` (1..100)、`query` (<=2048)、`receivedAfter` (ISO date-time)、`directions` (`incoming` \| `outgoing` \| `missed`, <=3 项去重) |
-| `android_send_sms` | `org.openandroidintelligence.sms` | `org.openandroidintelligence.sms.send` 加目录返回的 `@version` | `send` | 必选 `recipient` (1..256)、`text` (1..65535)，可选 `subscriptionId` (0..2147483646 的整数) |
-
-> 注意：`org.openandroidintelligence.screen-reader`、`screen-capture`、`screen-control` 不能通过 `plugin.invoke` 调用，必须走第 2.2 节的 `ui.*` 原生控制操作。
-
-### 3.2 短信发送
-
-提供 `subscriptionId` 时，指定订阅须有效且活动。只有字段缺省才使用系统默认短信卡。Android 在调用系统端口前复核实际订阅，缺省请求还须复核默认卡仍指向同一订阅。指定卡失效或默认卡不可用时，查阅手机返回的原请求回执。
-
-手动发送等待手机用户批准，自动发送由本机策略裁决，两者均须有 `SEND_SMS`、`READ_PHONE_STATE` 和可用发送端口。只读模式仅允许短信查询。短信专用定时、状态和取消工具退役。精确取消当前发送请求使用 `request.cancel`。系统发送结果及未知状态见[发送契约](../../../../docs/contracts/oai-control-rpc-v1.md#短信发送)。
-
----
-
-## 4. 状态枚举与常见错误排查
-
-### 4.1 请求终态与执行状态
-
-- `state`：`accepted`、`awaiting_confirmation`、`running`、`completed`、`failed`、`denied`、`cancelled`、`outcome_unknown`
-- `execution.status`：`not_started`、`succeeded`、`failed`、`unknown`
-- 若 `execution.status === "succeeded"` 但 `ui.settled === false`（`reason: "timeout"`），表示动作已注入但界面在 3000ms 内仍在变化，**不要重复执行同一动作**，应重读树核对当前界面。
-
-### 4.2 常见错误码与处置
-
-| 错误码 | 原因说明 | 正确处理方式 |
-| --- | --- | --- |
-| `PHONE_WORKSPACE_UNAVAILABLE` | 目标设备未在线或未暴露 `harness / phone-capabilities` | 让用户确认手机端已登录同一 Remote 账号且 Virtual Host 在线 |
-| `BRIDGE_AUTHORITY_CHANGED` / `REMOTE_AUTHORIZATION_CHANGED` | DSH 注销、切换账号/Server 或连接代际已更新 | 停止旧桥任务；重新登录 DSH 并重新生成 `oai-android-mcp` 私有配置 |
-| `TASK_SESSION_REQUIRED` | 除首次读树/截图外未传 `taskSessionId` | 先调用 `android_get_ui_tree` 或 `remote_create_session` 获取任务 ID（或对单步数据查询显式传 `"control-bus"`） |
-| `REQUEST_ID_CONFLICT` | 同一 `request_id` 复用了不同的任务或参数 | 若查原请求请保持原任务与原参数；新操作请生成新 `request_id` |
-| `SNAPSHOT_STALE` | 窗口、前台应用、旋转或布局已变化，旧快照失效 | 重新调用 `ui.dump_tree` / `android_get_ui_tree` 获取新 `snapshotId` |
-| `CONTROL_TARGET_CONFLICT` | `ui.tap`/`ui.long_press` 同时传入或均未传 `nodeId` 与 `x/y` | 只传 `nodeId`，或只传成对的 `(x, y)` |
-| `SCREEN_OVERLAY_EXCLUSION_UNSUPPORTED` | Android 系统低于 API 34，窗口截图无法可靠排除确认浮窗 | 明确向用户说明设备版本不支持安全 SoM 排除，改用语义树 `ui.dump_tree` |
-| `SCREEN_NATIVE_OPERATION_REQUIRED` | 试图经 `plugin.invoke` 调用屏幕插件 | 改用 `ui.*` 操作或对应的 `android_*` 屏幕工具 |
-| `LOCAL_USER_REJECTED` / `CAPABILITY_DENIED` | 手机用户在悬浮确认拒绝，或本机能力未启用/权限缺失 | 尊重用户拒绝；如需使用，引导用户在手机 App 开关或系统权限（无障碍/通知/短信）中手动开启 |
-| `BACKGROUND_PERMISSION_REQUIRED` | 手机锁屏或处于后台，且该能力未开启后台许可 | 锁屏拒绝所有 `ui.*`；数据能力需手机解锁或由用户手动授予后台许可 |
-| `LOCAL_EMERGENCY_STOP` | 手机触发了悬浮急停（Kill Switch） | 停止全部任务与后续读取，提示用户已急停 |
-| `SMS_SUBSCRIPTION_UNAVAILABLE` / `SMS_SUBSCRIPTION_CHANGED` | 指定订阅或默认订阅不可用，或发送前订阅绑定已变化 | 查询原请求回执，请用户确认实际短信卡和后续操作 |
-| `SMS_SEND_OUTCOME_UNKNOWN` | 短信发送进入系统端口后中断或缺少全部分段回调 | **禁止自动重发**，告知用户短信发送结果未知并由用户核对发件箱 |
+- `PHONE_REBIND_REQUIRED` 表示手机已丢失原绑定，或上次更换绑定尚未完成。先核实设备和电脑授权，再显式执行 `phone phone.status --device <目标ID> --rebind`。在新状态回执验证通过前，原绑定保持有效。若换绑中断，重复同一条状态命令即可。
+- `PHONE_REAUTHORIZATION_REQUIRED` 表示手机保留了电脑无法验证的绑定。请用户在手机重新登录并授权目标电脑，然后重新查询状态。
+- 只有用户确认更换手机或明确需要恢复绑定时才使用 `--rebind`。恢复后核对设备和开关，先前结果不明的写操作仍应使用原标识查询。

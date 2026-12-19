@@ -73,7 +73,7 @@ record_remote_snapshot
 ## 归因和通过门槛
 
 - 同一采集中先按手机匿名 `boot` 和 `sequence` 排序，用 `elapsedMs` 算断线到恢复的经过时间。跨端按 `connection`、角色和路由核对，再将手机 `atMs` 减去 `deviceMinusHostMs` 与电脑时钟对齐。`clockUncertaintyMs` 只估算启动时的往返不确定性。时差小于误差或后续发生时钟漂移时标注顺序未定。
-- 工作台以 `WORKBENCH_ROUTE_CHANGED` 和 `TUNNEL_READY` 的代次为准。用 `controlEpoch` 关联控制角色，`generation` 关联原隧道，`attempt` 关联同次重连的开始和结束。不同进程和不同次采集的匿名值不可直接拼接。将 `CLIENT`、`PUSH`、`PREFETCH`、`VIRTUAL_HOST` 分开统计。
+- 工作台以 `WORKBENCH_ROUTE_CHANGED` 和 `TUNNEL_READY` 的代次为准。用 `controlEpoch` 关联控制角色，`generation` 关联原隧道，`attempt` 关联同次重连的开始和结束。不同进程和不同次采集的匿名值不可直接拼接。区分聊天、手机待命与预缓存。聊天和控机共用的连接只计一次。
 - 先查 `WORKBENCH_CLOSE_REQUESTED`、网络确认、`CONTROL_HEARTBEAT`、`WS_FAILURE`、`WS_ROLE_CLOSED`、`STREAM_CLEANUP`、`RTC_ICE_STATE`、`RPC_QUEUE` 和消费等待，再比对 `TUNNEL_END.endSource`、`RPC_END`、`HOST_PEER_DISCONNECTED` 与 `HOST_SERVER_CLOSED`。同次故障跨层只计一次。后发的 `CONNECTION_REPLACED`、单侧 `RTC_CLOSED` 或队列高水位不足以确定首次原因。
 - 每个故障场景列出注入次数、归因次数、恢复次数、并发建连峰值、恢复中位数和最大值。每次真实中断都要有可复核的首因和恢复结果，归因率和预期恢复率均为 100%。受控一次切网在目标网络稳定恢复后只允许一次成功重建，并发建连峰值至多 1，稳定后再观察 60 秒无重复重建，非主动互踢为 0。失联期间的串行退避尝试另计。
 - 没有故障样本时归因率填「无样本」。采集缺失或未能分辨初因时不得判通过。稳定窗口、主动切网、预期休眠和撤销授权分开验收。

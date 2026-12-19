@@ -7,7 +7,6 @@ import com.openandroidintelligence.conversation.data.remote.*
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
-import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.encrypted.store.*
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.rpc.*
@@ -132,7 +131,11 @@ internal fun RemoteRuntime.handleDataConnectionClosure(closure: RemoteDataConnec
 private suspend fun RemoteRuntime.recoverClosedDataConnection(closure: RemoteDataConnectionClosure) {
     // 用户选择期间等待新工作区就绪，再核对关闭的是否仍是当前通道。
     if (channel?.scope != closure.scope) return
-    val target = currentWorkspace(agentConnection.value.account) ?: return
+    val target = currentWorkspace(agentConnection.value.account)
+    if (target == null) {
+        logWorkspaceCleanupFailure("IDLE_CHANNEL_CLEANUP_FAILED") { closeChannelOnly(closure.code) }
+        return
+    }
     val ticket = switchGeneration.get()
     updateLayerStates(agentTransform = {
         it.copy(phase = AgentConnectionPhase.RECONNECTING, reconnectingInPlace = false, offlineConfirmed = false)

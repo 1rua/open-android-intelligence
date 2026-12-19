@@ -21,10 +21,9 @@
 | 03 | [系统默认数字助理与跨应用圈屏提问](PRD-03-default-digital-assistant-and-screen-circle.md) | 跨应用快捷助理 | 系统默认数字助理唤起、悬浮输入栏与可拖拽停靠球、任意页面屏幕圈选截图提问、语音快捷输入、无缝交接至主应用 |
 | 07 | [设置中心、外观个性化与应用维护](PRD-07-settings-personalization-and-maintenance.md) | 设置中心与日常维护 | 分类设置架构、手机与平板自适应布局、深浅主题与动态取色及变色图标、任务通知与气泡提醒、配置安全备份与恢复、双渠道应用更新检测、脱敏运行日志导出 |
 
-> [!NOTE]
-> **关于手机设备能力与扩展插件 PRD 的说明**
-> - 旧版第三方插件生态 PRD（原 `PRD-06`）已随“放弃第三方 WASM/原生插件体系”的架构决策退役，其中通用的「脱敏运行日志查看与导出」需求已合并至 [PRD-07](PRD-07-settings-personalization-and-maintenance.md)。
-> - 手机设备能力（屏幕、短信、通知、通话）及电脑端远程控机（原 `PRD-04*`、`PRD-05`）已进入极简重构周期，暂不纳入现行活文档；后续按“做一个、跑通一个”的节奏落地新能力时，再原地新建精简版 PRD（历史版本可随时通过 Git 历史查阅）。
+## 手机能力
+
+手机的连接和后台待命见 [PRD-01](PRD-01-onboarding-and-remote-connection.md)，本机授权入口见 [PRD-07](PRD-07-settings-personalization-and-maintenance.md)。在电脑上安装[手机控制 Skill](../../integrations/skills/oai-phone-control/SKILL.md) 后，Agent 可以按需查询通知、短信和通话记录，发送短信，读取并操作手机屏幕。各项请求与结果见[手机控制契约](../contracts/oai-control-rpc-v1.md)。
 
 ## 文档约定
 

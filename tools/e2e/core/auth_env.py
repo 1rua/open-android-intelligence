@@ -61,7 +61,7 @@ def _discover_fallback_node_modules(repo_root: Path) -> list[Path]:
     """按仓库结构、全局 npm 和已安装 CLI 查找备选模块。"""
     paths = (
         "tools/remote-server/node_modules", "tools/remote-interop/node_modules",
-        "integrations/oai-android-mcp/node_modules", "node_modules",
+        "node_modules",
     )
     roots = [repo_root, resolve_main_repo_root(repo_root)]
     candidates = [root / path for root in roots if root is not None for path in paths]

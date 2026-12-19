@@ -11,7 +11,7 @@ import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.gateway.schema.*
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
 import com.openandroidintelligence.mobile.conversations.MirroredConversationRepository
-import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
+import com.openandroidintelligence.mobile.storage.EncryptedDocuments
 import java.io.File
 import java.security.MessageDigest
 import javax.crypto.spec.SecretKeySpec

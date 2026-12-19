@@ -7,46 +7,30 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
-import com.openandroidintelligence.capability.DevicePushSourcesRegistry
 import com.openandroidintelligence.control.remote.PhoneControlOverlayColors
 import com.openandroidintelligence.control.remote.PhoneControlOverlayTheme
 import com.openandroidintelligence.conversation.theme.resolveAppColorScheme
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
-import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentialVault
 import com.openandroidintelligence.mobile.diagnostics.AppCrashLogHandler
 import com.openandroidintelligence.mobile.diagnostics.RuntimeDiagnostics
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogProcess
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogStore
 import com.openandroidintelligence.mobile.diagnostics.syncLogDirectoryAndroid
-import com.openandroidintelligence.kernel.PairingGrantStateHolder
-import com.openandroidintelligence.kernel.AndroidAuditStore
-import com.openandroidintelligence.kernel.DeveloperTrustMode
-import com.openandroidintelligence.kernel.HostEnvelope
-import com.openandroidintelligence.kernel.NativePluginLoader
-import com.openandroidintelligence.kernel.PhoneLimits
-import com.openandroidintelligence.kernel.PersistentAuditSink
-import com.openandroidintelligence.kernel.PluginKernel
-import com.openandroidintelligence.notification.control.NotificationControlRegistry
+import com.openandroidintelligence.mobile.diagnostics.AndroidAuditStore
+import com.openandroidintelligence.mobile.diagnostics.PersistentAuditSink
 import java.io.File
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
-/**
- * 极简 Android 宿主组合根。
- *
- * 核心架构：
- * 1. 彻底解耦内建 Collector 与旧 Bridge 依赖；
- * 2. 零插件状态下仍具备完整的 Gateway v2 连接、多账号与对话附件支持；
- * 3. 平台内核（PluginKernel）独立初始化并管理受保护插件与审计。
- */
+import com.openandroidintelligence.mobile.phone.PhoneActions
+import com.openandroidintelligence.mobile.phone.PhoneSettings
+import com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
+
 class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, PhoneControlOverlayTheme {
 
     override fun attachBaseContext(base: Context) {
@@ -91,23 +75,10 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
         com.openandroidintelligence.mobile.onboarding.OnboardingPreferences(this)
     }
 
-    lateinit var kernel: PluginKernel
-        private set
-
-    lateinit var trustMode: DeveloperTrustMode
-        private set
-
     lateinit var auditStore: AndroidAuditStore
         private set
 
-    lateinit var pairingGrants: PairingGrantStateHolder
-        private set
-
-    lateinit var pluginHost: com.openandroidintelligence.mobile.plugins.ProductionPluginHost
-        private set
-
-    var devicePush: DevicePushComposition? = null
-        private set
+    val phoneSettings by lazy { PhoneSettings(this) }
 
     internal var runtimeLogStore: RuntimeLogStore? = null
         private set
@@ -116,28 +87,17 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
 
     private lateinit var auditSink: PersistentAuditSink
 
-    /**
-     * 紧急熔断后隔离插件数的进程级持有者。
-     *
-     * 设置面板是 AnimatedVisibility 子树，每次打开都是新的 ViewModel；
-     * 计数若只存在 ViewModel 里，面板一关一开就会把真实发生过的熔断归零。
-     * 这里保存在 Application 上，与内核的熔断状态同生命周期（进程重启即清，
-     * 与「唯一恢复路径是重启」的内核语义一致）。
-     */
-    val emergencyStoppedCount = kotlinx.coroutines.flow.MutableStateFlow(0)
-
     /** 进程级 Remote 连接运行时。 */
     private val remoteScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     internal val backgroundRemoteRuntime: RemoteRuntime by lazy {
         // 后台待命可先创建此实例；普通冷启动由下面面向 UI 的 getter 显式触发。
-        RemoteRuntime(this, remoteScope, pluginHost, pairingGrants, coldStartOnInit = false)
+        RemoteRuntime(this, remoteScope, if (BuildConfig.ALLOW_PHONE_CONTROL) PhoneActions(this) else null, coldStartOnInit = false)
     }
 
     /** 既有 UI 调用保持原样；首次读取时同步准备缓存首帧，之后保持幂等。 */
     val remoteRuntime: RemoteRuntime
         get() = backgroundRemoteRuntime.also { it.prepareForUi() }
 
-    val pluginRuntimesWired: Boolean get() = ::pluginHost.isInitialized && pluginHost.runtimes.isNotEmpty()
 
     private val gatewayNetworkMonitor by lazy { backgroundRemoteRuntime.monitorDefaultNetwork() }
     private val standbyAccount get() = backgroundRemoteRuntime.accountRuntime as ProductionRemoteAccountConnection
@@ -145,7 +105,7 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
 
     override fun canRestoreHostStandby() = standbyAccount.canRestoreHostStandby()
     override suspend fun restoreHostStandby(): StateFlow<Boolean> {
-        if (standbyAccount.restoreForStandby() == null) return MutableStateFlow(false)
+        if (backgroundRemoteRuntime.restoreForStandby() == null) return MutableStateFlow(false)
         gatewayNetworkMonitor.start()
         return remoteHostStandbyEnabled
     }
@@ -162,17 +122,10 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
     }
 
     fun platformSettingsEnvironment(): PlatformSettingsEnvironment = PlatformSettingsEnvironment(
-        trustMode = trustMode,
         audit = auditStore,
         auditSink = auditSink,
-        allowDeveloperTrustMode = BuildConfig.ALLOW_DEVELOPER_TRUST_MODE,
-        kernel = kernel,
-        pairingGrants = pairingGrants,
+        phoneSettings = phoneSettings,
         appearance = appearancePreferences,
-        allowRuntimePlugins = BuildConfig.ALLOW_RUNTIME_PLUGINS,
-        pluginRuntimesWired = pluginRuntimesWired,
-        emergencyStoppedCount = emergencyStoppedCount,
-        devicePush = devicePush,
     )
 
     private fun installGatewayDiagnostics() {
@@ -188,48 +141,13 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
         val process = installRuntimeLogs()
         if (process != RuntimeLogProcess.MAIN) return
         installGatewayDiagnostics()
-        trustMode = DeveloperTrustMode(SharedPreferencesTrustModePersistence.from(this))
         auditSink = PersistentAuditSink(File(filesDir, "platform-kernel/audit-events.log"))
         auditStore = AndroidAuditStore(sink = auditSink)
-        pairingGrants = PairingGrantStateHolder(
-            store = object : com.openandroidintelligence.kernel.PairingGrantStore {
-                override fun load(binding: com.openandroidintelligence.kernel.PairingGrantBinding) =
-                    SharedPreferencesPairingGrantStore.from(this@OpenAndroidIntelligenceApplication).load(binding)
-                override fun save(binding: com.openandroidintelligence.kernel.PairingGrantBinding,
-                    state: com.openandroidintelligence.kernel.PairingGrantState) =
-                    SharedPreferencesPairingGrantStore.from(this@OpenAndroidIntelligenceApplication).save(binding, state)
-            },
-            audit = auditStore,
-        )
-
         val installPreferences = getSharedPreferences("open_android_intelligence_runtime", MODE_PRIVATE)
-        val installId = installPreferences.getString("installation_id", null) ?: java.util.UUID.randomUUID().toString().also {
+        installPreferences.getString("installation_id", null) ?: java.util.UUID.randomUUID().toString().also {
             check(installPreferences.edit().putString("installation_id", it).commit())
         }
-        pluginHost = com.openandroidintelligence.mobile.plugins.ProductionPluginHost(this,pairingGrants,trustMode,NativePluginLoader(trustMode),installId)
-        kernel = PluginKernel(
-            hostEnvelope = HostEnvelope(pluginHost.hostCapabilities),
-            phoneLimits = PhoneLimits(pluginHost.phoneCapabilities),
-            runtimes = pluginHost.runtimes,
-            audit = auditStore,
-            trustMode = trustMode,
-            nativeLoader = pluginHost.nativeLoader,
-            providerSelector = pluginHost.selector,
-            grants = { pairingId -> pairingGrants.currentKernelGrant(pairingId) },
-            mediate = pluginHost::mediate,
-            authorizeInvocation = pluginHost::authorizeKernelInvocation,
-        )
-
-        pluginHost.attach(kernel)
-        kernel.onEmergencyStop { stopped ->
-            if (stopped) {
-                pairingGrants.revokeTemporaryApprovals()
-                com.openandroidintelligence.control.ScreenHostRegistry.current?.disconnectAll()
-            }
-        }
-
-        installNotificationReadPolicy()
-        devicePush = DevicePushComposition(this,installId).also { it.start() }
+        PhoneLocalControlUiRegistry.observeEmergencyStop { phoneSettings.revoke() }
         observeRemoteLifecycle()
     }
 
@@ -244,60 +162,18 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
             }
         }
 
-        remoteScope.launch {
-            com.openandroidintelligence.control.ScreenHostRegistry.accessibilityConnected.drop(1).collect {
-                pluginHost.notifyCapabilityStateChanged()
-            }
-        }
-        remoteScope.launch {
-            com.openandroidintelligence.capability.RemoteScreenCaptureRegistry.availabilityRevision.drop(1).collect {
-                pluginHost.notifyCapabilityStateChanged()
-            }
-        }
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             object : DefaultLifecycleObserver {
                 override fun onStart(owner: LifecycleOwner) {
                     gatewayNetworkMonitor.start()
-                    devicePush?.onVisibilityChanged(true)
-                    remoteScope.launch(Dispatchers.IO) {
-                        reconcileNotificationReadPolicy()
-                    }
-                }
-                override fun onStop(owner: LifecycleOwner) {
-                    devicePush?.onVisibilityChanged(false)
                 }
             },
         )
     }
 
     private fun onRemoteVisibilityChanged(visible: Boolean) {
-        standbyAccount.setHostForegroundVisible(visible)
         if (visible) backgroundRemoteRuntime.onAppForegrounded() else backgroundRemoteRuntime.onAppBackgrounded()
     }
-    private fun installNotificationReadPolicy() {
-        val credentials = RemoteCredentialVault(this)
-        DevicePushSourcesRegistry.current?.setNotificationCollectionAccess {
-            !kernel.isEmergencyStopped() && pluginHost.hasEnabledNotificationCapability() &&
-                NotificationControlRegistry.policyPort().snapshot().granted &&
-                NotificationControlRegistry.bindingPort().isListenerBound() && credentials.activeAccount() != null
-        }
-        remoteScope.launch(Dispatchers.IO) { reconcileNotificationReadPolicy() }
-        remoteScope.launch(Dispatchers.IO) {
-            NotificationControlRegistry.bindingPort().observeListenerConnected().drop(1).collect {
-                if (!reconcileNotificationReadPolicy()) pluginHost.notifyCapabilityStateChanged()
-            }
-        }
-    }
-
-    private fun reconcileNotificationReadPolicy(): Boolean = try {
-        pluginHost.reconcileNotificationPolicyGrant()
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (failure: IllegalStateException) {
-        android.util.Log.w("OaiNotifications", "NOTIFICATION_POLICY_RECONCILE_FAILED:${failure.javaClass.simpleName}")
-        false
-    }
-
     private fun installRuntimeLogs(): RuntimeLogProcess? {
         val process = when (Application.getProcessName()) {
             packageName -> RuntimeLogProcess.MAIN
@@ -310,10 +186,4 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
         AppCrashLogHandler.install(store)
         return process
     }
-
-    override fun onTerminate() {
-        devicePush?.close()
-        super.onTerminate()
-    }
-
 }

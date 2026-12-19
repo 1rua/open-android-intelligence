@@ -26,28 +26,13 @@ val debugKeystorePassword = "android"
 // Full/Play 主 APK 的完整运行依赖闭包支持 Android 12；未进入该 APK 的独立或历史模块保留 API 34 基线。
 val appAndroid12RuntimeLibraries = setOf(
     ":assistant-holder",
-    ":capability-ports",
-    ":capability-sync-runtime",
-    ":call-log-collector",
     ":conversation-data",
     ":conversation-domain",
     ":conversation-ui",
     ":design-system",
     ":core-model",
-    ":control-ports",
-    ":device-primitives",
     ":encrypted-store",
     ":gateway-client",
-    ":notification-collector",
-    ":notification-control",
-    ":notification-host",
-    ":platform-kernel",
-    ":plugin-package",
-    ":plugin-runtime-wasm",
-    ":plugin-ui",
-    ":policy-engine",
-    ":sms-collector",
-    ":screen-control",
     ":ui-resources",
 )
 

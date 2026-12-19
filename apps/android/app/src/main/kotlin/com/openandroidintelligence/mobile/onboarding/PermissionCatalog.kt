@@ -6,8 +6,8 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.annotation.StringRes
 import androidx.core.content.ContextCompat
-import com.openandroidintelligence.mobile.plugins.DeviceCapabilityPermissionRequests
-import com.openandroidintelligence.mobile.plugins.androidPermissionRequirements
+import com.openandroidintelligence.mobile.phone.DeviceCapabilityPermissionRequests
+import com.openandroidintelligence.mobile.phone.androidPermissionRequirements
 import com.openandroidintelligence.mobile.screen.accessibilityServiceEnabledInSettings
 import com.openandroidintelligence.ui.resources.R as UiR
 
@@ -18,12 +18,9 @@ enum class PermissionGroup(@param:StringRes val titleRes: Int) {
     DEVICE_CAPABILITY(UiR.string.perm_group_device_capability),
 }
 
-/** 该权限在当前设备/当前插件状态下是否真的存在。 */
 enum class PermissionAvailability {
-    /** 设备支持，且相关插件（如有）已启用。 */
     AVAILABLE,
 
-    /** 依赖的插件未安装或未启用：此时**不展示**这张卡片。 */
     NOT_INSTALLED,
 }
 
@@ -56,10 +53,9 @@ data class PermissionEntry(
     val requiredForLogin: Boolean = false,
 )
 
-/** 基础功能可独立跳过，短信发送和 SIM 卡核验只在已启用插件提供发送能力时出现。 */
 fun buildVisiblePermissions(
     androidSdk: Int,
-    enabledPluginPrimitives: Set<String>,
+    devicePermissions: Set<String>,
 ): List<PermissionEntry> = buildList {
     val notifications = if (androidSdk >= Build.VERSION_CODES.TIRAMISU) {
         listOf(Manifest.permission.POST_NOTIFICATIONS)
@@ -86,12 +82,12 @@ fun buildVisiblePermissions(
         "assistant_role", UiR.string.perm_catalog_assistant_role_title, UiR.string.perm_catalog_assistant_role_desc,
         PermissionGroup.OPTIONAL, true, PermissionAvailability.AVAILABLE, systemRole = SystemRole.ASSISTANT,
     ))
-    addAll(devicePermissions(enabledPluginPrimitives))
+    addAll(devicePermissionEntries(devicePermissions))
 }
 
 /** 保留三项既有内置入口，发送和 SIM 核验分别按设置页的真实权限清单申请。 */
-private fun devicePermissions(enabledPluginPrimitives: Set<String>): List<PermissionEntry> {
-    val primitives = enabledPluginPrimitives + setOf(KERNEL_SMS_READ, KERNEL_CALL_LOG_READ, KERNEL_NOTIFICATIONS_READ)
+private fun devicePermissionEntries(devicePermissions: Set<String>): List<PermissionEntry> {
+    val primitives = devicePermissions + setOf(PHONE_SMS_READ, PHONE_CALL_LOG_READ, PHONE_NOTIFICATIONS_READ)
     return androidPermissionRequirements(primitives).mapNotNull { request ->
         val id = when (request.key) {
             "sms", "sms-send", "sms-subscription" -> request.key
@@ -120,8 +116,8 @@ private fun devicePermissions(enabledPluginPrimitives: Set<String>): List<Permis
  * 仅在做界面时省一次参数传递；真正的可见性判定仍走带 [androidSdk] 的版本，
  * 这样纯 JVM 测试不需要 mock Android 版本。
  */
-fun buildVisiblePermissions(enabledPluginPrimitives: Set<String>): List<PermissionEntry> =
-    buildVisiblePermissions(Build.VERSION.SDK_INT, enabledPluginPrimitives)
+fun buildVisiblePermissions(devicePermissions: Set<String>): List<PermissionEntry> =
+    buildVisiblePermissions(Build.VERSION.SDK_INT, devicePermissions)
 
 /**
  * 查询某项权限在**当前设备上的真实状态**。
@@ -245,10 +241,9 @@ private fun resolveSystemRoleStatus(context: Context, role: SystemRole): Permiss
     }
 }
 
-/** 已启用插件的 kernel primitive 标识（与各 plugins 插件的 manifest.json 保持一致）。 */
-internal const val KERNEL_NOTIFICATIONS_READ = "kernel.notifications.read"
-internal const val KERNEL_SMS_READ = "kernel.sms.read"
-internal const val KERNEL_CALL_LOG_READ = "kernel.call-log.read"
+internal const val PHONE_NOTIFICATIONS_READ = "notifications.read"
+internal const val PHONE_SMS_READ = "sms.read"
+internal const val PHONE_CALL_LOG_READ = "call-log.read"
 
 /** 权限页底部的固定说明资源 ID。 */
 val PERMISSION_NOTICE_TITLE_RES = UiR.string.perm_notice_title
@@ -263,7 +258,7 @@ val PERMISSION_NOTICE_BODY_RES = UiR.string.perm_notice_body
  * 才能保证用户去系统设置改过之后，回到引导页看到的是**真实**状态。
  */
 private fun hasNotificationListenerAccess(context: Context): Boolean =
-    com.openandroidintelligence.mobile.plugins.hasSystemNotificationListenerAccess(context)
+    com.openandroidintelligence.mobile.phone.hasSystemNotificationListenerAccess(context)
 
 /**
  * 查询系统的「本应用通知」总开关是否允许（与运行时权限无关）。

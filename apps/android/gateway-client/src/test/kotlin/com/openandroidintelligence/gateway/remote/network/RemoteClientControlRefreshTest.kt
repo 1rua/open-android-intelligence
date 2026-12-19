@@ -4,7 +4,6 @@ import com.openandroidintelligence.gateway.remote.auth.RemoteRoleRegistrationSta
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.runtime.*
-import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
@@ -19,148 +18,30 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import com.openandroidintelligence.gateway.remote.network.RemoteClientControlLifecycleTest.Fixture
-import com.openandroidintelligence.gateway.remote.network.RemoteClientControlLifecycleTest.EmptyHostHandler
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [35])
 class RemoteClientControlRefreshTest {
-    @Test fun OAuth令牌登录后Host断线自行刷新HOST凭据重连且退出不再hello(): Unit = runBlocking {
-        Fixture(EmptyHostHandler()).use { fixture ->
-            val oauthToken = "oauth-account-token-0001"
-            val result = fixture.loginWithAccountToken(oauthToken)
-            assertEquals(RemoteRoleRegistrationState.REGISTERED, result.client.state)
-            assertEquals(RemoteRoleRegistrationState.REGISTERED, result.host.state)
-            await {
-                fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED &&
-                    fixture.runtime.hostState.value == RemoteHostConnectionState.ONLINE &&
-                    fixture.hellosFor("client").size == 1 && fixture.hellosFor("host").size == 1
-            }
-            assertEquals(0, fixture.passwordLoginCalls.get())
-            assertEquals(listOf("Bearer $oauthToken"), fixture.accountTokenRequests)
-            assertEquals(setOf("Bearer $oauthToken"), fixture.registrationAuthorizations.toSet())
-            assertEquals(Fixture.hostAccessToken, fixture.hellosFor("host").single().payload.requiredText("accessToken"))
-
-            fixture.expireHostAccessToken()
-            fixture.hellosFor("host").single().socket.close(1012, "服务重启")
-            await {
-                val hostHellos = fixture.hellosFor("host")
-                hostHellos.size == 2 && fixture.pingCount(hostHellos.last().socket) > 0 && fixture.refreshRequests.size == 1 &&
-                    fixture.runtime.hostState.value == RemoteHostConnectionState.ONLINE &&
-                    fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED
-            }
-            val hostRegistration = fixture.registrationFor("host")
-            assertEquals(hostRegistration.requiredText("deviceId"), fixture.refreshRequests.single().requiredText("deviceId"))
-            assertEquals(Fixture.refreshedHostAccessToken, fixture.hellosFor("host")[1].payload.requiredText("accessToken"))
+    @Test fun OAuth登录与后台待命共用一个Client且手动刷新合并重建() = runBlocking {
+        Fixture().use { fixture ->
+            val login = fixture.loginWithAccountToken("oauth-account-token-0001")
+            assertEquals(RemoteRoleRegistrationState.REGISTERED, login.client.state)
+            assertEquals(listOf("Bearer oauth-account-token-0001"), fixture.accountTokenRequests.toList())
+            await { fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED }
+            val active = requireNotNull(fixture.runtime.account.value)
+            assertTrue(fixture.runtime.setHostStandbyEnabled(active, true))
+            assertEquals(active, fixture.runtime.restoreForStandby())
             assertEquals(1, fixture.hellosFor("client").size)
-            assertEquals(listOf("host", "host"), fixture.acknowledgements.filter { it == "host" })
-            assertTrue(fixture.pingCount(fixture.hellosFor("host")[1].socket) > 0)
-            assertNull(fixture.runtime.hostFailure.value)
-
-            val helloCountBeforeLogout = fixture.hellosFor("host").size
-            fixture.runtime.logout()
-            await { fixture.accountJobs.none() }
-            assertEquals(RemoteAccountConnectionState.SIGNED_OUT, fixture.runtime.state.value)
-            assertEquals(RemoteHostConnectionState.STOPPED, fixture.runtime.hostState.value)
-            assertEquals(helloCountBeforeLogout, fixture.hellosFor("host").size)
-            assertEquals(RemoteHostConnectionState.STOPPED, fixture.runtime.hostState.value)
-        }
-    }
-
-    @Test fun Host控制连接普通断线后复用持久身份重新上线并恢复心跳(): Unit = runBlocking {
-        Fixture(
-            EmptyHostHandler(),
-            reconnectPolicy = RemoteReconnectPolicy(initialDelayMs = 10L, maxDelayMs = 40L),
-        ).use { fixture ->
-            fixture.login()
-            await {
-                fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED &&
-                    fixture.runtime.hostState.value == RemoteHostConnectionState.ONLINE &&
-                    fixture.hellosFor("host").size == 1 && fixture.pongCount("host") > 0
-            }
-            val first = fixture.hellosFor("host").single()
-            val registrationsBefore = fixture.registrations.size
-
-            first.socket.close(1012, "服务重启")
-
-            await("Host 控制连接断开后未自动恢复", {
-                "hostState=${fixture.runtime.hostState.value}, hellos=${fixture.hellosFor("host").size}, " +
-                    "failure=${fixture.runtime.hostFailure.value}"
-            }) {
-                fixture.runtime.hostState.value == RemoteHostConnectionState.ONLINE &&
-                    fixture.hellosFor("host").size == 2 && fixture.pongCount(fixture.hellosFor("host").last().socket) > 0
-            }
-            val second = fixture.hellosFor("host").last()
-            assertEquals(first.payload.requiredText("deviceId"), second.payload.requiredText("deviceId"))
-            assertEquals("普通控制断线不应重新登记第三个设备", registrationsBefore, fixture.registrations.size)
-            assertEquals(listOf("host", "host"), fixture.acknowledgements.filter { it == "host" })
-            assertNull(fixture.runtime.hostFailure.value)
-        }
-    }
-
-    @Test fun Host旧连接关闭清理抛错仍继续恢复在线(): Unit = runBlocking {
-        Fixture(
-            EmptyHostHandler(),
-            reconnectPolicy = RemoteReconnectPolicy(initialDelayMs = 10L, maxDelayMs = 40L),
-        ).use { fixture ->
-            fixture.login()
-            await {
-                fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED &&
-                    fixture.runtime.hostState.value == RemoteHostConnectionState.ONLINE && fixture.hellosFor("host").size == 1
-            }
-            val hostControl = requireNotNull(privateField(fixture.runtime, "host")) as RemoteHostControl
-            val service = requireNotNull(privateField(hostControl, "socket")) as RemoteSignalService
-            @Suppress("UNCHECKED_CAST")
-            val original = privateField(service, "onClosed") as (String) -> Unit
-            setPrivateField(service, "onClosed", { code: String ->
-                original(code)
-                throw IOException("模拟 Host 旧连接关闭清理失败")
-            })
-
-            fixture.hellosFor("host").single().socket.close(1012, "服务重启")
-
-            await("Host 清理异常后未继续恢复", {
-                "hostState=${fixture.runtime.hostState.value}, hellos=${fixture.hellosFor("host").size}, " +
-                    "failure=${fixture.runtime.hostFailure.value}"
-            }) {
-                fixture.runtime.hostState.value == RemoteHostConnectionState.ONLINE &&
-                    fixture.hellosFor("host").size == 2
-            }
-            assertEquals(1, fixture.registrations.count { it.requiredText("role") == "host" })
-        }
-    }
-
-    @Test fun 手动刷新Client控制面不重启VirtualHost(): Unit = runBlocking {
-        Fixture(
-            EmptyHostHandler(),
-            reconnectPolicy = RemoteReconnectPolicy(initialDelayMs = 10L, maxDelayMs = 40L),
-        ).use { fixture ->
-            fixture.login()
-            await {
-                fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED &&
-                    fixture.runtime.hostState.value == RemoteHostConnectionState.ONLINE &&
-                    fixture.hellosFor("client").size == 1 && fixture.hellosFor("host").size == 1
-            }
-            val hostSocket = fixture.hellosFor("host").single().socket
-            val hostPingsBefore = fixture.pingCount(hostSocket)
-
             fixture.runtime.forceClientControlReconnect()
             fixture.runtime.forceClientControlReconnect()
-
-            await("手动刷新未重建 Client 控制面", {
-                "state=${fixture.runtime.state.value}, clientHellos=${fixture.hellosFor("client").size}, " +
-                    "hostHellos=${fixture.hellosFor("host").size}"
-            }) {
+            await {
                 fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED &&
                     fixture.hellosFor("client").size == 2
             }
-            assertEquals("手动刷新不应重启 Virtual Host", 1, fixture.hellosFor("host").size)
-            assertEquals(RemoteHostConnectionState.ONLINE, fixture.runtime.hostState.value)
-            await("Virtual Host 心跳未继续", {
-                "before=$hostPingsBefore, after=${fixture.pingCount(hostSocket)}"
-            }) { fixture.pingCount(hostSocket) > hostPingsBefore }
-            delay(200)
-            assertEquals("并发手动刷新必须合并为一次连接重建", 2, fixture.hellosFor("client").size)
+            assertTrue(fixture.runtime.standbyActive.value)
+            assertTrue(fixture.hellosFor("host").isEmpty())
+            assertEquals(1, fixture.registrations.size)
         }
     }
 
@@ -168,7 +49,7 @@ class RemoteClientControlRefreshTest {
         val scheduler = TestCoroutineScheduler()
         Fixture(dispatcher = StandardTestDispatcher(scheduler)).use { fixture ->
             fixture.login()
-            fixture.peerKey = fixture.registrationFor("host").requiredText("identityKey")
+            fixture.peerKey = com.openandroidintelligence.gateway.remote.protocol.RemoteBase64Url.encode(ByteArray(32) { 7 })
             pumpUntil(scheduler) { fixture.runtime.clientControlGeneration.value == 1L }
             fixture.autoAcknowledgeClient = false
 
@@ -200,7 +81,7 @@ class RemoteClientControlRefreshTest {
         Fixture(dispatcher = StandardTestDispatcher(scheduler)).use { fixture ->
             fixture.autoAcknowledgeClient = false
             fixture.login()
-            fixture.peerKey = fixture.registrationFor("host").requiredText("identityKey")
+            fixture.peerKey = com.openandroidintelligence.gateway.remote.protocol.RemoteBase64Url.encode(ByteArray(32) { 7 })
             pumpUntil(scheduler) { fixture.hellosFor("client").size == 1 }
             @Suppress("UNCHECKED_CAST")
             val oldAvailability = privateField(fixture.runtime, "clientAvailable") as CompletableDeferred<RemoteSignalService>

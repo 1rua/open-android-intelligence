@@ -4,7 +4,7 @@ import android.content.Context
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.gateway.schema.Json
-import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
+import com.openandroidintelligence.mobile.storage.EncryptedDocuments
 
 /** 以未派生的账号范围登记使用过的真实 Agent ID，供重启恢复和账号清理枚举。 */
 class NativeLocalPartitions(

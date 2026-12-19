@@ -14,7 +14,6 @@ import com.openandroidintelligence.gateway.remote.network.*
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.*
-import com.openandroidintelligence.kernel.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.*
@@ -38,7 +37,6 @@ internal class RemoteConnectionLifecycleTest : RemoteConnectionFixture() {
             restoreResult = restoredAccount
             restoreGate = firstRestore
             state.value = RemoteAccountConnectionState.SIGNED_OUT
-            hostState.value = RemoteHostConnectionState.STOPPED
         }
         val coldRoot = SupervisorJob()
         val coldScope = CoroutineScope(coldRoot + Dispatchers.Default)
@@ -55,7 +53,6 @@ internal class RemoteConnectionLifecycleTest : RemoteConnectionFixture() {
 
             // 账号控制角色已恢复；释放恢复屏障后只接受更高授权代际并刷新 Host 目录。
             assertEquals(RemoteAccountConnectionState.CONNECTED, coldAccount.state.value)
-            assertEquals(RemoteHostConnectionState.ONLINE, coldAccount.hostState.value)
             firstRestore.complete(Unit)
             eventually { coldRuntime.agentConnection.value.account == restoredAccount && coldRuntime.state.value.hosts.isNotEmpty() }
             assertNull(coldRuntime.agentConnection.value.activeAgent)
@@ -82,7 +79,6 @@ internal class RemoteConnectionLifecycleTest : RemoteConnectionFixture() {
             restoreResult = restoredAccount
             restoreGate = releaseRestore
             state.value = RemoteAccountConnectionState.DISCONNECTED
-            hostState.value = RemoteHostConnectionState.ONLINE
         }
         val coldRoot = SupervisorJob()
         val coldScope = CoroutineScope(coldRoot + Dispatchers.Unconfined)
@@ -114,14 +110,7 @@ internal class RemoteConnectionLifecycleTest : RemoteConnectionFixture() {
         for (external in listOf(false, true)) {
             val before = account.listCalls
             account.registration = RemoteLoginResult(accountId,
-                RemoteRoleRegistration(RemoteRole.CLIENT, RemoteRoleRegistrationState.FAILED, errorCode = "RATE_LIMITED"),
-                RemoteRoleRegistration(RemoteRole.HOST, RemoteRoleRegistrationState.REGISTERED))
-            if (external) runtime.completeExternalLogin("account-token", "attempt") else runtime.login(origin, "test", "password").join()
-            assertNotNull(runtime.agentConnection.value.account)
-            assertNull(runtime.agentConnection.value.errorCode)
-            assertEquals(before, account.listCalls)
-            account.registration = account.registration!!.copy(host = RemoteRoleRegistration(RemoteRole.HOST,
-                RemoteRoleRegistrationState.FAILED, errorCode = "REMOTE_ROLE_REGISTRATION_FAILED"))
+                RemoteRoleRegistration(RemoteRole.CLIENT, RemoteRoleRegistrationState.FAILED, errorCode = "RATE_LIMITED"))
             if (external) {
                 val failure = runCatching { runtime.completeExternalLogin("account-token", "attempt") }.exceptionOrNull()
                 assertEquals("RATE_LIMITED", (failure as? RemoteRpcException)?.code)
@@ -130,6 +119,7 @@ internal class RemoteConnectionLifecycleTest : RemoteConnectionFixture() {
                 assertEquals("RATE_LIMITED", runtime.agentConnection.value.errorCode)
             }
             assertNull(runtime.agentConnection.value.account)
+            assertEquals(before, account.listCalls)
         }
     }
 

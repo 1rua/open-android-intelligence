@@ -1,11 +1,8 @@
 package com.openandroidintelligence.gateway.remote.network
 
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
-import com.openandroidintelligence.gateway.remote.network.RemoteClientControlLifecycleTest.EmptyHostHandler
 import com.openandroidintelligence.gateway.remote.network.RemoteClientControlLifecycleTest.Fixture
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
-import com.openandroidintelligence.gateway.remote.runtime.RemoteHostConnectionState
-import com.openandroidintelligence.gateway.remote.runtime.obj
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.remote.runtime.objectValue
 import com.openandroidintelligence.gateway.remote.runtime.requiredText
@@ -20,7 +17,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -32,28 +28,26 @@ import org.robolectric.annotation.Config
 class RemoteAccountWorkLifecycleTest {
     @Test
     fun `登记手机控制后系统恢复仍需用户单独开启后台任务`() = runBlocking {
-        Fixture(EmptyHostHandler()).use { fixture ->
+        Fixture().use { fixture ->
             fixture.login()
-            await { fixture.runtime.hostState.value == RemoteHostConnectionState.ONLINE }
+            await { fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED }
             fixture.restartAccountProcess(restore = false)
-            val hostStarts = fixture.hellosFor("host").size
+            val clientStarts = fixture.hellosFor("client").size
 
             assertNull("未开启后台任务时不能从后台启动手机受控连接", fixture.runtime.restoreForStandby()?.let { Unit })
-            assertEquals(hostStarts, fixture.hellosFor("host").size)
-            assertFalse(fixture.runtime.hostStandby.value)
+            assertEquals(clientStarts, fixture.hellosFor("client").size)
+            assertFalse(fixture.runtime.standbyActive.value)
         }
     }
 
     @Test
     fun `工作台空闲退后台只休眠聊天客户端随后可恢复`() = runBlocking {
-        Fixture(EmptyHostHandler()).use { fixture ->
+        Fixture().use { fixture ->
             val runtime = fixture.runtime
             fixture.login()
-            await { runtime.state.value == RemoteAccountConnectionState.CONNECTED &&
-                runtime.hostState.value == RemoteHostConnectionState.ONLINE }
+            await { runtime.state.value == RemoteAccountConnectionState.CONNECTED }
             val account = requireNotNull(runtime.account.value)
             val client = fixture.hellosFor("client").single().socket
-            val host = fixture.hellosFor("host").single().socket
             val initialGeneration = runtime.clientControlGeneration.value
 
             runtime.setClientWorkEnabled(false)
@@ -61,52 +55,36 @@ class RemoteAccountWorkLifecycleTest {
                 client in fixture.closedSockets && runtime.state.value == RemoteAccountConnectionState.DISCONNECTED
             }
             repeat(3) { runtime.refreshControlConnection() }
-            val currentPongs = fixture.pongCount(host)
-            assertTrue(host.send(Json.canonical(obj(
-                "v" to 1, "id" to "probe", "type" to "ping", "timestamp" to 1,
-                "payload" to obj("nonce" to "probe"),
-            ))))
-            await { fixture.pongCount(host) > currentPongs }
-            println("OAI_EXPERIMENT_D 空闲后台 ${fixture.connectionEvidence()}")
             assertEquals(initialGeneration, runtime.clientControlGeneration.value)
             assertEquals(1, fixture.hellosFor("client").size)
-            assertFalse(host in fixture.closedSockets)
 
             runtime.setClientWorkEnabled(true)
             await { runtime.state.value == RemoteAccountConnectionState.CONNECTED &&
                 runtime.clientControlGeneration.value == initialGeneration + 1 }
-            println("OAI_EXPERIMENT_D 返回前台 ${fixture.connectionEvidence()}")
             assertEquals(2, fixture.hellosFor("client").size)
-            assertSame(host, fixture.hellosFor("host").single().socket)
             assertEquals(account, runtime.account.value)
         }
     }
 
     @Test
     fun 允许后台任务仅限当前账号且须由系统服务接管() = runBlocking {
-        Fixture(EmptyHostHandler()).use { fixture ->
+        Fixture().use { fixture ->
             fixture.login()
             val runtime = fixture.runtime
             val active = requireNotNull(runtime.account.value)
-            await { runtime.hostState.value == RemoteHostConnectionState.ONLINE }
+            await { runtime.state.value == RemoteAccountConnectionState.CONNECTED }
             assertFalse(runtime.hostStandbyEnabled.value)
             assertTrue(runtime.setHostStandbyEnabled(active, true))
             assertTrue(runtime.hostStandbyEnabled.value)
-            runtime.setHostForegroundVisible(false)
-            await { runtime.hostState.value == RemoteHostConnectionState.STOPPED }
+            assertFalse(runtime.standbyActive.value)
             assertEquals(active, runtime.restoreForStandby())
-            await { runtime.hostState.value == RemoteHostConnectionState.ONLINE }
-            assertEquals(2, fixture.hellosFor("host").size)
-            runtime.setHostForegroundVisible(true)
+            assertTrue(runtime.standbyActive.value)
+            assertEquals(1, fixture.hellosFor("client").size)
             assertTrue(runtime.setHostStandbyEnabled(active, false))
             assertFalse(runtime.hostStandbyEnabled.value)
+            assertFalse(runtime.standbyActive.value)
             assertFalse(runtime.canRestoreHostStandby())
-            assertEquals(RemoteHostConnectionState.ONLINE, runtime.hostState.value)
-            runtime.setHostForegroundVisible(false)
-            await { runtime.hostState.value == RemoteHostConnectionState.STOPPED }
             assertNull(runtime.restoreForStandby())
-            runtime.setHostForegroundVisible(true)
-            await { runtime.hostState.value == RemoteHostConnectionState.ONLINE }
             assertTrue(runtime.setHostStandbyEnabled(active, true))
             runtime.logout()
             fixture.login()
@@ -119,7 +97,7 @@ class RemoteAccountWorkLifecycleTest {
     @Test
     fun 客户端退役中连续前后台切换按最终后台状态休眠() = runBlocking {
         val clock = TestCoroutineScheduler()
-        Fixture(EmptyHostHandler(), dispatcher = StandardTestDispatcher(clock)).use { fixture ->
+        Fixture(dispatcher = StandardTestDispatcher(clock)).use { fixture ->
             fixture.heartbeatIntervalMs = 60_000
             fixture.login()
             val runtime = fixture.runtime
@@ -154,21 +132,20 @@ class RemoteAccountWorkLifecycleTest {
             }
         }
         try {
-            Fixture(EmptyHostHandler(), dispatcher = StandardTestDispatcher(clock)).use { fixture ->
+            Fixture(dispatcher = StandardTestDispatcher(clock)).use { fixture ->
                 val runtime = fixture.runtime
                 fixture.heartbeatIntervalMs = 60_000
                 fixture.login()
-                await { clock.runCurrent(); runtime.hostState.value == RemoteHostConnectionState.ONLINE }
+                await { clock.runCurrent(); runtime.state.value == RemoteAccountConnectionState.CONNECTED }
                 val active = requireNotNull(runtime.account.value)
                 assertTrue(runtime.setHostStandbyEnabled(active, true))
                 assertEquals(active, runtime.restoreForStandby())
-                runtime.setHostForegroundVisible(false)
                 clock.runCurrent()
                 runtime.stopHostStandby()
-                assertTrue(fixture.hellosFor("host").single().socket.close(4004, "revoked"))
+                assertTrue(fixture.hellosFor("client").single().socket.close(4004, "revoked"))
                 withTimeout(5_000) { revoked.await() }
-                clock.runCurrent()
-                assertFalse("已撤权的 Host 不得再次获得待命资格", runtime.canRestoreHostStandby())
+                pumpUntil(clock) { runtime.clientFailureSnapshot.value != null }
+                assertFalse("已撤权的客户端 不得再次获得待命资格", runtime.canRestoreHostStandby())
                 assertNull(runtime.restoreForStandby())
                 assertFalse(runtime.hostStandbyEnabled.value)
             }

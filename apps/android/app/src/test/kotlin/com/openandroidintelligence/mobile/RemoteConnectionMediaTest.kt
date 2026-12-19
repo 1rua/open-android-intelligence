@@ -9,7 +9,6 @@ import com.openandroidintelligence.gateway.remote.network.*
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.*
-import com.openandroidintelligence.kernel.*
 import com.openandroidintelligence.mobile.conversations.HotSwappableAttachmentCoordinator
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.*

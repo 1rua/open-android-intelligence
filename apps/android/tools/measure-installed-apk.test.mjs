@@ -41,7 +41,7 @@ test('独立副本即使满足所有前提也不算作生产包验收', () => {
   assert.throws(() => measure(artifact, device, verified), /不一致/);
 });
 
-test('缺少首次安装与六插件注册确认，或安装被覆盖、应用未启动时不能通过', () => {
+test('缺少首次安装与首次启动确认，或安装被覆盖、应用未启动时不能通过', () => {
   const device = { stats, emulator: false };
   assert.equal(measure(artifact, device, {}).result, 'REHEARSAL');
   for (const key of ['clean-install', 'initialized']) {
@@ -56,7 +56,7 @@ test('系统返回零数据时保留原始统计，不报告已达标或推断�
   const device = { emulator: false, stats: { ...stats, dataBytes: 0, cacheBytes: 0 } };
   const report = measure(artifact, device, verified);
   assert.equal(report.result, 'INCOMPLETE_DATA_STATS');
-  assert.equal(report.initializationAndPluginsConfirmed, true);
+  assert.equal(report.initializationConfirmed, true);
   assert.equal(report.appBytes, 72_000_000);
   assert.equal(report.installedBytes, null);
   assert.equal(report.withinBudget, null);

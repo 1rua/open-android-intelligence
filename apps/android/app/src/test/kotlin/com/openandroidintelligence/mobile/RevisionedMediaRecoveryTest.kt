@@ -16,7 +16,7 @@ import com.openandroidintelligence.mobile.conversations.EncryptedConversationMir
 import com.openandroidintelligence.mobile.conversations.EncryptedHistoryMediaCache
 import com.openandroidintelligence.mobile.conversations.MirroredConversationRepository
 import com.openandroidintelligence.mobile.conversations.AndroidAttachmentDownloads
-import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
+import com.openandroidintelligence.mobile.storage.EncryptedDocuments
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.io.File

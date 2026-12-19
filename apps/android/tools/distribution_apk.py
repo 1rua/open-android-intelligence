@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""在签名前压缩完整 APK，并核对最终可下载文件、签名和内置插件。"""
+"""在签名前压缩完整 APK，并核对最终可下载文件、签名和体积。"""
 
 import argparse
 import hashlib
@@ -14,8 +14,6 @@ from collections import Counter
 from pathlib import Path
 
 from app_release_metadata import REPOSITORY_ROOT, apk_badging, find_android_tool, signing_digest
-from verify_bundled_plugins import BUNDLED_PLUGINS
-from verify_bundled_plugins import verify as verify_plugins
 
 MAX_APK_BYTES = 30_000_000
 # 历史预览版只作体积对照，发布上限按最终 APK 的实际字节数独立判断。
@@ -45,8 +43,6 @@ def section(name: str) -> str:
         return "WebRTC"
     if name.startswith("lib/"):
         return "其他原生库"
-    if name.startswith("assets/bundled-plugins/"):
-        return "内置插件"
     if name.startswith("res/") or name == "resources.arsc":
         return "资源"
     if name.startswith("assets/"):
@@ -69,7 +65,7 @@ def check_entry(entry: zipfile.ZipInfo, data: bytes) -> None:
             raise ValueError(f"原生库没有有效的 arm64-v8a ELF 头 {name}")
 
 
-def inspect_contents(apk: Path, plugins: Path) -> dict[str, bytes]:
+def inspect_contents(apk: Path) -> dict[str, bytes]:
     payload = {}
     sizes = Counter()
     with zipfile.ZipFile(apk) as archive:
@@ -87,7 +83,6 @@ def inspect_contents(apk: Path, plugins: Path) -> dict[str, bytes]:
     required = {"AndroidManifest.xml", "classes.dex", "resources.arsc", WEBRTC}
     if missing := required - payload.keys():
         raise ValueError(f"完整 APK 缺少 {sorted(missing)}")
-    verify_plugins(apk, {name: plugins / f"{name}.alp" for name in BUNDLED_PLUGINS})
     size = apk.stat().st_size
     # 总大小与各文件之差包含目录、填充、签名块及签名文件。
     sizes["签名及 ZIP 结构"] = size - sum(sizes.values())
@@ -127,8 +122,8 @@ def verify_manifest(apk: Path, variant: str) -> None:
         raise ValueError(f"{variant} 的调试属性不符合发布要求")
 
 
-def verify(apk: Path, plugins: Path, variant: str) -> tuple[str, dict[str, bytes]]:
-    payload = inspect_contents(apk, plugins)
+def verify(apk: Path, variant: str) -> tuple[str, dict[str, bytes]]:
+    payload = inspect_contents(apk)
     size = apk.stat().st_size
     # 超限时先输出分项大小，便于定位体积增加的来源。
     print(f"相对 018235e2 预览版节省 {PREVIEW_018235E2_BYTES - size} 字节，距上限 {MAX_APK_BYTES - size} 字节")
@@ -185,14 +180,14 @@ def sign(aligned: Path, signed: Path, env: dict[str, str]) -> None:
         raise ValueError(f"最终 APK 签名失败，退出码 {result.returncode}")
 
 
-def optimize(apk: Path, plugins: Path, variant: str, output: Path) -> None:
+def optimize(apk: Path, variant: str, output: Path) -> None:
     # 先验证原包的签名和内容，防止重新签署来源不一致的文件。
     if output.exists() or output.is_symlink():
         raise ValueError("输出路径已存在，请另选目录以保留原包")
     original = verify_signer(apk, variant)
     verify_manifest(apk, variant)
     env = signing_environment(variant, original)
-    before = inspect_contents(apk, plugins)
+    before = inspect_contents(apk)
     # 临时文件独立于上传目录，原始签名 APK 始终只读。
     trash = REPOSITORY_ROOT / ".worktrees/trash"
     trash.mkdir(parents=True, exist_ok=True)
@@ -202,7 +197,7 @@ def optimize(apk: Path, plugins: Path, variant: str, output: Path) -> None:
     print("正在用 Zopfli 重压缩并进行 16 KiB 对齐", flush=True)
     subprocess.run([find_android_tool("zipalign"), "-z", "-P", "16", "4", unsigned, aligned], check=True)
     sign(aligned, signed, env)
-    digest, after = verify(signed, plugins, variant)
+    digest, after = verify(signed, variant)
     # 最终签名不得意外改变任意非签名条目的名称或内容。
     if original != digest or before != after:
         raise ValueError("重压缩前后签名身份或包内文件内容不一致")
@@ -223,15 +218,14 @@ def main() -> None:
     for name in ("optimize", "verify"):
         command = commands.add_parser(name)
         command.add_argument("--apk", type=Path, required=True)
-        command.add_argument("--plugins", type=Path, required=True)
         command.add_argument("--variant", choices=("debug", "release"), required=True)
         if name == "optimize":
             command.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "optimize":
-        optimize(args.apk, args.plugins, args.variant, args.output)
+        optimize(args.apk, args.variant, args.output)
     else:
-        verify(args.apk, args.plugins, args.variant)
+        verify(args.apk, args.variant)
 
 
 if __name__ == "__main__":

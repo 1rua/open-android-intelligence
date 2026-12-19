@@ -54,13 +54,10 @@ def analyze_impact(changed_files: list[str]) -> dict[str, bool]:
         "affects_security_or_contract": full,
         "affects_configuration": bool(lanes["fast"]),
         "affects_remote": bool(lanes["remote"]),
-        "affects_phone_mcp": bool(lanes["remote"]),
-        "affects_plugins": any(path.startswith(("plugins/", "plugin-tooling/")) for path in changed_files) or full,
-        "affects_android_control": bool(lanes["android-device"]),
-        "affects_android_kernel": bool(lanes["android-platform"]),
+        "affects_android_platform": bool(lanes["android-platform"]),
         "affects_android_conversation": bool(lanes["android-conversation"]),
         "affects_android_gateway": bool(lanes["android-gateway"]),
-        "affects_android_notifications": bool(lanes["android-notifications"]),
+        "affects_android_storage": bool(lanes["android-storage"]),
         "affects_android_app": bool(lanes["android-app"]),
         "affects_android_settings": "settings" in plan["app_sections"],
     }
@@ -79,9 +76,8 @@ def run_command(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | N
 # analyze_impact 的既有语义（以及据此写成的回归测试），同时让真正的
 # 任务清单只存在一份。
 IMPACT_TO_ANDROID_LANES = (
-    ("affects_android_control", "android-device"),
-    ("affects_android_kernel", "android-platform"),
-    ("affects_android_notifications", "android-notifications"),
+    ("affects_android_platform", "android-platform"),
+    ("affects_android_storage", "android-storage"),
     ("affects_android_conversation", "android-conversation"),
     ("affects_android_gateway", "android-gateway"),
 )
@@ -169,12 +165,8 @@ def _static_checks(level: str, impact: dict[str, bool]):
 
 
 def _component_checks(level: str, impact: dict[str, bool]):
-    if impact["affects_plugins"] or level == "full":
-        yield "插件工具与清单回归", ["npm", "test", "--prefix", "plugin-tooling"]
-    if impact.get("affects_phone_mcp") or level == "full":
-        # 快速反馈不编译 Android，PR 和全量验证包含 Kotlin 门面互通。
-        phone_mcp_task = "test:phone-mcp:unit" if level == "fast" else "test:phone-mcp"
-        yield "手机 MCP 官方 SDK 与桥接回归", ["npm", "run", phone_mcp_task]
+    if impact.get("affects_remote") or level == "full":
+        yield "手机 Skill 操作、配置和回传", ["npm", "run", "test:phone-skill"]
     if impact.get("affects_configuration") or level == "full":
         yield "CI 规划与门禁自身回归", [
             sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",

@@ -15,7 +15,7 @@
 | [README.en.md](../README.en.md) | English README: overview, quick start, and local setup |
 | [AGENTS.md](../AGENTS.md) | 全仓唯一 AI 工程规范、代码质量约束、测试约定与 Git 提交/忽略规则 |
 | [CLAUDE.md](../CLAUDE.md) | 指向 [AGENTS.md](../AGENTS.md) 的精简说明（不维护重复副本） |
-| [PROJECT.md](../PROJECT.md) | DSH Remote 三端架构、26 个 Android 模块拓扑与本机安全边界 |
+| [PROJECT.md](../PROJECT.md) | DSH Remote 连接、Android 模块、手机 Skill 和本机授权 |
 | [CONTEXT.md](../CONTEXT.md) | 核心领域词汇表与统一术语边界 |
 | [DESIGN.md](../DESIGN.md) | Material Design 3 色彩、动效、交互与布局设计规范 |
 | [TEST_INFRA.md](../TEST_INFRA.md) | 三级测试调度（`test:fast`/`test:pr`/`test:full`）、CI 影响图与专项质量门禁 |
@@ -38,7 +38,7 @@
 
 | 文档 | 类别 | 维护说明 |
 | --- | --- | --- |
-| [oai-control-rpc-v1.md](contracts/oai-control-rpc-v1.md) | 接口契约 | 手机 Virtual Host `phone-capabilities` 控制 RPC、CLI 与回执契约 |
+| [oai-control-rpc-v1.md](contracts/oai-control-rpc-v1.md) | 接口契约 | 手机 Skill 的请求、结果、截图分片和操作回执 |
 | [conversation-history-content-revision-v1.md](contracts/conversation-history-content-revision-v1.md) | 接口契约 | 会话历史内容修订同步契约 |
 | [app-update-release-v1.md](contracts/app-update-release-v1.md) | 接口契约 | Android App 更新发布元数据契约（由 `apps/android/tools/test_app_release_metadata.py` 校验） |
 | [android-i18n.zh-CN.md](guides/android-i18n.zh-CN.md) | 开发指南 | `:ui-resources` 国际化资源规范、占位符规则与双门禁说明 |

@@ -1,10 +1,10 @@
 package com.openandroidintelligence.mobile.settings.logs
 
-import com.openandroidintelligence.kernel.AuditEventSummary
-import com.openandroidintelligence.kernel.AuditOutcome
-import com.openandroidintelligence.kernel.AuditSummarySnapshot
-import com.openandroidintelligence.kernel.AuditSummarySource
-import com.openandroidintelligence.kernel.AuditSummaryStatus
+import com.openandroidintelligence.mobile.diagnostics.AuditEventSummary
+import com.openandroidintelligence.mobile.diagnostics.AuditOutcome
+import com.openandroidintelligence.mobile.diagnostics.AuditSummarySnapshot
+import com.openandroidintelligence.mobile.diagnostics.AuditSummarySource
+import com.openandroidintelligence.mobile.diagnostics.AuditSummaryStatus
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.Clock

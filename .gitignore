@@ -55,12 +55,6 @@ apps/android/**/*.aab
 oai-release.keystore
 
 # ==============================================================================
-# Rust / WASM
-# ==============================================================================
-plugins/target/
-plugins/dist/
-
-# ==============================================================================
 # Python
 # ==============================================================================
 **/.venv/
@@ -113,10 +107,6 @@ integrations/hermes/build/
 .zcode/
 .DS_Store
 Thumbs.db
-
-# Rust 插件工具链构建产物
-plugins/target/
-plugins/dist/
 
 # Python 构建产物（Hermes 插件打包）
 integrations/hermes/dist/

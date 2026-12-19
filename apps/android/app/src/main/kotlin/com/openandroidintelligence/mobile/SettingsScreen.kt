@@ -16,7 +16,6 @@ object SettingsRoutes {
     const val PAIRING = "settings/pairing"
     const val SECURITY = "settings/security"
     const val AUDIT_LOG = "settings/audit"
-    const val PLUGINS = "settings/plugins"
     const val NOTIFICATIONS = "settings/notifications"
     const val APP_UPDATES = "settings/app-updates"
     const val SCREEN_CAPABILITY = "settings/screen-capability"
@@ -27,7 +26,6 @@ object SettingsRoutes {
     const val LICENSES = "settings/licenses"
     const val BACKUP = "settings/backup"
     const val LOGS = "settings/logs"
-    internal const val CAPABILITY = "settings/capability/{pluginId}/{capability}"
 }
 
 /** SIDEBAR system insets belong to its existing host, not to each settings page. */
@@ -40,7 +38,6 @@ fun SettingsScreen(
     runtime: LocalSettingsRuntime? = null,
     modifier: Modifier = Modifier,
     presentation: SettingsPresentation = SettingsPresentation.SCREEN,
-    onRequestScreenCaptureAuthorization: () -> Unit = {},
     remoteRuntime: RemoteRuntime? = null,
     hostOpen: Boolean = true,
 ) {
@@ -51,7 +48,7 @@ fun SettingsScreen(
         }
     }
     val model: SettingsViewModel = viewModel(key = "platform-settings", factory = factory)
-    SettingsNavHost(model, environment, onBack, modifier, presentation, onRequestScreenCaptureAuthorization, remoteRuntime, hostOpen)
+    SettingsNavHost(model, environment, onBack, modifier, presentation, remoteRuntime, hostOpen)
 }
 
 /** Kept for callers and tests that inject the existing authoritative state owner. */
@@ -61,6 +58,5 @@ fun SettingsScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     presentation: SettingsPresentation = SettingsPresentation.SCREEN,
-    onRequestScreenCaptureAuthorization: () -> Unit = {},
     hostOpen: Boolean = true,
-) = SettingsNavHost(viewModel, viewModel.settingsEnvironment, onBack, modifier, presentation, onRequestScreenCaptureAuthorization, hostOpen = hostOpen)
+) = SettingsNavHost(viewModel, viewModel.settingsEnvironment, onBack, modifier, presentation, hostOpen = hostOpen)

@@ -2,7 +2,6 @@ package com.openandroidintelligence.mobile
 
 import com.openandroidintelligence.ui.resources.R as UiR
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -53,27 +52,5 @@ class ConversationUiCapabilitiesTest {
         assertEquals(UiR.string.conn_cap_enabled, conversationUiStatusLabel(true))
         assertEquals(UiR.string.conn_cap_unsupported, conversationUiStatusLabel(false))
         assertEquals(UiR.string.conn_cap_undeclared, conversationUiStatusLabel(null))
-    }
-
-    @Test
-    fun notificationPushIsUnavailableWhileNoPushChannelIsWired() {
-        val presentation = notificationPushPresentation(
-            pushChannelWired = false,
-            mirrorAgreed = true,
-        )
-
-        assertFalse(presentation.enabled)
-        assertEquals(UiR.string.conn_push_channel_unavailable, presentation.supporting)
-    }
-
-    @Test
-    fun notificationPushIsUnavailableWhenTheGatewayDidNotAgreeToMirrorConversations() {
-        val undeclared = notificationPushPresentation(pushChannelWired = true, mirrorAgreed = null)
-        assertFalse(undeclared.enabled)
-        assertEquals(UiR.string.conn_push_mirror_undeclared, undeclared.supporting)
-
-        val refused = notificationPushPresentation(pushChannelWired = true, mirrorAgreed = false)
-        assertFalse(refused.enabled)
-        assertEquals(UiR.string.conn_push_mirror_unsupported, refused.supporting)
     }
 }

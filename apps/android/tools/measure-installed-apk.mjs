@@ -1,4 +1,4 @@
-// 只读测量分发成品。--initialized 表示测试人已确认首次启动完成，六个内置插件均已注册。
+// 只读测量分发成品。--initialized 表示测试人已确认首次启动完成。
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
@@ -10,7 +10,6 @@ const sdk = process.env.ANDROID_SDK_ROOT || process.env.ANDROID_HOME || join(pro
 const buildTools = join(sdk, 'build-tools', process.env.ANDROID_BUILD_TOOLS_VERSION || '37.0.0');
 const packageName = 'com.openandroidintelligence.mobile';
 const abi = 'arm64-v8a';
-const plugins = ['call-log', 'notifications', 'screen-capture', 'screen-control', 'screen-reader', 'sms'];
 const installedLimit = 80_000_000;
 const apkLimit = 30_000_000;
 
@@ -32,10 +31,6 @@ export function inspectApk(path, replica = false) {
   if (pkg?.[1] !== (replica ? packageName + '.verification356' : packageName)) throw new Error('APK 应用标识不匹配');
   const abis = /^native-code: (.+)$/m.exec(badging)?.[1].replaceAll("'", '').split(' ');
   if (!abis?.includes(abi)) throw new Error('需要含 ARM64 的 APK');
-  const entries = new Set(run('unzip', ['-Z1', apk]).split('\n'));
-  for (const plugin of plugins) {
-    if (!entries.has('assets/bundled-plugins/' + plugin + '.alp')) throw new Error('缺少内置插件 ' + plugin);
-  }
   run(join(buildTools, 'apksigner'), ['verify', apk]);
   return {
     packageName: pkg[1], versionCode: Number(pkg[2]), versionName: pkg[3], abis,
@@ -105,7 +100,7 @@ function checkAcceptance(artifact, stats, emulator, options) {
     throw new Error('需要确认全新安装，覆盖安装不能用于验收');
   }
   if (!options.initialized || stats.stopped !== false) {
-    throw new Error('需要确认首次启动完成，六个内置插件均已注册');
+    throw new Error('需要确认首次启动完成');
   }
 }
 
@@ -121,7 +116,7 @@ export function measure(artifact, { stats, emulator }, options) {
   return {
     ...artifact, ...stats, emulator, installedBytes, installedLimit, apkLimit, withinBudget,
     cleanInstallConfirmed: Boolean(options['clean-install']),
-    initializationAndPluginsConfirmed: Boolean(options.initialized),
+    initializationConfirmed: Boolean(options.initialized),
     result: installedBytes === null ? 'INCOMPLETE_DATA_STATS' : result,
   };
 }

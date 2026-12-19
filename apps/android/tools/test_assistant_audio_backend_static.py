@@ -7,8 +7,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = (
-    ROOT
-    / "artifact-ports/src/main/kotlin/com/openandroidintelligence/artifact/ArtifactSelectionPorts.kt",
     ROOT / "core-model/src/main/kotlin/com/openandroidintelligence/core/model/AssistantAudioContracts.kt",
 )
 FORBIDDEN_BACKEND_SURFACE = re.compile(
@@ -28,16 +26,7 @@ class AssistantAudioBackendStaticTest(unittest.TestCase):
         return source.read_text(encoding="utf-8")
 
     def test_audio_contracts_are_closed_and_bounded(self):
-        artifact_source, assistant_source = (self.read(source) for source in SOURCES)
-        for required in (
-            "AUDIO_MP4",
-            "MAX_AUDIO_ARTIFACT_BYTES",
-            "MAX_AUDIO_DURATION_MS",
-            "durationMs",
-            "artifactId",
-            "MESSAGE_COMMITTED",
-        ):
-            self.assertIn(required, artifact_source)
+        assistant_source = self.read(SOURCES[0])
         for required in (
             "MAX_ASSISTANT_AUDIO_BYTES",
             "MAX_ASSISTANT_AUDIO_DURATION_MS",

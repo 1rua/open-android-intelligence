@@ -8,19 +8,17 @@ import com.openandroidintelligence.conversation.data.remote.*
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
-import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.encrypted.store.*
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.mobile.assistant.*
 import com.openandroidintelligence.mobile.conversations.*
-import com.openandroidintelligence.mobile.push.PushDirectoryNetwork
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.withLock
 
 internal fun RemoteRuntime.runtimeOnNetworkAvailable(routeChanged: Boolean = false) {
-    pushDirectoryNetwork.update { it.copy(online = true) }
     networkConnected = true
+    remotePhone?.networkChanged(true, routeChanged)
     accountRuntime.refreshControlConnection()
     val generation = switchGeneration.get()
     val activeKey = workspaceContext.value.activeWorkspace ?: return
@@ -38,7 +36,7 @@ internal fun RemoteRuntime.runtimeOnNetworkAvailable(routeChanged: Boolean = fal
 }
 
 internal fun RemoteRuntime.runtimeOnNetworkLost() {
-    pushDirectoryNetwork.update { PushDirectoryNetwork(online = false, generation = it.generation + 1) }
+    remotePhone?.networkChanged(false, true)
     disconnectWorkbenchForNetworkLoss(CloseReason.NETWORK_LOST)
 }
 
@@ -107,5 +105,6 @@ internal fun RemoteRuntime.runtimeOnBackgroundSessionRestarted() {
 
 internal fun RemoteRuntime.runtimeOnBackgroundSessionStopped() {
     AndroidConnectionTrace.lifecycle(Lifecycle.FOREGROUND_SERVICE_STOPPED, channel?.scope?.generation ?: 0)
-    disconnectWorkbenchForNetworkLoss(CloseReason.FOREGROUND_SERVICE_STOPPED)
+    // 聊天服务的超时与用户单独允许的待命是两份独立授权。
+    if (!accountRuntime.standbyActive.value) disconnectWorkbenchForNetworkLoss(CloseReason.FOREGROUND_SERVICE_STOPPED)
 }

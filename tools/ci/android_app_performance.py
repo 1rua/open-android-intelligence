@@ -27,21 +27,6 @@ else:
     from android_performance_sampler import ResourceSampler, parse_meminfo, read_text, utc_now
 
 SCHEMA_VERSION = 1
-# 这些用例只验证受限 Play 渠道；Full 渠道按 ADR-0003 跳过，Play 渠道必须执行。
-EXPECTED_FULL_SKIPS = frozenset({
-    (
-        "com.openandroidintelligence.mobile.plugins.BuiltInCapabilitiesTest",
-        "aChannelWithoutPluginRuntimesReportsEveryCapabilityAsUnavailableWithAReason",
-    ),
-    (
-        "com.openandroidintelligence.mobile.plugins.SmsSendOutcomeHostBusTest",
-        "aRestrictedChannelDeniesRemoteSmsBeforeConfirmationOrSystemSend",
-    ),
-    (
-        "com.openandroidintelligence.mobile.plugins.SmsSendPluginHostTest",
-        "aRestrictedChannelCannotRegisterOrEnableAnInstalledSignedSmsPackage",
-    ),
-})
 UNKNOWN = {"status": "unknown"}
 
 
@@ -286,7 +271,7 @@ def run_failure_reason(run: dict | None) -> str | None:
     return None
 
 
-def compare_manifests(current: dict, baseline: dict, expected_skips: frozenset) -> dict:
+def compare_manifests(current: dict, baseline: dict) -> dict:
     if baseline.get("status") == "failed":
         raise ValueError("基线已明确失败，不能作为验收依据")
     baseline_run_failure = run_failure_reason(baseline.get("run"))
@@ -308,10 +293,9 @@ def compare_manifests(current: dict, baseline: dict, expected_skips: frozenset) 
     added = sorted(set(new) - set(old))
     new_skips = sorted(key for key, status in new.items() if status == "skipped" and old.get(key) != "skipped")
     previous_skips = sorted(key for key, status in old.items() if status == "skipped")
-    unexpected_prior_skips = [key for key in previous_skips if key not in expected_skips]
     skip_state_changed = [key for key in previous_skips if new.get(key) != "skipped"]
-    passed = not (missing or added or new_skips or unexpected_prior_skips or skip_state_changed or current["duplicates"] or current["failures"])
-    return {"status": "passed" if passed else "failed", "missing": missing, "added": added, "new_skips": new_skips, "unexpected_baseline_skips": unexpected_prior_skips, "expected_skip_changed": skip_state_changed}
+    passed = not (missing or added or new_skips or previous_skips or skip_state_changed or current["duplicates"] or current["failures"])
+    return {"status": "passed" if passed else "failed", "missing": missing, "added": added, "new_skips": new_skips, "unexpected_baseline_skips": previous_skips, "expected_skip_changed": skip_state_changed}
 
 
 def validate_test_variant(results: Path, run: dict) -> dict:
@@ -365,13 +349,12 @@ def build_summary(results: Path, profile: Path | None, metrics: Path | None, com
         failed |= selected != actual
     else:
         result["class_selection"] = {**UNKNOWN, "reason": "没有本次规划器的精确类过滤记录，仅核对 XML 与显式基线"}
-    expected_skips = EXPECTED_FULL_SKIPS if variant_valid and results.name == "testFullDebugUnitTest" else frozenset()
-    unexpected_skips = [row for row in manifest["skipped"] if (row["classname"], row["name"]) not in expected_skips]
+    unexpected_skips = manifest["skipped"]
     if unexpected_skips:
         result["unexpected_skips"] = unexpected_skips
         failed = True
     if compare:
-        result["comparison"] = compare_manifests(manifest, json.loads(compare.read_text(encoding="utf-8")), expected_skips)
+        result["comparison"] = compare_manifests(manifest, json.loads(compare.read_text(encoding="utf-8")))
         failed |= result["comparison"]["status"] == "failed"
     run_failure = run_failure_reason(result["run"])
     if run_failure:

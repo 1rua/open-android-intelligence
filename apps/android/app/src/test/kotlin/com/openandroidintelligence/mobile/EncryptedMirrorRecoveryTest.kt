@@ -3,7 +3,7 @@ package com.openandroidintelligence.mobile
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
-import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
+import com.openandroidintelligence.mobile.storage.EncryptedDocuments
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*

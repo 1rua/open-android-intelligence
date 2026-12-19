@@ -1,23 +1,14 @@
 name: Android test lane
 description: >-
-  Runs one Android test lane: checkout, JDK, SDK, Gradle, fixture restore,
+  Runs one Android test lane: checkout, JDK, SDK, Gradle,
   a single Gradle invocation, and failure-evidence upload.
 
-# 为什么是一个 composite action 而不是复制 8 份 YAML：
-# 每个 lane 的差异只有「跑哪些任务」和「是否需要签名插件」，其余全部相同。
-# 复制粘贴会让「某个 lane 忘了下载 fixture」这类错误只在 CI 上暴露。
+# 统一各测试通道的工具版本、依赖恢复、Gradle 参数和失败报告。
 
 inputs:
   lane:
     description: Lane passed to tools/ci/android_tasks.py --group/--shard.
     required: true
-  wasm-artifact:
-    description: >-
-      Artifact name holding the compiled reference WASM plugins. Only the app and
-      play lanes read those payloads; module lanes pass an empty value and skip
-      the download, which keeps them off the fixture build's critical path.
-    required: false
-    default: ''
   app-sections:
     description: >-
       Comma-separated app-test sections to run for the `app-pr` lane, taken from
@@ -65,20 +56,22 @@ runs:
     # that checkout.
 
     - name: 安装固定Remote服务端测试的Node
-      if: inputs.lane == 'android-gateway'
+      if: inputs.lane == 'android-gateway' || contains(inputs.app-sections, 'phone') || (inputs.lane == 'app-pr' && !inputs.app-sections)
       uses: actions/setup-node@v7
       with:
         node-version: '24.18.0'
         cache: npm
-        cache-dependency-path: tools/remote-server/package-lock.json
+        cache-dependency-path: |
+          tools/remote-server/package-lock.json
+          tools/remote-interop/package-lock.json
 
     - name: 安装固定Remote服务端隔离依赖
-      if: inputs.lane == 'android-gateway'
+      if: inputs.lane == 'android-gateway' || contains(inputs.app-sections, 'phone') || (inputs.lane == 'app-pr' && !inputs.app-sections)
       shell: bash
       run: npm ci --prefix tools/remote-server --prefer-offline --no-audit --fund=false
 
-    - name: 安装官方客户端与手机Host互通隔离依赖
-      if: inputs.lane == 'android-gateway'
+    - name: 安装固定 Remote 互通隔离依赖
+      if: inputs.lane == 'android-gateway' || contains(inputs.app-sections, 'phone') || (inputs.lane == 'app-pr' && !inputs.app-sections)
       shell: bash
       run: npm ci --prefix tools/remote-interop --prefer-offline --no-audit --fund=false
 
@@ -110,7 +103,7 @@ runs:
     # user.home 重定向到 apps/android/.gradle/robolectric-home，两处路径一并缓存，
     # 并按 lane 隔离键名避免轻量通道先命中后锁死完整 SDK 缓存。
     - name: Cache Robolectric runtime jars
-      if: inputs.lane != 'phone-mcp-interop' && inputs.lane != 'app-compile'
+      if: inputs.lane != 'app-compile' || contains(inputs.app-sections, 'phone')
       uses: actions/cache@v4
       with:
         path: |
@@ -123,13 +116,6 @@ runs:
           robolectric-${{ runner.os }}-
         # 即使单条测试失败也保留已下载的 Robolectric 运行时依赖，避免下次重跑反复冲击 Maven Central 触发 429。
         save-always: true
-
-    - name: Restore the WASM fixtures
-      if: inputs.wasm-artifact != ''
-      uses: actions/download-artifact@v8
-      with:
-        name: ${{ inputs.wasm-artifact }}
-        path: plugins/target/wasm32-unknown-unknown/release
 
     - name: Install the Gradle wrapper
       shell: bash
@@ -151,12 +137,7 @@ runs:
       run: |
         set -euo pipefail
         case "${{ inputs.lane }}" in
-          phone-mcp-interop)
-            # 使用同一 checkout、JDK/SDK/Gradle 缓存，先编译当前源码再运行原工具。
-            node ../../tools/remote/phone-mcp-interop.ts
-            exit 0
-            ;;
-          android-device|android-platform|android-notifications|android-conversation|android-gateway|android-plugins)
+          android-platform|android-storage|android-conversation|android-gateway)
             planner=(python3 ../../tools/ci/android_tasks.py --group modules --lane "${{ inputs.lane }}")
             ;;
           app-pr)
@@ -172,7 +153,12 @@ runs:
             esac
             ;;
           app-compile)
-            planner=(python3 ../../tools/ci/android_tasks.py --group app-compile)
+            # 手机测试已迁入 App，日常 PR 在同一变体执行定向回归，测试任务同时编译主代码和测试代码。
+            if [[ ",$OAI_APP_SECTIONS," == *,phone,* ]]; then
+              planner=(python3 ../../tools/ci/android_tasks.py --group phone)
+            else
+              planner=(python3 ../../tools/ci/android_tasks.py --group app-compile)
+            fi
             ;;
           play)
             planner=(python3 ../../tools/ci/android_tasks.py --group play)

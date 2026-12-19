@@ -5,7 +5,6 @@ import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.state.Loadable
-import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.encrypted.store.*
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.rpc.*
@@ -150,6 +149,8 @@ private fun RemoteRuntime.publishAgentSelection(request: AgentSelection, catalog
             )
         },
     )
+    channel?.let { remotePhone?.adoptedByChat(it) }
+    remotePhone?.select(account, agent.hostId)
     historyPrefetch?.confirm(account, agent)
     preferences.edit().putString(lastHostBackendKey(account, agent.hostId), agent.backendId.value).apply()
     quickControl.refreshQuickControlBinding(activeThreadRef?.get())

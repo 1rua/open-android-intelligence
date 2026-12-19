@@ -15,8 +15,6 @@ import com.openandroidintelligence.gateway.remote.network.*
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.*
-import com.openandroidintelligence.kernel.*
-import com.openandroidintelligence.mobile.plugins.thirdPartyOnlyHost
 import java.util.concurrent.CopyOnWriteArrayList
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.*
@@ -33,7 +31,6 @@ internal abstract class RemoteConnectionFixture {
     protected val scope = CoroutineScope(root + Dispatchers.Unconfined)
     protected lateinit var account: FakeAccountConnection
     protected lateinit var runtime: RemoteRuntime
-    protected lateinit var grants: PairingGrantStateHolder
     protected val origin = "https://remote.example"
     protected val accountId = "acct-lifecycle"
     protected val key = object : AesGcmKeyProvider {
@@ -70,30 +67,9 @@ internal abstract class RemoteConnectionFixture {
         coldStartOnInit: Boolean = true,
         reconnectRandom: () -> Double = { 0.5 },
     ): RemoteRuntime {
-        val audit = AndroidAuditStore(InMemoryAuditSink())
-        grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
-        val trust = DeveloperTrustMode()
-        val host = thirdPartyOnlyHost(context, grants, trust, NativePluginLoader(trust), "lifecycle-tests")
-        host.attach(
-            PluginKernel(
-                HostEnvelope(host.hostCapabilities),
-                PhoneLimits(host.phoneCapabilities),
-                host.runtimes,
-                audit,
-                trust,
-                host.nativeLoader,
-                host.selector,
-                grants::currentKernelGrant,
-                mediate = host::mediate,
-                authorizeInvocation = host::authorizeKernelInvocation,
-            )
-        )
         return RemoteRuntime(
             context = context,
             scope = customScope,
-            pluginHost = host,
-            grants = grants,
-            confirmLocally = { _, _, _ -> false },
             accountFactory = { customAccount },
             localDocumentKeyProvider = customKeyProvider,
             recoveryPolicy = policy,
@@ -163,7 +139,6 @@ internal abstract class RemoteConnectionFixture {
     protected inner class FakeAccountConnection : RemoteAccountConnection {
         override val account = MutableStateFlow<RemoteActiveAccount?>(null)
         override val state = MutableStateFlow(RemoteAccountConnectionState.READY)
-        override val hostState = MutableStateFlow(RemoteHostConnectionState.ONLINE)
         override val hosts = MutableStateFlow<List<RemoteHostDevice>>(emptyList())
         override val clientControlGeneration = MutableStateFlow(0L)
         private val closureFlow = MutableSharedFlow<RemoteDataConnectionClosure>(extraBufferCapacity = 8, replay = 1)
@@ -201,7 +176,7 @@ internal abstract class RemoteConnectionFixture {
         override fun peekRestorableAccount(): RemoteActiveAccount? = account.value ?: restorableAccount
 
         private fun finishLogin(): RemoteLoginResult = requireNotNull(registration).also { result ->
-            account.value = if (listOf(result.client, result.host).any { it.state == RemoteRoleRegistrationState.REGISTERED })
+            account.value = if (result.client.state == RemoteRoleRegistrationState.REGISTERED)
                 RemoteActiveAccount(origin, accountId, 2) else null
         }
         override suspend fun login(origin: String, email: String, password: String) = finishLogin()
@@ -213,7 +188,6 @@ internal abstract class RemoteConnectionFixture {
             if (restored != null) {
                 account.value = restored
                 state.value = RemoteAccountConnectionState.CONNECTED
-                hostState.value = RemoteHostConnectionState.ONLINE
             }
             restoreGate?.await()
             return restored

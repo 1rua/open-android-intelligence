@@ -3,8 +3,8 @@ name: Development Preview Release
 # 合并进 dev 的提交本身就是一次 push，因此只由 push 触发即可。
 #
 # 开发预览版聚焦快速交付最新验证包：彻底解耦 remote-client.yml 轮询门禁，
-# 由 sign-plugin-packages 完成插件签名后，在 build-and-publish 中一次性完成
-# Full Debug APK 构建、内置插件校验、调试签名校验、产物上传与 GitHub
+# 在 build-and-publish 中一次性完成
+# Full Debug APK 构建、调试签名校验、产物上传与 GitHub
 # Pre-release 覆盖发布；连续推送时取消进行中的旧发布，避免并发覆盖冲突。
 on:
   push:
@@ -22,40 +22,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  sign-plugin-packages:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      signed-artifact-name: ${{ steps.artifact-name.outputs.name }}
-    steps:
-      - name: Checkout release commit
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: ./.github/actions/android-plugins
-        with:
-          signing-key-base64: ${{ secrets.OAI_PLUGIN_SIGNING_KEY_BASE64 }}
-
-      - name: Set signed artifact name
-        id: artifact-name
-        run: echo "name=signed-plugins-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-
-      # 整目录上传,artifact 内含 六个独立授权的 .alp。
-      - name: Upload the signed plugin packages
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.artifact-name.outputs.name }}
-          path: ${{ runner.temp }}/signed-plugins
-          if-no-files-found: error
-          compression-level: 9
-          retention-days: 1
-
   build-and-publish:
-    needs: [sign-plugin-packages]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -142,12 +109,6 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev' && github.event_name != 'workflow_dispatch' }}
-
-      - name: Download the signed plugin packages
-        uses: actions/download-artifact@v8
-        with:
-          name: ${{ needs.sign-plugin-packages.outputs.signed-artifact-name }}
-          path: ${{ runner.temp }}/signed-plugins
 
       - name: 构建并检查完整签名 APK
         env:

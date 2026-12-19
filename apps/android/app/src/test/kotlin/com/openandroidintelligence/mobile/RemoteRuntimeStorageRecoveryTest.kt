@@ -15,7 +15,7 @@ import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.PRIMARY
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.TEST_TIMEOUT
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.agent
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.local
-import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
+import com.openandroidintelligence.mobile.storage.EncryptedDocuments
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking

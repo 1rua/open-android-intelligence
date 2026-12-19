@@ -23,39 +23,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  sign-plugin-packages:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      signed-artifact-name: ${{ steps.artifact-name.outputs.name }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: ./.github/actions/android-plugins
-        with:
-          signing-key-base64: ${{ secrets.OAI_PLUGIN_SIGNING_KEY_BASE64 }}
-
-      - name: Set signed artifact name
-        id: artifact-name
-        run: echo "name=signed-plugins-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-
-      # 整目录上传,artifact 内含 六个独立授权的 .alp。
-      - name: Upload the signed plugin packages
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.artifact-name.outputs.name }}
-          path: ${{ runner.temp }}/signed-plugins
-          if-no-files-found: error
-          compression-level: 9
-          retention-days: 1
-
   apk:
-    needs: sign-plugin-packages
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -96,12 +64,6 @@ jobs:
           # Maven Central / JetBrains 重新拉 Kotlin 编译器（约 16MB），
           # 上游 504 会直接把打包打成失败。
           cache-read-only: false
-
-      - name: Download the signed plugin packages
-        uses: actions/download-artifact@v8
-        with:
-          name: ${{ needs.sign-plugin-packages.outputs.signed-artifact-name }}
-          path: ${{ runner.temp }}/signed-plugins
 
       - name: 构建并检查完整签名 APK
         env:

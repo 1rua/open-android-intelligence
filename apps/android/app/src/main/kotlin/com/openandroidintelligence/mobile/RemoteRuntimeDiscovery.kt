@@ -7,7 +7,6 @@ import com.openandroidintelligence.conversation.data.remote.*
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
-import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.encrypted.store.*
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.network.RemoteHostDevice
@@ -19,8 +18,9 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.withLock
 
-internal fun RemoteRuntime.runtimeDiscover(host: RemoteHostDevice): Job = synchronized(selectionRequestLock) {
-    val request = HostDiscoveryRequest(host, switchGeneration.incrementAndGet(), agentConnection.value.account, networkLossEpoch.get())
+internal fun RemoteRuntime.runtimeDiscover(host: RemoteHostDevice, selectForPhone: Boolean): Job = synchronized(selectionRequestLock) {
+    val request = HostDiscoveryRequest(host, switchGeneration.incrementAndGet(), agentConnection.value.account, networkLossEpoch.get(), selectForPhone)
+    remotePhone?.interruptOpening()
     val previousLoop = reconnectWorker.loop
     val previousJob = activeOperationJob
     scope.launch(start = CoroutineStart.LAZY) {
@@ -41,6 +41,7 @@ private data class HostDiscoveryRequest(
     val ticket: Long,
     val account: RemoteActiveAccount?,
     val lossEpoch: Long,
+    val selectForPhone: Boolean,
 )
 
 private fun RemoteRuntime.ownsDiscovery(request: HostDiscoveryRequest): Boolean =
@@ -89,6 +90,7 @@ private suspend fun RemoteRuntime.discoverHostLocked(request: HostDiscoveryReque
             if (!canPublishDiscovery(request)) return
             val catalog = loadHostDiscoveryCatalog(request, opened) ?: return
             publishDiscoveredHost(request, catalog)
+            if (previousWorkspace == null) borrowed = retainSelectedChannel(request, opened, borrowed)
         }
     } finally {
         try {
@@ -98,6 +100,18 @@ private suspend fun RemoteRuntime.discoverHostLocked(request: HostDiscoveryReque
             if (borrowed == null) restoreAfterDiscovery(request, previousWorkspace, ownError)
         }
     }
+}
+
+/** 用户只选中了电脑时也可接收任务。跨电脑浏览期间仍待原工作台恢复。 */
+private fun RemoteRuntime.retainSelectedChannel(
+    request: HostDiscoveryRequest, opened: RemoteRpcChannel, borrowed: RemoteRpcChannel?,
+): RemoteRpcChannel? {
+    val phone = remotePhone ?: return borrowed
+    val active = request.account ?: return borrowed
+    if (!request.selectForPhone || !canPublishDiscovery(request)) return borrowed
+    phone.select(active, request.host.deviceId)
+    if (borrowed == null) publishMainChannel(opened, carriers(opened))
+    return opened
 }
 
 private suspend fun RemoteRuntime.probeDiscoveryChannel(borrowed: RemoteRpcChannel?): RemoteRpcChannel? {

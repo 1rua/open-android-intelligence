@@ -6,55 +6,29 @@ from pathlib import Path
 from android_tasks import read_regression_sections
 
 # 分组与 app-regression.txt 一致，core 总是运行。
-APP_SECTIONS = ("core", "settings", "conversations", "plugins", "push-notifications")
+APP_SECTIONS = ("core", "settings", "conversations", "phone")
 ALL_APP_SECTIONS = set(APP_SECTIONS)
 
-
 # 没有独立 App 回归分组的模块会影响多个页面，因此覆盖全部分组。
-MODULE_LANE_TO_APP_SECTION = {
-    "notifications": "settings",
-    "conversation": "conversations",
-    "plugins": "plugins",
-}
+MODULE_LANE_TO_APP_SECTION = {"conversation": "conversations"}
 
-# 库改动也应触发消费模块的测试，按各模块 Gradle 声明的依赖维护。
+# 依赖改动同时运行对应消费模块测试，包括助理使用的对话界面与存储测试夹具。
 MODULE_DEPENDENTS = {
-    "gateway-client": ("device", "conversation", "plugins"),
-    "control-ports": ("gateway", "conversation", "plugins", "notifications"),
-    "capability-ports": ("plugins", "notifications"),
-    "platform-kernel": ("conversation", "plugins", "notifications", "device"),
-    "plugin-package": ("plugins",),
-    "plugin-runtime-wasm": ("plugins",),
-    "encrypted-store": ("notifications", "conversation"),
-    "policy-engine": ("notifications", "plugins"),
-    "device-primitives": ("device", "plugins"),
-    "conversation-domain": ("conversation", "plugins"),
-    "ui-resources": ("conversation", "device"),
-    "design-system": ("conversation", "plugins"),
+    "gateway-client": ("conversation", "platform"),
+    "core-model": ("storage", "gateway"),
+    "encrypted-store": ("gateway", "conversation"),
+    "conversation-domain": ("storage", "gateway", "platform"),
+    "conversation-ui": ("platform",),
+    "ui-resources": ("conversation",),
+    "design-system": ("conversation",),
 }
 
 ANDROID_MODULE_LANES = {
-    "control-ports": "device",
-    "capability-ports": "device",
-    "screen-control": "device",
-    "device-primitives": "device",
-    "platform-kernel": "platform",
-    "plugin-package": "plugins",
-    "plugin-runtime-wasm": "plugins",
-    "plugin-ui": "plugins",
     "core-model": "platform",
-    "capability-sync-runtime": "platform",
-    "artifact-ports": "platform",
     "assistant-holder": "platform",
     "ui-resources": "platform",
     "design-system": "platform",
-    "notification-control": "notifications",
-    "notification-host": "notifications",
-    "notification-collector": "notifications",
-    "sms-collector": "notifications",
-    "call-log-collector": "notifications",
-    "policy-engine": "notifications",
-    "encrypted-store": "notifications",
+    "encrypted-store": "storage",
     "conversation-domain": "conversation",
     "conversation-data": "conversation",
     "conversation-ui": "conversation",
@@ -108,16 +82,12 @@ def _mark_android_app(
 
 
 def _add_app_source_sections(rest: str, sections: set[str]) -> None:
-    # 入门和更新功能由设置组覆盖。屏幕授权状态与控制审批还影响其他组。
     if "/onboarding/" in rest or "/updates/" in rest:
         sections.add("settings")
-    if "/screen/" not in rest:
-        return
-    sections.add("push-notifications")
+    if any(part in rest for part in ("/phone/", "/screen/", "/notifications/")):
+        sections.add("phone")
     if rest.endswith("/AccessibilityServiceState.kt"):
         sections.add("settings")
-    if rest.endswith("/TemporaryApprovalCopy.kt"):
-        sections.add("plugins")
 
 
 def app_test_sections(path: str, repository: Path) -> set[str]:
@@ -147,23 +117,18 @@ def app_test_sections(path: str, repository: Path) -> set[str]:
 
 # 从较窄的能力路径到较宽的目录依次匹配，采用第一个命中。
 APP_FEATURE_HINTS = (
-    # 推送和通知也可能在设置目录下，先匹配它们。
-    ("push-notifications", "android-notifications", (
-        "/push/", "/notifications/",
-    )),
-    ("settings", "android-notifications", (
+    ("phone", "android-gateway", ("/phone/",)),
+    ("phone", "android-platform", ("/screen/", "/notifications/")),
+    ("settings", "android-platform", (
         "/settings/", "SettingsScreen", "SettingsNavHost", "SettingsViewModel",
     )),
     ("conversations", "android-conversation", (
         "/conversations/", "/conversation/", "Conversation",
     )),
-    ("plugins", "android-device", (
-        "/plugins/", "Plugin",
-    )),
     ("core", "android-gateway", (
         "/gateway/", "/connection/", "/auth/", "Gateway",
     )),
-    ("core", "android-device", (
+    ("core", "android-platform", (
         "/screen/", "/onboarding/", "Screen",
     )),
 )

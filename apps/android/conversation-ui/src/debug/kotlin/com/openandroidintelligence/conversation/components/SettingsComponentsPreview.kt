@@ -15,6 +15,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import com.openandroidintelligence.ui.resources.R as UiR
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.tooling.preview.PreviewLightDark
 import com.openandroidintelligence.conversation.theme.Dimensions
@@ -45,7 +47,7 @@ private fun SettingsComponentsPreview() {
                     )
                 }
                 SettingsSectionCard {
-                    SettingsCardHeader(title = "配对能力授权清单")
+                    SettingsCardHeader(title = stringResource(UiR.string.capability_settings_title))
                     SettingsSwitchItem(
                         headline = "读取与发送短信",
                         supporting = "限制：每次交互须经手机确认",
@@ -54,17 +56,17 @@ private fun SettingsComponentsPreview() {
                         onCheckedChange = {},
                     )
                     SettingsNavigationItem(
-                        headline = "开发者信任模式",
-                        supporting = "未开启：处于 WASM 沙箱隔离保护状态",
+                        headline = stringResource(UiR.string.capability_screen_title),
+                        supporting = stringResource(UiR.string.capability_status_disabled),
                         icon = Icons.Default.Lock,
                         onClick = {},
                     )
                 }
                 SettingsSectionCard(containerColor = androidx.compose.material3.MaterialTheme.colorScheme.errorContainer) {
-                    SettingsCardHeader(title = "系统级安全熔断")
+                    SettingsCardHeader(title = stringResource(UiR.string.settings_title_security))
                     SettingsListItem(
-                        headline = "一键紧急停用",
-                        supporting = "隔离全部已启用插件并关闭信任模式",
+                        headline = stringResource(UiR.string.phone_stop),
+                        supporting = stringResource(UiR.string.phone_stop_summary),
                         icon = Icons.Default.Warning,
                         tone = SettingsTone.DANGER,
                         onClick = {},

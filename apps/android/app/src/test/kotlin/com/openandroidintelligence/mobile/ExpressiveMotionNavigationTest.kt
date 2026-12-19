@@ -68,17 +68,6 @@ import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.conversation.workbench.WorkbenchScreen
-import com.openandroidintelligence.kernel.AndroidAuditStore
-import com.openandroidintelligence.kernel.CapabilityProviderSelector
-import com.openandroidintelligence.kernel.DeveloperTrustMode
-import com.openandroidintelligence.kernel.HostEnvelope
-import com.openandroidintelligence.kernel.InMemoryAuditSink
-import com.openandroidintelligence.kernel.InMemoryPairingGrantStore
-import com.openandroidintelligence.kernel.NativePluginLoader
-import com.openandroidintelligence.kernel.PairingGrantBinding
-import com.openandroidintelligence.kernel.PairingGrantStateHolder
-import com.openandroidintelligence.kernel.PhoneLimits
-import com.openandroidintelligence.kernel.PluginKernel
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
 import com.openandroidintelligence.ui.resources.R as UiR
@@ -241,7 +230,6 @@ class ExpressiveMotionNavigationTest {
                             open = false
                         },
                         environment = environment,
-                        onRequestScreenCaptureAuthorization = {},
                     ) {
                         TextButton(onClick = { open = true }) { Text("OpenSettingsTrigger") }
                     }
@@ -392,18 +380,18 @@ class ExpressiveMotionNavigationTest {
         compose.onNodeWithText("设置").assertIsDisplayed()
         assertEquals(0, closes)
 
-        // 二级子页（设备能力（测试中） -> 插件管理）：同样采用不透明水平滑入，减少动态下零水平位移
+        // 二级子页（设备能力（测试中） -> 短信）：同样采用不透明水平滑入，减少动态下零水平位移
         compose.onNodeWithText(context.getString(UiR.string.capability_settings_title)).performScrollTo().performClick()
         compose.waitForIdle()
-        val pluginsEntry = compose.onNodeWithTag("capability-entry:plugins")
-        pluginsEntry.performScrollTo()
+        val smsEntry = compose.onNodeWithTag("capability-entry:sms")
+        smsEntry.performScrollTo()
 
         compose.mainClock.autoAdvance = false
-        pluginsEntry.performClick()
+        smsEntry.performClick()
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(MotionSpecs.ReducedMotionCrossfadeDuration.toLong() / 4)
 
-        val secondaryTitle = compose.onNodeWithText("未安装任何插件")
+        val secondaryTitle = compose.onNodeWithTag("capability-core-card:sms")
         val enteringLeft = secondaryTitle.fetchSemanticsNode().positionInRoot.x
         compose.mainClock.autoAdvance = true
         compose.waitForIdle()
@@ -563,7 +551,6 @@ class ExpressiveMotionNavigationTest {
                                     environment = environment,
                                     onBack = close,
                                     presentation = presentation,
-                                    onRequestScreenCaptureAuthorization = {},
                                     hostOpen = settingsOpen,
                                 )
                             },
@@ -762,30 +749,5 @@ class ExpressiveMotionNavigationTest {
         assertEquals("外层宿主进入退场态（hostOpen=false）时不得重入触发 onBack", 0, closes)
     }
 
-    private fun settingsEnvironment(): PlatformSettingsEnvironment {
-        val trust = DeveloperTrustMode()
-        val sink = InMemoryAuditSink()
-        val audit = AndroidAuditStore(sink)
-        val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
-        grants.bind(PairingGrantBinding("https://core.example", "test-account", "test-install"))
-        val kernel = PluginKernel(
-            hostEnvelope = HostEnvelope(emptySet()),
-            phoneLimits = PhoneLimits(emptySet()),
-            runtimes = emptyMap(),
-            audit = audit,
-            trustMode = trust,
-            nativeLoader = NativePluginLoader(trust),
-            providerSelector = CapabilityProviderSelector(emptyMap()),
-            grants = { id -> grants.currentKernelGrant(id) },
-        )
-        return PlatformSettingsEnvironment(
-            trustMode = trust,
-            audit = audit,
-            auditSink = sink,
-            allowDeveloperTrustMode = true,
-            kernel = kernel,
-            pairingGrants = grants,
-            appearance = AppearancePreferences(context),
-        )
-    }
+    private fun settingsEnvironment(): PlatformSettingsEnvironment = nativeTestSettings()
 }

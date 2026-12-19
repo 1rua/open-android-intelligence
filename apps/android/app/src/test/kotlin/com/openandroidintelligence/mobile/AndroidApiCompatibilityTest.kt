@@ -6,7 +6,6 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Bundle
 import androidx.test.core.app.ApplicationProvider
-import com.openandroidintelligence.capability.MediaProjectionCaptureService
 import com.openandroidintelligence.mobile.assistant.parcelFileDescriptor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -27,19 +26,21 @@ class AndroidApiCompatibilityTest {
     }
 
     @Test
-    fun foreground_and_projection_services_keep_their_declared_types() {
+    fun 系统与前台服务保留已注册组件和绑定权限() {
         val packageManager = context.packageManager
         val sessionService = packageManager.getServiceInfo(
             ComponentName(context, AgentSessionForegroundService::class.java),
             PackageManager.GET_META_DATA,
         )
-        val projectionService = packageManager.getServiceInfo(
-            ComponentName(context, MediaProjectionCaptureService::class.java),
+        val accessibilityService = packageManager.getServiceInfo(
+            ComponentName(context, com.openandroidintelligence.screen.ScreenAccessibilityService::class.java),
             PackageManager.GET_META_DATA,
         )
 
         assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, sessionService.foregroundServiceType)
-        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION, projectionService.foregroundServiceType)
+        assertEquals(android.Manifest.permission.BIND_ACCESSIBILITY_SERVICE, accessibilityService.permission)
+        val listener = ComponentName(context, com.openandroidintelligence.notifications.OpenAndroidIntelligenceNotificationListenerService::class.java)
+        assertEquals(android.Manifest.permission.BIND_NOTIFICATION_LISTENER_SERVICE, packageManager.getServiceInfo(listener, 0).permission)
     }
 
     @Test

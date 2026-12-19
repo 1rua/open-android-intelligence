@@ -6,17 +6,15 @@ check the source-level contract that must remain true even when the full Android
 build is unavailable in CI.
 """
 
-from pathlib import Path
 import re
 import unittest
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCTION = (
     ROOT / "core-model" / "src" / "main",
-    ROOT / "capability-ports" / "src" / "main",
-    ROOT / "control-ports" / "src" / "main",
-    ROOT / "artifact-ports" / "src" / "main",
+    ROOT / "encrypted-store" / "src" / "main",
+    ROOT / "gateway-client" / "src" / "main",
 )
 
 
@@ -28,9 +26,8 @@ class TransportBoundaryTest(unittest.TestCase):
             ROOT / "app" / "build.gradle.kts",
             ROOT / "assistant-holder" / "build.gradle.kts",
             ROOT / "gradle" / "mvp-forbidden-surfaces.gradle.kts",
-            ROOT / "artifact-ports" / "build.gradle.kts",
-            ROOT / "artifact-ports" / "src" / "main" / "kotlin" / "com" / "openandroidintelligence" / "artifact" / "ArtifactSelectionPorts.kt",
-            ROOT / "core-model" / "src" / "main" / "kotlin" / "com" / "openandroidintelligence" / "core" / "model" / "TransportContracts.kt",
+            ROOT / "gateway-client" / "build.gradle.kts",
+            ROOT / "core-model" / "build.gradle.kts",
         )
         missing = [str(path.relative_to(ROOT)) for path in expected if not path.is_file()]
         self.assertEqual([], missing)
@@ -43,15 +40,9 @@ class TransportBoundaryTest(unittest.TestCase):
         self.assertRegex(properties, r"(?m)^distributionSha256Sum=[0-9a-f]{64}$")
         self.assertTrue((ROOT / "gradle" / "wrapper" / "gradle-wrapper.jar").is_file())
 
-    def test_closed_contract_modules_are_registered_and_scanned(self):
-        """A source-only module must still be compiled and covered by no-VPN CI.
-
-        Leaving a contract directory out of settings makes its Kotlin code
-        invisible to Gradle, while omitting it from the root gate lets a later
-        adapter add a forbidden network surface without being rejected.
-        """
+    def test_network_owner_and_contracts_are_registered(self):
         settings = (ROOT / "settings.gradle.kts").read_text(encoding="utf-8")
-        for module in ("artifact-ports", "capability-ports", "control-ports"):
+        for module in ("core-model", "gateway-client", "encrypted-store"):
             self.assertIn(f'":{module}"', settings, module)
 
     def test_no_vpn_gate_covers_production_sources(self):
@@ -73,14 +64,6 @@ class TransportBoundaryTest(unittest.TestCase):
         for token in ("Socket", "ServerSocket", "DatagramSocket", "URLConnection", "WebSocket", "HttpClient"):
             self.assertIn(token, gate)
 
-    def test_transport_interfaces_do_not_accept_endpoints(self):
-        source = (ROOT / "core-model" / "src" / "main" / "kotlin" / "com" / "openandroidintelligence" / "core" / "model" / "TransportContracts.kt").read_text(encoding="utf-8")
-        interface_block = re.search(r"interface PairedBridgeTransport.*?^}\s*$", source, re.MULTILINE | re.DOTALL)
-        self.assertIsNotNone(interface_block)
-        block = interface_block.group(0)
-        self.assertIn("open(binding: VerifiedPairingTransportBinding)", block)
-        self.assertNotRegex(block, r"\b(host|port|url|socket|route|dns|endpoint)\b")
-
     def test_package_namespaces_are_distinct(self):
         app_build = (ROOT / "app" / "build.gradle.kts").read_text(encoding="utf-8")
         holder_build = (ROOT / "assistant-holder" / "build.gradle.kts").read_text(encoding="utf-8")
@@ -98,7 +81,7 @@ class TransportBoundaryTest(unittest.TestCase):
         self.assertIn("AssistantSessionService", holder_source)
 
     def test_no_active_modules_depend_on_legacy_tailnet(self):
-        for module in ("app", "assistant-holder", "core-model", "policy-engine", "notification-collector", "encrypted-store"):
+        for module in ("app", "assistant-holder", "core-model", "gateway-client", "conversation-data", "encrypted-store"):
             source = (ROOT / module / "build.gradle.kts").read_text(encoding="utf-8")
             production_dependencies = re.findall(r"^\s*implementation\((.+)\)", source, re.MULTILINE)
             self.assertNotIn('project(":tailnet-core")', production_dependencies, module)

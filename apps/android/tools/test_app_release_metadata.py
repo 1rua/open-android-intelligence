@@ -339,11 +339,8 @@ class AppReleaseMetadataTest(unittest.TestCase):
         self.assertIn("workflow_dispatch", dev_triggers)
         self.assertNotIn("allow-unsafe-pr-checkout:", dev_workflow)
         self.assertNotIn("should-release", dev_workflow)
-        self.assertIn("sign-plugin-packages:", dev_workflow)
         self.assertIn("build-and-publish:", dev_workflow)
-        self.assertIn("actions/download-artifact@v8", dev_workflow)
-        self.assertIn("signed-plugins-$GITHUB_RUN_ATTEMPT", dev_workflow)
-        self.assertIn("needs.sign-plugin-packages.outputs.signed-artifact-name", dev_workflow)
+        self.assertIn("bash apps/android/tools/build_distribution_apk.sh debug", dev_workflow)
         build_and_publish_job = dev_workflow.split("  build-and-publish:", 1)[1]
         self.assertIn("contents: write", build_and_publish_job)
         self.assertIn("pull-requests: read", build_and_publish_job)
@@ -370,8 +367,6 @@ class AppReleaseMetadataTest(unittest.TestCase):
         self.assertIn("cancel-in-progress: false", release_workflow)
         self.assertIn("contents: write", release_workflow)
         self.assertIn("pull-requests: read", release_workflow)
-        self.assertIn("sign-plugin-packages:", release_workflow)
-        self.assertIn("signed-plugins-$GITHUB_RUN_ATTEMPT", release_workflow)
         self.assertIn("stable-apk-inputs-$GITHUB_RUN_ATTEMPT", release_workflow)
         self.assertIn("stable-release-assets-$GITHUB_RUN_ATTEMPT", release_workflow)
         stable_build_job = release_workflow.split("  build-stable-apk:", 1)[1].split("  verify-stable-apk:", 1)[0]

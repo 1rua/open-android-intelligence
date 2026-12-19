@@ -1,6 +1,8 @@
 package com.openandroidintelligence.mobile
 
 import android.content.Context
+import com.openandroidintelligence.mobile.phone.PhoneActions
+import com.openandroidintelligence.mobile.phone.transport.RemotePhoneRuntime
 import com.openandroidintelligence.mobile.diagnostics.RuntimeDiagnostics
 import com.openandroidintelligence.mobile.diagnostics.WorkbenchConnectionTrace
 import com.openandroidintelligence.mobile.diagnostics.WorkbenchConnectionTrace.ReconnectReason
@@ -13,24 +15,14 @@ import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.state.AssistantDraftSnapshot
 import com.openandroidintelligence.conversation.state.WorkbenchController
-import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.encrypted.store.*
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
-import com.openandroidintelligence.gateway.remote.facade.PhoneRemoteRpcHostHandler
 import com.openandroidintelligence.gateway.remote.network.RemoteHostDevice
 import com.openandroidintelligence.gateway.remote.network.RemotePrefetchNetwork
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.schema.Json
-import com.openandroidintelligence.gateway.schema.JsonValue
-import com.openandroidintelligence.kernel.PairingGrantStateHolder
 import com.openandroidintelligence.mobile.assistant.*
 import com.openandroidintelligence.mobile.conversations.*
-import com.openandroidintelligence.mobile.plugins.DeviceCapabilitySyncState
-import com.openandroidintelligence.mobile.plugins.ProductionPluginHost
-import com.openandroidintelligence.mobile.plugins.RemotePhoneControlComposition
-import com.openandroidintelligence.mobile.push.PushDirectoryNetwork
-import com.openandroidintelligence.mobile.push.RemotePushDirectory
-import com.openandroidintelligence.mobile.push.RemotePushIdentity
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -44,10 +36,8 @@ import kotlin.random.Random
 class RemoteRuntime(
     internal val context: Context,
     internal val scope: CoroutineScope,
-    private val pluginHost: ProductionPluginHost,
-    private val grants: PairingGrantStateHolder,
-    private val confirmLocally: (suspend (String, String, String) -> Boolean)? = null,
-    accountFactory: (RemoteRpcHostHandler) -> RemoteAccountConnection = { ProductionRemoteAccountConnection(context, scope, it) },
+    phoneActions: PhoneActions? = null,
+    accountFactory: () -> RemoteAccountConnection = { ProductionRemoteAccountConnection(context, scope) },
     internal val localDocumentKeyProvider: AesGcmKeyProvider? = null,
     internal val recoveryPolicy: ConnectionRecoveryPolicy = ConnectionRecoveryPolicy(),
     internal val clock: () -> Long = System::currentTimeMillis,
@@ -69,8 +59,6 @@ class RemoteRuntime(
 
     internal val mutableController = MutableStateFlow<WorkbenchController?>(null)
     val controller: StateFlow<WorkbenchController?> = mutableController.asStateFlow()
-
-    val deviceCapabilityState = MutableStateFlow(DeviceCapabilitySyncState())
 
     internal val selection = Mutex()
     internal val selectionRequestLock = Any()
@@ -94,32 +82,8 @@ class RemoteRuntime(
     )
     internal val cachedWorkspacesByAgent = LinkedHashMap<AgentKey, List<RemoteWorkspace>>()
 
-    internal val phone by lazy {
-        confirmLocally?.let { RemotePhoneControlComposition(context, scope, pluginHost, grants, it, localDocumentKeyProvider) }
-            ?: RemotePhoneControlComposition(context, scope, pluginHost, grants, metadataKeyProvider = localDocumentKeyProvider)
-    }
-
-    internal data class Registered(val access: ControlAccessBinding, val registration: AutoCloseable)
-    internal val registrationLock = Any()
-    internal val registered = mutableMapOf<RemoteRpcConnectionScope, Registered>()
-    private val handler = object : RemoteRpcHostHandler {
-        private val delegate = lazy { PhoneRemoteRpcHostHandler(scope, phone.router, ::access) }
-        override suspend fun invoke(scope: RemoteRpcConnectionScope, method: String, params: JsonValue.JObject) =
-            delegate.value.invoke(scope, method, params)
-        override fun events(scope: RemoteRpcConnectionScope) = flow { emitAll(delegate.value.events(scope)) }
-        override suspend fun failEventStreams(scope: RemoteRpcConnectionScope, emitFailure: suspend (RemoteRpcEvent) -> Unit) =
-            delegate.value.failEventStreams(scope, emitFailure)
-        override fun connectionClosed(scope: RemoteRpcConnectionScope) {
-            val retired = synchronized(registrationLock) {
-                registered.remove(scope)?.also { it.access.retirePresentation() }
-            }
-            // 取消与授权清理可能回调执行总线，不能占用登记锁。
-            try { if (delegate.isInitialized()) delegate.value.disconnect(scope) }
-            finally { retired?.registration?.close() }
-        }
-    }
-
-    val accountRuntime = accountFactory(handler)
+    val accountRuntime = accountFactory()
+    internal val remotePhone = phoneActions?.let { RemotePhoneRuntime(this, it) }
     internal val historyPrefetch by lazy { (accountRuntime as? ProductionRemoteAccountConnection)?.let { account ->
         RemoteHistoryPrefetch(context, account, ::prefetchCarriers, ::allowsHistoryPrefetch, ::openPrefetchMirror,
             RemoteHistoryPrefetchBatch(clock, delayFn))
@@ -242,7 +206,6 @@ class RemoteRuntime(
     internal val backgroundOwnership = Any()
     internal var ownerActive = false
     @Volatile internal var networkConnected = true
-    internal val pushDirectoryNetwork = MutableStateFlow(PushDirectoryNetwork())
     internal val networkLossEpoch = AtomicLong(0L)
     internal val handledNetworkLossEpoch = AtomicLong(0L)
     internal var workObserver: Job? = null
@@ -280,6 +243,7 @@ class RemoteRuntime(
 
     init {
         observeRuntimeState()
+        remotePhone?.start()
         if (coldStartOnInit) prepareForUi()
     }
 
@@ -295,15 +259,11 @@ class RemoteRuntime(
                 ?: agentConnection.value.activeAgentName
         }
 
-    internal val pushDirectory: RemotePushDirectory by lazy {
-        RemotePushDirectory(
-            workbench = agentConnection,
-            network = pushDirectoryNetwork,
-            connection = accountRuntime,
-            identity = RemotePushIdentity(context),
-            carriers = ::carriers,
-            backendName = ::backendDisplayName,
-        )
+    /** 待命仅恢复 Client 和上次授权的电脑，无需聊天控制器。 */
+    internal suspend fun restoreForStandby(): RemoteActiveAccount? {
+        val active = accountRuntime.restoreForStandby() ?: return null
+        if (!foreground) clientActivity.idle()
+        return active
     }
 
     fun followBackgroundJob(jobId: String): Job = quickControl.followBackgroundJob(jobId)
@@ -356,7 +316,10 @@ class RemoteRuntime(
     fun restoreSessionIfAvailable(): Job = runtimeRestoreSessionIfAvailable()
 
     /** 发现目标 Host 上的所有可用 Agent 与工作区；跨 Host 时不影响既有控制器停留会话页。 */
-    fun discover(host: RemoteHostDevice): Job = runtimeDiscover(host)
+    fun discover(host: RemoteHostDevice): Job = runtimeDiscover(host, selectForPhone = true)
+
+    /** 自动加载唯一在线电脑的目录，不能据此授予手机操作权限。 */
+    internal fun inspectAvailableAgents(host: RemoteHostDevice): Job = runtimeDiscover(host, selectForPhone = false)
 
     /** 切换选定 Agent：跨 Host 与同 Host 跨 Backend 均可随时即时生效，绝不先清空 controller 踢回登录页。 */
     fun selectAgent(

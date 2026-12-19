@@ -68,62 +68,6 @@ class HttpsResourceClientTest {
             assertEquals(3, server.requestCount)
         }
     }
-    @Test fun `未修改状态和响应头交给真实代理逐跳裁决且跨host不泄漏凭据`() = runBlocking {
-        val certificate = HeldCertificate.Builder().commonName("first.example")
-            .addSubjectAlternativeName("first.example").addSubjectAlternativeName("second.example").build()
-        val keys = HandshakeCertificates.Builder().heldCertificate(certificate).build()
-        val trust = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
-        val server = MockWebServer()
-        server.useHttps(keys.sslSocketFactory(), false)
-        server.start()
-        try {
-            val client = HttpsResourceClient(OkHttpClient.Builder()
-                .sslSocketFactory(trust.sslSocketFactory(), trust.trustManager)
-                .dns(object : okhttp3.Dns {
-                    override fun lookup(hostname: String): List<java.net.InetAddress> =
-                        listOf(java.net.InetAddress.getByName("127.0.0.1"))
-                }).build())
-            val transport = object : com.openandroidintelligence.kernel.MediatedTransport {
-                override fun exchange(request: com.openandroidintelligence.kernel.MediatedRequest) = runBlocking {
-                    // 仅把策略的标准HTTPS端口映射到测试服务器；TLS仍验证每跳真实主机名。
-                    val result = client.exchange("https://${request.host}:${server.port}${request.pathAndQuery}",
-                        request.method, request.headers.toList(), request.body ?: ByteArray(0), maximumBytes = request.maximumResponseBytes)
-                    com.openandroidintelligence.kernel.MediatedResponse(result.status, result.headers.toMap(), result.body)
-                }
-            }
-            fun proxy(hosts: Set<String>) = com.openandroidintelligence.kernel.MediatedNetworkProxy(
-                com.openandroidintelligence.kernel.NetworkAllowlist(hosts, setOf("GET")), transport, 1_000_000)
-            fun request() = com.openandroidintelligence.kernel.MediatedRequest("https", "first.example", 443, "GET", "/start",
-                mapOf("Authorization" to "Bearer plugin-owned", "Cookie" to "plugin-owned=one"), null)
-            server.enqueue(MockResponse().setResponseCode(302).addHeader("Location", "/same-host"))
-            server.enqueue(MockResponse().setBody("same"))
-            assertEquals("same", proxy(setOf("first.example")).exchange(request()).body.decodeToString())
-            assertEquals("/start", server.takeRequest().path)
-            val sameHost = server.takeRequest()
-            assertEquals("/same-host", sameHost.path)
-            assertEquals("Bearer plugin-owned", sameHost.getHeader("Authorization"))
-
-            server.enqueue(MockResponse().setResponseCode(302).addHeader("Location", "https://second.example/approved"))
-            server.enqueue(MockResponse().setBody("approved"))
-            assertEquals("approved", proxy(setOf("first.example", "second.example")).exchange(request()).body.decodeToString())
-            server.takeRequest()
-            val crossHost = server.takeRequest()
-            assertEquals("/approved", crossHost.path)
-            for (header in listOf("Authorization", "Cookie", "Proxy-Authorization", "X-OAI-Signature")) assertNull(crossHost.getHeader(header))
-
-            server.enqueue(MockResponse().setResponseCode(302).addHeader("Location", "https://outside.example/denied"))
-            val failure = runCatching { proxy(setOf("first.example")).exchange(request()) }.exceptionOrNull()
-            assertEquals("NETWORK_DENIED:HOST_NOT_ALLOWED", failure?.message)
-            assertEquals("/start", server.takeRequest().path)
-            assertNull(server.takeRequest(100, TimeUnit.MILLISECONDS))
-
-            server.enqueue(MockResponse().setResponseCode(304).addHeader("ETag", "fixed-version"))
-            val unchanged = proxy(setOf("first.example")).exchange(request())
-            assertEquals(304, unchanged.status)
-            assertEquals("fixed-version", unchanged.headers.entries.single { it.key.equals("ETag", ignoreCase = true) }.value)
-            assertEquals(0, unchanged.body.size)
-        } finally { server.shutdown() }
-    }
     @Test fun `重复响应头和无效pin格式不能静默折叠`() = runBlocking {
         server { server ->
             server.enqueue(MockResponse().setBody("a").addHeader("Content-Type", "text/plain").addHeader("Content-Type", "application/json"))

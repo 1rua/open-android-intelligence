@@ -9,11 +9,9 @@ import com.openandroidintelligence.gateway.remote.auth.readProtectedCredential
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityLockedException
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityPersistence
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityProtector
-import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityStore
 import com.openandroidintelligence.gateway.remote.auth.safeRoleErrorCode
 import com.openandroidintelligence.gateway.remote.identity.RemoteIdentityScope
 import com.openandroidintelligence.gateway.remote.identity.RemoteRole
-import com.openandroidintelligence.gateway.remote.identity.RemoteRoleCredential
 import com.openandroidintelligence.gateway.remote.protocol.RemoteBase64Url
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
@@ -72,7 +70,7 @@ data class RemoteActiveAccount(val origin: String, val accountId: String, val ep
 internal const val REMOTE_HOST_STANDBY_RECORD = "remote-host-standby-v1"
 
 /**
- * 两个角色与活动账号/撤销代际位于同一个加密 AtomicFile 信封，所有读改写受文件锁保护。
+ * 设备凭据与活动账号/撤销代际位于同一个加密 AtomicFile 信封，所有读改写受文件锁保护。
  * 退出先提交 inactive 与更高代际；角色清理失败或进程重启都不能重新恢复旧活动账号。
  */
 class RemoteCredentialVault internal constructor(
@@ -132,9 +130,6 @@ class RemoteCredentialVault internal constructor(
         save(state.copy(records = state.records + (key to RemoteBase64Url.encode(value))))
     }
 
-    /** 只向投递层公开绑定核验结果。设备票据和密钥留在账号层。 */
-    fun matchesPushClientTrust(account: RemoteActiveAccount, client: String, clientKey: String, host: String, hostKey: String): Boolean =
-        RemotePushClientCredentialStore(this).matches(account, client, clientKey, host, hostKey)
     fun beginLoginAttempt(): String { loginFence.block(); return loginFence.allowNewAttempt() }
     fun cancelLoginAttempt(id: String) = loginFence.cancelAttempt(id)
     fun requireLoginAttempt(id: String) = loginFence.requirePending(id)
@@ -145,20 +140,16 @@ class RemoteCredentialVault internal constructor(
             !processFailClosed(it) && (it.loginAttemptId == null || loginFence.authorized(it.loginAttemptId))
         }
     }
-    internal data class RoleFailures(val clientRegistration: String? = null, val hostRegistration: String? = null,
-        val hostStop: RemoteHostFailure? = null, val clientStop: String? = null)
+    internal data class RoleFailures(val clientRegistration: String? = null, val clientStop: String? = null)
 
     internal fun roleFailures(account: RemoteActiveAccount): RoleFailures = locked {
         val state = load()
         check(state.active == account) { "REMOTE_AUTHORIZATION_SUPERSEDED" }
         val terminal = remoteOperation { loadRoleTerminal(account) }.getOrElse {
             recordRemoteFailure(ROLE_TERMINAL_UNAVAILABLE, it)
-            val failedClosed = RemoteHostFailure(RemoteHostFailureStage.CONTROL, ROLE_TERMINAL_UNAVAILABLE)
-            return@locked state.failures.copy(clientStop = state.failures.clientStop ?: ROLE_TERMINAL_UNAVAILABLE,
-                hostStop = state.failures.hostStop ?: failedClosed)
+            return@locked state.failures.copy(clientStop = state.failures.clientStop ?: ROLE_TERMINAL_UNAVAILABLE)
         }
-        state.failures.copy(clientStop = terminal?.client ?: state.failures.clientStop,
-            hostStop = terminal?.host ?: state.failures.hostStop)
+        state.failures.copy(clientStop = terminal?.client ?: state.failures.clientStop)
     }
     internal fun stopClientUntilLogin(account: RemoteActiveAccount, code: String) = locked {
         val state = load()
@@ -166,70 +157,6 @@ class RemoteCredentialVault internal constructor(
         val safe = safeRoleErrorCode(code, "CONNECTION_FAILED")
         val updated = state.copy(failures = state.failures.copy(clientStop = safe))
         persistRoleTerminal(updated, account, { it.copy(client = safe) })
-    }
-    internal fun stopHostUntilLogin(account: RemoteActiveAccount, failure: RemoteHostFailure) = locked {
-        val state = load()
-        if (state.active != account) return@locked
-        val safe = failure.copy(code = safeRoleErrorCode(failure.code, "CONTROL_CONNECTION_FAILED"))
-        val updated = state.copy(failures = state.failures.copy(hostStop = safe))
-        persistRoleTerminal(updated, account, { it.copy(host = safe) })
-    }
-    internal sealed interface HostRegistrationCommitResult {
-        data object Committed : HostRegistrationCommitResult
-        data object NotEligible : HostRegistrationCommitResult
-        data object CredentialsLocked : HostRegistrationCommitResult
-        data object ExistingHostConflict : HostRegistrationCommitResult
-        data object IdentityConflict : HostRegistrationCommitResult
-    }
-    /**
-     * 首次 Host 注册补偿只在仍有效的同一授权 epoch 内执行，并把 Host 凭据与清除暂态注册标记合并成一次提交。
-     * 提交结果区分暂锁、冲突与失去资格，供运行时决定是否保留同一次注册响应。
-     */
-    internal fun completeHostRegistration(account: RemoteActiveAccount, credential: RemoteRoleCredential): HostRegistrationCommitResult = locked {
-        if (!authorizationCurrent(account)) return@locked HostRegistrationCommitResult.NotEligible
-        try {
-            val state = load()
-            if (!state.eligible(account)) return@locked HostRegistrationCommitResult.NotEligible
-            val terminal = remoteOperation { loadRoleTerminal(account) }.getOrElse {
-                recordRemoteFailure(ROLE_TERMINAL_UNAVAILABLE, it)
-                return@locked HostRegistrationCommitResult.NotEligible
-            }
-            if (terminal?.client != null || terminal?.host != null) return@locked HostRegistrationCommitResult.NotEligible
-            commitRegistration(state, account, credential)
-        } catch (failure: RemoteIdentityLockedException) {
-            recordRemoteFailure("REMOTE_IDENTITY_LOCKED", failure)
-            HostRegistrationCommitResult.CredentialsLocked
-        }
-    }
-
-    private fun State.eligible(account: RemoteActiveAccount): Boolean =
-        active == account && failures.clientRegistration == null && failures.clientStop == null &&
-            failures.hostStop == null && failures.hostRegistration in RETRYABLE_HOST_REGISTRATION_ERRORS
-
-    private fun commitRegistration(
-        state: State, account: RemoteActiveAccount, credential: RemoteRoleCredential,
-    ): HostRegistrationCommitResult {
-        val clientScope = RemoteIdentityScope(account.origin, account.accountId, RemoteRole.CLIENT)
-        val hostScope = RemoteIdentityScope(account.origin, account.accountId, RemoteRole.HOST)
-        if (state.records.containsKey(hostScope.storageKey)) return HostRegistrationCommitResult.ExistingHostConflict
-        val clientCredential = remoteOperation {
-            RemoteIdentityStore(ReadOnlyRecords(state.records), protector).load(clientScope)
-        }.getOrElse {
-            if (it is RemoteIdentityLockedException) throw it
-            recordRemoteFailure("HOST_REGISTRATION_INELIGIBLE", it)
-            return HostRegistrationCommitResult.NotEligible
-        } ?: return HostRegistrationCommitResult.NotEligible
-        if (clientCredential.identity.deviceId == credential.identity.deviceId ||
-            MessageDigest.isEqual(clientCredential.identity.publicKey, credential.identity.publicKey)) {
-            return HostRegistrationCommitResult.IdentityConflict
-        }
-
-        val failures = state.failures.copy(hostRegistration = null)
-        val snapshot = HostRegistrationCommit(state, failures, hostScope.storageKey, ::save)
-        val registrationStore = RemoteIdentityStore(snapshot, protector)
-        val ticket = registrationStore.beginRegistration(account.origin, account.accountId)
-        registrationStore.commitRegistration(ticket, hostScope, credential)
-        return if (snapshot.committed()) HostRegistrationCommitResult.Committed else HostRegistrationCommitResult.NotEligible
     }
     /** 仅用于角色终态围栏本身也不可用时；账号级失败关闭，下一次显式登录建立新 epoch。 */
     internal fun failClosed(account: RemoteActiveAccount) = locked {
@@ -239,24 +166,20 @@ class RemoteCredentialVault internal constructor(
     private fun revokeActiveLocked(): Long {
         saveRevocation(true)
         val state = load(); val next = Math.addExact(state.epoch, 1)
-        val records = state.active?.let { state.records - RemotePushClientCredentialStore.credentialKey(it) } ?: state.records
-        save(state.copy(epoch = next, active = null, records = records - REMOTE_HOST_STANDBY_RECORD, failures = RoleFailures()))
+        save(state.copy(epoch = next, active = null, records = state.records.withoutActiveAccess(), failures = RoleFailures()))
         saveRevocation(false)
         return next
     }
     fun activate(origin: String, accountId: String, expectedEpoch: Long, loginAttemptId: String? = null,
-        clientRegistrationError: String? = null, hostRegistrationError: String? = null): RemoteActiveAccount = locked {
+        clientRegistrationError: String? = null): RemoteActiveAccount = locked {
         check(!revocationPending()) { "REMOTE_LOGOUT_INCOMPLETE" }
         val state = load()
         check(state.epoch == expectedEpoch) { "REMOTE_AUTHORIZATION_SUPERSEDED" }
         loginAttemptId?.let(loginFence::requirePending)
         val account = RemoteActiveAccount(origin, accountId, expectedEpoch, loginAttemptId)
-        // 角色登记失败时同步清除该角色的旧票据，避免上次取消登录的凭据随另一角色激活。
-        val records = state.records - listOfNotNull(
-            clientRegistrationError?.let { RemoteIdentityScope(origin, accountId, RemoteRole.CLIENT).storageKey },
-            hostRegistrationError?.let { RemoteIdentityScope(origin, accountId, RemoteRole.HOST).storageKey },
-        )
-        save(state.copy(active = account, records = records, failures = RoleFailures(clientRegistrationError, hostRegistrationError)))
+        val records = if (clientRegistrationError == null) state.records else
+            state.records - RemoteIdentityScope(origin, accountId, RemoteRole.CLIENT).storageKey
+        save(state.copy(active = account, records = records, failures = RoleFailures(clientRegistrationError)))
         var activated = false
         try {
             loginAttemptId?.let(loginFence::complete)
@@ -285,7 +208,7 @@ class RemoteCredentialVault internal constructor(
         }
     }
     private data class RoleTerminal(val epoch: Long, val account: String,
-        val client: String? = null, val host: RemoteHostFailure? = null)
+        val client: String? = null)
     private fun loadRoleTerminal(account: RemoteActiveAccount): RoleTerminal? {
         val bytes = roleTerminal.readCredential({
             check(!roleTerminal.baseFile.exists()) { ROLE_TERMINAL_UNAVAILABLE }
@@ -296,8 +219,7 @@ class RemoteCredentialVault internal constructor(
         val epoch = value.longValue("epoch")
         val accountFingerprint = value.requiredText("account")
         check(epoch >= 0 && accountFingerprint.matches(Regex("[0-9a-f]{64}"))) { ROLE_TERMINAL_UNAVAILABLE }
-        val host = decodeHostTerminal(value.value("host"))
-        val terminal = RoleTerminal(epoch, accountFingerprint, value.optionalText("client")?.let(::checkTerminalCode), host)
+        val terminal = RoleTerminal(epoch, accountFingerprint, value.optionalText("client")?.let(::checkTerminalCode))
         check(epoch <= account.epoch) { ROLE_TERMINAL_UNAVAILABLE }
         return terminal.takeIf { it.epoch == account.epoch && it.account == accountKey(account) }
     }
@@ -307,19 +229,11 @@ class RemoteCredentialVault internal constructor(
         return code
     }
 
-    private fun decodeHostTerminal(row: JsonValue): RemoteHostFailure? {
-        if (row == JsonValue.JNull) return null
-        val fields = row.objectValue()
-        val code = checkTerminalCode(fields.requiredText("code"))
-        return RemoteHostFailure(RemoteHostFailureStage.valueOf(fields.requiredText("stage")), code)
-    }
-
     private fun updateRoleTerminal(account: RemoteActiveAccount, update: (RoleTerminal) -> RoleTerminal) {
         val current = remoteOperation { loadRoleTerminal(account) }.getOrElse {
             recordRemoteFailure(ROLE_TERMINAL_UNAVAILABLE, it)
-            // 围栏损坏或超前时不能猜测旧状态，直接把本 epoch 两个角色一起失败关闭后原子重写。
-            RoleTerminal(account.epoch, accountKey(account), ROLE_TERMINAL_UNAVAILABLE,
-                RemoteHostFailure(RemoteHostFailureStage.CONTROL, ROLE_TERMINAL_UNAVAILABLE))
+            // 损坏记录无法证明当前授权仍然有效。
+            RoleTerminal(account.epoch, accountKey(account), ROLE_TERMINAL_UNAVAILABLE)
         } ?: RoleTerminal(account.epoch, accountKey(account))
         saveRoleTerminal(update(current))
     }
@@ -331,7 +245,7 @@ class RemoteCredentialVault internal constructor(
     }
     private fun saveRoleTerminal(state: RoleTerminal) {
         val bytes = Json.canonical(obj("v" to 1, "epoch" to state.epoch, "account" to state.account,
-            "client" to state.client, "host" to state.host?.let { obj("stage" to it.stage.name, "code" to it.code) })).encodeToByteArray()
+            "client" to state.client)).encodeToByteArray()
         roleTerminal.commitCredential(bytes, ROLE_TERMINAL_UNAVAILABLE, commitRoleTerminal)
     }
     private fun failClosedLocked(account: RemoteActiveAccount): Nothing {
@@ -348,7 +262,7 @@ class RemoteCredentialVault internal constructor(
         }.isSuccess
         val inactiveSaved = remoteOperation {
             val state = current ?: return
-            val records = state.records - RemotePushClientCredentialStore.credentialKey(account)
+            val records = state.records.withoutActiveAccess()
             save(state.copy(epoch = Math.addExact(state.epoch, 1), active = null, records = records, failures = RoleFailures()))
         }.onFailure { recordRemoteFailure("REMOTE_REVOCATION_SAVE_FAILED", it) }.isSuccess
         if (markerStaged && inactiveSaved) remoteOperation { saveRevocation(false) }
@@ -359,25 +273,9 @@ class RemoteCredentialVault internal constructor(
         .joinToString("") { "%02x".format(it.toInt() and 0xff) }
     private fun processKey(account: RemoteActiveAccount) = "${lockFile.canonicalPath}\u0000${accountKey(account)}"
     private fun processFailClosed(account: RemoteActiveAccount) = processKey(account) in processFailedClosed
-    /** 只短暂借用已受控的凭据快照解码；Store 的写入能力由单独适配器受限暴露。 */
-    private class ReadOnlyRecords(private val records: Map<String, String>) : RemoteIdentityPersistence {
-        override fun read(scopeKey: String): ByteArray? = records[scopeKey]?.let(RemoteBase64Url::decode)
-        override fun writeAtomic(scopeKey: String, value: ByteArray): Unit = error("REMOTE_CLIENT_READ_INVALID")
-        override fun clear(scopeKey: String): Unit = error("REMOTE_CLIENT_READ_INVALID")
-    }
-    /** 单次 Host 写入适配器复用 Store 的 peer pin 合并与编码，并原子合并清除暂态注册标记。 */
-    private class HostRegistrationCommit(private val state: State, private val failures: RoleFailures,
-        private val hostScopeKey: String, private val commit: (State) -> Unit) : RemoteIdentityPersistence {
-        private var written = false
-        override fun read(scopeKey: String): ByteArray? = state.records[scopeKey]?.let(RemoteBase64Url::decode)
-        override fun writeAtomic(scopeKey: String, value: ByteArray) {
-            check(scopeKey == hostScopeKey && !written) { "REMOTE_HOST_REGISTRATION_WRITE_INVALID" }
-            written = true
-            commit(state.copy(records = state.records + (scopeKey to RemoteBase64Url.encode(value)), failures = failures))
-        }
-        override fun clear(scopeKey: String): Unit = error("REMOTE_HOST_REGISTRATION_CLEAR_INVALID")
-        fun committed() = written
-    }
+    private fun Map<String, String>.withoutActiveAccess() =
+        filterKeys { it != REMOTE_HOST_STANDBY_RECORD && !it.startsWith(ACCOUNT_RECORD_PREFIX) && !it.startsWith("push-client:") }
+
     private data class State(val epoch: Long = 0, val active: RemoteActiveAccount? = null, val records: Map<String, String> = emptyMap(),
         val failures: RoleFailures = RoleFailures())
     private fun load(): State {
@@ -395,15 +293,11 @@ class RemoteCredentialVault internal constructor(
             RemoteActiveAccount(it.requiredText("origin"), it.requiredText("accountId"), epoch, it.optionalText("loginAttemptId"))
         } }
         val records = value.value("records").objectValue().fields.associate { (key, v) -> key to ((v as? JsonValue.JString) ?: error("INVALID_MESSAGE")).value }
-        return State(epoch, active, records, RoleFailures(value.optionalText("clientRegistrationError"),
-            value.optionalText("hostRegistrationError"), value.optionalText("hostStop")?.let { code ->
-                RemoteHostFailure(RemoteHostFailureStage.valueOf(value.requiredText("hostStopStage")), code)
-            }, value.optionalText("clientStop")))
+        return State(epoch, active, records, RoleFailures(value.optionalText("clientRegistrationError"), value.optionalText("clientStop")))
     }
     private fun save(state: State) {
         val plain = Json.canonical(obj("v" to 1, "epoch" to state.epoch,
-            "clientRegistrationError" to state.failures.clientRegistration, "hostRegistrationError" to state.failures.hostRegistration,
-            "hostStop" to state.failures.hostStop?.code, "hostStopStage" to state.failures.hostStop?.stage?.name,
+            "clientRegistrationError" to state.failures.clientRegistration,
             "clientStop" to state.failures.clientStop, "active" to state.active?.let { obj("origin" to it.origin, "accountId" to it.accountId, "loginAttemptId" to it.loginAttemptId) }, "records" to state.records)).encodeToByteArray()
         val cipher = try {
             remoteOperation { protector.seal(master, plain, aad) }.getOrElse {
@@ -419,7 +313,6 @@ class RemoteCredentialVault internal constructor(
     companion object {
         private const val ROLE_TERMINAL_UNAVAILABLE = "REMOTE_CREDENTIAL_PERSISTENCE_FAILED"
         private const val INVALID_ROLE_ERROR = "__INVALID_REMOTE_ROLE_ERROR__"
-        internal val RETRYABLE_HOST_REGISTRATION_ERRORS = setOf("CONNECTION_FAILED", "RATE_LIMITED", "INTERNAL_ERROR")
         private val monitors = ConcurrentHashMap<String, Any>()
         private val transactions = ConcurrentHashMap<String, Mutex>()
         private val processFailedClosed = ConcurrentHashMap.newKeySet<String>()

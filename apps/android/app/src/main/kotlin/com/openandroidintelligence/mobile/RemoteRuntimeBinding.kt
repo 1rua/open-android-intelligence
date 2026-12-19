@@ -7,7 +7,6 @@ import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.state.WorkbenchController
-import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.encrypted.store.*
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.network.AuthenticatedRemotePeer
@@ -188,6 +187,8 @@ private fun RemoteRuntime.publishConnectedWorkspace(target: WorkspaceConnection,
             )
         },
     )
+    remotePhone?.adoptedByChat(target.channel)
+    remotePhone?.select(target.account, agent.hostId)
     historyPrefetch?.confirm(target.account, agent)
     observeChannelTransport(target.channel)
     quickControl.refreshQuickControlBinding(activeThreadRef?.get())

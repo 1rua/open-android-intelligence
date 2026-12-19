@@ -12,9 +12,8 @@ import distribution_apk as distribution
 from app_release_metadata import REPOSITORY_ROOT, find_android_tool, signing_digest, verified_manifest
 
 SCRIPT = Path(distribution.__file__)
-PLUGIN_NAMES = ("notifications", "sms", "call-log", "screen-reader", "screen-capture", "screen-control")
 WEBRTC = "lib/arm64-v8a/libjingle_peerconnection_so.so"
-# 这里只检查架构字段，原生库运行及插件业务行为由应用与设备测试验证。
+# 这里只检查架构字段，原生库运行由应用与设备测试验证。
 ARM64_HEADER = b"\x7fELF\x02\x01".ljust(16, b"\0") + b"\x03\0\xb7\0" + bytes(44)
 
 
@@ -22,15 +21,6 @@ def workspace() -> Path:
     trash = REPOSITORY_ROOT / ".worktrees/trash"
     trash.mkdir(parents=True, exist_ok=True)
     return Path(tempfile.mkdtemp(prefix="test-distribution-", dir=trash))
-
-
-def packages(root: Path) -> dict[str, bytes]:
-    entries = {}
-    for name in PLUGIN_NAMES:
-        data = f"package-{name}".encode()
-        (root / f"{name}.alp").write_bytes(data)
-        entries[f"assets/bundled-plugins/{name}.alp"] = data
-    return entries
 
 
 class DistributionBoundaryTest(unittest.TestCase):
@@ -50,20 +40,20 @@ class DistributionBoundaryTest(unittest.TestCase):
         path = root / "broken.apk"
         path.write_bytes(b"invalid-zip")
         with self.assertRaises(zipfile.BadZipFile):
-            distribution.verify(path, root, "debug")
+            distribution.verify(path, "debug")
 
-    def test_wrong_architecture_missing_webrtc_and_plugin_corruption_stop_distribution(self):
+    def test_wrong_architecture_missing_webrtc_and_dex_corruption_stop_distribution(self):
         root = workspace()
         files = {
             "AndroidManifest.xml": b"manifest", "classes.dex": b"dex\n035\0",
-            "resources.arsc": b"table", WEBRTC: ARM64_HEADER, **packages(root),
+            "resources.arsc": b"table", WEBRTC: ARM64_HEADER,
         }
         for i, (key, value, reason) in enumerate([
             ("lib/x86_64/libjingle_peerconnection_so.so", ARM64_HEADER, "arm64-v8a"),
             (WEBRTC, ARM64_HEADER[:18] + b"\x3e\0" + bytes(44), "ELF"),
             (WEBRTC, None, "libjingle"),
-            ("assets/bundled-plugins/screen-reader.alp", b"stale", "BUNDLED_PLUGINS_MISMATCH"),
-            ("assets/bundled-plugins/sms.alp", None, "BUNDLED_PLUGINS_MISMATCH"),
+            ("classes.dex", b"corrupt", "DEX"),
+            ("resources.arsc", None, "resources.arsc"),
         ]):
             path = root / f"invalid-{i}.apk"
             with zipfile.ZipFile(path, "x") as archive:
@@ -71,7 +61,7 @@ class DistributionBoundaryTest(unittest.TestCase):
                     if data is not None:
                         archive.writestr(name, data)
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, reason):
-                distribution.verify(path, root, "debug")
+                distribution.verify(path, "debug")
 
 
 def temporary_identity(root: Path) -> dict[str, str]:
@@ -123,8 +113,6 @@ def build_fixture(root: Path, debug: bool, dex: Path) -> Path:
         archive.writestr("META-INF/services/example.Service", b"example.Provider")
         archive.write(dex, "classes.dex")
         archive.writestr(WEBRTC, ARM64_HEADER)
-        for name, data in packages(root).items():
-            archive.writestr(name, data)
     aligned = root / "aligned.apk"
     subprocess.run([find_android_tool("zipalign"), "-P", "16", "4", unsigned, aligned], check=True)
     return aligned
@@ -149,7 +137,7 @@ class DistributionSigningTest(unittest.TestCase):
         env = identity or {key: value for key, value in os.environ.items() if not key.startswith("OAI_RELEASE_")}
         result = subprocess.run([
             sys.executable, SCRIPT, "optimize", "--variant", variant,
-            "--apk", apk, "--plugins", apk.parent, "--output", output,
+            "--apk", apk, "--output", output,
         ], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(success, result.returncode == 0, result.stdout + result.stderr)
         self.assertEqual(output.is_file(), success)
@@ -170,7 +158,7 @@ class DistributionSigningTest(unittest.TestCase):
         for api in ("23", "24", "31"):
             with self.subTest(api=api):
                 self.assertEqual(signer, signing_digest(output, "--min-sdk-version", api, "--max-sdk-version", api))
-        distribution.verify(output, self.debug_apk.parent, "debug")
+        distribution.verify(output, "debug")
 
     def test_preview_and_release_keep_unified_signing_identity(self):
         for variant, base in (("debug", self.debug_base), ("release", self.stable_base)):

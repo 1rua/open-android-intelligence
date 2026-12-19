@@ -4,19 +4,18 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <permission android:name="${applicationId}.permission.SMS_SENT" android:protectionLevel="signature" />
+    <uses-permission android:name="${applicationId}.permission.SMS_SENT" />
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
     <uses-permission android:name="android.permission.SEND_SMS" />
     <!-- 短信能力按设备实际支持情况启用，客户端本身不要求电话硬件。 -->
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <!--
-        屏幕圈选的截图来源（MediaProjection）：Android 14+ 要求投影会话跑在
-        foregroundServiceType="mediaProjection" 的前台服务里，且必须由用户经
-        系统授权对话框显式授予；未授权时圈选明确降级为不可用，绝无静默采集。
-    -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
 
@@ -134,9 +133,25 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
         <service
-            android:name="com.openandroidintelligence.capability.MediaProjectionCaptureService"
-            android:exported="false"
-            android:foregroundServiceType="mediaProjection" />
+            android:name="com.openandroidintelligence.screen.ScreenAccessibilityService"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/oai_screen_accessibility" />
+        </service>
+        <!-- 沿用系统登记的组件名，已有通知使用权在覆盖安装后仍然有效。 -->
+        <service
+            android:name="com.openandroidintelligence.notifications.OpenAndroidIntelligenceNotificationListenerService"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
         <service android:name=".assistant.AssistantBridgeService" android:exported="false" />
         <!--
             系统数字助理（VoiceInteractionService / VoiceInteractionSessionService）。
@@ -213,8 +228,6 @@
             android:name=".RemoteHistoryPrefetchJobService"
             android:permission="android.permission.BIND_JOB_SERVICE"
             android:exported="false" />
-        <service android:name=".DevicePushJobService" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />
-        <service android:name=".plugins.PluginTimerService" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />
 
         <!--
             仅供 JVM 单元测试（Robolectric + Compose createComposeRule）解析的

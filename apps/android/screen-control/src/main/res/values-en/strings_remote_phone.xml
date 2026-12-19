@@ -1,4 +1,0 @@
-<resources>
-    <string name="remote_phone_sms_confirmation_title">Confirm SMS</string>
-    <string name="remote_phone_sms_confirmation">Recipient: %1$s\nSIM subscription ID: %2$d\nMessage:\n%3$s</string>
-</resources>

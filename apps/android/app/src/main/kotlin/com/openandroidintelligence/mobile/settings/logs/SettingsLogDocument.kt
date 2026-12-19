@@ -1,6 +1,6 @@
 package com.openandroidintelligence.mobile.settings.logs
 
-import com.openandroidintelligence.kernel.AuditSummarySnapshot
+import com.openandroidintelligence.mobile.diagnostics.AuditSummarySnapshot
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogIssue
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogLevel
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogRecord

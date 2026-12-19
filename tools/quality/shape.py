@@ -2,7 +2,6 @@ import ast
 import re
 from dataclasses import dataclass, field
 
-import lizard
 import tree_sitter_bash
 from quality.findings import MAX_COMPLEXITY, MAX_FUNCTION_LINES, MAX_NESTING, Finding
 from tree_sitter import Language, Parser
@@ -80,13 +79,6 @@ def python_shape(path, source):
             yield from over_limit(path, start, end, "function-length", end - start + 1, MAX_FUNCTION_LINES)
             depth = max(map(python_depth, node.body), default=0)
             yield from over_limit(path, start, end, "max-nesting", depth, MAX_NESTING)
-
-
-def lizard_shape(path, source):
-    for function in lizard.analyze_file.analyze_source_code(path, source).function_list:
-        start, end = function.start_line, function.end_line
-        yield from over_limit(path, start, end, "function-length", end - start + 1, MAX_FUNCTION_LINES)
-        yield from over_limit(path, start, end, "complexity", function.cyclomatic_complexity, MAX_COMPLEXITY)
 
 
 @dataclass

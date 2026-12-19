@@ -32,7 +32,7 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
 import com.openandroidintelligence.mobile.conversations.MirroredConversationRepository
 import com.openandroidintelligence.mobile.conversations.SqliteConversationRecords
-import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
+import com.openandroidintelligence.mobile.storage.EncryptedDocuments
 import java.io.File
 import java.io.IOException
 import java.security.KeyStoreException

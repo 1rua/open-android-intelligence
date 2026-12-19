@@ -18,11 +18,9 @@ import com.openandroidintelligence.gateway.remote.network.*
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.*
-import com.openandroidintelligence.kernel.*
 import com.openandroidintelligence.mobile.assistant.AssistantAttachmentDraftCoordinator
 import com.openandroidintelligence.mobile.assistant.AssistantHandoffResult
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
-import com.openandroidintelligence.mobile.plugins.thirdPartyOnlyHost
 import java.io.ByteArrayInputStream
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.*
@@ -48,23 +46,14 @@ class RemoteRuntimeTest {
     private val connection = Account()
     private lateinit var runtime: RemoteRuntime
     private lateinit var runtimeFactory: (suspend (Long) -> Unit) -> RemoteRuntime
-    private lateinit var phoneHandler: RemoteRpcHostHandler
-    private lateinit var grants: PairingGrantStateHolder
     private val key = object : AesGcmKeyProvider {
         override fun getOrCreate() = SecretKeySpec(ByteArray(32) { 17 }, "AES")
         override fun delete() = Unit
     }
     @Before fun setup() {
         Dispatchers.setMain(UnconfinedTestDispatcher())
-        val audit = AndroidAuditStore(InMemoryAuditSink())
-        grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
-        val trust = DeveloperTrustMode()
-        val host = thirdPartyOnlyHost(context, grants, trust, NativePluginLoader(trust), "remote-tests")
-        host.attach(PluginKernel(HostEnvelope(host.hostCapabilities), PhoneLimits(host.phoneCapabilities),
-            host.runtimes, audit, trust, host.nativeLoader, host.selector, grants::currentKernelGrant,
-            mediate = host::mediate, authorizeInvocation = host::authorizeKernelInvocation))
         runtimeFactory = { delayFn ->
-            RemoteRuntime(context, scope, host, grants, { _, _, _ -> false }, { handler -> phoneHandler = handler; connection }, key, delayFn = delayFn)
+            RemoteRuntime(context, scope, accountFactory = { connection }, localDocumentKeyProvider = key, delayFn = delayFn)
         }
         runtime = runtimeFactory { delay(it) }
     }
@@ -73,50 +62,6 @@ class RemoteRuntimeTest {
         root.cancelAndJoin()
         Dispatchers.resetMain()
     }
-    private class PhoneWire : RemoteMessageTransport {
-        var receive: ((ByteArray) -> Unit)? = null
-        var terminal: ((String) -> Unit)? = null
-        val writes = mutableListOf<String>()
-        override suspend fun send(bytes: ByteArray) { writes += bytes.decodeToString() }
-        override fun onMessage(handler: (ByteArray) -> Unit) = AutoCloseable { receive = null }.also { receive = handler }
-        override fun onClose(handler: (String) -> Unit) = AutoCloseable { terminal = null }.also { terminal = handler }
-        override suspend fun close() { terminal?.invoke("TRANSPORT_CLOSED") }
-        fun openStream(id: String) {
-            receive!!(Json.canonical(Json.of(mapOf("v" to 1, "id" to id, "timestamp" to 1, "type" to "rpc.request",
-                "payload" to mapOf("method" to "harness.remote.stream.open", "params" to mapOf("streamId" to id,
-                    "endpoint" to "session/control", "payload" to emptyMap<String, Any>()))))).encodeToByteArray())
-        }
-    }
-
-    @Test fun `真实手机连接关闭释放授权登记观察任务且旧代际不能清新登记`() = runBlocking {
-        connection.restore()
-        val baselineJobs = root.children.count()
-        var previous: RemoteRpcConnectionScope? = null
-        val principal = com.openandroidintelligence.control.remote.RemoteControlPrincipal(
-            com.openandroidintelligence.control.remote.ControlOrigin.fromCanonical("https://remote.example"),
-            "account", "controller", "phone", "sha256:" + "2".repeat(64), "sha256:" + "1".repeat(64))
-        val grantId = RemoteCapabilityBinding(com.openandroidintelligence.control.remote.ControlAccessBinding(principal, 1, "phone-connection", 1)) { true }.id
-        repeat(12) { index ->
-            val current = RemoteRpcConnectionScope("https://remote.example", "account", "phone", "controller", "phone-connection", index + 1L)
-            connection.acceptPhone(current)
-            phoneHandler.invoke(current, "harness.transport.describe", Json.of(emptyMap<String, Any>()) as JsonValue.JObject)
-            val wire = PhoneWire()
-            val session = RemoteRpcSession(current, emptySet(), wire, scope, phoneHandler) { connection.releasePhone(current) }
-            wire.openStream("phone-observer-$index")
-            eventually { wire.writes.any { it.contains("harness.remote.frame") } }
-            assertNotNull(grants.currentKernelGrant(grantId))
-            previous?.let(phoneHandler::connectionClosed)
-            assertNotNull("迟到旧代际关闭不能撤销新连接登记", grants.currentKernelGrant(grantId))
-            if (index % 2 == 0) wire.terminal!!("TRANSPORT_CLOSED") else session.close()
-            eventually { root.children.count() == baselineJobs }
-            connection.peerReads = 0
-            assertNull(grants.currentKernelGrant(grantId))
-            assertEquals("旧授权投影必须已摘除，查询不能再调用旧身份检查", 0, connection.peerReads)
-            assertNull(wire.receive); assertNull(wire.terminal)
-            session.close(); previous = current
-        }
-    }
-
     @Test fun `退出持久化失败保持退出未完成状态且仍退休工作区后可重试`() = runBlocking {
         ready("one")
         val account = runtime.state.value.account
@@ -592,13 +537,7 @@ class RemoteRuntimeTest {
         val original = com.openandroidintelligence.conversation.ports.ConversationOrganization(
             folders = listOf(com.openandroidintelligence.conversation.ports.ConversationFolder("folder", "备份文件夹")))
         runtime.updateLocalOrganization(local, original)
-        val audit = AndroidAuditStore(InMemoryAuditSink())
-        val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
-        val backup = com.openandroidintelligence.mobile.settings.backup.SettingsBackupCoordinator(
-            context, AppearancePreferences(context), LocalProfileStore(context), grants, null,
-            runtime.replyNotifications, null, null,
-            com.openandroidintelligence.mobile.updates.AppUpdatePreferences(context, com.openandroidintelligence.mobile.updates.AppUpdateChannel.PREVIEW),
-            com.openandroidintelligence.notification.control.NotificationControlRegistry.policyPort(), keyProvider = key, remoteRuntime = runtime)
+        val backup = remoteBackup()
         val exported = backup.export()
         runtime.updateLocalOrganization(local, com.openandroidintelligence.conversation.ports.ConversationOrganization())
         assertTrue(backup.import(exported.json).isSuccess)
@@ -626,19 +565,16 @@ class RemoteRuntimeTest {
 
     @Test fun `导入后续失败回滚原登录默认地址`() {
         runtime.saveLoginOrigin("https://original.example")
-        val rejecting = object : com.openandroidintelligence.notification.control.NotificationPolicyPort {
-            override fun snapshot() = com.openandroidintelligence.notification.control.NotificationPolicySnapshot(
-                installed = true, granted = true, packageIds = emptyList(),
-                fieldAccess = com.openandroidintelligence.core.model.NotificationFieldAccess.METADATA,
-                revision = 1uL)
-            override fun observe() = flowOf(snapshot())
-            override fun update(request: com.openandroidintelligence.notification.control.NotificationPolicyUpdate) =
-                com.openandroidintelligence.notification.control.NotificationPolicyUpdateOutcome.Rejected("TEST_REJECT")
+        val rejecting = object : com.openandroidintelligence.mobile.phone.NotificationSelection {
+            override fun snapshot() = com.openandroidintelligence.mobile.phone.NotificationPolicySnapshot(
+                installed = true, packageIds = emptyList(), revision = 1L)
+            override fun update(request: com.openandroidintelligence.mobile.phone.NotificationPolicyUpdate) =
+                com.openandroidintelligence.mobile.phone.NotificationPolicyUpdateOutcome.Rejected("TEST_REJECT")
         }
         val backup = remoteBackup(rejecting)
         val text = backupDocument(mapOf(
             "connection" to mapOf("gatewayUrl" to "https://prefill-b.example"),
-            "notificationCollection" to mapOf("packageIds" to listOf("com.example.chat"), "fieldAccess" to "METADATA", "mode" to "ON_DEMAND")))
+            "notificationCollection" to mapOf("packageIds" to listOf("com.example.chat"))))
         val failure = backup.import(text).exceptionOrNull()
         assertNotNull(failure)
         assertTrue(failure!!.message.orEmpty(), failure.message.orEmpty().contains("TEST_REJECT"))
@@ -1076,12 +1012,11 @@ class RemoteRuntimeTest {
         return input
     }
 
-    private fun remoteBackup(policy: com.openandroidintelligence.notification.control.NotificationPolicyPort =
-        com.openandroidintelligence.notification.control.NotificationControlRegistry.policyPort()): com.openandroidintelligence.mobile.settings.backup.SettingsBackupCoordinator {
-        val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), AndroidAuditStore(InMemoryAuditSink()))
+    private fun remoteBackup(policy: com.openandroidintelligence.mobile.phone.NotificationSelection =
+        com.openandroidintelligence.mobile.phone.NotificationScope(context)): com.openandroidintelligence.mobile.settings.backup.SettingsBackupCoordinator {
         return com.openandroidintelligence.mobile.settings.backup.SettingsBackupCoordinator(
-            context, AppearancePreferences(context), LocalProfileStore(context), grants, null,
-            runtime.replyNotifications, null, null,
+            context, AppearancePreferences(context), LocalProfileStore(context), com.openandroidintelligence.mobile.phone.PhoneSettings(context),
+            runtime.replyNotifications, null,
             com.openandroidintelligence.mobile.updates.AppUpdatePreferences(context, com.openandroidintelligence.mobile.updates.AppUpdateChannel.PREVIEW),
             policy, keyProvider = key, remoteRuntime = runtime)
     }
@@ -1104,7 +1039,6 @@ class RemoteRuntimeTest {
     private inner class Account : RemoteAccountConnection {
         override val account = MutableStateFlow<RemoteActiveAccount?>(null)
         override val state = MutableStateFlow(RemoteAccountConnectionState.READY)
-        override val hostState = MutableStateFlow(RemoteHostConnectionState.ONLINE)
         val channels = java.util.concurrent.CopyOnWriteArrayList<Rpc>()
         @Volatile var defaultSessionPage: suspend () -> Map<String, Any?> = { mapOf("cursor" to 0, "records" to emptyList<Any>(), "hasMore" to false) }
         @Volatile var failedHost: String? = null
@@ -1127,20 +1061,8 @@ class RemoteRuntimeTest {
                     it.scope, "sha256:" + "1".repeat(64), "sha256:" + "2".repeat(64), RemoteRole.CLIENT)
             }
         }
-        private val peerReadCount = java.util.concurrent.atomic.AtomicInteger(0)
-        var peerReads: Int
-            get() = peerReadCount.get()
-            set(value) = peerReadCount.set(value)
-        override fun authenticatedPeer(connectionId: String): AuthenticatedRemotePeer {
-            peerReadCount.incrementAndGet()
-            return peers[connectionId] ?: throw RemoteRpcException("CONNECTION_BINDING_MISMATCH")
-        }
-        fun acceptPhone(scope: RemoteRpcConnectionScope) {
-            peers[scope.connectionId] = AuthenticatedRemotePeer(scope, "sha256:" + "1".repeat(64), "sha256:" + "2".repeat(64), RemoteRole.HOST)
-        }
-        fun releasePhone(scope: RemoteRpcConnectionScope) {
-            peers[scope.connectionId]?.takeIf { it.scope == scope }?.let { peers.remove(scope.connectionId, it) }
-        }
+        override fun authenticatedPeer(connectionId: String): AuthenticatedRemotePeer =
+            peers[connectionId] ?: throw RemoteRpcException("CONNECTION_BINDING_MISMATCH")
         fun releasePeer(connectionId: String) { peers.remove(connectionId) }
         var logoutFailure = false
         override suspend fun logout() {

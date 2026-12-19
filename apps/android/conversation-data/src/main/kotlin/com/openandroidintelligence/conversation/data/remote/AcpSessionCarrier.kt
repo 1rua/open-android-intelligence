@@ -122,14 +122,9 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         return RemoteSessionPage(result.requiredArray("items").map(::sessionRow))
     }
 
-    /** 推送选择和投递核对共用固定 Host 支持的最大会话目录。 */
-    suspend fun pushSessions(workspace: RemoteWorkspace): List<RemoteSessionRow> = pushSessionRows(workspace).map(::sessionRow)
-
-    suspend fun containsSession(workspace: RemoteWorkspace, sessionId: String): Boolean =
-        pushSessionRows(workspace).any { it.text("conversationId") == sessionId }
-
-    private suspend fun pushSessionRows(workspace: RemoteWorkspace): List<JsonValue> =
-        workspaceSessionList(workspace, ACP_SESSION_LIST_MAX).rowsFor(workspace)
+    /** 历史预取按固定 Host 支持的最大目录范围读取会话。 */
+    internal suspend fun prefetchSessions(workspace: RemoteWorkspace): List<RemoteSessionRow> =
+        workspaceSessionList(workspace, ACP_SESSION_LIST_MAX).rowsFor(workspace).map(::sessionRow)
 
     internal suspend fun prefetchDirectoryPage(workspace: RemoteWorkspace, cursor: String?, limit: Int): RemoteSessionPage {
         val offset = if (cursor == null) 0 else cursor.toIntOrNull()?.takeIf { it in 0..ACP_SESSION_OFFSET_MAX }
@@ -385,14 +380,6 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
             null
         }
     }
-
-    /** 独立的推送连接用请求编号关联终态。普通聊天沿用原有请求格式。 */
-    internal suspend fun pushPrompt(
-        sessionId: String, requestId: String, content: List<JsonValue>, beforeDispatch: suspend () -> Unit,
-    ): JsonValue = call("session/prompt", obj(
-        "backend" to backend, "sessionId" to sessionId, "prompt" to content,
-        "_meta" to obj("openandroidintelligence/clientRequestId" to requestId),
-    ), beforeDispatch = beforeDispatch)
 
     override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue =
         sendPrompt(sessionId, content)

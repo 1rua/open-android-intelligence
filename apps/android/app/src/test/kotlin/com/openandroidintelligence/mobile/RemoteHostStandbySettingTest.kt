@@ -25,7 +25,6 @@ class RemoteHostStandbySettingTest : RemoteRuntimeRedesignTestSupport() {
     private val writes = mutableListOf<Pair<RemoteActiveAccount, Boolean>>()
     private var writable = true
     override fun accountBoundary(): RemoteAccountConnection = object : RemoteAccountConnection by connection {
-        override val hostStandby = MutableStateFlow(true)
         override val hostStandbyEnabled = MutableStateFlow(false)
         override suspend fun setHostStandbyEnabled(account: RemoteActiveAccount, enabled: Boolean): Boolean {
             writes += account to enabled

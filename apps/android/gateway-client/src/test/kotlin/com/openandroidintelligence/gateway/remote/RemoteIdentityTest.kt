@@ -93,46 +93,28 @@ class RemoteIdentityTest {
     }
 
     @Test
-    fun 一角色失败不覆盖另一角色的成功凭据或原有凭据() = runBlocking {
-        listOf(RemoteRole.CLIENT, RemoteRole.HOST).forEach { failingRole ->
-            val fixture = Fixture()
-            val client = credential(clientId)
-            val host = credential(hostId)
-            val failedScope = if (failingRole == RemoteRole.CLIENT) clientScope else hostScope
-            val original = fixture.store().save(failedScope, if (failingRole == RemoteRole.CLIENT) client else host)
-            val result = RemoteLoginCoordinator(fixture.store(), registrar { scope, identity ->
-                if (scope.role == failingRole) error("包含短期密码和token的上游异常")
-                RemoteRoleCredential(identity, tokens(2))
-            }).registerRoles(origin, "account-a", accountToken(), client.identity, host.identity)
-            val failed = if (failingRole == RemoteRole.CLIENT) result.client else result.host
-            val succeeded = if (failingRole == RemoteRole.CLIENT) result.host else result.client
-            assertEquals(RemoteRoleRegistrationState.FAILED, failed.state)
-            assertEquals("REMOTE_ROLE_REGISTRATION_FAILED", failed.errorCode)
-            assertEquals(RemoteRoleRegistrationState.REGISTERED, succeeded.state)
-            assertEquals(original.revision, fixture.store().load(failedScope)!!.revision)
-        }
+    fun 登录只登记客户端且注册失败保留已有凭据() = runBlocking {
+        val fixture = Fixture()
+        val client = credential(clientId)
+        val original = fixture.store().save(clientScope, client)
+        val attempted = mutableListOf<RemoteRole>()
+        val result = RemoteLoginCoordinator(fixture.store(), registrar { scope, _ ->
+            attempted += scope.role
+            error("包含短期密码和令牌的上游异常")
+        }).registerClient(origin, "account-a", accountToken(), client.identity)
+        assertEquals(listOf(RemoteRole.CLIENT), attempted)
+        assertEquals(RemoteRoleRegistrationState.FAILED, result.client.state)
+        assertEquals("REMOTE_ROLE_REGISTRATION_FAILED", result.client.errorCode)
+        assertEquals(original.revision, fixture.store().load(clientScope)!!.revision)
     }
 
     @Test
     fun 注册阶段保留TOKEN_REUSED安全错误码() = runBlocking {
         val fixture = Fixture()
         val result = RemoteLoginCoordinator(fixture.store(), registrar { _, _ -> throw RemoteRpcException("TOKEN_REUSED") })
-            .registerRoles(origin, "account-a", accountToken(), credential(clientId).identity, credential(hostId).identity)
+            .registerClient(origin, "account-a", accountToken(), credential(clientId).identity)
         assertEquals("TOKEN_REUSED", result.client.errorCode)
-        assertEquals("TOKEN_REUSED", result.host.errorCode)
-        assertTrue(result.client.credential == null && result.host.credential == null)
-    }
-
-    @Test
-    fun 双角色拒绝复用设备ID或同一静态公钥() = runBlocking {
-        val fixture = Fixture()
-        val coordinator = RemoteLoginCoordinator(fixture.store(), registrar { _, identity -> RemoteRoleCredential(identity, tokens()) })
-        val client = credential(clientId).identity
-        val sameKey = RemoteStaticIdentity(RemoteDeviceId(hostId), client.privateKey, client.publicKey)
-        listOf(client, sameKey).forEach { host ->
-            assertThrows(IllegalArgumentException::class.java) { runBlocking { coordinator.registerRoles(origin, "account-a", accountToken(), client, host) } }
-        }
-        assertTrue(fixture.persistence.values.isEmpty())
+        assertTrue(result.client.credential == null)
     }
 
     @Test
@@ -140,9 +122,8 @@ class RemoteIdentityTest {
         val fixture = Fixture()
         val result = RemoteLoginCoordinator(fixture.store(), registrar { scope, identity ->
             if (scope.role == RemoteRole.CLIENT) credential(hostId) else RemoteRoleCredential(identity, tokens())
-        }).registerRoles(origin, "account-a", accountToken(), credential(clientId).identity, credential(hostId).identity)
+        }).registerClient(origin, "account-a", accountToken(), credential(clientId).identity)
         assertEquals("REMOTE_REGISTERED_IDENTITY_MISMATCH", result.client.errorCode)
-        assertEquals(RemoteRoleRegistrationState.REGISTERED, result.host.state)
         assertNull(fixture.store().load(clientScope))
     }
 
@@ -159,14 +140,13 @@ class RemoteIdentityTest {
             RemoteRoleCredential(identity, tokens())
         })
         val pending = async(start = CoroutineStart.UNDISPATCHED) {
-            coordinator.registerRoles(origin, "account-a", accountToken(), credential(clientId).identity, credential(hostId).identity)
+            coordinator.registerClient(origin, "account-a", accountToken(), credential(clientId).identity)
         }
         entered.await()
         store.clear(clientScope)
         release.complete(Unit)
         val result = pending.await()
         assertEquals("REMOTE_REGISTRATION_SUPERSEDED", result.client.errorCode)
-        assertEquals("REMOTE_REGISTRATION_SUPERSEDED", result.host.errorCode)
         assertEquals(listOf(RemoteRole.CLIENT), registeredRoles)
         assertNull(store.load(clientScope))
         assertNull(store.load(hostScope))
@@ -185,19 +165,17 @@ class RemoteIdentityTest {
             RemoteRoleCredential(identity, tokens(identity.generation.toInt()))
         })
         val old = async(start = CoroutineStart.UNDISPATCHED) {
-            coordinator.registerRoles(origin, "account-a", accountToken(), credential(clientId).identity, credential(hostId).identity)
+            coordinator.registerClient(origin, "account-a", accountToken(), credential(clientId).identity)
         }
         entered.await()
-        val fresh = coordinator.registerRoles(origin, "account-a", accountToken(), credential(clientId, 2).identity, credential(hostId, 2).identity)
+        val fresh = coordinator.registerClient(origin, "account-a", accountToken(), credential(clientId, 2).identity)
         release.complete(Unit)
         val expired = old.await()
         assertEquals(RemoteRoleRegistrationState.REGISTERED, fresh.client.state)
-        assertEquals(RemoteRoleRegistrationState.REGISTERED, fresh.host.state)
         assertEquals("REMOTE_REGISTRATION_SUPERSEDED", expired.client.errorCode)
-        assertEquals("REMOTE_REGISTRATION_SUPERSEDED", expired.host.errorCode)
         assertFalse(calls.contains(RemoteRole.HOST to 1L))
         assertEquals(2L, store.load(clientScope)!!.identity.generation)
-        assertEquals(2L, store.load(hostScope)!!.identity.generation)
+        assertNull(store.load(hostScope))
     }
 
     @Test
@@ -207,7 +185,7 @@ class RemoteIdentityTest {
         val local = credential(clientId).pin(RemotePeerPin(RemoteRole.HOST, RemoteDeviceId(hostId), ByteArray(32) { 7 }))
         store.save(clientScope, local)
         val result = RemoteLoginCoordinator(store, registrar { _, identity -> RemoteRoleCredential(identity, tokens(2)) })
-            .registerRoles(origin, "account-a", accountToken(), local.identity, credential(hostId).identity)
+            .registerClient(origin, "account-a", accountToken(), local.identity)
         assertEquals(RemoteRoleRegistrationState.REGISTERED, result.client.state)
         assertEquals(tokens(2), store.load(clientScope)!!.tokens)
         store.load(clientScope)!!.requirePeerPin(RemoteRole.HOST, RemoteDeviceId(hostId), ByteArray(32) { 7 })
@@ -221,9 +199,8 @@ class RemoteIdentityTest {
         val result = RemoteLoginCoordinator(store, registrar { scope, identity ->
             RemoteRoleCredential(identity, tokens(2), if (scope.role == RemoteRole.CLIENT)
                 listOf(RemotePeerPin(RemoteRole.HOST, RemoteDeviceId(hostId), ByteArray(32) { 8 })) else emptyList())
-        }).registerRoles(origin, "account-a", accountToken(), local.identity, credential(hostId).identity)
+        }).registerClient(origin, "account-a", accountToken(), local.identity)
         assertEquals("REMOTE_PEER_PIN_MISMATCH", result.client.errorCode)
-        assertEquals(RemoteRoleRegistrationState.REGISTERED, result.host.state)
         assertEquals(local.revision, store.load(clientScope)!!.revision)
         assertEquals(local.tokens, store.load(clientScope)!!.tokens)
         store.load(clientScope)!!.requirePeerPin(RemoteRole.HOST, RemoteDeviceId(hostId), ByteArray(32) { 7 })
@@ -245,7 +222,7 @@ class RemoteIdentityTest {
             RemoteRoleCredential(identity, tokens(2))
         })
         val pending = async(start = CoroutineStart.UNDISPATCHED) {
-            coordinator.registerRoles(origin, "account-a", accountToken(), credential(clientId).identity, credential(hostId).identity)
+            coordinator.registerClient(origin, "account-a", accountToken(), credential(clientId).identity)
         }
         entered.await()
         fixture.persistence.failClearKeys += hostScope.storageKey
@@ -255,13 +232,11 @@ class RemoteIdentityTest {
         assertNull(store.load(clientScope))
         assertNull(store.load(hostScope))
         assertNull(store.rotateTokens(clientScope, oldClient, oldClient.copy(tokens = tokens(2))))
-        val blocked = coordinator.registerRoles(origin, "account-a", accountToken(), credential(clientId).identity, credential(hostId).identity)
+        val blocked = coordinator.registerClient(origin, "account-a", accountToken(), credential(clientId).identity)
         assertEquals("REMOTE_CREDENTIAL_CLEANUP_FAILED", blocked.client.errorCode)
-        assertEquals("REMOTE_CREDENTIAL_CLEANUP_FAILED", blocked.host.errorCode)
         release.complete(Unit)
         val expired = pending.await()
         assertEquals("REMOTE_REGISTRATION_SUPERSEDED", expired.client.errorCode)
-        assertEquals("REMOTE_REGISTRATION_SUPERSEDED", expired.host.errorCode)
         assertEquals(listOf(RemoteRole.CLIENT), calls)
     }
 
@@ -271,7 +246,7 @@ class RemoteIdentityTest {
         var registrations = 0
         val coordinator = RemoteLoginCoordinator(fixture.store(), registrar { _, _ -> registrations += 1; throw CancellationException("测试取消") })
         assertThrows(CancellationException::class.java) { runBlocking {
-            coordinator.registerRoles(origin, "account-a", accountToken(), credential(clientId).identity, credential(hostId).identity)
+            coordinator.registerClient(origin, "account-a", accountToken(), credential(clientId).identity)
         } }
         assertEquals(1, registrations)
         assertTrue(fixture.persistence.values.isEmpty())
@@ -399,7 +374,7 @@ class RemoteIdentityTest {
         assertFalse(login.toString().contains("password-for-login"))
         val token = accountToken()
         val result = RemoteLoginCoordinator(fixture.store(), registrar { _, identity -> RemoteRoleCredential(identity, tokens()) })
-            .registerRoles(origin, "account-a", token, credential(clientId).identity, credential(hostId).identity)
+            .registerClient(origin, "account-a", token, credential(clientId).identity)
         val disk = fixture.persistence.values.values.joinToString { it.decodeToString() }
         listOf("password-for-login", token.value, tokens().accessToken, tokens().refreshToken).forEach { assertFalse(disk.contains(it)) }
         assertTrue(fixture.protector.plaintextBuffers.all { bytes -> bytes.all { it == 0.toByte() } })
@@ -408,7 +383,7 @@ class RemoteIdentityTest {
     }
 
     @Test
-    fun 请求codec通过固定上游注册刷新校验且ownedRole仅构建请求() {
+    fun 请求codec通过固定上游注册刷新校验() {
         val identity = credential(clientId).identity
         RemoteRole.entries.forEach { role ->
             val request = RemoteAuthCodec.registerAccountRole(identity, role, accountToken())
@@ -418,7 +393,6 @@ class RemoteIdentityTest {
             assertNull(JsonFields.string(request.body, "authorization"))
             assertEquals(accountToken().value, request.bearerToken)
         }
-        assertEquals("/api/v1/devices/register-owned-role", RemoteAuthCodec.registerOwnedRole(identity, RemoteRole.HOST, tokens().accessToken).path)
         assertEquals("/api/v1/auth/refresh", RemoteAuthCodec.refresh(identity.deviceId, tokens().refreshToken).path)
         assertThrows(RemoteProtocolException::class.java) { RemoteAuthCodec.refresh(RemoteDeviceId("invalid-device"), tokens().refreshToken) }
     }

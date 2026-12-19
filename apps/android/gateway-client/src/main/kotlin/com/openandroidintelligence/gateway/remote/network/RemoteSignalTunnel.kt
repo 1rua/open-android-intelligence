@@ -330,7 +330,7 @@ internal class RemoteSignalTunnel(
         runCatching {
             synchronized(link.clientPublication) { requireCurrentSelection() }
             link.onAuthenticatedPeer(authenticated)
-            if (link.identityScope.role == RemoteRole.HOST) Log.d(RemoteHostControl.TAG, "PEER_AUTHENTICATED")
+            if (link.identityScope.role == RemoteRole.HOST) Log.d("OAI-Remote", "PEER_AUTHENTICATED")
             val session = RemoteRpcSession(connectionScope, emptySet(), this, link.worker, link.hostHandler) { fail(it, source = TunnelEnd.RPC) }
             // 选择替换与发布共用锁；对外认证回调留在锁外，回调返回后再次核对归属。
             synchronized(link.clientPublication) {
@@ -426,7 +426,7 @@ internal class RemoteSignalTunnel(
         link.tunnels.remove(id, this)
         candidateTimeout?.cancel()
         if (link.identityScope.role == RemoteRole.HOST && code != "CLIENT_CLOSED") {
-            Log.d(RemoteHostControl.TAG, "PEER_DISCONNECTED ${safeRoleErrorCode(code, "PEER_CONNECTION_CLOSED")}")
+            Log.d("OAI-Remote", "PEER_DISCONNECTED ${safeRoleErrorCode(code, "PEER_CONNECTION_CLOSED")}")
         }
         closeRemoteConnectionResources(
             { cancellingObserver?.cancel(); Unit },

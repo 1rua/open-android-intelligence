@@ -23,11 +23,11 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
-import com.openandroidintelligence.kernel.AuditEventSummary
-import com.openandroidintelligence.kernel.AuditOutcome
-import com.openandroidintelligence.kernel.AuditSummarySnapshot
-import com.openandroidintelligence.kernel.AuditSummarySource
-import com.openandroidintelligence.kernel.AuditSummaryStatus
+import com.openandroidintelligence.mobile.diagnostics.AuditEventSummary
+import com.openandroidintelligence.mobile.diagnostics.AuditOutcome
+import com.openandroidintelligence.mobile.diagnostics.AuditSummarySnapshot
+import com.openandroidintelligence.mobile.diagnostics.AuditSummarySource
+import com.openandroidintelligence.mobile.diagnostics.AuditSummaryStatus
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.diagnostics.RuntimeCrashDetails
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogEvent

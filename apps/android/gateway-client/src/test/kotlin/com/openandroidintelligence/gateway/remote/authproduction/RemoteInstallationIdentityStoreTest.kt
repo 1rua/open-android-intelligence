@@ -34,20 +34,19 @@ class RemoteInstallationIdentityStoreTest {
         }
     }
 
-    @Test fun 首创双角色身份重启改名均稳定且密文不含名称与私钥() {
+    @Test fun 首次只创建客户端身份重启改名均稳定且密文不含名称与私钥() {
         val directory = Files.createTempDirectory("remote-installation").toFile()
         val protector = Protector()
         val first = RemoteInstallationIdentityStore(directory, protector) { "测试手机" }
         val identities = first.loadOrCreate()
-        assertNotEquals(identities.client.deviceId, identities.host.deviceId)
-        assertFalse(identities.client.publicKey.contentEquals(identities.host.publicKey))
+        assertNull(identities.legacyHost)
         val restarted = RemoteInstallationIdentityStore(directory, protector) { "系统新名称" }
         assertTrue(identities.client.sameIdentity(restarted.loadOrCreate().client))
-        assertTrue(identities.host.sameIdentity(restarted.loadOrCreate().host))
+        assertNull(restarted.loadOrCreate().legacyHost)
         assertEquals("测试手机", restarted.deviceName())
         restarted.updateDeviceName("  我的手机  ")
         assertEquals("我的手机", first.deviceName())
-        assertTrue(identities.host.sameIdentity(first.loadOrCreate().host))
+        assertNull(first.loadOrCreate().legacyHost)
         val encrypted = File(directory, "remote-installation.bin").readBytes()
         assertFalse(encrypted.toString(Charsets.UTF_8).contains("我的手机"))
         assertFalse(encrypted.toList().windowed(32).any { it == identities.client.privateKeyCopy().toList() })
@@ -64,18 +63,18 @@ class RemoteInstallationIdentityStoreTest {
         val first = firstVault.installationIdentityStore { "第一台手机" }.loadOrCreate()
         val second = secondVault.installationIdentityStore { "第二台手机" }.loadOrCreate()
         assertNotEquals(first.client.deviceId, second.client.deviceId)
-        assertNotEquals(first.host.deviceId, second.host.deviceId)
+        assertNull(second.legacyHost)
         val epoch = firstVault.revokeActive()
         firstVault.activate("https://remote.example", "owner", epoch)
         val credentials = RemoteIdentityStore(firstVault, protector)
         val tokens = RemoteTokenPair("a".repeat(16), 1000000, "r".repeat(16), 2000000)
-        for (role in RemoteRole.entries) credentials.save(RemoteIdentityScope("https://remote.example", "owner", role),
-            RemoteRoleCredential(if (role == RemoteRole.CLIENT) first.client else first.host, tokens))
+        credentials.save(RemoteIdentityScope("https://remote.example", "owner", RemoteRole.CLIENT),
+            RemoteRoleCredential(first.client, tokens))
         firstVault.revokeActive()
         credentials.clearAccount("https://remote.example", "owner")
         val restoredVault = RemoteCredentialVault(firstDirectory, protector)
         val restored = restoredVault.installationIdentityStore { "不会替换原名称" }.loadOrCreate()
-        assertTrue(first.client.sameIdentity(restored.client)); assertTrue(first.host.sameIdentity(restored.host))
+        assertTrue(first.client.sameIdentity(restored.client)); assertNull(restored.legacyHost)
         assertEquals("第一台手机", restoredVault.installationIdentityStore { "无关" }.deviceName())
         assertTrue(second.client.sameIdentity(secondVault.installationIdentityStore { "无关" }.loadOrCreate().client))
         assertNull(restoredVault.activeAccount())
@@ -98,7 +97,7 @@ class RemoteInstallationIdentityStoreTest {
         val active = vault.activate(clientScope.origin, clientScope.accountId, epoch)
         val installation = RemoteInstallationIdentityStore(directory, protector) { "测试手机" }
         val migrated = installation.migrateActiveAccount(vault, protector)
-        assertTrue(client.sameIdentity(migrated.client)); assertTrue(host.sameIdentity(migrated.host))
+        assertTrue(client.sameIdentity(migrated.client)); assertTrue(host.sameIdentity(requireNotNull(migrated.legacyHost)))
         vault.revokeActive(); credentials.clearAccount(clientScope.origin, clientScope.accountId)
         val restartedVault = RemoteCredentialVault(directory, protector)
         val restartedCredentials = RemoteIdentityStore(restartedVault, protector)
@@ -106,7 +105,7 @@ class RemoteInstallationIdentityStoreTest {
         assertNull(restartedCredentials.load(clientScope)); assertNull(restartedCredentials.load(hostScope))
         assertThrows(IllegalStateException::class.java) { restartedVault.requireCurrent(active) }
         val stable = RemoteInstallationIdentityStore(directory, protector) { "测试手机" }.loadOrCreate()
-        assertTrue(client.sameIdentity(stable.client)); assertTrue(host.sameIdentity(stable.host))
+        assertTrue(client.sameIdentity(stable.client)); assertTrue(host.sameIdentity(requireNotNull(stable.legacyHost)))
         val other = clientScope.copy(accountId = "新账号")
         assertNull(restartedCredentials.load(other))
         val newTokens = RemoteTokenPair("新访问令牌".repeat(8), 3000000, "新刷新令牌".repeat(8), 4000000)

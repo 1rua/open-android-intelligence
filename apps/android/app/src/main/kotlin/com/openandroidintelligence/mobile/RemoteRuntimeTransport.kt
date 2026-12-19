@@ -6,7 +6,6 @@ import com.openandroidintelligence.conversation.data.remote.*
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
-import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.encrypted.store.*
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.mobile.assistant.*
@@ -21,7 +20,9 @@ internal suspend fun RemoteRuntime.obtainOrConnectChannelLocked(
     publish: Boolean = true,
     closeReason: CloseReason = CloseReason.WORKSPACE_SELECTION,
 ): RemoteRpcChannel {
-    val existing = channel?.takeIf { !forceFresh && it.scope.hostDeviceId == hostId }
+    val existing = channel?.takeIf {
+        it.scope.hostDeviceId == hostId && (!forceFresh || remotePhone?.ownsIdleChannel(it) == true)
+    }
     if (existing != null && isReusableChannel(existing)) {
         if (activeCarriers.isEmpty()) activeCarriers = carriers(existing)
         if (publish) observeChannelTransport(existing)
@@ -40,6 +41,7 @@ internal suspend fun RemoteRuntime.openDiagnosticChannel(hostId: String): Remote
 internal fun RemoteRuntime.publishMainChannel(opened: RemoteRpcChannel, available: List<RemoteSessionCarrier>) {
     synchronized(stateLock) {
         channel = opened
+        remotePhone?.channelChanged(opened)
         activeCarriers = available
     }
     workspaceHydration.clearFreshness()

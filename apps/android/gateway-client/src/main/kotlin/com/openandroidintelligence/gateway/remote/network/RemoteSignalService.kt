@@ -33,13 +33,12 @@ internal class RemoteSignalService(
     private val onClosed: (String) -> Unit = {},
     private val onHeartbeat: () -> Unit = {},
     internal val iceServers: suspend (String) -> List<RemoteIceServer> = { id -> api.iceServers(credential.tokens.accessToken, id) },
-    push: Boolean = false,
     internal val rtcPeerFactory: ((RemoteConnectionBinding, Long, List<RemoteIceServer>, Boolean, (String, JsonValue.JObject) -> Unit) -> RemoteRtcPeerSession)? = null,
 ) {
     private val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
     internal val worker = CoroutineScope(parentScope.coroutineContext + lifetime)
     internal val prefetchNetwork = worker.coroutineContext[RemotePrefetchRoute]?.network
-    internal val trace = RemoteSignalTrace(identityScope.role, push, prefetchNetwork != null)
+    internal val trace = RemoteSignalTrace(identityScope.role, prefetchNetwork != null)
     val controlEpoch: Long get() = trace.epoch
     internal val tunnels = ConcurrentHashMap<String, RemoteSignalTunnel>()
     @Volatile private var target: RemoteAuthorizedPeer? = null
@@ -55,7 +54,7 @@ internal class RemoteSignalService(
     private val cleanupDone = CompletableDeferred<Unit>()
     private var heartbeatObserved = false
     internal val control: RemoteControlLink = RemoteControlLink(
-        worker, identityScope.role, credential, trace, !push && prefetchNetwork == null,
+        worker, identityScope.role, credential, trace, prefetchNetwork == null,
         ::openControl, requireCurrent, ::frame, ::handleControlFrame, onHeartbeat, ::observeHeartbeat,
         ::retainAuthorizedTunnels, { tunnels.values.mapNotNull { it.recoveryTicket() } }, ::restoreLeases, ::fail,
     )
@@ -193,7 +192,7 @@ internal class RemoteSignalService(
         trace.inbound(ping)
         if (identityScope.role == RemoteRole.HOST && !heartbeatObserved && connected) {
             heartbeatObserved = true
-            android.util.Log.d(RemoteHostControl.TAG, "HEARTBEAT_OBSERVED")
+            android.util.Log.d("OAI-Remote", "HEARTBEAT_OBSERVED")
         }
     }
     private fun requireTunnel(payload: JsonValue.JObject): RemoteSignalTunnel {

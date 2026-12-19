@@ -19,7 +19,6 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.text.AnnotatedString
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
-import com.openandroidintelligence.kernel.*
 import java.io.File
 import org.junit.Assert.*
 import org.junit.Rule
@@ -297,13 +296,5 @@ class RemoteLoginPresentationTest {
         assertEquals(expected.blue, actual.blue, 0.02f)
     }
 
-    private fun environment(): PlatformSettingsEnvironment {
-        val trust = DeveloperTrustMode()
-        val sink = InMemoryAuditSink()
-        val audit = AndroidAuditStore(sink)
-        val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
-        val kernel = PluginKernel(HostEnvelope(emptySet()), PhoneLimits(emptySet()), emptyMap(), audit, trust,
-            NativePluginLoader(trust), CapabilityProviderSelector(emptyMap()), { id -> grants.currentKernelGrant(id) })
-        return PlatformSettingsEnvironment(trust, audit, sink, true, kernel, grants, AppearancePreferences(context))
-    }
+    private fun environment(): PlatformSettingsEnvironment = nativeTestSettings()
 }

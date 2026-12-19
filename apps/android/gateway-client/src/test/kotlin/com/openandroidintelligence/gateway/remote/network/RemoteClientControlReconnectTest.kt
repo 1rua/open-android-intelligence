@@ -175,18 +175,18 @@ class RemoteClientControlReconnectTest {
         }
     }
 
-    @Test fun 真实账号退出再登录复用安装的两角色身份但建立新的控制连接(): Unit = runBlocking {
+    @Test fun 真实账号退出再登录复用安装的客户端身份但建立新的控制连接(): Unit = runBlocking {
         Fixture().use { fixture ->
             fixture.login()
             await { fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED }
-            val first = fixture.registrations.take(2)
+            val first = fixture.registrations.take(1)
             fixture.runtime.logout()
             fixture.login()
             await { fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED && fixture.sockets.size == 2 }
-            val second = fixture.registrations.drop(2)
+            val second = fixture.registrations.drop(1)
             assertEquals(first.map { it.requiredText("deviceId") }, second.map { it.requiredText("deviceId") })
             assertEquals(first.map { it.requiredText("identityKey") }, second.map { it.requiredText("identityKey") })
-            assertNotEquals(first[0].requiredText("identityKey"), first[1].requiredText("identityKey"))
+            assertEquals(listOf("client", "client"), fixture.registrations.map { it.requiredText("role") })
         }
     }
 

@@ -28,10 +28,7 @@ import com.openandroidintelligence.gateway.remote.identity.RemoteRole
 import com.openandroidintelligence.gateway.remote.network.*
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
-import com.openandroidintelligence.gateway.remote.runtime.RemoteHostConnectionState
 import com.openandroidintelligence.gateway.schema.*
-import com.openandroidintelligence.kernel.*
-import com.openandroidintelligence.mobile.plugins.thirdPartyOnlyHost
 import com.openandroidintelligence.mobile.assistant.AssistantHandoffResult
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
@@ -74,14 +71,7 @@ class RemoteSessionDeliveryIntegrationTest {
         Dispatchers.setMain(UnconfinedTestDispatcher())
     }
     private fun createRuntime(connection: RemoteAccountConnection): RemoteRuntime {
-        val audit = AndroidAuditStore(InMemoryAuditSink())
-        val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
-        val trust = DeveloperTrustMode()
-        val host = thirdPartyOnlyHost(context, grants, trust, NativePluginLoader(trust), "remote-delivery-tests")
-        host.attach(PluginKernel(HostEnvelope(host.hostCapabilities), PhoneLimits(host.phoneCapabilities), host.runtimes,
-            audit, trust, host.nativeLoader, host.selector, grants::currentKernelGrant,
-            mediate = host::mediate, authorizeInvocation = host::authorizeKernelInvocation))
-        return RemoteRuntime(context, scope, host, grants, { _, _, _ -> false }, { connection }, key)
+        return RemoteRuntime(context, scope, accountFactory = { connection }, localDocumentKeyProvider = key)
     }
     @After fun close() = runBlocking {
         if (runtimeFixture.isInitialized()) runtime.logout().join()
@@ -592,7 +582,6 @@ class RemoteSessionDeliveryIntegrationTest {
     private inner class HermesAccount : RemoteAccountConnection {
         override val account = MutableStateFlow<RemoteActiveAccount?>(null)
         override val state = MutableStateFlow(RemoteAccountConnectionState.READY)
-        override val hostState = MutableStateFlow(RemoteHostConnectionState.ONLINE)
         val calls = CopyOnWriteArrayList<AcpCall>()
         val prompt = CompletableDeferred<AcpPrompt>()
         private val created = AtomicBoolean()
@@ -719,7 +708,6 @@ class RemoteSessionDeliveryIntegrationTest {
     private inner class Account : RemoteAccountConnection {
         override val account = MutableStateFlow<RemoteActiveAccount?>(null)
         override val state = MutableStateFlow(RemoteAccountConnectionState.READY)
-        override val hostState = MutableStateFlow(RemoteHostConnectionState.ONLINE)
         val rpc = Rpc()
         override suspend fun login(origin: String, email: String, password: String): RemoteLoginResult = error("测试只恢复账号")
         override suspend fun restore() = RemoteActiveAccount("https://delivery.example", "account", 1).also { account.value = it }

@@ -182,7 +182,7 @@ private fun CategoryGroup(
             val shape = ListItemDefaults.segmentedShapes(index, 2)
             val target = Modifier.fillMaxWidth().heightIn(min = height).semantics { role = Role.Button }
             val title = @Composable { Text(stringResource(category.labelRes), style = MaterialTheme.typography.titleMedium) }
-            val description = @Composable { Text(category.summary, style = if (route == null) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall) }
+            val description = @Composable { Text(category.summary ?: stringResource(UiR.string.phone_settings_summary), style = if (route == null) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall) }
             val symbol = @Composable { CategorySymbol(category, active) }
             if (route == null) {
                 SegmentedListItem(

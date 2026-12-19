@@ -26,11 +26,11 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.theme.Dimensions
-import com.openandroidintelligence.kernel.AuditEventSummary
-import com.openandroidintelligence.kernel.AuditOutcome
-import com.openandroidintelligence.kernel.AuditSummarySnapshot
-import com.openandroidintelligence.kernel.AuditSummarySource
-import com.openandroidintelligence.kernel.AuditSummaryStatus
+import com.openandroidintelligence.mobile.diagnostics.AuditEventSummary
+import com.openandroidintelligence.mobile.diagnostics.AuditOutcome
+import com.openandroidintelligence.mobile.diagnostics.AuditSummarySnapshot
+import com.openandroidintelligence.mobile.diagnostics.AuditSummarySource
+import com.openandroidintelligence.mobile.diagnostics.AuditSummaryStatus
 import com.openandroidintelligence.ui.resources.R as UiR
 
 internal fun Modifier.settingsLogPageInsets(padding: PaddingValues): Modifier =

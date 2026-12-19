@@ -6,7 +6,6 @@ import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.state.WorkbenchController
-import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.encrypted.store.*
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.mobile.assistant.*
@@ -165,7 +164,10 @@ internal suspend fun RemoteRuntime.closeChannelOnly(reason: String? = null, clos
     modelSequence.incrementAndGet()
     activeCarriers = emptyList()
     workspaceHydration.clearFreshness()
-    val oldChannel = synchronized(stateLock) { channel.also { channel = null } }
+    val oldChannel = synchronized(stateLock) {
+        remotePhone?.channelChanged(null)
+        channel.also { channel = null }
+    }
     if (closeReason != null) connectionTrace.closeRequested(oldChannel, closeReason)
     clearChannelTransport()
     oldChannel?.close()

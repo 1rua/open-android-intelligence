@@ -5,7 +5,6 @@ import com.openandroidintelligence.conversation.data.remote.*
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
-import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.encrypted.store.*
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.mobile.assistant.*
@@ -15,6 +14,12 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.withLock
 
 internal fun RemoteRuntime.observeRuntimeState() {
+    scope.launch {
+        accountRuntime.standbyActive.collect { running ->
+            if (running) historyPrefetch?.yieldToForeground()
+            clientActivity.refresh()
+        }
+    }
     scope.launch {
         accountRuntime.hosts.collect { devices ->
             if (agentConnection.value.account == accountRuntime.account.value) {

@@ -148,7 +148,7 @@ class AssistantRoleTest {
     /** 状态映射：不支持 → UNSUPPORTED，支持未持有 → DENIED，已持有 → GRANTED。 */
     @Test
     fun permissionStatusMapsRoleStatesWithoutConflatingUnsupportedAndDenied() {
-        val entry = buildVisiblePermissions(androidSdk = 34, enabledPluginPrimitives = emptySet())
+        val entry = buildVisiblePermissions(androidSdk = 34, devicePermissions = emptySet())
             .first { it.id == "assistant_role" }
 
         assertEquals(PermissionStatus.UNSUPPORTED, resolvePermissionStatus(context, entry))

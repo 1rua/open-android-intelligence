@@ -34,40 +34,15 @@ JVM_REUSE_GROUP_PREFIX = "com.openandroidintelligence.mobile.ci.ReusableAppTestG
 
 # Module tests grouped by lane. Keep in sync with impact.ANDROID_MODULE_LANES.
 MODULE_TASKS = {
-    "android-device": [
-        ":control-ports:testDebugUnitTest",
-        ":capability-ports:testDebugUnitTest",
-        ":screen-control:testDebugUnitTest",
-        ":device-primitives:testDebugUnitTest",
-    ],
-    "android-notifications": [
-        ":notification-control:testDebugUnitTest",
-        ":notification-host:testDebugUnitTest",
-        ":notification-collector:testDebugUnitTest",
-        ":policy-engine:testDebugUnitTest",
-        ":encrypted-store:testDebugUnitTest",
-        ":sms-collector:testDebugUnitTest",
-        ":call-log-collector:testDebugUnitTest",
-    ],
+    "android-storage": [":encrypted-store:testDebugUnitTest"],
     "android-conversation": [
         ":conversation-domain:testDebugUnitTest",
         ":conversation-ui:testDebugUnitTest",
         ":conversation-data:testDebugUnitTest",
     ],
     "android-gateway": [":gateway-client:testDebugUnitTest"],
-    # Modules with their own tests that previously had no lane at all: their
-    # suites never ran in CI. `plugins` groups the plugin payload/runtime/UI
-    # modules; `android-platform` keeps the shared kernel helpers.
-    "android-plugins": [
-        ":plugin-package:testDebugUnitTest",
-        ":plugin-runtime-wasm:testDebugUnitTest",
-        ":plugin-ui:testDebugUnitTest",
-    ],
     "android-platform": [
-        ":platform-kernel:testDebugUnitTest",
         ":core-model:testDebugUnitTest",
-        ":capability-sync-runtime:testDebugUnitTest",
-        ":artifact-ports:testDebugUnitTest",
         ":assistant-holder:testDebugUnitTest",
         ":ui-resources:testDebugUnitTest",
         ":design-system:testDebugUnitTest",
@@ -82,15 +57,12 @@ ALWAYS_TASKS = ["noVpnSurfaceCheck", ":app:compileFullDebugKotlin"]
 PLAY_TESTS = [
     ":app:testPlayDebugUnitTest",
     "--tests=SettingsResponsiveHostRegressionTest",
-    "--tests=ScreenCapabilityPresentationTest",
-    "--tests=ScreenCaptureSystemConsentTest",
-    "--tests=ScreenControlConfirmationDialogTest",
-    "--tests=NotificationAccessSettingsTest",
-    "--tests=PluginCapabilityRiskTest",
-    # Play-only: asserts the channel exposes no built-in capabilities and
-    # reports BUILT_IN_CHANNEL_UNSUPPORTED. The class skips under the Full
-    # variant, so listing it in the Full manifest does not cover this.
-    "--tests=BuiltInCapabilitiesTest",
+    "--tests=NativePhoneScreenTest",
+    "--tests=PhoneActionsTest",
+    "--tests=ScreenEffectConfirmationTest",
+    "--tests=DeviceCapabilityPermissionsTest",
+    "--tests=DistributionVariantTest",
+    "--tests=SettingsCapabilityUiTest",
     "--tests=ApplicationCompositionTest",
     "--tests=AndroidApiCompatibilityTest",
     "--tests=RemoteRuntimeTest",
@@ -237,6 +209,14 @@ def app_compile_args() -> list[str]:
     return [":app:compileFullDebugKotlin", ":app:compileFullDebugUnitTestKotlin"]
 
 
+def phone_args() -> list[str]:
+    """屏幕及手机操作迁到 App 后，仍在普通 PR 上定向运行。"""
+    tests = read_regression_sections()["phone"]
+    if not tests:
+        raise SystemExit("缺少手机回归测试")
+    return [":app:testFullDebugUnitTest", *(f"--tests={name}" for name in tests)]
+
+
 def play_args() -> list[str]:
     return list(PLAY_TESTS)
 
@@ -262,7 +242,7 @@ def selected_modules(args: argparse.Namespace) -> list[str]:
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Emit Gradle arguments for one CI lane.")
     parser.add_argument("--group", required=True,
-                        choices=["modules", "app-shard", "app-pr", "app-compile", "play", "lint", "full"])
+                        choices=["modules", "app-shard", "app-pr", "app-compile", "phone", "play", "lint", "full"])
     parser.add_argument("--shard", default=None, help="shard name for --group app-shard")
     parser.add_argument("--jvm-reuse", action="store_true", help="仅让显式审计清单中的 App 测试复用 JVM")
     parser.add_argument("--seed", type=int, default=0, help="JVM 复用组内测试乱序的固定种子")
@@ -294,6 +274,8 @@ def selected_arguments(args: argparse.Namespace) -> list[str]:
         return pr_args_for_sections(sections, jvm_reuse=args.jvm_reuse, seed=args.seed)
     if args.group == "app-compile":
         return app_compile_args()
+    if args.group == "phone":
+        return phone_args()
     if args.group == "play":
         return play_args()
     if args.group == "lint":

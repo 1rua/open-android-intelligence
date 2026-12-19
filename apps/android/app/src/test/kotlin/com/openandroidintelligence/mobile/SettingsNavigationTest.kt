@@ -1,5 +1,6 @@
 package com.openandroidintelligence.mobile
 
+import com.openandroidintelligence.mobile.diagnostics.AuditOutcome
 import android.app.Application
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
@@ -22,8 +23,6 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
-import com.openandroidintelligence.kernel.*
-import com.openandroidintelligence.mobile.plugins.thirdPartyOnlyHost
 import com.openandroidintelligence.mobile.settings.notifications.NotificationSettingsScreen
 import com.openandroidintelligence.mobile.settings.security.SecuritySettingsScreen
 import com.openandroidintelligence.mobile.settings.capabilities.DeviceCapabilitiesScreen
@@ -50,9 +49,7 @@ class SettingsNavigationTest {
         val context = ApplicationProvider.getApplicationContext<Application>()
         val environment = environment()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-        val host = thirdPartyOnlyHost(context, environment.pairingGrants, environment.trustMode,
-            NativePluginLoader(environment.trustMode), "settings-navigation-test")
-        val runtime = RemoteRuntime(context, scope, host, environment.pairingGrants)
+        val runtime = RemoteRuntime(context, scope)
         try {
             compose.setContent {
                 dispatcher = checkNotNull(LocalOnBackPressedDispatcherOwner.current).onBackPressedDispatcher
@@ -139,20 +136,17 @@ class SettingsNavigationTest {
     }
 
     @Config(qualifiers = "zh-rCN-w480dp-h960dp-mdpi")
-    @Test fun pluginStatusFollowsTrustModeAndStoppedControlsCannotDispatchRequests() {
+    @Test fun stoppedControlsCannotDispatchRequests() {
         var events = 0
         compose.setContent {
             MaterialTheme {
                 SecuritySettingsScreen(
-                    SettingsUiState(isEmergencyStopped = true, allowDeveloperTrustMode = true),
-                    SettingsPresentation.SCREEN, {}, { events++ }, {}, { events++ },
+                    SettingsUiState(isEmergencyStopped = true),
+                    SettingsPresentation.SCREEN, {}, {}, { events++ },
                 )
             }
         }
-        assertConsecutive("开发者信任模式", "插件运行环境")
-        for (label in listOf("开发者信任模式", "紧急停止所有插件")) {
-            compose.onNodeWithText(label).performScrollTo().assertIsNotEnabled().performTouchInput { click() }
-        }
+        compose.onNodeWithText("紧急停止所有设备能力").performScrollTo().assertIsNotEnabled().performTouchInput { click() }
         assertEquals(0, events)
     }
 
@@ -164,17 +158,17 @@ class SettingsNavigationTest {
     }
 
     @Config(qualifiers = "zh-rCN-w480dp-h960dp-mdpi")
-    @Test fun deviceOperationsStayGroupedAndPluginManagementStaysSeparate() {
+    @Test fun deviceOperationsStayGrouped() {
         val settings = environment()
         compose.setContent {
             MaterialTheme {
-                DeviceCapabilitiesScreen(settings, SettingsPresentation.SCREEN, {}, {}, {})
+                DeviceCapabilitiesScreen(settings, SettingsPresentation.SCREEN, {}, {})
             }
         }
         assertConsecutive("屏幕", "短信")
         assertConsecutive("短信", "通知")
         assertConsecutive("通知", "通话")
-        compose.onNodeWithText("插件管理").assertIsDisplayed()
+        compose.onNodeWithText("插件管理").assertDoesNotExist()
     }
 
     private fun assertSafeAuditSummary() {
@@ -189,17 +183,5 @@ class SettingsNavigationTest {
         compose.onNodeWithText("private-request", substring = true).assertDoesNotExist()
     }
 
-    private fun environment(): PlatformSettingsEnvironment {
-        val context = ApplicationProvider.getApplicationContext<Application>()
-        val trust = DeveloperTrustMode()
-        val sink = InMemoryAuditSink()
-        val audit = AndroidAuditStore(sink)
-        val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
-        grants.bind(PairingGrantBinding("https://core.example", "test-account", "test-install"))
-        val kernel = PluginKernel(
-            HostEnvelope(emptySet()), PhoneLimits(emptySet()), emptyMap(), audit, trust,
-            NativePluginLoader(trust), CapabilityProviderSelector(emptyMap()), { id -> grants.currentKernelGrant(id) },
-        )
-        return PlatformSettingsEnvironment(trust, audit, sink, true, kernel, grants, AppearancePreferences(context))
-    }
+    private fun environment(): PlatformSettingsEnvironment = nativeTestSettings()
 }

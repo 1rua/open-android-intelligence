@@ -108,7 +108,7 @@ export async function verifyRemoteSources(projectRoot: string = root): Promise<n
     'tools/remote/fixtures/dsh-remote/source.json',
     'tools/remote-server/fixtures/source.json',
     'tools/remote-interop/fixtures/source.json',
-    'integrations/oai-android-mcp/test/fixtures/dsh-remote/source.json',
+    'tools/remote-interop/plugin-fixtures/dsh-remote/source.json',
   ]) {
     const target = member(projectRoot, file);
     count += await verifySnapshot(dirname(target), file.endsWith('dsh-remote/source.json'));

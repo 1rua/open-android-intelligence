@@ -18,7 +18,7 @@ const aliases = {
 async function pinnedModules() {
   const sources = new Map();
   for (const path of ['./fixtures/', './release-fixtures/', '../remote-server/fixtures/',
-    '../../integrations/oai-android-mcp/test/fixtures/dsh-remote/']) {
+    './plugin-fixtures/dsh-remote/']) {
     const { index, sources: files } = await loadVerifiedFixtures(new URL(path, import.meta.url), {
       expectedCommit: releaseCommit, verifyGitBlob: true, pathKey: 'path', useFixture: true,
     });
@@ -43,7 +43,7 @@ async function moveToTrash(path) {
 export async function upstreamModules(probeHome) {
   const doubles = { 'node:fs/promises': { ...fs, rm: moveToTrash } };
   if (probeHome) doubles['node:os'] = { homedir: () => probeHome };
-  const packages = ['zod', '@lukeburns/clatterjs', '@noble/ciphers/chacha', '@noble/ciphers/webcrypto',
+  const packages = ['ws', 'zod', '@lukeburns/clatterjs', '@noble/ciphers/chacha', '@noble/ciphers/webcrypto',
     '@noble/curves/ed25519', '@noble/hashes/hkdf', '@noble/hashes/sha256'];
   const virtualModules = Object.fromEntries(packages.map(name => [name, () => import(name)]));
   return createTsVmLoader({ sources: await pinnedModules(), aliases, doubles, virtualModules });

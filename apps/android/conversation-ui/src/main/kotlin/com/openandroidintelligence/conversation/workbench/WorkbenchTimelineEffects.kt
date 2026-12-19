@@ -375,7 +375,7 @@ private fun ObserveTailGrowthFollow(
 private fun resolveTimelineTailKey(handles: WorkbenchTimelineHandles): String = when {
     handles.isThinking -> "thinking_indicator"
     handles.creatingThreadInThisThread -> "creating_thread"
-    else -> handles.displayItems.lastOrNull()?.key ?: "protected_plugin_cards"
+    else -> handles.displayItems.lastOrNull()?.key ?: "opening_history_status"
 }
 
 private fun canFollowTailChange(handles: WorkbenchTimelineHandles, previous: Pair<Int, String>?): Boolean =

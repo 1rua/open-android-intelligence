@@ -5,11 +5,9 @@ import com.openandroidintelligence.conversation.data.remote.*
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
-import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.encrypted.store.*
 import com.openandroidintelligence.gateway.remote.auth.RemoteLoginResult
 import com.openandroidintelligence.gateway.remote.auth.RemoteRoleRegistrationState
-import com.openandroidintelligence.gateway.remote.identity.RemoteRole
 import com.openandroidintelligence.gateway.remote.network.RemoteHostDevice
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.remote.runtime.RemoteClientFailure
@@ -18,54 +16,11 @@ import com.openandroidintelligence.mobile.conversations.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.withLock
-import com.openandroidintelligence.mobile.RemoteRuntime.Registered
-
-internal fun RemoteRuntime.access(connection: RemoteRpcConnectionScope): ControlAccessBinding {
-    var discarded: AutoCloseable? = null
-    try {
-        return synchronized(registrationLock) {
-            val peer = accountRuntime.authenticatedPeer(connection.connectionId)
-            check(peer.scope == connection && peer.role == RemoteRole.HOST) { "REMOTE_HOST_BINDING_MISMATCH" }
-            val active = accountRuntime.account.value ?: error("ACCOUNT_AUTH_REQUIRED")
-            check(active.origin == connection.origin && active.accountId == connection.accountId) { "REMOTE_ACCOUNT_BINDING_MISMATCH" }
-            fun current() = accountRuntime.account.value == active &&
-                runWorkspaceOperation(onFailure = { failure ->
-                    android.util.Log.w("RemoteRuntime", "REMOTE_PEER_RECHECK_FAILED:" + failure.javaClass.simpleName)
-                    false
-                }) { accountRuntime.authenticatedPeer(connection.connectionId) == peer }
-            registered[connection]?.let {
-                check(it.access.authorizationEpoch == active.epoch) { "REMOTE_AUTHORIZATION_CHANGED" }
-                return@synchronized it.access
-            }
-            val access = ControlAccessBinding(
-                RemoteControlPrincipal(
-                    ControlOrigin.fromCanonical(connection.origin),
-                    connection.accountId,
-                    connection.clientDeviceId,
-                    connection.hostDeviceId,
-                    peer.peerFingerprint,
-                    peer.localFingerprint,
-                ),
-                active.epoch,
-                connection.connectionId,
-                connection.generation,
-            )
-            val registration = phone.register(access, ::current)
-            if (!current()) {
-                discarded = registration
-                error("REMOTE_AUTHORIZATION_CHANGED")
-            }
-            registered[connection] = Registered(access, registration)
-            access
-        }
-    } finally {
-        discarded?.close()
-    }
-}
 
 private suspend fun RemoteRuntime.beginAccountReset(
     authenticate: suspend () -> Boolean,
 ) = coroutineScope {
+    remotePhone?.suspendAccess()
     // 账号重置与 Host 发现、会话恢复使用同一把锁，先取消旧请求再交接控制器。
     val accountResetJob = coroutineContext.job
     synchronized(selectionRequestLock) {
@@ -123,21 +78,17 @@ internal suspend fun RemoteRuntime.runtimeCompleteExternalLogin(token: String, l
     }
 }
 
-/** Client 与 Host 均未取得凭据时账号不会激活，必须把固定登录错误返回给登录页。 */
 private fun RemoteRuntime.canBrowseRegisteredHosts(result: RemoteLoginResult): Boolean {
-    if (result.client.state == RemoteRoleRegistrationState.FAILED &&
-        result.host.state == RemoteRoleRegistrationState.FAILED
-    ) {
-        val reason = listOfNotNull(result.client.errorCode, result.host.errorCode)
-            .firstOrNull { it != "REMOTE_ROLE_REGISTRATION_FAILED" }
-        throw RemoteRpcException(reason ?: "REMOTE_ROLE_REGISTRATION_FAILED")
+    if (result.client.state == RemoteRoleRegistrationState.FAILED) {
+        throw RemoteRpcException(result.client.errorCode ?: "REMOTE_ROLE_REGISTRATION_FAILED")
     }
-    return result.client.state == RemoteRoleRegistrationState.REGISTERED
+    return true
 }
 
 internal suspend fun RemoteRuntime.runtimeCompletePairing(value: com.openandroidintelligence.gateway.remote.auth.RemotePairingImport, hostId: String) {
     beginAccountReset {
         accountRuntime.importPairing(value)
+        accountRuntime.account.value?.let { remotePhone?.select(it, hostId) }
         false
     }
 }
@@ -185,6 +136,7 @@ internal fun AgentConnectionState.withHostDirectory(devices: List<RemoteHostDevi
 }
 
 internal fun RemoteRuntime.runtimeLogout() = scope.launch {
+    remotePhone?.suspendAccess()
     connectionTrace.closeRequested(channel, CloseReason.LOGOUT)
     historyPrefetch?.clear()
     mainSessionDiagnostics?.retire(clearSelection = true)
@@ -200,13 +152,7 @@ internal fun RemoteRuntime.runtimeLogout() = scope.launch {
     runWorkspaceOperation(onFailure = { failure = it }) { accountRuntime.logout() }
     selection.withLock {
         runWorkspaceOperation(onFailure = { failure = it }) { retireAllAndClearController() }
-        val retired = synchronized(registrationLock) { registered.values.toList().also { registered.clear() } }
-        runWorkspaceOperation(onFailure = { failure = it }) {
-            closeRemoteConnectionResources(
-                *retired.map { old -> { old.registration.close() } }.toTypedArray(),
-                { nativeConversationNotifications.leave() },
-            )
-        }
+        runWorkspaceOperation(onFailure = { failure = it }) { nativeConversationNotifications.leave() }
         clearCachedWorkspaces()
         acpCarrierFactory.clear()
         coldStartBootstrapped = false
@@ -231,11 +177,7 @@ internal suspend fun RemoteRuntime.runtimeCloseRuntimeWithoutClearingCacheForTes
     selection.withLock {
         connectionTrace.closeRequested(channel, CloseReason.RUNTIME_STOPPED)
         retireAllAndClearController()
-        val retired = synchronized(registrationLock) { registered.values.toList().also { registered.clear() } }
-        closeRemoteConnectionResources(
-            *retired.map { old -> { old.registration.close() } }.toTypedArray(),
-            { nativeConversationNotifications.leave() },
-        )
+        nativeConversationNotifications.leave()
         coldStartBootstrapped = false
     }
 }
@@ -254,6 +196,7 @@ internal fun RemoteRuntime.workspaceAuthorizationFailure(code: String): String? 
 }
 
 internal suspend fun RemoteRuntime.handleAuthRevoked(code: String) = withContext(NonCancellable) {
+    remotePhone?.suspendAccess()
     connectionTrace.closeRequested(channel, CloseReason.CLIENT_ROLE_REVOKED)
     switchGeneration.incrementAndGet()
     handledNetworkLossEpoch.updateAndGet { maxOf(it, networkLossEpoch.get()) }

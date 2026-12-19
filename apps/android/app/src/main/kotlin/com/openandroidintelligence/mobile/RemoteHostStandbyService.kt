@@ -39,7 +39,7 @@ internal suspend fun Flow<Boolean>.startVisibleHostStandby(request: () -> Standb
     }
 }
 
-/** 服务只承载已登记 Host 的信令。每个控机请求仍由手机内核单独授权。 */
+/** 服务只在用户授权后维持普通 Client，所有动作仍受本机权限约束。 */
 class RemoteHostStandbyService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observing: Job? = null
@@ -48,6 +48,7 @@ class RemoteHostStandbyService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) return unavailable(startId)
         val title = getString(UiR.string.remote_host_role)
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel(CHANNEL, title, NotificationManager.IMPORTANCE_LOW).apply {
@@ -102,7 +103,7 @@ class RemoteHostStandbyService : Service() {
     companion object {
         internal const val CHANNEL = "remote-host-standby"
         internal const val NOTIFICATION_ID = 2402
-        private const val TAG = "OAI-Virtual-Host"
+        private const val TAG = "OAI-Remote-Standby"
         private val ownershipLock = Any()
         private var activeOwner: Any? = null
         internal fun requestStart(context: Context): StandbyStart {
@@ -120,9 +121,10 @@ class RemoteHostStandbyService : Service() {
     }
 }
 
-/** 系统完成解锁启动或覆盖安装后，为仍有 Host 授权的账号恢复前台待命服务。 */
+/** 系统完成解锁启动或覆盖安装后，为仍允许后台待命的账号恢复前台待命服务。 */
 class RemoteHostBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) return
         if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         val app = context.applicationContext as? RemoteStandbyOwner ?: return
         val pending = goAsync()

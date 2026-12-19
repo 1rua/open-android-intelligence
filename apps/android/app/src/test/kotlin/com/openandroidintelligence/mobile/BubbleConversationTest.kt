@@ -9,7 +9,6 @@ import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.state.WorkbenchController
-import com.openandroidintelligence.kernel.*
 import com.openandroidintelligence.mobile.assistant.AssistantConversationWorkspace
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow

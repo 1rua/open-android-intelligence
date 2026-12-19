@@ -59,7 +59,7 @@ import com.openandroidintelligence.mobile.onboarding.screens.RemoteGuideScreen
 import com.openandroidintelligence.mobile.onboarding.screens.PermissionsScreen
 import com.openandroidintelligence.mobile.onboarding.screens.WelcomeScreen
 import com.openandroidintelligence.mobile.onboarding.screens.OnboardingMark
-import com.openandroidintelligence.mobile.plugins.DeviceCapabilityPermissionRequests
+import com.openandroidintelligence.mobile.phone.DeviceCapabilityPermissionRequests
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
 import kotlinx.coroutines.launch
@@ -76,7 +76,6 @@ import kotlinx.coroutines.launch
  * @param onFinished 用户点下「准备登录」或「了解完毕」并完成转场后回调。
  *   宿主据此把引导标记为完成，并显示原有的登录界面。
  * @param onExit 用户在欢迎页再按返回时退出引导（不标记完成，下次启动仍会展示）。
- * @param pluginPrimitives 已启用插件声明的 kernel primitive 集合，
  *   用于决定「设备能力」权限卡片是否出现（不存在的能力不展示）。
  */
 @Composable
@@ -88,14 +87,14 @@ fun OnboardingFlow(
     onGatewaySelected: (String) -> Unit,
     onFinished: () -> Unit,
     onExit: () -> Unit,
-    pluginPrimitives: Set<String> = emptySet(),
+    devicePermissions: Set<String> = if (com.openandroidintelligence.mobile.BuildConfig.ALLOW_PHONE_CONTROL) setOf("sms.send") else emptySet(),
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val reduceMotion = LocalMotionPolicy.current.isReduced
 
-    val permissions = rememberPermissionActions(context, pluginPrimitives)
+    val permissions = rememberPermissionActions(context, devicePermissions)
     // ---- 转场状态 ----
     var revealPhase by remember { mutableStateOf<RevealPhase>(RevealPhase.Idle) }
 
@@ -243,8 +242,8 @@ private data class PermissionActions(
 
 /** 回到引导后检查系统授权结果，保留手动操作触发的权限申请和默认助理回访提示。 */
 @Composable
-private fun rememberPermissionActions(context: Context, pluginPrimitives: Set<String>): PermissionActions {
-    val entries = remember(pluginPrimitives) { buildVisiblePermissions(pluginPrimitives) }
+private fun rememberPermissionActions(context: Context, devicePermissions: Set<String>): PermissionActions {
+    val entries = remember(devicePermissions) { buildVisiblePermissions(devicePermissions) }
     val statuses = remember { mutableStateMapOf<String, PermissionStatus>() }
     val visit = rememberSaveable { mutableStateOf(AssistantSettingsVisit.IDLE) }
     fun refreshPermissions() {

@@ -38,7 +38,6 @@ local_changed_paths = impact_git.local_changed_paths
 # A match here widens the matrix to everything: these changes can invalidate any
 # lane's assumptions, so narrowing by "which file changed" would be unsound.
 SECURITY_OR_CONTRACT_PREFIXES = (
-    "apps/android/control-ports/src/main/kotlin/com/openandroidintelligence/control/remote/",
     "apps/android/gateway-client/src/main/kotlin/com/openandroidintelligence/gateway/remote/security/",
     "apps/android/gradle/mvp-forbidden-surfaces.gradle.kts",
     "apps/android/gradle/wrapper/",
@@ -99,14 +98,12 @@ RELEASE_BRANCH_PREFIXES = ("release/", "release-")
 
 # Lanes are the unit of CI scheduling. Each maps to one or more GitHub jobs.
 LANES = (
-    "fast",          # protocol/JS/plugin-tooling static + unit gates
-    "remote",        # 固定 ACP 投影关闭风险观察
-    "android-device",       # device primitives, local authorization
-    "android-platform",     # platform kernel recovery
-    "android-notifications",  # settings/notification policy/encrypted state
-    "android-conversation",   # conversation ordering/rendering/persistence
+    "fast",                   # 固定原文、工具与发布检查
+    "remote",                 # 电脑 Skill、固定 ACP 与媒体原文回归
+    "android-platform",       # 核心模型、设计系统和助理
+    "android-storage",        # 本机加密存储
+    "android-conversation",   # 对话、渲染和持久化
     "android-gateway",        # Remote 客户端传输与连接
-    "android-plugins",        # plugin package/runtime/UI modules
     "android-app",            # full app unit tests (heaviest lane)
     "android-play",           # Play variant integration
 )
@@ -280,9 +277,28 @@ def _is_document_path(path: str) -> bool:
 def _classify_remote_path(path: str, lanes: dict[str, bool]) -> bool:
     if path.startswith("tools/remote-interop/"):
         lanes["android-gateway"] = True
-    elif not path.startswith(("integrations/oai-android-mcp/", "tools/remote/", "tools/remote-server/")):
+    elif not path.startswith(("tools/remote/", "tools/remote-server/")):
         return False
     lanes["remote"] = True
+    return True
+
+
+def _phone_input(path: str, lanes: dict[str, bool], sections: set[str]) -> bool:
+    if path.startswith("integrations/skills/oai-phone-control/"):
+        lanes["remote"] = True
+        if not path.endswith(".mjs"):
+            return True
+    elif path not in ("tools/remote-interop/phone-loopback.mjs", "tools/remote/shared-vm-loader.mjs") and not path.startswith((
+        "tools/remote-interop/plugin-fixtures/", "tools/remote-interop/upstream-modules.",
+        "tools/remote-server/fixtures/packages/protocol/",
+    )):
+        return False
+    # JVM 互通直接运行脚本和固定上游。同一输入发生变化时重新选中这组 App 测试。
+    lanes["remote"] = True
+    if path.startswith("tools/remote-interop/"):
+        lanes["android-gateway"] = True
+    lanes["android-app"] = True
+    sections.add("phone")
     return True
 
 
@@ -292,25 +308,17 @@ def classify_path(status: str, path: str, lanes: dict[str, bool], sections: set[
     if path.startswith("apps/android/gateway-client/src/main/assets/licenses/remote/"):
         lanes["fast"] = True
         return True
+    # Skill 正文也是实际入口，修改参数说明时同步运行传输与配置回归。
+    if _phone_input(path, lanes, sections):
+        return True
     if _is_document_path(path):
         return True
-
-    if path.startswith(("plugins/", "plugin-tooling/")):
-        lanes["fast"] = True
-        # 插件运行时模块单测直接验证真实编译后的 WASM 载荷，日常 PR 无需等整套 App 回归。
-        lanes["android-plugins"] = True
-        # Plugin payloads are installed and executed by the app tests.
-        lanes["android-app"] = True
-        lanes["android-play"] = True
-        sections.add("plugins")
-        return True
-
     if _classify_remote_path(path, lanes):
         return True
 
     if path.startswith("apps/android/"):
-        # Kotlin 门面及请求类型也是原生 remote_* 探针输入，不能只按 Node 文件触发。
-        if path.startswith(("apps/android/gateway-client/", "apps/android/control-ports/")):
+        # 手机和电脑共享传输参数，两个入口均触发协议回归。
+        if path.startswith("apps/android/gateway-client/") or "/phone/" in path:
             lanes["remote"] = True
         return classify_android(status, path, lanes, sections)
 
@@ -323,7 +331,6 @@ def classify_path(status: str, path: str, lanes: dict[str, bool], sections: set[
         ".nvmrc",
         "Makefile",
         "pyproject.toml",
-        "vitest.config.ts",
     } or path.startswith((".githooks/", "legacy/", "e2e/")):
         lanes["fast"] = True
         return True

@@ -37,7 +37,7 @@ class RemotePrefetchCatalog(private val carrier: RemoteSessionCarrier) {
         // 固定 Host 的会话工具与目录偏移一起发布，旧 Host 会拒绝偏移参数。
         if (ACP_SESSION_TOOLS in carrier.channel.capabilities) return carrier.prefetchDirectoryPage(workspace, cursor, PAGE_SIZE)
         val rows = acpRows.getOrPut(workspace.endpoint.key.workspaceId) {
-            carrier.pushSessions(workspace).sortedByDescending(RemoteSessionRow::updatedAt).also {
+            carrier.prefetchSessions(workspace).sortedByDescending(RemoteSessionRow::updatedAt).also {
                 if (it.size == 100) Log.i("HistoryPrefetch", "HISTORY_PREFETCH_ACP_DIRECTORY_LIMIT")
             }
         }
