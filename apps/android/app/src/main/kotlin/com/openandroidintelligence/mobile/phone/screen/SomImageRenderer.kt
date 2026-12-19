@@ -20,7 +20,12 @@ internal data class SomRenderedImage(val bytes: ByteArray, val mapping: List<Map
 internal object SomImageRenderer {
     suspend fun render(
         context: Context, snapshot: ScreenSnapshot, frame: SomFrame, localRegions: List<ScreenBounds>, annotate: Boolean = true,
+    ): SomRenderedImage = render(context, SomObservation(snapshot), frame, localRegions, annotate)
+
+    suspend fun render(
+        context: Context, observation: SomObservation, frame: SomFrame, localRegions: List<ScreenBounds>, annotate: Boolean = true,
     ): SomRenderedImage {
+        val snapshot = observation.snapshot
         checkGeometry(snapshot, frame)
         val bounds = frame.capturedBounds
         if (localRegions.any { it.contains(bounds) }) throw ControlRequestException("SCREEN_LOCAL_UI_COVERS_CAPTURE")
@@ -29,7 +34,8 @@ internal object SomImageRenderer {
         try {
             val canvas = Canvas(software)
             val passwords = snapshot.nodes.filter { it.password && (!frame.overlayExcluded || it.windowId == snapshot.activeWindowId) }
-            val masks = localRegions + passwords.map { it.bounds }
+            val windowMasks = if (frame.overlayExcluded) emptyList() else observation.maskedWindows
+            val masks = localRegions + windowMasks + passwords.map { it.bounds }
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = systemPhoneControlOverlayColors(context).error
                 style = Paint.Style.STROKE
@@ -51,7 +57,7 @@ internal object SomImageRenderer {
         val expected = if (frame.overlayExcluded) {
             snapshot.windows.singleOrNull { it.id == snapshot.activeWindowId }?.bounds
         } else ScreenBounds(0, 0, snapshot.display.widthPixels, snapshot.display.heightPixels)
-        if (snapshot.truncated || frame.display != snapshot.display || expected != bounds ||
+        if (frame.display != snapshot.display || expected != bounds ||
             bitmap.width != bounds.right - bounds.left || bitmap.height != bounds.bottom - bounds.top ||
             bitmap.width <= 0 || bitmap.height <= 0
         ) throw ControlRequestException("SCREEN_CAPTURE_GEOMETRY_MISMATCH")

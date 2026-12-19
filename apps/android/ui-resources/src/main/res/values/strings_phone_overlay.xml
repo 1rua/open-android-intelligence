@@ -1,0 +1,11 @@
+<resources>
+    <string name="phone_overlay_pause">暂停</string>
+    <string name="phone_overlay_resume">继续</string>
+    <string name="phone_overlay_paused">远程操作已暂停</string>
+    <string name="phone_overlay_collapse">收起为悬浮球</string>
+    <string name="phone_overlay_expand">展开远程操作控件</string>
+    <string name="phone_overlay_up">向上移动</string>
+    <string name="phone_overlay_down">向下移动</string>
+    <string name="phone_overlay_left">向左移动</string>
+    <string name="phone_overlay_right">向右移动</string>
+</resources>

@@ -19,13 +19,13 @@ class NativePhoneScreen internal constructor(
     private val backend: ScreenBackend,
     private val frameSource: SomFrameSource,
     private val nextLayoutFrame: suspend () -> Unit = { kotlinx.coroutines.android.awaitFrame(); Unit },
-    private val readDisplaySom: ((ScreenReadQuery, LocalUiCaptureProtection) -> ScreenSnapshot)? =
-        (backend as? AndroidScreenBackend)?.let { it::readForDisplaySom },
+    private val readDisplaySom: ((ScreenReadQuery, LocalUiCaptureProtection) -> ScreenSnapshot)? = null,
 ) {
     constructor(context: Context, backend: ScreenBackend = AndroidScreenBackend(context)) :
         this(context, backend, AndroidSomFrameSource(context))
     private data class SnapshotReference(val owner: String, val id: String, val revision: String, val foregroundRevision: String?, val packageName: String?)
     private val latest = java.util.concurrent.atomic.AtomicReference<SnapshotReference?>()
+    private val somQuery = ScreenReadQuery(maxNodes = ScreenTreeReader.MAX_NODES, maxDepth = ScreenTreeReader.MAX_DEPTH)
     @Volatile private var stopped = false
     internal fun snapshotPackage(owner: String, id: String): String {
         val saved = latest.get()?.takeIf { it.owner == owner && it.id == id }
@@ -149,17 +149,16 @@ class NativePhoneScreen internal constructor(
     }
 
     private suspend fun readSomSnapshot(captureDisplay: Boolean, localUi: PhoneLocalControlUi?,
-        protection: LocalUiCaptureProtection?): Pair<ScreenSnapshot, Long?> = withContext(Dispatchers.Main.immediate) {
-        val query = ScreenReadQuery(maxNodes = 512, maxDepth = 32)
-        val rawGeneration = (backend as? AndroidScreenBackend)?.captureGeneration()
-        if (!captureDisplay) return@withContext backend.read(query) to rawGeneration
+        protection: LocalUiCaptureProtection?): SomObservation = withContext(Dispatchers.Main.immediate) {
+        val android = backend as? AndroidScreenBackend
+        if (!captureDisplay) return@withContext android?.readForSom() ?: SomObservation(backend.read(somQuery))
         if (localUi == null || protection?.ready != true)
             throw ControlRequestException("SCREEN_OVERLAY_EXCLUSION_UNSUPPORTED")
-        val read = readDisplaySom ?: throw ControlRequestException("SCREEN_REDACTION_UNPROVABLE")
-        val snapshot = read(query, protection)
+        val observation = android?.readForSom(protection) ?: readDisplaySom?.invoke(somQuery, protection)?.let { SomObservation(it) }
+            ?: throw ControlRequestException("SCREEN_REDACTION_UNPROVABLE")
         if (PhoneLocalControlUiRegistry.current !== localUi || localUi.captureProtection() != protection)
             throw ControlRequestException("SCREEN_LOCAL_UI_CHANGED")
-        snapshot to rawGeneration
+        observation
     }
 
     private fun requireFreshFrame(frame: SomFrame, requestedAt: Long, protection: LocalUiCaptureProtection?) {
@@ -178,8 +177,7 @@ class NativePhoneScreen internal constructor(
         }
         currentCoroutineContext().ensureActive(); guard(revalidate)
         val baseline = readSomSnapshot(captureDisplay, localUi, protection)
-        val snapshot = baseline.first
-        if (snapshot.truncated) throw ControlRequestException("SCREEN_REDACTION_UNPROVABLE")
+        val snapshot = baseline.snapshot
         if (captureDisplay && protection?.display != snapshot.display)
             throw ControlRequestException("SCREEN_OVERLAY_EXCLUSION_UNSUPPORTED")
         suspend fun finalGuard() {
@@ -194,12 +192,12 @@ class NativePhoneScreen internal constructor(
         return frame.use {
             finalGuard()
             requireFreshFrame(frame, requestedAt, protection)
-            publishFrame(request, snapshot, frame, protection, annotate, ::finalGuard, revalidate)
+            publishFrame(request, baseline, frame, protection, annotate, ::finalGuard, revalidate)
         }
     }
 
     private suspend fun publishFrame(
-        request: ScreenRequest, snapshot: ScreenSnapshot, frame: SomFrame, protection: LocalUiCaptureProtection?,
+        request: ScreenRequest, baseline: SomObservation, frame: SomFrame, protection: LocalUiCaptureProtection?,
         annotate: Boolean, finalGuard: suspend () -> Unit, revalidate: () -> Unit,
     ): ScreenResponse {
         val pendingEncoding = java.util.concurrent.atomic.AtomicReference<SomRenderedImage?>()
@@ -207,11 +205,13 @@ class NativePhoneScreen internal constructor(
         return try {
             val rendered = withContext(Dispatchers.Default) {
                 currentCoroutineContext().ensureActive()
-                SomImageRenderer.render(context, snapshot, frame, if (frame.overlayExcluded) emptyList() else requireNotNull(protection).maskedRegions, annotate)
+                SomImageRenderer.render(context, baseline, frame, if (frame.overlayExcluded) emptyList() else requireNotNull(protection).maskedRegions, annotate)
                     .also { pendingEncoding.set(it) }
             }
+            val snapshot = baseline.exportable()
+            val exported = ScreenTreeReader().select(snapshot, somQuery)
             finalGuard()
-            val result = ScreenResponse(snapshotMap(request.owner, snapshot) + mapOf(
+            val result = ScreenResponse(snapshotMap(request.owner, exported) + mapOf(
                 "annotated" to annotate, "mapping" to rendered.mapping, "semanticNodeCount" to snapshot.nodes.size,
                 "markedNodeCount" to rendered.mapping.size,
                 "coverage" to if (rendered.mapping.isEmpty()) "no_nodes" else "partial",

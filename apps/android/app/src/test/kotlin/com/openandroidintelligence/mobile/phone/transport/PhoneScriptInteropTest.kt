@@ -64,6 +64,7 @@ class PhoneScriptInteropTest {
             val status = execute(script, phone, dispatcher, "phone.status")
             assertEquals(32, binding?.size)
             assertStatus(status)
+            if (!BuildConfig.ALLOW_PHONE_CONTROL) return
             val screenshot = coroutineScope {
                 val transfer = async { execute(script, phone, dispatcher, "ui.capture_som") }
                 withTimeout(10_000) { script.firstChunk.await() }
@@ -81,10 +82,50 @@ class PhoneScriptInteropTest {
             assertEquals(target, receipt.text("targetRequestId"))
             assertNotEquals(target, receipt.uuid("requestId"))
             assertFalse(client.closed)
+            checkBackgroundRejections(script, phone, book, target)
+            binding = null
+            script.command(fields("op" to "start", "action" to "phone.status"))
+            assertFalse(phone.receive(dispatcher::handle))
+            val lost = script.command(fields("op" to "finish"))
+            assertEquals("PHONE_REBIND_REQUIRED", lost.text("error"))
+            assertEquals(clientId, lost.text("deviceId"))
         } finally {
             channel.close()
             server.close()
         }
+    }
+
+    /** 另一个任务正在等待本机确认时，脚本仍需识别对已完成任务的查询或取消拒绝。 */
+    private suspend fun checkBackgroundRejections(
+        script: Script, phone: PhoneProtocol, book: PhoneRequestBook, target: String,
+    ) = coroutineScope {
+        val released = CompletableDeferred<Unit>()
+        val activity = PhoneRequestActivity({ false }) { released.complete(Unit) }
+        val finish = CompletableDeferred<Unit>()
+        val dispatcher = PhoneDispatcher(this, "owner", book, System::currentTimeMillis, { ensureActive() }, activity) {
+            _, _, _, _, waiting ->
+            waiting(true)
+            finish.await()
+            PhoneResult(fields())
+        }
+        val pending = PhoneRequest(UUID.randomUUID().toString(), "ui.tap", fields(), System.currentTimeMillis() + 30_000)
+        assertEquals("awaiting_confirmation", dispatcher.handle(pending).state)
+        try {
+            for (op in listOf("request.status", "request.cancel")) {
+                val args = fields("targetRequestId" to target)
+                script.command(fields("op" to "start", "action" to op, "args" to args))
+                assertTrue(activity.receive(phone, dispatcher))
+                val denied = script.command(fields("op" to "finish"))
+                assertEquals("denied", denied.text("state"))
+                assertEquals("PHONE_BACKGROUND_DISABLED", denied.text("error"))
+                assertEquals(target, denied.uuid("targetRequestId"))
+                assertNotEquals(target, denied.uuid("requestId"))
+                assertTrue(activity.busy)
+            }
+        } finally {
+            finish.complete(Unit)
+        }
+        withTimeout(5_000) { released.await() }
     }
 
     private fun assertStatus(status: JsonValue.JObject) {
@@ -146,7 +187,7 @@ class PhoneScriptInteropTest {
         }
     }
 
-    private class Script : RemoteRpcHostHandler, AutoCloseable {
+    internal class Script : RemoteRpcHostHandler, AutoCloseable {
         private val path = "tools/remote-interop/phone-loopback.mjs"
         private val root = generateSequence(File(requireNotNull(System.getProperty("user.dir")))) { it.parentFile }.first { File(it, path).isFile }
         private val node = System.getenv("OAI_NODE") ?: "node"

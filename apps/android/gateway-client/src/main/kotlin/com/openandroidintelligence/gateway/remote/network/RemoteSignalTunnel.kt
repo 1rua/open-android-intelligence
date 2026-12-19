@@ -356,6 +356,13 @@ internal class RemoteSignalTunnel(
         return lease.ticket()
     }
     override val authorized get() = terminal == null && lease.authorize()
+    suspend fun verifyPrefetchRoute(network: RemotePrefetchNetwork): () -> Boolean {
+        requireCurrentSelection()
+        if (selectedOnWire != "relay") return rtcState.verifyPrefetchRoute(network)
+        val socket = relaySocket ?: link.control.activeSocket() ?: throw RemoteRpcException("TRANSPORT_CLOSED")
+        return { (relaySocket ?: link.control.activeSocket()) === socket && network.acceptsRelay(socket.localAddress()) }
+    }
+
     private fun requireCurrentSelection() {
         terminal?.let { throw RemoteRpcException(it) }
         if (link.transportCreationStopped) throw RemoteRpcException("CLIENT_CLOSED")

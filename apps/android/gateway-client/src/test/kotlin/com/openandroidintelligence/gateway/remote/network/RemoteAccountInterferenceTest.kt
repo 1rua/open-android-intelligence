@@ -1,6 +1,9 @@
 package com.openandroidintelligence.gateway.remote.network
 
 import android.net.ConnectivityManager
+import android.net.LinkAddress
+import android.net.LinkProperties
+import android.net.NetworkInfo
 import android.net.NetworkCapabilities
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentialVault
@@ -20,6 +23,8 @@ import com.openandroidintelligence.gateway.remote.runtime.objectValue
 import com.openandroidintelligence.gateway.remote.runtime.requiredText
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
+import com.openandroidintelligence.gateway.remote.runtime.withStandbyHistoryPrefetch
+import java.net.InetAddress
 import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -53,6 +58,8 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowNetwork
 import org.robolectric.shadows.ShadowNetworkCapabilities
+import org.robolectric.shadows.ShadowNetworkInfo
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [35])
@@ -241,6 +248,54 @@ class RemoteAccountInterferenceTest {
             }
             assertFalse(runCatching { fixture.runtime.connect(fixture.hostId) }.isSuccess)
         }
+    }
+
+    @Test fun 待命预取复用同一真实连接且任务网络变化后只停止预取() = runBlocking {
+        AccountAndHost().use { fixture ->
+            val channel = fixture.start()
+            val runtime = fixture.runtime
+            val active = requireNotNull(runtime.account.value)
+            assertTrue(runtime.setHostStandbyEnabled(active, true))
+            assertEquals(active, runtime.restoreForStandby())
+            val wifi = currentWifi()
+            var reached = false
+            runtime.withStandbyHistoryPrefetch(active, channel, wifi, { true }) { borrowed, valid ->
+                reached = true
+                assertEquals(channel.scope, borrowed.scope)
+                fixture.assertRpc(borrowed)
+                assertTrue(valid())
+                val manager = requireNotNull(RuntimeEnvironment.getApplication().getSystemService(ConnectivityManager::class.java))
+                shadowOf(manager).setLinkProperties(wifi.network, LinkProperties())
+                assertFalse(valid())
+                assertTrue(runCatching { fixture.assertRpc(borrowed) }.isFailure)
+            }
+            assertTrue(reached)
+            assertTrue(fixture.closures.isEmpty())
+            assertFalse(runtime.hasHistoryPrefetchLease)
+            fixture.assertRpc(channel)
+        }
+    }
+
+    @Suppress("DEPRECATION") // Robolectric 使用网络类型标记默认 Wi-Fi。
+    private fun currentWifi(): RemotePrefetchNetwork {
+        val manager = requireNotNull(RuntimeEnvironment.getApplication().getSystemService(ConnectivityManager::class.java))
+        val connectivity = shadowOf(manager)
+        val info = ShadowNetworkInfo.newInstance(NetworkInfo.DetailedState.CONNECTED, ConnectivityManager.TYPE_WIFI, 0, true, true)
+        connectivity.setActiveNetworkInfo(info)
+        val wifi = requireNotNull(manager.activeNetwork)
+        connectivity.setNetworkCapabilities(wifi, ShadowNetworkCapabilities.newInstance().also {
+            shadowOf(it).addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            shadowOf(it).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        })
+        val properties = LinkProperties()
+        // Android 公共 SDK 不暴露地址构造器，测试只向模拟网络登记本次回环连接的实际地址。
+        val address = ReflectionHelpers.callConstructor(LinkAddress::class.java,
+            ReflectionHelpers.ClassParameter.from(InetAddress::class.java, InetAddress.getByName("127.0.0.1")),
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 8))
+        ReflectionHelpers.callInstanceMethod<Boolean>(properties, "addLinkAddress",
+            ReflectionHelpers.ClassParameter.from(LinkAddress::class.java, address))
+        connectivity.setLinkProperties(wifi, properties)
+        return RemotePrefetchNetwork(manager, wifi)
     }
 
     private fun wifiNetwork(): RemotePrefetchNetwork {

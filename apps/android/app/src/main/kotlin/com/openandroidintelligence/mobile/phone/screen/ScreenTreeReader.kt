@@ -34,6 +34,13 @@ internal data class ScreenTreeWindow(
     val packageName: String? = null,
 )
 
+/** 只留窗口证据，不保留节点引用和正文。空子节点与主动停止遍历须分别处理。 */
+internal enum class TreeGapCause { MISSING_CHILD, MAX_DEPTH, MAX_VISITED, MAX_NODES, MAX_WINDOWS }
+
+internal data class ScreenTreeGap(
+    val window: ScreenWindow, val packageName: String?, val rootBounds: ScreenBounds, val cause: TreeGapCause,
+)
+
 /**
  * Relay's flat multi-window representation and per-child finally ownership are retained.
  * OAI additionally bounds visited containers, recursion, text bytes and response bytes.
@@ -53,13 +60,14 @@ internal class ScreenTreeReader {
         val foregroundRevision: String?,
         val verifiedStatusBarIds: Set<Int>,
         val networkSpeedWindowIds: Set<Int>,
+        val gaps: List<ScreenTreeGap>,
         buildSnapshot: () -> ScreenSnapshot,
     ) {
         // 派发前复核只用前台证明，无需重新编码会发给客户端的完整快照。
         val snapshot by lazy(LazyThreadSafetyMode.NONE, buildSnapshot)
     }
 
-    private data class Traversal(val nodes: List<ScreenNode>, val truncated: Boolean, val activeTreeComplete: Boolean)
+    private data class Traversal(val nodes: List<ScreenNode>, val gaps: List<ScreenTreeGap>, val activeTreeComplete: Boolean)
 
     private fun ScreenNode.hasContent(): Boolean =
         text != null || description != null || resourceId != null ||
@@ -69,47 +77,48 @@ internal class ScreenTreeReader {
     private inner class Walk(private val windows: List<ScreenTreeWindow>) {
         private val out = ArrayList<ScreenNode>()
         private var visited = 0
-        private var truncated = windows.size > MAX_WINDOWS
-        private var windowComplete = true
+        private val gaps = mutableListOf<ScreenTreeGap>()
+        private var gap: TreeGapCause? = null
         private val exhausted get() = visited >= MAX_VISITED || out.size >= MAX_NODES
 
-        private fun truncateWindow() {
-            truncated = true
-            windowComplete = false
+        private fun visitedLimit() {
+            gap = if (out.size >= MAX_NODES) TreeGapCause.MAX_NODES else TreeGapCause.MAX_VISITED
         }
 
         fun read(activeWindowId: Int?): Traversal {
             var activeTreeComplete = false
-            for (window in windows.take(MAX_WINDOWS)) {
-                if (exhausted) { truncateWindow(); break }
-                windowComplete = true
-                walk(window.root, window.window.id, "0", 0, null)
-                if (window.window.id == activeWindowId) activeTreeComplete = windowComplete
+            for ((index, window) in windows.withIndex()) {
+                gap = null
+                if (index >= MAX_WINDOWS) gap = TreeGapCause.MAX_WINDOWS
+                else walk(window.root, window.window.id, "0", 0, null)
+                if (window.window.id == activeWindowId) activeTreeComplete = gap == null
+                gap?.let { gaps += ScreenTreeGap(window.window, window.packageName, window.root.bounds, it) }
+                if (index >= MAX_WINDOWS || gap == TreeGapCause.MAX_NODES || gap == TreeGapCause.MAX_VISITED) break
             }
-            return Traversal(out, truncated, activeTreeComplete)
+            return Traversal(out, gaps, activeTreeComplete)
         }
 
         private fun walk(node: ScreenTreeNode, windowId: Int, path: String, depth: Int, parent: String?) {
-            if (exhausted) { truncateWindow(); return }
+            if (exhausted) { visitedLimit(); return }
             visited++
             val nodeId = "w$windowId:$path"
             val record = describe(node, nodeId, windowId, parent, depth)
             if (node.visible && record.bounds.right > record.bounds.left &&
                 record.bounds.bottom > record.bounds.top && record.hasContent()) out += record
-            if (depth >= MAX_DEPTH) { if (node.childCount > 0) truncateWindow(); return }
+            if (depth >= MAX_DEPTH) { if (node.childCount > 0) gap = TreeGapCause.MAX_DEPTH; return }
             walkChildren(node, windowId, path, depth, nodeId)
         }
 
         private fun walkChildren(node: ScreenTreeNode, windowId: Int, path: String, depth: Int, nodeId: String) {
             // 即使每次取子节点都失败，也必须限制尝试次数。
             val children = node.childCount.coerceAtMost(MAX_VISITED - visited)
-            if (children < node.childCount) truncateWindow()
+            if (children < node.childCount) gap = TreeGapCause.MAX_VISITED
             for (index in 0 until children) {
-                if (exhausted) { truncateWindow(); return }
+                if (exhausted) { visitedLimit(); return }
                 val child = node.child(index)
                 if (child == null) {
                     visited++
-                    truncateWindow()
+                    if (gap == null) gap = TreeGapCause.MISSING_CHILD
                     continue
                 }
                 try { walk(child, windowId, "$path.$index", depth + 1, nodeId) }
@@ -126,7 +135,8 @@ internal class ScreenTreeReader {
         foregroundWindows: List<ScreenWindowState> = emptyList(),
         dragSelection: Map<String, Boolean> = emptyMap(),
     ): Observation {
-        val (out, truncated, activeTreeComplete) = Walk(windows).read(activeWindowId)
+        val (out, gaps, activeTreeComplete) = Walk(windows).read(activeWindowId)
+        val truncated = gaps.isNotEmpty()
         val nodeMaps = out.map { it.toMap() }
         val screenWindows = windows.take(MAX_WINDOWS).map { it.window }
         val metadata = mapOf("display" to display.toMap(), "foregroundPackage" to foregroundPackage?.take(MAX_TEXT),
@@ -144,7 +154,7 @@ internal class ScreenTreeReader {
         } else emptySet()
         val foregroundRevision = foregroundRevision(metadata, out, nodeMaps, verifiedStatusBars,
             foregroundGeneration, foregroundWindows, dragSelection)
-        return Observation(display, out, foregroundRevision, verifiedStatusBars, speedWindows) {
+        return Observation(display, out, foregroundRevision, verifiedStatusBars, speedWindows, gaps) {
             val hash = Json.sha256(Json.of(metadata))
             val controlHash = if (speedWindows.isEmpty()) hash else {
                 val nodes = out.mapIndexed { index, node ->

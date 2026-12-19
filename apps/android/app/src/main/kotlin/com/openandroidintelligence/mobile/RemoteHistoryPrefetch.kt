@@ -26,6 +26,7 @@ internal class RemoteHistoryPrefetch(
     private val allowed: (RemotePrefetchTarget) -> Boolean,
     private val mirror: (RemoteWorkspace) -> EncryptedConversationMirror,
     private val batch: RemoteHistoryPrefetchBatch,
+    private val standbyChannel: (RemotePrefetchTarget) -> RemoteRpcChannel?,
 ) {
     private val selection = RemoteHistoryPrefetchSelection(context)
     @Volatile var appVisible = false
@@ -43,9 +44,10 @@ internal class RemoteHistoryPrefetch(
         val target = selection.target(account)?.takeIf { it.version == version } ?: return
         val completed = withTimeoutOrNull(RemoteHistoryPrefetchBatch.BATCH_MILLIS) {
             val job = requireNotNull(coroutineContext[Job])
-            fun current() = job.isActive && conditions() && targetCurrent(account, target)
+            val shared = standbyChannel(target)
+            fun current() = job.isActive && conditions() && targetCurrent(account, target) && standbyChannel(target) === shared
             if (!current()) return@withTimeoutOrNull true
-            accountConnection.withHistoryPrefetchClient(account, target.agent.hostId, network, ::current) { channel, leaseCurrent ->
+            accountConnection.withHistoryPrefetchClient(account, target.agent.hostId, network, shared, ::current) { channel, leaseCurrent ->
                 val carrier = verifiedCarrier(channel, target.agent)
                 batch.run(Source(target.agent, carrier, mirror, leaseCurrent), selection.position(target), leaseCurrent) { position ->
                     selection.savePosition(target, position)
@@ -111,8 +113,11 @@ internal class RemoteHistoryPrefetch(
 
 internal val prefetchBlockingSessionStates = setOf(NativeConversationStatus.QUEUED, NativeConversationStatus.RUNNING)
 
-internal fun permitsHistoryPrefetchTarget(state: AgentConnectionState, target: RemotePrefetchTarget): Boolean =
-    state.phase in setOf(AgentConnectionPhase.DISCONNECTED, AgentConnectionPhase.OFFLINE) && !state.busy &&
+internal fun permitsHistoryPrefetchTarget(
+    state: AgentConnectionState, target: RemotePrefetchTarget, sharingStandby: Boolean = false,
+): Boolean =
+    (state.phase in setOf(AgentConnectionPhase.DISCONNECTED, AgentConnectionPhase.OFFLINE) ||
+        sharingStandby && state.phase == AgentConnectionPhase.CONNECTED) && !state.busy &&
         (state.account == null || state.account.epoch == target.accountEpoch) &&
         (state.activeAgent == null || state.activeAgent == target.agent) &&
         state.hosts.none { it.deviceId == target.agent.hostId && !it.online }

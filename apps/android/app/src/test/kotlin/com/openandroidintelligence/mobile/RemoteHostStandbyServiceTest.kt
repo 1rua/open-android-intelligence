@@ -86,6 +86,62 @@ class RemoteHostStandbyServiceTest {
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun 退后台后才完成账号恢复时仅系统允许的应用启动且复用已经运行的服务() = runTest {
+        val visible = MutableStateFlow(false)
+        val enabled = MutableStateFlow(false)
+        val running = MutableStateFlow(false)
+        var exempt = false
+        var attempts = 0
+        backgroundScope.launch {
+            maintainHostStandby(enabled, running, visible, { exempt }) {
+                attempts++
+                StandbyStart.REQUESTED
+            }
+        }
+        runCurrent()
+        enabled.value = true
+        runCurrent()
+        assertEquals(0, attempts)
+        visible.value = true
+        runCurrent()
+        assertEquals(1, attempts)
+        running.value = true
+        runCurrent()
+        visible.value = false
+        runCurrent()
+        visible.value = true
+        runCurrent()
+        assertEquals(1, attempts)
+        exempt = true
+        visible.value = false
+        runCurrent()
+        running.value = false
+        runCurrent()
+        assertEquals(2, attempts)
+        enabled.value = false
+        runCurrent()
+        enabled.value = true
+        runCurrent()
+        assertEquals(3, attempts)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun 系统多次临时拒绝时逐步延长重试且撤销授权可取消() = runTest {
+        val allowed = MutableStateFlow(true)
+        var attempts = 0
+        backgroundScope.launch { allowed.startVisibleHostStandby { attempts++; StandbyStart.RESTRICTED } }
+        runCurrent()
+        advanceTimeBy(2_999)
+        assertEquals(2, attempts)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(3, attempts)
+        allowed.value = false
+        advanceTimeBy(60_000)
+        assertEquals(3, attempts)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test fun 系统短暂拒绝后可见状态重试而退到后台时立即取消() = runTest {
         val visible = MutableStateFlow(true)
         var attempts = 0

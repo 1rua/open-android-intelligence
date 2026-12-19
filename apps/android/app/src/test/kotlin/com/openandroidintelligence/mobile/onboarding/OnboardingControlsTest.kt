@@ -195,7 +195,7 @@ class OnboardingControlsTest {
         compose.setContent {
             MaterialTheme {
                 PermissionsScreen(
-                    entries = buildVisiblePermissions(setOf("kernel.sms.send")),
+                    entries = buildVisiblePermissions(setOf("sms.send")),
                     statuses = mapOf("camera" to PermissionStatus.DENIED, "sms-send" to PermissionStatus.BLOCKED),
                     onRequestPermission = { requests += it },
                     onOpenSystemSettings = { requests += "settings-$it" },

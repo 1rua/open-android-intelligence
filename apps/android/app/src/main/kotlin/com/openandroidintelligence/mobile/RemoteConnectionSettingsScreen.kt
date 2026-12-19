@@ -188,7 +188,8 @@ internal fun RemoteConnectionSettingsScreen(
                         modifier = Modifier.testTag("remote-client-status"), supporting = remoteClientLabel(client),
                     )
                 },
-                { RemoteHostStandbySetting(runtime.accountRuntime, agentConn.account) },
+                { PhoneConnectionStatus(runtime, agentConn) },
+                { RemoteHostStandbySetting(runtime, agentConn.account) },
                 {
                     RemoteDeviceNameSetting(deviceName) { name ->
                         withContext(Dispatchers.IO) {
@@ -214,9 +215,24 @@ internal fun RemoteConnectionSettingsScreen(
     }
 }
 
+/** 主机列表保留浏览选中态。受控连接只显示实际正在探测的电脑。 */
+@Composable
+internal fun PhoneConnectionStatus(runtime: RemoteRuntime, state: AgentConnectionState) {
+    val phone = runtime.remotePhone ?: return
+    val current by phone.connected.collectAsState()
+    val id = current?.takeIf { it.account == state.account }?.hostId
+    val name = state.hosts.firstOrNull { it.deviceId == id }?.name?.takeIf(String::isNotBlank)
+    SettingsListItem(
+        stringResource(UiR.string.remote_host_role),
+        modifier = Modifier.testTag("remote-phone-status"),
+        supporting = name ?: id ?: stringResource(UiR.string.remote_role_stopped),
+    )
+}
+
 /** 开关只写入本次账号授权，手机动作仍由本机权限决定。 */
 @Composable
-internal fun RemoteHostStandbySetting(connection: RemoteAccountConnection, account: RemoteActiveAccount?) {
+internal fun RemoteHostStandbySetting(runtime: RemoteRuntime, account: RemoteActiveAccount?) {
+    val connection = runtime.accountRuntime
     val active by connection.account.collectAsState()
     val failure by connection.clientFailureSnapshot.collectAsState()
     val standby by connection.hostStandbyEnabled.collectAsState()
@@ -236,7 +252,7 @@ internal fun RemoteHostStandbySetting(connection: RemoteAccountConnection, accou
                 pending = true
                 failed = false
                 scope.launch {
-                    try { failed = !connection.setHostStandbyEnabled(account, requested) }
+                    try { failed = !runtime.setPhoneStandby(account, requested) }
                     finally { pending = false }
                 }
             }
@@ -365,6 +381,7 @@ internal fun RemoteConnectionDiagnosticsScreen(runtime: RemoteRuntime, presentat
             SectionLabel(stringResource(UiR.string.conn_section_status_diagnostics))
             SettingsSegmentedList(
                 { SettingsListItem(stringResource(UiR.string.remote_client_role), supporting = remoteClientLabel(client)) },
+                { PhoneConnectionStatus(runtime, agentConn) },
                 {
                     SettingsListItem(
                         stringResource(UiR.string.conn_item_current_agent),

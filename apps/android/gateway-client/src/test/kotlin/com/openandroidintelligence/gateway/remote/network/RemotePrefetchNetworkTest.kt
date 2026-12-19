@@ -60,6 +60,25 @@ class RemotePrefetchNetworkTest {
     private val other = InetAddresses.parseNumericAddress("192.168.11.4")
     private val dual = PrefetchWifiAddresses(setOf(assigned), setOf(other), isOnlyWifi = false)
 
+    @Test fun 共享待命通道只允许新鲜且匹配任务网络的候选对() = runTest {
+        val route = SharedPrefetchRtcRoute()
+        var online = true
+        var timestamp = 0L
+        val network = RemotePrefetchRtcNetwork({ online }, { dual })
+        val valid = route.verify(network) { pairReport(++timestamp, candidate("host", "192.168.10.4")) }
+        assertTrue(valid())
+        route.changed()
+        assertFalse(valid())
+        val wrong = runCatching {
+            route.verify(network) { pairReport(++timestamp, candidate("host", "192.168.11.4")) }
+        }
+        assertEquals("HISTORY_PREFETCH_RTC_WIFI_UNAVAILABLE", (wrong.exceptionOrNull() as RemoteRpcException).code)
+        val renewed = route.verify(network) { pairReport(++timestamp, candidate("host", "192.168.10.4")) }
+        assertTrue(renewed())
+        online = false
+        assertFalse(renewed())
+    }
+
     @Test fun 双WiFi优先使用本地地址而不是WiFi类型() {
         val policy = RemotePrefetchRtcNetwork({ true }, { dual })
         assertTrue(policy.accepts(candidate("host", "192.168.10.4")))

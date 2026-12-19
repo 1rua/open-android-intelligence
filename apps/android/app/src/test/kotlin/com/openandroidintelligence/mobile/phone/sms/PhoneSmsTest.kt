@@ -22,13 +22,22 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowSmsManager
 import org.robolectric.shadows.ShadowSubscriptionManager
 import org.robolectric.shadows.ShadowSubscriptionManager.SubscriptionInfoBuilder
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [33], application = Application::class)
+@Config(sdk = [33], application = Application::class, shadows = [PhoneSmsTest.SystemSms::class])
 @OptIn(ExperimentalCoroutinesApi::class)
 class PhoneSmsTest {
+    /** Robolectric 没有系统短信服务，只替换默认订阅查询，实际分段与回执仍经 Android API。 */
+    @Implements(SmsManager::class)
+    class SystemSms : ShadowSmsManager() {
+        @Implementation protected fun getSubscriptionId(): Int = SubscriptionManager.getDefaultSmsSubscriptionId()
+    }
+
     private val app: Application get() = RuntimeEnvironment.getApplication()
     private val system get() = app.getSystemService(SmsManager::class.java)
     private val subscriptions get() = shadowOf(app.getSystemService(SubscriptionManager::class.java))

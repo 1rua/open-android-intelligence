@@ -16,7 +16,7 @@ import kotlinx.coroutines.sync.withLock
 internal fun RemoteRuntime.observeRuntimeState() {
     scope.launch {
         accountRuntime.standbyActive.collect { running ->
-            if (running) historyPrefetch?.yieldToForeground()
+            if (running && historyPrefetchLease) historyPrefetch?.yieldToForeground()
             clientActivity.refresh()
         }
     }

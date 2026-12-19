@@ -14,6 +14,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ScreenShare
 import androidx.compose.material.icons.outlined.Assistant
+import androidx.compose.material.icons.outlined.BatterySaver
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Phone
@@ -43,6 +44,7 @@ import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 import com.openandroidintelligence.mobile.ConversationBubbleSettingsItem
 import com.openandroidintelligence.mobile.LiveUpdatesSettingsItem
+import com.openandroidintelligence.mobile.onboarding.BACKGROUND_ACCESS
 import com.openandroidintelligence.mobile.onboarding.PermissionEntry
 import com.openandroidintelligence.mobile.onboarding.PermissionGroup
 import com.openandroidintelligence.mobile.onboarding.PermissionStatus
@@ -116,7 +118,7 @@ private fun PermissionGroups(
                 val status = statuses[entry.id] ?: PermissionStatus.UNKNOWN
                 PermissionCard(
                     entry, status, ListItemDefaults.segmentedShapes(index, items.size),
-                    detail = permissionDetail(entry, status, { onRequest(entry.id) }, { onOpenSettings(entry.id) }),
+                    onRequest = { onRequest(entry.id) }, onOpenSettings = { onOpenSettings(entry.id) },
                 )
             }
         }
@@ -142,12 +144,17 @@ private fun PermissionHeading(title: String) {
 }
 
 @Composable
-private fun PermissionCard(
+internal fun PermissionCard(
     entry: PermissionEntry,
     status: PermissionStatus,
     shapes: ListItemShapes,
-    detail: PermissionDetail,
+    onRequest: () -> Unit,
+    onOpenSettings: () -> Unit = onRequest,
+    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
+    leadingContent: @Composable () -> Unit = { Icon(entry.icon(), null, tint = MaterialTheme.colorScheme.primary) },
 ) {
+    val detail = if (entry.id == BACKGROUND_ACCESS) backgroundAccessDetail(status, onOpenSettings)
+        else permissionDetail(entry, status, onRequest, onOpenSettings)
     val accent = when (status) {
         PermissionStatus.GRANTED -> LocalAppStateColors.current.success
         PermissionStatus.BLOCKED -> MaterialTheme.colorScheme.error
@@ -156,8 +163,8 @@ private fun PermissionCard(
     SegmentedListItem(
         modifier = Modifier.fillMaxWidth().testTag("permission-card-${entry.id}"),
         shapes = shapes,
-        colors = ListItemDefaults.segmentedColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-        leadingContent = { Icon(entry.icon(), null, tint = MaterialTheme.colorScheme.primary) },
+        colors = ListItemDefaults.segmentedColors(containerColor = containerColor),
+        leadingContent = leadingContent,
         supportingContent = {
             Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
                 Text(stringResource(entry.purposeRes), style = MaterialTheme.typography.bodyMedium)
@@ -211,6 +218,17 @@ private fun permissionDetail(
 }
 
 @Composable
+private fun backgroundAccessDetail(status: PermissionStatus, action: () -> Unit): PermissionDetail {
+    val label = when (status) {
+        PermissionStatus.GRANTED -> UiR.string.perm_status_granted
+        PermissionStatus.UNKNOWN -> UiR.string.common_status_unknown
+        else -> UiR.string.perm_status_not_granted
+    }
+    val button = if (status == PermissionStatus.GRANTED) UiR.string.perm_action_settings else UiR.string.perm_action_enable
+    return PermissionDetail(stringResource(label), stringResource(button), action)
+}
+
+@Composable
 private fun grantedDetail(entry: PermissionEntry): PermissionDetail {
     val label = when (entry.id) {
         "screen_capture" -> UiR.string.onboarding_accessibility_enabled
@@ -247,6 +265,7 @@ private fun PermissionActionRow(detail: PermissionDetail, accent: Color) {
 }
 
 private fun PermissionEntry.icon(): ImageVector = when (id) {
+    BACKGROUND_ACCESS -> Icons.Outlined.BatterySaver
     "microphone" -> Icons.Outlined.Mic
     "camera" -> Icons.Outlined.PhotoCamera
     "screen_capture" -> Icons.AutoMirrored.Outlined.ScreenShare

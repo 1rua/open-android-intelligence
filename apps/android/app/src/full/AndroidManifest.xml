@@ -6,4 +6,9 @@
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
+    <!-- 仅支持手机待命的版本在用户主动点击后请求系统解除电池优化。 -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <application>
+        <receiver android:name=".phone.standby.PhoneControlNotificationReceiver" android:exported="false" />
+    </application>
 </manifest>

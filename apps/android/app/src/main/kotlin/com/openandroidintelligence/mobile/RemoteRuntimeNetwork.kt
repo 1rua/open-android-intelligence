@@ -106,5 +106,7 @@ internal fun RemoteRuntime.runtimeOnBackgroundSessionRestarted() {
 internal fun RemoteRuntime.runtimeOnBackgroundSessionStopped() {
     AndroidConnectionTrace.lifecycle(Lifecycle.FOREGROUND_SERVICE_STOPPED, channel?.scope?.generation ?: 0)
     // 聊天服务的超时与用户单独允许的待命是两份独立授权。
-    if (!accountRuntime.standbyActive.value) disconnectWorkbenchForNetworkLoss(CloseReason.FOREGROUND_SERVICE_STOPPED)
+    if (!accountRuntime.standbyActive.value && remotePhone?.hasActiveRequest != true) {
+        disconnectWorkbenchForNetworkLoss(CloseReason.FOREGROUND_SERVICE_STOPPED)
+    }
 }

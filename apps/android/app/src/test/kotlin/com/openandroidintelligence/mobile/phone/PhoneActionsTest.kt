@@ -13,13 +13,21 @@ import android.net.Uri
 import android.provider.CallLog.Calls
 import android.provider.Telephony.Sms
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.notifications.OpenAndroidIntelligenceNotificationListenerService
+import com.openandroidintelligence.screen.PhoneControlOverlay
+import com.openandroidintelligence.screen.RecordingWindow
+import com.openandroidintelligence.screen.ScreenAccessibilityService
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -49,6 +57,37 @@ class PhoneActionsTest {
 
     private fun enable(group: BuiltInDeviceCapability) {
         settings.setDeviceCapabilityPolicy(group, CapabilityPolicy(true, CapabilityAuthorizationMode.READ_ONLY), settings.policy(group))
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun 暂停在真实执行入口阻止操控和截图且不会修改授权策略() {
+        if (restricted("ui.tap")) return
+        val group = BuiltInDeviceCapability.SCREEN
+        val enabled = CapabilityPolicy(true, CapabilityAuthorizationMode.AUTOMATIC)
+        settings.setDeviceCapabilityPolicy(group, enabled, settings.policy(group))
+        val service = Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
+        val window = RecordingWindow(service.getSystemService(android.view.WindowManager::class.java))
+        val registry = PhoneLocalControlUiRegistry
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        try {
+            PhoneControlOverlay(service, window).use { overlay ->
+                registry.current = overlay
+                runBlocking { overlay.executing("read"); overlay.finish("read") }
+                registry.setPaused(true)
+                for (operation in listOf("ui.tap", "ui.dump_tree", "ui.capture_som")) {
+                    assertEquals("LOCAL_CONTROL_PAUSED", failure { execute(operation) })
+                }
+                assertFalse(settings.emergencyStopped.value)
+                assertEquals(enabled, settings.policy(group))
+                registry.setPaused(false)
+                assertEquals("ACCESSIBILITY_SERVICE_UNAVAILABLE", failure { execute("ui.tap") })
+            }
+        } finally {
+            registry.endActivity(clearPause = true)
+            registry.restoreActivity()
+            Dispatchers.resetMain()
+        }
     }
 
     @Test fun 关闭或只读时发送被拒绝且急停不清除设置() {

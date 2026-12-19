@@ -22,13 +22,14 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 import com.openandroidintelligence.mobile.phone.PhoneActions
 import com.openandroidintelligence.mobile.phone.PhoneSettings
+import com.openandroidintelligence.mobile.phone.standby.PhoneControlNotifications
+import com.openandroidintelligence.mobile.phone.standby.phoneBackgroundAllowed
 import com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
 
 class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, PhoneControlOverlayTheme {
@@ -156,10 +157,14 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
             this, ProcessLifecycleOwner.get().lifecycle, ::onRemoteVisibilityChanged,
             onStarting = { backgroundRemoteRuntime.onAppStarting() },
         ).also { it.start() }.visible
-        remoteScope.launch {
-            combine(remoteHostStandbyEnabled, visibility) { eligible, visible -> eligible && visible }.startVisibleHostStandby {
+        if (BuildConfig.ALLOW_PHONE_CONTROL) remoteScope.launch {
+            maintainHostStandby(remoteHostStandbyEnabled, standbyAccount.standbyActive, visibility,
+                exempt = { phoneBackgroundAllowed() == true }) {
                 RemoteHostStandbyService.requestStart(this@OpenAndroidIntelligenceApplication)
             }
+        }
+        if (BuildConfig.ALLOW_PHONE_CONTROL) {
+            PhoneControlNotifications(this).observe(remoteScope, visibility)
         }
 
         ProcessLifecycleOwner.get().lifecycle.addObserver(

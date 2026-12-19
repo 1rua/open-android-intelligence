@@ -3,6 +3,7 @@
 package com.openandroidintelligence.screen
 
 import android.content.Context
+import android.util.Log
 import android.view.accessibility.AccessibilityWindowInfo
 import com.openandroidintelligence.control.*
 import com.openandroidintelligence.control.remote.LocalUiCaptureProtection
@@ -80,12 +81,28 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
 
     override fun availability(): String? = runtime.availability()
 
-    internal fun captureGeneration(): Long = runtime.generation()
-
     override fun read(query: ScreenReadQuery): ScreenSnapshot = reader.select(capture().tree.snapshot, query)
 
-    internal fun readForDisplaySom(query: ScreenReadQuery, protection: LocalUiCaptureProtection): ScreenSnapshot =
-        reader.select(capture { runtime.windowsForDisplaySom(protection) }.tree.snapshot, query)
+    /** 脱敏和取帧前后复核使用本机遍历所得的整棵树，回执的字节上限只在导出时生效。 */
+    internal fun readForSom(protection: LocalUiCaptureProtection? = null): SomObservation {
+        val current = capture {
+            if (protection == null) runtime.windows() else runtime.windowsForDisplaySom(protection)
+        }
+        if (current.tree.gaps.isNotEmpty() && (current.activeApplication == null || current.observed == null)) {
+            throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
+        }
+        return SomObservation(current.tree.snapshot, current.generation, current.tree.gaps)
+    }
+
+    private fun traceGaps(tree: ScreenTreeReader.Observation) {
+        if (runtime !is AndroidAccessibilityRuntime || !Log.isLoggable(SCREEN_TRACE, Log.DEBUG)) return
+        // 只记缺失原因和分类，不记录窗口号、包名、节点内容、坐标或图像。
+        for (gap in tree.gaps) {
+            val window = gap.window
+            Log.d(SCREEN_TRACE, "TREE_GAP reason=${gap.cause} type=${window.type} active=${window.active} " +
+                "focused=${window.focused} verifiedForeground=${tree.foregroundRevision != null}")
+        }
+    }
 
     private fun capture(
         dragSelection: Map<String, Boolean> = emptyMap(),
@@ -110,6 +127,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                     controlGeneration.takeIf { observed != null },
                     foregroundGeneration.takeIf { runtime.supportsWindowRefresh() && activeApplication != null && statusBars.isNotEmpty() },
                     observed?.targets.orEmpty(), dragSelection)
+                traceGaps(tree)
                 if (runtime.generation() != generation || runtime.display() != display) throw ScreenOperationException("SCREEN_CHANGED")
                 ready()
                 val verifiedStatusBars = statusBars.filter { it.id in tree.verifiedStatusBarIds }
@@ -185,7 +203,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
         private val snapshot = captured.tree.snapshot
         private val generation = captured.generation
         private val coordinateAction = action.isCoordinateAction()
-        private val recheckScopedTopology = coordinateAction || action is ScreenAction.Global
+        private val recheckScopedTopology = coordinateAction || action is ScreenAction.Global || action is ScreenAction.LaunchApp
         private val scopedApplication: ScreenWindowState?
         private var verified = captured
         private var dragSelection = emptyMap<String, Boolean>()
@@ -194,7 +212,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
         init {
             val needsScopedRevision = expectedRevision != snapshot.revision
             scopedApplication = captured.activeApplication?.takeIf {
-                (needsScopedRevision || coordinateAction) && foregroundRevision != null &&
+                (needsScopedRevision || coordinateAction || action is ScreenAction.LaunchApp) && foregroundRevision != null &&
                     foregroundRevision == snapshot.foregroundRevision && captured.targets(action, it)
             }
             if (needsScopedRevision && scopedApplication == null) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
@@ -245,7 +263,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
         }
 
         private fun checkApplication(application: ScreenWindowState) {
-            // 坐标和系统导航由 Android 按当前窗口派发。最后一次授权复核后再读取窗口和焦点。
+            // 坐标、系统导航和应用启动在最后一次授权复核后再核对窗口和焦点。
             val windows = if (recheckScopedTopology) runtime.freshControlTopology() else verified.observed
             if (windows?.targets != verified.observed?.targets || !verified.targets(action, application, windows)) {
                 throw ScreenOperationException("SCREEN_STALE_REFERENCE")

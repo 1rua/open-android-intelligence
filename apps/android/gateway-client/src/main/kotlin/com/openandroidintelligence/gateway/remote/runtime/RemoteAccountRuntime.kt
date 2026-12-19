@@ -68,9 +68,13 @@ class RemoteAccountRuntime(
     internal var pendingConnect: Deferred<RemoteRpcChannel>? = null
     internal val peers = AuthenticatedRemotePeers()
     private val historyPrefetch = RemoteHistoryPrefetchClient(context, vault, store)
+    internal val sharedPrefetch = java.util.concurrent.atomic.AtomicReference<Job?>()
     private val historyPrefetchLease = RemoteHistoryPrefetchLease(selectionLock)
     val hasHistoryPrefetchLease: Boolean get() = historyPrefetchLease.isHeld
-    fun cancelHistoryPrefetch() = historyPrefetchLease.cancel()
+    fun cancelHistoryPrefetch() {
+        sharedPrefetch.get()?.cancel()
+        historyPrefetchLease.cancel()
+    }
     fun currentHistoryPrefetchAccount(): RemoteActiveAccount? = vault.activeAccount()
 
     suspend fun withHistoryPrefetchClient(
@@ -78,7 +82,7 @@ class RemoteAccountRuntime(
         stillCurrent: () -> Boolean, read: suspend (RemoteRpcChannel, () -> Boolean) -> Unit,
     ) = historyPrefetchLease.run(
         canAcquire = {
-            pendingConnect?.isCompleted != false && clientControlRestartJob == null &&
+            !standbyActive.value && pendingConnect?.isCompleted != false && clientControlRestartJob == null &&
                 peers.values.none { it.role == RemoteRole.CLIENT }
         },
         stillCurrent = stillCurrent,

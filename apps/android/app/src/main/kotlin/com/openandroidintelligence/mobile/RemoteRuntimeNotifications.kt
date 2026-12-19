@@ -75,7 +75,7 @@ private fun RemoteRuntime.hasActiveNotificationWork(): Boolean =
 
 internal fun RemoteRuntime.onConversationWorkChanged() {
     clientActivity.refresh()
-    if (historyPrefetchLease && hasForegroundConversationWork()) historyPrefetch?.yieldToForeground()
+    if (hasForegroundConversationWork()) historyPrefetch?.yieldToForeground()
     refreshBackgroundWork()
 }
 
@@ -136,14 +136,24 @@ internal suspend fun RemoteRuntime.runtimeRunHistoryPrefetch(version: String, ne
     historyPrefetch?.run(version, network, conditions)
 
 internal fun RemoteRuntime.allowsHistoryPrefetch(target: RemotePrefetchTarget): Boolean {
-    val userWork = foreground || accountRuntime.standbyActive.value || hasForegroundConversationWork() || hasForegroundSelectionWork()
-    return !userWork && permitsHistoryPrefetchTarget(agentConnection.value, target)
+    val userWork = foreground || hasForegroundConversationWork() || hasForegroundSelectionWork()
+    val sharing = standbyPrefetchChannel(target) != null
+    if (accountRuntime.standbyActive.value && !sharing) return false
+    return !userWork && permitsHistoryPrefetchTarget(agentConnection.value, target, sharing)
+}
+
+internal fun RemoteRuntime.standbyPrefetchChannel(target: RemotePrefetchTarget): RemoteRpcChannel? {
+    if (!accountRuntime.standbyActive.value || hasPendingNetworkLoss()) return null
+    val active = accountRuntime.account.value ?: return null
+    if (active.epoch != target.accountEpoch || active.accountId != target.agent.accountId || active.origin != target.agent.origin.value) return null
+    return channel?.takeIf { it.scope.hostDeviceId == target.agent.hostId && it.scope.accountId == active.accountId && it.scope.origin == active.origin }
 }
 
 private fun RemoteRuntime.hasForegroundSelectionWork() = activeOperationJob?.isActive == true ||
     startupRecoveryJob?.isActive == true || reconnectWorker.loop?.isActive == true
 
-internal fun RemoteRuntime.hasForegroundConversationWork() = assistantPresence.values.any { it.second } ||
+internal fun RemoteRuntime.hasForegroundConversationWork() = remotePhone?.hasActiveRequest == true ||
+    assistantPresence.values.any { it.second } ||
     controller.value?.hasActiveWork?.value == true || assistantWorkspace?.hasActiveWork?.value == true ||
     nativeConversationNotifications.sessions.value.any { it.status in prefetchBlockingSessionStates }
 

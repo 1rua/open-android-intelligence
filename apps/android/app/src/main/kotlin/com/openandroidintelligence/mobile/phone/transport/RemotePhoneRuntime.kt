@@ -1,8 +1,8 @@
 package com.openandroidintelligence.mobile.phone.transport
 
 import android.util.Log
+import com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
-import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentialVault
 import com.openandroidintelligence.gateway.remote.identity.RemoteRole
 import com.openandroidintelligence.gateway.remote.network.AuthenticatedRemotePeer
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
@@ -19,6 +19,7 @@ import com.openandroidintelligence.mobile.publishMainChannel
 import com.openandroidintelligence.mobile.runWorkspaceOperation
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -31,26 +32,31 @@ internal class RemotePhoneRuntime(
     private val runtime: RemoteRuntime,
     private val actions: PhoneActions,
 ) {
-    private data class Selection(val account: RemoteActiveAccount, val hostId: String?)
+    internal data class Selection(val account: RemoteActiveAccount, val hostId: String?)
     private data class Route(val online: Boolean = true, val epoch: Long = 0)
     private data class Access(val account: RemoteActiveAccount, val generation: Long, val route: Route)
     private data class Session(val access: Access, val selected: Selection?, val channel: RemoteRpcChannel?)
 
     private val account = runtime.accountRuntime
-    private val credentials by lazy { RemotePhoneCredentials(RemoteCredentialVault(runtime.context)) }
+    private val credentials by lazy { RemotePhoneCredentials(account.accountRecords("phone")) }
     private val book by lazy { PhoneRequestBook(runtime.context) }
     private val route = MutableStateFlow(Route())
     private val visible = MutableStateFlow(false)
     private val selected = MutableStateFlow<Selection?>(null)
     private val published = MutableStateFlow<RemoteRpcChannel?>(null)
+    private val probing = MutableStateFlow<Selection?>(null)
+    val connected = probing.asStateFlow()
     private val saveLock = Mutex()
     private val retries = RemoteReconnectPolicy()
+    private val requests: PhoneRequestActivity = PhoneRequestActivity(::mayStart) { runtime.clientActivity.refresh() }
+    val hasActiveRequest: Boolean get() = requests.busy
+    private var lastOwner: String? = null
     @Volatile private var opening: Job? = null
     @Volatile private var idle: RemoteRpcChannel? = null
 
     fun start() {
         runtime.scope.launch(Dispatchers.IO) {
-            val enabled = combine(visible, account.standbyActive) { foreground, service -> foreground || service }
+            val enabled = combine(visible, account.standbyActive, requests.count) { _, _, _ -> mayStart() || requests.busy }
             val access = combine(account.account, account.clientFailureSnapshot, account.clientControlGeneration,
                 route, enabled) { active, failure, generation, current, allowed ->
                 if (active != null && failure == null && generation > 0 && current.online && allowed) {
@@ -64,10 +70,14 @@ internal class RemotePhoneRuntime(
     }
 
     fun networkChanged(online: Boolean, changed: Boolean) {
-        route.update { Route(online, if (changed) it.epoch + 1 else it.epoch) }
+        // 默认网络的路由变化不代表已认证的数据通道失效，交给实际断网或通道关闭事件退役。
+        val invalidate = !online || changed && published.value == null
+        route.update { Route(online, if (invalidate) it.epoch + 1 else it.epoch) }
     }
 
     fun visibilityChanged(foreground: Boolean) { visible.value = foreground }
+
+    private fun mayStart() = visible.value || account.standbyActive.value
 
     fun channelChanged(channel: RemoteRpcChannel?) {
         if (idle !== channel) idle = null
@@ -85,6 +95,15 @@ internal class RemotePhoneRuntime(
     fun suspendAccess() {
         interruptOpening()
         selected.value = account.account.value?.let { Selection(it, null) }
+    }
+
+    /** 只有显式开启待命才可采纳自动浏览目标，已选的电脑和会话优先。 */
+    fun adoptBrowsedHost(active: RemoteActiveAccount) {
+        val state = runtime.agentConnection.value
+        if (state.account != active || state.activeAgent != null || selected.value?.account == active) return
+        val candidate = state.hosts.singleOrNull { it.online }?.deviceId ?: return
+        if (candidate != state.browsedHostId && state.agentsForHost(candidate).isEmpty()) return
+        if (account.hasTrustedHost(active, candidate)) select(active, candidate)
     }
 
     fun select(active: RemoteActiveAccount, hostId: String) {
@@ -146,7 +165,7 @@ internal class RemotePhoneRuntime(
     }
 
     private suspend fun establish(access: Access, hostId: String): Boolean = runtime.selection.withLock {
-        if (!current(access, hostId) || runtime.channel != null) return@withLock true
+        if (!mayStart() || !current(access, hostId) || runtime.channel != null) return@withLock true
         if (workbenchBusy()) return@withLock false
         runtime.consumePendingNetworkLossLocked()
         val ticket = runtime.switchGeneration.get()
@@ -167,7 +186,7 @@ internal class RemotePhoneRuntime(
             runtime.activeOperationJob?.isActive == true || runtime.startupRecoveryJob?.isActive == true
 
     private fun current(access: Access, hostId: String): Boolean =
-        (visible.value || account.standbyActive.value) && route.value == access.route &&
+        (mayStart() || requests.busy) && route.value == access.route &&
             account.account.value == access.account && account.clientFailureSnapshot.value == null &&
             account.clientControlGeneration.value == access.generation && selected.value == Selection(access.account, hostId)
 
@@ -182,12 +201,28 @@ internal class RemotePhoneRuntime(
         val endpoint = PhoneProtocol(PhoneLoopback(channel, requireCurrent), channel.scope.clientDeviceId, runtime.clock,
             { credentials.binding(access.account, owner) },
             { key -> requireCurrent(); credentials.bind(access.account, owner, key) })
-        val dispatcher = PhoneDispatcher(this, owner, book, runtime.clock, requireCurrent) { request, id, check, effect, waiting ->
+        val dispatcher = PhoneDispatcher(this, owner, book, runtime.clock, requireCurrent, requests) { request, id, check, effect, waiting ->
             actions.execute(request.operation, request.args, id, check, effect, waiting, channel.scope.hostDeviceId)
         }
-        PhoneProbeSchedule({ visible.value }).collect {
-            requireCurrent()
-            endpoint.receive(dispatcher::handle)
+        val target = Selection(access.account, channel.scope.hostDeviceId)
+        try {
+            withContext(Dispatchers.Main.immediate) {
+                requireCurrent()
+                if (lastOwner != null && lastOwner != owner) PhoneLocalControlUiRegistry.endActivity(clearPause = true)
+                lastOwner = owner
+                PhoneLocalControlUiRegistry.restoreActivity()
+            }
+            probing.value = target
+            PhoneProbeSchedule({ visible.value }).collect {
+                requireCurrent()
+                requests.receive(endpoint, dispatcher)
+            }
+        } finally {
+            probing.value = null
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                val replaced = account.account.value != access.account || selected.value != target
+                PhoneLocalControlUiRegistry.endActivity(clearPause = replaced)
+            }
         }
     }
 

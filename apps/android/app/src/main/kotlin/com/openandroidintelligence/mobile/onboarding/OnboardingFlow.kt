@@ -60,6 +60,7 @@ import com.openandroidintelligence.mobile.onboarding.screens.PermissionsScreen
 import com.openandroidintelligence.mobile.onboarding.screens.WelcomeScreen
 import com.openandroidintelligence.mobile.onboarding.screens.OnboardingMark
 import com.openandroidintelligence.mobile.phone.DeviceCapabilityPermissionRequests
+import com.openandroidintelligence.mobile.phone.standby.requestPhoneBackgroundAccess
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
 import kotlinx.coroutines.launch
@@ -224,6 +225,7 @@ private fun OnboardingPage(
 
 private fun openPermissionSettings(context: Context, id: String) {
     when (id) {
+        BACKGROUND_ACCESS -> requestPhoneBackgroundAccess(context)
         "screen_capture" -> if (!openOnboardingAccessibilitySettings(context)) {
             Toast.makeText(context, UiR.string.perm_accessibility_settings_unavailable, Toast.LENGTH_LONG).show()
         }

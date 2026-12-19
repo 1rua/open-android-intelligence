@@ -49,7 +49,7 @@ data class PhonePreferences(
         if (localError != null) CapabilityPolicy() else capabilityPolicies[key] ?: CapabilityPolicy()
 }
 
-/** 只读取旧设置中用户选定的四个开关及模式。其他设置、账号和历史记录保持原样。 */
+/** 只迁移本机四组实际授权。其他设置、账号和历史记录保持原样。 */
 class PhoneSettings(context: Context) {
     private val preferences = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
     val notificationScope = NotificationScope(context)
@@ -88,17 +88,19 @@ class PhoneSettings(context: Context) {
         if (expected != before.revision || before.localError != null || !BuildConfig.ALLOW_PHONE_CONTROL) return null
         require(changes.keys.all(policyKeys::contains))
         val updated = before.capabilityPolicies.toMutableMap()
-        val edit = preferences.edit().putLong(REVISION, before.revision + 1).putInt(MODEL, 5)
         changes.forEach { (key, value) ->
             if (value == null) {
                 updated.remove(key)
-                edit.remove(storageKey(key))
             } else {
                 val group = BuiltInDeviceCapability.entries.single { it.policyKey == key }
-                val normalized = group.normalize(value)
-                updated[key] = normalized
-                edit.putString(storageKey(key), encode(normalized))
+                updated[key] = group.normalize(value)
             }
+        }
+        // 首笔新设置连同其余组的有效决定一起提交，防止修改任意一组后重新启用旧版已禁用的操作。
+        val edit = preferences.edit().putLong(REVISION, before.revision + 1).putInt(MODEL, CURRENT_MODEL)
+        policyKeys.forEach { key ->
+            val policy = updated[key]
+            if (policy == null) edit.remove(storageKey(key)) else edit.putString(storageKey(key), encode(policy))
         }
         if (!edit.commit()) {
             mutableState.value = before.copy(localError = "LOCAL_AUTHORIZATION_UPDATE_INCOMPLETE")
@@ -123,15 +125,25 @@ class PhoneSettings(context: Context) {
     }
 
     private fun readSettings(prefs: SharedPreferences): PhonePreferences {
-        if (prefs.all.isEmpty()) return PhonePreferences()
-        require(prefs.getInt(MODEL, 0) == 5 && !prefs.contains("$PREFIX.error"))
-        val selected = BuiltInDeviceCapability.entries.mapNotNull { group ->
-            val raw = prefs.getString(storageKey(group.policyKey), null) ?: return@mapNotNull null
-            val value = JSONObject(raw)
-            val mode = CapabilityAuthorizationMode.valueOf(value.getString("mode"))
-            group.policyKey to group.normalize(CapabilityPolicy(value.getBoolean("enabled"), mode))
+        val stored = prefs.all
+        if (stored.isEmpty()) return PhonePreferences()
+        require("$PREFIX.error" !in stored)
+        val revision = (stored[REVISION] ?: 0L) as Long
+        require(revision >= 0L && revision < Long.MAX_VALUE)
+        val previous = when (stored[MODEL]) {
+            5 -> PreviousPhonePermissions(stored, PREFIX, revision)
+            CURRENT_MODEL -> null
+            else -> throw IllegalArgumentException("LOCAL_AUTHORIZATION_MODEL_UNSUPPORTED")
         }
-        return PhonePreferences(prefs.getLong(REVISION, 0), selected.toMap())
+        val selected = BuiltInDeviceCapability.entries.mapNotNull { group ->
+            val raw = stored[storageKey(group.policyKey)] ?: return@mapNotNull null
+            val value = JSONObject(raw as String)
+            require(value.keys().asSequence().toSet() == setOf("enabled", "mode"))
+            val mode = CapabilityAuthorizationMode.valueOf(value.getString("mode"))
+            val policy = group.normalize(CapabilityPolicy(value.get("enabled") as Boolean, mode))
+            group.policyKey to (previous?.restrict(group, policy) ?: policy)
+        }
+        return PhonePreferences(revision, selected.toMap())
     }
 
     private fun encode(policy: CapabilityPolicy): String =
@@ -143,6 +155,7 @@ class PhoneSettings(context: Context) {
     private companion object {
         const val FILE = "open_android_intelligence_device_capabilities"
         const val MODEL = "android_capability_authorization_model"
+        const val CURRENT_MODEL = 6
         const val PREFIX = "device_capability_policy"
         const val REVISION = "$PREFIX.revision"
     }

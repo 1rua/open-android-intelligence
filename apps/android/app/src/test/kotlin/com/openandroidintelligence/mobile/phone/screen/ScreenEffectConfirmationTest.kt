@@ -147,7 +147,13 @@ internal class ScreenEffectConfirmationTest : ScreenSnapshotFixture() {
         val second = snapshotId(port.execute(request("observe-second-snapshot"), dump, {}, { true }))
         assertTrue(first != second)
 
-        val action = ScreenCommand.Screen(first, ScreenAction.Global("back"))
+        // 新观测会撤销上一份快照，即使业务窗口没有变化，也不能复用原授权目标。
+        val stale = runCatching {
+            port.execute(request("stale-observation"), ScreenCommand.Screen(first, ScreenAction.Global("back")), {}, { true })
+        }.exceptionOrNull()
+        assertEquals("SNAPSHOT_STALE", (stale as? ControlRequestException)?.code)
+        assertTrue(backend.effects.isEmpty())
+        val action = ScreenCommand.Screen(second, ScreenAction.Global("back"))
         val initialCaptures = backend.captures
         val withoutRead = port.execute(request("observe-action-without-read"), action, {}, { false })
         assertEquals(1, backend.captures - initialCaptures)
@@ -156,8 +162,11 @@ internal class ScreenEffectConfirmationTest : ScreenSnapshotFixture() {
         assertEquals(null, deniedUi["snapshotId"])
         assertEquals("SCREEN_READ_PERMISSION_REQUIRED", deniedUi["observationError"])
 
+        val fresh = snapshotId(port.execute(request("observe-fresh"), dump, {}, { true }))
         val capturesAfterFirstAction = backend.captures
-        val withRead = async { port.execute(request("observe-action-with-read"), action, {}, { true }) }
+        val withRead = async {
+            port.execute(request("observe-action-with-read"), action.copy(snapshotId = fresh), {}, { true })
+        }
         runCurrent()
         assertEquals(listOf("back", "back"), backend.effects)
         advanceTimeBy(399)

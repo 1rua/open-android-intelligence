@@ -139,7 +139,6 @@ internal class ScreenOverlayInvalidationTest : ScreenSnapshotFixture() {
         val request = request("sustained-third-party-overlay-tap")
         val baseline = port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
         assertBusinessTreeOnly(baseline)
-        val snapshotId = snapshotId(baseline)
         val generation = ScreenAccessibilityConnection.generation
 
         installTargetThirdPartyAndOwnOverlayWindows()
@@ -148,14 +147,16 @@ internal class ScreenOverlayInvalidationTest : ScreenSnapshotFixture() {
 
         // 本机审批浮层也不能变成业务节点；这里同时刷新系统返回的窗口所有权对象。
         installTargetThirdPartyAndOwnOverlayWindows()
-        assertBusinessTreeOnly(port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true }))
+        val latest = port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
+        assertBusinessTreeOnly(latest)
+        assertTrue(snapshotId(latest) != snapshotId(baseline))
         installTargetAndThirdPartyOverlayWindows()
         ScreenAccessibilityConnection.overlayDetached(OVERLAY_WINDOW_ID)
         dispatchWindowsChanged(OVERLAY_WINDOW_ID, service.packageName)
         assertEquals(generation, ScreenAccessibilityConnection.generation)
 
         installTargetThirdPartyAndOwnOverlayWindows()
-        val result = port.execute(request, ScreenCommand.Screen(snapshotId, ScreenAction.Global("back")), {}, { false })
+        val result = port.execute(request, ScreenCommand.Screen(snapshotId(latest), ScreenAction.Global("back")), {}, { false })
         assertTrue(result.result.getValue("performed").toString().contains("true"))
         assertEquals("SCREEN_READ_PERMISSION_REQUIRED", result.ui!!["observationError"])
         assertEquals(null, result.ui!!["snapshotId"])

@@ -15,7 +15,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
 
-/** 系统的默认网络与 RTC 选中的路径可以不同。只对当前在线工作台延迟确认。 */
+/** 系统的默认网络与 RTC 选中的路径可以不同。只对当前在线的工作台或待命通道延迟确认。 */
 internal class RemoteNetworkContinuity(
     private val scope: CoroutineScope,
     private val wait: suspend (Long) -> Unit,

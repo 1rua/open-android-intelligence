@@ -18,6 +18,7 @@ internal class RecordingWindow(private val manager: WindowManager, private val a
     var removeCount = 0
         private set
     var nextError: RuntimeException? = null
+    val displayBounds = Rect(0, 0, 400, 800)
 
     override fun addView(view: View, params: ViewGroup.LayoutParams) {
         addCount++
@@ -35,8 +36,13 @@ internal class RecordingWindow(private val manager: WindowManager, private val a
         if (attach) manager.removeViewImmediate(view)
     }
 
+    override fun updateViewLayout(view: View, params: ViewGroup.LayoutParams) {
+        assertTrue(view in registered)
+        if (attach) manager.updateViewLayout(view, params) else view.layoutParams = params
+    }
+
     @Suppress("DEPRECATION")
-    override fun getMaximumWindowMetrics(): WindowMetrics = WindowMetrics(Rect(0, 0, 400, 800), WindowInsets.Builder().build())
+    override fun getMaximumWindowMetrics(): WindowMetrics = WindowMetrics(Rect(displayBounds), WindowInsets.Builder().build())
 
     fun layout(height: Int) {
         val window = registered.single()

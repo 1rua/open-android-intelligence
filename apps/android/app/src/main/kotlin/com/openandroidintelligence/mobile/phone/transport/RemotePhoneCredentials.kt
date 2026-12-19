@@ -2,11 +2,9 @@ package com.openandroidintelligence.mobile.phone.transport
 
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteAccountRecords
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
-import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentialVault
 
 /** 电脑选择与脚本密钥均跟随当前登录，退出时由同一加密凭据事务撤销。 */
-internal class RemotePhoneCredentials(vault: RemoteCredentialVault) {
-    private val records = RemoteAccountRecords(vault, "phone")
+internal class RemotePhoneCredentials(private val records: RemoteAccountRecords) {
 
     fun selectedHost(active: RemoteActiveAccount): String? =
         records.read(active, "host")?.decodeToString()?.takeIf(String::isNotBlank)

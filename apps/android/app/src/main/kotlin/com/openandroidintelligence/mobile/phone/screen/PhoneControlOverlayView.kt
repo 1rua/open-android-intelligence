@@ -8,11 +8,11 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
-import android.provider.Settings
 import android.view.ContextThemeWrapper
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -22,7 +22,6 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.resources.MaterialAttributes
 import com.openandroidintelligence.control.remote.PhoneControlOverlayColors
-import com.openandroidintelligence.control.remote.PhoneControlOverlayTheme
 import kotlin.math.roundToInt
 import android.R.color as SystemColor
 
@@ -61,7 +60,7 @@ private fun materialContext(context: Context) =
 
 internal class PhoneControlOverlayView(
     context: Context,
-    colors: PhoneControlOverlayColors,
+    private val colors: PhoneControlOverlayColors,
     title: String,
     detail: String?,
     decide: ((Boolean) -> Unit)?,
@@ -77,12 +76,21 @@ internal class PhoneControlOverlayView(
     private var allowButton: Button? = null
     private var denyButton: Button? = null
     private val stopButton = button(R.string.remote_phone_stop, colors.error, colors.onError, stop)
+    private val presence = PhoneOverlayMotion(material)
+    private var controls: PhoneOverlayControls? = null
+    private var drag: PhoneOverlayDrag? = null
+    private var compact = false
+    private var screenPaused = false
+    private var pauseButton: Button? = null
+    private var toggleButton: Button? = null
+    private var relayout: (() -> Unit)? = null
+    val moving get() = controls?.moving == true || drag?.dragging == true
+    val screenControls get() = controls != null
 
     init {
         orientation = VERTICAL
-        setPadding(dp(16), dp(12), dp(16), dp(12))
         background = GradientDrawable().apply {
-            setColor(colors.surfaceContainerHigh)
+            setColor(this@PhoneControlOverlayView.colors.surfaceContainerHigh)
             cornerRadius = MaterialAttributes.resolveTypedValueOrThrow(
                 material, MaterialR.attr.shapeCornerSizeExtraLarge, "PhoneControlOverlay",
             ).getDimension(resources.displayMetrics)
@@ -90,6 +98,19 @@ internal class PhoneControlOverlayView(
         withoutShadow()
         clipChildren = true
         clipToPadding = true
+        showConfirmation(title, detail, decide)
+    }
+
+    fun showConfirmation(title: String, detail: String?, decide: ((Boolean) -> Unit)?) {
+        retireControls()
+        retireConfirmation()
+        removeAllViews()
+        setPadding(dp(16), dp(12), dp(16), dp(12))
+        heading.apply {
+            minimumHeight = 0
+            setPadding(0, 0, 0, 0)
+            text = title
+        }
         addView(heading)
         if (detail != null) {
             val scroll = ScrollView(context).apply {
@@ -119,10 +140,76 @@ internal class PhoneControlOverlayView(
         heading.text = title
     }
 
+    fun showControls(paused: Boolean, move: (Int, Int) -> Unit, touched: () -> Unit, pending: () -> Unit,
+        pause: (Boolean) -> Unit) {
+        screenPaused = paused
+        if (controls == null) {
+            retireConfirmation()
+            removeAllViews()
+            setPadding(0, 0, 0, 0)
+            val handle = PhoneOverlayDrag(this, move, touched, pending)
+            drag = handle
+            val toggle = button(null, colors.secondaryContainer, colors.onSecondaryContainer, physicalOnly = false) {
+                touched()
+                controls?.changeCompact(!compact, true)
+            }
+            val action = button(R.string.phone_overlay_pause, colors.primary, colors.onPrimary) { pause(!screenPaused) }
+            pauseButton = action
+            toggleButton = toggle
+            handle.addMoveActions(toggle)
+            controls = PhoneOverlayControls(material, colors, heading, action, stopButton, toggle, pending) {
+                compact = it
+            }.also {
+                addView(it)
+                it.changeCompact(compact, false)
+            }
+        }
+        pending()
+        controls?.setPaused(paused)
+        requestLayout()
+    }
+
+    fun trackConfig(onChange: () -> Unit) { relayout = onChange }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        drag?.reset()
+        relayout?.invoke()
+        requestLayout()
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean =
+        drag?.dispatch(event) { super.dispatchTouchEvent(it) } ?: super.dispatchTouchEvent(event)
+
+    fun enter(fresh: Boolean) {
+        if (!fresh && alpha >= 1f && !presence.running) return
+        if (fresh) alpha = 0f
+        presence.animate(PhoneOverlayMotion.Transition.ENTER, alpha, 1f, { alpha = it })
+    }
+
+    fun exit(complete: () -> Unit) {
+        presence.animate(PhoneOverlayMotion.Transition.EXIT, alpha, 0f, { alpha = it }, complete)
+    }
+
     fun deactivate() {
+        relayout = null
+        presence.cancel()
+        retireControls()
         retireConfirmation()
         stopButton.disableAction()
         visibility = GONE
+    }
+
+    private fun retireControls() {
+        controls?.retire() ?: return
+        drag?.reset()
+        drag = null
+        pauseButton?.disableAction()
+        toggleButton?.disableAction()
+        pauseButton = null
+        toggleButton = null
+        (stopButton.parent as? ViewGroup)?.removeView(stopButton)
+        controls = null
     }
 
     private fun retireConfirmation() {
@@ -140,7 +227,11 @@ internal class PhoneControlOverlayView(
         })
     }
 
-    private fun button(label: Int, container: Int, content: Int, action: () -> Unit) = MaterialButton(material).apply {
+    private fun button(label: Int?, container: Int, content: Int, action: () -> Unit) =
+        button(label, container, content, physicalOnly = true) { action() }
+
+    private fun button(label: Int?, container: Int, content: Int, physicalOnly: Boolean,
+        action: () -> Unit) = MaterialButton(material).apply {
         withoutShadow()
         backgroundTintList = ColorStateList.valueOf(container)
         rippleColor = requireNotNull(rippleColor).forContent(content)
@@ -148,22 +239,26 @@ internal class PhoneControlOverlayView(
         minimumHeight = maxOf(minimumHeight, target)
         minimumWidth = maxOf(minimumWidth, target)
         isAllCaps = false
-        setText(label)
+        if (label != null) setText(label)
         setTextColor(content)
         val shapes = shapeAppearance
         // 已挂载窗口在下一次按压前重读偏好，不在 View 上长期持有全局监听。
         fun refreshMotion() {
-            val app = context.applicationContext as? PhoneControlOverlayTheme
-            val scale = Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
-            val active = scale > 0f && app?.prefersReducedOverlayMotion() != true
+            val active = context.overlayMotionEnabled()
             if (active != shapeAppearance.isStateful) shapeAppearance = if (active) shapes else shapes.defaultShape
         }
         refreshMotion()
+        bindPress(physicalOnly, ::refreshMotion, action)
+    }
+
+    private fun MaterialButton.bindPress(physicalOnly: Boolean, refreshMotion: () -> Unit, action: () -> Unit) {
         var physicalDown = false
+        var pausedAtPress = false
         setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     refreshMotion()
+                    pausedAtPress = screenPaused
                     physicalDown = event.deviceId != 0 && event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
                 }
                 MotionEvent.ACTION_CANCEL -> physicalDown = false
@@ -173,7 +268,8 @@ internal class PhoneControlOverlayView(
         setOnClickListener {
             val allowed = physicalDown
             physicalDown = false
-            if (allowed) action()
+            if (this === pauseButton && screenPaused != pausedAtPress) return@setOnClickListener
+            if (allowed || !physicalOnly) action()
         }
     }
 

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_background_title">允许后台运行</string>
+    <string name="phone_background_purpose">配合「连接与账号」中的「允许后台任务」，锁屏时也能尽量保持连接，可能增加耗电。</string>
+    <string name="phone_background_unavailable">无法打开电池设置，请在系统设置中允许 OAI 在后台运行。</string>
+    <string name="phone_control_channel">手机操控实况</string>
+    <string name="phone_control_active_title">电脑正在操控手机</string>
+    <string name="phone_control_paused_title">手机操控已暂停</string>
+    <string name="phone_control_active_chip">操控中</string>
+    <string name="phone_control_paused_chip">已暂停</string>
+    <string name="phone_control_pause_action">暂停</string>
+    <string name="phone_control_resume_action">继续</string>
+</resources>

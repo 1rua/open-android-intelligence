@@ -7,6 +7,7 @@ import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.encrypted.store.*
 import com.openandroidintelligence.gateway.remote.auth.RemoteLoginResult
+import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.auth.RemoteRoleRegistrationState
 import com.openandroidintelligence.gateway.remote.network.RemoteHostDevice
 import com.openandroidintelligence.gateway.remote.rpc.*
@@ -16,6 +17,21 @@ import com.openandroidintelligence.mobile.conversations.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.withLock
+
+/** 点击开关后只在仍属同次账号授权时采用刚浏览过的可信电脑。 */
+internal suspend fun RemoteRuntime.setPhoneStandby(active: RemoteActiveAccount, enabled: Boolean): Boolean {
+    if (!accountRuntime.setHostStandbyEnabled(active, enabled)) return false
+    if (enabled) withContext(Dispatchers.IO) {
+        selection.withLock {
+            if (accountRuntime.account.value == active && accountRuntime.hostStandbyEnabled.value) {
+                runWorkspaceOperation(onFailure = { failure ->
+                    android.util.Log.w("RemoteRuntime", "PHONE_TARGET_UNAVAILABLE " + failure.javaClass.simpleName)
+                }) { remotePhone?.adoptBrowsedHost(active) }
+            }
+        }
+    }
+    return true
+}
 
 private suspend fun RemoteRuntime.beginAccountReset(
     authenticate: suspend () -> Boolean,

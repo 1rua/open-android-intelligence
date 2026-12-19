@@ -3,6 +3,8 @@ package com.openandroidintelligence.mobile
 import android.content.Context
 import com.openandroidintelligence.gateway.remote.auth.RemoteLoginResult
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
+import com.openandroidintelligence.gateway.remote.authproduction.RemoteAccountRecords
+import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentialVault
 import com.openandroidintelligence.gateway.remote.network.AuthenticatedRemotePeer
 import com.openandroidintelligence.gateway.remote.network.RemoteHostDevice
 import com.openandroidintelligence.gateway.remote.network.RemotePrefetchNetwork
@@ -11,6 +13,7 @@ import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountRuntime
 import com.openandroidintelligence.gateway.remote.runtime.RemoteClientFailure
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
 import com.openandroidintelligence.gateway.remote.runtime.RemoteDataConnectionClosure
+import com.openandroidintelligence.gateway.remote.runtime.withStandbyHistoryPrefetch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -45,6 +48,7 @@ interface RemoteAccountConnection {
     suspend fun restoreForStandby(): RemoteActiveAccount? = restore()
     suspend fun restore(): RemoteActiveAccount?
     fun hasTrustedHost(active: RemoteActiveAccount, hostId: String): Boolean = false
+    fun accountRecords(namespace: String): RemoteAccountRecords = error("REMOTE_RECORDS_UNAVAILABLE")
     suspend fun listHosts(): List<RemoteHostDevice>
     suspend fun connect(hostDeviceId: String): RemoteRpcChannel
     fun authenticatedPeer(connectionId: String): AuthenticatedRemotePeer
@@ -59,14 +63,19 @@ interface RemoteAccountConnection {
 }
 
 internal class ProductionRemoteAccountConnection(context: Context, scope: CoroutineScope) : RemoteAccountConnection {
-    private val runtime = RemoteAccountRuntime(context, scope)
+    private val vault = RemoteCredentialVault(context)
+    private val runtime = RemoteAccountRuntime(context, scope, vault)
+    override fun accountRecords(namespace: String) = RemoteAccountRecords(vault, namespace)
     val hasHistoryPrefetchLease get() = runtime.hasHistoryPrefetchLease
     fun cancelHistoryPrefetch() = runtime.cancelHistoryPrefetch()
     fun currentHistoryPrefetchAccount() = runtime.currentHistoryPrefetchAccount()
     suspend fun withHistoryPrefetchClient(
         account: RemoteActiveAccount, hostId: String, network: RemotePrefetchNetwork,
-        stillCurrent: () -> Boolean, read: suspend (RemoteRpcChannel, () -> Boolean) -> Unit,
-    ) = runtime.withHistoryPrefetchClient(account, hostId, network, stillCurrent, read)
+        shared: RemoteRpcChannel?, stillCurrent: () -> Boolean, read: suspend (RemoteRpcChannel, () -> Boolean) -> Unit,
+    ) {
+        if (shared != null) runtime.withStandbyHistoryPrefetch(account, shared, network, stillCurrent, read)
+        else runtime.withHistoryPrefetchClient(account, hostId, network, stillCurrent, read)
+    }
     override val hostStandbyEnabled get() = runtime.hostStandbyEnabled
     override suspend fun setHostStandbyEnabled(account: RemoteActiveAccount, enabled: Boolean) =
         withContext(Dispatchers.IO) { runtime.setHostStandbyEnabled(account, enabled) }

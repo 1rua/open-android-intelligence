@@ -83,10 +83,10 @@ class RemoteRuntime(
     internal val cachedWorkspacesByAgent = LinkedHashMap<AgentKey, List<RemoteWorkspace>>()
 
     val accountRuntime = accountFactory()
-    internal val remotePhone = phoneActions?.let { RemotePhoneRuntime(this, it) }
+    internal val remotePhone: RemotePhoneRuntime? = phoneActions?.let { RemotePhoneRuntime(this, it) }
     internal val historyPrefetch by lazy { (accountRuntime as? ProductionRemoteAccountConnection)?.let { account ->
         RemoteHistoryPrefetch(context, account, ::prefetchCarriers, ::allowsHistoryPrefetch, ::openPrefetchMirror,
-            RemoteHistoryPrefetchBatch(clock, delayFn))
+            RemoteHistoryPrefetchBatch(clock, delayFn), ::standbyPrefetchChannel)
     } }
     internal val historyPrefetchLease get() = (accountRuntime as? ProductionRemoteAccountConnection)?.hasHistoryPrefetchLease == true
     internal val mainSessionDiagnostics = diagnostics?.let { sink ->
@@ -211,7 +211,7 @@ class RemoteRuntime(
     internal var workObserver: Job? = null
     internal var reconcileObserver: Job? = null
     @Volatile internal var foreground = false
-    internal val clientActivity by lazy { RemoteClientActivity(accountRuntime, ::hasForegroundConversationWork) {
+    internal val clientActivity: RemoteClientActivity by lazy { RemoteClientActivity(accountRuntime, ::hasForegroundConversationWork) {
         listOfNotNull(activeOperationJob, startupRecoveryJob)
     } }
 
@@ -435,9 +435,19 @@ class RemoteRuntime(
     fun reloadDebounceSettings() = runtimeReloadDebounceSettings()
 
     internal fun monitorDefaultNetwork() = RemoteNetworkContinuity(
-        scope, delayFn, { channel?.takeIf { agentConnection.value.phase == AgentConnectionPhase.CONNECTED && !hasPendingNetworkLoss() } },
+        scope, delayFn, ::monitoredChannel,
         { controller.value }, ::onNetworkLost, ::onNetworkAvailable,
     ).monitor(context)
+
+    /** 没有工作区时，已认证的待命通道同样先确认是否仍可通信，避免一次路由切换打断正在交付的操作。 */
+    private fun monitoredChannel(): RemoteRpcChannel? {
+        val current = channel ?: return null
+        if (hasPendingNetworkLoss()) return null
+        if (agentConnection.value.phase == AgentConnectionPhase.CONNECTED) return current
+        if (controller.value != null) return null
+        val selected = remotePhone?.connected?.value ?: return null
+        return current.takeIf { selected.account == accountRuntime.account.value && selected.hostId == it.scope.hostDeviceId }
+    }
 
     fun onNetworkAvailable(routeChanged: Boolean = false) = runtimeOnNetworkAvailable(routeChanged)
 

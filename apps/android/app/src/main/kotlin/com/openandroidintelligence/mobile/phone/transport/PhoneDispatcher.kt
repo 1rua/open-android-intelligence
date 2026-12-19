@@ -29,6 +29,7 @@ internal class PhoneDispatcher(
     private val book: PhoneRequestBook,
     private val clock: () -> Long,
     private val requireCurrent: () -> Unit,
+    private val activity: PhoneRequestActivity? = null,
     private val executor: PhoneExecutor,
 ) {
     private class Pending(val expires: Long) {
@@ -40,15 +41,21 @@ internal class PhoneDispatcher(
 
     private val pending = ConcurrentHashMap<String, Pending>()
 
+    fun isPendingQuery(request: PhoneRequest): Boolean {
+        val target = request.targetRequestId ?: return false
+        return pending[book.key(owner, target)]?.task?.isActive == true
+    }
+
     suspend fun handle(request: PhoneRequest): PhoneReply {
         requireCurrent()
         pending.entries.removeIf { it.value.expires <= clock() && it.value.task.isCompleted }
-        if (request.operation == "request.status" || request.operation == "request.cancel") return query(request)
+        request.targetRequestId?.let { return query(it, cancel = request.operation == "request.cancel") }
         val key = book.key(owner, request.id)
         val previous = book.start(key)
         if (previous != null) return receipt(key, previous)
         val item = Pending(request.expires)
         item.task = scope.launch(start = CoroutineStart.LAZY) { execute(key, request, item) }
+        activity?.track(item.task)
         item.task.invokeOnCompletion { cause ->
             if (cause != null) item.firstReply.completeExceptionally(cause)
         }
@@ -57,10 +64,9 @@ internal class PhoneDispatcher(
         return item.firstReply.await()
     }
 
-    private fun query(request: PhoneRequest): PhoneReply {
-        val target = request.args.uuid("targetRequestId")
+    private fun query(target: String, cancel: Boolean): PhoneReply {
         val key = book.key(owner, target)
-        val state = if (request.operation == "request.cancel") {
+        val state = if (cancel) {
             book.cancel(key).also { if (it == "cancelled") pending.remove(key)?.task?.cancel() }
         } else book.status(key)
         val reply = receipt(key, state)

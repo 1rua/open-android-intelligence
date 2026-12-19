@@ -54,7 +54,9 @@ internal class RemoteSocket(
     @Volatile private var latestArrivalMs = 0L
     val lastArrivalMs: Long get() = latestArrivalMs
     @Volatile var limits = RemoteFrameLimits()
-    private val socket = http.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+    private val route = RemoteSocketRoute(http.socketFactory)
+    internal fun localAddress() = route.localAddress()
+    private val socket = http.newBuilder().socketFactory(route).build().newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) { if (terminal.get() != null) webSocket.cancel() else opened.complete(Unit) }
         override fun onMessage(webSocket: WebSocket, text: String) {
             receiveText(webSocket, text)

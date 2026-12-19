@@ -16,7 +16,13 @@ internal class PhoneRequest(
     val operation: String,
     val args: JsonValue.JObject,
     val expires: Long,
-)
+) {
+    /** 查询和取消即使被拒绝，也必须将已校验的目标编号回给原请求方。 */
+    val targetRequestId = when (operation) {
+        "request.status", "request.cancel" -> args.uuid("targetRequestId")
+        else -> null
+    }
+}
 
 internal class PhoneReply(
     val state: String,

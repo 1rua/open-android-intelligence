@@ -173,7 +173,11 @@ AndroidTreeNodeTest
 DeviceCapabilityPermissionsTest
 NativePhoneScreenTest
 PhoneActionsTest
+PhoneBackgroundAccessTest
+PhoneControlNotificationsTest
 PhoneControlOverlayLayoutTest
+PhoneControlOverlayMoveTest
+PhoneControlOverlaySessionTest
 PhoneControlOverlayTest
 PhoneDispatcherTest
 PhoneProbeScheduleTest

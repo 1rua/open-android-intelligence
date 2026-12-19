@@ -51,13 +51,16 @@ class PhoneActions(context: Context) {
     suspend fun execute(
         operation: String, args: JsonValue.JObject, owner: String, requireCurrent: () -> Unit,
         beforeEffect: () -> Unit, awaitingConfirmation: (Boolean) -> Unit, controllerId: String? = null,
-    ): PhoneResult = withContext(Dispatchers.IO) {
-        val arguments = PhoneArguments(args)
-        requireCurrent()
-        if (owner.isBlank() || !BuildConfig.ALLOW_PHONE_CONTROL) denied("PHONE_CONTROL_DISABLED")
-        if (operation == "phone.status") return@withContext status(arguments)
-        val access = Access(operation, owner, requireCurrent, beforeEffect, awaitingConfirmation, controllerId)
-        dispatch(access, arguments)
+    ): PhoneResult {
+        val screenAccess = PhoneLocalControlUiRegistry.screenAccess
+        return withContext(Dispatchers.IO) {
+            val arguments = PhoneArguments(args)
+            requireCurrent()
+            if (owner.isBlank() || !BuildConfig.ALLOW_PHONE_CONTROL) denied("PHONE_CONTROL_DISABLED")
+            if (operation == "phone.status") return@withContext status(arguments)
+            val access = Access(operation, owner, requireCurrent, beforeEffect, awaitingConfirmation, controllerId, screenAccess)
+            dispatch(access, arguments)
+        }
     }
 
     private suspend fun dispatch(access: Access, arguments: PhoneArguments): PhoneResult {
@@ -133,6 +136,7 @@ class PhoneActions(context: Context) {
         val beforeEffect: () -> Unit,
         val awaiting: (Boolean) -> Unit,
         val controllerId: String?,
+        val screenAccess: PhoneLocalControlUiRegistry.ScreenAccess,
     ) {
         val group = when (operation) {
             "sms.send", "sms.query" -> BuiltInDeviceCapability.SMS
@@ -170,6 +174,7 @@ class PhoneActions(context: Context) {
             if (settings.state.value !== initial) denied("LOCAL_AUTHORIZATION_CHANGED")
             if (!policy.enabled) denied("LOCAL_CAPABILITY_DISABLED")
             if (writing && policy.mode == CapabilityAuthorizationMode.READ_ONLY) denied("LOCAL_READ_ONLY")
+            if (group == BuiltInDeviceCapability.SCREEN) screenAccess.failure()?.let(::denied)
             checkSystem()
         }
 
@@ -271,7 +276,7 @@ class PhoneActions(context: Context) {
                     synchronized(settings) { validate(); effect() }
                 }
                 val response = screen.execute(request, command, ::validate, authority) {
-                    settings.state.value === initial && !settings.emergencyStopped.value && !locked()
+                    screenAccess.failure() == null && settings.state.value === initial && !settings.emergencyStopped.value && !locked()
                 }
                 val result = response.result + response.ui.orEmpty()
                 PhoneResult(Json.of(result) as JsonValue.JObject, response.image, requireContentAccess = ::check)

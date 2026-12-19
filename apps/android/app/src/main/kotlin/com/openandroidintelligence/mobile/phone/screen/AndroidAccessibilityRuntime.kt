@@ -405,7 +405,7 @@ internal class AndroidTreeNode(
             if (requireCompleteChildren) throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE").initCause(failure)
             throw failure
         }) { raw.getChild(index) }
-        if (child == null && requireCompleteChildren) throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
+        // 系统明确返回空槽时，由遍历器记录所属窗口。读取异常仍按上面的错误路径拒绝。
         return child?.let { AndroidTreeNode(it, requireCompleteChildren) }
     }
     override fun close() = recycleWindowInfo(raw)

@@ -5,6 +5,9 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import org.robolectric.annotation.GraphicsMode
 import android.graphics.Rect
 import android.os.SystemClock
 import android.view.WindowInsets
@@ -159,6 +162,142 @@ class SomScreenshotApiRouteTest {
             assertEquals(0, displayCalls)
             assertEquals(1, windowCalls)
         }
+    }
+
+    @Test
+    @Config(sdk = [33, 34])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun 导出超出字节预算时仍核实并遮蔽末尾的密码框() = runTest {
+        withService { service ->
+            windowsForRead = { listOf(window(17, longTree())) }
+            val backend = AndroidScreenBackend(runtime(service))
+            val dump = backend.read(ScreenReadQuery(maxNodes = 512, maxDepth = 32))
+            assertTrue(dump.truncated)
+            assertFalse(dump.nodes.any { it.password })
+            assertFalse(backend.read(ScreenReadQuery(operation = "state")).truncated)
+            val excluded = android.os.Build.VERSION.SDK_INT >= 34
+            val offset = if (excluded) 40 else 0
+            val port = NativePhoneScreen(service, backend, SomFrameSource { snapshot ->
+                assertTrue(snapshot.nodes.last().password)
+                assertFalse(snapshot.truncated)
+                val bitmap = Bitmap.createBitmap(100, 200 - offset, Bitmap.Config.ARGB_8888)
+                bitmap.eraseColor(Color.GREEN)
+                SomFrame(bitmap, SystemClock.uptimeMillis(), snapshot.display, ScreenBounds(0, offset, 100, 200), excluded)
+            })
+            val request = ScreenRequest("owner", "capture-with-large-tree", {})
+            val result = port.execute(request, ScreenCommand.CaptureSom(), {}, { true })
+            val bytes = checkNotNull(result.image)
+            val image = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            try {
+                assertEquals(Color.BLACK, image.getPixel(45, 155 - offset))
+                assertEquals(Color.GREEN, image.getPixel(65, 110 - offset))
+                if (!excluded) assertEquals(Color.BLACK, image.getPixel(15, 20))
+                assertEquals(true, result.result["truncated"])
+                assertEquals(151, result.result["semanticNodeCount"])
+                assertEquals(dump.nodes.size, (result.result["nodes"] as List<*>).size)
+                assertEquals(dump.revision, result.result["revision"])
+            } finally { image.recycle() }
+        }
+    }
+
+    private fun longTree(): AccessibilityNodeInfo = targetRoot().also { parent ->
+        val root = Shadow.extract<ShadowAccessibilityNodeInfo>(parent)
+        repeat(150) {
+            root.addChild(targetRoot().apply {
+                text = "a".repeat(220)
+                setBoundsInScreen(Rect(2, 50, 20, 80))
+            })
+        }
+        root.addChild(targetRoot().apply {
+            isPassword = true
+            setBoundsInScreen(Rect(35, 145, 55, 165))
+        })
+    }
+
+    @Test
+    @Config(sdk = [33])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun 侧边系统条缺子节点时遮蔽整窗并保留可验证的应用区域() = runTest {
+        withService { service ->
+            windowsForRead = {
+                val status = Rect(0, 0, 100, 10)
+                val password = targetRoot().apply {
+                    isPassword = true
+                    setBoundsInScreen(Rect(40, 80, 60, 110))
+                }
+                val active = targetRoot().apply { Shadow.extract<ShadowAccessibilityNodeInfo>(this).addChild(password) }
+                listOf(
+                    edge(51, -1, Rect(94, 15, 100, 190)),
+                    edge(52, -1, Rect(0, 15, 6, 190)),
+                    edge(53, AccessibilityWindowInfo.TYPE_SYSTEM, Rect(92, 50, 100, 70)),
+                    window(54, targetRoot().apply { setBoundsInScreen(status) }, AccessibilityWindowInfo.TYPE_SYSTEM, status),
+                    window(17, active),
+                )
+            }
+            val backend = AndroidScreenBackend(runtime(service))
+            val dump = backend.read(ScreenReadQuery(operation = "state"))
+            assertTrue(dump.truncated)
+            val port = NativePhoneScreen(service, backend, SomFrameSource { snapshot -> displayFrame(snapshot) })
+            val result = port.execute(ScreenRequest("owner", "masked-edge", {}), ScreenCommand.CaptureSom(), {}, { true })
+            assertEquals(true, result.result["truncated"])
+            assertEquals(dump.revision, result.result["revision"])
+            assertEquals(1, (result.result["nodes"] as List<*>).size)
+            val image = checkNotNull(result.image)
+            val bitmap = BitmapFactory.decodeByteArray(image, 0, image.size)
+            try {
+                assertEquals(Color.BLACK, bitmap.getPixel(2, 160))
+                assertEquals(Color.BLACK, bitmap.getPixel(99, 160))
+                assertEquals(Color.BLACK, bitmap.getPixel(93, 65))
+                assertEquals(Color.BLACK, bitmap.getPixel(45, 95))
+                assertEquals(Color.BLACK, bitmap.getPixel(50, 25))
+                assertEquals(Color.GREEN, bitmap.getPixel(65, 150))
+            } finally { bitmap.recycle() }
+        }
+    }
+
+    @Test @Config(sdk = [33]) fun 背景应用缺子节点或系统条几何无法证明时仍拒绝整屏() = runTest {
+        for ((type, rect) in listOf(
+            AccessibilityWindowInfo.TYPE_APPLICATION to Rect(0, 15, 6, 190),
+            AccessibilityWindowInfo.TYPE_INPUT_METHOD to Rect(0, 15, 6, 190),
+            AccessibilityWindowInfo.TYPE_SYSTEM to Rect(0, 0, 100, 200),
+            -1 to Rect(1, 15, 6, 190),
+            -1 to Rect(0, 10, 0, 90),
+        )) {
+            assertRejectedBeforeCapture { listOf(edge(51, type, rect), window(17, targetRoot())) }
+        }
+    }
+
+    @Test @Config(sdk = [33]) fun 截图后缺失节点转移到另一窗口时拒绝交付() = runTest {
+        withService { service ->
+            var switched = false
+            windowsForRead = {
+                listOf(edge(51, -1, Rect(94, 15, 100, 190), !switched),
+                    edge(52, -1, Rect(0, 15, 6, 190), switched), window(17, targetRoot()))
+            }
+            lateinit var frame: SomFrame
+            val port = NativePhoneScreen(service, AndroidScreenBackend(runtime(service)), SomFrameSource { snapshot ->
+                switched = true
+                displayFrame(snapshot).also { frame = it }
+            })
+            assertEquals("SNAPSHOT_STALE", captureFailure(port))
+            assertTrue(frame.bitmap.isRecycled)
+        }
+    }
+
+    private fun displayFrame(snapshot: ScreenSnapshot): SomFrame {
+        val bitmap = Bitmap.createBitmap(100, 200, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.GREEN) }
+        return SomFrame(bitmap, SystemClock.uptimeMillis(), snapshot.display, ScreenBounds(0, 0, 100, 200), false)
+    }
+
+    private fun edge(id: Int, type: Int, bounds: Rect, missing: Boolean = true): AccessibilityWindowInfo {
+        val root = targetRoot().apply {
+            packageName = SYSTEM_UI
+            text = "系统侧边条"
+            setBoundsInScreen(bounds)
+            if (missing) ReflectionHelpers.setField(Shadow.extract<ShadowAccessibilityNodeInfo>(this), "children",
+                listOf<AccessibilityNodeInfo?>(null))
+        }
+        return window(id, root, type, bounds).also { Shadow.extract<WindowShadow>(it).setLayer(1) }
     }
 
     @Test @Config(sdk = [33]) fun 整屏取帧后根节点丢失时回收位图并拒绝交付() = runTest {

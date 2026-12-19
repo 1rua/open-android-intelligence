@@ -23,8 +23,8 @@ internal class ScreenActionTarget(
         is ScreenAction.Scroll -> inApplication(action.nodeId, scroll = true)
         is ScreenAction.Swipe -> pathInApplication(action.x, action.y, action.endX, action.endY)
         is ScreenAction.Drag -> pathInApplication(action.x, action.y, action.endX, action.endY)
-        is ScreenAction.Global -> global(action.globalAction)
-        is ScreenAction.LaunchApp -> false
+        is ScreenAction.Global -> action.globalAction in SYSTEM_NAVIGATION_ACTION_IDS && sameForeground(action.globalAction == "back")
+        is ScreenAction.LaunchApp -> sameForeground(back = false)
     }
 
     private fun press(nodeId: String?, x: Int?, y: Int?) = if (nodeId != null) inApplication(nodeId)
@@ -50,13 +50,13 @@ internal class ScreenActionTarget(
     private fun inside(x: Int, y: Int) =
         x in application.bounds.left until application.bounds.right && y in application.bounds.top until application.bounds.bottom
 
-    private fun global(name: String): Boolean {
+    private fun sameForeground(back: Boolean): Boolean {
         // 只能从同一有焦点的业务应用派发。返回还可能由输入法接收，输入法可见时走整树门禁。
         val windows = observed ?: return false
-        return name in SYSTEM_NAVIGATION_ACTION_IDS && windows.targets.singleOrNull { it.active || it.focused } == application &&
+        return windows.targets.singleOrNull { it.active || it.focused } == application &&
             windows.targets.none {
                 it.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
-                    (name == "back" && it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD)
+                    (back && it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD)
             } && windows.auxiliary.none { it.active || it.focused }
     }
 }

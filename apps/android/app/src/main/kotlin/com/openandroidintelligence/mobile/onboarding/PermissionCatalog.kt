@@ -6,8 +6,10 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.annotation.StringRes
 import androidx.core.content.ContextCompat
+import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.mobile.phone.DeviceCapabilityPermissionRequests
 import com.openandroidintelligence.mobile.phone.androidPermissionRequirements
+import com.openandroidintelligence.mobile.phone.standby.phoneBackgroundAllowed
 import com.openandroidintelligence.mobile.screen.accessibilityServiceEnabledInSettings
 import com.openandroidintelligence.ui.resources.R as UiR
 
@@ -53,6 +55,13 @@ data class PermissionEntry(
     val requiredForLogin: Boolean = false,
 )
 
+internal const val BACKGROUND_ACCESS = "background_run"
+
+internal val backgroundAccessEntry = PermissionEntry(
+    BACKGROUND_ACCESS, UiR.string.phone_background_title, UiR.string.phone_background_purpose,
+    PermissionGroup.OPTIONAL, true, PermissionAvailability.AVAILABLE,
+)
+
 fun buildVisiblePermissions(
     androidSdk: Int,
     devicePermissions: Set<String>,
@@ -82,6 +91,7 @@ fun buildVisiblePermissions(
         "assistant_role", UiR.string.perm_catalog_assistant_role_title, UiR.string.perm_catalog_assistant_role_desc,
         PermissionGroup.OPTIONAL, true, PermissionAvailability.AVAILABLE, systemRole = SystemRole.ASSISTANT,
     ))
+    if (BuildConfig.ALLOW_PHONE_CONTROL) add(backgroundAccessEntry)
     addAll(devicePermissionEntries(devicePermissions))
 }
 
@@ -172,6 +182,7 @@ private fun resolveSpecialSystemAccess(context: Context, entryId: String): Permi
     val granted = when (entryId) {
         "screen_capture" -> accessibilityServiceEnabledInSettings(context)
         "notification_access" -> hasNotificationListenerAccess(context)
+        BACKGROUND_ACCESS -> context.phoneBackgroundAllowed() ?: return PermissionStatus.UNKNOWN
         else -> return PermissionStatus.NOT_REQUIRED
     }
     return if (granted) PermissionStatus.GRANTED else PermissionStatus.DENIED

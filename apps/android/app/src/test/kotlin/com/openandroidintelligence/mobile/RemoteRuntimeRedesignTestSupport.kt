@@ -176,7 +176,9 @@ abstract class RemoteRuntimeRedesignTestSupport {
         override val dataConnectionClosures = MutableSharedFlow<RemoteDataConnectionClosure>(replay = 1)
         private val channels = CopyOnWriteArrayList<FakeChannel>()
         @Volatile var primaryCapabilities = setOf(HARNESS, CODEX)
-        @Volatile var phoneProbe: suspend (RemoteRpcConnectionScope) -> JsonValue = { error("未授权手机探测") }
+        @Volatile var clientDeviceId = "client"
+        @Volatile var phoneProbe: suspend (RemoteRpcConnectionScope, JsonValue.JObject) -> JsonValue =
+            { _, _ -> error("未授权手机探测") }
         @Volatile var connectHook: suspend (String) -> Unit = {}
         @Volatile var closeHook: suspend (FakeChannel) -> Unit = {}
         @Volatile var workspaceHook: suspend (String) -> Unit = {}
@@ -230,7 +232,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
         initialTransport: RemoteTransportType,
     ) : RemoteRpcChannel {
         override val scope = requireNotNull(owner.account.value).let { account ->
-            RemoteRpcConnectionScope(account.origin, account.accountId, hostId, "client", "connection-$generation", generation)
+            RemoteRpcConnectionScope(account.origin, account.accountId, hostId, owner.clientDeviceId, "connection-$generation", generation)
         }
         override val activeTransport = MutableStateFlow<RemoteTransportType?>(initialTransport)
         override val events = MutableSharedFlow<RemoteRpcEvent>(extraBufferCapacity = 32)
@@ -265,7 +267,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
 
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
             if (closed) throw RemoteRpcException("TRANSPORT_CLOSED", RemoteDeliveryOutcome.NOT_SENT)
-            if (method == "loopback.call") return owner.phoneProbe(scope)
+            if (method == "loopback.call") return owner.phoneProbe(scope, params)
             return invokeChat(method, params)
         }
 

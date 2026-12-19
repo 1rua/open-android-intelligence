@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.provider.Settings
 import org.robolectric.Shadows.shadowOf
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.mobile.screen.accessibilityServiceClassName
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -36,12 +37,13 @@ class PermissionCatalogTest {
         val entries = buildVisiblePermissions(androidSdk = 34, devicePermissions = emptySet())
 
         assertEquals(
-            listOf(
+            listOfNotNull(
                 "notifications",
                 "microphone",
                 "camera",
                 "screen_capture",
                 "assistant_role",
+                "background_run".takeIf { BuildConfig.ALLOW_PHONE_CONTROL },
                 "sms",
                 "call_log",
                 "notification_access",

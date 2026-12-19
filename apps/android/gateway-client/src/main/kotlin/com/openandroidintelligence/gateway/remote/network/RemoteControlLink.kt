@@ -157,6 +157,8 @@ internal class RemoteControlLink(
         target.beats = scope.launch(start = CoroutineStart.UNDISPATCHED) { target.heartbeat.run(interval) }
     }
 
+    fun activeSocket() = current?.takeIf { it.authenticated && !stopped }?.socket
+
     fun owns(attempt: Long) = current?.let { it.id == attempt && it.authenticated && !stopped } == true
 
     fun send(frame: RemoteControlFrame, attempt: Long? = null) {

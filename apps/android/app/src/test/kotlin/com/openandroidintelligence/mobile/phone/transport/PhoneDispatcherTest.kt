@@ -27,7 +27,33 @@ class PhoneDispatcherTest {
 
     private fun CoroutineScope.dispatcher(
         book: PhoneRequestBook, owner: String = "one", access: () -> Unit = { ensureActive() }, action: PhoneExecutor,
-    ) = PhoneDispatcher(this, owner, book, System::currentTimeMillis, access, action)
+    ) = PhoneDispatcher(this, owner, book, System::currentTimeMillis, access, executor = action)
+
+    @Test fun 已接受的手动任务在确认期间只允许查询本次任务且结束后释放连接() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val released = CompletableDeferred<Unit>()
+        val activity = PhoneRequestActivity({ false }) { released.complete(Unit) }
+        PhoneRequestBook(app).use { book ->
+            val dispatcher = PhoneDispatcher(this, "one", book, System::currentTimeMillis, { ensureActive() }, activity) {
+                _, _, _, before, waiting ->
+                waiting(true)
+                gate.await()
+                before()
+                ok
+            }
+            assertEquals("awaiting_confirmation", dispatcher.handle(request()).state)
+            assertTrue(activity.busy)
+            assertTrue(dispatcher.isPendingQuery(request("request.status", id)))
+            assertTrue(dispatcher.isPendingQuery(request("request.cancel", id)))
+            assertFalse(dispatcher.isPendingQuery(request("request.status", UUID.randomUUID().toString())))
+            assertFalse(dispatcher.isPendingQuery(request("ui.tap")))
+            gate.complete(Unit)
+            withTimeout(5_000) { released.await() }
+            assertFalse(activity.busy)
+            assertFalse(dispatcher.isPendingQuery(request("request.status", id)))
+            assertEquals("completed", dispatcher.handle(request("request.status", id)).state)
+        }
+    }
 
     @Test fun 重启后只接受当前主体查询且不会重做已执行操作() = runBlocking {
         var actions = 0
@@ -116,8 +142,34 @@ class PhoneDispatcherTest {
             result.requireContentAccess()
             allowed = false
             assertThrows(IllegalStateException::class.java) { result.requireContentAccess() }
+            val hidden = service.handle(request("request.status", id))
+            assertEquals("completed", hidden.state)
+            assertEquals(id, hidden.target)
+            assertNull(hidden.result)
         }
         Unit
+    }
+
+    @Test fun 已写持久标记但系统明确未收到时保留拒绝和失败状态() = runBlocking {
+        PhoneRequestBook(app).use { book ->
+            val subscription = dispatcher(book) { _, _, _, before, _ ->
+                before()
+                throw PhoneFailure("SMS_SUBSCRIPTION_CHANGED", denied = true, notDispatched = true)
+            }
+            assertEquals("denied", subscription.handle(request("sms.send")).state)
+            assertEquals("denied", subscription.handle(request("request.status", id)).state)
+            val failed = dispatcher(book, "two") { _, _, _, before, _ ->
+                before()
+                throw PhoneFailure("SCREEN_STALE_REFERENCE", notDispatched = true)
+            }
+            assertEquals("failed", failed.handle(request()).state)
+            assertEquals("failed", failed.handle(request("request.status", id)).state)
+            val ambiguous = dispatcher(book, "three") { _, _, _, before, _ ->
+                before()
+                throw PhoneFailure("SYSTEM_PERMISSION_REVOKED", denied = true)
+            }
+            assertEquals("outcome_unknown", ambiguous.handle(request()).state)
+        }
     }
 
     @Test fun 本机拒绝和系统明确失败保留各自结果() = runBlocking {
