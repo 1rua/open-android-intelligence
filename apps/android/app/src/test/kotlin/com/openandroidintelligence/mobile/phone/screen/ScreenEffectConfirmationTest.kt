@@ -27,7 +27,7 @@ import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowKeyguardManager
 
 @RunWith(RobolectricTestRunner::class)
-@Config(application = android.app.Application::class, sdk = [34])
+@Config(application = android.app.Application::class, sdk = [34], shadows = [SnapshotWindowServiceShadow::class])
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 internal class ScreenEffectConfirmationTest : ScreenSnapshotFixture() {
     @Test fun 观察浮层卸载时仍由系统提供显示尺寸() {

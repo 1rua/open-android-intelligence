@@ -3,11 +3,8 @@
 package com.openandroidintelligence.screen
 
 import android.content.Context
-import android.util.Log
-import android.view.accessibility.AccessibilityWindowInfo
 import com.openandroidintelligence.control.*
 import com.openandroidintelligence.control.remote.LocalUiCaptureProtection
-import com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -25,11 +22,10 @@ internal data class ScreenWindowCapture(
     val windows: List<ScreenTreeWindow>,
     val observed: ObservedWindows?,
 ) {
-    /** 只有本轮系统枚举中唯一活动、有焦点且有包名的应用窗可作为重叠滚动目标。 */
+    /** 语义操作只投递给当前唯一活动、获焦且归属可核实的窗口，系统页面同样适用。 */
     fun activeApplicationWindow(): ScreenWindowState? {
         val active = windows.singleOrNull { it.window.active } ?: return null
-        if (active.window.id !in 0 until Int.MAX_VALUE || active.window.type != AccessibilityWindowInfo.TYPE_APPLICATION ||
-            !active.window.focused || active.packageName.isNullOrBlank()) return null
+        if (active.window.id !in 0 until Int.MAX_VALUE || !active.window.focused || active.packageName.isNullOrBlank()) return null
         return observed?.targets?.singleOrNull { it.active }?.takeIf { it.matches(active) }
     }
 }
@@ -47,8 +43,6 @@ internal class ScreenDispatch(
 internal interface ScreenRuntime {
     fun availability(): String?
     fun generation(): Long
-    fun controlGeneration(): Long = generation()
-    fun foregroundGeneration(): Long = generation()
     fun supportsWindowRefresh(): Boolean = false
     fun freshControlWindows(): ScreenWindowCapture = throw ScreenOperationException("SCREEN_STALE_REFERENCE")
     fun freshControlTopology(): ObservedWindows = throw ScreenOperationException("SCREEN_STALE_REFERENCE")
@@ -76,91 +70,56 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
     constructor(context: Context) : this(AndroidAccessibilityRuntime(context.applicationContext))
     private val reader = ScreenTreeReader()
     private val actionLock = Mutex()
-    private data class Capture(val tree: ScreenTreeReader.Observation, val generation: Long, val activeApplication: ScreenWindowState?,
-        val observed: ObservedWindows?, val statusBars: List<ScreenWindowState>)
+    // 只保留最近一次已导出的有界观察，所有系统节点均在读取完成时释放。
+    @Volatile private var latest: ScreenControlSnapshot? = null
 
     override fun availability(): String? = runtime.availability()
 
-    override fun read(query: ScreenReadQuery): ScreenSnapshot = reader.select(capture().tree.snapshot, query)
+    override fun read(query: ScreenReadQuery): ScreenSnapshot {
+        val observation = capture()
+        return reader.select(observation.snapshot, query).also { latest = ScreenControlSnapshot(observation) }
+    }
 
-    /** 脱敏和取帧前后复核使用本机遍历所得的整棵树，回执的字节上限只在导出时生效。 */
+    internal fun rememberFrame(frame: SomObservation) { latest = ScreenControlSnapshot(frame.source) }
+    internal fun discard() { latest = null }
+
     internal fun readForSom(protection: LocalUiCaptureProtection? = null): SomObservation {
         val current = capture {
             if (protection == null) runtime.windows() else runtime.windowsForDisplaySom(protection)
         }
-        if (current.tree.gaps.isNotEmpty() && (current.activeApplication == null || current.observed == null)) {
-            ScreenRejection.INCOMPLETE_FOREGROUND.trace()
-            throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
-        }
-        val displayBars = if (protection != null) current.tree.verifiedStatusBarIds else emptySet()
-        return SomObservation(current.tree.snapshot, current.generation, current.tree.gaps, displayBars, current.tree.visibleBounds)
+        return SomObservation(current, windowOnly = protection == null)
     }
 
-    private fun traceGaps(tree: ScreenTreeReader.Observation) {
-        if (runtime !is AndroidAccessibilityRuntime || !Log.isLoggable(SCREEN_TRACE, Log.DEBUG)) return
-        // 只记缺失原因和分类，不记录窗口号、包名、节点内容、坐标或图像。
-        for (gap in tree.gaps) {
-            val window = gap.window
-            Log.d(SCREEN_TRACE, "TREE_GAP reason=${gap.cause} type=${window.type} active=${window.active} " +
-                "focused=${window.focused} verifiedForeground=${tree.foregroundRevision != null}")
-        }
-    }
-
-    private fun capture(
-        dragSelection: Map<String, Boolean> = emptyMap(),
-        readWindows: () -> ScreenWindowCapture = runtime::windows,
-    ): Capture {
+    private fun capture(readWindows: () -> ScreenWindowCapture = runtime::windows): ScreenTreeReader.Observation {
         ready()
         val generation = runtime.generation()
-        val controlGeneration = runtime.controlGeneration()
-        val foregroundGeneration = runtime.foregroundGeneration()
         val display = runtime.display()
-        val windowCapture = readWindows()
-        val windows = windowCapture.windows
+        val capture = readWindows()
         try {
             return screenCall({ failScreenRead(it) }) {
-                val active = windowCapture.activeBusinessWindow()
-                val observed = windowCapture.verifiedObservation()
-                val activeApplication = windowCapture.activeApplicationWindow()
-                val statusBars = observed?.targets.orEmpty().filter {
-                    isStatusBarWindow(it.type, it.packageName, it.bounds, it.active, it.focused)
-                }
-                val tree = reader.observe(windows, display, generation, active?.packageName, active?.window?.id,
-                    controlGeneration.takeIf { observed != null },
-                    foregroundGeneration.takeIf { runtime.supportsWindowRefresh() && activeApplication != null && statusBars.isNotEmpty() },
-                    observed?.targets.orEmpty(), dragSelection)
-                traceGaps(tree)
+                val active = capture.activeBusinessWindow()
+                val observed = capture.observed?.takeIf { it.matchesBusinessWindows(capture.windows) }
+                val result = reader.observe(capture.windows, display, generation, active?.packageName, active?.window?.id, observed)
                 if (runtime.generation() != generation || runtime.display() != display) throw ScreenOperationException("SCREEN_CHANGED")
                 ready()
-                val verifiedStatusBars = statusBars.filter { it.id in tree.verifiedStatusBarIds }
-                ScreenAccessibilityConnection.noteSnapshotWindows(windows.size, observed, tree.networkSpeedWindowIds, tree.verifiedStatusBarIds)
-                if (runtime.generation() != generation) throw ScreenOperationException("SCREEN_CHANGED")
-                Capture(tree, generation, activeApplication, observed, verifiedStatusBars)
+                ScreenAccessibilityConnection.noteSnapshotWindows(observed)
+                result
             }
         } finally {
-            windows.forEach { it.root.close() }
+            capture.windows.forEach { it.root.close() }
         }
     }
 
     private fun ScreenWindowCapture.activeBusinessWindow(): ScreenTreeWindow? {
         if (windows.isEmpty()) throw ScreenOperationException("SCREEN_WINDOW_UNAVAILABLE")
-        // 包名和窗口号取自同一活动业务窗。系统保留的动态窗口号也无法指明本次快照的目标。
         return windows.singleOrNull { it.window.active }?.takeIf {
             !it.packageName.isNullOrBlank() && it.window.id in 0 until Int.MAX_VALUE
         }
     }
 
-    // 整体快照要求所有业务窗均可核对，独立的前台滚动证明只使用当前应用窗。
-    private fun ScreenWindowCapture.verifiedObservation() = observed?.takeIf {
-        it.targets.none { target -> target.packageName.isNullOrBlank() } && it.matchesBusinessWindows(windows)
-    }
-
     override suspend fun execute(
         expectedRevision: String, action: ScreenAction, observeAfterAction: Boolean, beforeDispatch: () -> Unit,
-    ): ScreenActionResult = executeWithRevision(expectedRevision, null, action, observeAfterAction, beforeDispatch)
-
-    internal suspend fun executeWithRevision(expectedRevision: String, foregroundRevision: String?, action: ScreenAction,
-        observeAfterAction: Boolean, beforeDispatch: () -> Unit): ScreenActionResult {
+    ): ScreenActionResult {
         val lease = currentCoroutineContext()[ScreenControlLease]
             ?: throw ScreenOperationException("SCREEN_CONTROL_LEASE_REQUIRED")
         lease.ensureCurrent()
@@ -168,8 +127,9 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
             withContext(Dispatchers.Main.immediate) {
                 currentCoroutineContext().ensureActive()
                 lease.ensureCurrent()
-                val captured = capture()
-                val execution = Execution(captured, action, expectedRevision, foregroundRevision, lease, beforeDispatch)
+                val saved = latest?.takeIf { it.scene.snapshot.revision == expectedRevision }
+                    ?: throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+                val execution = Execution(saved, action, lease, beforeDispatch)
                 if (!execution.perform()) throw ScreenOperationException("SCREEN_ACTION_REJECTED")
                 if (observeAfterAction) observeResult(lease, beforeDispatch) else ScreenActionResult(true, null)
             }
@@ -193,105 +153,47 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
         ScreenActionResult(true, observed)
     }
 
-    /** 一次动作绑定最初快照，按住和续段共享同一份租约和经复核的前台窗口。 */
+    /** 初检、写入派发记录后的复核及拖动续段均使用同一个目标。 */
     private inner class Execution(
-        private val captured: Capture,
+        private val saved: ScreenControlSnapshot,
         private val action: ScreenAction,
-        expectedRevision: String,
-        private val foregroundRevision: String?,
         private val lease: ScreenControlLease,
         private val beforeDispatch: () -> Unit,
     ) {
-        private val snapshot = captured.tree.snapshot
-        private val generation = captured.generation
-        private val coordinateAction = action.isCoordinateAction()
-        private val recheckScopedTopology = coordinateAction || action is ScreenAction.Global || action is ScreenAction.LaunchApp
-        private val scopedApplication: ScreenWindowState?
-        private var verified = captured
-        private var dragSelection = emptyMap<String, Boolean>()
-        private val dispatch: ScreenDispatch
+        private val snapshot = saved.scene.snapshot
+        private val generation = saved.scene.generation
+        private val target = ScreenActionTarget(saved, action)
+        private lateinit var currentSnapshot: ScreenSnapshot
+        private val dispatch = ScreenDispatch(::submit, lease::confirmSystemEffect, runtime.supportsWindowRefresh())
+        private var continuing = false
 
-        init {
-            val needsScopedRevision = expectedRevision != snapshot.revision
-            scopedApplication = captured.activeApplication?.takeIf {
-                (needsScopedRevision || coordinateAction || action is ScreenAction.LaunchApp) && foregroundRevision != null &&
-                    foregroundRevision == snapshot.foregroundRevision && captured.targets(action, it)
-            }
-            if (needsScopedRevision && scopedApplication == null) {
-                if (runtime is AndroidAccessibilityRuntime && Log.isLoggable(SCREEN_TRACE, Log.DEBUG)) {
-                    Log.d(SCREEN_TRACE, "ACTION_STALE foregroundMatched=${foregroundRevision == snapshot.foregroundRevision} " +
-                        "verified=${snapshot.foregroundRevision != null} application=${captured.activeApplication != null}")
-                }
-                throw ScreenOperationException("SCREEN_STALE_REFERENCE")
-            }
-            dispatch = ScreenDispatch(::submit, lease::confirmSystemEffect, rechecksApplication = scopedApplication != null)
-        }
-
-        private fun checkDisplay() {
-            ready()
-            if (runtime.display() != snapshot.display) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
-        }
         private fun checkTarget() {
-            checkDisplay()
-            if (runtime.generation() != verified.generation) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+            ready()
+            if (runtime.generation() != generation || runtime.display() != snapshot.display)
+                throw ScreenOperationException("SCREEN_STALE_REFERENCE")
         }
-        private fun guard(check: () -> Unit = ::checkTarget) {
+
+        private fun guard() {
             lease.ensureCurrent()
-            check()
+            checkTarget()
             beforeDispatch()
             lease.ensureCurrent()
         }
 
         private fun submit(refresh: (() -> Unit)?, checkSystem: () -> Unit, submit: () -> Boolean): Boolean {
-            val check = if (scopedApplication == null) ::checkTarget else ::checkDisplay
-            guard(check)
-            val refreshTarget: (() -> Unit)? = if (scopedApplication == null) refresh else {
-                { refreshApplication(scopedApplication, refresh) }
+            guard()
+            val refreshTarget: () -> Unit = {
+                if (runtime.supportsWindowRefresh()) target.verify(capture(runtime::freshControlWindows), continuing)
+                refresh?.invoke()
             }
-            return lease.dispatchSystemEffect(check, refreshTarget, {
+            return lease.dispatchSystemEffect(::checkTarget, refreshTarget, {
                 checkSystem()
-                scopedApplication?.let(::checkApplication)
+                if (runtime.supportsWindowRefresh()) target.verifyWindows(runtime.freshControlTopology())
                 checkTarget()
-                scopedApplication?.let(::rememberDragSelection)
-                if (scopedApplication != null && recheckScopedTopology) {
-                    // 系统窗口读取可能跨过撤权或到期时间，实际派发前再次核对租约。
-                    lease.ensureCurrent()
-                    if (runtime.generation() != verified.generation) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
-                }
-            }, submit)
+            }, submit).also { if (it) continuing = true }
         }
 
-        private fun refreshApplication(application: ScreenWindowState, refresh: (() -> Unit)?) {
-            // 持久记录之后再读取真实窗口和前台子树。手势续段也须通过同一证明。
-            val current = capture(dragSelection, runtime::freshControlWindows)
-            if (current.activeApplication != application || current.tree.foregroundRevision != foregroundRevision ||
-                !current.targets(action, application)) {
-                ScreenRejection.REFRESH.trace()
-                throw ScreenOperationException("SCREEN_STALE_REFERENCE")
-            }
-            verified = current
-            refresh?.invoke()
-        }
-
-        private fun checkApplication(application: ScreenWindowState) {
-            // 坐标、系统导航和应用启动在最后一次授权复核后再核对窗口和焦点。
-            val windows = if (recheckScopedTopology) runtime.freshControlTopology() else verified.observed
-            if (windows?.targets != verified.observed?.targets || !verified.targets(action, application, windows)) {
-                ScreenRejection.FINAL_FOCUS.trace()
-                throw ScreenOperationException("SCREEN_STALE_REFERENCE")
-            }
-        }
-
-        private fun rememberDragSelection(application: ScreenWindowState) {
-            if (action !is ScreenAction.Drag || dragSelection.isNotEmpty()) return
-            // 按住本身可切换选中态。沿用本次动作已核实的节点与坐标，只对续段恢复原选中态哈希。
-            dragSelection = verified.tree.nodes.filter {
-                it.windowId == application.id && action.x in it.bounds.left until it.bounds.right &&
-                    action.y in it.bounds.top until it.bounds.bottom
-            }.associate { it.nodeId to it.selected }
-        }
-
-        private fun node(id: String): ScreenNode = snapshot.nodes.singleOrNull { it.nodeId == id }
+        private fun node(id: String): ScreenNode = currentSnapshot.nodes.singleOrNull { it.nodeId == id }
             ?.also {
                 if (!it.enabled || it.password) throw ScreenOperationException("SCREEN_TARGET_NOT_INTERACTABLE")
             }
@@ -300,36 +202,18 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
             if (x == null || y == null || x !in 0 until snapshot.display.widthPixels || y !in 0 until snapshot.display.heightPixels) {
                 throw ScreenOperationException("SCREEN_COORDINATES_INVALID")
             }
-            val protected = PhoneLocalControlUiRegistry.current?.protectedBounds
-            if (protected != null && x >= protected.left && x < protected.right && y >= protected.top && y < protected.bottom)
-                throw ScreenOperationException("SCREEN_LOCAL_UI_PROTECTED")
             return x to y
         }
         private fun duration(ms: Long): Long = ms.also {
             if (it !in 50..3000) throw ScreenOperationException("SCHEMA_INVALID")
         }
-        private fun protectedPath(points: List<Pair<Int, Int>>) {
-            val protected = PhoneLocalControlUiRegistry.current?.protectedBounds ?: return
-            if (points.minOf { it.first } <= protected.right && points.maxOf { it.first } >= protected.left &&
-                points.minOf { it.second } <= protected.bottom && points.maxOf { it.second } >= protected.top)
-                throw ScreenOperationException("SCREEN_LOCAL_UI_PROTECTED")
-        }
         private fun semantic(id: String, kind: NativeNodeAction, text: String? = null): Boolean {
             val target = node(id)
-            val scrollWindow = protectedScrollWindow(target, kind)
+            val window = saved.scene.windows?.targets?.singleOrNull { it.id == target.windowId }
+                ?: throw ScreenOperationException("SCREEN_STALE_REFERENCE")
             requireSupported(target, kind)
             guard()
-            return runtime.nodeAction(target, kind, text, generation, dispatch, scopedApplication ?: scrollWindow)
-        }
-
-        private fun protectedScrollWindow(target: ScreenNode, kind: NativeNodeAction): ScreenWindowState? {
-            val protected = PhoneLocalControlUiRegistry.current?.protectedBounds ?: return null
-            if (!overlaps(target.bounds, protected)) return null
-            // 系统滚动直接投递给业务节点。等待本机窗口布局时仍按全屏保护。
-            return captured.activeApplication?.takeIf {
-                kind.scrollsNode && it.id == target.windowId && protected.right <= snapshot.display.widthPixels &&
-                    protected.bottom <= snapshot.display.heightPixels
-            } ?: throw ScreenOperationException("SCREEN_LOCAL_UI_PROTECTED")
+            return runtime.nodeAction(target, kind, text, generation, dispatch, window)
         }
 
         private fun requireSupported(target: ScreenNode, kind: NativeNodeAction) {
@@ -341,7 +225,14 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
             }
         }
 
-        suspend fun perform(): Boolean = when (action) {
+        suspend fun perform(): Boolean {
+            val current = capture()
+            target.verify(current)
+            currentSnapshot = current.snapshot
+            return performCurrent()
+        }
+
+        private suspend fun performCurrent(): Boolean = when (action) {
             is ScreenAction.Click -> press(action.nodeId, action.x, action.y, null)
             is ScreenAction.LongPress -> press(action.nodeId, action.x, action.y, duration(action.durationMs))
             is ScreenAction.SetText -> setText(action)
@@ -364,7 +255,6 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
 
         private suspend fun move(x: Int, y: Int, endX: Int, endY: Int, durationMs: Long, drag: Boolean): Boolean {
             val points = listOf(point(x, y), point(endX, endY))
-            protectedPath(points)
             val ms = duration(durationMs)
             guard()
             return runtime.gesture(points, ms, generation, dispatch, drag)
@@ -400,9 +290,6 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
         }
     }
 
-    private fun Capture.targets(action: ScreenAction, application: ScreenWindowState, windows: ObservedWindows? = observed) =
-        ScreenActionTarget(application, tree, statusBars, windows).matches(action)
-
     private fun ready() { availability()?.let { throw ScreenOperationException(it) } }
 }
 
@@ -415,10 +302,3 @@ private fun ScreenWindowState.matches(captured: ScreenTreeWindow): Boolean =
     id == captured.window.id && type == captured.window.type && layer == captured.window.layer &&
         active == captured.window.active && focused == captured.window.focused &&
         bounds == captured.window.bounds && packageName == captured.packageName
-
-private fun ScreenAction.isCoordinateAction(): Boolean = when (this) {
-    is ScreenAction.Click -> nodeId == null
-    is ScreenAction.LongPress -> nodeId == null
-    is ScreenAction.Swipe, is ScreenAction.Drag -> true
-    else -> false
-}

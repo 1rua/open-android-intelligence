@@ -23,7 +23,7 @@ class NativePhoneScreen internal constructor(
 ) {
     constructor(context: Context, backend: ScreenBackend = AndroidScreenBackend(context)) :
         this(context, backend, AndroidSomFrameSource(context))
-    private data class SnapshotReference(val owner: String, val id: String, val revision: String, val foregroundRevision: String?, val packageName: String?)
+    private data class SnapshotReference(val owner: String, val id: String, val revision: String, val packageName: String?)
     private val latest = java.util.concurrent.atomic.AtomicReference<SnapshotReference?>()
     private val somQuery = ScreenReadQuery(maxNodes = ScreenTreeReader.MAX_NODES, maxDepth = ScreenTreeReader.MAX_DEPTH)
     @Volatile private var stopped = false
@@ -97,9 +97,7 @@ class NativePhoneScreen internal constructor(
             // 本机批准换成执行浮层，等待窗口布局后才可复核真实目标。
             awaitControlLayout()
             guard(revalidate)
-            val result = if (backend is AndroidScreenBackend) {
-                backend.executeWithRevision(saved.revision, saved.foregroundRevision, operation.action, observeAfterAction = false) { guard(revalidate) }
-            } else backend.execute(saved.revision, operation.action, observeAfterAction = false) { guard(revalidate) }
+            val result = backend.execute(saved.revision, operation.action, observeAfterAction = false) { guard(revalidate) }
             if (result.performed) {
                 lease.confirmSystemEffect()
                 context.confirmScreenEffect()
@@ -221,6 +219,7 @@ class NativePhoneScreen internal constructor(
             val snapshot = baseline.exportable()
             val exported = ScreenTreeReader().select(snapshot, somQuery)
             finalGuard()
+            (backend as? AndroidScreenBackend)?.rememberFrame(baseline)
             val result = ScreenResponse(snapshotMap(request.owner, exported) + mapOf(
                 "annotated" to annotate, "mapping" to rendered.mapping, "semanticNodeCount" to snapshot.nodes.size,
                 "markedNodeCount" to rendered.mapping.size,
@@ -236,8 +235,13 @@ class NativePhoneScreen internal constructor(
 
     private fun snapshotMap(owner: String, screen: ScreenSnapshot): Map<String, Any?> {
         val id = UUID.randomUUID().toString()
-        latest.set(SnapshotReference(owner, id, screen.revision, screen.foregroundRevision, screen.foregroundPackage))
+        latest.set(SnapshotReference(owner, id, screen.revision, screen.foregroundPackage))
         return screen.toMap() + ("snapshotId" to id)
     }
-    fun stop() { stopped = true; latest.set(null); ScreenHostRegistry.controlLeases.revokeAll() }
+    fun stop() {
+        stopped = true
+        latest.set(null)
+        (backend as? AndroidScreenBackend)?.discard()
+        ScreenHostRegistry.controlLeases.revokeAll()
+    }
 }

@@ -51,8 +51,8 @@ function screen(id, isSettings, scrolled) {
     foregroundPackage: isSettings ? target : marker, windows: [{ id: win, type: 1, active: true, focused: true }],
     nodes: [
       { nodeId: 'w' + win + ':0', windowId: win, text: '设置' },
-      { nodeId: list, windowId: win, className: 'android.widget.ListView', enabled: true, scrollable: true },
-      { nodeId: list + '.0', windowId: win, text: marker + (scrolled ? '-2' : '-1') },
+      { nodeId: list, windowId: win, className: 'android.widget.ListView', enabled: true, scrollable: true, bounds: { top: 10 } },
+      { nodeId: list + '.0', windowId: win, text: marker, bounds: { top: scrolled ? 20 : 80 } },
       { nodeId: 'w29:0', windowId: 29, text: marker, enabled: true, scrollable: true },
     ],
   };
@@ -328,7 +328,7 @@ test('前台窗口变化、确认弹窗、列表消失及未观察到滚动均�
       if (change === 'prompt') result.nodes[0].resourceId = 'android:id/alertTitle';
       if (change === 'security') result.nodes[0].text = '安全';
       if (change === 'hidden') result.nodes[1].scrollable = false;
-      if (change === 'unchanged') result.nodes[2].text = marker + '-1';
+      if (change === 'unchanged') result.nodes[2].bounds.top = 80;
     });
     assert.notEqual(report.verdict, 'VERIFIED');
     assert.deepEqual(report.effects.map(e => e.op), ['ui.launch_app', 'ui.scroll']);
@@ -387,15 +387,14 @@ test('截图遮蔽无法证明时清楚标记阻断，重新核对界面后每�
   assert.equal(new Set(report.effects.map(e => e.args.snapshotId)).size, 4);
 });
 
-test('截图期间或截图后切换应用、锁屏、内容变化、重复快照均阻止启动设置', async () => {
-  for (const change of ['capture', 'window', 'content', 'locked', 'repeated']) {
+test('截图期间或截图后切换应用、锁屏、重复快照均阻止启动设置', async () => {
+  for (const change of ['capture', 'window', 'locked', 'repeated']) {
     const report = await check({ control: true }, ({ op }, reply, calls) => {
       const offset = calls.length - calls.findIndex(call => call.op === 'ui.capture_som');
       if (op === 'ui.capture_som' && change === 'capture') reply.result.foregroundPackage = 'other';
       if (offset === 2 && change === 'locked') reply.result.locked = true;
       if (op !== 'ui.dump_tree' || offset !== 3) return;
       if (change === 'window') reply.result.activeWindowId = 10;
-      if (change === 'content') reply.result.nodes[2].text = marker + 'changed';
       if (change === 'repeated') reply.result.snapshotId = 'private-snapshot-5';
     });
     assert.equal(report.checks.afterCapture.verdict, 'BLOCKED');
@@ -410,11 +409,77 @@ test('操作前锁屏或设置列表发生变化时，不沿用上次观察结�
       if (!calls.some(c => c.op === 'ui.launch_app')) return;
       if (op === 'phone.status' && change === 'locked') reply.result.locked = true;
       if (op !== 'ui.dump_tree' || calls.at(-2).op !== 'phone.status') return;
-      if (change === 'page') reply.result.nodes[2].text = marker + 'changed';
+      if (change === 'page') reply.result.nodes[1].resourceId = 'com.android.settings:id/other_list';
       if (change === 'repeat') reply.result.snapshotId = 'private-snapshot-' + (calls.length - 2);
     });
     assert.deepEqual(report.effects.map(e => e.op), ['ui.launch_app']);
     assert.equal(report.checks.control.verdict, 'BLOCKED');
+  }
+});
+
+test('同窗文字、系统栏和列表摘要刷新后，仍按当前快照和最新列表位置滚动', async () => {
+  const report = await check({ control: true }, ({ op }, { result }, calls) => {
+    if (op !== 'ui.dump_tree') return;
+    result.nodes[3].text = marker + calls.length;
+    result.revision = marker + calls.length;
+    if (result.foregroundPackage !== target) {
+      result.nodes[2].text = marker + calls.length;
+      return;
+    }
+    const list = result.nodes[1];
+    list.resourceId = 'com.android.settings:id/settings_list';
+    list.nodeId = 'w17:0.' + calls.length;
+    result.nodes[2].nodeId = list.nodeId + '.0';
+    result.nodes.push({ nodeId: list.nodeId + '.1', windowId: 17, text: marker + calls.length, bounds: { top: 30 } });
+  });
+  assert.equal(report.verdict, 'VERIFIED');
+  assert.equal(report.checks.afterCapture.sameContent, false);
+  assert.equal(report.checks.afterCapture.revisionChanged, true);
+  assert.deepEqual(report.checks.control.steps, ['opened', 'forward', 'backward', 'back']);
+  for (const action of report.effects.filter(call => call.op === 'ui.scroll')) {
+    assert.equal(action.args.nodeId, 'w17:0.' + report.calls.indexOf(action));
+  }
+});
+
+test('文字变化、整窗平移、反向移动或无法辨识同一行时不认定滚动成功', async () => {
+  for (const change of ['text', 'shift', 'reverse', 'duplicate', 'missing']) {
+    const report = await check({ control: true }, ({ op }, { result }, calls) => {
+      if (op !== 'ui.dump_tree' || calls.at(-2).op !== 'ui.scroll') return;
+      const node = result.nodes[2];
+      if (change === 'text') Object.assign(node, { text: marker + calls.length, bounds: { top: 80 } });
+      if (change === 'shift') Object.assign(result.nodes[1].bounds, { top: -50 });
+      if (change === 'reverse') node.bounds.top = 100;
+      if (change === 'duplicate') result.nodes.push({ ...node, nodeId: 'w17:0.1.1' });
+      if (change === 'missing') node.bounds = null;
+    });
+    assert.equal(report.checks.control.reason, 'SCROLL_NOT_OBSERVED');
+    assert.deepEqual(report.checks.control.steps, ['opened']);
+    assert.deepEqual(report.effects.map(call => call.op), ['ui.launch_app', 'ui.scroll']);
+  }
+});
+
+test('同一窗口的列表上沿可因标题收起和展开而移动，排除整窗变化、列表平移和错误方向', async () => {
+  for (const mode of ['collapse', 'resize', 'shift', 'wrong', 'width']) {
+    const report = await check({ control: true }, ({ op }, { result }, calls) => {
+      if (op !== 'ui.dump_tree' || result.foregroundPackage !== target) return;
+      const forward = calls.filter(call => call.op === 'ui.scroll').length === 1;
+      const frame = { left: 0, right: 400, top: 0, bottom: 900 };
+      result.display = { widthPixels: 400, heightPixels: 900 };
+      result.windows[0].bounds = { ...frame };
+      result.truncated = true;
+      const bounds = { ...frame, top: forward ? 100 : 350 };
+      if (forward) {
+        if (mode === 'resize') result.windows[0].bounds.bottom = 950;
+        if (mode === 'shift') bounds.bottom -= 250;
+        if (mode === 'wrong') bounds.top = 400;
+        if (mode === 'width') bounds.right = 300;
+      }
+      result.nodes[1].bounds = bounds;
+      result.nodes[2].bounds = { top: bounds.top + 10 };
+    });
+    const steps = mode === 'collapse' ? ['opened', 'forward', 'backward', 'back'] : ['opened'];
+    assert.deepEqual(report.checks.control.steps, steps);
+    assert.equal(report.verdict === 'VERIFIED', mode === 'collapse');
   }
 });
 

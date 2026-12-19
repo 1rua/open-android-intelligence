@@ -58,21 +58,14 @@ internal class ScreenTreeReader {
         const val MAX_TEXT = 256
     }
 
-    internal class Observation(
-        val display: ScreenDisplay,
-        val nodes: List<ScreenNode>,
-        val foregroundRevision: String?,
-        val verifiedStatusBarIds: Set<Int>,
-        val networkSpeedWindowIds: Set<Int>,
-        val gaps: List<ScreenTreeGap>,
-        val visibleBounds: Map<Int, ScreenBounds>,
-        buildSnapshot: () -> ScreenSnapshot,
-    ) {
-        // 派发前复核只用前台证明，无需重新编码会发给客户端的完整快照。
-        val snapshot by lazy(LazyThreadSafetyMode.NONE, buildSnapshot)
-    }
-
-    private data class Traversal(val nodes: List<ScreenNode>, val gaps: List<ScreenTreeGap>, val activeTreeComplete: Boolean)
+    internal data class Observation(
+        val snapshot: ScreenSnapshot,
+        val generation: Long = 0,
+        val windows: ObservedWindows? = null,
+        val gaps: List<ScreenTreeGap> = emptyList(),
+        val visibleBounds: Map<Int, ScreenBounds> = emptyMap(),
+        val completeWindows: Set<Int> = emptySet(),
+    )
 
     private fun ScreenNode.hasContent(): Boolean =
         text != null || description != null || resourceId != null ||
@@ -80,10 +73,11 @@ internal class ScreenTreeReader {
 
     /** 每轮单独统计节点和窗口完整性，保留全局预算和每个窗口的局部截断标志。 */
     private inner class Walk(private val windows: List<ScreenTreeWindow>) {
-        private val out = ArrayList<ScreenNode>()
+        val out = ArrayList<ScreenNode>()
         val visibleBounds = mutableMapOf<Int, ScreenBounds>()
+        val completeWindows = mutableSetOf<Int>()
         private var visited = 0
-        private val gaps = mutableListOf<ScreenTreeGap>()
+        val gaps = mutableListOf<ScreenTreeGap>()
         private var gap: TreeGapCause? = null
         private val exhausted get() = visited >= MAX_VISITED || out.size >= MAX_NODES
 
@@ -91,17 +85,16 @@ internal class ScreenTreeReader {
             gap = if (out.size >= MAX_NODES) TreeGapCause.MAX_NODES else TreeGapCause.MAX_VISITED
         }
 
-        fun read(activeWindowId: Int?): Traversal {
-            var activeTreeComplete = false
+        fun read() {
             for ((index, window) in windows.withIndex()) {
                 gap = null
                 if (index >= MAX_WINDOWS) gap = TreeGapCause.MAX_WINDOWS
                 else walk(window.root, window.window.id, "0", 0, null)
-                if (window.window.id == activeWindowId) activeTreeComplete = gap == null
-                gap?.let { gaps += ScreenTreeGap(window.window, window.packageName, window.root.bounds, it) }
+                val cause = gap
+                if (cause == null) completeWindows += window.window.id
+                else gaps += ScreenTreeGap(window.window, window.packageName, window.root.bounds, cause)
                 if (index >= MAX_WINDOWS || gap == TreeGapCause.MAX_NODES || gap == TreeGapCause.MAX_VISITED) break
             }
-            return Traversal(out, gaps, activeTreeComplete)
         }
 
         private fun walk(node: ScreenTreeNode, windowId: Int, path: String, depth: Int, parent: String?) {
@@ -136,68 +129,21 @@ internal class ScreenTreeReader {
         }
     }
 
+    /** 读取内容的摘要反映所有已见变化，操控另按动作选择真正需要复核的目标。 */
     fun observe(
         windows: List<ScreenTreeWindow>, display: ScreenDisplay, generation: Long,
-        foregroundPackage: String?, activeWindowId: Int?,
-        controlGeneration: Long? = null,
-        foregroundGeneration: Long? = null,
-        foregroundWindows: List<ScreenWindowState> = emptyList(),
-        dragSelection: Map<String, Boolean> = emptyMap(),
+        foregroundPackage: String?, activeWindowId: Int?, observed: ObservedWindows? = null,
     ): Observation {
-        val walk = Walk(windows)
-        val (out, gaps, activeTreeComplete) = walk.read(activeWindowId)
-        val truncated = gaps.isNotEmpty()
-        val nodeMaps = out.map { it.toMap() }
+        val walk = Walk(windows).apply { read() }
         val screenWindows = windows.take(MAX_WINDOWS).map { it.window }
         val metadata = mapOf("display" to display.toMap(), "foregroundPackage" to foregroundPackage?.take(MAX_TEXT),
             "activeWindowId" to activeWindowId, "windows" to screenWindows.map { it.toMap() },
-            "nodes" to nodeMaps, "truncated" to truncated)
-        // 业务树完整且窗口已核实时，操控修订才忽略网速数值。
-        val verifiedGeneration = controlGeneration?.takeUnless { truncated }
-        val speedWindows = if (verifiedGeneration == null) emptySet() else windows.filter {
-            isStatusBarWindow(it.window.type, it.packageName, it.window.bounds, it.window.active, it.window.focused)
-        }.mapNotNullTo(mutableSetOf()) { win ->
-            win.window.id.takeIf { id -> out.any { it.windowId == id && it.isNetworkSpeedLabel() } }
-        }
-        val verifiedStatusBars = if (foregroundGeneration != null && activeTreeComplete && windows.size <= MAX_WINDOWS) {
-            windows.filter { isVerifiedStatusBar(it.window, it.packageName, out) }.mapTo(mutableSetOf()) { it.window.id }
-        } else emptySet()
-        val foregroundRevision = foregroundRevision(metadata, out, nodeMaps, verifiedStatusBars,
-            foregroundGeneration, foregroundWindows, dragSelection)
-        return Observation(display, out, foregroundRevision, verifiedStatusBars, speedWindows, gaps, walk.visibleBounds) {
-            val hash = Json.sha256(Json.of(metadata))
-            val controlHash = if (speedWindows.isEmpty()) hash else {
-                val nodes = out.mapIndexed { index, node ->
-                    if (node.windowId in speedWindows && node.isNetworkSpeedLabel()) nodeMaps[index] + ("text" to null) else nodeMaps[index]
-                }
-                Json.sha256(Json.of(metadata + ("nodes" to nodes)))
-            }
-            val revision = Json.sha256(Json.of(mapOf("hash" to controlHash, "generation" to (verifiedGeneration ?: generation),
-                "statusRecheck" to (verifiedGeneration != null))))
-            ScreenSnapshot(revision, hash, null, display, foregroundPackage?.take(MAX_TEXT), activeWindowId,
-                screenWindows, out, truncated, foregroundRevision)
-        }
-    }
-
-    private fun foregroundRevision(
-        metadata: Map<String, Any?>, out: List<ScreenNode>, nodeMaps: List<Map<String, Any?>>,
-        verifiedStatusBars: Set<Int>, foregroundGeneration: Long?, foregroundWindows: List<ScreenWindowState>,
-        dragSelection: Map<String, Boolean>,
-    ): String? {
-        if (verifiedStatusBars.isEmpty()) return null
-        return Json.sha256(Json.of(metadata + mapOf(
-            "nodes" to nodeMaps.mapIndexedNotNull { index, fields ->
-                val node = out[index]
-                if (node.windowId in verifiedStatusBars && node.isPassiveStatusPresentation()) return@mapIndexedNotNull null
-                val previousSelection = dragSelection[node.nodeId]
-                if (previousSelection == null || previousSelection == node.selected) fields else fields + ("selected" to previousSelection)
-            },
-            "statusBarIds" to verifiedStatusBars.sorted(),
-            "targetWindows" to foregroundWindows.map {
-                listOf(it.id, it.type, it.layer, it.active, it.focused, it.bounds.toMap(), it.packageName)
-            },
-            "foregroundGeneration" to foregroundGeneration,
-        )))
+            "nodes" to walk.out.map { it.toMap() }, "truncated" to walk.gaps.isNotEmpty())
+        val hash = Json.sha256(Json.of(metadata))
+        val revision = Json.sha256(Json.of(listOf(hash, generation, observed?.targets?.map { it.packageName })))
+        val snapshot = ScreenSnapshot(revision, hash, null, display, foregroundPackage?.take(MAX_TEXT), activeWindowId,
+            screenWindows, walk.out, walk.gaps.isNotEmpty())
+        return Observation(snapshot, generation, observed, walk.gaps, walk.visibleBounds, walk.completeWindows)
     }
 
     private fun ScreenNode.matches(query: ScreenReadQuery): Boolean {

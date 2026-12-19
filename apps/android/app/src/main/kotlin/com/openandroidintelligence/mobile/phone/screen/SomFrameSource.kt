@@ -10,43 +10,42 @@ import com.openandroidintelligence.control.ScreenBounds
 import com.openandroidintelligence.control.ScreenWindow
 import com.openandroidintelligence.control.remote.ControlRequestException
 
-/** 本机取帧凭据包含缺失位置和原始代次。整窗遮蔽不能把不完整的业务树标成完整。 */
-internal data class SomObservation(
-    val snapshot: ScreenSnapshot,
-    val generation: Long? = null,
-    private val gaps: List<ScreenTreeGap> = emptyList(),
-    private val verifiedStatusBars: Set<Int> = emptySet(),
-    private val visibleBounds: Map<Int, ScreenBounds> = emptyMap(),
-) {
+/** 只核对帧的归属、实际遮蔽和用于标号的目标。普通显示文字更新不撤销取帧。 */
+internal class SomObservation(val source: ScreenTreeReader.Observation, private val windowOnly: Boolean) {
+    constructor(snapshot: ScreenSnapshot) : this(ScreenTreeReader.Observation(snapshot), false)
+    val snapshot = source.snapshot
     private val missing = if (snapshot.truncated) requiredMasks() else emptyMap()
-    private val speedBars = speedMasks()
-    private val hidden = missing.keys + speedBars.keys
-    val maskedWindows = (speedBars + missing).values.toList()
+    val maskedWindows = missing.values.toList()
 
-    /** 仅整屏取帧且状态栏已全部遮住时允许其被动展示变动。前台代次、窗口、几何和其他节点仍需完全一致。 */
     fun sameFrame(current: SomObservation): Boolean {
-        if (this == current) return true
-        if (speedBars.isEmpty() || speedBars != current.speedBars || gaps != current.gaps || missing != current.missing) return false
-        if (snapshot.foregroundRevision == null || snapshot.hash == current.snapshot.hash) return false
-        if (visibleBounds.filterKeys { it !in speedBars } != current.visibleBounds.filterKeys { it !in speedBars }) return false
-        return withoutMaskedPresentation() == current.withoutMaskedPresentation()
+        val now = current.snapshot
+        if (source.generation != current.source.generation || snapshot.display != now.display ||
+            snapshot.activeWindowId != now.activeWindowId || snapshot.foregroundPackage != now.foregroundPackage) return false
+        if (windowOnly != current.windowOnly || missing != current.missing) return false
+        return capturedWindows() == current.capturedWindows() && protectedAndMarked() == current.protectedAndMarked()
     }
 
-    private fun withoutMaskedPresentation(): ScreenSnapshot = snapshot.copy(hash = "", revision = "", nodes = snapshot.nodes.filterNot {
-        it.windowId in speedBars && it.isPassiveStatusPresentation()
-    })
-
-    /** 整窗遮蔽时对应文字也不导出，仍使用原始代次、完整窗口清单和原始快照修订。 */
-    fun exportable(): ScreenSnapshot {
-        if (hidden.isEmpty()) return snapshot
-        return snapshot.copy(nodes = snapshot.nodes.filterNot { it.windowId in hidden }, truncated = true)
+    private fun capturedWindows() = snapshot.windows.filter { !windowOnly || it.id == snapshot.activeWindowId }.map { window ->
+        window to source.windows?.targets?.singleOrNull { it.id == window.id }?.packageName
     }
+
+    private fun protectedAndMarked() = snapshot.nodes.filter { node ->
+        val active = node.windowId == snapshot.activeWindowId
+        node.password && (active || !windowOnly) || active && (node.editable || node.clickable || node.scrollable || node.longClickable)
+    }
+
+    /** 整窗遮蔽时对应文字也不导出。普通可读的系统窗口照常显示。 */
+    fun exportable(): ScreenSnapshot = if (missing.isEmpty()) snapshot
+        else snapshot.copy(nodes = snapshot.nodes.filterNot { it.windowId in missing })
 
     private fun requiredMasks(): Map<Int, ScreenBounds> {
+        if (source.gaps.isEmpty()) reject()
         val active = snapshot.windows.singleOrNull { it.active || it.focused } ?: reject()
-        if (!active.active || !active.focused || active.id != snapshot.activeWindowId ||
-            active.type != AccessibilityWindowInfo.TYPE_APPLICATION || gaps.isEmpty()) reject()
-        return gaps.associate { it.window.id to requiredMask(it, active) }
+        if (!active.active || !active.focused || active.id != snapshot.activeWindowId || source.windows == null) reject()
+        if (active.id !in source.completeWindows) reject()
+        // 指定窗口取帧由系统隔离外部窗口。整屏取帧须覆盖每一个无法读取完整的附属窗口。
+        if (windowOnly) return emptyMap()
+        return source.gaps.associate { it.window.id to requiredMask(it, active) }
     }
 
     private fun reject(reason: ScreenRejection = ScreenRejection.INCOMPLETE_FOREGROUND): Nothing {
@@ -64,32 +63,20 @@ internal data class SomObservation(
         return window.envelope(window.bounds.expand(root)) ?: reject(ScreenRejection.EDGE_OVERFLOW)
     }
 
-    private fun speedMasks(): Map<Int, ScreenBounds> {
-        if (verifiedStatusBars.isEmpty()) return emptyMap()
-        return snapshot.windows.mapNotNull { window ->
-            val bounds = window.bounds
-            if (window.id !in verifiedStatusBars || !window.isSystemEdge() || bounds.top != 0 ||
-                bounds.left != 0 || bounds.right != snapshot.display.widthPixels) return@mapNotNull null
-            if (snapshot.nodes.none { it.windowId == window.id && it.isNetworkSpeedLabel() }) return@mapNotNull null
-            window.envelope(bounds)?.let { window.id to it }
-        }.toMap()
-    }
-
-    /** 系统提供的触摸外框可能小于实际子节点。连同超出外框的像素一起遮蔽。 */
+    /** 触摸外框可能小于实际绘制区域，连同所有可见容器一并遮蔽。 */
     private fun ScreenWindow.envelope(initial: ScreenBounds): ScreenBounds? {
-        val area = visibleBounds[id]?.let { initial.expand(it) } ?: initial
+        val area = source.visibleBounds[id]?.let { initial.expand(it) } ?: initial
         return area.takeIf { it.isEdge(snapshot.display) }
     }
 
-    private fun ScreenBounds.expand(other: ScreenBounds) = ScreenBounds(
-        minOf(left, other.left).coerceAtLeast(0), minOf(top, other.top).coerceAtLeast(0),
-        maxOf(right, other.right).coerceAtMost(snapshot.display.widthPixels),
-        maxOf(bottom, other.bottom).coerceAtMost(snapshot.display.heightPixels),
-    )
+    private fun ScreenBounds.expand(other: ScreenBounds) = enclosing(other).let { area ->
+        ScreenBounds(area.left.coerceAtLeast(0), area.top.coerceAtLeast(0),
+            area.right.coerceAtMost(snapshot.display.widthPixels), area.bottom.coerceAtMost(snapshot.display.heightPixels))
+    }
 
-    // 部分系统的手势边条报告未分类类型。只允许贴边且不穿过屏幕中线的系统窗整块遮蔽。
-    private fun ScreenWindow.isSystemEdge() =
-        (type == AccessibilityWindowInfo.TYPE_SYSTEM || type == -1) && bounds.isEdge(snapshot.display)
+    private fun ScreenWindow.isSystemEdge() = type != AccessibilityWindowInfo.TYPE_APPLICATION &&
+        type != AccessibilityWindowInfo.TYPE_INPUT_METHOD && type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
+        bounds.isEdge(snapshot.display)
 
     private fun ScreenBounds.contains(inner: ScreenBounds): Boolean =
         inner.left < inner.right && inner.top < inner.bottom &&

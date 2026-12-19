@@ -52,9 +52,6 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
     }
 
     override fun generation(): Long = ScreenAccessibilityConnection.generation
-    override fun controlGeneration(): Long = ScreenAccessibilityConnection.controlGeneration
-    override fun foregroundGeneration(): Long = ScreenAccessibilityConnection.foregroundGeneration
-
     @Suppress("DEPRECATION")
     override fun display(): ScreenDisplay {
         val manager = context.getSystemService(WindowManager::class.java)
@@ -65,7 +62,7 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
 
     override fun windows(): ScreenWindowCapture = readWindows(null)
 
-    override fun supportsWindowRefresh(): Boolean = Build.VERSION.SDK_INT >= 33
+    override fun supportsWindowRefresh(): Boolean = true
 
     override fun freshControlWindows(): ScreenWindowCapture {
         clearControlCache()
@@ -77,8 +74,9 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
 
     private fun clearControlCache(): ScreenAccessibilityService {
         val accessibility = service()
+        if (Build.VERSION.SDK_INT < 33) return accessibility
         val cleared = screenCall({ failScreenRead(it, "SCREEN_STALE_REFERENCE") }) {
-            Build.VERSION.SDK_INT >= 33 && accessibility.clearCache()
+            accessibility.clearCache()
         }
         if (!cleared) {
             ScreenRejection.CACHE.trace()
@@ -174,7 +172,11 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
             requireCurrentNode(node, expected, applicationWindow)
             checkGeneration(generation)
             val arguments = textArguments(action, text)
-            val refresh = applicationWindow?.let { refreshActionNode(it, node, expected, dispatch.rechecksApplication) }
+            val refresh = {
+                if (applicationWindow != null && (!dispatch.rechecksApplication || Build.VERSION.SDK_INT < 33))
+                    requireCurrentApplicationWindow(applicationWindow)
+                requireCurrentNode(node, expected, applicationWindow)
+            }
             dispatch.perform(refresh, { if (!dispatch.rechecksApplication) checkGeneration(generation) }) {
                 node.raw.performAction(androidNodeAction(action), arguments)
             }.also { if (it) dispatch.confirm() }
@@ -214,13 +216,6 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
             throw ScreenOperationException("SCREEN_STALE_REFERENCE")
         }
         return parts.drop(1)
-    }
-
-    private fun refreshActionNode(window: ScreenWindowState, node: AndroidTreeNode, expected: ScreenNode,
-        rechecksApplication: Boolean): () -> Unit = {
-        // 持久派发记录写入后，再核对焦点和节点。
-        if (!rechecksApplication) requireCurrentApplicationWindow(window)
-        requireCurrentNode(node, expected, window)
     }
 
     private fun textArguments(action: NativeNodeAction, text: String?): Bundle? =
@@ -274,14 +269,14 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
         val matches = if (Build.VERSION.SDK_INT >= 33 && currentService.clearCache()) {
             ScreenAccessibilityConnection.observeWindows(currentService)?.targets?.singleOrNull { it.active } == expected
         } else {
-            // Android 12 用系统焦点查询和活动根确认身份。窗口列表本身可能来自缓存。
+            // 无输入框的页面可以没有输入焦点。活动根必须匹配，存在的输入焦点也必须属于同一窗口。
             fun belongsToTarget(node: AccessibilityNodeInfo?): Boolean {
                 if (node == null) return false
                 return try { node.windowId == expected.id && node.packageName?.toString() == expected.packageName }
                 finally { recycleWindowInfo(node) }
             }
-            belongsToTarget(currentService.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)) &&
-                belongsToTarget(currentService.rootInActiveWindow)
+            val input = currentService.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            (input == null || belongsToTarget(input)) && belongsToTarget(currentService.rootInActiveWindow)
         }
         if (!matches) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
     }

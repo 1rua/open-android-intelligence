@@ -69,21 +69,20 @@ internal abstract class ScreenSnapshotFixture {
             listOf<AccessibilityNodeInfo?>(null))
     }
 
-    private fun speedLabel(bounds: Rect, speed: String) =
+    private fun widgetLabel(bounds: Rect, value: String) =
         AccessibilityNodeInfo.obtain().apply {
-            packageName = SYSTEM_UI
+            packageName = AUXILIARY_PACKAGE
             className = "android.widget.TextView"
-            viewIdResourceName = "$SYSTEM_UI:id/network_speed_contentview"
-            text = speed
+            text = value
             isVisibleToUser = true
             setBoundsInScreen(bounds)
             // 事件来源独立持有窗口 ID，窗口枚举回收窗口对象后仍能识别来源。
-            ReflectionHelpers.setField(this, "mWindowId", STATUS_BAR_WINDOW_ID)
+            ReflectionHelpers.setField(this, "mWindowId", AUXILIARY_WINDOW_ID)
         }
 
-    protected fun installTargetAndStatusBarWindows(speed: String, missingChild: Boolean,
+    protected fun installPageAndWidget(value: String, missingChild: Boolean,
         missingAuxiliaryChild: Boolean = false, scroll: ((Int) -> Unit)? = null,
-        statusControl: Boolean = false, selected: Boolean = false, missingAuxiliaryRoot: Boolean = false): AccessibilityNodeInfo {
+        widgetControl: Boolean = false, selected: Boolean = false, missingAuxiliaryRoot: Boolean = false): AccessibilityNodeInfo {
         val target = window(TARGET_WINDOW_ID, AccessibilityWindowInfo.TYPE_APPLICATION,
             active = true, focused = true, packageName = TARGET_PACKAGE) {
             if (scroll != null) {
@@ -101,13 +100,13 @@ internal abstract class ScreenSnapshotFixture {
             if (missingChild) simulateMissingChild()
         }
         val bounds = Rect(0, 0, 100, 10)
-        val label = speedLabel(bounds, speed)
-        val status = window(STATUS_BAR_WINDOW_ID, AccessibilityWindowInfo.TYPE_SYSTEM,
-            active = false, focused = false, packageName = SYSTEM_UI, bounds = bounds) {
+        val label = widgetLabel(bounds, value)
+        val status = window(AUXILIARY_WINDOW_ID, AccessibilityWindowInfo.TYPE_SYSTEM,
+            active = false, focused = false, packageName = AUXILIARY_PACKAGE, bounds = bounds) {
             Shadow.extract<ShadowAccessibilityNodeInfo>(this).apply {
                 addChild(label)
-                if (statusControl) addChild(AccessibilityNodeInfo.obtain().apply {
-                    this.packageName = SYSTEM_UI
+                if (widgetControl) addChild(AccessibilityNodeInfo.obtain().apply {
+                    this.packageName = AUXILIARY_PACKAGE
                     isVisibleToUser = true
                     isClickable = true
                     setBoundsInScreen(Rect(80, 0, 100, 10))
@@ -146,16 +145,16 @@ internal abstract class ScreenSnapshotFixture {
             }
         }
 
-    protected fun dispatchNetworkSpeedText(label: AccessibilityNodeInfo) =
-        dispatchStatusEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, label, AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT)
+    protected fun dispatchWidgetChange(label: AccessibilityNodeInfo) =
+        dispatchWidgetEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, label, AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT)
 
-    protected fun dispatchStatusEvent(eventType: Int, label: AccessibilityNodeInfo, changeTypes: Int = 0) {
+    protected fun dispatchWidgetEvent(eventType: Int, label: AccessibilityNodeInfo, changeTypes: Int = 0) {
         val event = AccessibilityEvent.obtain(eventType).apply {
-            packageName = SYSTEM_UI
+            packageName = AUXILIARY_PACKAGE
             contentChangeTypes = changeTypes
         }
         Shadow.extract<ShadowAccessibilityRecord>(event).apply {
-            setWindowId(STATUS_BAR_WINDOW_ID)
+            setWindowId(AUXILIARY_WINDOW_ID)
             setSourceNode(label)
         }
         try { service.onAccessibilityEvent(event) } finally { event.recycle() }
@@ -295,13 +294,14 @@ internal abstract class ScreenSnapshotFixture {
     }
 
     protected companion object {
+        const val AUXILIARY_PACKAGE = "org.example.widgets"
         const val TARGET_PACKAGE = "org.example.target"
         const val TARGET_WINDOW_ID = 7
         const val OVERLAY_WINDOW_ID = 9
         const val TOAST_WINDOW_ID = 11
         const val FOREIGN_WINDOW_ID = 13
         const val THIRD_PARTY_OVERLAY_WINDOW_ID = 15
-        const val STATUS_BAR_WINDOW_ID = 17
+        const val AUXILIARY_WINDOW_ID = 17
         const val THIRD_PARTY_OVERLAY_PACKAGE = "org.example.floating"
         const val THIRD_PARTY_OVERLAY_TEXT = "第三方浮层按钮"
     }

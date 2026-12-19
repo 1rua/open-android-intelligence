@@ -414,6 +414,10 @@ class ScrollCacheServiceShadow : ShadowAccessibilityService() {
 /** 测试中每次读取返回独立窗口副本，与系统实际交付行为一致。 */
 @Implements(AccessibilityService::class)
 class SnapshotWindowServiceShadow : ShadowAccessibilityService() {
+    var inputFocus: AccessibilityNodeInfo? = null
+    @Implementation
+    protected fun findFocus(focus: Int): AccessibilityNodeInfo? = inputFocus?.let { AccessibilityNodeInfo.obtain(it) }
+
     var failClear = false
     var onCacheClear: ((Int) -> Unit)? = null
     var cacheClears = 0

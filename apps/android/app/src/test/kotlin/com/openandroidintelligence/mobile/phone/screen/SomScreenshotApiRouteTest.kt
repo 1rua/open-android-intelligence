@@ -301,10 +301,10 @@ class SomScreenshotApiRouteTest {
     private fun overhangingEdge(childBounds: Rect, container: AccessibilityNodeInfo? = null): AccessibilityWindowInfo {
         val bounds = Rect(92, 50, 100, 70)
         val root = targetRoot().apply {
-            packageName = SYSTEM_UI
+            packageName = "org.example.widget"
             setBoundsInScreen(bounds)
             val label = targetRoot().apply {
-                packageName = SYSTEM_UI
+                packageName = "org.example.widget"
                 text = "侧边文字"
                 setBoundsInScreen(childBounds)
             }
@@ -339,7 +339,7 @@ class SomScreenshotApiRouteTest {
 
     private fun edge(id: Int, type: Int, bounds: Rect, missing: Boolean = true): AccessibilityWindowInfo {
         val root = targetRoot().apply {
-            packageName = SYSTEM_UI
+            packageName = "org.example.widget"
             text = "系统侧边条"
             setBoundsInScreen(bounds)
             if (missing) ReflectionHelpers.setField(Shadow.extract<ShadowAccessibilityNodeInfo>(this), "children",
@@ -364,12 +364,12 @@ class SomScreenshotApiRouteTest {
         }
     }
 
-    @Test @Config(sdk = [33]) fun 原始帧代次变化即使操控修订不变也拒绝交付() = runTest {
+    @Test @Config(sdk = [33]) fun 取帧期间窗口切换即使画面恢复也拒绝交付() = runTest {
         withService { service ->
             windowsForRead = { listOf(window(17, targetRoot())) }
             lateinit var bitmap: Bitmap
             val port = NativePhoneScreen(service, AndroidScreenBackend(runtime(service)), SomFrameSource { snapshot ->
-                ScreenAccessibilityConnection.changed(deferControlCheck = true)
+                ScreenAccessibilityConnection.changed()
                 val display = snapshot.display
                 bitmap = Bitmap.createBitmap(display.widthPixels, display.heightPixels, Bitmap.Config.ARGB_8888)
                 SomFrame(bitmap, SystemClock.uptimeMillis(), display,

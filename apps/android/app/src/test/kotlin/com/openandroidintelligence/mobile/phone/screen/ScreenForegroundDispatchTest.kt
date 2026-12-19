@@ -6,7 +6,6 @@ import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
 import android.content.pm.ResolveInfo
 import android.graphics.Rect
-import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.openandroidintelligence.control.*
@@ -38,18 +37,101 @@ internal class ScreenForegroundDispatchTest : ScreenSnapshotFixture() {
     )
 
     @Test
+    @Config(sdk = [31, 32], shadows = [SnapshotWindowServiceShadow::class])
+    fun 前台窗口已获焦时可滚动无输入焦点页面而其他窗口的输入焦点须拒绝() = runTest {
+        val port = realScreenPort()
+        val actions = mutableListOf<Int>()
+        val shadow = Shadow.extract<SnapshotWindowServiceShadow>(service)
+        val read = ScreenCommand.DumpTree(ScreenReadQuery())
+        for (foreign in listOf(false, true)) {
+            installPageAndWidget("进度", missingChild = false, scroll = { actions += it })
+            shadow.setRootInActiveWindow(service.windows.first().root)
+            if (foreign) shadow.inputFocus = AccessibilityNodeInfo.obtain().apply { packageName = "org.example.other" }
+            val observation = port.execute(request("read-$foreign"), read, {}, { true })
+            val scroll = ScreenCommand.Screen(snapshotId(observation), ScreenAction.Scroll("w$TARGET_WINDOW_ID:0", "forward"))
+            val result = runCatching { port.execute(request("scroll-$foreign"), scroll, {}, { false }) }
+            if (!foreign) assertEquals(true, result.getOrThrow().result["performed"])
+            else assertEquals("SNAPSHOT_STALE", (result.exceptionOrNull() as? ScreenEffectNotStartedException)?.code)
+        }
+        assertEquals(listOf(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD), actions)
+    }
+
+    @Test
     @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
-    fun 前台树完整时状态栏更新不取消已选语义滚动() = runTest {
+    fun 斜滑经过的列表外侧标签变化不干扰操作() = runTest {
+        val port = realScreenPort(gestureContext())
+        shadowService.setCanDispatchGestures(true)
+        fun show(label: String) {
+            val page = window(TARGET_WINDOW_ID, AccessibilityWindowInfo.TYPE_APPLICATION, true, true, TARGET_PACKAGE) {
+                isScrollable = true
+                val timer = AccessibilityNodeInfo.obtain().apply {
+                    isVisibleToUser = true
+                    text = label
+                    setBoundsInScreen(Rect(65, 60, 85, 80))
+                }
+                Shadow.extract<org.robolectric.shadows.ShadowAccessibilityNodeInfo>(this).addChild(timer)
+            }
+            shadowService.setWindows(listOf(page))
+        }
+        show("10")
+        val observation = port.execute(request("read"), ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
+        show("11")
+        val swipe = ScreenCommand.Screen(snapshotId(observation), ScreenAction.Swipe(10, 50, 90, 150))
+        val task = async { port.execute(request("swipe"), swipe, {}, { false }) }
+        runCurrent()
+        val gesture = shadowService.gesturesDispatched.single()
+        gesture.callback().onCompleted(gesture.description())
+        assertEquals(true, task.await().result["performed"])
+    }
+
+    @Test
+    @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 全宽按钮与边缘部分重叠时可点但新窗口盖住按钮后阻止派发() = runTest {
+        val port = realScreenPort(gestureContext())
+        val actions = mutableListOf<Int>()
+        fun show(left: Int) {
+            val screen = window(TARGET_WINDOW_ID, AccessibilityWindowInfo.TYPE_APPLICATION, true, true,
+                TARGET_PACKAGE, text = "详情", clickable = true) {
+                isEnabled = true
+                setBoundsInScreen(Rect(0, 40, 100, 80))
+                org.robolectric.util.ReflectionHelpers.setField(this, "mWindowId", TARGET_WINDOW_ID)
+                Shadow.extract<org.robolectric.shadows.ShadowAccessibilityNodeInfo>(this).apply {
+                    setRefreshReturnValue(true)
+                    setOnPerformActionListener { action, _ -> actions += action; true }
+                }
+            }
+            val cover = window(52, AccessibilityWindowInfo.TYPE_SYSTEM, false, false, AUXILIARY_PACKAGE,
+                Rect(left, 30, 100, 90))
+            Shadow.extract<org.robolectric.shadows.ShadowAccessibilityWindowInfo>(cover).setLayer(2)
+            shadowService.setWindows(listOf(screen, cover))
+        }
+        show(95)
+        val query = ScreenCommand.DumpTree(ScreenReadQuery())
+        val first = port.execute(request("full-width"), query, {}, { true })
+        val click = ScreenAction.Click("w$TARGET_WINDOW_ID:0")
+        port.execute(request("edge-click"), ScreenCommand.Screen(snapshotId(first), click), {}, { false })
+        val latest = port.execute(request("next"), query, {}, { true })
+        val dispatch = request("covered").copy(beforeDispatch = { show(15) })
+        val failure = runCatching {
+            port.execute(dispatch, ScreenCommand.Screen(snapshotId(latest), click), {}, { false })
+        }.exceptionOrNull()
+        assertEquals("SNAPSHOT_STALE", (failure as? ScreenEffectNotStartedException)?.code)
+        assertEquals(listOf(AccessibilityNodeInfo.ACTION_CLICK), actions)
+    }
+
+    @Test
+    @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 前台树完整时附属窗更新不取消已选语义滚动() = runTest {
         val port = realScreenPort()
         val request = request("foreground-app-status-refresh")
         val actions = mutableListOf<Int>()
         val dispatch: (Int) -> Unit = { actions += it }
         val dump = ScreenCommand.DumpTree(ScreenReadQuery())
-        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true, scroll = dispatch)
+        installPageAndWidget("1 %", missingChild = false, missingAuxiliaryChild = true, scroll = dispatch)
         val saved = port.execute(request, dump, {}, { true })
         assertEquals(true, saved.result.getValue("truncated"))
         val generation = ScreenAccessibilityConnection.generation
-        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false,
+        dispatchWidgetChange(installPageAndWidget("9 %", missingChild = false,
             missingAuxiliaryChild = true, scroll = dispatch))
         val snapshot = snapshotId(saved)
         val statusClick = runCatching {
@@ -60,19 +142,19 @@ internal class ScreenForegroundDispatchTest : ScreenSnapshotFixture() {
             ScreenCommand.Screen(snapshot, ScreenAction.Scroll("w$TARGET_WINDOW_ID:0", "forward")), {}, { false })
         assertEquals(true, result.result["performed"])
         assertEquals(listOf(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD), actions)
-        assertEquals(generation + 1, ScreenAccessibilityConnection.generation)
+        assertEquals(generation, ScreenAccessibilityConnection.generation)
     }
 
     @Test
     @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
-    fun 已核实窗口只刷新状态栏时系统导航仍能派发() = runTest {
+    fun 已核实窗口只刷新附属窗时系统导航仍能派发() = runTest {
         val port = realScreenPort()
         val request = request("navigation-status-refresh")
         for ((action, _) in navigationActions) {
-            installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true)
+            installPageAndWidget("1 %", missingChild = false, missingAuxiliaryChild = true)
             val snapshot = port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
             assertEquals(true, snapshot.result["truncated"])
-            dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false, missingAuxiliaryChild = true))
+            dispatchWidgetChange(installPageAndWidget("9 %", missingChild = false, missingAuxiliaryChild = true))
             val result = port.execute(request, ScreenCommand.Screen(snapshotId(snapshot), ScreenAction.Global(action)), {}, { false })
             assertEquals(true, result.result["performed"])
         }
@@ -81,14 +163,14 @@ internal class ScreenForegroundDispatchTest : ScreenSnapshotFixture() {
 
     @Test
     @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
-    fun 前台完整且只刷新状态栏时按指定包名启动一次并确认执行() = runTest {
+    fun 前台完整且只刷新附属窗时按指定包名启动一次并确认执行() = runTest {
         val port = realScreenPort()
         val launch = launcher()
         val request = request("launch-after-status-refresh")
-        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true)
+        installPageAndWidget("1 %", missingChild = false, missingAuxiliaryChild = true)
         val saved = port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery(operation = "state")), {}, { true })
         assertEquals(true, saved.result["truncated"])
-        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false, missingAuxiliaryChild = true))
+        dispatchWidgetChange(installPageAndWidget("9 %", missingChild = false, missingAuxiliaryChild = true))
         val result = port.execute(request, ScreenCommand.Screen(snapshotId(saved), launch), {}, { false })
         assertEquals(true, result.result["performed"])
         assertEquals(launch.packageName, shadowService.nextStartedActivity?.component?.packageName)
@@ -98,14 +180,14 @@ internal class ScreenForegroundDispatchTest : ScreenSnapshotFixture() {
 
     @Test
     @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
-    fun 启动写入派发记录期间仅网速变化时按刷新后的窗口核验() = runTest {
+    fun 启动写入派发记录期间仅外部内容变化时按刷新后的窗口核验() = runTest {
         val port = realScreenPort()
         val launch = launcher()
-        val request = request("launch-during-speed-update")
-        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true)
+        val request = request("launch-during-value-update")
+        installPageAndWidget("1 %", missingChild = false, missingAuxiliaryChild = true)
         val saved = port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
         val dispatch = request.copy(beforeDispatch = {
-            dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false, missingAuxiliaryChild = true))
+            dispatchWidgetChange(installPageAndWidget("9 %", missingChild = false, missingAuxiliaryChild = true))
         })
         val result = port.execute(dispatch, ScreenCommand.Screen(snapshotId(saved), launch), {}, { false })
         assertEquals(true, result.result["performed"])
@@ -115,41 +197,20 @@ internal class ScreenForegroundDispatchTest : ScreenSnapshotFixture() {
 
     @Test
     @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
-    fun 状态栏合并报告文字与说明变化时应用启动复核前台完整性() = runTest {
-        val port = realScreenPort()
-        val launch = launcher()
-        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true)
-        val saved = port.execute(request("combined-observe"), ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
-        val label = installTargetAndStatusBarWindows("9 KB/s", missingChild = false, missingAuxiliaryChild = true)
-        dispatchStatusEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, label,
-            AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT or AccessibilityEvent.CONTENT_CHANGE_TYPE_CONTENT_DESCRIPTION)
-        val result = port.execute(request("combined-launch"), ScreenCommand.Screen(snapshotId(saved), launch), {}, { false })
-        assertEquals(true, result.result["performed"])
-        assertEquals(launch.packageName, shadowService.nextStartedActivity?.component?.packageName)
-        assertNull(shadowService.nextStartedActivity)
-    }
-
-    @Test
-    @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
-    fun 启动前焦点变化或前台树缺失时不交给系统() = runTest {
+    fun 指定包启动不依赖页面内容但最终焦点切换必须拒绝() = runTest {
         val port = realScreenPort()
         val launch = launcher()
         val shadow = Shadow.extract<SnapshotWindowServiceShadow>(service)
-        for (missing in listOf(false, true)) {
-            val request = request("launch-blocked-$missing")
-            installTargetAndStatusBarWindows("1 KB/s", missingChild = missing, missingAuxiliaryChild = true)
-            val saved = port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
-            dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = missing, missingAuxiliaryChild = true))
-            shadow.onCacheClear = { if (it == 2) installTargetWindow(focused = false) }
-            val failure = runCatching {
-                port.execute(request, ScreenCommand.Screen(snapshotId(saved), launch), {}, { false })
-            }.exceptionOrNull()
-            val code = if (missing) (failure as? ControlRequestException)?.code
-                else (failure as? ScreenEffectNotStartedException)?.code
-            assertEquals("SNAPSHOT_STALE", code)
-            assertFalse(request.screenEffectConfirmation.isConfirmed)
-            assertNull(shadowService.nextStartedActivity)
-        }
+        val request = request("launch-blocked")
+        installPageAndWidget("昨日", missingChild = true)
+        val saved = port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
+        shadow.onCacheClear = { if (it == 2) installTargetWindow(focused = false) }
+        val failure = runCatching {
+            port.execute(request, ScreenCommand.Screen(snapshotId(saved), launch), {}, { false })
+        }.exceptionOrNull()
+        assertEquals("SNAPSHOT_STALE", (failure as? ScreenEffectNotStartedException)?.code)
+        assertFalse(request.screenEffectConfirmation.isConfirmed)
+        assertNull(shadowService.nextStartedActivity)
     }
 
     private fun launcher(): ScreenAction.LaunchApp {
@@ -170,54 +231,18 @@ internal class ScreenForegroundDispatchTest : ScreenSnapshotFixture() {
 
     @Test
     @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
-    fun 可见输入法或第三方浮层时返回仍须校验完整快照() = runTest {
+    fun 返回操作前出现输入法或外部浮层时不得发送到新目标() = runTest {
         val port = realScreenPort()
         for (type in listOf(AccessibilityWindowInfo.TYPE_INPUT_METHOD, AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY)) {
             val request = request("navigation-interceptor-$type")
-            fun install(speed: String): AccessibilityNodeInfo {
-                val label = installTargetAndStatusBarWindows(speed, missingChild = false, missingAuxiliaryChild = true)
-                val interceptor = window(58, type, active = false, focused = false,
-                    packageName = THIRD_PARTY_OVERLAY_PACKAGE, bounds = Rect(10, 80, 100, 200))
-                shadowService.setWindows(service.windows + interceptor)
-                return label
-            }
-            install("1 KB/s")
+            installTargetWindow()
             val snapshot = port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
-            dispatchNetworkSpeedText(install("9 KB/s"))
-            val failure = runCatching {
-                port.execute(request, ScreenCommand.Screen(snapshotId(snapshot), ScreenAction.Global("back")), {}, { false })
-            }.exceptionOrNull()
-            assertEquals("窗口类型 $type 的真实结果 $failure", "SNAPSHOT_STALE", (failure as? ControlRequestException)?.code)
+            val interceptor = window(58, type, active = false, focused = false,
+                packageName = THIRD_PARTY_OVERLAY_PACKAGE, bounds = Rect(10, 80, 100, 200))
+            shadowService.setWindows(service.windows + interceptor)
+            assertTapStale(port, request, snapshotId(snapshot))
         }
         assertTrue(shadowService.globalActionsPerformed.isEmpty())
-    }
-
-    @Test
-    @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
-    fun 未获焦的输入法允许已核实的桌面操作而外部浮层不允许() = runTest {
-        val port = realScreenPort()
-        for (type in listOf(AccessibilityWindowInfo.TYPE_INPUT_METHOD, AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY)) {
-            val request = request("home-interceptor-$type")
-            fun install(speed: String): AccessibilityNodeInfo {
-                val label = installTargetAndStatusBarWindows(speed, missingChild = false, missingAuxiliaryChild = true)
-                val interceptor = window(58, type, active = false, focused = false,
-                    packageName = THIRD_PARTY_OVERLAY_PACKAGE, bounds = Rect(10, 80, 100, 200))
-                shadowService.setWindows(service.windows + interceptor)
-                return label
-            }
-            install("1 KB/s")
-            val snapshot = port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
-            dispatchNetworkSpeedText(install("9 KB/s"))
-            val result = runCatching {
-                port.execute(request, ScreenCommand.Screen(snapshotId(snapshot), ScreenAction.Global("home")), {}, { false })
-            }
-            if (type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
-                assertEquals(true, result.getOrThrow().result["performed"])
-            } else {
-                assertEquals("SNAPSHOT_STALE", (result.exceptionOrNull() as? ControlRequestException)?.code)
-            }
-        }
-        assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_HOME), shadowService.globalActionsPerformed)
     }
 
     @Test
@@ -227,22 +252,22 @@ internal class ScreenForegroundDispatchTest : ScreenSnapshotFixture() {
         val shadow = Shadow.extract<SnapshotWindowServiceShadow>(service)
         for ((action, _) in navigationActions) {
             val request = request("navigation-overlay-focus-$action")
-            fun install(speed: String, focused: Boolean = false): AccessibilityNodeInfo {
-                val label = installTargetAndStatusBarWindows(speed, missingChild = false, missingAuxiliaryChild = true)
+            fun install(value: String, focused: Boolean = false): AccessibilityNodeInfo {
+                val label = installPageAndWidget(value, missingChild = false, missingAuxiliaryChild = true)
                 val overlay = window(OVERLAY_WINDOW_ID, AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
                     active = false, focused = focused, packageName = service.packageName, bounds = Rect(10, 80, 70, 150))
                 shadowService.setWindows(service.windows + overlay)
                 return label
             }
-            install("1 KB/s")
+            install("1 %")
             val snapshot = port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
-            dispatchNetworkSpeedText(install("9 KB/s"))
+            dispatchWidgetChange(install("9 %"))
             val clearsBefore = shadow.cacheClears
             var focused = false
             val failure = runCatching {
                 port.execute(request, ScreenCommand.Screen(snapshotId(snapshot), ScreenAction.Global(action)), revalidate = {
                     if (shadow.cacheClears == clearsBefore + 1 && !focused) {
-                        install("9 KB/s", focused = true)
+                        install("9 %", focused = true)
                         focused = true
                     }
                 }, mayRead = { false })
@@ -260,9 +285,9 @@ internal class ScreenForegroundDispatchTest : ScreenSnapshotFixture() {
         val port = realScreenPort()
         val shadow = Shadow.extract<SnapshotWindowServiceShadow>(service)
         val request = request("navigation-revoked-during-final-window-read")
-        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true)
+        installPageAndWidget("1 %", missingChild = false, missingAuxiliaryChild = true)
         val snapshot = port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
-        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false, missingAuxiliaryChild = true))
+        dispatchWidgetChange(installPageAndWidget("9 %", missingChild = false, missingAuxiliaryChild = true))
         var revoked = false
         shadow.onCacheClear = { if (it == 2) revoked = true }
         val failure = runCatching {
@@ -281,15 +306,15 @@ internal class ScreenForegroundDispatchTest : ScreenSnapshotFixture() {
         val port = realScreenPort()
         val shadow = Shadow.extract<SnapshotWindowServiceShadow>(service)
         val request = request("navigation-late-focused-window")
-        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true)
+        installPageAndWidget("1 %", missingChild = false, missingAuxiliaryChild = true)
         val snapshot = port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
-        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false, missingAuxiliaryChild = true))
+        dispatchWidgetChange(installPageAndWidget("9 %", missingChild = false, missingAuxiliaryChild = true))
         var switched = false
         val failure = runCatching {
             port.execute(request, ScreenCommand.Screen(snapshotId(snapshot), ScreenAction.Global("back")), revalidate = {
                 if (shadow.cacheClears == 1 && !switched) {
                     val dialog = window(58, AccessibilityWindowInfo.TYPE_SYSTEM, active = true, focused = true,
-                        packageName = SYSTEM_UI, bounds = Rect(10, 40, 80, 160))
+                        packageName = AUXILIARY_PACKAGE, bounds = Rect(10, 40, 80, 160))
                     shadowService.setWindows(service.windows + dialog)
                     switched = true
                 }
@@ -308,14 +333,14 @@ internal class ScreenForegroundDispatchTest : ScreenSnapshotFixture() {
         val request = request("foreground-tree-lost-after-ledger")
         val actions = mutableListOf<Int>()
         val dispatch: (Int) -> Unit = { actions += it }
-        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true, scroll = dispatch)
+        installPageAndWidget("1 %", missingChild = false, missingAuxiliaryChild = true, scroll = dispatch)
         val saved = port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
-        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false,
+        dispatchWidgetChange(installPageAndWidget("9 %", missingChild = false,
             missingAuxiliaryChild = true, scroll = dispatch))
         var recorded = false
         val actionRequest = request.copy(beforeDispatch = {
             recorded = true
-            installTargetAndStatusBarWindows("9 KB/s", missingChild = true, missingAuxiliaryChild = true, scroll = dispatch)
+            installPageAndWidget("9 %", missingChild = true, missingAuxiliaryChild = true, scroll = dispatch)
         })
         val failure = runCatching {
             port.execute(actionRequest,
@@ -332,9 +357,9 @@ internal class ScreenForegroundDispatchTest : ScreenSnapshotFixture() {
         val port = realScreenPort(context = gestureContext())
         shadowService.setCanDispatchGestures(true)
         val request = request("system-window-on-swipe-path-after-ledger")
-        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true)
+        installPageAndWidget("1 %", missingChild = false, missingAuxiliaryChild = true)
         val saved = port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
-        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false, missingAuxiliaryChild = true))
+        dispatchWidgetChange(installPageAndWidget("9 %", missingChild = false, missingAuxiliaryChild = true))
         var recorded = false
         val actionRequest = request.copy(beforeDispatch = {
             recorded = true
@@ -353,17 +378,17 @@ internal class ScreenForegroundDispatchTest : ScreenSnapshotFixture() {
 
     @Test
     @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
-    fun 原修订相等时滑动也须在最后授权复核后检查新窗口() = runTest {
+    fun 滑动在最后授权复核后仍须检查新窗口() = runTest {
         val port = realScreenPort(context = gestureContext())
         shadowService.setCanDispatchGestures(true)
         val shadow = Shadow.extract<SnapshotWindowServiceShadow>(service)
         val request = request("window-after-last-authorization-check")
         val dump = ScreenCommand.DumpTree(ScreenReadQuery())
-        installTargetAndStatusBarWindows("1 KB/s", missingChild = false)
+        installPageAndWidget("1 %", missingChild = false)
         val saved = port.execute(request, dump, {}, { true })
-        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false))
+        dispatchWidgetChange(installPageAndWidget("9 %", missingChild = false))
         val current = port.execute(request, dump, {}, { true })
-        assertEquals(saved.result["revision"], current.result["revision"])
+        assertTrue(saved.result["hash"] != current.result["hash"])
         var covered = false
         val failure = runCatching {
             port.execute(request, ScreenCommand.Screen(snapshotId(current), ScreenAction.Swipe(20, 50, 20, 140)), revalidate = {
@@ -386,9 +411,9 @@ internal class ScreenForegroundDispatchTest : ScreenSnapshotFixture() {
     fun 拖动按住变为选中且并行读树缺失窗口根后仍可继续同一手势() = runTest {
         val port = realScreenPort(context = gestureContext())
         shadowService.setCanDispatchGestures(true)
-        val request = request("network-speed-between-drag-strokes")
+        val request = request("network-value-between-drag-strokes")
         val scroll: (Int) -> Unit = {}
-        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true, scroll = scroll)
+        installPageAndWidget("1 %", missingChild = false, missingAuxiliaryChild = true, scroll = scroll)
         val saved = port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
         val outcome = async {
             port.execute(request, ScreenCommand.Screen(snapshotId(saved), ScreenAction.Drag(20, 50, 20, 140)), {}, { false })
@@ -397,13 +422,13 @@ internal class ScreenForegroundDispatchTest : ScreenSnapshotFixture() {
         val hold = shadowService.gesturesDispatched.single()
         assertTrue(hold.description().getStroke(0).willContinue())
         val secondary = request("concurrent-partial-tree")
-        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true, scroll = scroll,
+        installPageAndWidget("1 %", missingChild = false, missingAuxiliaryChild = true, scroll = scroll,
             selected = true, missingAuxiliaryRoot = true)
         port.execute(secondary, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
-        val foreground = ScreenAccessibilityConnection.foregroundGeneration
-        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false, missingAuxiliaryChild = true,
+        val foreground = ScreenAccessibilityConnection.generation
+        dispatchWidgetChange(installPageAndWidget("9 %", missingChild = false, missingAuxiliaryChild = true,
             scroll = scroll, selected = true))
-        assertEquals(foreground, ScreenAccessibilityConnection.foregroundGeneration)
+        assertEquals(foreground, ScreenAccessibilityConnection.generation)
         hold.callback().onCompleted(hold.description())
         runCurrent()
         val movement = shadowService.gesturesDispatched[1]
@@ -419,9 +444,9 @@ internal class ScreenForegroundDispatchTest : ScreenSnapshotFixture() {
         shadowService.setCanDispatchGestures(true)
         val request = request("clear-cache-failure-before-first-stroke")
         val shadow = Shadow.extract<SnapshotWindowServiceShadow>(service)
-        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true)
+        installPageAndWidget("1 %", missingChild = false, missingAuxiliaryChild = true)
         val saved = port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
-        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false, missingAuxiliaryChild = true))
+        dispatchWidgetChange(installPageAndWidget("9 %", missingChild = false, missingAuxiliaryChild = true))
         var recorded = false
         val actionRequest = request.copy(beforeDispatch = { recorded = true; shadow.failClear = true })
         val failure = runCatching {
@@ -434,20 +459,18 @@ internal class ScreenForegroundDispatchTest : ScreenSnapshotFixture() {
 
     @Test
     @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
-    fun 状态栏触摸目标变化时旧的前台操作引用也失效() = runTest {
+    fun 无关窗口新按钮不影响前台语义滚动() = runTest {
         val port = realScreenPort()
         val request = request("interactive-status-target-is-not-passive")
         val actions = mutableListOf<Int>()
         val dispatch: (Int) -> Unit = { actions += it }
-        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true, scroll = dispatch)
+        installPageAndWidget("1 %", missingChild = false, missingAuxiliaryChild = true, scroll = dispatch)
         val saved = port.execute(request, ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
-        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false,
-            missingAuxiliaryChild = true, scroll = dispatch, statusControl = true))
-        val failure = runCatching {
-            port.execute(request,
-                ScreenCommand.Screen(snapshotId(saved), ScreenAction.Scroll("w$TARGET_WINDOW_ID:0", "forward")), {}, { false })
-        }.exceptionOrNull()
-        assertEquals("SNAPSHOT_STALE", (failure as? ControlRequestException)?.code)
-        assertTrue(actions.isEmpty())
+        dispatchWidgetChange(installPageAndWidget("9 %", missingChild = false,
+            missingAuxiliaryChild = true, scroll = dispatch, widgetControl = true))
+        val result = port.execute(request,
+            ScreenCommand.Screen(snapshotId(saved), ScreenAction.Scroll("w$TARGET_WINDOW_ID:0", "forward")), {}, { false })
+        assertEquals(true, result.result["performed"])
+        assertEquals(listOf(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD), actions)
     }
 }

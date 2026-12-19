@@ -16,25 +16,22 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(application = android.app.Application::class, sdk = [34])
+@Config(application = android.app.Application::class, sdk = [34], shadows = [SnapshotWindowServiceShadow::class])
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 internal class ScreenOverlayInvalidationTest : ScreenSnapshotFixture() {
-    @Test
-    fun 本机浮层的延迟状态事件和重复无包名事件不使同一个目标失效() {
+    @Test fun 本机浮层的延迟事件不影响同一前台的导航() = runTest {
+        val port = realScreenPort()
         installTargetWindow()
-        GenerationBackend().read()
+        val snapshot = port.execute(request("initial"), ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
         installTargetAndOverlayWindows()
-        val shown = ScreenAccessibilityConnection.observeWindows(service)!!
-        fun invalid(type: Int, id: Int, windows: ObservedWindows) =
-            ScreenAccessibilityConnection.requiresInvalidation(type, null, id, windows)
-        assertTrue(!invalid(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, OVERLAY_WINDOW_ID, shown))
-        assertTrue(!invalid(AccessibilityEvent.TYPE_WINDOWS_CHANGED, OVERLAY_WINDOW_ID, shown))
+        dispatchWindowsChanged(OVERLAY_WINDOW_ID)
         ScreenAccessibilityConnection.overlayDetached(OVERLAY_WINDOW_ID)
         installTargetWindow()
-        val removed = ScreenAccessibilityConnection.observeWindows(service)!!
-        assertTrue(!invalid(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, OVERLAY_WINDOW_ID, removed))
-        assertTrue(invalid(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, FOREIGN_WINDOW_ID, removed))
-        assertTrue(invalid(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, TARGET_WINDOW_ID, removed))
+        dispatchEvent(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, null, OVERLAY_WINDOW_ID)
+        dispatchWindowsChanged(OVERLAY_WINDOW_ID)
+        val action = ScreenCommand.Screen(snapshotId(snapshot), ScreenAction.Global("home"))
+        assertEquals(true, port.execute(request("home"), action, {}, { false }).result["performed"])
+        assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_HOME), shadowService.globalActionsPerformed)
     }
 
     @Test

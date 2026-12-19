@@ -226,7 +226,7 @@ class NativePhoneScreenTest {
             }
             val window = AccessibilityWindowInfo.obtain()
             Shadow.extract<ShadowAccessibilityWindowInfo>(window).apply {
-                setId(9); setType(AccessibilityWindowInfo.TYPE_APPLICATION); setActive(true); setRoot(root)
+                setId(9); setType(AccessibilityWindowInfo.TYPE_APPLICATION); setActive(true); setFocused(true); setRoot(root)
                 setBoundsInScreen(Rect(0, 0, 100, 100))
             }
             shadowService.setWindows(listOf(window))

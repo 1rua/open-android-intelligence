@@ -96,37 +96,65 @@ class ScreenBackendTest {
         assertEquals(runtime.created, runtime.closed)
     }
 
-    @Test fun 状态栏网速刷新保留操控修订但仍报告观测内容变化() = runTest {
-        val meter = Spec(text = "1 KB/s", resourceId = "com.android.systemui:id/network_speed_contentview", interactive = false)
-        val target = Spec(text = "应用按钮")
-        val runtime = FakeRuntime().apply {
-            includeStatusBar = true
-            roots = listOf(target, meter)
-        }
+    @Test fun 无关内容更新保留按钮目标但真实读取反映变化() = runTest {
+        val target = Spec(text = "确认", bounds = ScreenBounds(10, 100, 80, 150))
+        val clock = Spec(text = "剩余三秒", interactive = false)
+        val page = Spec(text = null, children = listOf(target, clock))
+        val runtime = FakeRuntime().apply { roots = listOf(page) }
         val backend = AndroidScreenBackend(runtime)
         val original = backend.read()
-        runtime.controlSequenceOverride = runtime.sequence
-        runtime.sequence++
-        runtime.roots = listOf(target, meter.copy(text = "9 KB/s"))
-        val refreshed = backend.read(ScreenReadQuery(previousHash = original.hash))
-        assertNotEquals(original.hash, refreshed.hash)
-        assertEquals(true, refreshed.changed)
-        assertEquals("9 KB/s", refreshed.nodes.last().text)
-        assertEquals(original.revision, refreshed.revision)
-        assertTrue(backend.executeLeased(original.revision, ScreenAction.Global("home")).performed)
+        runtime.roots = listOf(page.copy(children = listOf(target, clock.copy(text = "剩余两秒"))))
+        assertTrue(backend.executeLeased(original.revision, ScreenAction.Click("w1:0.0")).performed)
+        val current = backend.read(ScreenReadQuery(previousHash = original.hash))
+        assertTrue(current.changed == true)
+        assertNotEquals(original.hash, current.hash)
+        assertEquals("剩余两秒", current.nodes.last().text)
+        assertEquals(listOf("node:CLICK"), runtime.effects)
+    }
 
-        runtime.roots = listOf(target.copy(text = "不同的应用按钮"), meter.copy(text = "9 KB/s"))
-        fails("SCREEN_STALE_REFERENCE") { backend.executeLeased(original.revision, ScreenAction.Global("home")) }
-        runtime.roots = listOf(target, meter.copy(text = "9 KB/s", interactive = true))
-        fails("SCREEN_STALE_REFERENCE") { backend.executeLeased(original.revision, ScreenAction.Global("home")) }
-        runtime.roots = listOf(target, meter.copy(text = "9 KB/s", bounds = ScreenBounds(25, 0, 75, 50)))
-        fails("SCREEN_STALE_REFERENCE") { backend.executeLeased(original.revision, ScreenAction.Global("home")) }
-        runtime.roots = listOf(target, meter.copy(text = "9 KB/s"))
-        runtime.includeStatusBar = false
-        val thirdParty = backend.read()
-        runtime.roots = listOf(target, meter.copy(text = "1 KB/s"))
-        fails("SCREEN_STALE_REFERENCE") { backend.executeLeased(thirdParty.revision, ScreenAction.Global("home")) }
-        assertEquals(listOf("global:home"), runtime.effects)
+    @Test fun 按钮原位变更用途移动或成为密码框时拒绝旧节点和坐标() = runTest {
+        val original = Spec(text = "预览")
+        val runtime = FakeRuntime().apply { roots = listOf(original) }
+        val backend = AndroidScreenBackend(runtime)
+        val revision = backend.read().revision
+        for (changed in listOf(original.copy(text = "删除"), original.copy(password = true),
+            original.copy(bounds = ScreenBounds(0, 25, 50, 50)), original.copy(visible = false))) {
+            runtime.roots = listOf(changed)
+            fails("SCREEN_STALE_REFERENCE") { backend.executeLeased(revision, ScreenAction.Click("w1:0")) }
+            fails("SCREEN_STALE_REFERENCE") { backend.executeLeased(revision, ScreenAction.Click(x = 15, y = 20)) }
+        }
+        assertTrue(runtime.effects.isEmpty())
+    }
+
+    @Test fun 坐标和路径不得跨越已存在的密码字段() = runTest {
+        val runtime = FakeRuntime().apply { roots = listOf(Spec(password = true)) }
+        val backend = AndroidScreenBackend(runtime)
+        val revision = backend.read().revision
+        fails("SCREEN_TARGET_NOT_INTERACTABLE") { backend.executeLeased(revision, ScreenAction.Click(x = 5, y = 20)) }
+        fails("SCREEN_TARGET_NOT_INTERACTABLE") { backend.executeLeased(revision, ScreenAction.Swipe(5, 25, 85, 25)) }
+        assertTrue(runtime.effects.isEmpty())
+    }
+
+    @Test fun 可点击容器内的文字改成另一项操作时也需要新快照() = runTest {
+        val label = Spec(text = "预览", interactive = false, bounds = ScreenBounds(30, 10, 50, 30))
+        val button = Spec(text = null, children = listOf(label))
+        val runtime = FakeRuntime().apply { roots = listOf(button) }
+        val backend = AndroidScreenBackend(runtime)
+        val revision = backend.read().revision
+        runtime.roots = listOf(button.copy(children = listOf(label.copy(text = "删除"))))
+        fails("SCREEN_STALE_REFERENCE") { backend.executeLeased(revision, ScreenAction.Click("w1:0")) }
+        fails("SCREEN_STALE_REFERENCE") { backend.executeLeased(revision, ScreenAction.Click(x = 5, y = 20)) }
+        assertTrue(runtime.effects.isEmpty())
+    }
+
+    @Test fun 两个窗口同时可读时只能控制本机确认的前台() = runTest {
+        val runtime = FakeRuntime().apply { roots = listOf(Spec(), Spec()) }
+        val backend = AndroidScreenBackend(runtime)
+        val revision = backend.read().revision
+        fails("SCREEN_STALE_REFERENCE") { backend.executeLeased(revision, ScreenAction.Scroll("w2:0", "forward")) }
+        fails("SCREEN_STALE_REFERENCE") { backend.executeLeased(revision, ScreenAction.Click("w2:0")) }
+        fails("SCREEN_STALE_REFERENCE") { backend.executeLeased(revision, ScreenAction.SetText("w2:0", "输入")) }
+        assertTrue(runtime.effects.isEmpty())
     }
 
     @Test fun windowAndRotationChangesInvalidateReferencesEvenWhenNodeIdsMatch() = runTest {
@@ -146,7 +174,6 @@ class ScreenBackendTest {
         val backend = AndroidScreenBackend(runtime)
         val partial = backend.read()
         assertTrue(partial.truncated)
-        runtime.controlSequenceOverride = runtime.sequence
         runtime.sequence++
 
         assertEquals(partial.hash, backend.read().hash)
@@ -406,12 +433,10 @@ private data class Spec(
 
 private class FakeRuntime : ScreenRuntime {
     var roots = listOf(Spec())
-    var includeStatusBar = false
     var created = 0
     var closed = 0
     var denial: String? = null
     var sequence = 1L
-    var controlSequenceOverride: Long? = null
     var currentDisplay = ScreenDisplay(1080, 1920, 0)
     val effects = mutableListOf<String>()
     var gestureCompletion: CompletableDeferred<Boolean>? = null
@@ -419,15 +444,13 @@ private class FakeRuntime : ScreenRuntime {
     var lastProtectedScrollWindow: ScreenWindowState? = null
     override fun availability() = denial
     override fun generation() = sequence
-    override fun controlGeneration() = controlSequenceOverride ?: sequence
     override fun display() = currentDisplay
     override fun windows(): ScreenWindowCapture {
         val packageName = "org.example.app"
         val windows = roots.mapIndexed { index, spec ->
-            val systemBar = includeStatusBar && index == 1
-            val window = ScreenWindow(index + 1, if (systemBar) 3 else 1, index, index == 0, index == 0,
-                if (systemBar) ScreenBounds(0, 0, 1080, 50) else ScreenBounds(0, 0, 1080, 1920))
-            ScreenTreeWindow(window, tree(spec), if (systemBar) "com.android.systemui" else packageName)
+            // 唯一活动的前台窗位于后台窗口之上。
+            val window = ScreenWindow(index + 1, 1, roots.size - index, index == 0, index == 0, ScreenBounds(0, 0, 1080, 1920))
+            ScreenTreeWindow(window, tree(spec), packageName)
         }
         val states = windows.map {
             ScreenWindowState(it.window.id, it.window.type, it.window.layer, it.window.active, it.window.focused,

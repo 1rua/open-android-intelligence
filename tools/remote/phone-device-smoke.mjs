@@ -241,7 +241,47 @@ function activeNodes(tree) {
   return nodes;
 }
 
-// 只对可辨识的设置首页列表调用无障碍滚动。窗口、列表或焦点发生意外变化就停止。
+// 同一个列表项在可见区域内可能复用不同节点路径。只匹配前后各出现一次的名称，排除重复行。
+function rowPositions(content, list) {
+  const rows = new Map();
+  for (const node of content) {
+    const name = node.text || node.description;
+    const offset = node.bounds?.top - list.bounds?.top;
+    if (!name || !Number.isFinite(offset)) continue;
+    const key = JSON.stringify([node.resourceId, name]);
+    rows.set(key, rows.has(key) ? null : offset);
+  }
+  return rows;
+}
+
+function validBounds(bounds) {
+  return bounds && [bounds.left, bounds.top, bounds.right, bounds.bottom].every(Number.isFinite) &&
+    bounds.left < bounds.right && bounds.top < bounds.bottom;
+}
+
+// 标题折叠时列表上沿上移，展开时下移。应用窗、左右边和下沿固定，才可用列表高度变化核实方向。
+function headerScrolled(before, after, direction) {
+  const a = before.bounds;
+  const b = after.bounds;
+  if (!validBounds(before.window) || !validBounds(a) || !validBounds(b)) return false;
+  if (a.left !== b.left || a.right !== b.right || a.bottom !== b.bottom) return false;
+  return direction === 'forward' ? b.top < a.top : b.top > a.top;
+}
+
+// 常规滚动核对同一项的相对位置，排除文字刷新与整窗平移。
+function observedScroll(before, after, direction) {
+  if (headerScrolled(before, after, direction)) return true;
+  let moved = false;
+  for (const [key, start] of before.rows) {
+    const end = after.rows.get(key);
+    if (start == null || end == null || start === end) continue;
+    if (direction === 'forward' ? end > start : end < start) return false;
+    moved = true;
+  }
+  return moved;
+}
+
+// 只对可辨识的设置首页列表调用无障碍滚动。每次从当前活动窗口重新获取目标。
 function settingsList(tree, previous) {
   requireFact(tree.foregroundPackage === settings, 'NOT_SETTINGS', 'BLOCKED');
   const nodes = activeNodes(tree);
@@ -249,16 +289,15 @@ function settingsList(tree, previous) {
     /(?:RecyclerView|ListView|ScrollView)$/.test(n.className));
   requireFact(candidates.length === 1 && typeof candidates[0].nodeId === 'string', 'NO_UNIQUE_LIST', 'BLOCKED');
   const list = candidates[0];
-  if (previous) {
-    requireFact(previous.window === tree.activeWindowId && list.nodeId === previous.nodeId, 'PAGE_CHANGED', 'BLOCKED');
-  }
+  const window = tree.windows.find(item => item.id === tree.activeWindowId).bounds;
+  const identity = JSON.stringify([tree.activeWindowId, window, tree.display, list.className, list.resourceId || list.nodeId]);
+  if (previous) requireFact(identity === previous.identity, 'PAGE_CHANGED', 'BLOCKED');
   const home = nodes.some(n => /:id\/(?:homepage|top_level)/i.test(n.resourceId)) ||
     nodes.some(n => /^(设置|設定|設置|Settings)$/i.test(n.text));
   requireFact(home, 'SETTINGS_HOME_UNVERIFIED', 'BLOCKED');
   const content = nodes.filter(n => n.nodeId?.startsWith(list.nodeId + '.'));
   requireFact(content.length, 'LIST_CONTENT_UNAVAILABLE', 'BLOCKED');
-  const view = JSON.stringify(content.map(n => [n.bounds, n.resourceId, n.text, n.description]));
-  return { window: tree.activeWindowId, nodeId: list.nodeId, view };
+  return { identity, nodeId: list.nodeId, rows: rowPositions(content, list), bounds: list.bounds, window };
 }
 
 async function observe(invoke) {
@@ -290,8 +329,8 @@ function activeContent(tree) {
 function confirmCapture(before, capture, after) {
   const stable = sameWindow(before, after) && (!capture || sameWindow(before, capture));
   requireFact(stable, 'CAPTURE_WINDOW_CHANGED', 'BLOCKED');
-  requireFact(activeContent(before) === activeContent(after), 'CAPTURE_CONTENT_CHANGED', 'BLOCKED');
-  return { sameWindow: true, sameContent: true, revisionChanged: before.revision !== after.revision };
+  const sameContent = activeContent(before) === activeContent(after);
+  return { sameWindow: true, sameContent, revisionChanged: before.revision !== after.revision };
 }
 
 async function action(invoke, op, args) {
@@ -302,16 +341,13 @@ async function action(invoke, op, args) {
 
 async function checkedList(invoke, last) {
   const tree = await freshTree(invoke, true);
-  const list = settingsList(tree, last);
-  requireFact(list.view === last.view, 'LIST_CHANGED_BEFORE_ACTION', 'BLOCKED');
-  return { tree, list };
+  return { tree, list: settingsList(tree, last) };
 }
 
 async function exerciseSettings(invoke, reference, steps) {
   const initial = await freshTree(invoke, true);
   activeNodes(initial);
-  requireFact(sameWindow(reference, initial) && activeContent(reference) === activeContent(initial),
-    'SCREEN_CHANGED_BEFORE_LAUNCH', 'BLOCKED');
+  requireFact(sameWindow(reference, initial), 'SCREEN_CHANGED_BEFORE_LAUNCH', 'BLOCKED');
   const opened = await action(invoke, 'ui.launch_app', { packageName: settings, snapshotId: initial.snapshotId });
   let last = settingsList(opened);
   steps.push('opened');
@@ -319,7 +355,7 @@ async function exerciseSettings(invoke, reference, steps) {
     const { tree, list } = await checkedList(invoke, last);
     const after = await action(invoke, 'ui.scroll', { snapshotId: tree.snapshotId, nodeId: list.nodeId, direction });
     const next = settingsList(after, list);
-    requireFact(next.view !== list.view, 'SCROLL_NOT_OBSERVED');
+    requireFact(observedScroll(list, next, direction), 'SCROLL_NOT_OBSERVED');
     last = next;
     steps.push(direction);
   }
