@@ -35,6 +35,112 @@ import org.robolectric.util.ReflectionHelpers
 @Config(application = android.app.Application::class, sdk = [34])
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 internal class ScreenSnapshotInvalidationTest : ScreenSnapshotFixture() {
+    private fun control(bounds: Rect, title: String, checked: Boolean? = null) = AccessibilityNodeInfo.obtain().apply {
+        text = title
+        packageName = TARGET_PACKAGE
+        isVisibleToUser = true
+        isEnabled = true
+        isCheckable = checked != null
+        setChecked(checked == true)
+        setBoundsInScreen(bounds)
+        ReflectionHelpers.setField(this, "mWindowId", TARGET_WINDOW_ID)
+    }
+
+    private enum class RowLabel { TEXT, CLICKABLE_TITLE, ROW_DESCRIPTION }
+
+    private fun showRow(title: String, checked: Boolean = false, neighbor: Boolean = false,
+        label: RowLabel = RowLabel.TEXT, onClick: () -> Unit = {}) {
+        val page = window(TARGET_WINDOW_ID, AccessibilityWindowInfo.TYPE_APPLICATION, true, true, TARGET_PACKAGE) {
+            isScrollable = true
+            val row = control(Rect(0, 40, 100, 80), "").apply {
+                if (label == RowLabel.ROW_DESCRIPTION) {
+                    contentDescription = title
+                    isClickable = true
+                }
+            }
+            val button = control(Rect(50, 40, 90, 80), "操作", checked).apply {
+                isClickable = true
+                isLongClickable = true
+                isEditable = true
+                Shadow.extract<ShadowAccessibilityNodeInfo>(this).apply {
+                    setRefreshReturnValue(true)
+                    setOnPerformActionListener { _, _ -> onClick(); true }
+                }
+            }
+            Shadow.extract<ShadowAccessibilityNodeInfo>(row).apply {
+                addChild(control(Rect(0, 40, 35, 80), if (label == RowLabel.ROW_DESCRIPTION) "" else title).apply {
+                    isClickable = label == RowLabel.CLICKABLE_TITLE
+                })
+                addChild(button)
+                addChild(control(Rect(35, 40, 48, 80), "旁边", neighbor))
+            }
+            Shadow.extract<ShadowAccessibilityNodeInfo>(this).addChild(row)
+        }
+        shadowService.setWindows(listOf(page))
+    }
+
+    @Test @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 同窗同位置开关变化或复用列表行时不执行旧点击长按输入() = runTest {
+        val id = "w$TARGET_WINDOW_ID:0.0.1"
+        val port = realScreenPort(gestureContext())
+        val operations = listOf(ScreenAction.Click(id), ScreenAction.LongPress(id), ScreenAction.SetText(id, "输入"),
+            ScreenAction.Click(x = 60, y = 45), ScreenAction.LongPress(x = 60, y = 45))
+        var count = 0
+        val cases = RowLabel.entries.map { it to false } + (RowLabel.TEXT to true)
+        for ((label, checked) in cases) {
+            showRow("甲", label = label)
+            val current = port.execute(request("before"), ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
+            showRow(if (checked) "甲" else "乙", checked, label = label) { count++ }
+            for ((index, action) in operations.withIndex()) {
+                val result = runCatching {
+                    port.execute(request("stale-$index"), ScreenCommand.Screen(snapshotId(current), action), {}, { false })
+                }
+                assertEquals("$label/$index", "SNAPSHOT_STALE", (result.exceptionOrNull() as? ControlRequestException)?.code)
+            }
+        }
+        assertEquals(0, count)
+        assertTrue(shadowService.gesturesDispatched.isEmpty())
+    }
+
+    @Test @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 相邻开关变化后仍可点击原目标() = runTest {
+        val port = realScreenPort(gestureContext())
+        var count = 0
+        for (label in RowLabel.entries) {
+            showRow("甲", label = label)
+            val saved = port.execute(request("before"), ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
+            showRow("甲", neighbor = true, label = label) { count++ }
+            val click = ScreenCommand.Screen(snapshotId(saved), ScreenAction.Click("w$TARGET_WINDOW_ID:0.0.1"))
+            assertEquals(true, port.execute(request("click"), click, {}, { false }).result["performed"])
+        }
+        assertEquals(RowLabel.entries.size, count)
+    }
+
+    @Test @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun 纯图允许按钮文字更新但标号不能复用已替换的子标签() = runTest {
+        withLocalProtection()
+        fun show(title: String, child: Boolean) {
+            val button = window(TARGET_WINDOW_ID, AccessibilityWindowInfo.TYPE_APPLICATION, true, true, TARGET_PACKAGE,
+                text = if (child) null else title, clickable = true) {
+                isEnabled = true
+                setBoundsInScreen(Rect(10, 50, 90, 80))
+                if (child) Shadow.extract<ShadowAccessibilityNodeInfo>(this).addChild(control(Rect(30, 55, 50, 70), title))
+            }
+            shadowService.setWindows(listOf(button))
+        }
+        for (annotate in listOf(false, true)) {
+            show("预览", annotate)
+            val port = realScreenPort(gestureContext(), SomFrameSource { snapshot ->
+                show("删除", annotate)
+                displayFrame(snapshot)
+            })
+            val result = runCatching { port.execute(request("capture"), ScreenCommand.CaptureSom(annotate), {}, { true }) }
+            if (annotate) assertEquals("SNAPSHOT_STALE", (result.exceptionOrNull() as? ControlRequestException)?.code)
+            else assertTrue(checkNotNull(result.getOrThrow().image).isNotEmpty())
+        }
+    }
+
     @Test
     @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
     fun 前台非目标内容更新不影响系统导航但更换应用后拒绝旧请求() = runTest {
@@ -124,7 +230,7 @@ internal class ScreenSnapshotInvalidationTest : ScreenSnapshotFixture() {
                 displayFrame(snapshot).also { frame = it }
             })
             val failure = runCatching {
-                port.execute(request("masked-change-$change"), ScreenCommand.CaptureSom(false), {}, { true })
+                port.execute(request("masked-change-$change"), ScreenCommand.CaptureSom(change == "button"), {}, { true })
             }.exceptionOrNull()
             assertEquals(change, "SNAPSHOT_STALE", (failure as? ControlRequestException)?.code)
             assertTrue(frame.bitmap.isRecycled)

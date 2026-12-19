@@ -189,7 +189,7 @@ class NativePhoneScreen internal constructor(
             currentCoroutineContext().ensureActive()
             guard(revalidate)
             val current = readSomSnapshot(captureDisplay, localUi, protection)
-            if (!baseline.sameFrame(current)) {
+            if (!baseline.sameFrame(current, annotate)) {
                 ScreenRejection.FRAME_CHANGE.trace()
                 throw ControlRequestException("SNAPSHOT_STALE")
             }

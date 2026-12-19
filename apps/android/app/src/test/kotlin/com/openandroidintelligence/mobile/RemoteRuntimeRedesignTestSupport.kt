@@ -182,6 +182,8 @@ abstract class RemoteRuntimeRedesignTestSupport {
         @Volatile var connectHook: suspend (String) -> Unit = {}
         @Volatile var closeHook: suspend (FakeChannel) -> Unit = {}
         @Volatile var workspaceHook: suspend (String) -> Unit = {}
+        @Volatile var secondWorkspaceSessionIds = listOf("s2", "s3", "s4")
+        @Volatile var sessionsByRecentUpdate = listOf(MAIN_SESSION, NEXT_SESSION, "s2", "s3", "s4")
         @Volatile var workspaceEndsBeforeBaselineForHost: String? = null
         @Volatile var codexPresetHook: suspend () -> Unit = {}
         @Volatile var jobKillHook: suspend (String) -> Unit = {}
@@ -300,7 +302,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
                 }
                 emitFrame(stream, obj("type" to "baseline", "value" to obj("items" to listOf(
                     obj("workspaceId" to "one", "path" to "/one", "sessionIds" to listOf(MAIN_SESSION, NEXT_SESSION, CHILD_SESSION)),
-                    obj("workspaceId" to "two", "path" to "/two", "sessionIds" to listOf("s2", "s3", "s4")),
+                    obj("workspaceId" to "two", "path" to "/two", "sessionIds" to owner.secondWorkspaceSessionIds),
                 ))))
             }
             return obj()
@@ -348,7 +350,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
         }
 
         private fun readHarnessSession(endpoint: String, args: JsonValue.JObject): JsonValue = when (endpoint) {
-            "session/list" -> obj("items" to listOf(MAIN_SESSION, NEXT_SESSION, "s2", "s3", "s4").mapIndexed { index, id ->
+            "session/list" -> obj("items" to owner.sessionsByRecentUpdate.mapIndexed { index, id ->
                 obj("sessionId" to id, "title" to id, "createdAt" to (index + 1), "updatedAt" to (10 - index))
             } + obj("sessionId" to CHILD_SESSION, "title" to CHILD_TITLE, "parentSessionId" to MAIN_SESSION,
                 "origin" to "subagent", "running" to true))

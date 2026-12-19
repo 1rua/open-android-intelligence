@@ -17,22 +17,27 @@ internal class SomObservation(val source: ScreenTreeReader.Observation, private 
     private val missing = if (snapshot.truncated) requiredMasks() else emptyMap()
     val maskedWindows = missing.values.toList()
 
-    fun sameFrame(current: SomObservation): Boolean {
+    fun sameFrame(current: SomObservation, annotate: Boolean = true): Boolean {
         val now = current.snapshot
         if (source.generation != current.source.generation || snapshot.display != now.display ||
             snapshot.activeWindowId != now.activeWindowId || snapshot.foregroundPackage != now.foregroundPackage) return false
         if (windowOnly != current.windowOnly || missing != current.missing) return false
-        return capturedWindows() == current.capturedWindows() && protectedAndMarked() == current.protectedAndMarked()
+        if (capturedWindows() != current.capturedWindows() || passwordBounds() != current.passwordBounds()) return false
+        return !annotate || labelTargets() == current.labelTargets()
     }
 
     private fun capturedWindows() = snapshot.windows.filter { !windowOnly || it.id == snapshot.activeWindowId }.map { window ->
         window to source.windows?.targets?.singleOrNull { it.id == window.id }?.packageName
     }
 
-    private fun protectedAndMarked() = snapshot.nodes.filter { node ->
-        val active = node.windowId == snapshot.activeWindowId
-        node.password && (active || !windowOnly) || active && (node.editable || node.clickable || node.scrollable || node.longClickable)
-    }
+    private fun passwordBounds() = snapshot.nodes.filter {
+        it.password && (!windowOnly || it.windowId == snapshot.activeWindowId)
+    }.map { it.bounds }
+
+    private fun labelTargets() = snapshot.nodes.targetContext(snapshot.nodes.filter { node ->
+        node.windowId == snapshot.activeWindowId && !node.password &&
+            (node.editable || node.clickable || node.scrollable || node.longClickable)
+    })
 
     /** 整窗遮蔽时对应文字也不导出。普通可读的系统窗口照常显示。 */
     fun exportable(): ScreenSnapshot = if (missing.isEmpty()) snapshot

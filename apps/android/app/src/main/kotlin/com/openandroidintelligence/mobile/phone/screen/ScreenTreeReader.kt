@@ -22,6 +22,7 @@ internal interface ScreenTreeNode : AutoCloseable {
     val editable: Boolean
     val focused: Boolean
     val selected: Boolean
+    val checkedState: Int? get() = null
     val enabled: Boolean
     val password: Boolean
     val childCount: Int
@@ -69,7 +70,7 @@ internal class ScreenTreeReader {
 
     private fun ScreenNode.hasContent(): Boolean =
         text != null || description != null || resourceId != null ||
-            clickable || longClickable || scrollable || editable || password
+            clickable || longClickable || scrollable || editable || password || checkedState != null
 
     /** 每轮单独统计节点和窗口完整性，保留全局预算和每个窗口的局部截断标志。 */
     private inner class Walk(private val windows: List<ScreenTreeWindow>) {
@@ -140,7 +141,8 @@ internal class ScreenTreeReader {
             "activeWindowId" to activeWindowId, "windows" to screenWindows.map { it.toMap() },
             "nodes" to walk.out.map { it.toMap() }, "truncated" to walk.gaps.isNotEmpty())
         val hash = Json.sha256(Json.of(metadata))
-        val revision = Json.sha256(Json.of(listOf(hash, generation, observed?.targets?.map { it.packageName })))
+        val revision = Json.sha256(Json.of(listOf(hash, generation, observed?.targets?.map { it.packageName },
+            walk.out.map { it.checkedState })))
         val snapshot = ScreenSnapshot(revision, hash, null, display, foregroundPackage?.take(MAX_TEXT), activeWindowId,
             screenWindows, walk.out, walk.gaps.isNotEmpty())
         return Observation(snapshot, generation, observed, walk.gaps, walk.visibleBounds, walk.completeWindows)
@@ -189,5 +191,5 @@ internal class ScreenTreeReader {
             if (node.password) null else node.description?.take(MAX_TEXT)?.takeIf { it.isNotBlank() },
             node.resourceId?.take(MAX_TEXT), node.className?.take(MAX_TEXT), node.bounds,
             node.clickable, node.longClickable, node.scrollable, node.editable, node.focused, node.selected,
-            node.enabled, node.password)
+            node.enabled, node.password, node.checkedState)
 }

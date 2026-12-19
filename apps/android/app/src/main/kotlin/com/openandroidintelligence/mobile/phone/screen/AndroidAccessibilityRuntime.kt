@@ -402,6 +402,13 @@ internal class AndroidTreeNode(
     override val editable get() = raw.isEditable
     override val focused get() = raw.isFocused
     override val selected get() = raw.isSelected
+    @Suppress("DEPRECATION")
+    override val checkedState: Int? get() = when {
+        !raw.isCheckable -> null
+        Build.VERSION.SDK_INT >= 36 -> raw.getChecked()
+        raw.isChecked -> 1
+        else -> 0
+    }
     override val enabled get() = raw.isEnabled
     override val password get() = raw.isPassword
     override val childCount get() = raw.childCount

@@ -35,6 +35,28 @@ internal fun ObservedWindows.sameForeground(other: ObservedWindows): Boolean {
     return relevant() == other.relevant() && other.auxiliary.none { it.active || it.focused }
 }
 
+/** 列表可能在同一路径复用按钮。核对本行的说明和按钮内部文案，旁边的其他控件可独立变化。 */
+internal fun List<ScreenNode>.targetContext(targets: List<ScreenNode>): List<ScreenNode> {
+    val ids = targets.mapTo(mutableSetOf()) { it.nodeId }
+    val containers = targets.filter { it.clickable || it.longClickable }.map { it.nodeId + "." }
+        .filterNot { parent -> targets.any { it.nodeId.startsWith(parent) && (it.clickable || it.longClickable) } }
+    val lists = filter { it.scrollable }
+    val rows = targets.filterNot { it.scrollable }.mapNotNullTo(mutableSetOf()) { target ->
+        val parent = lists.filter { target.nodeId.startsWith(it.nodeId + ".") }.maxByOrNull { it.depth }
+            ?: return@mapNotNullTo null
+        val prefix = parent.nodeId + "."
+        prefix + target.nodeId.removePrefix(prefix).substringBefore('.')
+    }
+    return filter { node ->
+        node.nodeId in ids || containers.any { node.nodeId.startsWith(it) } || node.describesRow(rows)
+    }
+}
+
+// 标题或整行也可以点击。其他输入框和开关有独立状态，不能当作本行的身份。
+private fun ScreenNode.describesRow(rows: Set<String>): Boolean =
+    !editable && !scrollable && checkedState == null && !password &&
+        rows.any { nodeId == it || nodeId.startsWith(it + ".") }
+
 /** 操作绑定最近一次观察到的真实目标。读取树的文本筛选和回执大小不影响本机核对。 */
 internal class ScreenActionTarget(private val saved: ScreenControlSnapshot, private val action: ScreenAction) {
     private val original = saved.scene
@@ -77,10 +99,9 @@ internal class ScreenActionTarget(private val saved: ScreenControlSnapshot, priv
         if (!saved.matches(saved.nodes.selection(selected), current.snapshot.nodes.selection(selected))) stale()
     }
 
-    /** 点击的文字常在容器子节点里。滚动直接投递列表，列表内其他行可自然刷新。 */
     private fun List<ScreenNode>.selection(selected: ScreenNode): List<ScreenNode> {
-        val subtree = action is ScreenAction.Click || action is ScreenAction.LongPress
-        return filter { it.nodeId == selected.nodeId || subtree && it.nodeId.startsWith(selected.nodeId + ".") }
+        val target = filter { it.nodeId == selected.nodeId }
+        return if (action is ScreenAction.Scroll) target else targetContext(target)
     }
 
     private fun verifyPath(current: ScreenTreeReader.Observation, area: ScreenBounds, continuing: Boolean) {
@@ -136,8 +157,7 @@ internal class ScreenActionTarget(private val saved: ScreenControlSnapshot, priv
     private fun List<ScreenNode>.onPath(area: ScreenBounds, continuing: Boolean): List<ScreenNode> {
         val hit = filter { it.windowId == expected.activeWindowId && overlaps(it.bounds, area) && onStroke(it.bounds) }
         if (action is ScreenAction.Click || action is ScreenAction.LongPress) {
-            val containers = hit.filter { it.clickable || it.longClickable }.map { it.nodeId + "." }
-            return filter { node -> node in hit || containers.any { node.nodeId.startsWith(it) } }
+            return targetContext(hit)
         }
         return hit.map { it.beforeDragSelection(continuing) }
     }

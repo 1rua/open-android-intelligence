@@ -40,6 +40,8 @@ data class ScreenNode(
     val bounds: ScreenBounds, val clickable: Boolean, val longClickable: Boolean,
     val scrollable: Boolean, val editable: Boolean, val focused: Boolean, val selected: Boolean,
     val enabled: Boolean, val password: Boolean,
+    /** 仅本机防止反向切换。空值表示节点不可勾选，其他值沿用系统状态。 */
+    internal val checkedState: Int? = null,
 ) {
     fun toMap(): Map<String, Any?> = mapOf("nodeId" to nodeId, "windowId" to windowId, "parentId" to parentId,
         "depth" to depth, "text" to text, "description" to description, "resourceId" to resourceId,
