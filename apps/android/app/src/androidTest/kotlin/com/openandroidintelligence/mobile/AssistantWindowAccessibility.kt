@@ -3,9 +3,11 @@ package com.openandroidintelligence.mobile
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Intent
 import android.graphics.Rect
 import android.os.Build
+import android.os.PowerManager
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -30,6 +32,9 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val automation = instrumentation.uiAutomation
     private val packageName = instrumentation.targetContext.packageName
+    private val displayId = requireNotNull(host.display).displayId
+    private val windowFlags = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+        AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
     @Volatile private var assistantWindowId: Int? = null
     private var sampledWindowId: Int? = null
     private var windowSummary = ""
@@ -37,13 +42,11 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
     fun checkExpandedConversation() {
         val original = automation.serviceInfo
         val originalFlags = original.flags
-        original.flags = originalFlags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
-            AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+        original.flags = originalFlags or windowFlags
         automation.serviceInfo = original
         val intent = Intent(host, AssistantActivity::class.java).setAction(Intent.ACTION_ASSIST)
         try {
-            // 首次启用无障碍后，等待系统处理宿主的窗口变化，再开始跨进程切换。
-            automation.waitForIdle(300, 5_000)
+            awaitHostWindow()
             automation.setOnAccessibilityEventListener { event ->
                 if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
                     event.packageName?.toString() == packageName && event.className?.toString() == AssistantActivity::class.java.name
@@ -84,15 +87,36 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
         automation.waitForIdle(300, 5_000)
     }
 
+    /** 事件流空闲时，前一用例的临时窗口仍可能占有焦点。先核验宿主，再启动跨进程助理。 */
+    private fun awaitHostWindow() {
+        val deadline = SystemClock.elapsedRealtime() + 5_000
+        var focused = false
+        do {
+            instrumentation.runOnMainSync { focused = host.hasWindowFocus() }
+            val roots = applicationRoots()
+            if (focused && roots.any { it.window?.isFocused == true }) return
+            SystemClock.sleep(100)
+        } while (SystemClock.elapsedRealtime() < deadline)
+        throw AssertionError("测试宿主未取得可读的前台应用窗口，宿主焦点=$focused，$windowSummary")
+    }
+
     private fun applicationRoots(): List<AccessibilityNodeInfo> {
-        // 半透明助理与测试宿主同包。交互窗口按画面层级排列，输入焦点与活动窗口可能不同。
+        // 仅使用宿主显示屏的交互窗口，不能跨屏或从被遮挡窗口的历史事件中取样。
         automation.clearCache()
-        val windows = automation.windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+        val windows = automation.windowsOnAllDisplays[displayId].orEmpty()
         val active = automation.rootInActiveWindow
-        val roots = windows.mapNotNull { it.getRoot(0) } + listOfNotNull(active)
-        val own = roots.filter { it.packageName?.toString() == packageName }.distinctBy { it.windowId }
-        windowSummary = "应用窗=${windows.size}，可读根=${roots.size}，本包=${own.size}，" +
-            "聚焦窗=${windows.firstOrNull { it.isFocused }?.id}，活动窗=${active?.windowId}，助理事件窗=$assistantWindowId"
+        val apps = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+        val roots = apps.filter { it.isFocused || it.isActive }.mapNotNull { window ->
+            window.getRoot(0) ?: active?.takeIf { it.windowId == window.id }
+        }
+        val own = roots.filter { it.packageName?.toString() == packageName && it.isVisibleToUser }
+        val focused = windows.firstOrNull { it.isFocused }
+        val interactive = host.getSystemService(PowerManager::class.java).isInteractive
+        val locked = host.getSystemService(KeyguardManager::class.java).isKeyguardLocked
+        val registered = automation.serviceInfo.flags and windowFlags == windowFlags
+        windowSummary = "屏幕=$displayId，亮屏=$interactive，锁屏=$locked，窗口标志=$registered，" +
+            "应用窗=${apps.size}，可读根=${roots.size}，本包=${own.size}，聚焦窗=${focused?.id}/${focused?.type}，" +
+            "活动窗=${active?.windowId}/${active?.window?.type}，助理事件窗=$assistantWindowId"
         return own
     }
 
@@ -127,7 +151,8 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
         do {
             for (root in applicationRoots()) {
                 // 用同一窗口完成手柄与圈选核验、真实点击和提示复查，不能跨窗口拼接证据。
-                if (sampledWindowId != null && sampledWindowId != root.windowId) continue
+                val expected = sampledWindowId ?: assistantWindowId
+                if (expected != null && expected != root.windowId) continue
                 if (ready(root)) {
                     sampledWindowId = root.windowId
                     return root

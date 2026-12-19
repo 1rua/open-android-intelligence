@@ -410,6 +410,8 @@ jobs:
           python3 -m pip install --quiet 'pytest>=8.3,<9' Pillow
           npm ci --prefix tools/remote-server --prefer-offline --no-audit --fund=false
           npm ci --prefix tools/remote-interop --prefer-offline --no-audit --fund=false
+      - name: 在启动模拟器前构建应用与设备测试包
+        run: ./apps/android/gradlew -p apps/android :app:assembleFullDebug :app:assembleFullDebugAndroidTest
       - name: 为当前运行用户启用模拟器硬件加速
         run: sudo setfacl -m "u:$(id -un):rw" /dev/kvm
       - name: 在独立模拟器上验证页面可访问性
@@ -421,6 +423,8 @@ jobs:
           target: google_apis
           disable-animations: true
           script: |
+            adb shell svc power stayon true
+            adb shell input keyevent KEYCODE_WAKEUP
             ./apps/android/gradlew -p apps/android :app:connectedFullDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.openandroidintelligence.mobile.AccessibilityGateInstrumentedTest
             adb install -r apps/android/app/build/outputs/apk/full/debug/app-full-debug.apk
             OAI_E2E_LIVE=1 python3 -m pytest -q tools/e2e/scenarios
