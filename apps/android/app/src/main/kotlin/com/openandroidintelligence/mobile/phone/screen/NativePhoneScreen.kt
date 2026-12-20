@@ -1,6 +1,5 @@
 package com.openandroidintelligence.screen
 
-import android.app.KeyguardManager
 import android.content.Context
 import android.graphics.*
 import android.os.Build
@@ -40,7 +39,7 @@ class NativePhoneScreen internal constructor(
 
     fun availability(): String? = when {
         stopped -> "REMOTE_EMERGENCY_STOPPED"
-        context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false -> "SCREEN_DEVICE_LOCKED"
+        context.screenBlocked() -> "SCREEN_DEVICE_LOCKED"
         else -> backend.availability()
     }
     private fun guard(revalidate: () -> Unit) { availability()?.let { throw ControlRequestException(it) }; revalidate() }

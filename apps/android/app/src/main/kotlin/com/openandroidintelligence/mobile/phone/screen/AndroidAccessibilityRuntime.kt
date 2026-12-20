@@ -5,7 +5,6 @@ package com.openandroidintelligence.screen
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
-import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Path
@@ -47,7 +46,7 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
 
     override fun availability(): String? = when {
         ScreenAccessibilityConnection.service == null -> "ACCESSIBILITY_SERVICE_UNAVAILABLE"
-        context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true -> "SCREEN_DEVICE_LOCKED"
+        context.screenBlocked() -> "SCREEN_DEVICE_LOCKED"
         else -> null
     }
 

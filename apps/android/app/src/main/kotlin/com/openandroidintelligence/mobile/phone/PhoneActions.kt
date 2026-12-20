@@ -18,6 +18,7 @@ import com.openandroidintelligence.mobile.diagnostics.AuditOutcome
 import com.openandroidintelligence.mobile.screen.accessibilityServiceReady
 import com.openandroidintelligence.screen.NativePhoneScreenRegistry
 import com.openandroidintelligence.screen.ScreenRequest
+import com.openandroidintelligence.screen.screenBlocked
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -53,12 +54,15 @@ class PhoneActions(context: Context) {
         beforeEffect: () -> Unit, awaitingConfirmation: (Boolean) -> Unit, controllerId: String? = null,
         standbyAuthorized: () -> Boolean = { false },
     ): PhoneResult {
-        val screenAccess = PhoneLocalControlUiRegistry.screenAccess
+        val registry = PhoneLocalControlUiRegistry
+        val before = registry.screenAccess
+        val blockedAtEntry = if (operation.startsWith("ui.")) app.screenBlocked() else null
         return withContext(Dispatchers.IO) {
             val arguments = PhoneArguments(args)
             requireCurrent()
             if (owner.isBlank() || !BuildConfig.ALLOW_PHONE_CONTROL) denied("PHONE_CONTROL_DISABLED")
             if (operation == "phone.status") return@withContext status(arguments)
+            val screenAccess = blockedAtEntry?.let { registry.accessForNewRequest(before, it) } ?: before
             val access = Access(operation, owner, requireCurrent, beforeEffect, awaitingConfirmation,
                 controllerId, screenAccess, standbyAuthorized)
             dispatch(access, arguments)
@@ -184,7 +188,7 @@ class PhoneActions(context: Context) {
 
         /** 锁屏只允许已授权的后台数据读取。即使后来解锁，旧正文仍受原待命授权约束。 */
         private fun checkDeviceLock() {
-            val locked = locked()
+            val locked = if (group == BuiltInDeviceCapability.SCREEN) app.screenBlocked() else locked()
             if (locked) {
                 if (writing || group == BuiltInDeviceCapability.SCREEN) denied("SCREEN_DEVICE_LOCKED")
                 usedStandby = true
@@ -294,7 +298,7 @@ class PhoneActions(context: Context) {
                     synchronized(settings) { validate(); effect() }
                 }
                 val response = screen.execute(request, command, ::validate, authority) {
-                    screenAccess.failure() == null && settings.state.value === initial && !settings.emergencyStopped.value && !locked()
+                    screenAccess.failure() == null && settings.state.value === initial && !settings.emergencyStopped.value && !app.screenBlocked()
                 }
                 val result = response.result + response.ui.orEmpty()
                 PhoneResult(Json.of(result) as JsonValue.JObject, response.image, requireContentAccess = ::check)

@@ -1,10 +1,18 @@
 package com.openandroidintelligence.screen
 
+import android.app.KeyguardManager
+import android.content.Context
+import android.os.PowerManager
 import com.openandroidintelligence.control.ScreenEffectNotStartedException
 import com.openandroidintelligence.control.ScreenOperationException
 import java.io.IOException
 import java.util.logging.Logger
 import kotlinx.coroutines.CancellationException
+
+/** 亮屏和解锁是两个条件。广播迟到时，派发和交付前仍须核实系统即时状态。 */
+internal fun Context.screenBlocked(): Boolean =
+    getSystemService(PowerManager::class.java)?.isInteractive != true ||
+        getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false
 
 /** 仅处理授权、窗口、节点、编码和系统服务的已知失败。取消始终由调用方处理。 */
 internal inline fun <T> screenCall(onFailure: (Exception) -> T, operation: () -> T): T = try {

@@ -1,24 +1,96 @@
 package com.openandroidintelligence.screen
 
 import android.accessibilityservice.AccessibilityService
+import android.app.KeyguardManager
+import android.content.ComponentName
+import android.content.Intent
 import android.graphics.Rect
+import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
 import com.openandroidintelligence.control.*
 import com.openandroidintelligence.control.remote.*
+import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonFields
+import com.openandroidintelligence.gateway.schema.JsonValue
+import com.openandroidintelligence.mobile.BuildConfig
+import com.openandroidintelligence.mobile.phone.BuiltInDeviceCapability
+import com.openandroidintelligence.mobile.phone.CapabilityAuthorizationMode
+import com.openandroidintelligence.mobile.phone.CapabilityPolicy
+import com.openandroidintelligence.mobile.phone.PhoneActions
+import com.openandroidintelligence.mobile.phone.PhoneFailure
+import com.openandroidintelligence.mobile.phone.PhoneResult
+import com.openandroidintelligence.mobile.phone.PhoneSettings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(application = android.app.Application::class, sdk = [34], shadows = [SnapshotWindowServiceShadow::class])
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 internal class ScreenOverlayInvalidationTest : ScreenSnapshotFixture() {
+    @Test fun 已解锁但缺少用户到场广播时新请求仍能读取当前窗口() = withScreenPhone { read ->
+        val keyguard = shadowOf(service.getSystemService(KeyguardManager::class.java))
+        val old = read("ui.dump_tree")
+        keyguard.setKeyguardLocked(true)
+        service.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+        service.sendBroadcast(Intent(Intent.ACTION_SCREEN_ON))
+        shadowOf(Looper.getMainLooper()).idle()
+        keyguard.setKeyguardLocked(false)
+        assertTrue(service.getSystemService(PowerManager::class.java).isInteractive)
+        assertEquals(false, JsonFields.bool(read("phone.status").data, "locked"))
+        val current = read("ui.dump_tree")
+        assertEquals(TARGET_PACKAGE, JsonFields.string(current.data, "foregroundPackage"))
+        assertEquals("LOCAL_AUTHORIZATION_CHANGED", (runCatching { old.requireContentAccess() }.exceptionOrNull() as? PhoneFailure)?.code)
+    }
+
+    @Test fun 熄屏广播到达前即使尚未显示锁屏也禁止读取和交付旧界面() = withScreenPhone { read ->
+        val old = read("ui.dump_tree")
+        val power = service.getSystemService(PowerManager::class.java)
+        shadowOf(power).turnScreenOn(false)
+        assertEquals(false, power.isInteractive)
+        assertEquals(false, service.getSystemService(KeyguardManager::class.java).isKeyguardLocked)
+        val next = runCatching { read("ui.dump_tree") }
+        assertEquals("SCREEN_DEVICE_LOCKED", (next.exceptionOrNull() as? PhoneFailure)?.code)
+        assertEquals("SCREEN_DEVICE_LOCKED", (runCatching { old.requireContentAccess() }.exceptionOrNull() as? PhoneFailure)?.code)
+    }
+
+    private fun withScreenPhone(test: suspend (suspend (String) -> PhoneResult) -> Unit) = runTest {
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) return@runTest
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val settings = PhoneSettings(service)
+        val group = BuiltInDeviceCapability.SCREEN
+        settings.setDeviceCapabilityPolicy(group, CapabilityPolicy(true, CapabilityAuthorizationMode.READ_ONLY), settings.policy(group))
+        val component = ComponentName(service, ScreenAccessibilityService::class.java)
+        Settings.Secure.putString(service.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, component.flattenToString())
+        val phone = PhoneActions(service)
+        suspend fun read(op: String) = phone.execute(op, Json.parse("{}") as JsonValue.JObject, "desktop",
+            {}, { error("读屏不应派发动作") }, { error("读屏无需写操作确认") })
+        val manager = RecordingWindow(service.getSystemService(WindowManager::class.java))
+        PhoneControlOverlay(service, manager).use { ui ->
+            PhoneLocalControlUiRegistry.current = ui
+            NativePhoneScreenRegistry.current = realScreenPort(gestureContext())
+            try {
+                installTargetWindow()
+                test(::read)
+            } finally {
+                NativePhoneScreenRegistry.current = null
+            }
+        }
+    }
+
     @Test fun 本机浮层的延迟事件不影响同一前台的导航() = runTest {
         val port = realScreenPort()
         installTargetWindow()

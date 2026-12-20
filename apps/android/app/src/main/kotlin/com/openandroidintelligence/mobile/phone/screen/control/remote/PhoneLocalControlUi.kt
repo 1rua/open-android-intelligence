@@ -5,8 +5,10 @@ import com.openandroidintelligence.control.ScreenDisplay
 import com.openandroidintelligence.screen.screenOr
 import java.util.UUID
 import java.util.logging.Logger
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 
 class ControlRequestException(val code: String) : IllegalArgumentException(code)
 
@@ -76,6 +78,26 @@ object PhoneLocalControlUiRegistry {
 
     @Volatile internal var screenAccess = ScreenAccess(null)
         private set
+
+    /** 亮屏广播可能早于实际解锁。只在新请求入队时复核，既有请求和回执继续持有原凭据。 */
+    internal suspend fun accessForNewRequest(before: ScreenAccess, blockedAtEntry: Boolean): ScreenAccess {
+        val ui = synchronized(lock) {
+            if (screenAccess !== before || stopped || locked == blockedAtEntry) return before
+            current as? PhoneControlSurface ?: return before
+        }
+        return withContext(Dispatchers.Main.immediate) {
+            // 入队时已锁定的请求不能在等待主线程期间随设备解锁而获得新权限。
+            val deny = blockedAtEntry || ui.screenLocked
+            val (access, notify) = synchronized(lock) {
+                if (current !== ui || screenAccess !== before || locked == deny) return@withContext before
+                locked = deny
+                val callback = updateAccess()
+                screenAccess to callback
+            }
+            notify?.invoke()
+            access
+        }
+    }
 
     @Volatile var current: PhoneLocalControlUi? = null
         set(value) {

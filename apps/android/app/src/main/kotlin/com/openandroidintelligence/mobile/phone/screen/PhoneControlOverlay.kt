@@ -1,6 +1,5 @@
 package com.openandroidintelligence.screen
 
-import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -72,7 +71,7 @@ class PhoneControlOverlay(
     }
 
     override val screenLocked: Boolean
-        get() = service.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false
+        get() = service.screenBlocked()
 
     init {
         val events = IntentFilter().apply {
