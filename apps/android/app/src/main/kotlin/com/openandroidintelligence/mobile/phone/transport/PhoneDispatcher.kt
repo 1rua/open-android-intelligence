@@ -18,6 +18,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal fun interface PhoneExecutor {
+    /** 手动确认需要排队或已结束等待时报告 false，确认窗口挂载后报告 true。 */
     suspend fun run(request: PhoneRequest, owner: String, requireCurrent: () -> Unit,
         beforeEffect: () -> Unit, awaiting: (Boolean) -> Unit): PhoneResult
 }
@@ -87,7 +88,7 @@ internal class PhoneDispatcher(
                 item.deliver(PhoneReply(state))
                 item.task.cancel()
             }
-            receipt(key, state)
+            receipt(key, state, checkingStatus = !cancel)
         }
         return authorized(reply).forTarget(target)
     }
@@ -104,16 +105,22 @@ internal class PhoneDispatcher(
         return authorized
     }
 
-    private fun receipt(key: String, state: String?): PhoneReply {
+    private fun receipt(key: String, state: String?, checkingStatus: Boolean = false): PhoneReply {
         val item = pending[key]
         if (state == "cancelled") return PhoneReply(state)
         item?.takeIf { clock() < it.expires }?.answer?.let { return it.forDelivery() }
         return when (state) {
             null -> PhoneReply("failed", error = "REQUEST_NOT_FOUND")
             "pending" -> item?.status() ?: PhoneReply("cancelled")
-            "outcome_unknown" -> PhoneReply(state, error = "ALREADY_DISPATCHED")
+            "outcome_unknown" -> dispatchedReceipt(item, checkingStatus)
             else -> PhoneReply(state)
         }
+    }
+
+    // 防重标记先于系统调用写入。仅原连接的状态查询能确认任务仍在等系统回执。
+    private fun dispatchedReceipt(item: Pending?, checkingStatus: Boolean): PhoneReply {
+        if (checkingStatus && item != null && item.task.isActive && clock() < item.expires) return PhoneReply("running")
+        return PhoneReply("outcome_unknown", error = "ALREADY_DISPATCHED")
     }
 
     private suspend fun execute(key: String, request: PhoneRequest, item: Pending) {
@@ -149,7 +156,7 @@ internal class PhoneDispatcher(
         } else if (item.deliver(response)) {
             pending.remove(key, item)
         } else {
-            // 已先应答等待确认的任务保留结果供查询，到期或断线立即释放，不延长后台连接。
+            // 已返回运行状态的任务保留结果供查询，到期或断线立即释放，不延长后台连接。
             item.answer = response
             releaseOnExpiry(key, item)
         }
@@ -173,7 +180,7 @@ internal class PhoneDispatcher(
         checkAccess()
         val result = executor.run(request, owner, checkAccess, beforeEffect) { waiting ->
             item.awaitingConfirmation = waiting
-            if (waiting) item.deliver(PhoneReply("awaiting_confirmation"))
+            item.deliver(item.status())
         }
         when {
             result.outcomeUnknown -> PhoneReply("outcome_unknown", result)

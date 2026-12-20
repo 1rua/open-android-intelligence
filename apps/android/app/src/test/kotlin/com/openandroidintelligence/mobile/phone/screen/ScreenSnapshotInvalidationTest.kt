@@ -128,6 +128,24 @@ internal class ScreenSnapshotInvalidationTest : ScreenSnapshotFixture() {
     }
 
     @Test @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 已有的系统面板跨过屏幕中线时不能当成侧栏放行按钮() = runTest {
+        val port = realScreenPort(gestureContext())
+        var clicks = 0
+        showRow("甲") { clicks++ }
+        // 按钮中心位于横坐标 70。面板已覆盖屏幕中心及按钮左侧，但没有盖住按钮中心。
+        val panel = window(58, AccessibilityWindowInfo.TYPE_SYSTEM, false, false, AUXILIARY_PACKAGE, Rect(0, 20, 65, 160))
+        Shadow.extract<ShadowAccessibilityWindowInfo>(panel).setLayer(2)
+        shadowService.setWindows(service.windows + panel)
+        val saved = port.execute(request("before"), ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
+        val click = ScreenAction.Click("w$TARGET_WINDOW_ID:0.0.1")
+        val result = runCatching {
+            port.execute(request("panel"), ScreenCommand.Screen(snapshotId(saved), click), {}, { false })
+        }
+        assertEquals("SNAPSHOT_STALE", (result.exceptionOrNull() as? ControlRequestException)?.code)
+        assertEquals(0, clicks)
+    }
+
+    @Test @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
     fun 坐标长按不足五百毫秒在派发前拒绝而合法时长原样提交() = runTest {
         val port = realScreenPort(gestureContext())
         shadowService.setCanDispatchGestures(true)

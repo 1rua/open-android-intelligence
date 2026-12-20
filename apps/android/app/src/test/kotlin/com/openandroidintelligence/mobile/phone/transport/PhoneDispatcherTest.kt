@@ -184,6 +184,30 @@ class PhoneDispatcherTest {
         assertEquals(1, actions)
     }
 
+    @Test fun 已提交后同连接查询仍在执行且取消不撤回系统操作() = runTest {
+        PhoneRequestBook(app).use { book ->
+            val sent = CompletableDeferred<Unit>()
+            val finish = CompletableDeferred<Unit>()
+            val service = backgroundScope.dispatcher(book) { _, _, _, before, waiting ->
+                waiting(true)
+                waiting(false)
+                before()
+                sent.complete(Unit)
+                finish.await()
+                ok
+            }
+            assertEquals("awaiting_confirmation", service.handle(request("sms.send")).state)
+            sent.await()
+            val query = request("request.status", id)
+            assertEquals("running", service.handle(query).state)
+            assertEquals("outcome_unknown", service.handle(request("request.cancel", id)).state)
+            assertEquals("running", service.handle(query).state)
+            finish.complete(Unit)
+            yield()
+            assertEquals("completed", service.handle(query).state)
+        }
+    }
+
     @Test fun 已提交写入后断线只允许查询未知状态() = runBlocking {
         val sent = CompletableDeferred<Unit>()
         val service = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext.job))

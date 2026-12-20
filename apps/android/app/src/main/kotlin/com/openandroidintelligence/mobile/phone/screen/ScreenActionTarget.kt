@@ -152,8 +152,7 @@ internal class ScreenActionTarget(private val saved: ScreenControlSnapshot, priv
     private fun ScreenWindowState.stableSystemEdge(target: ScreenBounds): Boolean {
         if (type != AccessibilityWindowInfo.TYPE_SYSTEM || active || focused || bounds.coversCenter(target)) return false
         if (original.windows?.targets?.contains(this) != true) return false
-        val display = expected.display
-        return bounds.left == 0 || bounds.top == 0 || bounds.right == display.widthPixels || bounds.bottom == display.heightPixels
+        return bounds.isEdge(expected.display)
     }
 
     private fun ObservedWindows.covered(active: ScreenWindowState, area: ScreenBounds,

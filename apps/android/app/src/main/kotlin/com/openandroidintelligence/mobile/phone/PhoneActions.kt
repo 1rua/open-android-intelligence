@@ -188,7 +188,8 @@ class PhoneActions(context: Context) {
 
         /** 锁屏只允许已授权的后台数据读取。即使后来解锁，旧正文仍受原待命授权约束。 */
         private fun checkDeviceLock() {
-            val locked = if (group == BuiltInDeviceCapability.SCREEN) app.screenBlocked() else locked()
+            // 需要本机确认的写入与屏幕操作一样，挂载窗口和派发前都要求亮屏。
+            val locked = if (ask || group == BuiltInDeviceCapability.SCREEN) app.screenBlocked() else locked()
             if (locked) {
                 if (writing || group == BuiltInDeviceCapability.SCREEN) denied("SCREEN_DEVICE_LOCKED")
                 usedStandby = true
@@ -226,12 +227,7 @@ class PhoneActions(context: Context) {
             val ui = PhoneLocalControlUiRegistry.current ?: denied("LOCAL_CONFIRMATION_UI_UNAVAILABLE")
             try {
                 if (ask) {
-                    awaiting(true)
-                    val approved = try {
-                        ui.confirm(requestId, operation, parameters, ::check)
-                    } finally {
-                        awaiting(false)
-                    }
+                    val approved = ui.confirm(requestId, operation, parameters, ::check, awaiting)
                     if (!approved) denied("LOCAL_USER_REJECTED")
                 } else {
                     ui.executing(requestId, ::check)

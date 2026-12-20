@@ -1,6 +1,8 @@
 <resources>
     <string name="phone_stop">Stop all device actions</string>
     <string name="phone_stop_confirm">Stop all device actions?</string>
+    <string name="phone_stop_action">Stop all actions</string>
+    <string name="phone_stop_section">Emergency stop</string>
     <string name="phone_stop_summary">Stop until the app restarts</string>
     <string name="phone_stopped">Stopped until the app restarts</string>
     <string name="phone_stop_detail">Device actions will stop immediately until the app restarts. Saved settings and system permissions will stay the same.</string>

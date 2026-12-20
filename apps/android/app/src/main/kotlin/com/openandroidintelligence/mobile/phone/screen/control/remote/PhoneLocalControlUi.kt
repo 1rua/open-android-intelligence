@@ -30,6 +30,10 @@ interface PhoneLocalControlUi {
         requirePresentationCurrent()
         return confirm(requestId, capability, localParameters)
     }
+    /** 排队和结束等待时回调 false，确认窗口挂载后回调 true。未提供展示回执的实现沿用原确认入口。 */
+    suspend fun confirm(requestId: String, capability: String, localParameters: String?,
+        requirePresentationCurrent: () -> Unit, awaitingConfirmation: (Boolean) -> Unit): Boolean =
+        confirm(requestId, capability, localParameters, requirePresentationCurrent)
     suspend fun executing(requestId: String)
     suspend fun executing(requestId: String, requirePresentationCurrent: () -> Unit) {
         requirePresentationCurrent()

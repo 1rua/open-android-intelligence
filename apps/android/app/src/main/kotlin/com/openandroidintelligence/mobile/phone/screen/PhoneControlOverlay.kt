@@ -109,11 +109,18 @@ class PhoneControlOverlay(
         confirm(requestId, capability, localParameters) {}
 
     override suspend fun confirm(requestId: String, capability: String, localParameters: String?,
-        requirePresentationCurrent: () -> Unit): Boolean {
+        requirePresentationCurrent: () -> Unit): Boolean =
+        confirm(requestId, capability, localParameters, requirePresentationCurrent) {}
+
+    override suspend fun confirm(requestId: String, capability: String, localParameters: String?,
+        requirePresentationCurrent: () -> Unit, awaitingConfirmation: (Boolean) -> Unit): Boolean {
         requirePresentationCurrent()
         val pending = CompletableDeferred<Boolean>()
         val request = Request(requestId, pending, capability.startsWith("ui."))
-        queue.lock(request)
+        if (!queue.tryLock(request)) {
+            awaitingConfirmation(false)
+            queue.lock(request)
+        }
         var retained = false
         try {
             retained = withContext(Dispatchers.Main.immediate) {
@@ -123,7 +130,12 @@ class PhoneControlOverlay(
                 requirePresentationCurrent()
                 takeOwnership(request)
                 mount(title, detail, requirePresentationCurrent) { pending.complete(it) }
-                val allowed = withTimeoutOrNull(5 * 60_000) { pending.await() }
+                val allowed = try {
+                    awaitingConfirmation(true)
+                    withTimeoutOrNull(5 * 60_000) { pending.await() }
+                } finally {
+                    awaitingConfirmation(false)
+                }
                 requireActive()
                 request.checkScreen()
                 requirePresentationCurrent()

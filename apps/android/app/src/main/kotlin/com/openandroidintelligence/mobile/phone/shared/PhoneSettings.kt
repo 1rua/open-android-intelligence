@@ -64,7 +64,7 @@ class PhoneSettings(context: Context) {
 
     fun stop() {
         revoke()
-        PhoneLocalControlUiRegistry.current?.emergencyStop()
+        PhoneLocalControlUiRegistry.current?.emergencyStop() ?: PhoneLocalControlUiRegistry.notifyEmergencyStop()
     }
 
     @Synchronized

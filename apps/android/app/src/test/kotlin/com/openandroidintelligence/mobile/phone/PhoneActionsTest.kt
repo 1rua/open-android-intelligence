@@ -10,8 +10,10 @@ import android.content.ContentProvider
 import android.content.ContentValues
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.PowerManager
 import android.provider.CallLog.Calls
 import android.provider.Telephony.Sms
+import android.telephony.SubscriptionManager
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.control.ScreenAction
 import com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
@@ -20,16 +22,30 @@ import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.BuildConfig
+import com.openandroidintelligence.mobile.phone.transport.PhoneDispatcher
+import com.openandroidintelligence.mobile.phone.transport.PhoneRequest
+import com.openandroidintelligence.mobile.phone.transport.PhoneRequestBook
+import com.openandroidintelligence.mobile.phone.transport.fields
 import com.openandroidintelligence.notifications.OpenAndroidIntelligenceNotificationListenerService
 import com.openandroidintelligence.screen.PhoneControlOverlay
 import com.openandroidintelligence.screen.RecordingWindow
 import com.openandroidintelligence.screen.ScreenAccessibilityService
 import com.openandroidintelligence.screen.ScreenCommand
-import kotlinx.coroutines.runBlocking
+import java.util.UUID
+import kotlin.coroutines.ContinuationInterceptor
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -38,6 +54,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowContentResolver
+import org.robolectric.shadows.ShadowSubscriptionManager
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
@@ -57,8 +74,13 @@ class PhoneActionsTest {
         return true
     }
 
-    private fun enable(group: BuiltInDeviceCapability) {
-        settings.setDeviceCapabilityPolicy(group, CapabilityPolicy(true, CapabilityAuthorizationMode.READ_ONLY), settings.policy(group))
+    private fun enable(group: BuiltInDeviceCapability, mode: CapabilityAuthorizationMode = CapabilityAuthorizationMode.READ_ONLY) {
+        settings.setDeviceCapabilityPolicy(group, CapabilityPolicy(true, mode), settings.policy(group))
+    }
+
+    private fun allowSms(mode: CapabilityAuthorizationMode) {
+        enable(BuiltInDeviceCapability.SMS, mode)
+        shadowOf(app as Application).grantPermissions(Manifest.permission.SEND_SMS, Manifest.permission.READ_PHONE_STATE)
     }
 
     @Test
@@ -140,6 +162,113 @@ class PhoneActionsTest {
             for (operation in listOf("ui.tap", "ui.dump_tree", "ui.capture_som", "sms.send")) {
                 assertEquals("SCREEN_DEVICE_LOCKED", failure { execute(operation) { true } })
             }
+        }
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun 熄屏未上锁时手动发送立即拒绝且不挂载确认窗() = runTest {
+        if (restricted("sms.send")) return@runTest
+        allowSms(CapabilityAuthorizationMode.MANUAL)
+        val service = Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
+        val window = RecordingWindow(service.getSystemService(android.view.WindowManager::class.java))
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            PhoneControlOverlay(service, window).use { overlay ->
+                PhoneLocalControlUiRegistry.current = overlay
+                val power = app.getSystemService(PowerManager::class.java)
+                // 模拟系统先熄屏、广播尚未到达且锁屏尚未生效。
+                shadowOf(power).turnScreenOn(false)
+                assertFalse(power.isInteractive)
+                assertFalse(app.getSystemService(KeyguardManager::class.java).isKeyguardLocked)
+                val args = Json.of(mapOf("recipient" to "5550100", "text" to "测试短信")) as JsonValue.JObject
+                val failure = runCatching {
+                    phone.execute("sms.send", args, "controller", {}, { error("不应派发短信") },
+                        { error("熄屏时不能进入确认流程") }, "desktop")
+                }.exceptionOrNull() as? PhoneFailure
+                assertEquals("SCREEN_DEVICE_LOCKED", failure?.code)
+                assertEquals(true, failure?.denied)
+                assertEquals(0, window.addCount)
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    @Config(sdk = [33], shadows = [PhoneSmsTest.SystemSms::class])
+    fun 熄屏未上锁时自动短信可进入系统派发且收件箱可读() = runBlocking {
+        if (restricted("sms.send")) return@runBlocking
+        allowSms(CapabilityAuthorizationMode.AUTOMATIC)
+        shadowOf(app as Application).grantPermissions(Manifest.permission.READ_SMS)
+        ShadowContentResolver.registerProviderInternal("sms", Rows(Sms.Inbox.CONTENT_URI, emptyList()))
+        shadowOf(app.getSystemService(SubscriptionManager::class.java)).setActiveSubscriptionInfoList(emptyList())
+        ShadowSubscriptionManager.setDefaultSmsSubscriptionId(SubscriptionManager.INVALID_SUBSCRIPTION_ID)
+        val power = app.getSystemService(PowerManager::class.java)
+        shadowOf(power).turnScreenOn(false)
+        assertFalse(power.isInteractive)
+        assertFalse(app.getSystemService(KeyguardManager::class.java).isKeyguardLocked)
+        val args = Json.of(mapOf("recipient" to "5550100", "text" to "测试短信")) as JsonValue.JObject
+        val beforeSend = PhoneFailure("TEST_SMS_DISPATCH")
+        val failure = runCatching {
+            phone.execute("sms.send", args, "controller", {}, { throw beforeSend }, { error("自动短信无需确认") })
+        }.exceptionOrNull()
+        // 确认进入系统派发前的关口，在测试中阻止实际提交。
+        assertSame(beforeSend, failure)
+        assertTrue(JsonFields.objects(execute("sms.query").data, "records").isEmpty())
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun 排队的短信先返回执行中且可查询取消和读取() = runBlocking {
+        if (restricted("sms.send")) return@runBlocking
+        allowSms(CapabilityAuthorizationMode.MANUAL)
+        shadowOf(app as Application).grantPermissions(Manifest.permission.READ_SMS)
+        ShadowContentResolver.registerProviderInternal("sms", Rows(Sms.Inbox.CONTENT_URI, emptyList()))
+        val service = Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
+        val window = RecordingWindow(service.getSystemService(android.view.WindowManager::class.java))
+        // 请求会切换到真实的 IO 线程。主线程保留真实时钟，使虚拟超时不会抢先到期。
+        Dispatchers.setMain(coroutineContext[ContinuationInterceptor] as CoroutineDispatcher)
+        try {
+            PhoneRequestBook(app).use { book ->
+                PhoneControlOverlay(service, window).use { overlay ->
+                    PhoneLocalControlUiRegistry.current = overlay
+                    checkQueuedSms(book, window)
+                    assertEquals(1, window.addCount)
+                    assertTrue(window.registered.isEmpty())
+                }
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    private suspend fun checkQueuedSms(book: PhoneRequestBook, window: RecordingWindow) = coroutineScope {
+        fun request(op: String, args: JsonValue.JObject) = PhoneRequest(UUID.randomUUID().toString(), op, args, System.currentTimeMillis() + 90_000)
+        val first = request("sms.send", fields("recipient" to "5550100", "text" to "第一条"))
+        val queued = request("sms.send", fields("recipient" to "5550100", "text" to "第二条"))
+        val work = Job(coroutineContext[Job])
+        val scope = CoroutineScope(coroutineContext + work)
+        val dispatcher = PhoneDispatcher(scope, "controller", book, System::currentTimeMillis, {}) { call, owner, check, _, waiting ->
+            phone.execute(call.operation, call.args, owner, check, { error("不应派发短信") }, waiting, "desktop")
+        }
+        suspend fun target(op: String, id: String) = dispatcher.handle(request(op, fields("targetRequestId" to id)))
+        try {
+            withTimeout(5_000) {
+                val shown = dispatcher.handle(first)
+                assertEquals(shown.error, "awaiting_confirmation", shown.state)
+                assertEquals(1, window.registered.size)
+                val waiting = dispatcher.handle(queued)
+                assertEquals(waiting.error, "running", waiting.state)
+                assertEquals("running", target("request.status", queued.id).state)
+                assertEquals("awaiting_confirmation", target("request.status", first.id).state)
+                assertEquals("completed", dispatcher.handle(request("sms.query", fields())).state)
+                assertEquals("cancelled", target("request.cancel", queued.id).state)
+                assertEquals("cancelled", target("request.status", queued.id).state)
+                assertEquals("cancelled", target("request.cancel", first.id).state)
+            }
+        } finally {
+            work.cancelAndJoin()
         }
     }
 

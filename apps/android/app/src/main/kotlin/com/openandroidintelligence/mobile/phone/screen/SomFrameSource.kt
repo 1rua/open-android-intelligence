@@ -82,19 +82,19 @@ internal class SomObservation(val source: ScreenTreeReader.Observation, private 
     private fun ScreenWindow.isSystemEdge() = type != AccessibilityWindowInfo.TYPE_APPLICATION &&
         type != AccessibilityWindowInfo.TYPE_INPUT_METHOD && type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
         bounds.isEdge(snapshot.display)
-
-    private fun ScreenBounds.contains(inner: ScreenBounds): Boolean =
-        inner.left < inner.right && inner.top < inner.bottom &&
-            inner.left >= left && inner.right <= right && inner.top >= top && inner.bottom <= bottom
-
-    private fun ScreenBounds.isEdge(display: ScreenDisplay): Boolean {
-        val w = display.widthPixels
-        val h = display.heightPixels
-        if (!ScreenBounds(0, 0, w, h).contains(this)) return false
-        return left == 0 && right <= w / 2 || right == w && left > w / 2 ||
-            top == 0 && bottom <= h / 2 || bottom == h && top > h / 2
-    }
 }
+
+/** 读屏遮蔽和节点动作共用边缘范围，贴边但跨过屏幕中线的面板不能当作侧栏。 */
+internal fun ScreenBounds.isEdge(display: ScreenDisplay): Boolean {
+    val w = display.widthPixels
+    val h = display.heightPixels
+    if (!insideDisplay(w, h)) return false
+    return left == 0 && right <= w / 2 || right == w && left > w / 2 ||
+        top == 0 && bottom <= h / 2 || bottom == h && top > h / 2
+}
+
+private fun ScreenBounds.insideDisplay(width: Int, height: Int): Boolean =
+    left in 0 until right && top in 0 until bottom && right <= width && bottom <= height
 
 /** 原生帧的像素坐标、取帧时刻与所有权，不能从远端参数伪造。 */
 internal class SomFrame(

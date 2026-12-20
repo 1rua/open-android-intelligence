@@ -12,6 +12,7 @@ import android.widget.Button
 import com.openandroidintelligence.control.remote.ControlRequestException
 import com.openandroidintelligence.control.remote.PhoneControlActivity
 import com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
+import com.openandroidintelligence.mobile.phone.PhoneSettings
 import com.openandroidintelligence.ui.resources.R
 import java.time.Duration
 import kotlinx.coroutines.Dispatchers
@@ -129,6 +130,24 @@ class PhoneControlOverlaySessionTest {
         assertEquals(PhoneControlActivity.IDLE, registry.activity.value.status)
         main.idle()
         assertTrue(manager.registered.isEmpty())
+    }
+
+    @Test fun 无障碍解绑期间从设置急停后重连不恢复暂停浮窗() = runTest {
+        overlay.executing("read")
+        overlay.finish("read")
+        registry.setPaused(true)
+        assertEquals(PhoneControlActivity.PAUSED, registry.activity.value.status)
+        overlay.close()
+        assertNull(registry.current)
+        val previousMounts = manager.addCount
+
+        val settings = PhoneSettings(service)
+        settings.stop()
+        assertTrue(settings.emergencyStopped.value)
+        overlay = PhoneControlOverlay(service, manager)
+        registry.current = overlay
+        assertEquals(PhoneControlActivity.IDLE, registry.activity.value.status)
+        assertEquals(previousMounts, manager.addCount)
     }
 
     @Test fun 遮挡的按下移动或抬起都不能确认暂停或急停() = runTest {
