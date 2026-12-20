@@ -100,6 +100,18 @@ def test_model_edits_include_model_regressions():
     assert any(":core-model:testDebugUnitTest" in command for command in commands)
 
 
+@pytest.mark.parametrize("name", ["measure-installed-apk.mjs", "distribution_apk.py", "build_distribution_apk.sh"])
+def test_distribution_tool_edits_run_fast_budget_checks(name):
+    runner = load_runner()
+    commands = []
+    runner.run_command = lambda command, **kwargs: commands.append(command) or 0
+    impact = runner.analyze_impact(["apps/android/tools/" + name])
+    assert runner.execute_strategy("fast", impact) == 0
+    assert ["npm", "test"] in commands
+    signing = any("test_distribution_apk.py" in command for command in commands)
+    assert signing == ("distribution" in name)
+
+
 @pytest.mark.parametrize("level", ["fast", "pr", "full"])
 def test_skill_edits_run_real_node_tests_after_the_root_lock_gate(level):
     runner = load_runner()

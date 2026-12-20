@@ -43,7 +43,8 @@ internal class PhoneLoopback(
         try {
             val status = JsonFields.int(head, "status")
             check(status == 200 || status == 204) { "PHONE_ENDPOINT_REJECTED" }
-            val bytes = readResponse(id)
+            val bytes = withTimeoutOrNull(CALL_TIMEOUT_MS) { readResponse(id) }
+                ?: error("PHONE_CONTROL_TIMEOUT")
             finished = true
             if (status == 204) return null
             return requireNotNull(JsonFields.obj(RemoteWireJson.decode(bytes)))
@@ -56,14 +57,20 @@ internal class PhoneLoopback(
     private suspend fun readResponse(id: String): ByteArray {
         val bytes = ByteArrayOutputStream()
         val params = fields("op" to "http.read", "id" to id)
-        do {
+        repeat(MAX_RESPONSE_READS) {
             val response = call(params, requireCurrent)
-            val data = Base64.getDecoder().decode(response.text("data"))
-            check(bytes.size() + data.size <= 1024 * 1024) { "PHONE_CONTROL_TOO_LARGE" }
-            bytes.write(data)
             val done = requireNotNull(JsonFields.bool(response, "done"))
-        } while (!done)
-        return bytes.toByteArray()
+            val remaining = MAX_RESPONSE_BYTES - bytes.size()
+            val encoded = response.text("data")
+            check(encoded.length <= (remaining + 2) / 3 * 4) { "PHONE_CONTROL_TOO_LARGE" }
+            val data = Base64.getDecoder().decode(encoded)
+            check(data.size <= remaining) { "PHONE_CONTROL_TOO_LARGE" }
+            // 原版 Host 可以用空尾片标记完成，非尾片必须推进读取位置。
+            check(done || data.isNotEmpty()) { "PHONE_CONTROL_NO_PROGRESS" }
+            bytes.write(data)
+            if (done) return bytes.toByteArray()
+        }
+        error("PHONE_CONTROL_TOO_MANY_CHUNKS")
     }
 
     private suspend fun call(params: JsonValue.JObject, authorize: () -> Unit): JsonValue.JObject {
@@ -75,7 +82,7 @@ internal class PhoneLoopback(
         }
         validate()
         val result = withContext(RemoteRpcSendGuard(this) { validate(); true }) {
-            channel.invoke("loopback.call", params, timeoutMs = 25_000)
+            channel.invoke("loopback.call", params, timeoutMs = CALL_TIMEOUT_MS)
         }
         requireCurrent()
         return requireNotNull(JsonFields.obj(result))
@@ -87,5 +94,11 @@ internal class PhoneLoopback(
         } catch (failure: RemoteRpcException) {
             Log.d(PHONE_LOG, "LOOPBACK_HANDLE_CLOSED " + failure.javaClass.simpleName)
         }
+    }
+
+    private companion object {
+        const val CALL_TIMEOUT_MS = 25_000L
+        const val MAX_RESPONSE_BYTES = 1024 * 1024
+        const val MAX_RESPONSE_READS = 1024
     }
 }

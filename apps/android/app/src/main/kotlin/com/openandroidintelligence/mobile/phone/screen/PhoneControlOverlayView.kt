@@ -12,6 +12,7 @@ import android.view.ContextThemeWrapper
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
@@ -86,6 +87,7 @@ internal class PhoneControlOverlayView(
     private var relayout: (() -> Unit)? = null
     val moving get() = controls?.moving == true || drag?.dragging == true
     val screenControls get() = controls != null
+    val confirming get() = allowButton != null || detailView != null
 
     init {
         orientation = VERTICAL
@@ -231,7 +233,7 @@ internal class PhoneControlOverlayView(
         button(label, container, content, physicalOnly = true) { action() }
 
     private fun button(label: Int?, container: Int, content: Int, physicalOnly: Boolean,
-        action: () -> Unit) = MaterialButton(material).apply {
+        action: () -> Unit) = ControlButton(material, physicalOnly).apply {
         withoutShadow()
         backgroundTintList = ColorStateList.valueOf(container)
         rippleColor = requireNotNull(rippleColor).forContent(content)
@@ -251,23 +253,17 @@ internal class PhoneControlOverlayView(
         bindPress(physicalOnly, ::refreshMotion, action)
     }
 
-    private fun MaterialButton.bindPress(physicalOnly: Boolean, refreshMotion: () -> Unit, action: () -> Unit) {
-        var physicalDown = false
+    private fun ControlButton.bindPress(physicalOnly: Boolean, refreshMotion: () -> Unit, action: () -> Unit) {
         var pausedAtPress = false
         setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    refreshMotion()
-                    pausedAtPress = screenPaused
-                    physicalDown = event.deviceId != 0 && event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
-                }
-                MotionEvent.ACTION_CANCEL -> physicalDown = false
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                refreshMotion()
+                pausedAtPress = screenPaused
             }
             false
         }
         setOnClickListener {
-            val allowed = physicalDown
-            physicalDown = false
+            val allowed = consumePhysicalPress()
             if (this === pauseButton && screenPaused != pausedAtPress) return@setOnClickListener
             if (allowed || !physicalOnly) action()
         }
@@ -304,4 +300,42 @@ internal class PhoneControlOverlayView(
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
+}
+
+/** 系统会在触摸监听前过滤被遮住的事件。在同一处清掉整次按压，防止迟到的点击复用授权。 */
+private class ControlButton(context: Context, physicalOnly: Boolean) : MaterialButton(context) {
+    private var device: Int? = null
+    private var completed = false
+    private val slop = ViewConfiguration.get(context).scaledTouchSlop
+
+    init { filterTouchesWhenObscured = physicalOnly }
+
+    override fun onFilterTouchEventForSecurity(event: MotionEvent): Boolean {
+        val obscured = MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED
+        val filtered = filterTouchesWhenObscured && event.flags and obscured != 0
+        completed = false
+        if (!super.onFilterTouchEventForSecurity(event) || filtered) {
+            device = null
+            isPressed = false
+            cancelPendingInputEvents()
+            return false
+        }
+        val source = event.deviceId.takeIf { it != 0 && event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) && inside(event) }
+        if (source != device) device = null
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> device = source
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> device = null
+            MotionEvent.ACTION_UP -> {
+                completed = device != null
+                device = null
+            }
+        }
+        return true
+    }
+
+    // 滑出系统容差后，即使重新移回或收到迟到的无障碍点击也不能复用本次按压。
+    private fun inside(event: MotionEvent): Boolean =
+        event.x >= -slop && event.x < width + slop && event.y >= -slop && event.y < height + slop
+
+    fun consumePhysicalPress(): Boolean = completed.also { completed = false }
 }

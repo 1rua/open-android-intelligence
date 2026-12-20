@@ -6,11 +6,6 @@
     @org.jni_zero.CalledByNative <methods>;
 }
 
-# EdDSASecurityProvider 用字符串登记算法实现，插件验签时由系统反射调用无参构造。
--keep class net.i2p.crypto.eddsa.KeyFactory { public <init>(); }
--keep class net.i2p.crypto.eddsa.KeyPairGenerator { public <init>(); }
--keep class net.i2p.crypto.eddsa.EdDSAEngine { public <init>(); }
-
 # 持久化记录和跨进程消息按枚举常量名往返，保留这些字段的原名。
 -keepclassmembers enum com.openandroidintelligence.** {
     public static final ** *;

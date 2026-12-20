@@ -17,7 +17,7 @@ phone() {
 }
 ```
 
-已绑定的电脑直接执行所需指令。首次使用时由 Agent 按[本机端口配置](references/protocol-and-tools.md#本机端口配置)在用户授权范围内放行回环端口 `41783`，优先即时保存。无需用户手工编辑配置，禁止自动重启。
+已绑定的电脑直接执行所需指令。首次绑定和换绑只在可信的单用户电脑上进行，本机其他进程可能抢先领取绑定。首次使用时由 Agent 按[本机端口配置](references/protocol-and-tools.md#本机端口配置)在用户授权范围内放行回环端口 `41783`。优先使用即时生效的本机设置。若只能修改文件，提示用户手动重载 Host，禁止自动重启。Windows 仅使用本机设置。
 
 确认手机当前连接这台电脑，App 位于前台或已开启后台待命。执行一次 `phone phone.status --timeout 70` 完成绑定。多台手机可连接时先确定目标并加 `--device <目标ID>`。核对返回的 `deviceId` 和 `result`。更换设备或丢失绑定见[恢复绑定](references/protocol-and-tools.md#恢复绑定)。
 
@@ -29,8 +29,8 @@ phone() {
 - 操作界面时先用 `phone ui.dump_tree`，从最新结果取 `snapshotId` 和目标 `nodeId`。只有语义节点不足时再用 `phone ui.capture_som`，通过当前 Agent 的原生图像工具打开返回的 `imagePath`。用户要求不带编号的画面时传 `{"annotate":false}`。缺少图像能力就说明限制。不要把截图转为长文本。
 - 动作后再读界面，核对实际变化。快照失效先重新读树。界面尚未稳定时不要重复点击。
 - 遇到 `LOCAL_CONTROL_PAUSED` 时停止观察和操作，告诉用户可在手机浮窗或通知上点「继续」。恢复后重新观察，不重放暂停前的动作。`PHONE_BACKGROUND_DISABLED` 表示手机已关闭后台待命，停止发起新任务，请用户将 App 切回前台或自行开启后台待命。
-- 发送短信等会产生实际后果的操作应先核对用户的授权、目标和内容。遇到手机确认请让用户本人处理，任何 Agent 都不能代为批准。
-- 只有 `state: "completed"` 且业务结果符合预期时才报告成功。看到 `awaiting_confirmation`、`outcome_unknown` 或操作已派发后连接中断，保留原 `requestId`，用 `request.status` 查询，禁止重发。取消用 `request.cancel`，已经提交给系统的操作无法撤回。
+- 发送短信等会产生实际后果的操作应先核对用户的授权、目标和内容。遇到手机确认请让用户本人处理，任何 Agent 都不能代为批准。发送结果与送达情况分开报告。
+- 只有 `state: "completed"` 且业务结果符合预期时才报告成功。`awaiting_confirmation` 表示等待用户确认，`running` 表示正在执行。遇到这些状态、`outcome_unknown` 或操作已派发后连接中断，保留原 `requestId`，用 `request.status` 查询，禁止重发。取消用 `request.cancel`，已经提交给系统的操作无法撤回。
 
 ```sh
 phone notifications.query - <<'JSON'

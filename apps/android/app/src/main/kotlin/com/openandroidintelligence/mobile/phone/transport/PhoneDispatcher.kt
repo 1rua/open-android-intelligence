@@ -5,13 +5,13 @@ import android.util.Log
 import com.openandroidintelligence.mobile.phone.PhoneFailure
 import com.openandroidintelligence.mobile.phone.PhoneResult
 import com.openandroidintelligence.mobile.runWorkspaceOperation
-import java.util.concurrent.ConcurrentHashMap
-import kotlinx.coroutines.CancellationException
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
@@ -32,44 +32,67 @@ internal class PhoneDispatcher(
     private val activity: PhoneRequestActivity? = null,
     private val executor: PhoneExecutor,
 ) {
-    private class Pending(val expires: Long) {
-        val firstReply = CompletableDeferred<PhoneReply>()
-        @Volatile var answer: PhoneReply? = null
+    private class Pending(val expires: Long, firstReply: CompletableDeferred<PhoneReply>) {
+        private val first = AtomicReference<CompletableDeferred<PhoneReply>?>(firstReply)
+        var answer: PhoneReply? = null
+        @Volatile var awaitingConfirmation = false
         @Volatile var dispatched = false
         lateinit var task: Job
+
+        // 移交首次应答后，任务和权限检查闭包不再持有已完成的应答及正文。
+        fun deliver(reply: PhoneReply) = first.getAndSet(null)?.complete(reply) == true
+        fun fail(cause: Throwable) = first.getAndSet(null)?.completeExceptionally(cause)
+
+        fun status() = PhoneReply(if (awaitingConfirmation) "awaiting_confirmation" else "running")
     }
 
-    private val pending = ConcurrentHashMap<String, Pending>()
+    private val pending = mutableMapOf<String, Pending>()
 
-    fun isPendingQuery(request: PhoneRequest): Boolean {
+    fun canContinue(request: PhoneRequest): Boolean {
         val target = request.targetRequestId ?: return false
-        return pending[book.key(owner, target)]?.task?.isActive == true
+        val key = book.key(owner, target)
+        return if (request.operation == "request.status") book.status(key) != null
+        else synchronized(pending) { pending[key]?.task?.isActive == true }
     }
 
     suspend fun handle(request: PhoneRequest): PhoneReply {
         requireCurrent()
-        pending.entries.removeIf { it.value.expires <= clock() && it.value.task.isCompleted }
         request.targetRequestId?.let { return query(it, cancel = request.operation == "request.cancel") }
         val key = book.key(owner, request.id)
-        val previous = book.start(key)
-        if (previous != null) return receipt(key, previous)
-        val item = Pending(request.expires)
-        item.task = scope.launch(start = CoroutineStart.LAZY) { execute(key, request, item) }
+        val firstReply = CompletableDeferred<PhoneReply>()
+        val item = Pending(request.expires, firstReply)
+        // 同一连接上的查询和取消只能看到已登记且已发布的任务。
+        synchronized(pending) {
+            val previous = book.start(key)
+            if (previous != null) return authorized(receipt(key, previous))
+            item.task = scope.launch(start = CoroutineStart.LAZY) { execute(key, request, item) }
+            pending[key] = item
+        }
         activity?.track(item.task)
         item.task.invokeOnCompletion { cause ->
-            if (cause != null) item.firstReply.completeExceptionally(cause)
+            if (cause != null) {
+                synchronized(pending) { pending.remove(key, item) }
+                item.fail(cause)
+            }
         }
-        pending[key] = item
         item.task.start()
-        return item.firstReply.await()
+        return firstReply.await()
     }
 
     private fun query(target: String, cancel: Boolean): PhoneReply {
         val key = book.key(owner, target)
-        val state = if (cancel) {
-            book.cancel(key).also { if (it == "cancelled") pending.remove(key)?.task?.cancel() }
-        } else book.status(key)
-        val reply = receipt(key, state)
+        val reply = synchronized(pending) {
+            val state = if (cancel) book.cancel(key) else book.status(key)
+            if (state == "cancelled") pending.remove(key)?.let { item ->
+                item.deliver(PhoneReply(state))
+                item.task.cancel()
+            }
+            receipt(key, state)
+        }
+        return authorized(reply).forTarget(target)
+    }
+
+    private fun authorized(reply: PhoneReply): PhoneReply {
         val authorized = runWorkspaceOperation(onFailure = { failure ->
             Log.i(PHONE_LOG, "PHONE_CONTENT_WITHHELD " + failure.javaClass.simpleName)
             PhoneReply(reply.state, error = reply.error)
@@ -78,16 +101,16 @@ internal class PhoneDispatcher(
             reply
         }
         requireCurrent()
-        return authorized.forTarget(target)
+        return authorized
     }
 
     private fun receipt(key: String, state: String?): PhoneReply {
         val item = pending[key]
         if (state == "cancelled") return PhoneReply(state)
-        item?.answer?.let { return it }
+        item?.takeIf { clock() < it.expires }?.answer?.let { return it.forDelivery() }
         return when (state) {
             null -> PhoneReply("failed", error = "REQUEST_NOT_FOUND")
-            "pending" -> if (item != null) PhoneReply("awaiting_confirmation") else PhoneReply("cancelled")
+            "pending" -> item?.status() ?: PhoneReply("cancelled")
             "outcome_unknown" -> PhoneReply(state, error = "ALREADY_DISPATCHED")
             else -> PhoneReply(state)
         }
@@ -109,16 +132,38 @@ internal class PhoneDispatcher(
                     checkAccess()
                 }
             } ?: failed(item, "REQUEST_EXPIRED")
-            book.complete(key, response.state)
-            item.answer = response
-            if (item.firstReply.complete(response)) pending.remove(key, item)
-        } catch (cancelled: CancellationException) {
-            pending.remove(key, item)
-            throw cancelled
+            finish(key, item, response)
         } catch (failure: SQLiteException) {
             Log.w(PHONE_LOG, "PHONE_RECEIPT_UNAVAILABLE " + failure.javaClass.simpleName)
+            synchronized(pending) { pending.remove(key, item) }
+            item.deliver(failed(item, "RECEIPT_UNAVAILABLE"))
+        }
+    }
+
+    private fun finish(key: String, item: Pending, response: PhoneReply): Unit = synchronized(pending) {
+        val state = book.complete(key, response.state)
+        if (state == "cancelled") {
+            response.result?.image?.fill(0)
             pending.remove(key, item)
-            item.firstReply.complete(failed(item, "RECEIPT_UNAVAILABLE"))
+            item.deliver(PhoneReply(state))
+        } else if (item.deliver(response)) {
+            pending.remove(key, item)
+        } else {
+            // 已先应答等待确认的任务保留结果供查询，到期或断线立即释放，不延长后台连接。
+            item.answer = response
+            releaseOnExpiry(key, item)
+        }
+    }
+
+    private fun releaseOnExpiry(key: String, item: Pending) = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+        try {
+            delay(item.expires - clock())
+        } finally {
+            synchronized(pending) {
+                pending.remove(key, item)
+                item.answer?.result?.image?.fill(0)
+                item.answer = null
+            }
         }
     }
 
@@ -127,7 +172,8 @@ internal class PhoneDispatcher(
     ): PhoneReply = runWorkspaceOperation(onFailure = { failure -> classifyFailure(item, failure) }) {
         checkAccess()
         val result = executor.run(request, owner, checkAccess, beforeEffect) { waiting ->
-            if (waiting) item.firstReply.complete(PhoneReply("awaiting_confirmation"))
+            item.awaitingConfirmation = waiting
+            if (waiting) item.deliver(PhoneReply("awaiting_confirmation"))
         }
         when {
             result.outcomeUnknown -> PhoneReply("outcome_unknown", result)

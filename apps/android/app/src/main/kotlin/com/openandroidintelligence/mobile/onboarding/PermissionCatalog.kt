@@ -83,7 +83,7 @@ fun buildVisiblePermissions(
         "camera", UiR.string.onboarding_camera_title, UiR.string.onboarding_camera_purpose,
         PermissionGroup.OPTIONAL, false, PermissionAvailability.AVAILABLE, listOf(Manifest.permission.CAMERA),
     ))
-    add(PermissionEntry(
+    if (BuildConfig.ALLOW_PHONE_CONTROL) add(PermissionEntry(
         "screen_capture", UiR.string.onboarding_accessibility_title, UiR.string.onboarding_accessibility_guide,
         PermissionGroup.OPTIONAL, true, PermissionAvailability.AVAILABLE,
     ))
@@ -91,8 +91,10 @@ fun buildVisiblePermissions(
         "assistant_role", UiR.string.perm_catalog_assistant_role_title, UiR.string.perm_catalog_assistant_role_desc,
         PermissionGroup.OPTIONAL, true, PermissionAvailability.AVAILABLE, systemRole = SystemRole.ASSISTANT,
     ))
-    if (BuildConfig.ALLOW_PHONE_CONTROL) add(backgroundAccessEntry)
-    addAll(devicePermissionEntries(devicePermissions))
+    if (BuildConfig.ALLOW_PHONE_CONTROL) {
+        add(backgroundAccessEntry)
+        addAll(devicePermissionEntries(devicePermissions))
+    }
 }
 
 /** 保留三项既有内置入口，发送和 SIM 核验分别按设置页的真实权限清单申请。 */

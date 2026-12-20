@@ -77,6 +77,17 @@ class SmsPhoneControlOverlayTest {
         }
     }
 
+    @Test fun 仅坐标长按确认展示实际手势时长() {
+        val service = Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
+        fun confirm(action: com.openandroidintelligence.control.ScreenAction) =
+            com.openandroidintelligence.mobile.phone.screenConfirmation(service, "desktop-1", "org.example.app", action)
+        val node = confirm(com.openandroidintelligence.control.ScreenAction.LongPress("w8:0.2"))
+        assertTrue(node.contains("长按控件 w8:0.2"))
+        assertFalse(node.contains("毫秒"))
+        val point = confirm(com.openandroidintelligence.control.ScreenAction.LongPress(x = 32, y = 56, durationMs = 920))
+        assertTrue(point.contains("长按坐标 (32, 56)，持续 920 毫秒"))
+    }
+
     @Test fun smsConfirmationShowsBoundSubscriptionAndScrollableBodyInSecureNonFocusableWindow() = runTest {
         val service = Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
         val manager = RecordingWindow(service.getSystemService(WindowManager::class.java), attach = true)
@@ -93,16 +104,15 @@ class SmsPhoneControlOverlayTest {
             assertTrue(before.ready)
             assertScrollableSmsCopy(confirmation, body)
             assertNotNull(overlay.protectedBounds)
-            val params = confirmation.layoutParams as android.view.WindowManager.LayoutParams
-            assertTrue(params.flags and android.view.WindowManager.LayoutParams.FLAG_SECURE != 0)
-            assertTrue(params.flags and android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE != 0)
+            val params = secureParams(confirmation)
             val allow = confirmation.getChildAt(2) as Button
             val deny = confirmation.getChildAt(3) as Button
             val stop = confirmation.getChildAt(4) as Button
             allow.performClick(); runCurrent(); assertFalse(waiting.isCompleted)
             allow.layout(0, 0, 300, 100)
             dispatchTouch(allow, MotionEvent.ACTION_DOWN)
-            // 在这次模拟触摸与窗口下一次遍历之间核对保护范围。
+            allow.performClick(); runCurrent(); assertFalse(waiting.isCompleted)
+            dispatchTouch(allow, MotionEvent.ACTION_UP)
             allow.performClick()
             runCurrent()
             assertTrue(waiting.await())
@@ -127,6 +137,11 @@ class SmsPhoneControlOverlayTest {
             assertNull(overlay.protectedBounds)
             assertEquals(1, manager.removeCount)
         } finally { overlay.close() }
+    }
+
+    private fun secureParams(confirmation: LinearLayout) = (confirmation.layoutParams as WindowManager.LayoutParams).also {
+        assertTrue(it.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+        assertTrue(it.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE != 0)
     }
 
     private fun assertScrollableSmsCopy(confirmation: LinearLayout, body: String) {

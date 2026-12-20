@@ -8,6 +8,7 @@ import com.openandroidintelligence.conversation.components.SettingsSegmentedList
 import com.openandroidintelligence.conversation.components.SettingsTone
 import com.openandroidintelligence.mobile.diagnostics.AuditSummarySnapshot
 import com.openandroidintelligence.mobile.SettingsPresentation
+import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.mobile.SettingsUiState
 import com.openandroidintelligence.mobile.settings.SectionLabel
 import com.openandroidintelligence.mobile.settings.SettingsPageColumn
@@ -27,7 +28,7 @@ internal fun SecuritySettingsScreen(
 ) {
     SettingsPageScaffold(stringResource(UiR.string.settings_title_security), presentation, onBack) { padding ->
         SettingsPageColumn(padding) {
-            SectionLabel("使用记录")
+            SectionLabel(stringResource(UiR.string.settings_usage_records))
             SettingsSegmentedList(1) {
                 SettingsNavigationItem(
                     stringResource(UiR.string.settings_audit_title),
@@ -35,7 +36,8 @@ internal fun SecuritySettingsScreen(
                     onClick = onOpenAudit,
                 )
             }
-            SectionLabel("紧急停止")
+            if (!BuildConfig.ALLOW_PHONE_CONTROL) return@SettingsPageColumn
+            SectionLabel(stringResource(UiR.string.phone_stop_section))
             SettingsSegmentedList(1) {
                 SettingsListItem(
                     stringResource(UiR.string.phone_stop),

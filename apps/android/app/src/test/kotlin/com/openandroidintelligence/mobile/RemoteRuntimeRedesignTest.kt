@@ -38,10 +38,42 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class RemoteRuntimeRedesignTest : RemoteRuntimeRedesignTestSupport() {
+    @Test
+    fun 通知不得从其他端点借用同名会话标题() = runBlocking {
+        openPrimary()
+        val controller = requireNotNull(runtime.controller.value)
+        withTimeout(TEST_TIMEOUT) { controller.state.first { it.threads is Loadable.Ready } }
+        val scope = controller.localConversationScope
+        val original = ReplyNotificationTarget(scope.profileId, scope.accountId, local(MAIN_SESSION), scope.gatewayId)
+        assertEquals(MAIN_SESSION, runtime.notificationTitle(original))
+        val other = original.copy(agentId = "other-endpoint")
+        assertNull(runtime.notificationTitle(other))
+        runtime.switchHost(TARGET).finish()
+        assertNull(runtime.notificationTitle(original))
+    }
+
+    @Test
+    fun 清理异常只记录固定事件与类型且保留取消语义() {
+        val cleanup = RemoteWorkspaceCleanup()
+        cleanup.close { throw java.io.IOException("内部路径和会话内容") }
+        cleanup.logFailureOrThrowCancellation("WORKSPACE_SELECTION_SAVE_FAILED")
+        val entry = ShadowLog.getLogsForTag("RemoteRuntime").last()
+        assertNull(entry.throwable)
+        assertEquals("WORKSPACE_SELECTION_SAVE_FAILED:IOException", entry.msg)
+        val cancellation = CancellationException("取消")
+        val cancelled = RemoteWorkspaceCleanup()
+        cancelled.close { throw cancellation }
+        val failure = org.junit.Assert.assertThrows(CancellationException::class.java) {
+            cancelled.logFailureOrThrowCancellation("WORKSPACE_SELECTION_SAVE_FAILED")
+        }
+        assertSame(cancellation, failure)
+    }
+
     @Test
     fun `主通道路由持续同步且临时发现和迟到事件不会污染当前连接`(): Unit = runBlocking {
         openPrimary()

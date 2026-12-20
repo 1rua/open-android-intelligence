@@ -193,18 +193,18 @@ class DeviceCapabilityPermissionsTest {
     @Test
     fun manualGuidanceNamesTheExactSystemPathForEachGrantKind() {
         val accessibility = manualGrantGuidance(
-            androidPermissionRequirements(setOf("screen.read")).single(),
+            androidPermissionRequirements(setOf("screen.read")).single(), context,
         )
         assertTrue(accessibility.contains("无障碍"))
         // 只说「无法打开设置」等于把用户丢在原地，必须给出可达路径。
         assertTrue("应说明入口路径", accessibility.contains("系统设置"))
 
         val notification = manualGrantGuidance(
-            androidPermissionRequirements(setOf("notifications.read")).single(),
+            androidPermissionRequirements(setOf("notifications.read")).single(), context,
         )
         assertTrue(notification.contains("通知使用权"))
 
-        val sms = manualGrantGuidance(androidPermissionRequirements(setOf("sms.read")).single())
+        val sms = manualGrantGuidance(androidPermissionRequirements(setOf("sms.read")).single(), context)
         assertTrue(sms.contains("权限"))
     }
 

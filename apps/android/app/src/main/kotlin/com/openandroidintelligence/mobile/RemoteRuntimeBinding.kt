@@ -1,7 +1,6 @@
 package com.openandroidintelligence.mobile
 
 import com.openandroidintelligence.mobile.diagnostics.WorkbenchConnectionTrace.CloseReason
-import android.util.Log
 import com.openandroidintelligence.conversation.data.remote.*
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
@@ -75,7 +74,7 @@ private fun RemoteRuntime.matchesWorkspacePeer(target: RemoteRpcChannel, peer: A
     throw cancelled
 } catch (failure: IllegalStateException) {
     // 连接退役后，认证绑定查询会抛出 CONNECTION_BINDING_MISMATCH。
-    android.util.Log.w("RemoteRuntime", "WORKSPACE_PEER_BINDING_LOST", failure)
+    logRemoteRuntimeFailure("WORKSPACE_PEER_BINDING_LOST", failure)
     false
 }
 
@@ -117,7 +116,7 @@ internal suspend fun RemoteRuntime.connectAndUpgradeCurrentWorkspaceLocked(
     val peer = accountRuntime.authenticatedPeer(nextChannel.scope.connectionId)
     val target = WorkspaceConnection(account, nextChannel, carrier, confirmed, peer)
     val current = mutableController.value
-    val local = currentLocalWorkspaceHandles()
+    val local = localWorkspace?.takeIf { it.owner.isActive }
     val swappable = swappableWorkspace
     val identity = assistantIdentity
     if (current == null || local == null || swappable == null || (identity != null && identity != target.assistantIdentity())) {
@@ -131,15 +130,6 @@ internal suspend fun RemoteRuntime.connectAndUpgradeCurrentWorkspaceLocked(
     observeBackgroundWork()
     // 热升级后重开当前会话订阅以继续接收实时流。
     current.retryTimeline()
-}
-
-private fun RemoteRuntime.currentLocalWorkspaceHandles(): LocalWorkspaceHandles? {
-    val owner = workspaceOwnerJob?.takeIf { it.isActive } ?: return null
-    val local = ownerConversationScope ?: return null
-    val mirror = ownerMirror ?: return null
-    val media = ownerMedia ?: return null
-    val active = activeThreadRef ?: return null
-    return LocalWorkspaceHandles(owner, local, mirror, media, active)
 }
 
 private suspend fun RemoteRuntime.reattachWorkspaceOnline(

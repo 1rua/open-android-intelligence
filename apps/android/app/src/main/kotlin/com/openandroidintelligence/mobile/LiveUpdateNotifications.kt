@@ -79,15 +79,17 @@ internal class LiveUpdateNotifications(
                 .setAutoCancel(false)
                 .setOnlyAlertOnce(true)
                 .addExtras(Bundle().apply { putString("reply-account", replyAccountGroup(session.target.profileId, session.target.accountId)) })
-            // SDK 36 omits @SdkIntFull on this runtime field even though it uses
-            // the same encoding as the release constants accepted by the method.
+            return buildPromoted(builder)
+        }
+
+        /** 仅 Android 16 初版先请求着色，后续系统优先使用显式的实况请求。 */
+        fun buildPromoted(builder: Notification.Builder): Notification {
             @SuppressLint("WrongConstant")
-            val minor = Build.getMinorSdkVersion(Build.VERSION.SDK_INT_FULL)
+            val minor = if (Build.VERSION.SDK_INT > 36) 1 else Build.getMinorSdkVersion(Build.VERSION.SDK_INT_FULL)
             configurePromotion(builder, minor)
             val notification = builder.build()
             if (notification.hasPromotableCharacteristics()) return notification
-            // Some OEMs backport the newer eligibility rules without changing the
-            // minor SDK. Ask the real framework, never set FLAG_PROMOTED_ONGOING.
+            // 以系统实际判定为准，不自行设置实况状态标志。
             return builder.setColorized(minor != 0).build()
         }
 

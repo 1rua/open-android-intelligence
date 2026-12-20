@@ -50,6 +50,7 @@ import com.openandroidintelligence.conversation.motion.navPageTransitionDecorati
 import com.openandroidintelligence.conversation.motion.predictiveBackSlideTransform
 import com.openandroidintelligence.conversation.motion.rememberPredictiveBackState
 import com.openandroidintelligence.mobile.diagnostics.AuditSummarySnapshot
+import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.PlatformSettingsEnvironment
 import com.openandroidintelligence.mobile.SettingsPresentation
@@ -110,7 +111,7 @@ internal fun SettingsNavHost(
     }
     // 同级跳转优先恢复来源，其他情况仍由 NavHost 处理预测性返回。
     BackHandler(enabled = hostOpen && history.value.sources.isNotEmpty(), onBack = router::back)
-    SettingsSafetyDialogs(viewModel, dialogs)
+    if (BuildConfig.ALLOW_PHONE_CONTROL) SettingsSafetyDialogs(viewModel, dialogs)
 }
 
 @Composable
@@ -218,7 +219,7 @@ private fun SettingsPageStack(
         val roleProvider: (String) -> NavPageTransitionRole? = { transitionRoles[it] }
         with(screens) {
             generalPages(roleProvider)
-            capabilityPages(roleProvider)
+            if (BuildConfig.ALLOW_PHONE_CONTROL) capabilityPages(roleProvider)
             administrationPages(roleProvider)
         }
     }
@@ -318,8 +319,17 @@ private fun SettingsSafetyDialogs(viewModel: SettingsViewModel, state: SettingsD
         properties = DialogProperties(dismissOnClickOutside = false),
         onDismissRequest = { state.emergency = false }, title = { Text(stringResource(UiR.string.phone_stop_confirm)) },
         text = { Text(stringResource(UiR.string.phone_stop_detail)) },
-        confirmButton = { TextButton(shapes = ButtonDefaults.shapes(), onClick = { viewModel.emergencyStop(); state.emergency = false }) { Text("确认停止", color = MaterialTheme.colorScheme.error) } },
-        dismissButton = { TextButton(shapes = ButtonDefaults.shapes(), onClick = { state.emergency = false }) { Text("取消") } })
+        confirmButton = {
+            TextButton(shapes = ButtonDefaults.shapes(), onClick = { viewModel.emergencyStop(); state.emergency = false }) {
+                Text(stringResource(UiR.string.phone_stop_action), color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = {
+            TextButton(shapes = ButtonDefaults.shapes(), onClick = { state.emergency = false }) {
+                Text(stringResource(UiR.string.common_action_cancel))
+            }
+        },
+    )
 }
 
 private fun NavGraphBuilder.settingsLogDestinations(

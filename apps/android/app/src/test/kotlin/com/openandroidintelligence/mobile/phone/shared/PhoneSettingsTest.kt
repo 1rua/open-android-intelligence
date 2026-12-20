@@ -3,7 +3,13 @@ package com.openandroidintelligence.mobile.phone
 import android.app.Application
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.mobile.AppearancePreferences
 import com.openandroidintelligence.mobile.BuildConfig
+import com.openandroidintelligence.mobile.LocalProfileStore
+import com.openandroidintelligence.mobile.settings.backup.SettingsBackupCodec
+import com.openandroidintelligence.mobile.settings.backup.SettingsBackupCoordinator
+import com.openandroidintelligence.mobile.updates.AppUpdateChannel
+import com.openandroidintelligence.mobile.updates.AppUpdatePreferences
 import java.io.DataOutputStream
 import java.io.File
 import java.util.Base64
@@ -145,10 +151,40 @@ class PhoneSettingsTest {
         val selection = settings.notificationScope
         assertEquals(listOf("com.example.mail"), selection.snapshot().packageIds)
         val before = selection.snapshot().revision
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) {
+            assertFalse(selection.snapshot().installed)
+            assertEquals(NotificationPolicyUpdateOutcome.Rejected("PHONE_CONTROL_DISABLED"),
+                selection.update(NotificationPolicyUpdate(before, emptyList())))
+            assertEquals(selection.snapshot(), PhoneSettings(app).notificationScope.snapshot())
+            assertTrue(file.exists())
+            return
+        }
         assertTrue(selection.update(NotificationPolicyUpdate(before, emptyList())) is NotificationPolicyUpdateOutcome.Accepted)
         assertEquals(NotificationPolicyUpdateOutcome.Rejected("REVISION_STALE"),
             selection.update(NotificationPolicyUpdate(before, listOf("com.example.other"))))
         assertTrue(PhoneSettings(app).notificationScope.snapshot().packageIds.isEmpty())
         assertTrue(file.exists())
+    }
+
+    @Test fun 导出只包含当前版本能恢复的手机能力与通知读取范围() {
+        previousSettings()
+        val name = "com.example.mail"
+        val saved = app.getSharedPreferences("phone_notification_scope", Context.MODE_PRIVATE)
+        assertTrue(saved.edit().putStringSet("packages", setOf(name)).commit())
+        val settings = PhoneSettings(app)
+        val coordinator = SettingsBackupCoordinator(
+            context = app, appearance = AppearancePreferences(app), profiles = LocalProfileStore(app), grants = settings,
+            replyNotifications = null, runtime = null, appUpdates = AppUpdatePreferences(app, AppUpdateChannel.PREVIEW),
+            notificationPolicy = settings.notificationScope,
+        )
+        val exported = coordinator.export()
+        val sections = SettingsBackupCodec.decode(exported.json).sections
+        assertTrue("appearance" in sections)
+        assertEquals(BuildConfig.ALLOW_PHONE_CONTROL, "capabilities" in sections)
+        assertEquals(BuildConfig.ALLOW_PHONE_CONTROL, "notificationCollection" in sections)
+        assertEquals(BuildConfig.ALLOW_PHONE_CONTROL, exported.json.contains(name))
+        val reloaded = PhoneSettings(app)
+        assertEquals(automatic, reloaded.policy(BuiltInDeviceCapability.SMS))
+        assertEquals(listOf(name), reloaded.notificationScope.snapshot().packageIds)
     }
 }

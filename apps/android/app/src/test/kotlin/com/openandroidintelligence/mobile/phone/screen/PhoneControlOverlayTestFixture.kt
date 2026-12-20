@@ -52,9 +52,10 @@ internal class RecordingWindow(private val manager: WindowManager, private val a
     }
 }
 
-internal fun dispatchTouch(button: Button, action: Int) {
-    val event = MotionEvent.obtain(0, 1, action, 10f, 10f, 1f, 1f, 0, 1f, 1f, 1, 0)
-    event.source = InputDevice.SOURCE_TOUCHSCREEN
-    button.dispatchTouchEvent(event)
-    event.recycle()
+internal fun dispatchTouch(button: Button, action: Int, flags: Int = 0, touchX: Float = 10f) {
+    val pointer = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER }
+    val position = MotionEvent.PointerCoords().apply { x = touchX; y = 10f; pressure = 1f; size = 1f }
+    val event = MotionEvent.obtain(0, 1, action, 1, arrayOf(pointer), arrayOf(position),
+        0, 0, 1f, 1f, 1, 0, InputDevice.SOURCE_TOUCHSCREEN, flags)
+    try { button.dispatchTouchEvent(event) } finally { event.recycle() }
 }

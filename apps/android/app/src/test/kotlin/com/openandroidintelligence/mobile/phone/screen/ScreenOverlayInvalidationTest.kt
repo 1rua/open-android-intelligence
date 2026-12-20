@@ -36,7 +36,7 @@ internal class ScreenOverlayInvalidationTest : ScreenSnapshotFixture() {
 
     @Test
     @Config(sdk = [33])
-    fun 本机浮层根节点消失和迟到内容事件均不使同一目标的主页动作失效() = runTest {
+    fun 未再出现的本机浮层迟到内容事件不使同一目标的主页动作失效() = runTest {
         val port = realScreenPort()
         installTargetAndOverlayWindows()
         val initial = port.execute(request("dump-before-overlay-removal"), ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
@@ -47,9 +47,9 @@ internal class ScreenOverlayInvalidationTest : ScreenSnapshotFixture() {
         dispatchEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, service.packageName, OVERLAY_WINDOW_ID)
         assertEquals(generation, ScreenAccessibilityConnection.generation)
 
-        // 列表里仍有已卸载浮层时的新一次采样也须建立目标窗口基线。
+        // 已卸载的窗口不在当前列表里，只吸收该窗口迟到的内容事件。
         ScreenAccessibilityConnection.overlayDetached(OVERLAY_WINDOW_ID)
-        installTargetAndRootlessOverlay(OVERLAY_WINDOW_ID)
+        installTargetWindow()
         val duringRemoval = port.execute(request("dump-during-overlay-removal"), ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
         assertBusinessTreeOnly(duringRemoval)
         installTargetWindow()
@@ -63,6 +63,20 @@ internal class ScreenOverlayInvalidationTest : ScreenSnapshotFixture() {
             ScreenCommand.Screen(snapshotId(duringRemoval), ScreenAction.Global("home")), {}, { false })
         assertEquals(true, result.result["performed"])
         assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_HOME), shadowService.globalActionsPerformed)
+    }
+
+    @Test
+    @Config(sdk = [33])
+    fun 卸载前后的同号无根浮层均不能沿用历史归属() = runTest {
+        val port = realScreenPort()
+        for (detached in listOf(false, true)) {
+            installTargetAndOverlayWindows()
+            val before = port.execute(request("read"), ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
+            if (detached) ScreenAccessibilityConnection.overlayDetached(OVERLAY_WINDOW_ID)
+            installTargetAndRootlessOverlay(OVERLAY_WINDOW_ID)
+            assertTapStale(port, request("stale"), snapshotId(before))
+            assertTrue(shadowService.globalActionsPerformed.isEmpty())
+        }
     }
 
     @Test

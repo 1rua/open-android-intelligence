@@ -1,11 +1,12 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
+import { stagePrivateFile } from './private-file.mjs';
 
 export const port = 41783;
 const chunkBytes = 96 * 1024;
 const maxResultBytes = 64 * 1024 * 1024;
-const states = new Set(['completed', 'failed', 'denied', 'awaiting_confirmation', 'outcome_unknown', 'cancelled']);
+const states = new Set(['completed', 'failed', 'denied', 'awaiting_confirmation', 'running', 'outcome_unknown', 'cancelled']);
 const pngHeader = Buffer.from('89504e470d0a1a0a', 'hex');
 
 export function isId(value) {
@@ -36,9 +37,7 @@ function loadBinding(directory, name) {
 
 function savePending(directory, deviceId, key) {
   const data = JSON.stringify({ deviceId, bindingKey: key.toString('base64') });
-  const temporary = join(directory, '.' + randomUUID() + '.pending');
-  writeFileSync(temporary, data, { mode: 0o600, flag: 'wx', flush: true });
-  renameSync(temporary, join(directory, 'pending.json'));
+  stagePrivateFile(directory, data, temporary => renameSync(temporary, join(directory, 'pending.json')));
 }
 
 // 已存手机端的待确认密钥可直接证明身份，电脑端绝不把已存密钥发回领取方。
@@ -109,14 +108,14 @@ function applyTarget(output, targetRequestId, result) {
 }
 
 function validateReceipt(receipt, job) {
-  if (receipt.requestId !== job.requestId || !states.has(receipt.state)) throw Error('INVALID_RECEIPT');
+  if (!isObject(receipt) || receipt.requestId !== job.requestId || !states.has(receipt.state)) throw Error('INVALID_RECEIPT');
   if (receipt.targetRequestId !== job.args.targetRequestId) throw Error('TARGET_MISMATCH');
   if (!job.op.startsWith('request.') && receipt.state === 'completed' && !isObject(receipt.result)) {
     throw Error('MISSING_RESULT');
   }
 }
 
-function readReceipt(data, job, temp) {
+function readReceipt(data, job) {
   const receipt = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data));
   validateReceipt(receipt, job);
   const { requestId, state, targetRequestId, result, error, imageBase64 } = receipt;
@@ -124,16 +123,24 @@ function readReceipt(data, job, temp) {
   if (targetRequestId) applyTarget(output, targetRequestId, result);
   if (result !== undefined) output.result = result;
   if (error !== undefined) output.error = error;
-  if (imageBase64 !== undefined) output.imagePath = saveImage(imageBase64, temp);
-  return output;
+  const image = imageBase64 === undefined ? undefined : readImage(imageBase64, job, state);
+  return { receipt: output, image };
+}
+
+function readImage(value, job, state) {
+  if (state !== 'completed' || !(job.op === 'ui.capture_som' || job.op.startsWith('request.'))) {
+    throw Error('INVALID_IMAGE');
+  }
+  const data = decode(value);
+  if (!data.subarray(0, pngHeader.length).equals(pngHeader)) throw Error('INVALID_IMAGE');
+  return data;
 }
 
 // 手机只提供图片字节。电脑自行决定文件名，避免将屏幕内容写到日志或工作区。
-function saveImage(value, temp) {
-  const data = decode(value);
-  if (!data.subarray(0, pngHeader.length).equals(pngHeader)) throw Error('INVALID_IMAGE');
-  const file = join(mkdtempSync(join(temp, 'oai-phone-')), 'screen.png');
-  writeFileSync(file, data, { flag: 'wx', mode: 0o600 });
+function saveImage(data, temp) {
+  const directory = mkdtempSync(join(temp, 'oai-phone-'));
+  const file = join(directory, 'screen.png');
+  stagePrivateFile(directory, data, temporary => renameSync(temporary, file));
   return file;
 }
 
@@ -145,7 +152,7 @@ function checkChunk({ requestId, index, total, chunk, proof }, job, key) {
 }
 
 export class Exchange {
-  #challenge;
+  #challenges = new Map();
   #bindings;
   #candidate;
   #blocked = false;
@@ -153,6 +160,7 @@ export class Exchange {
   #parts = [];
   #size = 0;
   #total;
+  #final;
   claimed = false;
 
   constructor(job, options) {
@@ -168,7 +176,7 @@ export class Exchange {
     if (this.#blocked || this.claimed || (this.deviceId && deviceId !== this.deviceId)) return { status: 204 };
     if (!isId(deviceId) || !isId(nonce)) return { status: 400 };
     if (challenge === undefined && proof === undefined) return this.#issue(deviceId, nonce, input.bindingMissing);
-    const saved = this.#challenge;
+    const saved = this.#challenges.get(challenge);
     if (!this.#matches(saved, input)) return { status: 403 };
     return this.#dispatch(saved, proof);
   }
@@ -177,13 +185,17 @@ export class Exchange {
     if (missing !== undefined && missing !== true) return { status: 400 };
     const candidates = this.#bindings.candidates(deviceId, missing);
     if (!candidates.length) return this.#rejectBinding(deviceId, missing);
-    this.#challenge = { deviceId, nonce, challenge: randomUUID(), candidates };
-    const body = { challenge: this.#challenge.challenge };
+    // 尚未认证的并发请求不能挤掉已发给手机的挑战。限制单次调用的在途条目，避免无限占用内存。
+    if (this.#challenges.size >= 128) return { status: 429 };
+    const challenge = randomUUID();
+    this.#challenges.set(challenge, { deviceId, nonce, challenge, candidates });
+    const body = { challenge };
     if (candidates[0].fresh) body.bindingKey = candidates[0].key.toString('base64');
     return { status: 200, body };
   }
 
   #rejectBinding(deviceId, missing) {
+    if (this.#challenges.size) return { status: 204 };
     this.#blocked = true;
     const error = missing ? 'PHONE_REBIND_REQUIRED' : 'PHONE_REAUTHORIZATION_REQUIRED';
     const receipt = { requestId: this.job.requestId, state: 'not_dispatched', deviceId, error };
@@ -199,7 +211,9 @@ export class Exchange {
     const message = `claim:${deviceId}:${nonce}:${challenge}`;
     const candidate = candidates.find(entry => verified(entry.key, message, proof));
     if (!candidate) return { status: 403 };
+    this.#challenges.delete(challenge);
     if (!this.#bindings.begin(deviceId, candidate)) return this.#rejectBinding(deviceId, true);
+    this.#challenges.clear();
     this.#candidate = candidate;
     this.deviceId = deviceId;
     this.claimed = true;
@@ -211,27 +225,44 @@ export class Exchange {
   // 逐片确认有序写入，重复的同一片可以安全重传，缺片、错序和换包均拒绝。
   result(input) {
     if (!this.claimed || !checkChunk(input, this.job, this.#candidate.key)) return { status: 403 };
-    return this.#append(input);
+    if (this.#final?.error) return this.#final;
+    try {
+      return this.#append(input);
+    } catch (error) {
+      // 仅在已验证签名的回执校验失败时终止本次调用。先把状态码送回手机，不回显任何原文。
+      this.#final = { status: error.message === 'RESULT_TOO_LARGE' ? 413 : 400, error };
+      return this.#final;
+    }
   }
 
   #append({ index, total, chunk }) {
     const bytes = decode(chunk);
     if (bytes.length > chunkBytes) return { status: 413 };
     if (index > this.#parts.length || (this.#total && this.#total !== total)) return { status: 409 };
-    if (this.#parts[index]) return { status: this.#parts[index].equals(bytes) ? 200 : 409 };
+    if (this.#parts[index]) return this.#repeat(index, bytes);
     this.#size += bytes.length;
     if (this.#size > maxResultBytes) throw Error('RESULT_TOO_LARGE');
     this.#total = total;
     this.#parts.push(bytes);
     if (this.#parts.length !== total) return { status: 200 };
-    const receipt = readReceipt(Buffer.concat(this.#parts), this.job, this.#options.temp);
-    this.#completeBinding(receipt);
-    return { status: 200, receipt: { ...receipt, deviceId: this.deviceId } };
+    this.#final = { status: 200, ...readReceipt(Buffer.concat(this.#parts), this.job) };
+    return this.#final;
   }
 
-  #completeBinding(receipt) {
+  #repeat(index, bytes) {
+    if (!this.#parts[index].equals(bytes)) return { status: 409 };
+    if (this.#final && index === this.#total - 1) return this.#final;
+    return { status: 200 };
+  }
+
+  // 由先完成的 HTTP 确认触发一次。超时或信号先到达时，回执中的图片只存在于内存。
+  complete({ receipt, image, error }) {
+    if (error) throw error;
+    if (Date.now() >= this.job.expiresAtMs) throw Error('PHONE_TIMEOUT');
     if (this.job.op === 'phone.status' && receipt.state === 'completed') {
       this.#bindings.confirm(this.deviceId, this.#candidate);
     }
+    if (image) receipt.imagePath = saveImage(image, this.#options.temp);
+    return { ...receipt, deviceId: receipt.deviceId ?? this.deviceId };
   }
 }

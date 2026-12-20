@@ -43,13 +43,22 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
-/** SMS access must lead to the real author-scoped plugin grant, never a standalone capability bit. */
+/** 在支持控机的版本使用短信详情，其他版本从审计页验证相同的设置返回层级。 */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 class SettingsHonestyCopyTest {
 
     @get:Rule
     val compose = createComposeRule()
+
+    private val group = if (BuildConfig.ALLOW_PHONE_CONTROL) "设备能力（测试中）" else "安全与隐私"
+    private val item = if (BuildConfig.ALLOW_PHONE_CONTROL) "短信" else "授权与调用记录"
+    private fun openDetail() {
+        compose.onNodeWithText(group).performScrollTo().performClick()
+        compose.onNodeWithText(item).performScrollTo().performClick()
+        if (BuildConfig.ALLOW_PHONE_CONTROL) compose.onNodeWithTag("capability-core-card:sms").assertExists()
+        else compose.onNodeWithText("授权与调用记录").assertIsDisplayed()
+    }
 
     @Test
     fun sidebarSystemBackNavigatesSubpagesBeforeClosingSettings() {
@@ -67,15 +76,13 @@ class SettingsHonestyCopyTest {
             }
         }
 
-        compose.onNodeWithText("设备能力（测试中）").performScrollTo().performClick()
-        compose.onNodeWithText("短信").performScrollTo().performClick()
-        compose.onNodeWithTag("capability-core-card:sms").assertExists()
+        openDetail()
 
         compose.runOnIdle { dispatcher.onBackPressed() }
-        compose.onNodeWithText("短信").performScrollTo().assertIsDisplayed()
-        assertEquals("从短信页返回不得关闭设置", 0, closeCalls)
+        compose.onNodeWithText(item).performScrollTo().assertIsDisplayed()
+        assertEquals("从详情页返回不得关闭设置", 0, closeCalls)
         compose.runOnIdle { dispatcher.onBackPressed() }
-        compose.onNodeWithText("设备能力（测试中）").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(group).performScrollTo().assertIsDisplayed()
         assertEquals("从授权页返回不得关闭设置", 0, closeCalls)
         compose.runOnIdle { dispatcher.onBackPressed() }
         assertEquals("设置根页返回才退出面板", 1, closeCalls)
@@ -119,12 +126,10 @@ class SettingsHonestyCopyTest {
 
         compose.onNodeWithText("打开设置").performClick()
         compose.runOnIdle { assertEquals("设置抽屉应已打开", DrawerValue.Open, drawerState.currentValue) }
-        compose.onNodeWithText("设备能力（测试中）").performScrollTo().performClick()
-        compose.onNodeWithText("短信").performScrollTo().performClick()
-        compose.onNodeWithTag("capability-core-card:sms").assertExists()
+        openDetail()
 
         compose.runOnIdle { dispatcher.onBackPressed() }
-        compose.onNodeWithText("短信").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(item).performScrollTo().assertIsDisplayed()
         compose.runOnIdle {
             assertEquals("从短信页返回不得关闭设置", 0, closeCalls)
             assertEquals("从短信页返回时抽屉必须保持打开", DrawerValue.Open, drawerState.currentValue)
@@ -132,7 +137,7 @@ class SettingsHonestyCopyTest {
         }
 
         compose.runOnIdle { dispatcher.onBackPressed() }
-        compose.onNodeWithText("设备能力（测试中）").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(group).performScrollTo().assertIsDisplayed()
         compose.runOnIdle {
             assertEquals("从授权页返回不得关闭设置", 0, closeCalls)
             assertEquals("从授权页返回时抽屉必须保持打开", DrawerValue.Open, drawerState.currentValue)

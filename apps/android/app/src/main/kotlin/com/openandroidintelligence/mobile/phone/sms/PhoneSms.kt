@@ -123,7 +123,9 @@ internal class SmsReceipts(count: Int) {
             else -> "sent"
         }
         val failureCode = if (unknown) "OUTCOME_UNKNOWN" else codes.firstOrNull { it != Activity.RESULT_OK }?.toString()
-        val result = mapOf("status" to status, "segmentCount" to codes.size, "sentSegments" to sent,
+        // 系统发送回调不证明收件人已收到，送达证据单独报告。
+        val result = mapOf("status" to status, "deliveryStatus" to "unverified",
+            "segmentCount" to codes.size, "sentSegments" to sent,
             "failedSegments" to failed, "failureCode" to failureCode, "segments" to codes.toList())
         return PhoneResult(Json.of(result) as com.openandroidintelligence.gateway.schema.JsonValue.JObject, outcomeUnknown = unknown, failed = status == "failed")
     }

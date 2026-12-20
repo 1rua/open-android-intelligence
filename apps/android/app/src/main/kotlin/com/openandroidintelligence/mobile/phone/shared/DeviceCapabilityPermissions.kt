@@ -31,10 +31,10 @@ enum class DeviceCapabilityGrantKind {
  * 新增能力时只需在 [androidPermissionRequirements] 里补一条映射。
  *
  * @param key 稳定标识，用于测试定位与去重。
- * @param label 给用户看的名称。
+ * @param labelRes 给用户看的名称。
  * @param grantKind 授权形态，决定点击后走哪条系统入口。
  * @param manifestPermission 运行时权限的权限名；非运行时权限为 null。
- * @param purpose 用途说明，讲清「授权后能做什么、不授权会怎样」。
+ * @param purposeRes 用途说明，讲清「授权后能做什么、不授权会怎样」。
  */
 data class AndroidPermissionRequirement(
     val key: String,
@@ -42,10 +42,7 @@ data class AndroidPermissionRequirement(
     val grantKind: DeviceCapabilityGrantKind,
     val manifestPermission: String? = null,
     @param:StringRes val purposeRes: Int,
-) {
-    val label: String get() = (currentApplicationContext() ?: error("Context required")).getString(labelRes)
-    val purpose: String get() = (currentApplicationContext() ?: error("Context required")).getString(purposeRes)
-}
+)
 
 fun androidPermissionRequirements(
     primitives: Set<String>,
@@ -228,31 +225,18 @@ internal fun hasSystemNotificationListenerAccess(context: Context): Boolean =
 internal fun isNotificationListenerReady(): Boolean =
     OpenAndroidIntelligenceNotificationListenerService.isReady()
 
-internal fun currentApplicationContext(): Context? {
-    return runCatching {
-        val activityThreadClass = Class.forName("android.app.ActivityThread")
-        val currentAppMethod = activityThreadClass.getMethod("currentApplication")
-        currentAppMethod.invoke(null) as? Context
-    }.getOrNull() ?: runCatching {
-        val appProvider = Class.forName("androidx.test.core.app.ApplicationProvider")
-        val getContext = appProvider.getMethod("getApplicationContext")
-        getContext.invoke(null) as? Context
-    }.getOrNull()
-}
-
 /**
  * 系统未提供某个设置页时的准确手动引导（问题二要求「无法自动跳转时显示准确的手动操作引导」）。
  *
  * 原文案只有笼统的「无法打开设置」，用户在定制 ROM 上找不到入口。
  */
-fun manualGrantGuidance(requirement: AndroidPermissionRequirement, context: Context? = null): String {
-    val ctx = context ?: currentApplicationContext() ?: error("Context is required for manualGrantGuidance")
+fun manualGrantGuidance(requirement: AndroidPermissionRequirement, context: Context): String {
     return when (requirement.grantKind) {
         DeviceCapabilityGrantKind.ACCESSIBILITY_SERVICE ->
-            ctx.getString(UiR.string.perm_guidance_accessibility)
+            context.getString(UiR.string.perm_guidance_accessibility)
         DeviceCapabilityGrantKind.NOTIFICATION_ACCESS ->
-            ctx.getString(UiR.string.perm_guidance_notification_access)
+            context.getString(UiR.string.perm_guidance_notification_access)
         DeviceCapabilityGrantKind.RUNTIME_PERMISSION ->
-            ctx.getString(UiR.string.perm_guidance_runtime_format, ctx.getString(requirement.labelRes))
+            context.getString(UiR.string.perm_guidance_runtime_format, context.getString(requirement.labelRes))
     }
 }

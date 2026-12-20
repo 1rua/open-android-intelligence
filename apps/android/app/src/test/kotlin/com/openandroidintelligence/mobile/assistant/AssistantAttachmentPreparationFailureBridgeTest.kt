@@ -1,6 +1,8 @@
 package com.openandroidintelligence.mobile.assistant
 
 import android.graphics.Color
+import android.os.ParcelFileDescriptor
+import com.openandroidintelligence.assistant.AssistantScreenImportIpc
 import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
@@ -21,11 +23,30 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowLog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class AssistantAttachmentPreparationFailureBridgeTest {
+    @Test
+    fun 读取到截断附件时返回失败且不把原始异常写入日志() = withAssistantScreenImportBridge {
+        val request = AssistantScreenImportIpc.Request("short-screen", requireNotNull(state.sessionId))
+        val file = invalidPng()
+        send(AssistantScreenImportIpc.COMMAND) {
+            AssistantScreenImportIpc.writeRequest(this, request)
+            putParcelable("content", ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY))
+            putInt("size", file.length().toInt() + 1)
+            putString("filename", "screen.png")
+        }
+        await { request.requestId in results }
+        assertNull(results.getValue(request.requestId).draftId)
+        assertTrue(state.attachments.isEmpty())
+        val failure = ShadowLog.getLogsForTag("AssistantBridge").last()
+        assertNull(failure.throwable)
+        assertEquals("ASSISTANT_ATTACHMENT_READ_FAILED:IllegalStateException", failure.msg)
+    }
+
     @Test
     fun pickerPreparationFailureRejectsQuickSendOfBothImages() {
         val failure = BeforeDraftIdFailure("blue.png")

@@ -101,6 +101,33 @@ class PhoneControlNotificationsTest {
         assertEquals(PhoneControlActivity.ACTIVE, registry.activity.value.status)
     }
 
+    @Test fun 通知切换与撤销时注销旧按钮且已经排队的广播不能改变新一轮状态() {
+        registry.executing(ui)
+        val pause = current().actions.single().actionIntent
+        val delayed = shadowOf(pause).savedIntent
+        registry.setPaused(true)
+        val resume = current().actions.single().actionIntent
+        assertTrue(shadowOf(pause).isCanceled)
+        registry.setPaused(false)
+        val latest = current().actions.single().actionIntent
+        assertTrue(shadowOf(resume).isCanceled)
+        assertFalse(shadowOf(latest).isCanceled)
+        PhoneControlNotificationReceiver().onReceive(app, delayed)
+        assertEquals(PhoneControlActivity.ACTIVE, registry.activity.value.status)
+        registry.finished(ui)
+        idle()
+        assertTrue(shadowOf(latest).isCanceled)
+    }
+
+    @Test fun 继续时的窗口回调发生急停不得重新发布活动状态() {
+        registry.executing(ui)
+        registry.setPaused(true)
+        ui.onResume = registry::notifyEmergencyStop
+        registry.setPaused(false)
+        assertEquals(PhoneControlActivity.IDLE, registry.activity.value.status)
+        assertEquals("LOCAL_EMERGENCY_STOP", registry.screenAccess.failure())
+    }
+
     @Test @Config(sdk = [36])
     fun 禁用实况时降级为普通持续通知且撤销通知权限后清理() {
         Shadow.extract<LiveUpdateNotificationManagerShadow>(manager).promotedAllowed = false
@@ -130,10 +157,14 @@ class PhoneControlNotificationsTest {
     }
 
     private class Surface : PhoneControlSurface {
+        var onResume: (() -> Unit)? = null
         override val screenLocked = false
         override val protectedBounds = null
         override fun dismissActivity(code: String) = check(code.isNotBlank())
-        override fun showPaused(paused: Boolean) = check(!screenLocked)
+        override fun showPaused(paused: Boolean) {
+            check(!screenLocked)
+            if (!paused) onResume?.invoke()
+        }
         override fun emergencyStop(): Nothing = error("不应通过通知触发急停")
         override suspend fun confirm(requestId: String, capability: String, localParameters: String?): Nothing =
             error("通知不可批准手机操作")

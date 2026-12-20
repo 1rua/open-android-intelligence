@@ -19,7 +19,8 @@ MAX_APK_BYTES = 30_000_000
 # 历史预览版只作体积对照，发布上限按最终 APK 的实际字节数独立判断。
 PREVIEW_018235E2_BYTES = 144_300_515
 WEBRTC = "lib/arm64-v8a/libjingle_peerconnection_so.so"
-DEBUG_KEYSTORE = REPOSITORY_ROOT / "apps/android/app/keystore/debug.keystore"
+APP_DIRECTORY = REPOSITORY_ROOT / "apps/android/app"
+DEBUG_KEYSTORE = APP_DIRECTORY / "keystore/debug.keystore"
 # 只剥离一级 JAR 签名文件，保留 META-INF 内的许可、服务注册与运行时元数据。
 JAR_SIGNATURE = re.compile(r"META-INF/(?:MANIFEST\.MF|[^/]+\.(?:SF|RSA|DSA|EC))", re.IGNORECASE)
 
@@ -148,6 +149,8 @@ def signing_environment(variant: str, original_digest: str) -> dict[str, str]:
     for name in ("OAI_RELEASE_STORE_PASSWORD", "OAI_RELEASE_KEY_ALIAS", "OAI_RELEASE_KEY_PASSWORD"):
         if not env.get(name):
             raise ValueError(f"未提供签名参数 {name}")
+    # 与 app 模块 Gradle 的 file(...) 同基准。验签与重签共用同一路径，忽略调用者的工作目录。
+    env["OAI_RELEASE_KEYSTORE"] = str((APP_DIRECTORY / env["OAI_RELEASE_KEYSTORE"]).resolve())
     # 签名前先核对选定证书，口令只经环境变量传入，失败时不打印签名命令。
     cert = subprocess.run([
         "keytool", "-exportcert", "-keystore", env["OAI_RELEASE_KEYSTORE"],

@@ -477,3 +477,19 @@ def test_sync_release_tag_changes_route_to_fast_gate(impact):
         assert result["lanes"]["fast"]
         assert not result["unknown"]
         assert not result["full_required"]
+
+
+@pytest.mark.parametrize("name", [
+    "measure-installed-apk.mjs", "measure-installed-apk.test.mjs", "InstalledApkStorageProbe.java",
+    "build_distribution_apk.sh", "distribution_apk.py", "test_distribution_apk.py",
+])
+def test_package_tools_select_fast_gate_and_only_signing_tests_need_sdk(impact, name):
+    result = impact.classify([("M", "apps/android/tools/" + name)])
+    assert result["lanes"]["fast"]
+    assert not result["full_required"]
+    assert result["lanes"]["distribution"] == ("distribution_apk" in name)
+
+
+def test_distribution_tests_also_cover_unknown_and_full_changes(impact):
+    for paths in ([], [("M", "unknown-script")], [("M", ".github/workflows/remote-client.yml")]):
+        assert "runs_distribution=true" in impact.to_github_output(impact.classify(paths))

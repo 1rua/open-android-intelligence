@@ -2,7 +2,6 @@ package com.openandroidintelligence.mobile
 
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogEvent
 import com.openandroidintelligence.mobile.diagnostics.WorkbenchConnectionTrace.CloseReason
-import android.util.Log
 import com.openandroidintelligence.conversation.data.remote.*
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
@@ -121,11 +120,11 @@ private suspend fun RemoteRuntime.probeDiscoveryChannel(borrowed: RemoteRpcChann
         borrowed
     } catch (failure: RemoteRpcException) {
         if (!failure.canReplaceProbedChannel()) throw failure
-        android.util.Log.w("RemoteRuntime", "DISCOVERY_CHANNEL_NOT_SENT", failure)
+        logRemoteRuntimeFailure("DISCOVERY_CHANNEL_NOT_SENT", failure)
         null
     } catch (failure: TimeoutCancellationException) {
         currentCoroutineContext().ensureActive()
-        android.util.Log.w("RemoteRuntime", "DISCOVERY_CHANNEL_PROBE_TIMEOUT", failure)
+        logRemoteRuntimeFailure("DISCOVERY_CHANNEL_PROBE_TIMEOUT", failure)
         null
     }
 }
@@ -194,7 +193,7 @@ private suspend fun RemoteRuntime.restoreAfterDiscovery(request: HostDiscoveryRe
     ) return
     val restored = runWorkspaceOperation(onFailure = { failure ->
         currentCoroutineContext().ensureActive()
-        android.util.Log.w("RemoteRuntime", "DISCOVERY_WORKSPACE_RESTORE_FAILED", failure)
+        logRemoteRuntimeFailure("DISCOVERY_WORKSPACE_RESTORE_FAILED", failure)
         false
     }) {
         connectAndUpgradeCurrentWorkspaceLocked(account, workspace, forceFreshChannel = true)

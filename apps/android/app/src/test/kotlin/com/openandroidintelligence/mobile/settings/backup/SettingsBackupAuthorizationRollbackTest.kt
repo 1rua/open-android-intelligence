@@ -6,6 +6,7 @@ import com.openandroidintelligence.mobile.phone.CapabilityAuthorizationMode
 import com.openandroidintelligence.mobile.phone.CapabilityPolicy
 import com.openandroidintelligence.mobile.phone.PhoneSettings
 import com.openandroidintelligence.mobile.AppearancePreferences
+import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.mobile.LocalProfileStore
 import com.openandroidintelligence.mobile.updates.AppUpdateChannel
 import com.openandroidintelligence.mobile.updates.AppUpdatePreferences
@@ -27,6 +28,53 @@ class SettingsBackupAuthorizationRollbackTest {
     private val context get() = ApplicationProvider.getApplicationContext<Application>()
     private val grants = PhoneSettings(context)
     private val notification = VersionedNotificationPort()
+
+    @Test
+    fun 导入含短信模式的完整备份时保留外观且只在支持的版本恢复模式() {
+        val before = grants.state.value
+        val sections = SettingsBackupSections(
+            appearance = AppearanceSection(ThemeValue.SYSTEM, false, false, "EMBER", false, streamingHapticFeedback = true),
+            capabilities = CapabilitiesSection(mapOf(MAIL to CapabilityPolicyValue(CapabilityAuthorizationMode.AUTOMATIC))),
+        )
+        val text = SettingsBackupCodec.encode(sections.encode(), "1.0.0", 1, "2026-12-05T00:00:00Z")
+
+        val outcome = coordinator(grants.notificationScope).import(text).getOrThrow()
+
+        assertTrue(AppearancePreferences(context).settings.value.streamingHapticFeedback)
+        assertFalse(grants.state.value.capabilityPolicy(MAIL).enabled)
+        if (BuildConfig.ALLOW_PHONE_CONTROL) {
+            assertEquals(CapabilityAuthorizationMode.AUTOMATIC, grants.state.value.capabilityPolicy(MAIL).mode)
+            assertTrue(outcome.skipped.isEmpty())
+        } else {
+            assertEquals(before, grants.state.value)
+            assertTrue(outcome.skipped.single().contains("设备能力策略未导入"))
+        }
+    }
+
+    @Test
+    fun 导入通知读取范围时不支持的版本跳过并保留本机名单() {
+        val local = "com.example.mail"
+        val incoming = "com.example.chat"
+        val prefs = context.getSharedPreferences("phone_notification_scope", 0)
+        assertTrue(prefs.edit().putLong("revision", 7L).putStringSet("packages", setOf(local)).commit())
+        val selection = PhoneSettings(context).notificationScope
+        val sections = SettingsBackupSections(notificationCollection = NotificationCollectionSection(listOf(incoming)))
+        val text = SettingsBackupCodec.encode(sections.encode(), "1.0.0", 1, "2026-12-05T00:00:00Z")
+
+        val outcome = coordinator(selection).import(text).getOrThrow()
+
+        val restored = PhoneSettings(context).notificationScope.snapshot()
+        if (BuildConfig.ALLOW_PHONE_CONTROL) {
+            assertEquals(listOf(incoming), restored.packageIds)
+            assertEquals(8L, restored.revision)
+            assertTrue(outcome.skipped.isEmpty())
+        } else {
+            assertEquals(listOf(local), restored.packageIds)
+            assertEquals(7L, restored.revision)
+            assertTrue(outcome.appliedSummaries.isEmpty())
+            assertTrue(outcome.skipped.single().contains("通知采集范围未导入"))
+        }
+    }
 
     @Test
     fun importRejectedAfterConcurrentRemovalDoesNotWriteTheOldAllowlist() {
@@ -96,7 +144,7 @@ class SettingsBackupAuthorizationRollbackTest {
     private fun update(vararg entries: Pair<String, CapabilityPolicy>) =
         checkNotNull(grants.compareAndSetCapabilityPolicies(grants.state.value.revision, entries.toMap()))
 
-    private fun coordinator() = SettingsBackupCoordinator(
+    private fun coordinator(policy: NotificationSelection = notification) = SettingsBackupCoordinator(
         context = context,
         appearance = AppearancePreferences(context),
         profiles = LocalProfileStore(context),
@@ -104,7 +152,7 @@ class SettingsBackupAuthorizationRollbackTest {
         replyNotifications = null,
         runtime = null,
         appUpdates = AppUpdatePreferences(context, AppUpdateChannel.PREVIEW),
-        notificationPolicy = notification,
+        notificationPolicy = policy,
     )
 
     private fun backup(): String {

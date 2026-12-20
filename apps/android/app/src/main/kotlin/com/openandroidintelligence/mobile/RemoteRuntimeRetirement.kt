@@ -78,10 +78,12 @@ internal suspend fun RemoteRuntime.retireWorkspaceContextKeepingChannel() {
         val cleanup = RemoteWorkspaceCleanup()
         modelSequence.incrementAndGet()
         val main = controller.value
+        val retiringLocal = localWorkspace
+        localWorkspace = null
         val retiringAssistantWorkspace = detachWorkspaceForRetirement(main)
-        stopRetiringWorkspaceObservers(cleanup)
+        stopRetiringWorkspaceObservers(retiringLocal, cleanup)
         retireWorkspaceAssistants(retiringAssistantWorkspace, cleanup)
-        releaseWorkspaceHandles(main, cleanup)
+        releaseWorkspaceHandles(main, retiringLocal?.owner, cleanup)
         cleanup.throwIfFailed()
     }
     currentCoroutineContext().ensureActive()
@@ -106,11 +108,11 @@ private fun RemoteRuntime.detachWorkspaceForRetirement(main: WorkbenchController
     return retiring
 }
 
-private suspend fun RemoteRuntime.stopRetiringWorkspaceObservers(cleanup: RemoteWorkspaceCleanup) {
+private suspend fun RemoteRuntime.stopRetiringWorkspaceObservers(local: LocalWorkspaceHandles?, cleanup: RemoteWorkspaceCleanup) {
     cleanup.close { ownerMediaSource?.close() }
     ownerMediaSource = null
-    cleanup.close { ownerMedia?.retireConnection() }
-    ownerConversationScope?.let { nativeConversationNotifications.disconnectEndpoint(it.profileId, it.accountId, it.gatewayId) }
+    cleanup.close { local?.media?.retireConnection() }
+    local?.scope?.let { nativeConversationNotifications.disconnectEndpoint(it.profileId, it.accountId, it.gatewayId) }
     synchronized(backgroundOwnership) {
         ownerActive = false
         keepAlive.stop()
@@ -138,14 +140,12 @@ private suspend fun RemoteRuntime.retireWorkspaceAssistants(workspace: Assistant
     assistantWrappers.clear()
 }
 
-private suspend fun RemoteRuntime.releaseWorkspaceHandles(main: WorkbenchController?, cleanup: RemoteWorkspaceCleanup) {
+private suspend fun RemoteRuntime.releaseWorkspaceHandles(main: WorkbenchController?, owner: Job?, cleanup: RemoteWorkspaceCleanup) {
     cleanup.close { main?.closeAndAwait() }
     cleanup.close { repository?.close() }
     repository = null
-    workspaceOwnerJob?.cancelAndJoin()
-    workspaceOwnerJob = null
+    owner?.cancelAndJoin()
     swappableWorkspace = null
-    activeThreadRef = null
     cleanup.close { ownerAttachmentDraftState?.close() }
     ownerAttachmentDraftState = null
     synchronized(assistantHandoffLock) {
@@ -153,9 +153,6 @@ private suspend fun RemoteRuntime.releaseWorkspaceHandles(main: WorkbenchControl
         preparedHandoffs.clear()
         handoffReceivers.clear()
     }
-    ownerMirror = null
-    ownerMedia = null
-    ownerConversationScope = null
     mutableAssistantVersion.update { it + 1 }
 }
 

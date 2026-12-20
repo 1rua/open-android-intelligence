@@ -24,6 +24,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
@@ -353,60 +354,29 @@ class ExpressiveMotionNavigationTest {
             }
         }
 
-        // 一级分类：总览 -> 外观与交互（统一不透明水平滑入，减少动态下零水平位移）
-        val appearanceEntry = compose.onNodeWithText("外观与交互").performScrollTo()
-        compose.mainClock.autoAdvance = false
-        appearanceEntry.performClick()
-        compose.mainClock.advanceTimeByFrame()
-        compose.mainClock.advanceTimeBy(MotionSpecs.ReducedMotionCrossfadeDuration.toLong() / 4)
-
+        // 一级分类进入外观与交互。
         val appearanceSection = compose.onNodeWithText(context.getString(UiR.string.settings_section_theme_mode))
-        val firstLevelEnteringX = appearanceSection.fetchSemanticsNode().positionInRoot.x
-        compose.mainClock.autoAdvance = true
-        compose.waitForIdle()
+        assertPageMotion(compose.onNodeWithText("外观与交互"), appearanceSection, reduceMotion)
         compose.onNodeWithText(context.getString(UiR.string.settings_title_appearance)).assertIsDisplayed()
-        val firstLevelSettledX = appearanceSection.fetchSemanticsNode().positionInRoot.x
-        if (reduceMotion) {
-            assertEquals("减少动态下一级分类页进入不应产生水平位移", firstLevelSettledX, firstLevelEnteringX, 1f)
-        } else {
-            assertTrue(
-                "标准模式下一级分类页应从右侧水平滑入: entering=$firstLevelEnteringX, settled=$firstLevelSettledX",
-                firstLevelEnteringX > firstLevelSettledX,
-            )
-        }
 
         compose.runOnIdle { dispatcher.onBackPressed() }
         compose.waitForIdle()
         compose.onNodeWithText("设置").assertIsDisplayed()
         assertEquals(0, closes)
 
-        // 二级子页（设备能力（测试中） -> 短信）：同样采用不透明水平滑入，减少动态下零水平位移
-        compose.onNodeWithText(context.getString(UiR.string.capability_settings_title)).performScrollTo().performClick()
+        // 两版均验证真实二级转场。完整版进入短信详情，Play 进入构建详情。
+        val full = BuildConfig.ALLOW_PHONE_CONTROL
+        val category = context.getString(if (full) UiR.string.capability_settings_title else UiR.string.settings_title_advanced)
+        compose.onNodeWithText(category).performScrollTo().performClick()
         compose.waitForIdle()
-        val smsEntry = compose.onNodeWithTag("capability-entry:sms")
-        smsEntry.performScrollTo()
-
-        compose.mainClock.autoAdvance = false
-        smsEntry.performClick()
-        compose.mainClock.advanceTimeByFrame()
-        compose.mainClock.advanceTimeBy(MotionSpecs.ReducedMotionCrossfadeDuration.toLong() / 4)
-
-        val secondaryTitle = compose.onNodeWithTag("capability-core-card:sms")
-        val enteringLeft = secondaryTitle.fetchSemanticsNode().positionInRoot.x
-        compose.mainClock.autoAdvance = true
-        compose.waitForIdle()
-        val settledLeft = secondaryTitle.fetchSemanticsNode().positionInRoot.x
-
-        if (reduceMotion) {
-            assertEquals("减少动态下二级页进入不应产生水平位移", settledLeft, enteringLeft, 1f)
-        } else {
-            assertTrue("标准模式下二级页应从右侧水平滑入: entering=$enteringLeft, settled=$settledLeft", enteringLeft > settledLeft)
-        }
+        val detail = if (full) compose.onNodeWithTag("capability-entry:sms") else compose.onNodeWithText("构建详情")
+        val secondaryTitle = if (full) compose.onNodeWithTag("capability-core-card:sms") else compose.onNodeWithText("当前安装")
+        assertPageMotion(detail, secondaryTitle, reduceMotion)
 
         // 逐级返回至设置根页再关闭
         compose.onNodeWithContentDescription("返回").performClick()
         compose.waitForIdle()
-        compose.onNodeWithText(context.getString(UiR.string.capability_settings_title)).assertIsDisplayed()
+        compose.onNodeWithText(category).assertIsDisplayed()
         assertEquals(0, closes)
 
         compose.onNodeWithContentDescription("返回").performClick()
@@ -417,6 +387,20 @@ class ExpressiveMotionNavigationTest {
         compose.runOnIdle { dispatcher.onBackPressed() }
         compose.waitForIdle()
         assertEquals(1, closes)
+    }
+
+    private fun assertPageMotion(entry: SemanticsNodeInteraction, page: SemanticsNodeInteraction, reduced: Boolean) {
+        entry.performScrollTo()
+        compose.mainClock.autoAdvance = false
+        entry.performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeBy(MotionSpecs.ReducedMotionCrossfadeDuration.toLong() / 4)
+        val entering = page.fetchSemanticsNode().positionInRoot.x
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        val settled = page.fetchSemanticsNode().positionInRoot.x
+        if (reduced) assertEquals("减少动态下进入页面不应产生水平位移", settled, entering, 1f)
+        else assertTrue("标准模式下页面应从右侧水平滑入，初始位置 $entering，最终位置 $settled", entering > settled)
     }
 
     private fun assertSettingsSubpagePredictiveBack() {

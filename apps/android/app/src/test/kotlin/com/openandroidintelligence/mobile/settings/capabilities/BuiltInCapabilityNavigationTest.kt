@@ -19,6 +19,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
+import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.mobile.SettingsScreen
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -55,7 +56,7 @@ class BuiltInCapabilityNavigationTest {
         Page("call", "通话", listOf("读取通话记录")),
     )
 
-    private fun openPage(route: String): OpenAndroidIntelligenceApplication {
+    private fun openPage(route: String) {
         val app = ApplicationProvider.getApplicationContext<OpenAndroidIntelligenceApplication>()
         val environment = app.platformSettingsEnvironment()
         compose.setContent {
@@ -64,13 +65,18 @@ class BuiltInCapabilityNavigationTest {
             }
         }
         // 先进入能力列表，再点击生产入口，避免直接渲染详情组件。
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) {
+            compose.onNodeWithText("设备能力（测试中）").assertDoesNotExist()
+            compose.onNodeWithTag("capability-entry:$route").assertDoesNotExist()
+            return
+        }
         compose.onNodeWithText("设备能力（测试中）").performScrollTo().performClick()
         compose.onNodeWithTag("capability-entry:$route").performScrollTo().performClick()
-        return app
     }
 
     private fun assertPage(page: Page) {
         openPage(page.route)
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) return
         assertLayout(page)
         assertNoRetiredSections(page)
         assertModeOptions(page)

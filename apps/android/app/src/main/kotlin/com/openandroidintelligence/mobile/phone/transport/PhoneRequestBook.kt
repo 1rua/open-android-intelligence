@@ -6,7 +6,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import com.openandroidintelligence.gateway.schema.Json
 import java.io.File
 
-/** 仅持久化认证主体与任务编号的摘要和执行状态。截图、短信和动作参数均不入库。 */
+/** 仅保存认证主体与任务编号的摘要和执行状态。正文到期后仍需保留标记，防止旧编号再次触发写入。 */
 internal class PhoneRequestBook(context: Context) : SQLiteOpenHelper(
     context, File(context.noBackupFilesDir, "phone-requests-v1.db").path, null, 1,
 ) {
@@ -35,8 +35,9 @@ internal class PhoneRequestBook(context: Context) : SQLiteOpenHelper(
         write(key, "outcome_unknown")
     }
 
-    fun complete(key: String, state: String) = transaction {
-        if (lookup(key) != "cancelled") write(key, state)
+    /** 事务内决定谁先完成，已取消的读取即使返回正文也不能改变回执。 */
+    fun complete(key: String, state: String): String = transaction {
+        if (lookup(key) == "cancelled") "cancelled" else state.also { write(key, it) }
     }
 
     fun cancel(key: String): String = transaction {

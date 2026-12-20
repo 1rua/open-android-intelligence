@@ -2,6 +2,7 @@ package com.openandroidintelligence.mobile.phone
 
 import android.content.Context
 import android.util.Log
+import com.openandroidintelligence.mobile.BuildConfig
 import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
@@ -41,6 +42,7 @@ class NotificationScope(context: Context) : ObservableNotificationSelection {
 
     @Synchronized
     override fun update(request: NotificationPolicyUpdate): NotificationPolicyUpdateOutcome {
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) return NotificationPolicyUpdateOutcome.Rejected("PHONE_CONTROL_DISABLED")
         val before = current.value
         if (request.expectedRevision != before.revision) return NotificationPolicyUpdateOutcome.Rejected("REVISION_STALE")
         val packages = request.packageIds.toSortedSet()
@@ -58,7 +60,8 @@ class NotificationScope(context: Context) : ObservableNotificationSelection {
 
     private fun load(previous: File): NotificationPolicySnapshot = try {
         val packages = prefs.getStringSet("packages", null)?.sorted() ?: readPrevious(previous)
-        NotificationPolicySnapshot(prefs.getLong("revision", 0L), packages)
+        // 旧名单仍属于本机用户，未提供手机控制的版本不得导出或改写。
+        NotificationPolicySnapshot(prefs.getLong("revision", 0L), packages, installed = BuildConfig.ALLOW_PHONE_CONTROL)
     } catch (failure: IOException) {
         unavailable(failure)
     } catch (failure: IllegalArgumentException) {

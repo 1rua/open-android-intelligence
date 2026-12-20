@@ -32,6 +32,13 @@ internal class PhoneReply(
 ) {
     fun forTarget(id: String) = PhoneReply(state, result, error, id)
 
+    /** 查询与缓存分别持有图片，过期清零时不会破坏已经开始交付的分片。 */
+    fun forDelivery(): PhoneReply {
+        val image = result?.image ?: return this
+        val body = PhoneResult(result.data, image.copyOf(), result.outcomeUnknown, result.requireContentAccess, result.failed)
+        return PhoneReply(state, body, error, target)
+    }
+
     fun bytes(id: String): ByteArray {
         val body = linkedMapOf<String, Any>("requestId" to id, "state" to state)
         target?.let { body["targetRequestId"] = it }

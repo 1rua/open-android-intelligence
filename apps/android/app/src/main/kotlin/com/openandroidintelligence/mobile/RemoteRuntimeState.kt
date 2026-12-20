@@ -116,22 +116,24 @@ private fun RemoteRuntime.synthesizeLegacyState(
 
 internal fun RemoteRuntime.loadCachedWorkspaceSessionsSnapshot(workspaces: List<RemoteWorkspace>): Map<EndpointKey, Loadable<List<ConversationSummary>>> {
     val result = linkedMapOf<EndpointKey, Loadable<List<ConversationSummary>>>()
-    val currentScope = ownerConversationScope
-    val currentMirror = ownerMirror
+    val current = localWorkspace
     workspaces.forEach { ws ->
-        val cached = runCatching {
+        val cached = runWorkspaceOperation(onFailure = { failure ->
+            logRemoteRuntimeFailure("WORKSPACE_MIRROR_READ_FAILED", failure)
+            null
+        }) {
             val local = conversationScope(ws.endpoint.key)
-            if (currentMirror != null && currentScope == local) {
-                currentMirror.threads()
+            if (current?.scope == local) {
+                current.mirror.threads()
             } else {
                 val mirror = EncryptedConversationMirror(context, local, localDocumentKeyProvider)
                 try {
                     mirror.threads()
                 } finally {
-                    runCatching { mirror.closeNativeStore() }
+                    logWorkspaceCleanupFailure("WORKSPACE_MIRROR_CLOSE_FAILED") { mirror.closeNativeStore() }
                 }
             }
-        }.getOrNull()
+        }
         result[ws.endpoint.key] = if (cached != null) {
             Loadable.Ready(cached.map { it.copy(title = ContextInjectionFilter.sanitizeSummaryText(it.title)) })
         } else {

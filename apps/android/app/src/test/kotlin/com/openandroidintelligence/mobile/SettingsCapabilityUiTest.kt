@@ -10,6 +10,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.assertCountEquals
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
@@ -40,6 +41,19 @@ class SettingsCapabilityUiTest {
                 Surface { content() }
             }
         }
+    }
+
+    @Test fun 只有完整版设置显示手机能力和急停且两版都保留聊天通知与审计() {
+        val settings = nativeTestSettings()
+        setContent { SettingsScreen(settings, onBack = {}) }
+        val control = compose.onNodeWithText("设备能力（测试中）")
+        val full = BuildConfig.FLAVOR == "full"
+        if (full) control.assertExists() else control.assertDoesNotExist()
+        compose.onNodeWithText("通知与提醒").assertExists()
+        compose.onNodeWithText("安全与隐私").performScrollTo().performClick()
+        compose.onNodeWithText("授权与调用记录").assertExists()
+        val stop = compose.onNodeWithText("紧急停止所有设备能力")
+        if (full) stop.assertExists() else stop.assertDoesNotExist()
     }
 
     @Test

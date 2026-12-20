@@ -6,12 +6,18 @@ import android.net.Uri
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
+/** 仅多取一条已通过授权及查询条件的记录，用于判断是否截断。 */
+internal class RecordPage(matches: List<Map<String, Any?>>, limit: Int) {
+    val records = matches.take(limit)
+    val truncated = matches.size > limit
+}
+
 internal suspend fun ContentResolver.queryRecords(
     uri: Uri,
     projection: Array<String>,
     filter: RecordFilter,
     read: (Cursor) -> Map<String, Any?>?,
-): List<Map<String, Any?>> {
+): RecordPage {
     val context = currentCoroutineContext()
     context.ensureActive()
     val since = filter.after?.let { "date >= ?" }
@@ -21,10 +27,10 @@ internal suspend fun ContentResolver.queryRecords(
         ?: throw PhoneFailure("PROVIDER_UNAVAILABLE")
     rows.use { cursor ->
         if (cursor.columnNames.toList() != projection.toList()) throw PhoneFailure("PROVIDER_COLUMNS_INVALID")
-        while (result.size < filter.limit && cursor.moveToNext()) {
+        while (result.size <= filter.limit && cursor.moveToNext()) {
             context.ensureActive()
             read(cursor)?.let(result::add)
         }
     }
-    return result
+    return RecordPage(result, filter.limit)
 }

@@ -64,6 +64,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import com.openandroidintelligence.design.adaptive.LocalSettingsDetailHost
 import com.openandroidintelligence.design.adaptive.currentAdaptiveLayout
 import com.openandroidintelligence.mobile.SettingsPresentation
+import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.mobile.SettingsRoutes
 import com.openandroidintelligence.ui.resources.R as UiR
 
@@ -148,8 +149,9 @@ private fun FullSettingsOverview(onBack: () -> Unit, onCategory: (String) -> Uni
     ) { padding ->
         BoxWithConstraints(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
             val space = Dimensions.SpaceLarge
-            val gaps = ListItemDefaults.SegmentedGap * 3
-            val height = ((maxHeight - space * 3 - Dimensions.SpaceMedium - gaps) / SettingsCategory.entries.size)
+            val count = SettingsCategory.entries.size - if (BuildConfig.ALLOW_PHONE_CONTROL) 0 else 1
+            val gaps = ListItemDefaults.SegmentedGap * (count - 3)
+            val height = ((maxHeight - space * 3 - Dimensions.SpaceMedium - gaps) / count)
                 .coerceIn(Dimensions.MinimumTouchTarget, 112.dp)
             Column(
                 modifier = Modifier.widthIn(max = Dimensions.ReadingWidth).fillMaxWidth().verticalScroll(rememberScrollState())
@@ -163,7 +165,8 @@ private fun FullSettingsOverview(onBack: () -> Unit, onCategory: (String) -> Uni
 @Composable
 private fun CategoryGroups(route: String?, onCategory: (String) -> Unit, height: Dp) {
     CategoryGroup(SettingsCategory.APPEARANCE, SettingsCategory.CONNECTION, route, onCategory, height)
-    CategoryGroup(SettingsCategory.NOTIFICATIONS, SettingsCategory.CAPABILITIES, route, onCategory, height)
+    val capabilities = SettingsCategory.CAPABILITIES.takeIf { BuildConfig.ALLOW_PHONE_CONTROL }
+    CategoryGroup(SettingsCategory.NOTIFICATIONS, capabilities, route, onCategory, height)
     CategoryGroup(SettingsCategory.SECURITY, SettingsCategory.ADVANCED, route, onCategory, height)
 }
 
@@ -171,18 +174,21 @@ private fun CategoryGroups(route: String?, onCategory: (String) -> Unit, height:
 @Composable
 private fun CategoryGroup(
     first: SettingsCategory,
-    second: SettingsCategory,
+    second: SettingsCategory?,
     route: String?,
     onCategory: (String) -> Unit,
     height: Dp,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
-        listOf(first, second).forEachIndexed { index, category ->
+        val categories = listOfNotNull(first, second)
+        categories.forEachIndexed { index, category ->
             val active = route == category.route || (route != null && settingsOwner(route) == category.route)
-            val shape = ListItemDefaults.segmentedShapes(index, 2)
+            val shape = ListItemDefaults.segmentedShapes(index, categories.size)
             val target = Modifier.fillMaxWidth().heightIn(min = height).semantics { role = Role.Button }
             val title = @Composable { Text(stringResource(category.labelRes), style = MaterialTheme.typography.titleMedium) }
-            val description = @Composable { Text(category.summary ?: stringResource(UiR.string.phone_settings_summary), style = if (route == null) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall) }
+            val description = @Composable {
+                Text(stringResource(category.summaryRes), style = if (route == null) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall)
+            }
             val symbol = @Composable { CategorySymbol(category, active) }
             if (route == null) {
                 SegmentedListItem(

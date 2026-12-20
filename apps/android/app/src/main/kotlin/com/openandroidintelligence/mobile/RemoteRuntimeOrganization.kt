@@ -1,6 +1,5 @@
 package com.openandroidintelligence.mobile
 
-import android.util.Log
 import com.openandroidintelligence.conversation.data.remote.*
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
@@ -57,7 +56,7 @@ private fun RemoteRuntime.readWorkspaceOrganizationOrDefault(key: EndpointKey): 
 }
 
 private fun RemoteRuntime.defaultWorkspaceOrganization(failure: Throwable): ConversationOrganization {
-    Log.w("RemoteRuntime", "WORKSPACE_ORGANIZATION_READ_FAILED", failure)
+    logRemoteRuntimeFailure("WORKSPACE_ORGANIZATION_READ_FAILED", failure)
     return ConversationOrganization()
 }
 

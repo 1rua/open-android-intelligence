@@ -39,6 +39,11 @@ class RemoteHostStandbySettingTest : RemoteRuntimeRedesignTestSupport() {
         connection.account.value = selected
         compose.setContent { MaterialTheme { RemoteHostStandbySetting(runtime, selected) } }
         val row = compose.onNodeWithText("允许后台任务")
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) {
+            row.assertDoesNotExist()
+            assertEquals(0, writes.size)
+            return
+        }
         row.assertIsOff().performClick()
         row.assertIsOn()
         compose.onNodeWithText("手机控制 已开启").assertIsDisplayed()

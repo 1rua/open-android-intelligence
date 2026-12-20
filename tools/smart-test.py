@@ -53,6 +53,7 @@ def analyze_impact(changed_files: list[str]) -> dict[str, bool]:
         "is_full_required": full,
         "affects_security_or_contract": full,
         "affects_configuration": bool(lanes["fast"]),
+        "affects_distribution": bool(lanes["distribution"]),
         "affects_remote": bool(lanes["remote"]),
         "affects_android_platform": bool(lanes["android-platform"]),
         "affects_android_conversation": bool(lanes["android-conversation"]),
@@ -167,7 +168,14 @@ def _static_checks(level: str, impact: dict[str, bool]):
 def _component_checks(level: str, impact: dict[str, bool]):
     if impact.get("affects_remote") or level == "full":
         yield "手机 Skill 操作、配置和回传", ["npm", "run", "test:phone-skill"]
+    if impact.get("affects_distribution") or level == "full":
+        # 本地仅运行脚本与边界测试。完整临时 APK 由 CI 配置真实 SDK 后签名并验证。
+        yield "分发签名脚本和包体边界", [
+            sys.executable, "-m", "unittest", "discover", "-s", "apps/android/tools",
+            "-p", "test_distribution_apk.py", "-k", "DistributionBoundaryTest", "-k", "DistributionScriptTest",
+        ]
     if impact.get("affects_configuration") or level == "full":
+        yield "根工具与安装包预算回归", ["npm", "test"]
         yield "CI 规划与门禁自身回归", [
             sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
             "tools/test_smart_test.py", "tools/test_ci_planning.py", "tools/test_ci_android_planning.py",

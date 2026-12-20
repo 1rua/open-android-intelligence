@@ -6,6 +6,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
 import com.openandroidintelligence.mobile.AppearancePreferences
+import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.ui.design.MotionPolicy
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import androidx.compose.ui.unit.Density
@@ -208,14 +209,17 @@ class OnboardingControlsTest {
         compose.onNodeWithText("必需").assertDoesNotExist()
         assertTrue(requests.isEmpty())
         val button = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button)
-        for (id in listOf("camera", "sms-send", "sms-subscription")) {
+        val sms = if (BuildConfig.ALLOW_PHONE_CONTROL) listOf("sms-send", "sms-subscription") else emptyList()
+        for (id in listOf("camera") + sms) {
             val card = androidx.compose.ui.test.hasTestTag("permission-card-$id")
             compose.onNode(button and hasAnyAncestor(card)).performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
         }
         compose.onNodeWithTag("onboarding-permissions-skip").assertHeightIsAtLeast(48.dp).performClick()
         compose.runOnIdle {
             assertTrue(skipped)
-            assertEquals(listOf("camera", "settings-sms-send", "sms-subscription"), requests)
+            val expected = if (BuildConfig.ALLOW_PHONE_CONTROL) listOf("camera", "settings-sms-send", "sms-subscription")
+                else listOf("camera")
+            assertEquals(expected, requests)
         }
     }
 
@@ -257,6 +261,11 @@ class OnboardingControlsTest {
             }
         }
         val card = compose.onNodeWithTag("permission-card-screen_capture")
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) {
+            card.assertDoesNotExist()
+            assertTrue(settings.isEmpty())
+            return
+        }
         card.assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.ContentDescription))
         assertTrue(settings.isEmpty())
         val action = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button)

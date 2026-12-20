@@ -23,22 +23,23 @@ internal fun RemoteRuntime.notificationTitle(target: ReplyNotificationTarget): S
     val account = agentConnection.value.account ?: return null
     if (target.profileId != profileId(account.origin) || target.accountId != account.accountId) return null
 
-    val title = NotificationTitle(target.conversationId)
-    controller.value?.let { title.from(it)?.let { value -> return value } }
-    assistantControllers.values.firstNotNullOfOrNull(title::from)?.let { return it }
-    val owner = ownerConversationScope
-    if (owner != null && !titleOwnerMatches(target, owner)) return null
-    return runWorkspaceOperation(onFailure = { failure ->
-        android.util.Log.w("RemoteRuntime", "NOTIFICATION_MIRROR_FAILED:" + failure.javaClass.simpleName)
-        null
-    }) { title.find(ownerMirror?.threads()) }
+    val current = localWorkspace ?: return null
+    if (!titleOwnerMatches(target, current.scope)) return null
+    val title = NotificationTitle(target.conversationId, current.scope)
+    val value = controller.value?.let(title::from)
+        ?: assistantControllers.values.firstNotNullOfOrNull(title::from)
+        ?: runWorkspaceOperation(onFailure = { failure ->
+            logRemoteRuntimeFailure("NOTIFICATION_MIRROR_FAILED", failure)
+            null
+        }) { title.find(current.mirror.threads()) }
+    return value?.takeIf { localWorkspace === current && agentConnection.value.account == account }
 }
 
 private fun titleOwnerMatches(target: ReplyNotificationTarget, owner: ConversationScope) =
     target.profileId == owner.profileId && target.accountId == owner.accountId &&
         (target.agentId == null || target.agentId == owner.gatewayId)
 
-private class NotificationTitle(private val id: String) {
+private class NotificationTitle(private val id: String, private val owner: ConversationScope) {
     private val decoded = runCatching { RemoteLocalIds.decode(id) }.getOrNull()
 
     private fun matches(candidate: String): Boolean {
@@ -51,6 +52,7 @@ private class NotificationTitle(private val id: String) {
         ?.let { ContextInjectionFilter.sanitizeSummaryText(it) }?.takeIf(String::isNotBlank)
 
     fun from(controller: WorkbenchController): String? {
+        if (controller.localConversationScope != owner) return null
         val state = controller.state.value
         if (state.activeThreadId?.let(::matches) == true) {
             ContextInjectionFilter.sanitizeSummaryText(state.activeThreadTitle).takeIf(String::isNotBlank)?.let { return it }

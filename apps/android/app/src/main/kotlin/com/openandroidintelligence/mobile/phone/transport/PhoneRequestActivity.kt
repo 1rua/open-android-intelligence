@@ -18,8 +18,8 @@ internal class PhoneRequestActivity(
         var delivering = false
         try {
             return endpoint.receive handle@{ request ->
-                // 仅在校验请求后持有连接。未开启后台待命时只允许查询或取消仍在处理的原任务。
-                if (!mayStart() && !dispatcher.isPendingQuery(request)) {
+                // 未开启待命时只能查询同一主体的既有回执，或取消本连接仍在执行的任务。
+                if (!mayStart() && !dispatcher.canContinue(request)) {
                     return@handle PhoneReply("denied", error = "PHONE_BACKGROUND_DISABLED", target = request.targetRequestId)
                 }
                 work.update { it + 1 }

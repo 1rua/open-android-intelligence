@@ -99,6 +99,7 @@ RELEASE_BRANCH_PREFIXES = ("release/", "release-")
 # Lanes are the unit of CI scheduling. Each maps to one or more GitHub jobs.
 LANES = (
     "fast",                   # 固定原文、工具与发布检查
+    "distribution",           # 快速门禁中需要 Android SDK 的分发测试
     "remote",                 # 电脑 Skill、固定 ACP 与媒体原文回归
     "android-platform",       # 核心模型、设计系统和助理
     "android-storage",        # 本机加密存储
@@ -275,6 +276,9 @@ def _is_document_path(path: str) -> bool:
 
 
 def _classify_remote_path(path: str, lanes: dict[str, bool]) -> bool:
+    if path == "tools/run-node24":
+        lanes["fast"] = lanes["remote"] = True
+        return True
     if path.startswith("tools/remote-interop/"):
         lanes["android-gateway"] = True
     elif not path.startswith(("tools/remote/", "tools/remote-server/")):

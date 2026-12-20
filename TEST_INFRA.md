@@ -16,6 +16,10 @@
 
 手机操作还需执行 `npm run test:phone-skill`，再按[连接验证指南](skills/verify-android-dsh-remote/SKILL.md)区分脚本互通、已安装 Host、Android 真机和各条网络路径的证据。模拟接收端不能证明真实屏幕变化或短信已由系统提交。
 
+协议测试 `npm run test:remote` 使用 Node 24.18.0 或更高的 24.x 版本。系统版本不符时，Linux x64 会尝试复用已安装的仓库工具链，不自动下载。其他平台请先切换到兼容的 Node 版本。
+
+单独修改安装占用工具也会触发 `npm test`。修改分发脚本或签名校验时，本地另测脚本和包体边界，PR 的快速门禁使用 Java 21、Android SDK 和测试证书验证实际重压缩、对齐和重签名。未知变更和全量检查也包含这组验证。
+
 > 支持附加 `-- --since <git-ref>` 指定增量比对基线（例如 `npm run test:pr -- --since origin/dev`）；未指定时自动探测 `origin/dev` merge-base 或 `HEAD~1` 并合并当前未跟踪与未提交变更。
 
 ---
@@ -73,7 +77,7 @@
 
 `npm --silent run lint -- --all --json` 输出全仓诊断。新增规则采用 500 行文件、50 行函数、圈复杂度 10 和控制块嵌套 4 的限值，各工具按对应语言语法计数。增量检查拒绝新增诊断和既有超长文件或函数继续增长。历史超长函数只有在同一作用域内能唯一匹配声明时才可沿用长度基线。全仓模式报告所有现存诊断。退出码 `0` 表示通过，`1` 表示发现违规，`2` 表示工具或源码读取失败。
 
-Kotlin、Java、Python、JavaScript/TypeScript、Rust 和 Shell 使用各自的检查器。Python 循环导入按仓库根解析包，再为有 `__main__` 入口、Python shebang 或只能按文件名执行的脚本检查可达导入。JavaScript/TypeScript 也检查可静态解析的循环。源码豁免逐文件核对锁定的路径及摘要，工作区、暂存区和提交范围使用各自的清单与内容。
+Kotlin、Java、Python、JavaScript/TypeScript 和 Shell 使用各自的检查器。Python 循环导入按仓库根解析包，再为有 `__main__` 入口、Python shebang 或只能按文件名执行的脚本检查可达导入。JavaScript/TypeScript 也检查可静态解析的循环。源码豁免逐文件核对锁定的路径及摘要，工作区、暂存区和提交范围使用各自的清单与内容。
 
 ---
 

@@ -3,7 +3,7 @@ package com.openandroidintelligence.mobile.phone
 import android.content.ContentResolver
 import android.provider.Telephony.Sms
 
-internal suspend fun ContentResolver.sms(filter: RecordFilter): List<Map<String, Any?>> {
+internal suspend fun ContentResolver.sms(filter: RecordFilter): RecordPage {
     val projection = arrayOf(Sms._ID, Sms.ADDRESS, Sms.BODY, Sms.DATE, Sms.READ)
     return queryRecords(Sms.Inbox.CONTENT_URI, projection, filter) { cursor ->
         val sender = cursor.getString(1)

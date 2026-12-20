@@ -13,6 +13,7 @@
     <string name="phone_target_point">Coordinates (%1$d, %2$d)</string>
     <string name="phone_action_tap">Tap %1$s</string>
     <string name="phone_action_long_press">Press and hold %1$s for %2$d ms</string>
+    <string name="phone_action_long_press_node">Press and hold %1$s</string>
     <string name="phone_action_drag">Drag from (%1$d, %2$d) to (%3$d, %4$d)</string>
     <string name="phone_action_swipe">Swipe from (%1$d, %2$d) to (%3$d, %4$d)</string>
     <string name="phone_action_input">Enter %2$d characters in control %1$s</string>

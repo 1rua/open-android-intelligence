@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHmac, randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, statSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { createServer, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -212,7 +212,8 @@ test('持久回执只剩完成状态时标明原结果不可用，目标不匹�
       assert.equal(current.resultAvailable, false);
       assert.equal(current.targetRequestId, args.targetRequestId);
     } else {
-      await assert.rejects(finish(session, receipt, key));
+      const [chunk] = chunks(receipt, key);
+      assert.deepEqual(await session.post('result', chunk), { status: 400, body: {} });
       assert.equal((await session.result).error, 'TARGET_MISMATCH');
     }
   }
@@ -291,7 +292,8 @@ test('换手机被拒绝或回执损坏时不改变有效目标，授权后才�
   const broken = await start(other, 'phone.status');
   const retry = await challenge(broken, other.deviceId, client.key);
   const next = await claim(broken, retry);
-  await assert.rejects(finish(broken, { requestId: next.requestId, state: 'completed' }, retry.key));
+  const [invalid] = chunks({ requestId: next.requestId, state: 'completed' }, retry.key);
+  assert.deepEqual(await broken.post('result', invalid), { status: 400, body: {} });
   assert.equal((await broken.result).error, 'MISSING_RESULT');
   await signedStatus(runtime, old.key);
   await signedStatus(other, client.key);
@@ -305,3 +307,101 @@ test('手机仍有密钥且电脑无匹配记录时明确要求本机重新授�
   assert.deepEqual(claim, { status: 204, body: '' });
   assert.equal((await session.result).error, 'PHONE_REAUTHORIZATION_REQUIRED');
 });
+
+test('并发领取互不覆盖挑战，先验证通过的手机只能领取一次', async () => {
+  const runtime = fixture();
+  const { key } = await bind(runtime);
+  const session = await start(runtime, 'ui.dump_tree');
+  const first = await challenge(session, runtime.deviceId, key);
+  const second = await challenge(session, runtime.deviceId, key);
+  const stray = { deviceId: runtime.deviceId, nonce: randomUUID(), bindingMissing: true };
+  assert.equal((await session.post('claim', stray)).status, 204);
+  assert.notEqual(first.input.challenge, second.input.challenge);
+  const job = await claim(session, first);
+  assert.equal((await session.post('claim', second.input)).status, 204);
+  const receipt = { requestId: job.requestId, state: 'completed', result: { snapshotId: 'abc' } };
+  assert.equal((await finish(session, receipt, key)).state, 'completed');
+});
+
+test('等待确认与确认后的执行中都按原编号查询，不重发短信', async () => {
+  const runtime = fixture();
+  const { key } = await bind(runtime);
+  const targetRequestId = randomUUID();
+  for (const state of ['awaiting_confirmation', 'running', 'outcome_unknown']) {
+    const session = await start(runtime, 'request.status', { targetRequestId });
+    const job = await claim(session, await challenge(session, runtime.deviceId, key));
+    assert.equal(job.args.targetRequestId, targetRequestId);
+    const receipt = { requestId: job.requestId, state, targetRequestId };
+    assert.deepEqual(await finish(session, receipt, key), { ...receipt, deviceId: runtime.deviceId });
+  }
+});
+
+test('签名正确但图片无效时先回 400，保留原操作编号且不写文件', async () => {
+  const runtime = fixture();
+  const { key } = await bind(runtime);
+  const session = await start(runtime, 'ui.capture_som');
+  const { requestId } = await claim(session, await challenge(session, runtime.deviceId, key));
+  const [chunk] = chunks({ requestId, state: 'completed', result: {}, imageBase64: 'e30=' }, key);
+  assert.deepEqual(await session.post('result', chunk), { status: 400, body: {} });
+  const result = await session.result;
+  assert.equal(result.error, 'INVALID_IMAGE');
+  assert.equal(result.state, 'outcome_unknown');
+  assert.equal(result.requestId, requestId);
+  assert.deepEqual(readdirSync(runtime.temp), ['binding']);
+});
+
+test('单片超限回 413，合法分片仍可正常提交', async () => {
+  const runtime = fixture();
+  const { key } = await bind(runtime);
+  const session = await start(runtime, 'ui.dump_tree');
+  const { requestId } = await claim(session, await challenge(session, runtime.deviceId, key));
+  const chunk = Buffer.alloc(96 * 1024 + 1).toString('base64');
+  const proof = sign(key, `result:${requestId}:0:1:${chunk}`);
+  const output = await session.post('result', { chunk, requestId, proof, index: 0, total: 1 });
+  assert.deepEqual(output, { status: 413, body: {} });
+  const receipt = { requestId, state: 'completed', result: { snapshotId: 'a' } };
+  assert.equal((await finish(session, receipt, key)).state, 'completed');
+});
+
+// 在真实 HTTP 连接发出最后一条确认前暂停发送，模拟信号和超时抢先到达。
+async function interruptAck(t, session, receipt, key, signal) {
+  const [chunk] = chunks(receipt, key);
+  let interrupted = false;
+  t.mock.method(ServerResponse.prototype, 'end', function () {
+    interrupted = true;
+    // 只通知本轮监听器，避免误停同进程中的 Node 测试运行器。
+    if (signal) process.listeners(signal).at(-1)();
+    return this;
+  }, { times: 1 });
+  await assert.rejects(session.post('result', chunk), /fetch failed/);
+  assert.equal(interrupted, true);
+  const result = await session.result;
+  assert.equal(result.requestId, receipt.requestId);
+  assert.equal(result.error, signal ? 'INTERRUPTED' : 'PHONE_TIMEOUT');
+  assert.equal(result.state, 'outcome_unknown');
+  assert.equal(result.imagePath, undefined);
+}
+
+test('换绑确认送出前收到中断，原绑定仍生效，待确认密钥可继续恢复', async t => {
+  const runtime = fixture();
+  const old = await bind(runtime);
+  const next = { ...runtime, deviceId: randomUUID(), rebind: true };
+  const session = await start(next, 'phone.status');
+  const client = await challenge(session, next.deviceId);
+  const { requestId } = await claim(session, client);
+  await interruptAck(t, session, { requestId, state: 'completed', result: {} }, client.key, 'SIGINT');
+  await signedStatus(runtime, old.key);
+  await signedStatus(next, client.key);
+});
+
+for (const signal of ['SIGTERM', undefined]) {
+  test(`截图确认送出前${signal ?? '超时'}不会留下未交付的图片`, async t => {
+    const runtime = fixture();
+    const { key } = await bind(runtime);
+    const session = await start(runtime, 'ui.capture_som', {}, signal ? 2500 : 350);
+    const { requestId } = await claim(session, await challenge(session, runtime.deviceId, key));
+    const receipt = { requestId, state: 'completed', result: {}, imageBase64: 'iVBORw0KGgo=' };
+    await interruptAck(t, session, receipt, key, signal);
+    assert.deepEqual(readdirSync(runtime.temp), ['binding']);
+  });
+}

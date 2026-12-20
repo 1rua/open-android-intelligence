@@ -316,11 +316,14 @@ class PhoneControlOverlay(
         val code = "LOCAL_EMERGENCY_STOP"
         stopCode = code
         try {
-            stopNative()
             PhoneLocalControlUiRegistry.notifyEmergencyStop()
         } finally {
-            if (Looper.myLooper() == Looper.getMainLooper()) dismissActivity(code)
-            else main.post { dismissActivity(code) }
+            try {
+                stopNative()
+            } finally {
+                if (Looper.myLooper() == Looper.getMainLooper()) dismissActivity(code)
+                else main.post { dismissActivity(code) }
+            }
         }
     }
 

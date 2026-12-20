@@ -109,6 +109,83 @@ class PhoneControlOverlaySessionTest {
         assertEquals("LOCAL_EMERGENCY_STOP", (afterStop.exceptionOrNull() as ControlRequestException).code)
     }
 
+    @Test fun 后台急停在监听器执行前使旧凭据失效且重连和解锁不能恢复() = runTest {
+        overlay.executing("reading")
+        val previous = registry.screenAccess
+        val stopped = mutableListOf<String?>()
+        registry.observeEmergencyStop { stopped += previous.failure() }.use {
+            val worker = Thread { overlay.emergencyStop() }
+            worker.start()
+            worker.join()
+        }
+        assertEquals(listOf("LOCAL_EMERGENCY_STOP"), stopped)
+        assertEquals(PhoneControlActivity.IDLE, registry.activity.value.status)
+        registry.endActivity()
+        registry.restoreActivity()
+        registry.screenLocked(overlay, true)
+        registry.screenLocked(overlay, false)
+        registry.executing(overlay)
+        assertEquals("LOCAL_EMERGENCY_STOP", registry.screenAccess.failure())
+        assertEquals(PhoneControlActivity.IDLE, registry.activity.value.status)
+        main.idle()
+        assertTrue(manager.registered.isEmpty())
+    }
+
+    @Test fun 遮挡的按下移动或抬起都不能确认暂停或急停() = runTest {
+        overlay.executing("read")
+        overlay.finish("read")
+        for (label in listOf(R.string.phone_overlay_pause, R.string.remote_phone_stop)) {
+            rejectObscuredPress(label)
+            assertEquals(PhoneControlActivity.ACTIVE, registry.activity.value.status)
+        }
+        val pending = async { overlay.confirm("confirm", "ui.tap") }
+        runCurrent()
+        for (label in listOf(R.string.remote_phone_allow, R.string.remote_phone_deny, R.string.remote_phone_stop)) {
+            rejectObscuredPress(label)
+            runCurrent()
+            assertFalse(pending.isCompleted)
+        }
+        press(R.string.remote_phone_allow)
+        assertTrue(pending.await())
+        overlay.finish("confirm")
+    }
+
+    @Test fun 按住允许后滑出按钮再抬起不会给迟到的点击留下确认权限() = runTest {
+        val pending = async { overlay.confirm("slide-out", "ui.tap") }
+        runCurrent()
+        main.idle()
+        val allow = manager.registered.single().buttons().single { it.text == service.getString(R.string.remote_phone_allow) }
+        val outside = allow.width + android.view.ViewConfiguration.get(service).scaledTouchSlop + 1f
+        dispatchTouch(allow, MotionEvent.ACTION_DOWN)
+        dispatchTouch(allow, MotionEvent.ACTION_MOVE, touchX = outside)
+        dispatchTouch(allow, MotionEvent.ACTION_UP, touchX = outside)
+        main.idle()
+        runCurrent()
+        assertFalse(pending.isCompleted)
+        allow.performClick()
+        main.idle()
+        runCurrent()
+        assertFalse(pending.isCompleted)
+        press(R.string.remote_phone_allow)
+        assertTrue(pending.await())
+        overlay.finish("slide-out")
+    }
+
+    private fun rejectObscuredPress(label: Int) {
+        val button = manager.registered.single().buttons().single { it.text == service.getString(label) }
+        button.layout(0, 0, 300, 100)
+        val actions = listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP)
+        for (flag in listOf(MotionEvent.FLAG_WINDOW_IS_OBSCURED, MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED)) {
+            for (obscured in actions) {
+                for (action in actions) dispatchTouch(button, action, if (action == obscured) flag else 0)
+                main.idle()
+                // 系统点击可能迟到，不得复用上次实触的授权。
+                button.performClick()
+            }
+        }
+        assertTrue(button.filterTouchesWhenObscured)
+    }
+
     @Test fun 锁屏和断线收起浮窗但恢复连接后必须本机继续() = runTest {
         overlay.executing("read")
         overlay.finish("read")

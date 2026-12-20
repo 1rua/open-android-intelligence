@@ -1,4 +1,5 @@
 // 仅用于模拟真机边界，所有画面、窗口和敏感信息均为合成数据。
+import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
@@ -72,4 +73,40 @@ export function settingsPage(tree, names, height) {
     tree.nodes.push({ nodeId, parentId: list.nodeId, windowId: 17, bounds, className: 'android.widget.LinearLayout' });
     tree.nodes.push({ nodeId: nodeId + '.0', parentId: nodeId, windowId: 17, bounds, text });
   }
+}
+
+export const writeOps = ['ui.launch_app', 'ui.scroll', 'ui.global_action'];
+
+// 仅替换连接外界的入口。用不同快照编号卡住错误复用、盲点或跨窗口派发。
+export function remote(adjust = () => undefined) {
+  const calls = [];
+  let settings = false;
+  let scrolled = false;
+  let last;
+  async function invoke(command, { temp }) {
+    const { op, args } = command;
+    calls.push(command);
+    const reply = { requestId: marker, deviceId: marker, state: 'completed' };
+    if (op === 'phone.status') reply.result = status();
+    else if (op.endsWith('.query')) reply.result = { records: [{ number: marker, body: marker }], truncated: false };
+    else if (op === 'ui.dump_tree') {
+      last = screen(calls.length, settings, scrolled);
+      reply.result = last;
+    } else if (op === 'ui.capture_som') {
+      reply.imagePath = png(temp);
+      const mapping = args.annotate ? [{ label: 1, nodeId: 'w8:0.1' }] : [];
+      reply.result = { ...screen(calls.length, false, false), annotated: args.annotate,
+        mapping, markedNodeCount: mapping.length, semanticNodeCount: 4 };
+    } else {
+      assert.ok(writeOps.includes(op));
+      assert.equal(args.snapshotId, last.snapshotId);
+      if (op === 'ui.launch_app') settings = true;
+      if (op === 'ui.scroll') scrolled = args.direction === 'forward';
+      if (op === 'ui.global_action') settings = false;
+      reply.result = { performed: true, body: marker };
+    }
+    adjust(command, reply, calls);
+    return reply;
+  }
+  return { invoke, calls };
 }

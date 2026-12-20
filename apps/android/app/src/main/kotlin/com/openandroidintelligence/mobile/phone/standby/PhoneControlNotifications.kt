@@ -1,7 +1,6 @@
 package com.openandroidintelligence.mobile.phone.standby
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -30,6 +29,7 @@ import kotlinx.coroutines.launch
 /** 只在真实操控期间展示，独立于聊天提醒和待命服务，不在通知中暴露请求内容。 */
 internal class PhoneControlNotifications(private val context: Context) {
     private val manager = context.getSystemService(NotificationManager::class.java)
+    private var command: Pair<String, PendingIntent>? = null
 
     fun observe(scope: CoroutineScope, visibility: StateFlow<Boolean>) = scope.launch(Dispatchers.Main.immediate) {
         // 用户从系统设置返回时，重新核对通知和实况权限。
@@ -39,7 +39,9 @@ internal class PhoneControlNotifications(private val context: Context) {
     private fun update(activity: PhoneControlActivityState) {
         try {
             val id = activity.activityId
+            if (command?.first != id) cancelCommand()
             if (id == null || activity.status == PhoneControlActivity.IDLE || !canNotify()) {
+                cancelCommand()
                 manager.cancel(ID)
                 return
             }
@@ -49,8 +51,23 @@ internal class PhoneControlNotifications(private val context: Context) {
                 postLive(id, paused)) return
             manager.notify(ID, notification(id, paused).build())
         } catch (failure: SecurityException) {
+            cancelCommand()
             Log.w(TAG, "PHONE_CONTROL_NOTIFICATION_DENIED " + failure.javaClass.simpleName)
         }
+    }
+
+    private fun cancelCommand() {
+        command?.second?.cancel()
+        command = null
+    }
+
+    private fun actionIntent(id: String, paused: Boolean): PendingIntent {
+        command?.takeIf { it.first == id }?.let { return it.second }
+        val intent = Intent(context, PhoneControlNotificationReceiver::class.java)
+            .setAction(if (paused) RESUME else PAUSE).putExtra(ACTIVITY_ID, id)
+        // 旧按钮不能通过更新参数拿到新一轮标识。只允许本轮通知持有新建的不可变操作。
+        return PendingIntent.getBroadcast(context, ID, intent, PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            .also { command = id to it }
     }
 
     @RequiresApi(36)
@@ -87,10 +104,7 @@ internal class PhoneControlNotifications(private val context: Context) {
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val title = if (paused) UiR.string.phone_control_paused_title else UiR.string.phone_control_active_title
         val button = if (paused) UiR.string.phone_control_resume_action else UiR.string.phone_control_pause_action
-        val command = Intent(context, PhoneControlNotificationReceiver::class.java)
-            .setIdentifier(id).setAction(if (paused) RESUME else PAUSE)
-        val intent = PendingIntent.getBroadcast(context, ID, command, PendingIntent.FLAG_IMMUTABLE)
-        val action = Notification.Action.Builder(null, context.getString(button), intent)
+        val action = Notification.Action.Builder(null, context.getString(button), actionIntent(id, paused))
             .setAuthenticationRequired(paused).build()
         return Notification.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_agent_reply)
@@ -110,11 +124,7 @@ internal class PhoneControlNotifications(private val context: Context) {
         val chip = if (paused) UiR.string.phone_control_paused_chip else UiR.string.phone_control_active_chip
         builder.setShortCriticalText(context.getString(chip))
         if (!paused) builder.setStyle(Notification.ProgressStyle().setProgressIndeterminate(true))
-        @SuppressLint("WrongConstant")
-        val minor = if (Build.VERSION.SDK_INT > 36) 1 else Build.getMinorSdkVersion(Build.VERSION.SDK_INT_FULL)
-        val candidate = LiveUpdateNotifications.Api36.configurePromotion(builder, minor).build()
-        if (candidate.hasPromotableCharacteristics()) return candidate
-        return builder.setColorized(minor != 0).build().takeIf { it.hasPromotableCharacteristics() }
+        return LiveUpdateNotifications.Api36.buildPromoted(builder).takeIf { it.hasPromotableCharacteristics() }
     }
 
     private companion object {
@@ -126,17 +136,16 @@ internal class PhoneControlNotifications(private val context: Context) {
 
 private const val PAUSE = "com.openandroidintelligence.mobile.PAUSE_PHONE_CONTROL"
 private const val RESUME = "com.openandroidintelligence.mobile.RESUME_PHONE_CONTROL"
+private const val ACTIVITY_ID = "phoneControlActivityId"
 
 /** 通知仅可改变当前轮次的暂停状态，迟到、重复或锁屏时的继续操作无效。 */
 class PhoneControlNotificationReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val activity = PhoneLocalControlUiRegistry.activity.value
-        if (activity.activityId == null || intent.identifier != activity.activityId) return
+        val id = intent.getStringExtra(ACTIVITY_ID) ?: return
         when (intent.action) {
-            PAUSE -> if (activity.status == PhoneControlActivity.ACTIVE) PhoneLocalControlUiRegistry.setPaused(true)
-            RESUME -> if (activity.status == PhoneControlActivity.PAUSED &&
-                context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
-            ) PhoneLocalControlUiRegistry.setPaused(false)
+            PAUSE -> PhoneLocalControlUiRegistry.setPaused(true, id)
+            RESUME -> if (context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false)
+                PhoneLocalControlUiRegistry.setPaused(false, id)
         }
     }
 }

@@ -1,44 +1,8 @@
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { marker, png, screen, settingsPage, status, target } from './phone-device-smoke-fixtures.mjs';
+import { marker, remote, settingsPage, target, writeOps } from './phone-device-smoke-fixtures.mjs';
 import { runSmoke } from './phone-device-smoke.mjs';
-
-const writeOps = ['ui.launch_app', 'ui.scroll', 'ui.global_action'];
-
-// 仅替换连接外界的入口。用不同快照编号卡住错误复用、盲点或跨窗口派发。
-function remote(adjust = () => undefined) {
-  const calls = [];
-  let settings = false;
-  let scrolled = false;
-  let last;
-  async function invoke(command, { temp }) {
-    const { op, args } = command;
-    calls.push(command);
-    const reply = { requestId: marker, deviceId: marker, state: 'completed' };
-    if (op === 'phone.status') reply.result = status();
-    else if (op.endsWith('.query')) reply.result = { records: [{ number: marker, body: marker }] };
-    else if (op === 'ui.dump_tree') {
-      last = screen(calls.length, settings, scrolled);
-      reply.result = last;
-    } else if (op === 'ui.capture_som') {
-      reply.imagePath = png(temp);
-      const mapping = args.annotate ? [{ label: 1, nodeId: 'w8:0.1' }] : [];
-      reply.result = { ...screen(calls.length, false, false), annotated: args.annotate,
-        mapping, markedNodeCount: mapping.length, semanticNodeCount: 4 };
-    } else {
-      assert.ok(writeOps.includes(op));
-      assert.equal(args.snapshotId, last.snapshotId);
-      if (op === 'ui.launch_app') settings = true;
-      if (op === 'ui.scroll') scrolled = args.direction === 'forward';
-      if (op === 'ui.global_action') settings = false;
-      reply.result = { performed: true, body: marker };
-    }
-    adjust(command, reply, calls);
-    return reply;
-  }
-  return { invoke, calls };
-}
 
 async function check(options, alter) {
   const { invoke, calls } = remote(alter);
@@ -62,7 +26,7 @@ test('默认只读并最小查询，能验证标注与未标注的完整 PNG，�
     assert.equal(report.checks['ui.capture_som'].width, 1);
     assert.equal(report.checks['ui.dump_tree'].count, 4);
     for (const op of ['notifications.query', 'sms.query', 'call_log.query']) {
-      assert.deepEqual(report.checks[op], { verdict: 'VERIFIED', count: 1 });
+      assert.deepEqual(report.checks[op], { verdict: 'VERIFIED', count: 1, truncated: false });
       assert.deepEqual(report.calls.find(call => call.op === op).args, { limit: 1 });
     }
   }
@@ -207,14 +171,47 @@ test('仅显式控制才打开设置，逐次核对活动列表与新快照，�
   assert.equal(report.calls.at(-1).op, 'ui.dump_tree');
 });
 
-test('锁屏与急停仅查状态，权限关闭时不读取对应数据，手动确认模式不触发写操作', async () => {
-  for (const flag of ['locked', 'emergencyStopped']) {
-    const report = await check({ control: true }, ({ op }, reply) => {
-      if (op === 'phone.status') reply.result[flag] = true;
-    });
-    assert.equal(report.verdict, 'BLOCKED');
-    assert.deepEqual(report.calls.map(c => c.op), ['phone.status']);
+test('锁屏时由手机核对待命授权，只接受三项真实读取回执，屏幕始终禁用', async () => {
+  const report = await check({ control: true }, ({ op }, { result }) => {
+    if (op === 'phone.status') result.locked = true;
+    if (op.endsWith('.query')) result.truncated = true;
+  });
+  const queries = ['notifications.query', 'sms.query', 'call_log.query'];
+  assert.deepEqual(report.calls.map(call => call.op), ['phone.status', ...queries]);
+  for (const op of queries) {
+    assert.deepEqual(report.checks[op], { verdict: 'VERIFIED', count: 1, truncated: true });
   }
+  assert.equal(report.checks['ui.dump_tree'].reason, 'SCREEN_DEVICE_LOCKED');
+  assert.equal(report.checks.control.verdict, 'BLOCKED');
+  assert.equal(report.verdict, 'BLOCKED');
+});
+
+test('手机未批准锁屏待命读取时立即停止，不能把拒绝当作空数据', async () => {
+  const report = await check({}, ({ op }, reply) => {
+    if (op === 'phone.status') reply.result.locked = true;
+    if (op === 'notifications.query') Object.assign(reply, { state: 'denied', error: 'SCREEN_DEVICE_LOCKED' });
+  });
+  assert.deepEqual(report.calls.map(call => call.op), ['phone.status', 'notifications.query']);
+  assert.equal(report.checks['notifications.query'].verdict, 'BLOCKED');
+  assert.equal(report.checks['notifications.query'].count, undefined);
+});
+
+test('数据查询缺少布尔截断标志时不报告通过', async () => {
+  for (const value of [undefined, 'false', null]) {
+    const report = await check({}, ({ op }, { result }) => {
+      if (op === 'sms.query') result.truncated = value;
+    });
+    assert.equal(report.checks['sms.query'].verdict, 'FAILED');
+    assert.equal(report.calls.at(-1).op, 'sms.query');
+  }
+});
+
+test('急停仅查状态，权限关闭时不读取对应数据，手动确认模式不触发写操作', async () => {
+  const stopped = await check({ control: true }, ({ op }, reply) => {
+    if (op === 'phone.status') reply.result.emergencyStopped = true;
+  });
+  assert.equal(stopped.verdict, 'BLOCKED');
+  assert.deepEqual(stopped.calls.map(c => c.op), ['phone.status']);
   const report = await check({ control: true }, ({ op }, reply) => {
     if (op !== 'phone.status') return;
     reply.result.permissions.readSms = false;
@@ -285,7 +282,7 @@ test('前台窗口变化、确认弹窗、列表消失及未观察到滚动均�
 });
 
 test('没有成功回执、返回未执行或返回结果不明均不重做动作', async () => {
-  for (const state of ['awaiting_confirmation', 'outcome_unknown', 'failed', 'denied', 'completed']) {
+  for (const state of ['awaiting_confirmation', 'running', 'outcome_unknown', 'failed', 'denied', 'completed']) {
     const report = await check({ control: true }, ({ op }, reply) => {
       if (op !== 'ui.launch_app') return;
       reply.state = state;
@@ -293,6 +290,7 @@ test('没有成功回执、返回未执行或返回结果不明均不重做动�
       reply.error = marker;
     });
     assert.notEqual(report.verdict, 'VERIFIED');
+    if (state === 'running') assert.equal(report.checks.control.state, 'running');
     assert.deepEqual(report.effects.map(e => e.op), ['ui.launch_app']);
     assert.equal(report.calls.at(-1).op, 'ui.launch_app');
   }

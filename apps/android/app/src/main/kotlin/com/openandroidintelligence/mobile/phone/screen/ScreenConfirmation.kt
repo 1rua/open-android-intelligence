@@ -19,14 +19,20 @@ internal fun screenConfirmation(context: Context, controller: String, foreground
 
 private fun Context.describe(action: ScreenAction): String = when (action) {
     is ScreenAction.Click -> getString(R.string.phone_action_tap, point(action.nodeId, action.x, action.y))
-    is ScreenAction.LongPress -> getString(R.string.phone_action_long_press,
-        point(action.nodeId, action.x, action.y), action.durationMs)
+    is ScreenAction.LongPress -> longPress(action)
     is ScreenAction.Drag -> getString(R.string.phone_action_drag, action.x, action.y, action.endX, action.endY)
     is ScreenAction.Swipe -> getString(R.string.phone_action_swipe, action.x, action.y, action.endX, action.endY)
     is ScreenAction.SetText -> getString(R.string.phone_action_input, target(action.nodeId), action.text.length)
     is ScreenAction.Scroll -> getString(R.string.phone_action_scroll, target(action.nodeId), direction(action.direction))
     is ScreenAction.Global -> getString(R.string.phone_action_navigation, systemAction(action.globalAction))
     is ScreenAction.LaunchApp -> getString(R.string.phone_action_launch, action.packageName)
+}
+
+/** 系统节点长按由目标应用处理，只有坐标手势会向系统提交指定的时长。 */
+private fun Context.longPress(action: ScreenAction.LongPress): String {
+    val target = point(action.nodeId, action.x, action.y)
+    return if (action.nodeId != null) getString(R.string.phone_action_long_press_node, target)
+    else getString(R.string.phone_action_long_press, target, action.durationMs)
 }
 
 private fun Context.point(node: String?, x: Int?, y: Int?) =

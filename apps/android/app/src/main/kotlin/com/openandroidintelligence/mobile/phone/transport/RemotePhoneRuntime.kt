@@ -202,7 +202,9 @@ internal class RemotePhoneRuntime(
             { credentials.binding(access.account, owner) },
             { key -> requireCurrent(); credentials.bind(access.account, owner, key) })
         val dispatcher = PhoneDispatcher(this, owner, book, runtime.clock, requireCurrent, requests) { request, id, check, effect, waiting ->
-            actions.execute(request.operation, request.args, id, check, effect, waiting, channel.scope.hostDeviceId)
+            actions.execute(request.operation, request.args, id, check, effect, waiting, channel.scope.hostDeviceId) {
+                account.account.value == access.account && account.hostStandbyEnabled.value && account.standbyActive.value
+            }
         }
         val target = Selection(access.account, channel.scope.hostDeviceId)
         try {

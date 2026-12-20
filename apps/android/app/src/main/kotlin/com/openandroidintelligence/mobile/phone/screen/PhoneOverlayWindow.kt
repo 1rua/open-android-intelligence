@@ -115,10 +115,10 @@ internal class PhoneOverlayWindow(private val manager: WindowManager) {
         layout.getLocationOnScreen(location)
         val (left, top) = location
         val actual = ScreenBounds(left, top, left + layout.width, top + layout.height)
-        record(screen, actual, params.x == 0 && params.y == 0 && !layout.screenControls)
+        record(screen, actual, layout.confirming, params.x == 0 && params.y == 0)
     }
 
-    private fun record(screen: ScreenDisplay, actual: ScreenBounds, initial: Boolean) {
+    private fun record(screen: ScreenDisplay, actual: ScreenBounds, confirming: Boolean, initial: Boolean) {
         if (display == screen && protectedBounds == actual) return
         if (!actual.inside(screen)) {
             if (protectedBounds != pendingBounds) pending()
@@ -126,9 +126,8 @@ internal class PhoneOverlayWindow(private val manager: WindowManager) {
         }
         display = screen
         protectedBounds = actual
-        // 保留历史确认区。移动后按实际矩形遮挡，拖到屏幕底部也不会遮住整屏。
-        val region = if (initial) ScreenBounds(0, 0, screen.widthPixels, actual.bottom) else actual
-        remember(screen, region)
+        // 历史只保留可能含本机确认内容的位置，普通控制条移动后按当前范围遮蔽。
+        if (confirming) remember(screen, if (initial) ScreenBounds(0, 0, screen.widthPixels, actual.bottom) else actual)
         changed()
     }
 
@@ -158,7 +157,10 @@ internal class PhoneOverlayWindow(private val manager: WindowManager) {
         val current = view
         if (current != null) inspect(current)
         val ready = secure && screen == display && protectedBounds != pendingBounds && current?.moving != true
-        return LocalUiCaptureProtection(changes.value, screen, changedAt, history[screen].orEmpty().toList(), ready)
+        val regions = history[screen].orEmpty().toMutableList()
+        val actual = protectedBounds
+        if (actual != null && actual.inside(screen) && regions.none { it.contains(actual) }) regions.add(actual)
+        return LocalUiCaptureProtection(changes.value, screen, changedAt, regions, ready)
     }
 
     private fun inspect(current: PhoneControlOverlayView) {

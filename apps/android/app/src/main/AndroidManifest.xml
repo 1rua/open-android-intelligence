@@ -4,18 +4,10 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <permission android:name="${applicationId}.permission.SMS_SENT" android:protectionLevel="signature" />
-    <uses-permission android:name="${applicationId}.permission.SMS_SENT" />
-    <uses-permission android:name="android.permission.READ_SMS" />
-    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
-    <uses-permission android:name="android.permission.READ_CALL_LOG" />
-    <uses-permission android:name="android.permission.SEND_SMS" />
-    <!-- 短信能力按设备实际支持情况启用，客户端本身不要求电话硬件。 -->
-    <uses-feature android:name="android.hardware.telephony" android:required="false" />
+    <!-- 聊天历史预取使用持久任务，两个分发版本均须支持系统重启后恢复。 -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
 
@@ -26,7 +18,6 @@
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
         <!-- 初始引导在打开设置前需要查询这些系统入口是否存在。 -->
-        <intent><action android:name="android.settings.ACCESSIBILITY_SETTINGS" /></intent>
         <intent><action android:name="android.settings.VOICE_INPUT_SETTINGS" /></intent>
         <intent><action android:name="android.settings.MANAGE_DEFAULT_APPS_SETTINGS" /></intent>
         <intent><action android:name="android.settings.SETTINGS" /></intent>
@@ -116,43 +107,9 @@
             android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.OpenAndroidIntelligence" />
         <service
-            android:name=".RemoteHostStandbyService"
-            android:exported="false"
-            android:stopWithTask="false"
-            android:foregroundServiceType="specialUse">
-            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="用户主动开启后台任务后，维持手机到已选电脑的出站连接，接收受本机授权约束的手机操作请求" />
-        </service>
-        <receiver android:name=".RemoteHostBootReceiver" android:exported="false">
-            <intent-filter>
-                <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-            </intent-filter>
-        </receiver>
-        <service
             android:name=".AgentSessionForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
-        <service
-            android:name="com.openandroidintelligence.screen.ScreenAccessibilityService"
-            android:exported="true"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/oai_screen_accessibility" />
-        </service>
-        <!-- 沿用系统登记的组件名，已有通知使用权在覆盖安装后仍然有效。 -->
-        <service
-            android:name="com.openandroidintelligence.notifications.OpenAndroidIntelligenceNotificationListenerService"
-            android:exported="true"
-            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
-            <intent-filter>
-                <action android:name="android.service.notification.NotificationListenerService" />
-            </intent-filter>
-        </service>
         <service android:name=".assistant.AssistantBridgeService" android:exported="false" />
         <!--
             系统数字助理（VoiceInteractionService / VoiceInteractionSessionService）。

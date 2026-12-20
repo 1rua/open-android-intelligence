@@ -81,10 +81,10 @@ async function handle(request, response, exchange, done) {
   } catch (error) {
     return reply(response, error.message === 'BODY_TOO_LARGE' ? 413 : 400);
   }
-  if (Date.now() >= exchange.job.expiresAtMs) return reply(response, 408);
+  if (response.destroyed || Date.now() >= exchange.job.expiresAtMs) return reply(response, 408);
   const output = request.url === '/oai/claim' ? exchange.claim(input) : exchange.result(input);
   // 最后一片先写完确认，避免本机关闭连接打断 Remote 对回执的读取。
-  if (output.receipt) response.once('finish', () => done(output.receipt));
+  if (output.receipt || output.error) response.once('finish', () => done(output));
   reply(response, output.status, output.body);
 }
 
@@ -121,7 +121,8 @@ export async function runPhone(command, runtime = {}) {
   const job = { op, args, requestId: randomUUID(), expiresAtMs: Date.now() + timeoutMs };
   const exchange = new Exchange(job, options);
   try {
-    return await serve(exchange, options);
+    const acknowledged = await serve(exchange, options);
+    return exchange.complete(acknowledged);
   } catch (error) {
     const code = error.code === 'EADDRINUSE' ? 'PORT_BUSY' : error.message;
     return {

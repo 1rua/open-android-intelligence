@@ -110,13 +110,12 @@ class RemoteRuntime(
     internal val hotAttachments get() = swappableWorkspace?.attachments
     internal val hotMediaSource get() = swappableWorkspace?.mediaSource
     internal val hotCatalog get() = swappableWorkspace?.catalog
-    internal var activeThreadRef: AtomicReference<String?>? = null
-    internal var workspaceOwnerJob: Job? = null
+    // 会话归属、镜像和媒体句柄一起发布，读取时取一次快照，避免工作区切换期间混用。
+    @Volatile internal var localWorkspace: LocalWorkspaceHandles? = null
+    internal val activeThreadRef get() = localWorkspace?.activeThread
+    internal val ownerConversationScope get() = localWorkspace?.scope
     internal var ownerAttachmentDraftState: RemoteAttachmentCoordinator.DraftState? = null
-    internal var ownerMirror: EncryptedConversationMirror? = null
-    internal var ownerMedia: EncryptedHistoryMediaCache? = null
     internal var ownerMediaSource: RemoteAuthenticatedMediaSource? = null
-    internal var ownerConversationScope: ConversationScope? = null
 
     internal val quickControl = RemoteQuickControlRuntime(
         scope = scope,

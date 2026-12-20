@@ -124,14 +124,12 @@ internal object SomImageRenderer {
         var verified = false
         try {
             currentCoroutineContext().ensureActive()
-            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                ?: throw ControlRequestException("SCREEN_CAPTURE_ENCODING_FAILED")
-            try {
-                if (decoded.width != software.width || decoded.height != software.height) {
-                    throw ControlRequestException("SCREEN_CAPTURE_GEOMETRY_MISMATCH")
-                }
-            } finally {
-                decoded.recycle()
+            // 编码器已生成 PNG，只读图片头复核尺寸，避免再分配一张全屏像素图。
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) throw ControlRequestException("SCREEN_CAPTURE_ENCODING_FAILED")
+            if (bounds.outWidth != software.width || bounds.outHeight != software.height) {
+                throw ControlRequestException("SCREEN_CAPTURE_GEOMETRY_MISMATCH")
             }
             return SomRenderedImage(bytes, mapping).also { verified = true }
         } finally {

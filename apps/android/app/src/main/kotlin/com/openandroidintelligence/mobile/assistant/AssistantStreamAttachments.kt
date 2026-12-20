@@ -73,7 +73,7 @@ internal class AssistantStreamAttachments(
                 try {
                     client.reply.send(AssistantScreenImportIpc.resultMessage(request, token, draftId))
                 } catch (failure: RemoteException) {
-                    Log.w("AssistantBridge", "助手未收到截图导入结果", failure)
+                    Log.w("AssistantBridge", "ASSISTANT_SCREEN_REPLY_FAILED:" + failure.javaClass.simpleName)
                 }
             }
         }
@@ -158,7 +158,7 @@ internal class AssistantStreamAttachments(
         notice: String, onReadFailed: () -> Boolean, failure: Exception,
     ) = withContext(Dispatchers.Main) {
         if (!isCurrent()) return@withContext
-        Log.w("AssistantBridge", "助理附件导入失败", failure)
+        Log.w("AssistantBridge", "ASSISTANT_ATTACHMENT_READ_FAILED:" + failure.javaClass.simpleName)
         if (onReadFailed()) publish(notice)
     }
 
@@ -166,7 +166,7 @@ internal class AssistantStreamAttachments(
         try {
             fd.close()
         } catch (failure: IOException) {
-            Log.w("AssistantBridge", "ASSISTANT_PIPE_CLOSE_FAILED", failure)
+            Log.w("AssistantBridge", "ASSISTANT_PIPE_CLOSE_FAILED:" + failure.javaClass.simpleName)
         }
     }
 }

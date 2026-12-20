@@ -1,10 +1,10 @@
-import { randomUUID } from 'node:crypto';
-import { chmodSync, lstatSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, readFileSync, realpathSync, renameSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { port } from './exchange.mjs';
+import { stagePrivateFile } from './private-file.mjs';
 
 const remote = 'ds-harness-remote';
 const filename = 'cordis.patch.yml';
@@ -250,20 +250,20 @@ export function configure(apply, home = webHome(), parser) {
   if (![0o600, 0o640, 0o644].includes(mode)) throw Error('PROFILE_PERMISSIONS');
   const text = readPatch(file, false, mode);
   const next = prepare(text, yaml, profile, mode);
-  if (text === next) return { port, status: 'already_configured' };
+  if (text === next) return { port, status: 'already_configured', activation: 'unverified' };
   if (!apply) return { port, status: 'ready' };
   writePatch({ profile, base, file, override, text, next, mode, yaml });
-  return { port, status: 'configured' };
+  return { port, status: 'configured', activation: 'reload_required' };
 }
 
 function writePatch({ profile, base, file, override, text, next, mode, yaml }) {
-  const temporary = join(profile, '.' + randomUUID() + '.pending');
   // 临时文件先保持私有。仅在原件核对通过后沿用原权限，避免受当前进程的 umask 影响。
-  writeFileSync(temporary, next, { mode: 0o600, flag: 'wx', flush: true });
-  if (next !== prepare(text, yaml, profile, mode)) throw Error('PROFILE_CHANGED');
-  if (text !== readPatch(file, false, mode) || override !== readPatch(base, true)) throw Error('PROFILE_CHANGED');
-  if (checkOwner(temporary) !== mode) chmodSync(temporary, mode);
-  if (next !== readPatch(temporary, false, mode)) throw Error('PROFILE_CHANGED');
-  renameSync(temporary, file);
+  stagePrivateFile(profile, next, temporary => {
+    if (next !== prepare(text, yaml, profile, mode)) throw Error('PROFILE_CHANGED');
+    if (text !== readPatch(file, false, mode) || override !== readPatch(base, true)) throw Error('PROFILE_CHANGED');
+    if (checkOwner(temporary) !== mode) chmodSync(temporary, mode);
+    if (next !== readPatch(temporary, false, mode)) throw Error('PROFILE_CHANGED');
+    renameSync(temporary, file);
+  });
   if (next !== readPatch(file, false, mode)) throw Error('PROFILE_CHANGED');
 }

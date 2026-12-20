@@ -135,7 +135,7 @@ class SomScreenshotApiRouteTest {
         }
     }
 
-    @Test @Config(sdk = [31, 32, 33]) fun 无根浮层只有同时满足归属和几何证明才允许整屏取帧() = runTest {
+    @Test @Config(sdk = [31, 32, 33]) fun 卸载编号不能证明归属且本机浮层还需核实几何才允许整屏取帧() = runTest {
         val overlayType = AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY
         withService { service ->
             windowsForRead = { listOf(window(17, targetRoot()), window(18, type = overlayType, bounds = Rect(10, 5, 30, 25))) }
@@ -143,11 +143,16 @@ class SomScreenshotApiRouteTest {
             assertEquals(0, displayCalls)
 
             ScreenAccessibilityConnection.overlayDetached(18)
-            windowsForRead = { listOf(window(17, targetRoot()), window(18, type = overlayType, bounds = Rect(10, 5, 30, 65))) }
             assertEquals("SCREEN_REDACTION_UNPROVABLE", captureFailure(service))
             assertEquals(0, displayCalls)
 
-            windowsForRead = { listOf(window(17, targetRoot()), window(18, type = overlayType, bounds = Rect(10, 5, 30, 25))) }
+            fun own(bottom: Int) = window(18, targetRoot().apply { packageName = service.packageName }, overlayType,
+                Rect(10, 5, 30, bottom))
+            windowsForRead = { listOf(window(17, targetRoot()), own(65)) }
+            assertEquals("SCREEN_REDACTION_UNPROVABLE", captureFailure(service))
+            assertEquals(0, displayCalls)
+
+            windowsForRead = { listOf(window(17, targetRoot()), own(25)) }
             assertEquals("SCREEN_CAPTURE_FAILED", captureFailure(service))
             assertEquals(1, displayCalls)
             assertEquals(0, windowCalls)

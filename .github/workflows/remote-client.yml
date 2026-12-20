@@ -69,6 +69,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       runs_fast: ${{ steps.impact.outputs.runs_fast }}
+      runs_distribution: ${{ steps.impact.outputs.runs_distribution }}
       runs_remote: ${{ steps.impact.outputs.runs_remote }}
       runs_android_preflight: ${{ steps.impact.outputs.runs_android_preflight }}
       runs_android_app_compile: ${{ steps.impact.outputs.runs_android_app_compile }}
@@ -172,6 +173,19 @@ jobs:
           npm test
           npm run typecheck
           node --import tsx tools/generate-palettes.mjs --check
+
+      - uses: actions/setup-java@v6
+        if: needs.changes.outputs.runs_distribution == 'true'
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: ./.github/actions/android-sdk
+        if: needs.changes.outputs.runs_distribution == 'true'
+
+      - name: 用测试证书验证签名、重压缩和安装包体积边界
+        if: needs.changes.outputs.runs_distribution == 'true'
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s apps/android/tools -p 'test_distribution_apk.py'
 
       - name: CI planning helpers
         run: |

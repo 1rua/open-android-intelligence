@@ -99,6 +99,25 @@ class PhoneControlOverlayMoveTest {
         assertEquals(PhoneControlActivity.ACTIVE, registry.activity.value.status)
     }
 
+    @Test fun 仅保留当前执行条的遮蔽范围且跨轮次不遗留拖动轨迹() = runTest {
+        overlay.executing("first")
+        layout()
+        toggle(R.string.phone_overlay_collapse).performClick()
+        layout()
+        val compact = checkNotNull(overlay.captureProtection())
+        assertTrue(compact.ready)
+        assertEquals(listOf(overlay.protectedBounds), compact.maskedRegions)
+        overlay.finish("first")
+        main.idleFor(Duration.ofSeconds(31))
+        assertTrue(manager.registered.isEmpty())
+        assertTrue(checkNotNull(overlay.captureProtection()).maskedRegions.isEmpty())
+        overlay.executing("next")
+        layout()
+        val next = checkNotNull(overlay.captureProtection())
+        assertTrue(next.ready && next.generation > compact.generation)
+        assertEquals(listOf(overlay.protectedBounds), next.maskedRegions)
+    }
+
     @Test fun 无障碍方向动作可移动窗口且旋转重新限制可用区域() = runTest {
         overlay.executing("move")
         layout()

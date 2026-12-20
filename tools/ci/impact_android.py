@@ -35,6 +35,16 @@ ANDROID_MODULE_LANES = {
     "gateway-client": "gateway",
 }
 
+# 分发签名检查依赖真实 SDK。只测量安装占用的 Node 用例由快速门禁直接运行。
+DISTRIBUTION_INPUTS = {
+    "tools/build_distribution_apk.sh", "tools/distribution_apk.py", "tools/test_distribution_apk.py",
+    "tools/verify-debug-signing.sh", "tools/app_release_metadata.py",
+}
+FAST_INPUTS = {
+    "tools/sync_release_tag.py", "tools/test_sync_release_tag.py",
+    "tools/measure-installed-apk.mjs", "tools/measure-installed-apk.test.mjs", "tools/InstalledApkStorageProbe.java",
+}
+
 
 def classify_android(
     path: str, lanes: dict[str, bool], sections: set[str], repository: Path,
@@ -49,7 +59,10 @@ def classify_android(
     if rest.startswith("app/"):
         _mark_android_app(path, rest, lanes, sections, repository)
         return True
-    if rest in {"tools/sync_release_tag.py", "tools/test_sync_release_tag.py"}:
+    if rest in DISTRIBUTION_INPUTS:
+        lanes["fast"] = lanes["distribution"] = True
+        return True
+    if rest in FAST_INPUTS:
         lanes["fast"] = True
         return True
     # 其余发布工具由发布工作流验证。

@@ -1,17 +1,30 @@
 // 只读测量分发成品。--initialized 表示测试人已确认首次启动完成。
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
 const project = resolve(import.meta.dirname, '../../..');
 const sdk = process.env.ANDROID_SDK_ROOT || process.env.ANDROID_HOME || join(project, '.toolchains/android-sdk');
-const buildTools = join(sdk, 'build-tools', process.env.ANDROID_BUILD_TOOLS_VERSION || '37.0.0');
 const packageName = 'com.openandroidintelligence.mobile';
 const abi = 'arm64-v8a';
 const installedLimit = 80_000_000;
 const apkLimit = 30_000_000;
+
+// 默认选择已安装的最新完整正式版。显式指定时不得静默切换到另一版工具。
+export function findBuildTools(sdkRoot, version) {
+  const root = join(sdkRoot, 'build-tools');
+  const versions = version ? [version] : readdirSync(root)
+    .filter(name => /^\d+\.\d+\.\d+$/.test(name))
+    .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
+  for (const name of versions) {
+    const directory = join(root, name);
+    const present = tool => statSync(join(directory, tool), { throwIfNoEntry: false })?.isFile();
+    if (['aapt2', 'apksigner', 'd8'].every(present)) return directory;
+  }
+  throw new Error('未找到可用的 Android 构建工具，请检查 SDK 和 ANDROID_BUILD_TOOLS_VERSION');
+}
 
 function run(command, args, input) {
   return execFileSync(command, args, {
@@ -24,6 +37,7 @@ function sha256(bytes) {
 }
 
 export function inspectApk(path, replica = false) {
+  const buildTools = findBuildTools(sdk, process.env.ANDROID_BUILD_TOOLS_VERSION);
   const apk = resolve(path);
   const bytes = readFileSync(apk);
   const badging = run(join(buildTools, 'aapt2'), ['dump', 'badging', apk]);
@@ -39,6 +53,7 @@ export function inspectApk(path, replica = false) {
 }
 
 function compileProbe() {
+  const buildTools = findBuildTools(sdk, process.env.ANDROID_BUILD_TOOLS_VERSION);
   const scratch = join(project, 'tmp');
   mkdirSync(scratch, { recursive: true });
   const directory = mkdtempSync(join(scratch, 'storage-probe-'));

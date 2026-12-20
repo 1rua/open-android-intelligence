@@ -204,8 +204,8 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
             }
             return x to y
         }
-        private fun duration(ms: Long): Long = ms.also {
-            if (it !in 50..3000) throw ScreenOperationException("SCHEMA_INVALID")
+        private fun duration(ms: Long, minimum: Long = 50): Long = ms.also {
+            if (it !in minimum..3000) throw ScreenOperationException("SCHEMA_INVALID")
         }
         private fun semantic(id: String, kind: NativeNodeAction, text: String? = null): Boolean {
             val target = node(id)
@@ -234,7 +234,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
 
         private suspend fun performCurrent(): Boolean = when (action) {
             is ScreenAction.Click -> press(action.nodeId, action.x, action.y, null)
-            is ScreenAction.LongPress -> press(action.nodeId, action.x, action.y, duration(action.durationMs))
+            is ScreenAction.LongPress -> press(action.nodeId, action.x, action.y, duration(action.durationMs, 500))
             is ScreenAction.SetText -> setText(action)
             is ScreenAction.Scroll -> semantic(action.nodeId, scrollAction(action.direction))
             is ScreenAction.Swipe -> move(action.x, action.y, action.endX, action.endY, action.durationMs, false)
@@ -250,7 +250,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
             }
             val coordinate = point(x, y)
             guard()
-            return runtime.gesture(listOf(coordinate), hold?.coerceAtLeast(500) ?: 100, generation, dispatch)
+            return runtime.gesture(listOf(coordinate), hold ?: 100, generation, dispatch)
         }
 
         private suspend fun move(x: Int, y: Int, endX: Int, endY: Int, durationMs: Long, drag: Boolean): Boolean {

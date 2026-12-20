@@ -43,6 +43,7 @@ import com.openandroidintelligence.conversation.components.SettingsSegmentedList
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 import com.openandroidintelligence.mobile.ConversationBubbleSettingsItem
+import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.mobile.LiveUpdatesSettingsItem
 import com.openandroidintelligence.mobile.onboarding.BACKGROUND_ACCESS
 import com.openandroidintelligence.mobile.onboarding.PermissionEntry
@@ -75,12 +76,14 @@ fun PermissionsScreen(
             )
             PermissionGroups(entries, statuses, onRequestPermission, onOpenSystemSettings)
             if (entries.any { it.id == "notifications" }) NotificationOptions()
-            PermissionHeading(stringResource(UiR.string.perm_notice_title))
-            Text(
-                stringResource(UiR.string.perm_notice_body),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (BuildConfig.ALLOW_PHONE_CONTROL) {
+                PermissionHeading(stringResource(UiR.string.perm_notice_title))
+                Text(
+                    stringResource(UiR.string.perm_notice_body),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
         OnboardingNextAction(stringResource(UiR.string.perm_action_next), "onboarding-permissions-next", onNext) {
             TextButton(

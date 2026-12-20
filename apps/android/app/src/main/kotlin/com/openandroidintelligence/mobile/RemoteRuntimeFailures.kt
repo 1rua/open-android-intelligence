@@ -115,7 +115,12 @@ internal inline fun logWorkspaceCleanupFailure(code: String, action: () -> Unit)
 
 internal fun logRecoverableWorkspaceCleanupFailure(code: String, failure: Throwable) {
     if (failure is CancellationException) throw failure
-    Log.w("RemoteRuntime", code, failure)
+    logRemoteRuntimeFailure(code, failure)
+}
+
+/** 远端异常和存储异常可能携带会话正文或文件位置，只记录固定事件和异常类型。 */
+internal fun logRemoteRuntimeFailure(code: String, failure: Throwable) {
+    Log.w("RemoteRuntime", code + ":" + failure.javaClass.simpleName)
 }
 
 internal inline fun logManualReconnectCleanupFailure(code: String, action: () -> Unit) {

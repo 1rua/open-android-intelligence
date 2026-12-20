@@ -132,7 +132,12 @@ internal class ScreenActionTarget(private val saved: ScreenControlSnapshot, priv
         if (protected != null && overlaps(selected.bounds, protected) && !canScrollUnderOverlay(window, selected, protected))
             throw ScreenOperationException("SCREEN_LOCAL_UI_PROTECTED")
         if (window.id != selected.windowId) stale()
-        if (current.targets.any { it.layer > window.layer && it.bounds.coversCenter(selected.bounds) }) stale()
+        if (current.covered(window, selected.bounds) { cover ->
+                // 语义滚动直接作用于已复核的列表，不会向本机控制条注入触摸。
+                val localScroll = cover.id in current.ownOverlayIds && protected != null &&
+                    protected.contains(cover.bounds) && canScrollUnderOverlay(window, selected, protected)
+                localScroll || cover.stableSystemEdge(selected.bounds)
+            }) stale()
     }
 
     private fun canScrollUnderOverlay(window: ScreenWindowState, selected: ScreenNode, bounds: ScreenBounds) =
@@ -143,12 +148,23 @@ internal class ScreenActionTarget(private val saved: ScreenControlSnapshot, priv
         target.left + (target.right - target.left) / 2 in left until right &&
             target.top + (target.bottom - target.top) / 2 in top until bottom
 
+    /** 不让已有的系统边栏阻断整行操作。新增、移动、占据中心或不贴边的遮挡仍需重新观察。 */
+    private fun ScreenWindowState.stableSystemEdge(target: ScreenBounds): Boolean {
+        if (type != AccessibilityWindowInfo.TYPE_SYSTEM || active || focused || bounds.coversCenter(target)) return false
+        if (original.windows?.targets?.contains(this) != true) return false
+        val display = expected.display
+        return bounds.left == 0 || bounds.top == 0 || bounds.right == display.widthPixels || bounds.bottom == display.heightPixels
+    }
+
+    private fun ObservedWindows.covered(active: ScreenWindowState, area: ScreenBounds,
+        allowed: (ScreenWindowState) -> Boolean = { false }): Boolean =
+        (targets + auxiliary).any { it.id != active.id && it.layer >= active.layer && overlaps(area, it.bounds) && !allowed(it) }
+
     private fun verifyCoverage(current: ObservedWindows, active: ScreenWindowState, area: ScreenBounds) {
         if (!ScreenBounds(0, 0, expected.display.widthPixels, expected.display.heightPixels).contains(area))
             throw ScreenOperationException("SCREEN_COORDINATES_INVALID")
         if (!active.bounds.contains(area)) stale()
-        val covering = current.targets + current.auxiliary
-        if (covering.any { it.id != active.id && it.layer >= active.layer && overlaps(area, it.bounds) }) stale()
+        if (current.covered(active, area)) stale()
         if (PhoneLocalControlUiRegistry.current?.protectedBounds?.let { overlaps(it, area) } == true) {
             throw ScreenOperationException("SCREEN_LOCAL_UI_PROTECTED")
         }

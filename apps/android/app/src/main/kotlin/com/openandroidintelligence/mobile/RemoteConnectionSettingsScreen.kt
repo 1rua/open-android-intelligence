@@ -218,6 +218,7 @@ internal fun RemoteConnectionSettingsScreen(
 /** 主机列表保留浏览选中态。受控连接只显示实际正在探测的电脑。 */
 @Composable
 internal fun PhoneConnectionStatus(runtime: RemoteRuntime, state: AgentConnectionState) {
+    if (!BuildConfig.ALLOW_PHONE_CONTROL) return
     val phone = runtime.remotePhone ?: return
     val current by phone.connected.collectAsState()
     val id = current?.takeIf { it.account == state.account }?.hostId
@@ -232,6 +233,7 @@ internal fun PhoneConnectionStatus(runtime: RemoteRuntime, state: AgentConnectio
 /** 开关只写入本次账号授权，手机动作仍由本机权限决定。 */
 @Composable
 internal fun RemoteHostStandbySetting(runtime: RemoteRuntime, account: RemoteActiveAccount?) {
+    if (!BuildConfig.ALLOW_PHONE_CONTROL) return
     val connection = runtime.accountRuntime
     val active by connection.account.collectAsState()
     val failure by connection.clientFailureSnapshot.collectAsState()
@@ -260,8 +262,7 @@ internal fun RemoteHostStandbySetting(runtime: RemoteRuntime, account: RemoteAct
     )
 }
 
-private fun standbyEditable(failed: Boolean, checked: Boolean, pending: Boolean) =
-    BuildConfig.ALLOW_PHONE_CONTROL && (!failed || checked) && !pending
+private fun standbyEditable(failed: Boolean, checked: Boolean, pending: Boolean) = (!failed || checked) && !pending
 
 @Composable
 private fun AccountManagement(accountId: String?, onLogout: () -> Unit) {

@@ -5,7 +5,7 @@ import com.openandroidintelligence.control.ScreenReadQuery
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.screen.ScreenCommand
-import java.time.Instant
+import java.time.OffsetDateTime
 import java.time.format.DateTimeParseException
 
 internal fun invalid(): Nothing = throw PhoneFailure("SCHEMA_INVALID")
@@ -40,7 +40,7 @@ internal class PhoneArguments(private val args: JsonValue.JObject) {
         val limit = int("limit", 1..100) ?: 50
         val query = string("query", 2048, allowEmpty = true).orEmpty()
         val after = try {
-            string("receivedAfter")?.let { Instant.parse(it).toEpochMilli() }
+            string("receivedAfter")?.let { OffsetDateTime.parse(it).toInstant().toEpochMilli() }
         } catch (failure: DateTimeParseException) {
             throw PhoneFailure("SCHEMA_INVALID").initCause(failure)
         } catch (failure: ArithmeticException) {
@@ -107,13 +107,14 @@ internal class PhoneArguments(private val args: JsonValue.JObject) {
     }
 
     private fun tap(longPress: Boolean): ScreenAction {
-        if (longPress) only("snapshotId", "nodeId", "x", "y", "durationMs")
-        else only("snapshotId", "nodeId", "x", "y")
         val node = string("nodeId")
+        // 节点长按由 Android 执行系统动作，只有坐标手势能指定时长。
+        if (longPress && node == null) only("snapshotId", "x", "y", "durationMs")
+        else only("snapshotId", "nodeId", "x", "y")
         val x = int("x")
         val y = int("y")
         if ((x == null) != (y == null) || (node == null) == (x == null)) throw PhoneFailure("CONTROL_TARGET_CONFLICT")
-        return if (longPress) ScreenAction.LongPress(node, x, y, int("durationMs", 50..3000)?.toLong() ?: 600L)
+        return if (longPress) ScreenAction.LongPress(node, x, y, int("durationMs", 500..3000)?.toLong() ?: 600L)
         else ScreenAction.Click(node, x, y)
     }
 

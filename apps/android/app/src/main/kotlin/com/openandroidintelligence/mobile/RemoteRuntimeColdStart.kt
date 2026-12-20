@@ -142,20 +142,14 @@ internal fun RemoteRuntime.publishOfflineWorkspaceHandle(handle: PreparedWorkspa
 
 internal fun RemoteRuntime.installWorkspaceHandles(handle: PreparedWorkspaceHandles, online: OnlineWorkspaceBinding? = null) {
     val local = handle.local
-    workspaceOwnerJob = local.owner
     if (online != null) {
         ownerMediaSource = online.mediaSource
         ownerAttachmentDraftState = online.attachmentDraftState
-    }
-    ownerMirror = local.mirror
-    ownerMedia = local.media
-    ownerConversationScope = local.scope
-    if (online != null) {
         repository = online.repo
         surfaceRepository = online.repo
     }
     swappableWorkspace = handle.swappable
-    activeThreadRef = local.activeThread
+    localWorkspace = local
     nativeConversationNotifications.bind(local.scope.profileId, local.scope.accountId)
     mutableController.value = handle.controller
 }

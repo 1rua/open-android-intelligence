@@ -103,10 +103,11 @@ internal fun AppUpdateScreen(
     // 「打不开浏览器」属于与按钮就近的操作结果：走 Scaffold 的 Snackbar，
     // 不再挂在页面最底部、离触发的按钮隔着一整屏。
     val snackbarHostState = remember { SnackbarHostState() }
+    val browserFailure = stringResource(UiR.string.settings_update_browser_missing)
     LaunchedEffect(openFailed) {
         if (openFailed) {
             snackbarHostState.showSnackbar(
-                message = "未找到可打开发布页的浏览器，请确认系统浏览器已安装。",
+                message = browserFailure,
                 withDismissAction = true,
             )
             // 消费即复位：否则第二次、第三次失败时布尔值一直是 true，
@@ -114,7 +115,7 @@ internal fun AppUpdateScreen(
             onOpenFailedShown()
         }
     }
-    SettingsPageScaffold(title = "应用更新", presentation = presentation, onBack = onBack) { padding ->
+    SettingsPageScaffold(title = stringResource(UiR.string.settings_update_app), presentation = presentation, onBack = onBack) { padding ->
         Box(
             modifier = Modifier
                 .padding(padding)
@@ -141,7 +142,7 @@ internal fun AppUpdateScreen(
 @Composable
 private fun CurrentVersionCard(installed: InstalledAppBuild) {
     SettingsSectionCard {
-        SettingsCardHeader("当前版本")
+        SettingsCardHeader(stringResource(UiR.string.settings_update_current_version))
         Text(installed.versionName, style = MaterialTheme.typography.titleLarge)
         Text(appBuildChannelLabel(installed.channel, installed.versionName), color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
@@ -154,38 +155,38 @@ private fun UpdateChannelCard(
     onCheck: () -> Unit,
 ) {
     SettingsSectionCard {
-        SettingsCardHeader("更新渠道")
+        SettingsCardHeader(stringResource(UiR.string.settings_update_channel))
         SettingsAdaptiveSingleChoiceSelector(
             options = AppUpdateChannel.entries,
             selected = state.channel,
-            labelOf = { if (it == AppUpdateChannel.STABLE) "正式版" else "预览版" },
+            labelOf = { stringResource(if (it == AppUpdateChannel.STABLE) UiR.string.settings_update_stable else UiR.string.settings_update_preview) },
             onSelect = onSelectChannel,
         )
         Text(
             text = if (state.channel == AppUpdateChannel.STABLE) {
-                "仅检查已发布的正式版本。"
+                stringResource(UiR.string.settings_update_stable_info)
             } else {
-                "跟踪开发预览测试版和带版本号的测试版（如 Beta、RC），也会提示后续可升级的正式版。"
+                stringResource(UiR.string.settings_update_preview_info)
             },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Button(onClick = onCheck, enabled = !state.isChecking, modifier = Modifier.fillMaxWidth()) {
-            Text(if (state.isChecking) "正在检查更新…" else "检查更新")
+            Text(stringResource(if (state.isChecking) UiR.string.settings_update_checking else UiR.string.settings_update_check))
         }
         // 进度条放在按钮区：检查期间只表达「正在进行」，
         // 上一次的结果卡片保持常驻，不再被进度条顶掉（避免读起来像结果被清空）。
         if (state.isChecking) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             Text(
-                text = "正在获取发布信息，下方保留上次结果…",
+                text = stringResource(UiR.string.settings_update_checking_hint),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         if (state.preferenceSaveFailed) {
             Text(
-                "更新渠道未能保存，下次打开时可能恢复原设置。请重试。",
+                stringResource(UiR.string.settings_update_channel_save_failed),
                 color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodyMedium,
             )
@@ -204,10 +205,10 @@ private fun UpdateResults(state: AppUpdateUiState, onOpenRelease: (String) -> Un
         }
     }
     OutlinedButton(onClick = { onOpenRelease(APP_RELEASES_URL) }, modifier = Modifier.fillMaxWidth()) {
-        Text("查看所有发布")
+        Text(stringResource(UiR.string.settings_update_all_releases))
     }
     Text(
-        "更新信息来自本项目的 GitHub 发布页，打开此页面会自动检查，也可手动重查。",
+        stringResource(UiR.string.settings_update_source),
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
@@ -223,19 +224,20 @@ private fun AppUpdateResultCard(
         when (result) {
             is AppUpdateResult.Available -> AvailableUpdate(result.release, onOpenRelease)
             is AppUpdateResult.UpToDate -> {
-                SettingsCardHeader("暂无可升级版本")
-                Text("此渠道最新可检测版本为 ${result.latestVersionName}，当前安装无需升级。")
+                SettingsCardHeader(stringResource(UiR.string.settings_update_up_to_date))
+                Text(stringResource(UiR.string.settings_update_latest_version, result.latestVersionName))
             }
             AppUpdateResult.NotPublished -> {
-                SettingsCardHeader(if (channel == AppUpdateChannel.STABLE) "尚未发布正式版" else "尚未发布预览版")
-                Text("发布后可在这里检查更新。")
+                val title = if (channel == AppUpdateChannel.STABLE) UiR.string.settings_update_no_stable else UiR.string.settings_update_no_preview
+                SettingsCardHeader(stringResource(title))
+                Text(stringResource(UiR.string.settings_update_unpublished))
             }
             is AppUpdateResult.Unsupported -> {
-                SettingsCardHeader("暂无法检查此版本")
+                SettingsCardHeader(stringResource(UiR.string.settings_update_unsupported))
                 Text(unsupportedUpdateMessage(result.reason))
             }
             is AppUpdateResult.Unavailable -> {
-                SettingsCardHeader("检查更新失败")
+                SettingsCardHeader(stringResource(UiR.string.settings_update_failed))
                 Text(
                     text = updateFailureMessage(result.reason),
                     color = MaterialTheme.colorScheme.error,
@@ -247,9 +249,10 @@ private fun AppUpdateResultCard(
 
 @Composable
 private fun AvailableUpdate(release: AppUpdateRelease, onOpenRelease: (String) -> Unit) {
-    SettingsCardHeader("发现新版本")
+    SettingsCardHeader(stringResource(UiR.string.settings_update_available))
     Text(release.versionName, style = MaterialTheme.typography.titleLarge)
-    Text("${appBuildChannelLabel(release.channel, release.versionName)} · ${release.releaseName}")
+    Text(stringResource(UiR.string.settings_update_release_label,
+        appBuildChannelLabel(release.channel, release.versionName), release.releaseName))
     if (release.summary.isNotBlank()) {
         Text(
             release.summary,
@@ -260,27 +263,28 @@ private fun AvailableUpdate(release: AppUpdateRelease, onOpenRelease: (String) -
     }
     if (!release.signingMatches) {
         Text(
-            "此版本的签名与当前安装不同或无法核对，不能确认可直接覆盖安装。请先查看发行说明中的迁移安排。",
+            stringResource(UiR.string.settings_update_signing_unverified),
             color = MaterialTheme.colorScheme.error,
             style = MaterialTheme.typography.bodyMedium,
         )
     }
     Button(onClick = { onOpenRelease(release.releaseUrl) }, modifier = Modifier.fillMaxWidth()) {
-        Text("前往发布页")
+        Text(stringResource(UiR.string.settings_update_open_release))
     }
 }
 
+@Composable
 private fun updateFailureMessage(reason: AppUpdateFailure) = when (reason) {
-    AppUpdateFailure.NETWORK -> "网络连接失败，请检查网络后重试。"
-    AppUpdateFailure.RATE_LIMITED -> "更新服务的访问次数已达上限，请稍后重试。"
-    AppUpdateFailure.SERVICE -> "更新服务暂时不可用，请稍后重试。"
-    AppUpdateFailure.INVALID_RESPONSE -> "发布信息不完整或无法验证，请稍后重试或查看发布页。"
-    AppUpdateFailure.INCOMPLETE_RELEASE_LIST -> "预览发布列表过长，未能完整检查；请稍后重试或查看全部发布。"
+    AppUpdateFailure.NETWORK -> stringResource(UiR.string.settings_update_network_failure)
+    AppUpdateFailure.RATE_LIMITED -> stringResource(UiR.string.settings_update_rate_limited)
+    AppUpdateFailure.SERVICE -> stringResource(UiR.string.settings_update_service_unavailable)
+    AppUpdateFailure.INVALID_RESPONSE -> stringResource(UiR.string.settings_update_invalid_response)
+    AppUpdateFailure.INCOMPLETE_RELEASE_LIST -> stringResource(UiR.string.settings_update_incomplete_list)
 }
 
 @Composable
 private fun unsupportedUpdateMessage(reason: AppUpdateUnsupportedReason): String = when (reason) {
-    AppUpdateUnsupportedReason.DISTRIBUTION -> "当前分发渠道请通过原安装来源更新。"
-    AppUpdateUnsupportedReason.METADATA_MISSING -> "发布版本尚未提供可验证的更新信息，请查看发布页。"
+    AppUpdateUnsupportedReason.DISTRIBUTION -> stringResource(UiR.string.settings_update_unsupported_channel)
+    AppUpdateUnsupportedReason.METADATA_MISSING -> stringResource(UiR.string.settings_update_missing_metadata)
     AppUpdateUnsupportedReason.DEVICE_ABI -> stringResource(UiR.string.settings_update_unsupported_abi)
 }

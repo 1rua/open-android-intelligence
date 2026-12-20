@@ -229,21 +229,15 @@ object ScreenAccessibilityConnection {
         classifyWindows(activeService, states)
     }
 
-    /** 快照和事件共用浮层判定。根为空时只使用本服务已知的确切窗口 ID。 */
+    /** 无根浮层只能用本服务仍然挂载的窗口核实。历史编号只能吸收窗口消失后的迟到事件。 */
     internal fun classifyWindows(activeService: ScreenAccessibilityService, states: List<ScreenWindowState>): ObservedWindows {
         val ownPackage = activeService.packageName
         val attachedId = activeService.attachedOverlayWindowId()
         return synchronized(windowStateLock) {
             if (service !== activeService) return@synchronized buildObservedWindows(states, ownPackage)
             val detachedId = detachedOverlayId
-            if (detachedId != null && states.any { it.id == detachedId && !it.isCompatibleOwnOverlay(ownPackage) }) {
-                detachedOverlayId = null
-            }
-            val knownIds = observedWindows?.auxiliary.orEmpty().filter { it.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }
-                .mapTo(mutableSetOf()) { it.id }
-            attachedId?.let(knownIds::add)
-            detachedOverlayId?.let(knownIds::add)
-            buildObservedWindows(states, ownPackage, knownIds)
+            if (detachedId != null && states.any { it.id == detachedId }) detachedOverlayId = null
+            buildObservedWindows(states, ownPackage, attachedId)
         }
     }
 
@@ -289,13 +283,13 @@ internal data class ObservedWindows(
 internal fun buildObservedWindows(
     states: List<ScreenWindowState>,
     ownPackage: String,
-    knownOverlayIds: Set<Int> = emptySet(),
+    attachedOverlayId: Int? = null,
 ): ObservedWindows {
     val targets = ArrayList<ScreenWindowState>()
     val auxiliary = LinkedHashSet<ScreenWindowState>()
     val ownOverlayIds = LinkedHashSet<Int>()
     for (state in states) {
-        val ownOverlay = state.isCompatibleOwnOverlay(ownPackage) && (state.packageName == ownPackage || state.id in knownOverlayIds)
+        val ownOverlay = state.isCompatibleOwnOverlay(ownPackage) && (state.packageName == ownPackage || state.id == attachedOverlayId)
         val ownTransientWindow = state.type == AccessibilityWindowInfo.TYPE_SYSTEM && !state.active && !state.focused &&
             state.packageName == ownPackage
         if (ownOverlay || ownTransientWindow) auxiliary += state else targets += state

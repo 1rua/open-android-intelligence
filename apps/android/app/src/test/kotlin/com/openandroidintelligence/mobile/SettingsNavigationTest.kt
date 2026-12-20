@@ -57,7 +57,9 @@ class SettingsNavigationTest {
                     SettingsScreen(environment, { closes++ }, runtime = runtime.localSettings, remoteRuntime = runtime)
                 }
             }
-            listOf("外观与交互", "连接与账号", "通知与提醒", "设备能力（测试中）", "安全与隐私", "高级设置与关于").forEach { category ->
+            val categories = listOfNotNull("外观与交互", "连接与账号", "通知与提醒",
+                "设备能力（测试中）".takeIf { BuildConfig.ALLOW_PHONE_CONTROL }, "安全与隐私", "高级设置与关于")
+            categories.forEach { category ->
                 compose.onNodeWithText(category).performScrollTo().performClick()
                 val pageTitle = category
                 try {
@@ -70,8 +72,13 @@ class SettingsNavigationTest {
                     // 主动连接与当前账号都可合法显示“未登录”，断言须绑定具体角色行。
                     compose.onNode(hasText(context.getString(UiR.string.remote_role_signed_out)) and
                         hasAnyAncestor(hasTestTag("remote-client-status")), useUnmergedTree = true).assertIsDisplayed()
-                    compose.onNodeWithText("允许后台任务").assertIsDisplayed().assertIsOff().assertIsNotEnabled()
-                    compose.onNodeWithText("手机控制 已关闭").assertIsDisplayed()
+                    if (BuildConfig.ALLOW_PHONE_CONTROL) {
+                        compose.onNodeWithText("允许后台任务").assertIsDisplayed().assertIsOff().assertIsNotEnabled()
+                        compose.onNodeWithText("手机控制 已关闭").assertIsDisplayed()
+                    } else {
+                        compose.onNodeWithText("允许后台任务").assertDoesNotExist()
+                        compose.onNodeWithText("手机控制 已关闭").assertDoesNotExist()
+                    }
                 }
                 compose.runOnIdle { dispatcher.onBackPressed() }
                 compose.onNodeWithText("设置").assertIsDisplayed()
@@ -146,7 +153,9 @@ class SettingsNavigationTest {
                 )
             }
         }
-        compose.onNodeWithText("紧急停止所有设备能力").performScrollTo().assertIsNotEnabled().performTouchInput { click() }
+        val stop = compose.onNodeWithText("紧急停止所有设备能力")
+        if (BuildConfig.ALLOW_PHONE_CONTROL) stop.performScrollTo().assertIsNotEnabled().performTouchInput { click() }
+        else stop.assertDoesNotExist()
         assertEquals(0, events)
     }
 

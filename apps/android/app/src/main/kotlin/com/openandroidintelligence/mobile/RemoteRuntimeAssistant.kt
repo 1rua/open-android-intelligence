@@ -44,12 +44,9 @@ internal fun RemoteRuntime.runtimeCreateAssistantSessionController(token: String
 
 internal fun RemoteRuntime.createAssistantOwned(token: String): WorkbenchController? = synchronized(assistantSurfaceLock) {
     assistantControllers[token]?.let { return@synchronized it }
-    val owner = workspaceOwnerJob ?: return@synchronized null
-    val mirror = ownerMirror ?: return@synchronized null
-    val media = ownerMedia ?: return@synchronized null
-    val local = ownerConversationScope ?: return@synchronized null
+    val local = localWorkspace ?: return@synchronized null
     val attachments = hotAttachments ?: return@synchronized null
-    buildAssistantController(token, owner, mirror, media, local, attachments)
+    buildAssistantController(token, local.owner, local.mirror, local.media, local.scope, attachments)
 }
 
 private fun RemoteRuntime.buildAssistantController(

@@ -82,7 +82,7 @@ class PhoneScriptInteropTest {
             assertEquals(target, receipt.text("targetRequestId"))
             assertNotEquals(target, receipt.uuid("requestId"))
             assertFalse(client.closed)
-            checkBackgroundRejections(script, phone, book, target)
+            checkBackgroundReceipts(script, phone, book, target)
             binding = null
             script.command(fields("op" to "start", "action" to "phone.status"))
             assertFalse(phone.receive(dispatcher::handle))
@@ -95,35 +95,42 @@ class PhoneScriptInteropTest {
         }
     }
 
-    /** 另一个任务正在等待本机确认时，脚本仍需识别对已完成任务的查询或取消拒绝。 */
-    private suspend fun checkBackgroundRejections(
+    /** 另一任务维持连接时，后台可以取同一主体的既有状态，不能新建任务或撤销已完成的任务。 */
+    private suspend fun checkBackgroundReceipts(
         script: Script, phone: PhoneProtocol, book: PhoneRequestBook, target: String,
     ) = coroutineScope {
         val released = CompletableDeferred<Unit>()
         val activity = PhoneRequestActivity({ false }) { released.complete(Unit) }
-        val finish = CompletableDeferred<Unit>()
         val dispatcher = PhoneDispatcher(this, "owner", book, System::currentTimeMillis, { ensureActive() }, activity) {
             _, _, _, _, waiting ->
             waiting(true)
-            finish.await()
-            PhoneResult(fields())
+            awaitCancellation()
         }
         val pending = PhoneRequest(UUID.randomUUID().toString(), "ui.tap", fields(), System.currentTimeMillis() + 30_000)
         assertEquals("awaiting_confirmation", dispatcher.handle(pending).state)
         try {
-            for (op in listOf("request.status", "request.cancel")) {
-                val args = fields("targetRequestId" to target)
+            suspend fun receive(op: String, targetId: String): JsonValue.JObject {
+                val args = fields("targetRequestId" to targetId)
                 script.command(fields("op" to "start", "action" to op, "args" to args))
                 assertTrue(activity.receive(phone, dispatcher))
-                val denied = script.command(fields("op" to "finish"))
+                val reply = script.command(fields("op" to "finish"))
+                assertEquals(targetId, reply.uuid("targetRequestId"))
+                assertNotEquals(targetId, reply.uuid("requestId"))
+                assertTrue(activity.busy)
+                return reply
+            }
+            val found = receive("request.status", target)
+            assertEquals("completed", found.text("state"))
+            assertEquals(false, JsonFields.bool(found, "resultAvailable"))
+            val missing = receive("request.status", UUID.randomUUID().toString())
+            val retired = receive("request.cancel", target)
+            for (denied in listOf(missing, retired)) {
                 assertEquals("denied", denied.text("state"))
                 assertEquals("PHONE_BACKGROUND_DISABLED", denied.text("error"))
-                assertEquals(target, denied.uuid("targetRequestId"))
-                assertNotEquals(target, denied.uuid("requestId"))
-                assertTrue(activity.busy)
             }
         } finally {
-            finish.complete(Unit)
+            val args = fields("targetRequestId" to pending.id)
+            dispatcher.handle(PhoneRequest(UUID.randomUUID().toString(), "request.cancel", args, pending.expires))
         }
         withTimeout(5_000) { released.await() }
     }

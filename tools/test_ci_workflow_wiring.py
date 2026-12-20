@@ -210,6 +210,49 @@ def test_full_ci_preserves_android_release_tool_regressions():
         assert f"unittest discover -s apps/android/tools -p '{filename}'" in commands
 
 
+def test_pr_fast_gate_runs_measurement_and_prepares_sdk_for_distribution_tests():
+    import yaml
+
+    jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/remote-client.yml").read_text())["jobs"]
+    assert "runs_distribution" in jobs["changes"]["outputs"]
+    steps = jobs["fast"]["steps"]
+    assert any("npm test" in step.get("run", "").splitlines() for step in steps)
+    selected = [step for step in steps if step.get("if") == "needs.changes.outputs.runs_distribution == 'true'"]
+    tests = next(i for i, step in enumerate(selected) if "test_distribution_apk.py" in step.get("run", ""))
+    assert any(step.get("uses", "").startswith("actions/setup-java@") for step in selected[:tests])
+    assert any(step.get("uses") == "./.github/actions/android-sdk" for step in selected[:tests])
+    assert "OAI_RELEASE_" not in str(selected)
+
+
+def test_installed_node_runtime_requires_no_archive_npm_or_network(tmp_path, impact):
+    import os
+    import platform
+    import shutil
+    import subprocess
+
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        pytest.skip("仅 Linux x64 使用固定工具链")
+    script = tmp_path / "tools/run-node24"
+    script.parent.mkdir()
+    shutil.copy(REPO_ROOT / "tools/run-node24", script)
+    # 空目录仅执行离线检查，不能触发下载。模拟已安装的单个 Node 二进制并检查退出码透传。
+    for downloader in ("curl", "wget"):
+        stub = script.parent / downloader
+        stub.write_text("#!/bin/sh\nexit 53\n")
+        stub.chmod(0o700)
+    env = {**os.environ, "PATH": str(script.parent) + os.pathsep + os.environ["PATH"]}
+    args = ["bash", script, "--installed", "node", "--test"]
+    missing = subprocess.run(args, capture_output=True, text=True, env=env)
+    assert missing.returncode != 0 and "24.18.0" in missing.stderr
+    assert not (tmp_path / ".toolchains").exists()
+    node = tmp_path / ".toolchains/node-v24.18.0-linux-x64/bin/node"
+    node.parent.mkdir(parents=True)
+    node.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo v24.18.0; else exit 37; fi\n')
+    node.chmod(0o700)
+    assert subprocess.run(args, env=env).returncode == 37
+    assert impact.classify([("M", "tools/run-node24")])["lanes"]["remote"]
+
+
 def test_remote_ci_installs_isolated_dependencies_before_remote_tests():
     """互通与媒体探针从各自的锁文件解析依赖，不能依赖其它任务的安装结果。"""
     import yaml

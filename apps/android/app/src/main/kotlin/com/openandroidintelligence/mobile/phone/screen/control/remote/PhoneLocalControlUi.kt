@@ -2,6 +2,7 @@ package com.openandroidintelligence.control.remote
 
 import com.openandroidintelligence.control.ScreenBounds
 import com.openandroidintelligence.control.ScreenDisplay
+import com.openandroidintelligence.screen.screenOr
 import java.util.UUID
 import java.util.logging.Logger
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,9 +60,11 @@ object PhoneLocalControlUiRegistry {
     val changes = ownerChanges.asStateFlow()
     private val state = MutableStateFlow(PhoneControlActivityState(PhoneControlActivity.IDLE, null))
     val activity = state.asStateFlow()
+    private val lock = Any()
     private var paused = false
     private var offline = false
     private var locked = false
+    private var stopped = false
 
     /** 每个屏幕请求保留入队时的凭据，暂停后立即继续也不会放行暂停前的旧请求。 */
     internal class ScreenAccess(private val reason: String?) {
@@ -76,50 +79,68 @@ object PhoneLocalControlUiRegistry {
 
     @Volatile var current: PhoneLocalControlUi? = null
         set(value) {
-            if (field === value) return
-            field = value
-            locked = (value as? PhoneControlSurface)?.screenLocked == true
-            ownerChanges.value += 1
-            publish(PhoneControlActivity.IDLE)
-            updateAccess()
+            val screenLocked = (value as? PhoneControlSurface)?.screenLocked == true
+            change {
+                if (field === value && (value != null || !stopped)) return
+                field = value
+                // 恢复窗口连接只建立新凭据。应用级急停仍由本机设置持有，直至进程重启。
+                stopped = false
+                locked = screenLocked
+                ownerChanges.value += 1
+                publish(PhoneControlActivity.IDLE)
+            }
         }
 
-    fun setPaused(paused: Boolean) {
-        val ui = current as? PhoneControlSurface ?: return
-        if (state.value.status == PhoneControlActivity.IDLE || this.paused == paused) return
-        // 必须先挂好本机操作控件才能继续。通知上的继续也不能在挂载失败时提前放行。
-        if (!paused && (ui.screenLocked || !present(ui, false))) return
-        this.paused = paused
-        updateAccess()
-        if (!paused) publish(PhoneControlActivity.ACTIVE)
+    fun setPaused(paused: Boolean) = setPaused(paused, null)
+
+    internal fun setPaused(paused: Boolean, activityId: String?) {
+        val before = state.value
+        if (!before.accepts(activityId)) return
+        val (ui, token) = synchronized(lock) {
+            val surface = current as? PhoneControlSurface ?: return
+            if (state.value !== before || this.paused == paused) return
+            surface to screenAccess
+        }
+        // 恢复前先完成窗口挂载。回调期间可能发生急停、断线或切换窗口，返回后须再次核对。
+        if (!paused && !restoreControls(ui)) return
+        change {
+            if (screenAccess !== token || state.value !== before) return
+            this.paused = paused
+        }
     }
+
+    private fun restoreControls(ui: PhoneControlSurface) = !ui.screenLocked && present(ui, false)
+
+    private fun PhoneControlActivityState.accepts(requestedId: String?) =
+        status != PhoneControlActivity.IDLE && (requestedId == null || requestedId == activityId)
 
     /** 短暂掉线只收起窗口。用户切换身份后，旧的暂停决定不作用于新身份。 */
-    fun endActivity(clearPause: Boolean = false) {
+    fun endActivity(clearPause: Boolean = false) = change {
         if (clearPause) paused = false
         offline = true
-        updateAccess()
     }
 
-    fun restoreActivity() {
+    fun restoreActivity() = change {
         if (!offline) return
         offline = false
-        updateAccess()
     }
 
     internal fun screenLocked(ui: PhoneControlSurface, value: Boolean) {
-        if (current !== ui) return
-        if (locked == value) {
-            if (!value) retryPaused(ui)
-            return
+        val callback = synchronized(lock) {
+            if (current !== ui) return
+            if (locked == value) return@synchronized { if (!value) retryPaused(ui) }
+            locked = value
+            updateAccess()
         }
-        locked = value
-        updateAccess()
+        callback?.invoke()
     }
 
     internal fun retryPaused(ui: PhoneControlSurface) {
-        if (current !== ui || !paused || offline || locked || ui.screenLocked || ui.protectedBounds != null) return
-        present(ui, true)
+        val token = synchronized(lock) {
+            if (current !== ui || !paused || offline || locked) return
+            screenAccess
+        }
+        if (!ui.screenLocked && ui.protectedBounds == null && screenAccess === token) present(ui, true)
     }
 
     private fun present(ui: PhoneControlSurface, paused: Boolean): Boolean = try {
@@ -132,31 +153,44 @@ object PhoneLocalControlUiRegistry {
         false
     }
 
-    private fun updateAccess() {
-        val hidden = when {
-            locked -> "SCREEN_DEVICE_LOCKED"
-            offline -> "LOCAL_CONTROL_UNAVAILABLE"
-            else -> null
+    /** 锁内只提交状态和访问凭据，窗口和急停监听器都在锁外调用。 */
+    private inline fun change(update: () -> Unit) {
+        val callback = synchronized(lock) {
+            update()
+            updateAccess()
         }
-        screenAccess = ScreenAccess(hidden ?: if (paused) "LOCAL_CONTROL_PAUSED" else null)
-        val ui = current as? PhoneControlSurface ?: return
-        when {
-            hidden != null -> {
-                publish(PhoneControlActivity.IDLE)
-                ui.dismissActivity(hidden)
-            }
-            paused -> {
-                present(ui, true)
-                publish(PhoneControlActivity.PAUSED)
-            }
-        }
+        callback?.invoke()
     }
 
-    internal fun executing(ui: PhoneControlSurface) {
+    private fun updateAccess(): (() -> Unit)? {
+        if (stopped) return null
+        val hidden = hiddenReason()
+        val token = ScreenAccess(hidden ?: if (paused) "LOCAL_CONTROL_PAUSED" else null)
+        screenAccess = token
+        val ui = current as? PhoneControlSurface ?: return null
+        if (hidden != null) {
+            publish(PhoneControlActivity.IDLE)
+            return { if (screenAccess === token) ui.dismissActivity(hidden) }
+        }
+        if (paused) {
+            publish(PhoneControlActivity.PAUSED)
+            return { if (screenAccess === token) present(ui, true) }
+        }
+        if (state.value.status == PhoneControlActivity.PAUSED) publish(PhoneControlActivity.ACTIVE)
+        return null
+    }
+
+    private fun hiddenReason() = when {
+        locked -> "SCREEN_DEVICE_LOCKED"
+        offline -> "LOCAL_CONTROL_UNAVAILABLE"
+        else -> null
+    }
+
+    internal fun executing(ui: PhoneControlSurface) = synchronized(lock) {
         if (current === ui && screenAccess.failure() == null) publish(PhoneControlActivity.ACTIVE)
     }
 
-    internal fun finished(ui: PhoneControlSurface) {
+    internal fun finished(ui: PhoneControlSurface) = synchronized(lock) {
         if (current === ui) publish(PhoneControlActivity.IDLE)
     }
 
@@ -169,8 +203,12 @@ object PhoneLocalControlUiRegistry {
     private val stops = java.util.concurrent.CopyOnWriteArraySet<() -> Unit>()
     fun observeEmergencyStop(stop: () -> Unit): AutoCloseable { stops += stop; return AutoCloseable { stops -= stop } }
     fun notifyEmergencyStop() {
-        paused = false
-        publish(PhoneControlActivity.IDLE)
-        stops.forEach { it() }
+        synchronized(lock) {
+            stopped = true
+            paused = false
+            screenAccess = ScreenAccess("LOCAL_EMERGENCY_STOP")
+            publish(PhoneControlActivity.IDLE)
+        }
+        stops.forEach { screenOr(Unit, it) }
     }
 }

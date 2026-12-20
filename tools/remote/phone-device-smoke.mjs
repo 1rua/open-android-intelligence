@@ -19,7 +19,7 @@ const queryTypes = [
   ['call_log.query', 'call', 'readCallLog'],
 ];
 const modes = new Set(['manual', 'read_only', 'automatic']);
-const states = new Set(['completed', 'failed', 'denied', 'awaiting_confirmation', 'outcome_unknown', 'cancelled', 'not_dispatched']);
+const states = new Set(['completed', 'failed', 'denied', 'awaiting_confirmation', 'running', 'outcome_unknown', 'cancelled', 'not_dispatched']);
 // 手机端已明确限制操作时，保留原因并结束本轮验收，后续步骤不再发起请求。
 const stopReasons = new Set([
   'LOCAL_CONTROL_PAUSED', 'PHONE_BACKGROUND_DISABLED', 'SCREEN_DEVICE_LOCKED', 'LOCAL_EMERGENCY_STOP',
@@ -87,7 +87,7 @@ function statusFields(result) {
 
 function allowed(status, policy, permission) {
   requireFact(status, 'STATUS_UNAVAILABLE', 'BLOCKED');
-  requireFact(!status.locked, 'SCREEN_DEVICE_LOCKED', 'BLOCKED');
+  if (policy === 'screen') requireFact(!status.locked, 'SCREEN_DEVICE_LOCKED', 'BLOCKED');
   requireFact(!status.emergencyStopped, 'LOCAL_EMERGENCY_STOP', 'BLOCKED');
   requireFact(status.policies[policy].enabled, 'LOCAL_CAPABILITY_DISABLED', 'BLOCKED');
   requireFact(status.permissions[permission], 'PERMISSION_UNAVAILABLE', 'BLOCKED');
@@ -409,9 +409,9 @@ async function checkQueries(check, invoke, status) {
   for (const [op, policy, permission] of queryTypes) {
     await check(op, async () => {
       allowed(status, policy, permission);
-      const records = (await invoke(op, { limit: 1 })).result?.records;
-      requireFact(Array.isArray(records) && records.length <= 1, 'INVALID_RECORDS');
-      return { count: records.length };
+      const { records, truncated } = (await invoke(op, { limit: 1 })).result ?? {};
+      requireFact(Array.isArray(records) && records.length <= 1 && typeof truncated === 'boolean', 'INVALID_RECORDS');
+      return { count: records.length, truncated };
     });
   }
 }

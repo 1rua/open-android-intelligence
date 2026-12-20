@@ -35,6 +35,12 @@ class PermissionCatalogTest {
     @Test
     fun `visible permissions expose standard items`() {
         val entries = buildVisiblePermissions(androidSdk = 34, devicePermissions = emptySet())
+        if (BuildConfig.FLAVOR == "play") {
+            val shared = listOf("notifications", "microphone", "camera", "assistant_role")
+            assertEquals(shared, entries.map { it.id })
+            assertEquals(shared, buildVisiblePermissions(34, setOf("sms.send", "screen.control", "call-log.read")).map { it.id })
+            return
+        }
 
         assertEquals(
             listOfNotNull(
@@ -43,7 +49,7 @@ class PermissionCatalogTest {
                 "camera",
                 "screen_capture",
                 "assistant_role",
-                "background_run".takeIf { BuildConfig.ALLOW_PHONE_CONTROL },
+                "background_run",
                 "sms",
                 "call_log",
                 "notification_access",
@@ -69,9 +75,11 @@ class PermissionCatalogTest {
     @Test fun onboardingExplainsTheActionForEachAccessWithoutRepeatedDenialMessages() {
         val entries = buildVisiblePermissions(34, setOf("sms.send"))
         val purposes = entries.associate { it.id to context.getString(it.purposeRes) }
-        assertTrue(purposes.getValue("sms-send").contains("SIM"))
-        assertTrue(purposes.getValue("sms-subscription").contains("核验"))
-        assertTrue(purposes.getValue("screen_capture").contains("单独确认"))
+        if (BuildConfig.ALLOW_PHONE_CONTROL) {
+            assertTrue(purposes.getValue("sms-send").contains("SIM"))
+            assertTrue(purposes.getValue("sms-subscription").contains("核验"))
+            assertTrue(purposes.getValue("screen_capture").contains("单独确认"))
+        }
         for (message in purposes.values) {
             assertFalse(message, message.contains("不授权时"))
             assertFalse(message, message.contains("不设置时"))
@@ -87,6 +95,10 @@ class PermissionCatalogTest {
 
     @Test fun sendingAndCheckingTheSelectedSimNeedSeparateOptInsOnlyForEnabledSending() {
         val granted = buildVisiblePermissions(34, setOf("sms.send"))
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) {
+            assertFalse(granted.any { it.id.startsWith("sms") })
+            return
+        }
         val send = granted.single { it.id == "sms-send" }
         val subscription = granted.single { it.id == "sms-subscription" }
         assertEquals(listOf(Manifest.permission.SEND_SMS), send.manifestPermissions)
@@ -128,17 +140,17 @@ class PermissionCatalogTest {
     @Test
     fun `sms and notification access are present`() {
         val entries = buildVisiblePermissions(androidSdk = 34, devicePermissions = emptySet())
-        assertTrue(entries.any { it.id == "sms" })
+        assertEquals(BuildConfig.ALLOW_PHONE_CONTROL, entries.any { it.id == "sms" })
         val entry = entries.firstOrNull { it.id == "notification_access" }
-        assertTrue("通知使用权应当出现", entry != null)
-        assertTrue("通知使用权应标记为特殊系统访问", entry!!.isSpecialSystemAccess)
+        assertEquals(BuildConfig.ALLOW_PHONE_CONTROL, entry != null)
+        if (entry != null) assertTrue("通知使用权应标记为特殊系统访问", entry.isSpecialSystemAccess)
     }
 
     /** 通话记录权限被声明并展示。 */
     @Test
     fun `call log permission is present`() {
         val entries = buildVisiblePermissions(androidSdk = 34, devicePermissions = emptySet())
-        assertTrue(entries.any { it.id == "call_log" })
+        assertEquals(BuildConfig.ALLOW_PHONE_CONTROL, entries.any { it.id == "call_log" })
     }
 
     /** 分组顺序固定：REQUIRED → OPTIONAL → DEVICE_CAPABILITY。 */
@@ -214,7 +226,9 @@ class PermissionCatalogTest {
     /** 屏幕采集卡取本应用的无障碍开关状态，也能感知系统撤销。 */
     @Test
     fun screenCaptureFollowsTheOwnAccessibilityServiceSetting() {
-        val entry = buildVisiblePermissions(34, emptySet()).first { it.id == "screen_capture" }
+        val entry = buildVisiblePermissions(34, emptySet()).singleOrNull { it.id == "screen_capture" }
+        assertEquals(BuildConfig.ALLOW_PHONE_CONTROL, entry != null)
+        if (entry == null) return
         val service = ComponentName(context, accessibilityServiceClassName())
         val otherService = ComponentName("other.package", "other.package.AccessibilityService")
 

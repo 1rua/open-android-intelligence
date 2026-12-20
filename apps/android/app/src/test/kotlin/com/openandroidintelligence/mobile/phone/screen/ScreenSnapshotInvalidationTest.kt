@@ -16,6 +16,8 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.openandroidintelligence.control.*
 import com.openandroidintelligence.control.remote.*
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -100,6 +102,50 @@ internal class ScreenSnapshotInvalidationTest : ScreenSnapshotFixture() {
         }
         assertEquals(0, count)
         assertTrue(shadowService.gesturesDispatched.isEmpty())
+    }
+
+    @Test @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 同层附属窗或高层浮窗遮住按钮非中心区域也不能点击长按或输入() = runTest {
+        val id = "w$TARGET_WINDOW_ID:0.0.1"
+        val operations = listOf(ScreenAction.Click(id), ScreenAction.LongPress(id), ScreenAction.SetText(id, "输入"))
+        val port = realScreenPort(gestureContext())
+        var count = 0
+        for (owner in listOf(service.packageName, AUXILIARY_PACKAGE)) {
+            for (operation in operations) {
+                showRow("甲") { count++ }
+                val saved = port.execute(request("before"), ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
+                val cover = window(58, AccessibilityWindowInfo.TYPE_SYSTEM, false, false, owner, Rect(50, 45, 62, 68))
+                val layer = if (owner == service.packageName) 1 else 2
+                Shadow.extract<ShadowAccessibilityWindowInfo>(cover).setLayer(layer)
+                shadowService.setWindows(service.windows + cover)
+                val result = runCatching {
+                    port.execute(request("covered"), ScreenCommand.Screen(snapshotId(saved), operation), {}, { false })
+                }
+                assertEquals("SNAPSHOT_STALE", (result.exceptionOrNull() as? ControlRequestException)?.code)
+            }
+        }
+        assertEquals(0, count)
+    }
+
+    @Test @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 坐标长按不足五百毫秒在派发前拒绝而合法时长原样提交() = runTest {
+        val port = realScreenPort(gestureContext())
+        shadowService.setCanDispatchGestures(true)
+        installTargetWindow()
+        val saved = port.execute(request("before"), ScreenCommand.DumpTree(ScreenReadQuery()), {}, { true })
+        fun command(ms: Long) = ScreenCommand.Screen(snapshotId(saved), ScreenAction.LongPress(x = 30, y = 45, durationMs = ms))
+        val short = async {
+            runCatching { port.execute(request("short"), command(499), {}, { false }) }
+        }
+        runCurrent()
+        assertTrue(shadowService.gesturesDispatched.isEmpty())
+        assertEquals("SCHEMA_INVALID", (short.await().exceptionOrNull() as? ControlRequestException)?.code)
+        val valid = async { port.execute(request("valid"), command(500), {}, { false }) }
+        runCurrent()
+        val gesture = shadowService.gesturesDispatched.single()
+        assertEquals(500L, gesture.description().getStroke(0).duration)
+        gesture.callback().onCompleted(gesture.description())
+        assertEquals(true, valid.await().result["performed"])
     }
 
     @Test @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -78,7 +78,7 @@ test('首次配置仅插入一个数字，预览不写入，重复调用不重�
     const { home, file, root } = fixture(text);
     assert.deepEqual(configure(false, home, yaml), { port: 41783, status: 'ready' });
     assert.equal(readFileSync(file, 'utf8'), text);
-    assert.deepEqual(configure(true, home, yaml), { port: 41783, status: 'configured' });
+    assert.deepEqual(configure(true, home, yaml), { port: 41783, status: 'configured', activation: 'reload_required' });
     assert.equal(readFileSync(file, 'utf8'), expected);
     assert.equal(readFileSync(root, 'utf8'), other);
     const info = statSync(file);
@@ -183,8 +183,8 @@ test('命令行从本机 DSH 安装包复用 YAML，无需启动 DSH 或手动�
   };
   assert.deepEqual(command(), { status: 'ready', port: 41783 });
   assert.equal(readFileSync(file, 'utf8'), '# 初始化\n[]\n');
-  assert.deepEqual(command('--apply'), { status: 'configured', port: 41783 });
-  assert.deepEqual(command('--apply'), { status: 'already_configured', port: 41783 });
+  assert.deepEqual(command('--apply'), { status: 'configured', port: 41783, activation: 'reload_required' });
+  assert.deepEqual(command('--apply'), { status: 'already_configured', port: 41783, activation: 'unverified' });
 });
 
 test('目录缺少 DSH 依赖或配置文件权限不明确时不读写其他位置', () => {
@@ -193,4 +193,19 @@ test('目录缺少 DSH 依赖或配置文件权限不明确时不读写其他位
   chmodSync(file, 0o644);
   assert.throws(() => configure(true, home, yaml), /PROFILE_PERMISSIONS/);
   assert.equal(readFileSync(file, 'utf8'), remote);
+});
+
+test('保存时配置已改变就保留外部更新并回收本次暂存文件', () => {
+  const { home, profile, file } = fixture(remote);
+  const changed = remote.replace('[]', '[9090]');
+  const parser = {
+    ...yaml,
+    parseDocument(text, options) {
+      if (text === remote) writeFileSync(file, changed);
+      return yaml.parseDocument(text, options);
+    },
+  };
+  assert.throws(() => configure(true, home, parser), /PROFILE_CHANGED/);
+  assert.equal(readFileSync(file, 'utf8'), changed);
+  assert.deepEqual(readdirSync(profile), ['cordis.patch.yml']);
 });

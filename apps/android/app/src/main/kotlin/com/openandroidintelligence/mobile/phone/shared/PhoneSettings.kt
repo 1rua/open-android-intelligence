@@ -57,7 +57,10 @@ class PhoneSettings(context: Context) {
     val state = mutableState.asStateFlow()
     private val stopped = MutableStateFlow(false)
     val emergencyStopped = stopped.asStateFlow()
-    val policyKeys = BuiltInDeviceCapability.entries.mapTo(linkedSetOf()) { it.policyKey }
+    // 只向设置备份声明当前版本能写回的能力，历史授权仍留在本机。
+    val policyKeys: Set<String> = if (BuildConfig.ALLOW_PHONE_CONTROL) {
+        BuiltInDeviceCapability.entries.mapTo(linkedSetOf()) { it.policyKey }
+    } else emptySet()
 
     fun stop() {
         revoke()

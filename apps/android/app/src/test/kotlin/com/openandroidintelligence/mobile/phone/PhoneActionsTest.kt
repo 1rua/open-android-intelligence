@@ -13,6 +13,7 @@ import android.net.Uri
 import android.provider.CallLog.Calls
 import android.provider.Telephony.Sms
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.control.ScreenAction
 import com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
@@ -23,6 +24,7 @@ import com.openandroidintelligence.notifications.OpenAndroidIntelligenceNotifica
 import com.openandroidintelligence.screen.PhoneControlOverlay
 import com.openandroidintelligence.screen.RecordingWindow
 import com.openandroidintelligence.screen.ScreenAccessibilityService
+import com.openandroidintelligence.screen.ScreenCommand
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -44,9 +46,9 @@ class PhoneActionsTest {
     private val settings get() = app.phoneSettings
     private val phone by lazy { PhoneActions(app) }
 
-    private fun execute(operation: String, args: String = "{}") = runBlocking {
+    private fun execute(operation: String, args: String = "{}", standby: () -> Boolean = { false }) = runBlocking {
         phone.execute(operation, Json.parse(args) as JsonValue.JObject, "controller", {},
-            { error("读取不得进入系统派发") }, { error("读取不应调用写入确认") })
+            { error("读取不得进入系统派发") }, { error("读取不应调用写入确认") }, standbyAuthorized = standby)
     }
 
     private fun restricted(operation: String): Boolean {
@@ -105,6 +107,42 @@ class PhoneActionsTest {
         assertEquals(true, JsonFields.bool(execute("phone.status").data, "emergencyStopped"))
     }
 
+    @Test fun 锁屏数据读取同时要求待命与本机权限且撤销待命后旧结果不得交付() {
+        if (restricted("sms.query")) return
+        shadowOf(app.getSystemService(KeyguardManager::class.java)).setKeyguardLocked(true)
+        var standby = true
+        fun sms() = execute("sms.query") { standby }
+        assertEquals("LOCAL_CAPABILITY_DISABLED", failure { sms() })
+        enable(BuiltInDeviceCapability.SMS)
+        shadowOf(app as Application).denyPermissions(Manifest.permission.READ_SMS)
+        assertEquals("READ_SMS_REQUIRED", failure { sms() })
+        shadowOf(app as Application).grantPermissions(Manifest.permission.READ_SMS)
+        val data = Rows(Sms.Inbox.CONTENT_URI, listOf(listOf(1L, "sender", "new", 1_000L, 0)))
+        ShadowContentResolver.registerProviderInternal("sms", data)
+        val first = sms()
+        assertEquals(1, JsonFields.objects(first.data, "records").size)
+        first.requireContentAccess()
+        standby = false
+        assertEquals("SCREEN_DEVICE_LOCKED", failure { first.requireContentAccess() })
+        assertEquals("SCREEN_DEVICE_LOCKED", failure { sms() })
+        assertEquals(1, data.reads)
+        shadowOf(app.getSystemService(KeyguardManager::class.java)).setKeyguardLocked(false)
+        assertEquals("LOCAL_AUTHORIZATION_CHANGED", failure { first.requireContentAccess() })
+    }
+
+    @Test fun 待命不放行锁屏操作或写入() {
+        if (restricted("sms.send")) return
+        shadowOf(app.getSystemService(KeyguardManager::class.java)).setKeyguardLocked(true)
+        for (mode in listOf(CapabilityAuthorizationMode.MANUAL, CapabilityAuthorizationMode.AUTOMATIC)) {
+            for (group in listOf(BuiltInDeviceCapability.SCREEN, BuiltInDeviceCapability.SMS)) {
+                settings.setDeviceCapabilityPolicy(group, CapabilityPolicy(true, mode), settings.policy(group))
+            }
+            for (operation in listOf("ui.tap", "ui.dump_tree", "ui.capture_som", "sms.send")) {
+                assertEquals("SCREEN_DEVICE_LOCKED", failure { execute(operation) { true } })
+            }
+        }
+    }
+
     @Test fun 收件箱按发件人时间与正文过滤后才限制条数且撤销后禁止重读() {
         if (restricted("sms.query")) return
         enable(BuiltInDeviceCapability.SMS)
@@ -120,8 +158,51 @@ class PhoneActionsTest {
             """{"senders":["sender"],"query":"查询","receivedAfter":"1970-01-01T00:00:02Z","limit":1}""")
         assertEquals("3", JsonFields.string(JsonFields.objects(result.data, "records").single(), "id"))
         assertEquals(1, data.reads)
+        assertEquals(false, JsonFields.bool(result.data, "truncated"))
+        val partial = execute("sms.query", """{"senders":["sender"],"query":"查询","limit":1}""")
+        assertEquals(true, JsonFields.bool(partial.data, "truncated"))
+        assertEquals("3", JsonFields.string(JsonFields.objects(partial.data, "records").single(), "id"))
+        assertEquals(2, data.reads)
         shadowOf(app as Application).denyPermissions(Manifest.permission.READ_SMS)
         assertEquals("READ_SMS_REQUIRED", failure { result.requireContentAccess() })
+    }
+
+    @Test fun 同一时刻的零时区与正负偏移按相同边界筛选且无时区的时间无效() {
+        if (restricted("sms.query")) return
+        enable(BuiltInDeviceCapability.SMS)
+        shadowOf(app as Application).grantPermissions(Manifest.permission.READ_SMS)
+        val data = Rows(Sms.Inbox.CONTENT_URI, listOf(
+            listOf(1L, "sender", "new", 60_000L, 0),
+            listOf(2L, "sender", "old", 59_999L, 0),
+        ))
+        ShadowContentResolver.registerProviderInternal("sms", data)
+        for (instant in listOf("1970-01-01T00:01:00Z", "1970-01-01T08:01:00+08:00",
+            "1969-12-31T20:31:00-03:30", "1970-01-01T08:01+08:00")) {
+            val result = execute("sms.query", """{"receivedAfter":"$instant"}""")
+            assertEquals("1", JsonFields.string(JsonFields.objects(result.data, "records").single(), "id"))
+        }
+        assertEquals("SCHEMA_INVALID", failure { execute("sms.query", """{"receivedAfter":"1970-01-01T00:01:00"}""") })
+    }
+
+    @Test fun 节点长按只使用系统动作且坐标长按遵守可执行时长范围() {
+        fun action(input: String, op: String = "ui.long_press"): ScreenAction {
+            val args = Json.parse("""{"snapshotId":"view",$input}""") as JsonValue.JObject
+            return (PhoneArguments(args).screenCommand(op) as ScreenCommand.Screen).action
+        }
+        val node = """"nodeId":"button""""
+        val point = """"x":12,"y":13"""
+        assertEquals(ScreenAction.LongPress("button"), action(node))
+        assertEquals("SCHEMA_INVALID", failure { action("""$node,"durationMs":600""") })
+        assertEquals(ScreenAction.LongPress(null, 12, 13, 600), action(point))
+        for (duration in listOf(500L, 3_000L)) {
+            assertEquals(ScreenAction.LongPress(null, 12, 13, duration), action("""$point,"durationMs":$duration"""))
+        }
+        for (duration in listOf(499, 3_001)) {
+            assertEquals("SCHEMA_INVALID", failure { action("""$point,"durationMs":$duration""") })
+        }
+        val swipe = """$point,"endX":40,"endY":50,"durationMs":50"""
+        assertEquals(ScreenAction.Swipe(12, 13, 40, 50, 50), action(swipe, "ui.swipe"))
+        assertEquals(ScreenAction.Drag(12, 13, 40, 50, 50), action(swipe, "ui.drag"))
     }
 
     @Test fun 通话记录隐藏号码不能由正文或关键词推断() {
@@ -133,8 +214,12 @@ class PhoneActionsTest {
             listOf(2, Calls.OUTGOING_TYPE, 4000L, 6L, "5550100", Calls.PRESENTATION_ALLOWED),
         ))
         ShadowContentResolver.registerProviderInternal("call_log", data)
-        val result = execute("call_log.query", """{"directions":["incoming"]}""")
+        val result = execute("call_log.query", """{"directions":["incoming"],"limit":1}""")
         val row = JsonFields.objects(result.data, "records").single()
+        assertEquals(false, JsonFields.bool(result.data, "truncated"))
+        val partial = execute("call_log.query", """{"limit":1}""")
+        assertEquals(true, JsonFields.bool(partial.data, "truncated"))
+        assertEquals(1, JsonFields.objects(partial.data, "records").size)
         assertEquals(true, JsonFields.bool(row, "numberHidden"))
         assertEquals(JsonValue.JNull, JsonFields.field(row, "number"))
         val filtered = execute("call_log.query", """{"query":"123456"}""")
@@ -154,12 +239,20 @@ class PhoneActionsTest {
             shadowOf(service).addActiveNotification("org.example.other", 2, note)
             val selection = settings.notificationScope
             selection.update(NotificationPolicyUpdate(selection.snapshot().revision, listOf("org.example.mail")))
-            val result = execute("notifications.query", """{"query":"邮件"}""")
+            val query = """{"query":"邮件","limit":1}"""
+            val result = execute("notifications.query", query)
             val record = JsonFields.objects(result.data, "records").single()
             assertEquals("org.example.mail", JsonFields.string(record, "packageName"))
+            assertEquals(false, JsonFields.bool(result.data, "truncated"))
+            shadowOf(service).addActiveNotification("org.example.mail", 3, note)
+            val partial = execute("notifications.query", query)
+            assertEquals(true, JsonFields.bool(partial.data, "truncated"))
+            assertEquals(1, JsonFields.objects(partial.data, "records").size)
             selection.update(NotificationPolicyUpdate(selection.snapshot().revision, emptyList()))
             assertEquals("LOCAL_AUTHORIZATION_CHANGED", failure { result.requireContentAccess() })
-            assertTrue(JsonFields.objects(execute("notifications.query").data, "records").isEmpty())
+            val empty = execute("notifications.query")
+            assertTrue(JsonFields.objects(empty.data, "records").isEmpty())
+            assertEquals(false, JsonFields.bool(empty.data, "truncated"))
         } finally {
             service.onListenerDisconnected()
         }

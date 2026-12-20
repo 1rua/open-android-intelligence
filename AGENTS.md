@@ -22,7 +22,7 @@
   - 只有改变长期架构、核心产品需求或跨端接口契约时，才原地更新现有活文档（[PROJECT.md](PROJECT.md)、[CONTEXT.md](CONTEXT.md)、`docs/prd/`、`docs/contracts/`、[TEST_INFRA.md](TEST_INFRA.md)）；废弃功能必须同步删掉对应文档段落；
   - 单份设计/契约文档保持精炼（建议不超过 300 行），避免过度防御式规格膨胀。
 - **修改自测铁律**：修改完毕禁止未经测试直接汇报，必须通过自动化测试。
-- **配置、脚本与版本声明对齐源码**：修改 `.env.example`、`Makefile`、`.github/workflows/*` 或文档版本徽章前，须对照 `apps/android/app/build.gradle.kts`、`pyproject.toml`、`plugins/rust-toolchain.toml`、`package.json` 核对变量名、相对路径解析基准目录与版本约束，且发布类 workflow 不得随意移除排队保护（`queue: max`）。
+- **配置、脚本与版本声明对齐源码**：修改 `.env.example`、`Makefile`、`.github/workflows/*` 或文档版本徽章前，须对照 `apps/android/app/build.gradle.kts`、`pyproject.toml`、`package.json` 核对变量名、相对路径解析基准目录与版本约束，且发布类 workflow 不得随意移除排队保护（`queue: max`）。
 
 ### 4. 源码与测试质量
 

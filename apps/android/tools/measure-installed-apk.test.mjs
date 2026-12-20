@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { measure } from './measure-installed-apk.mjs';
+import { findBuildTools, measure } from './measure-installed-apk.mjs';
 
 const artifact = {
   packageName: 'com.openandroidintelligence.mobile', versionName: '1.2.3', versionCode: 123,
@@ -13,6 +16,21 @@ const stats = {
   firstInstallTime: 12345, lastUpdateTime: 12345, stopped: false,
 };
 const verified = { physical: true, 'clean-install': true, initialized: true };
+
+test('构建工具优先采用指定版本，默认选取最新完整正式版并跳过残缺安装', () => {
+  const sdk = mkdtempSync(join(tmpdir(), 'oai-build-tools-'));
+  const root = join(sdk, 'build-tools');
+  for (const version of ['35.0.0', '36.0.0', '36.0.10', '36.0.9', '37.0.0', '38.0.0.pending']) {
+    const path = join(root, version);
+    mkdirSync(path, { recursive: true });
+    for (const tool of ['aapt2', 'apksigner', 'd8']) {
+      if (version !== '37.0.0' || tool !== 'd8') writeFileSync(join(path, tool), '');
+    }
+  }
+  assert.equal(findBuildTools(sdk), join(root, '36.0.10'));
+  assert.equal(findBuildTools(sdk, '36.0.0'), join(root, '36.0.0'));
+  assert.throws(() => findBuildTools(sdk, '37.0.0'), /构建工具/);
+});
 
 test('缓存包含在数据内，两项预算恰好达标时可通过验收', () => {
   const result = measure(artifact, { stats, emulator: false }, verified);

@@ -66,8 +66,22 @@ class PhoneSmsTest {
         assertTrue(receipt.failed)
         assertFalse(receipt.outcomeUnknown)
         assertEquals("failed", JsonFields.string(receipt.data, "status"))
+        assertEquals("unverified", JsonFields.string(receipt.data, "deliveryStatus"))
         assertEquals(1, JsonFields.int(receipt.data, "failedSegments"))
         assertEquals(1, submitted)
+    }
+
+    @Test fun 系统确认发送成功也不能推断收件人已收到() = runTest {
+        subscriptions.setActiveSubscriptionInfoList(emptyList())
+        val request = sender.prepare(args())
+        val call = async { sender.send(request) { submit -> submit() } }
+        runCurrent()
+        val sent = checkNotNull(shadowOf(system).lastSentMultipartTextMessageParams)
+        sent.sentIntents.single().send(app, Activity.RESULT_OK, null)
+        shadowOf(Looper.getMainLooper()).idle()
+        val receipt = call.await()
+        assertEquals("sent", JsonFields.string(receipt.data, "status"))
+        assertEquals("unverified", JsonFields.string(receipt.data, "deliveryStatus"))
     }
 
     @Test fun 双卡默认选择及指定卡在实际派发前再次核验() = runTest {
@@ -101,6 +115,7 @@ class PhoneSmsTest {
         advanceUntilIdle()
         val receipt = result.await()
         assertTrue(receipt.outcomeUnknown)
+        assertEquals("unverified", JsonFields.string(receipt.data, "deliveryStatus"))
         assertEquals(1, JsonFields.int(receipt.data, "sentSegments"))
         assertEquals(0, JsonFields.int(receipt.data, "failedSegments"))
         assertEquals(1, submitted)

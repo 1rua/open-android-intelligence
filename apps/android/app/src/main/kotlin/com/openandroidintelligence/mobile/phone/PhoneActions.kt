@@ -40,7 +40,7 @@ class PhoneResult(
 
 internal fun denied(code: String): Nothing = throw PhoneFailure(code, denied = true)
 
-/** 连接层只传入已验证的主体和请求活性检查。权限、确认、急停始终由手机决定。 */
+/** 连接层提供已验证的主体、请求活性及当前账号待命状态。权限、确认、急停始终由手机决定。 */
 class PhoneActions(context: Context) {
     private val app = context.applicationContext
     private val application = app as? OpenAndroidIntelligenceApplication
@@ -51,6 +51,7 @@ class PhoneActions(context: Context) {
     suspend fun execute(
         operation: String, args: JsonValue.JObject, owner: String, requireCurrent: () -> Unit,
         beforeEffect: () -> Unit, awaitingConfirmation: (Boolean) -> Unit, controllerId: String? = null,
+        standbyAuthorized: () -> Boolean = { false },
     ): PhoneResult {
         val screenAccess = PhoneLocalControlUiRegistry.screenAccess
         return withContext(Dispatchers.IO) {
@@ -58,7 +59,8 @@ class PhoneActions(context: Context) {
             requireCurrent()
             if (owner.isBlank() || !BuildConfig.ALLOW_PHONE_CONTROL) denied("PHONE_CONTROL_DISABLED")
             if (operation == "phone.status") return@withContext status(arguments)
-            val access = Access(operation, owner, requireCurrent, beforeEffect, awaitingConfirmation, controllerId, screenAccess)
+            val access = Access(operation, owner, requireCurrent, beforeEffect, awaitingConfirmation,
+                controllerId, screenAccess, standbyAuthorized)
             dispatch(access, arguments)
         }
     }
@@ -137,6 +139,7 @@ class PhoneActions(context: Context) {
         val awaiting: (Boolean) -> Unit,
         val controllerId: String?,
         val screenAccess: PhoneLocalControlUiRegistry.ScreenAccess,
+        val standbyAuthorized: () -> Boolean,
     ) {
         val group = when (operation) {
             "sms.send", "sms.query" -> BuiltInDeviceCapability.SMS
@@ -153,6 +156,7 @@ class PhoneActions(context: Context) {
         val ask = writing && policy.mode == CapabilityAuthorizationMode.MANUAL
         val requestId = UUID.randomUUID().toString()
         val snapshotOwner = "$owner:${initial.revision}"
+        @Volatile private var usedStandby = false
 
         private fun source(): String =
             controllerId?.takeIf(::safeDisplayValue) ?: denied("LOCAL_CONFIRMATION_SOURCE_REQUIRED")
@@ -170,12 +174,24 @@ class PhoneActions(context: Context) {
         fun check() {
             requireCurrent()
             if (settings.emergencyStopped.value) denied("LOCAL_EMERGENCY_STOP")
-            if (locked()) denied("SCREEN_DEVICE_LOCKED")
+            checkDeviceLock()
             if (settings.state.value !== initial) denied("LOCAL_AUTHORIZATION_CHANGED")
             if (!policy.enabled) denied("LOCAL_CAPABILITY_DISABLED")
             if (writing && policy.mode == CapabilityAuthorizationMode.READ_ONLY) denied("LOCAL_READ_ONLY")
             if (group == BuiltInDeviceCapability.SCREEN) screenAccess.failure()?.let(::denied)
             checkSystem()
+        }
+
+        /** 锁屏只允许已授权的后台数据读取。即使后来解锁，旧正文仍受原待命授权约束。 */
+        private fun checkDeviceLock() {
+            val locked = locked()
+            if (locked) {
+                if (writing || group == BuiltInDeviceCapability.SCREEN) denied("SCREEN_DEVICE_LOCKED")
+                usedStandby = true
+            }
+            if (usedStandby && !standbyAuthorized()) {
+                denied(if (locked) "SCREEN_DEVICE_LOCKED" else "LOCAL_AUTHORIZATION_CHANGED")
+            }
         }
 
         private fun checkSystem() {
@@ -197,8 +213,10 @@ class PhoneActions(context: Context) {
             if (!isNotificationListenerReady()) denied("NOTIFICATION_LISTENER_UNAVAILABLE")
         }
 
-        fun rows(rows: List<Map<String, Any?>>): PhoneResult =
-            PhoneResult(Json.of(mapOf("records" to rows)) as JsonValue.JObject, requireContentAccess = ::check)
+        fun rows(page: RecordPage): PhoneResult {
+            val body = mapOf("records" to page.records, "truncated" to page.truncated)
+            return PhoneResult(Json.of(body) as JsonValue.JObject, requireContentAccess = ::check)
+        }
 
         private suspend fun withConfirmation(parameters: String?, block: suspend () -> PhoneResult): PhoneResult {
             val ui = PhoneLocalControlUiRegistry.current ?: denied("LOCAL_CONFIRMATION_UI_UNAVAILABLE")

@@ -3,7 +3,7 @@ package com.openandroidintelligence.mobile.phone
 import android.content.ContentResolver
 import android.provider.CallLog.Calls
 
-internal suspend fun ContentResolver.calls(filter: RecordFilter): List<Map<String, Any?>> {
+internal suspend fun ContentResolver.calls(filter: RecordFilter): RecordPage {
     val projection = arrayOf(Calls._ID, Calls.TYPE, Calls.DATE, Calls.DURATION, Calls.NUMBER, Calls.NUMBER_PRESENTATION)
     return queryRecords(Calls.CONTENT_URI, projection, filter) { cursor ->
         val direction = when (cursor.getInt(1)) {

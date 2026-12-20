@@ -53,7 +53,7 @@ class AssistantBridgeService : Service() {
                     }
                 }, 0)
             } catch (failure: RemoteException) {
-                Log.w("AssistantBridge", "ASSISTANT_CLIENT_UNAVAILABLE", failure)
+                Log.w("AssistantBridge", "ASSISTANT_CLIENT_UNAVAILABLE:" + failure.javaClass.simpleName)
             }
             openSession(client, UUID.randomUUID().toString())
             publish(client)
@@ -72,7 +72,7 @@ class AssistantBridgeService : Service() {
             "session.new" -> {
                 cancelCurrentHandoff(client)
                 val created = openSession(client, UUID.randomUUID().toString())
-                publish(client, if (created == null) "无法创建新会话，请检查当前连接" else null)
+                publish(client, if (created == null) getString(UiR.string.assistant_bridge_create_failed) else null)
             }
             "presence" -> {
                 client.visible = b.getBoolean("visible")
@@ -133,7 +133,7 @@ class AssistantBridgeService : Service() {
 
     private fun commandFailure(failure: Exception): String {
         Log.w("AssistantBridge", "ASSISTANT_COMMAND_FAILED:" + failure.javaClass.simpleName)
-        return "操作未完成，请检查当前连接或对话"
+        return getString(UiR.string.assistant_bridge_command_failed)
     }
 
     private fun dispatchCommand(client: Client, controller: WorkbenchController, command: String, b: Bundle) {
@@ -188,7 +188,8 @@ class AssistantBridgeService : Service() {
                 client.removeComposerPreview(draftId)
             }
             AssistantScreenImportIpc.COMMAND -> streams().readScreenAttachment(b)
-            "voice" -> streams().readVoiceAttachment(b, "语音附件无法读取，请重新录制", "语音未能发送，已放入附件草稿")
+            "voice" -> streams().readVoiceAttachment(b, getString(UiR.string.assistant_bridge_voice_unreadable),
+                getString(UiR.string.assistant_bridge_voice_draft))
             "attachment" -> AssistantPickedAttachments(applicationContext, jobs, client, controller, current, report).enqueue(b)
             else -> error("IPC_COMMAND_UNSUPPORTED")
         }

@@ -50,13 +50,29 @@ class RemoteHostStandbyServiceTest {
         }
     }
 
+    /** 直接重建服务也必须遵守分发限制，Play 既不能启动前台通知，也不能恢复待命。 */
+    private fun RemoteHostStandbyService.startStandby(startId: Int): Boolean {
+        val result = onStartCommand(null, 0, startId)
+        if (BuildConfig.FLAVOR == "full") {
+            assertEquals(Service.START_STICKY, result)
+            return true
+        }
+        val shadow = shadowOf(this)
+        assertEquals(Service.START_NOT_STICKY, result)
+        assertTrue(shadow.isStoppedBySelf)
+        assertEquals(startId, shadow.stopSelfResultId)
+        assertNull(shadow.lastForegroundNotification)
+        assertFalse((application as Owner).active)
+        return false
+    }
+
     @Test fun 服务销毁和凭据恢复重叠时迟到的恢复也须释放待命() = runBlocking {
         val app = RuntimeEnvironment.getApplication() as Owner
         val gate = CompletableDeferred<Unit>()
         app.blockRestore = gate
         val controller = Robolectric.buildService(RemoteHostStandbyService::class.java).create()
         try {
-            controller.get().onStartCommand(null, 0, 5)
+            if (!controller.get().startStandby(5)) return@runBlocking
             withTimeout(5_000) { while (app.restores == 0) { shadowOf(Looper.getMainLooper()).idle(); delay(10) } }
         } finally {
             controller.destroy()
@@ -76,7 +92,7 @@ class RemoteHostStandbyServiceTest {
         val controller = Robolectric.buildService(RemoteHostStandbyService::class.java).create()
         try {
             val service = controller.get()
-            service.onStartCommand(null, 0, 8)
+            if (!service.startStandby(8)) return@runBlocking
             val shadow = shadowOf(service)
             withTimeout(5_000) { while (!shadow.isStoppedBySelf) { shadowOf(Looper.getMainLooper()).idle(); delay(10) } }
             assertEquals(8, shadow.stopSelfResultId)
@@ -169,7 +185,7 @@ class RemoteHostStandbyServiceTest {
         val controller = Robolectric.buildService(RemoteHostStandbyService::class.java).create()
         try {
             val service = controller.get()
-            assertEquals(Service.START_STICKY, service.onStartCommand(null, 0, 7))
+            if (!service.startStandby(7)) return@runBlocking
             val shadow = shadowOf(service)
             val notification = requireNotNull(shadow.lastForegroundNotification)
             assertEquals(RemoteHostStandbyService.NOTIFICATION_ID, shadow.lastForegroundNotificationId)
