@@ -4,6 +4,14 @@ set -euo pipefail
 toolchains=${OAI_TOOLCHAINS_ROOT:-"$PWD/.toolchains"}
 [[ "$toolchains" = /* ]] || toolchains="$PWD/$toolchains"
 
+# 显式配置的相对路径以仓库根目录为基准，进入 Android 子目录后仍然有效。
+for toolchain_var in JAVA_HOME ANDROID_HOME ANDROID_SDK_ROOT; do
+  toolchain_value=${!toolchain_var:-}
+  if [[ -n "$toolchain_value" && "$toolchain_value" != /* ]]; then
+    export "$toolchain_var=$PWD/$toolchain_value"
+  fi
+done
+
 # 仅复用已安装的环境，开发者显式选择的 JDK、SDK 和 Gradle 缓存优先。
 if [[ -z ${JAVA_HOME:-} ]]; then
   for jdk in "$toolchains"/jdk-21-extract/*; do
@@ -42,7 +50,7 @@ show_development_status() {
   elif [[ -d "$sdk" ]]; then sdk=目录存在
   else sdk=未发现; fi
   printf '%s %s | 变更 %d | 提交钩子 %s\n' "${branch:-HEAD}" "$commit" "$changes" "$hook"
-  printf 'Node %s | %s | Android SDK %s\n' "$(node --version)" "$java" "$sdk"
+  printf 'Node %s | %s | Android SDK %s\n' "$(node --version 2>/dev/null || echo '未发现')" "$java" "$sdk"
 }
 
 check_test_filters() {
@@ -81,7 +89,7 @@ if [[ $level = gradle ]]; then
   exec ./gradlew "$@"
 fi
 
-python=.toolchains/code-quality/venv/bin/python
+python="$toolchains/code-quality/venv/bin/python"
 if [[ ! -x "$python" ]] || ! "$python" -c 'import pytest, yaml' 2>/dev/null; then
   python=python3
 fi

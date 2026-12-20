@@ -537,7 +537,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.runs_android_app_compile == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Full 和 Play 依次编译、测试，共享同一任务时限。
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -547,7 +548,7 @@ jobs:
           lane: app-compile
           app-sections: ${{ needs.changes.outputs.app_sections }}
           app-checks: ${{ needs.changes.outputs.app_checks }}
-          test-parallel-forks: '1'
+          test-parallel-forks: '2'
 
   android-app:
     name: Android App Regressions

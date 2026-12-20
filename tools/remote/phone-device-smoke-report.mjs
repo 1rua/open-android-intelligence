@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { isId } from '../../integrations/skills/oai-phone-control/scripts/bindings.mjs';
 
 const states = new Set(['completed', 'failed', 'denied', 'awaiting_confirmation', 'running', 'outcome_unknown', 'cancelled', 'not_dispatched']);
 // 手机端已明确限制操作时，保留原因并结束本轮验收，后续步骤不再发起请求。
@@ -18,6 +19,7 @@ const safeErrors = new Set([
   'SNAPSHOT_STALE', 'SCREEN_REDACTION_UNPROVABLE', 'SCREEN_LOCAL_UI_CHANGED',
   'SCREEN_WINDOW_UNAVAILABLE', 'SCREEN_CAPTURE_STALE_FRAME', 'SCREEN_OVERLAY_EXCLUSION_UNSUPPORTED',
   'SCREEN_TARGET_NOT_SCROLLABLE', 'SCREEN_STATE_UNAVAILABLE', 'SCREEN_LOCAL_UI_LAYOUT_TIMEOUT',
+  'IMAGE_CLEANUP_FAILED',
 ]);
 
 // 只允许预定义的字段进入报告。错误、节点或短信中出现的任意额外文字不能写到终端。
@@ -30,6 +32,11 @@ class CheckFailure extends Error {
 
 export function requireFact(condition, reason, verdict) {
   if (!condition) throw new CheckFailure(reason, verdict);
+}
+
+// 采用 Skill 的设备标识格式，并确保后续回执仍来自同一台手机。
+export function requireMatchingDevice(reply, deviceId) {
+  requireFact(isId(reply?.deviceId) && (deviceId === undefined || deviceId === reply.deviceId), 'DEVICE_MISMATCH');
 }
 
 export function failureRecord(error) {
@@ -103,7 +110,7 @@ class Evidence {
     if (!requestId && reply?.state === 'not_dispatched') return reply;
     requireFact(requestId && reply?.requestId === requestId, 'REQUEST_ID_MISMATCH');
     requireFact(states.has(reply.state), 'INVALID_RECEIPT');
-    requireFact(!deviceId || deviceId === reply.deviceId, 'DEVICE_MISMATCH');
+    requireMatchingDevice(reply, deviceId);
     this.write({ event: 'receipt', op, requestId, state: reply.state });
     return reply;
   }

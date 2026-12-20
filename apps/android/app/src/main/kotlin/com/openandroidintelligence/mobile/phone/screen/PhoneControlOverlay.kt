@@ -105,22 +105,22 @@ class PhoneControlOverlay(
         ready ?: throw ControlRequestException("SCREEN_LOCAL_UI_LAYOUT_TIMEOUT")
     }
 
-    override suspend fun confirm(requestId: String, capability: String, localParameters: String?): Boolean =
-        confirm(requestId, capability, localParameters) {}
+    private suspend fun acquireWindow(request: Request, awaitingConfirmation: (Boolean) -> Unit) {
+        if (queue.tryLock(request)) return
+        // 等待窗口前先交付执行中回执，让同一连接继续领取查询和取消请求。
+        awaitingConfirmation(false)
+        queue.lock(request)
+    }
 
-    override suspend fun confirm(requestId: String, capability: String, localParameters: String?,
-        requirePresentationCurrent: () -> Unit): Boolean =
-        confirm(requestId, capability, localParameters, requirePresentationCurrent) {}
+    override suspend fun confirm(requestId: String, capability: String, localParameters: String?): Boolean =
+        confirm(requestId, capability, localParameters, requirePresentationCurrent = {})
 
     override suspend fun confirm(requestId: String, capability: String, localParameters: String?,
         requirePresentationCurrent: () -> Unit, awaitingConfirmation: (Boolean) -> Unit): Boolean {
         requirePresentationCurrent()
         val pending = CompletableDeferred<Boolean>()
         val request = Request(requestId, pending, capability.startsWith("ui."))
-        if (!queue.tryLock(request)) {
-            awaitingConfirmation(false)
-            queue.lock(request)
-        }
+        acquireWindow(request, awaitingConfirmation)
         var retained = false
         try {
             retained = withContext(Dispatchers.Main.immediate) {
@@ -191,9 +191,10 @@ class PhoneControlOverlay(
         stopCode?.let { throw ControlRequestException(it) }
     }
 
-    override suspend fun executing(requestId: String) = executing(requestId) {}
+    override suspend fun executing(requestId: String) = executing(requestId, requirePresentationCurrent = {})
 
-    override suspend fun executing(requestId: String, requirePresentationCurrent: () -> Unit) {
+    override suspend fun executing(requestId: String, requirePresentationCurrent: () -> Unit,
+        awaitingConfirmation: (Boolean) -> Unit) {
         val request = Request(requestId)
         requirePresentationCurrent()
         val owns = withContext(Dispatchers.Main.immediate) {
@@ -202,7 +203,7 @@ class PhoneControlOverlay(
             owner?.id == requestId
         }
         if (owns) return
-        queue.lock(request)
+        acquireWindow(request, awaitingConfirmation)
         var retained = false
         try {
             withContext(Dispatchers.Main.immediate) {

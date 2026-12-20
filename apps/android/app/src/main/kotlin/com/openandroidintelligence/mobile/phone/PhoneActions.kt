@@ -230,7 +230,7 @@ class PhoneActions(context: Context) {
                     val approved = ui.confirm(requestId, operation, parameters, ::check, awaiting)
                     if (!approved) denied("LOCAL_USER_REJECTED")
                 } else {
-                    ui.executing(requestId, ::check)
+                    ui.executing(requestId, ::check, awaiting)
                 }
                 currentCoroutineContext().ensureActive()
                 if (PhoneLocalControlUiRegistry.current !== ui) denied("LOCAL_CONFIRMATION_UI_UNAVAILABLE")

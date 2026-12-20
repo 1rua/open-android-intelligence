@@ -2,11 +2,9 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
+import com.openandroidintelligence.conversation.sanitizer.OaiDeviceContext
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
-
-private const val DEVICE_CONTEXT_OPEN = "<device_context>"
-private const val DEVICE_CONTEXT_CLOSE = "</device_context>"
 
 // 固定 ACP 宿主限制每个文本块最多 262144 个字符，每次最多 16 个块。
 private const val ACP_PROMPT_TEXT_LIMIT = 256 * 1024
@@ -35,9 +33,9 @@ internal suspend fun RemoteConversationRepository.deviceContextFor(message: Outg
 
 private fun deviceContext(name: String, id: String): String {
     // 在 JSON 字符串中转义 XML 边界及 Markdown 代码标记，完整保留实际名称和标识。
-    val payload = Json.canonical(obj("source" to "oai-android", "deviceName" to name, "deviceId" to id))
+    val payload = Json.canonical(Json.of(OaiDeviceContext.fields(id, name)))
         .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026").replace("`", "\\u0060")
-    return "$DEVICE_CONTEXT_OPEN$payload$DEVICE_CONTEXT_CLOSE"
+    return "${OaiDeviceContext.OPEN}$payload${OaiDeviceContext.CLOSE}"
 }
 
 /** 只暂缓设备来源开头，不把其他用户消息当作正在生成的回复。 */

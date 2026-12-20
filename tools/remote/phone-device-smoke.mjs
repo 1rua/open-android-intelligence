@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { crc32, inflateSync } from 'node:zlib';
 import { runPhone } from '../../integrations/skills/oai-phone-control/scripts/phone.mjs';
-import { checkRecorder, completed, failureRecord, requireFact, withEvidence } from './phone-device-smoke-report.mjs';
+import {
+  checkRecorder, completed, failureRecord, requireFact, requireMatchingDevice, withEvidence,
+} from './phone-device-smoke-report.mjs';
 
 const settings = 'com.android.settings';
 const appWindow = 1;
@@ -421,7 +423,7 @@ async function runChecks({ deviceId, timeoutMs = 90_000, plain = false, control,
   async function invoke(op, args = {}) {
     const command = { op, args, deviceId, timeoutMs };
     const reply = completed(await (evidence ? evidence.request(call, command, { temp }) : call(command, { temp })));
-    requireFact(typeof reply.deviceId === 'string' && (!deviceId || reply.deviceId === deviceId), 'DEVICE_MISMATCH');
+    if (!evidence) requireMatchingDevice(reply, deviceId);
     deviceId = reply.deviceId;
     const id = reply.result?.snapshotId;
     if (op.startsWith('ui.') && id) {

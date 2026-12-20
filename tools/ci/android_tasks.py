@@ -316,6 +316,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _group_names(value: str | None) -> list[str]:
+    return [part.strip() for part in (value or "").split(",") if part.strip()]
+
+
 def selected_arguments(args: argparse.Namespace) -> list[str]:
     if args.group == "modules":
         return selected_modules(args)
@@ -323,8 +327,8 @@ def selected_arguments(args: argparse.Namespace) -> list[str]:
         if not args.shard:
             raise SystemExit("--group app-shard requires --shard")
         return read_shard_args(args.shard)
-    sections = [part.strip() for part in (args.sections or "").split(",") if part.strip()]
-    checks = args.checks.split(",") if args.checks else []
+    sections = _group_names(args.sections)
+    checks = _group_names(args.checks)
     if args.group == "app-pr":
         return pr_args_for_sections(sections, jvm_reuse=args.jvm_reuse, seed=args.seed, checks=checks)
     if args.group == "app-compile":

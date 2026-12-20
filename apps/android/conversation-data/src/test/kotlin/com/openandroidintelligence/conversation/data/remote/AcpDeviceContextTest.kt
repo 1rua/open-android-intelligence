@@ -4,7 +4,14 @@ import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
+import com.openandroidintelligence.gateway.remote.protocol.RemoteProtocolException
+import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
+import com.openandroidintelligence.gateway.schema.JsonValue
+import java.util.logging.Handler
+import java.util.logging.LogRecord
+import java.util.logging.Logger
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class AcpDeviceContextTest : RemoteTimelineFixture() {
@@ -14,6 +21,42 @@ class AcpDeviceContextTest : RemoteTimelineFixture() {
         "source" to obj("kind" to "user"),
     )))
     private val attachment = MessagePart.Attachment(AttachmentDraftId(RemoteLocalIds.encode("photo")), "图片", "image/png")
+    private val question = """<device_context>{"deviceId":"client","deviceName":"手机","source":"oai-android"}</device_context>原文"""
+
+    private fun RemoteTimelineProjection.replayHistory(vararg records: JsonValue) = replayTimelinePage(
+        RemoteHistoryPage(records.toList(), origin = RemoteHistoryOrigin.ACP_SESSION_HISTORY),
+        mediaRead = 23L, requestCursor = null, inferTrailingActiveTurnAlias = false,
+    ).page.messages
+
+    @Test fun `同一页历史终态补帧不重复已显示的无编号用户消息`() {
+        val projection = RemoteTimelineProjection(local, backend = "hermes")
+        val first = acp("user_message_chunk", question)
+        val terminal = acp("prompt_completed", extra = listOf("catchUp" to listOf(first)))
+        val page = projection.replayHistory(first, terminal)
+        assertEquals(listOf(listOf(MessagePart.Text("原文"))), page.map { it.parts })
+    }
+
+    @Test fun `历史补帧补齐无编号设备来源后不单独显示先前的半截标签`() {
+        val projection = RemoteTimelineProjection(local, backend = "hermes")
+        val first = acp("user_message_chunk", "<dev")
+        val complete = acp("user_message_chunk", question)
+        val terminal = acp("prompt_completed", extra = listOf("catchUp" to listOf(complete)))
+        val page = projection.replayHistory(first, terminal)
+        assertEquals(listOf(listOf(MessagePart.Text("原文"))), page.map { it.parts })
+    }
+
+    @Test fun `带读取标识的历史补帧能修正同编号实时消息`() {
+        fun record(seq: Int, text: String) = event(seq, "user/message", obj(
+            "id" to "question", "content" to listOf(obj("type" to "text", "text" to text, "source" to obj("kind" to "user"))),
+        ))
+        val projection = RemoteTimelineProjection(local, backend = "hermes")
+        projection.accept(record(1, "前半"))
+        assertEquals("前半", text(projection))
+        val correction = record(2, "前半和后半")
+        val page = projection.replayHistory(acp("prompt_completed", extra = listOf("catchUp" to listOf(correction))))
+        assertEquals("前半和后半", text(projection))
+        assertEquals("question", page.single().id)
+    }
 
     @Test fun `空白文本块之后的来源分片从首个字符开始都不闪现`() {
         for (space in listOf("", " \n")) {
@@ -40,6 +83,30 @@ class AcpDeviceContextTest : RemoteTimelineFixture() {
             chunks.forEach { projection.accept(acp("user_message_chunk", it)) }
             projection.accept(acp("prompt_completed"))
             assertEquals(chunks, projection.rows.values.map { (it.parts.single() as MessagePart.Text).value })
+        }
+    }
+
+    @Test fun `普通字段提问中的非标准对象不会触发协议告警而损坏的远端消息仍会告警`() {
+        val warnings = mutableListOf<String>()
+        val logger = Logger.getLogger("Remote")
+        val handler = object : Handler() {
+            override fun publish(record: LogRecord) {
+                if (record.message.startsWith("INVALID_WIRE_JSON")) warnings.add(record.message)
+            }
+            override fun flush() = Unit
+            override fun close() = Unit
+        }
+        logger.addHandler(handler)
+        try {
+            val projection = RemoteTimelineProjection(local, backend = "hermes")
+            projection.accept(acp("user_message_chunk", """<device_context>{"deviceId":"demo""""))
+            projection.accept(acp("user_message_chunk", ", ...}</device_context> 这个字段是什么意思？"))
+            projection.accept(acp("prompt_completed"))
+            assertEquals(emptyList<String>(), warnings)
+            assertThrows(RemoteProtocolException::class.java) { RemoteWireJson.parse("{") }
+            assertEquals(1, warnings.size)
+        } finally {
+            logger.removeHandler(handler)
         }
     }
 

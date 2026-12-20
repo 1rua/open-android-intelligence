@@ -201,10 +201,7 @@ private fun RemoteTimelineProjection.canAdoptCursorTurn(previous: String, explic
         terminal(previous) == null && terminal(explicit) == null
 
 private fun RemoteTimelineProjection.isAcpToolCatchUpFrame(frame: JsonValue): Boolean {
-    if (frame.text("method") != "session/update") return false
-    val params = frame.at("params") ?: return false
-    if (!matchesTimelineNativeSession(params, nativeSessionId)) return false
-    val update = params.at("update") ?: params
+    val (_, update) = frame.acpSessionUpdate(nativeSessionId) ?: return false
     val kind = acpTimelineUpdateKind(update)
     if (kind == "tool_call_update") return true
     if (kind != "tool_call") return false
@@ -254,14 +251,14 @@ private fun RemoteTimelineProjection.replayAcpCatchUpFrame(
     if (!(recoverOtherContent || isAcpToolCatchUpFrame(frame) || frame.isAcpTaskUpdate())) {
         return recoverPendingUser(frame, source)
     }
-    return accept(frame, source.historical, source.time, catchUpReplay = true, projectQuickControl = source.projectQuickControl)
+    // 补帧属于同一次历史读取，去重、前缀补全和实时行修正都依赖这个标识。
+    return accept(frame, source.historical, source.time, historyRead = source.historyRead,
+        catchUpReplay = source.catchUpReplay, projectQuickControl = source.projectQuickControl)
 }
 
 private fun RemoteTimelineProjection.recoverPendingUser(frame: JsonValue, source: Source): List<VerifiedConversationEvent> {
-    if (frame.text("method") != "session/update" || RemoteBodyVisibility.isHidden(frame)) return emptyList()
-    val params = frame.at("params") ?: return emptyList()
-    if (!matchesTimelineNativeSession(params, nativeSessionId)) return emptyList()
-    val update = params.at("update") ?: params
+    val (params, update) = frame.acpSessionUpdate(nativeSessionId) ?: return emptyList()
+    if (RemoteBodyVisibility.isHidden(frame)) return emptyList()
     if (acpTimelineUpdateKind(update) != "user_message_chunk" || update.acpUserMessageId() != null) return emptyList()
     val block = visibleAcpUserBlock(params, update) ?: return emptyList()
     val turn = explicitNativeFrameTurn(params, update) ?: toolTurn

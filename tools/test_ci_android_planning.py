@@ -370,6 +370,26 @@ FULL = ":app:testFullDebugUnitTest"
 PLAY = ":app:testPlayDebugUnitTest"
 
 
+def test_variant_filters_ignore_empty_entries_and_whitespace(tasks, tmp_path):
+    flags = {"app_sections": " phone, ", "app_checks": "permissions, standby, ,"}
+    full, play = run_app_lane(tmp_path, flags)
+    checks = ["permissions", "standby"]
+    for actual, expected in (
+        (full, tasks.app_compile_args(["phone"], checks)),
+        (play, tasks.play_args(checks, targeted=True)),
+    ):
+        assert [arg for arg in actual if not arg.startswith(("-P", "--stacktrace"))] == expected
+
+
+@pytest.mark.parametrize("checks, error", [
+    ("permissions, invalid, ", "未知的变体检查分组 'invalid'"),
+    (" , ", "定向 Play 验证缺少测试分组"),
+])
+def test_targeted_play_rejects_unknown_or_missing_checks(tasks, checks, error):
+    with pytest.raises(SystemExit, match=error):
+        tasks.main(["--group", "play-checks", "--checks", checks])
+
+
 @pytest.mark.parametrize("path, required", [
     (MAIN + "phone/shared/DeviceCapabilityPermissions.kt", {"DeviceCapabilityPermissionsTest", "PermissionCatalogTest"}),
     (MAIN + "phone/shared/DeviceCapabilityPermissionRequests.kt", {"DeviceCapabilityPermissionsTest", "OnboardingSystemAccessTest"}),

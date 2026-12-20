@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
+import com.openandroidintelligence.conversation.sanitizer.OaiDeviceContext
 import com.openandroidintelligence.gateway.remote.protocol.isDeviceFieldExample
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
@@ -50,7 +51,7 @@ internal class AcpDeviceFragments(private val canonicalTurn: (String?) -> String
 
     private fun mismatched(previous: Input, combined: Input, current: Input, text: String, joined: String): List<Input> {
         if (!previous.hasDeviceValue() || !isDeviceFieldExample(joined)) return previous.finish() + start(current, text)
-        if ("</device_context>" !in text) return listOf(combined)
+        if (OaiDeviceContext.CLOSE !in text) return listOf(combined)
         // 两个无编号输入各自成行。首片已证实属于示例，不能单独当成被截断的来源。
         return listOf(previous.copy(source = previous.source.copy(literalDevicePrefix = true)), current)
     }

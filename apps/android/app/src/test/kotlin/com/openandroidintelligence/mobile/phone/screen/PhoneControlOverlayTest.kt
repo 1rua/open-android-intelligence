@@ -90,9 +90,9 @@ class PhoneControlOverlayTest {
         try {
             val confirmation = async {
                 runCatching {
-                    overlay.confirm("cancel-before-allow", "ui.dump_tree", null) {
+                    overlay.confirm("cancel-before-allow", "ui.dump_tree", null, requirePresentationCurrent = {
                         if (!live) throw ControlRequestException("CONTROL_REQUEST_CANCELLED")
-                    }
+                    })
                 }
             }
             runCurrent()

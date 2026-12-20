@@ -25,17 +25,19 @@ data class LocalUiCaptureProtection(
 interface PhoneLocalControlUi {
     /** 返回值只表达本机用户的明确决定；无法完成确认时抛出异常。 */
     suspend fun confirm(requestId: String, capability: String, localParameters: String? = null): Boolean
-    /** 活性检查必须只读内存，窗口实现应在挂载和切换状态前调用。 */
-    suspend fun confirm(requestId: String, capability: String, localParameters: String?, requirePresentationCurrent: () -> Unit): Boolean {
+    /**
+     * 窗口挂载和切换状态前需复核请求，活性检查必须只读内存。
+     * 排队和结束等待时回调 false，确认窗口挂载后回调 true。
+     */
+    suspend fun confirm(requestId: String, capability: String, localParameters: String?,
+        requirePresentationCurrent: () -> Unit, awaitingConfirmation: (Boolean) -> Unit = {}): Boolean {
         requirePresentationCurrent()
         return confirm(requestId, capability, localParameters)
     }
-    /** 排队和结束等待时回调 false，确认窗口挂载后回调 true。未提供展示回执的实现沿用原确认入口。 */
-    suspend fun confirm(requestId: String, capability: String, localParameters: String?,
-        requirePresentationCurrent: () -> Unit, awaitingConfirmation: (Boolean) -> Unit): Boolean =
-        confirm(requestId, capability, localParameters, requirePresentationCurrent)
     suspend fun executing(requestId: String)
-    suspend fun executing(requestId: String, requirePresentationCurrent: () -> Unit) {
+    /** 无需确认的操作仅在等待窗口时回调 false，空闲时直接交付执行结果。 */
+    suspend fun executing(requestId: String, requirePresentationCurrent: () -> Unit,
+        awaitingConfirmation: (Boolean) -> Unit = {}) {
         requirePresentationCurrent()
         executing(requestId)
     }

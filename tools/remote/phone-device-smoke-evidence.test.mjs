@@ -185,6 +185,77 @@ test('状态请求先持久记录派发前编号，再记录回执与核验结�
   ]);
 });
 
+test('选机失败发生在登记请求前时保留阻断原因，无须伪造设备编号或回执', async () => {
+  const evidence = evidencePath();
+  const calls = [];
+  const report = await runSmoke({ scenario: 'data', evidence }, command => {
+    calls.push(command.op);
+    return { state: 'not_dispatched', error: 'DEVICE_SELECTION_REQUIRED', devices: [{ deviceId: marker }] };
+  });
+  assert.deepEqual(calls, ['phone.status']);
+  assert.deepEqual(report.checks['phone.status'], {
+    verdict: 'BLOCKED', reason: 'DEVICE_SELECTION_REQUIRED', state: 'not_dispatched',
+  });
+  assert.equal(report.verdict, 'BLOCKED');
+  assert.equal(JSON.stringify(report).includes(marker), false);
+  assert.ok(events(evidence).every(row => row.event === 'check' || row.event === 'summary'));
+});
+
+test('缺失、格式无效或与目标不一致的设备编号均不得写入回执', async () => {
+  for (const [deviceId, returned] of [
+    [undefined, undefined], [undefined, null], [undefined, 123], [undefined, ''],
+    [undefined, 'invalid!deviceId'], [marker, `${marker}_other`],
+  ]) {
+    for (const evidence of [undefined, evidencePath()]) {
+      const { invoke, calls } = remote((_, reply) => { reply.deviceId = returned; });
+      const report = await runSmoke({ scenario: 'data', deviceId, evidence }, invoke);
+      assert.deepEqual(calls.map(call => call.op), ['phone.status']);
+      assert.equal(report.verdict, 'FAILED');
+      const status = report.checks['phone.status'];
+      assert.equal(status.verdict, 'FAILED');
+      assert.equal(status.reason, 'DEVICE_MISMATCH');
+      assert.equal(JSON.stringify(report).includes(marker), false);
+      if (!evidence) continue;
+      const requests = events(evidence).filter(row => row.op === 'phone.status');
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].event, 'prepared');
+      assert.equal(requests[0].state, 'outcome_unknown');
+      assert.equal(status.state, 'outcome_unknown');
+    }
+  }
+});
+
+test('截图清理失败保留契约错误码和原请求编号，脱敏记录并停止后续操作', async () => {
+  const reason = 'IMAGE_CLEANUP_FAILED';
+  for (const thrown of [false, true]) {
+    for (const evidence of [undefined, evidencePath()]) {
+      const { invoke, calls } = remote(({ op }, reply) => {
+        if (op !== 'ui.capture_som') return;
+        if (thrown) throw Error(reason, { cause: Error(marker) });
+        // Skill 派发后清理暂存文件失败时，原请求的结果仍然未知。
+        Object.assign(reply, { state: 'outcome_unknown', error: reason, details: marker });
+      });
+      const report = await runSmoke({ scenario: 'screen', control: true, evidence }, invoke);
+      assert.deepEqual(calls.map(call => call.op), ['phone.status', 'ui.dump_tree', 'ui.capture_som']);
+      assert.equal(report.verdict, 'FAILED');
+      const capture = report.checks['ui.capture_som'];
+      assert.equal(capture.verdict, 'FAILED');
+      assert.equal(capture.reason, reason);
+      assert.equal(capture.state, thrown && !evidence ? undefined : 'outcome_unknown');
+      assert.equal(JSON.stringify(report).includes(marker), false);
+      if (!evidence) continue;
+      const rows = events(evidence);
+      const requests = rows.filter(row => row.op === 'ui.capture_som');
+      assert.equal(requests.length, thrown ? 1 : 2);
+      assert.equal(requests[0].event, 'prepared');
+      assert.ok(requests.every(row => row.requestId === requests[0].requestId && row.state === 'outcome_unknown'));
+      assert.deepEqual(rows.find(row => row.check === 'ui.capture_som'), {
+        event: 'check', check: 'ui.capture_som', verdict: 'FAILED', reason,
+      });
+    }
+  }
+});
+
 test('完整场景的每次派发都有单独编号，控制步骤在后续读树核实后才确认', async () => {
   const evidence = evidencePath();
   const { invoke, calls } = remote();

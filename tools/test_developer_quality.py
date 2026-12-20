@@ -73,17 +73,57 @@ class DeveloperToolsTest(unittest.TestCase):
     def test_local_gradle_uses_available_tools_and_preserves_arguments_and_exit_status(self):
         for name in ("JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "OAI_TOOLCHAINS_ROOT"):
             self.env.pop(name, None)
-        self.install("apps/android/gradlew", 'printf "%s\\n" "$JAVA_HOME" "$ANDROID_HOME" "$@"\nexit 23')
+        self.install("apps/android/gradlew", 'printf "%s\\n" "$JAVA_HOME" "$ANDROID_HOME" "$ANDROID_SDK_ROOT" "$@"\nexit 23')
         self.install(".toolchains/jdk-21-extract/local/bin/javac", "exit 0")
         self.install(".toolchains/android-sdk/platform-tools/adb", "exit 0")
         run = ["bash", "tools/run-smart-test.sh", "gradle", ":app:testFullDebugUnitTest", "--tests=My Test"]
         first = self.command(*run)
         self.assertEqual(first.returncode, 23, first.stderr)
         self.assertEqual(first.stdout.splitlines(), [
-            str(self.repo / ".toolchains/jdk-21-extract/local"), str(self.repo / ".toolchains/android-sdk"), *run[-2:],
+            str(self.repo / ".toolchains/jdk-21-extract/local"), str(self.repo / ".toolchains/android-sdk"), "", *run[-2:],
         ])
-        self.env.update(JAVA_HOME="custom-java", ANDROID_HOME="custom-sdk")
-        self.assertEqual(self.command(*run).stdout.splitlines(), ["custom-java", "custom-sdk", *run[-2:]])
+        # 以仓库根目录为基准解析显式路径，进入 Android 子目录后仍使用开发者指定的环境。
+        self.env.update(JAVA_HOME="./custom java", ANDROID_HOME="custom-sdk", ANDROID_SDK_ROOT="custom-sdk")
+        java = f"{self.repo}/./custom java"
+        sdk = str(self.repo / "custom-sdk")
+        self.assertEqual(self.command(*run).stdout.splitlines(), [java, sdk, sdk, *run[-2:]])
+        self.env.update(JAVA_HOME=java, ANDROID_HOME=sdk, ANDROID_SDK_ROOT=sdk)
+        self.assertEqual(self.command(*run).stdout.splitlines(), [java, sdk, sdk, *run[-2:]])
+        self.env.pop("ANDROID_HOME")
+        self.env["ANDROID_SDK_ROOT"] = "custom-sdk"
+        self.assertEqual(self.command(*run).stdout.splitlines(), [java, "", sdk, *run[-2:]])
+
+    def test_smart_test_uses_shared_python_and_falls_back_when_dependencies_are_missing(self):
+        # 仅替换 Python 可执行文件，检查真正的验证入口如何选择环境和传递参数。
+        self.install(".toolchains/code-quality/venv/bin/python", 'if [ "$1" = "-c" ]; then exit 0; fi\nexit 72')
+        shared = "shared toolchains/code-quality/venv/bin/python"
+        self.install(shared, 'if [ "$1" = "-c" ]; then exit 0; fi\nprintf "%s\\n" "$@"\nexit 23')
+        run = ["bash", "tools/run-smart-test.sh", "fast", "--since", "dev"]
+        expected = ["tools/smart-test.py", "--level", "fast", "--since", "dev"]
+        for root in ("shared toolchains", str(self.repo / "shared toolchains")):
+            self.env["OAI_TOOLCHAINS_ROOT"] = root
+            result = self.command(*run)
+            self.assertEqual(result.returncode, 23, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), expected)
+        self.install(shared, "exit 1")
+        self.install("bin/python3", 'printf "%s\\n" "$@"\nexit 37')
+        self.env["PATH"] = str(self.repo / "bin") + os.pathsep + self.env["PATH"]
+        result = self.command(*run)
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), expected)
+
+    def test_status_reports_missing_node_without_stopping_or_leaking_errors(self):
+        # PATH 只提供状态检查需要的基础命令，确保不会误用系统中已安装的 Node。
+        binary_dir = self.repo / "bin"
+        binary_dir.mkdir()
+        for name in ("bash", "git", "tr", "wc"):
+            (binary_dir / name).symlink_to(shutil.which(name))
+        self.env.update(PATH=str(binary_dir), OAI_TOOLCHAINS_ROOT="missing-toolchains",
+                        JAVA_HOME="missing-java", ANDROID_HOME="missing-sdk")
+        result = self.command("bash", "tools/run-smart-test.sh", "status")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, "")
+        self.assertIn("Node 未发现 | 缺少 JDK | Android SDK 未发现", result.stdout)
 
     def install(self, name, body):
         entry = self.repo / name

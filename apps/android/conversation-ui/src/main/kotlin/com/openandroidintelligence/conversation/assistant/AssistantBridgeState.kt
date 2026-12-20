@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
+import com.openandroidintelligence.conversation.sanitizer.OaiDeviceContext
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.gateway.remote.protocol.isDeviceFieldExample
 import org.json.JSONObject
@@ -125,7 +126,7 @@ fun decodeTimeline(dto: AssistantStateDto): List<TimelineEntry> =
 private fun AssistantTimelineEntryDto.startsFieldExample(next: AssistantTimelineEntryDto?): Boolean {
     if (next == null || generationId == null || generationId != next.generationId) return false
     if (!wholeUserText() || !next.wholeUserText()) return false
-    if (!ContextInjectionFilter.hasTruncatedOaiDeviceContext(text) || "</device_context>" !in next.text) return false
+    if (!ContextInjectionFilter.hasTruncatedOaiDeviceContext(text) || OaiDeviceContext.CLOSE !in next.text) return false
     return isDeviceFieldExample(text + next.text)
 }
 

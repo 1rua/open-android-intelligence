@@ -3,13 +3,13 @@
 import shlex
 
 import pytest
+import yaml
 from ci_planning_test_support import REPO_ROOT
 from ci_planning_test_support import impact as impact
+from ci_planning_test_support import tasks as tasks
 
 
 def _android_sdk_packages(steps):
-    import yaml
-
     sdk_steps = []
     for step in steps:
         if step.get("if"):
@@ -36,8 +36,6 @@ def _android_sdk_packages(steps):
     (".github/workflows/release.yml", "build-stable-apk"),
 ])
 def test_android_build_prepares_required_sdk_before_gradle(workflow, job):
-    import yaml
-
     config = yaml.safe_load((REPO_ROOT / workflow).read_text(encoding="utf-8"))
     steps = config["jobs"][job]["steps"] if job else config["runs"]["steps"]
     build = next(i for i, step in enumerate(steps)
@@ -47,8 +45,6 @@ def test_android_build_prepares_required_sdk_before_gradle(workflow, job):
 
 
 def test_ci_workflow_gates_each_lane_on_its_own_output():
-    import yaml
-
     workflow = yaml.safe_load(
         (REPO_ROOT / ".github/workflows/remote-client.yml").read_text(encoding="utf-8")
     )
@@ -66,8 +62,6 @@ def test_ci_workflow_gates_each_lane_on_its_own_output():
 
 def test_ci_gate_depends_on_every_android_prerequisite():
     """汇总门禁直接依赖所有工作，避免后续任务跳过掩盖失败。"""
-    import yaml
-
     jobs = yaml.safe_load(
         (REPO_ROOT / ".github/workflows/remote-client.yml").read_text(encoding="utf-8")
     )["jobs"]
@@ -80,8 +74,6 @@ def test_ci_gate_depends_on_every_android_prerequisite():
 
 def test_android_preflight_executes_i18n_gates_and_fast_tests_the_checkers():
     """PR 实际执行的预检须调用文案门禁，快速通道同时验证门禁自身的回归。"""
-    import yaml
-
     jobs = yaml.safe_load(
         (REPO_ROOT / ".github/workflows/remote-client.yml").read_text(encoding="utf-8")
     )["jobs"]
@@ -99,35 +91,40 @@ def test_android_preflight_executes_i18n_gates_and_fast_tests_the_checkers():
 
 
 def test_app_lanes_receive_variant_checks_and_daily_phone_sections():
-    import yaml
-
     jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/remote-client.yml").read_text())["jobs"]
     action = yaml.safe_load((REPO_ROOT / ".github/actions/android-lane/action.yml").read_text())
+    assert "app-checks" in action["inputs"]
     assert jobs["changes"]["outputs"]["app_checks"] == "${{ steps.impact.outputs.app_checks }}"
     for job in ("android-app-compile", "android-app", "android-play"):
         step = next(step for step in jobs[job]["steps"] if step.get("uses") == "./.github/actions/android-lane")
         assert step["with"]["app-checks"] == "${{ needs.changes.outputs.app_checks }}"
         if job != "android-play":
             assert step["with"]["app-sections"] == "${{ needs.changes.outputs.app_sections }}"
-    assert "app-checks" in action["inputs"]
 
 
-def test_standby_checks_prepare_the_remote_runtime_even_without_phone_section():
-    import yaml
+def test_daily_full_and_play_share_enough_time_and_keep_process_isolation():
+    job = yaml.safe_load((REPO_ROOT / ".github/workflows/remote-client.yml").read_text())["jobs"]["android-app-compile"]
+    step = next(step for step in job["steps"] if step.get("uses") == "./.github/actions/android-lane")
+    # 两次 Gradle 调用共用时限。并行执行两个独立进程，不复用不同测试类的状态。
+    assert job["timeout-minutes"] >= 25
+    assert step["with"]["test-parallel-forks"] == "2"
 
+
+def test_variant_checks_prepare_the_remote_runtime_even_without_phone_section(impact, tasks):
     action = yaml.safe_load((REPO_ROOT / ".github/actions/android-lane/action.yml").read_text())
     # RemoteRuntimePhoneTest 在两个变体都经 Node 启动固定回环端，待命入口可能仅命中 core。
     steps = action["runs"]["steps"]
-    setup = [step for step in steps if "setup-node@" in step.get("uses", "") or
-             "npm ci --prefix tools/remote-" in step.get("run", "")]
-    assert len(setup) == 3
-    for step in setup:
-        assert "|| contains(inputs.app-checks, 'standby')" in step["if"]
+    setup = next(step for step in steps if "setup-node@" in step.get("uses", ""))
+    assert impact.impact_android.VARIANT_HINTS.keys() == tasks.VARIANT_TESTS.keys()
+    for group, names in tasks.VARIANT_TESTS.items():
+        if "RemoteRuntimePhoneTest" in names:
+            assert f"|| contains(inputs.app-checks, '{group}')" in setup["if"]
+    install = next(step for step in steps if "npm ci --prefix tools/remote-server" in step.get("run", ""))
+    assert "npm ci --prefix tools/remote-interop" in install["run"]
+    assert install["if"] == f"steps.{setup['id']}.outcome == 'success'"
 
 
 def test_release_workflows_decouple_dev_preview_and_keep_stable_gate():
-    import yaml
-
     dev_workflow = yaml.safe_load(
         (REPO_ROOT / ".github/workflows/dev-release.yml").read_text(encoding="utf-8")
     )
@@ -152,8 +149,6 @@ def test_release_workflows_decouple_dev_preview_and_keep_stable_gate():
 
 
 def test_android_ci_caches_robolectric_runtime_jars():
-    import yaml
-
     action = yaml.safe_load(
         (REPO_ROOT / ".github/actions/android-lane/action.yml").read_text(encoding="utf-8")
     )
@@ -186,7 +181,6 @@ def test_ci_workflow_keeps_configuration_cache_and_parallel_forks():
 
 
 def test_retired_service_jobs_cannot_reenter_the_current_workflow():
-    import yaml
     workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/remote-client.yml").read_text())
     jobs = workflow["jobs"]
     assert not {"core", "hermes-native", "dsh"} & jobs.keys()
@@ -209,7 +203,6 @@ def test_remote_license_assets_always_execute_source_integrity_gate(impact, stat
     path = "apps/android/gateway-client/src/main/assets/licenses/remote/" + filename
     result = impact.classify([(status, path)])
     assert result["lanes"]["fast"]
-    import yaml
     jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/remote-client.yml").read_text())["jobs"]
     assert "runs_fast" in jobs["remote-sources"]["if"]
     commands = "\n".join(step.get("run", "") for step in jobs["remote-sources"]["steps"])
@@ -217,7 +210,6 @@ def test_remote_license_assets_always_execute_source_integrity_gate(impact, stat
 
 
 def test_full_ci_preserves_android_release_tool_regressions():
-    import yaml
     jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     commands = "\n".join(step.get("run", "") for job in jobs.values() for step in job.get("steps", []))
     for filename in ("test_app_release_metadata.py", "test_extract_package_version.py",
@@ -227,8 +219,6 @@ def test_full_ci_preserves_android_release_tool_regressions():
 
 
 def test_pr_fast_gate_runs_measurement_and_prepares_sdk_for_distribution_tests():
-    import yaml
-
     jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/remote-client.yml").read_text())["jobs"]
     assert "runs_distribution" in jobs["changes"]["outputs"]
     steps = jobs["fast"]["steps"]
@@ -240,7 +230,8 @@ def test_pr_fast_gate_runs_measurement_and_prepares_sdk_for_distribution_tests()
     assert "OAI_RELEASE_" not in str(selected)
 
 
-def test_installed_node_runtime_requires_no_archive_npm_or_network(tmp_path, impact):
+@pytest.mark.parametrize("root_kind", ["default", "relative", "absolute"])
+def test_installed_node_runtime_requires_no_archive_npm_or_network(tmp_path, impact, root_kind):
     import os
     import platform
     import shutil
@@ -257,22 +248,27 @@ def test_installed_node_runtime_requires_no_archive_npm_or_network(tmp_path, imp
         stub.write_text("#!/bin/sh\nexit 53\n")
         stub.chmod(0o700)
     env = {**os.environ, "PATH": str(script.parent) + os.pathsep + os.environ["PATH"]}
+    env.pop("OAI_TOOLCHAINS_ROOT", None)
+    toolchains = tmp_path / (".toolchains" if root_kind == "default" else "shared toolchains")
+    # 相对的共享目录仍以仓库根目录为基准，即使从子目录调用脚本。
+    if root_kind == "relative":
+        env["OAI_TOOLCHAINS_ROOT"] = toolchains.name
+    elif root_kind == "absolute":
+        env["OAI_TOOLCHAINS_ROOT"] = str(toolchains)
     args = ["bash", script, "--installed", "node", "--test"]
-    missing = subprocess.run(args, capture_output=True, text=True, env=env)
+    missing = subprocess.run(args, capture_output=True, text=True, env=env, cwd=script.parent)
     assert missing.returncode != 0 and "24.18.0" in missing.stderr
-    assert not (tmp_path / ".toolchains").exists()
-    node = tmp_path / ".toolchains/node-v24.18.0-linux-x64/bin/node"
+    assert not toolchains.exists()
+    node = toolchains / "node-v24.18.0-linux-x64/bin/node"
     node.parent.mkdir(parents=True)
     node.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo v24.18.0; else exit 37; fi\n')
     node.chmod(0o700)
-    assert subprocess.run(args, env=env).returncode == 37
+    assert subprocess.run(args, env=env, cwd=script.parent).returncode == 37
     assert impact.classify([("M", "tools/run-node24")])["lanes"]["remote"]
 
 
 def test_remote_ci_installs_isolated_dependencies_before_remote_tests():
     """互通与媒体探针从各自的锁文件解析依赖，不能依赖其它任务的安装结果。"""
-    import yaml
-
     jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/remote-client.yml").read_text())["jobs"]
     commands = [
         shlex.split(line)
@@ -291,8 +287,6 @@ def test_remote_ci_installs_isolated_dependencies_before_remote_tests():
 ])
 def test_remote_ci_runs_phone_and_chat_checks(workflow, job):
     import json
-
-    import yaml
 
     jobs = yaml.safe_load((REPO_ROOT / f".github/workflows/{workflow}.yml").read_text())["jobs"]
     commands = "\n".join(step.get("run", "") for step in jobs[job]["steps"])
@@ -325,8 +319,6 @@ def test_typecheck_excludes_only_pinned_typescript_and_keeps_probe_source():
 
 
 def test_remote_client_enables_app_performance_only_on_workflow_dispatch():
-    import yaml
-
     workflow = yaml.safe_load(
         (REPO_ROOT / ".github/workflows/remote-client.yml").read_text(encoding="utf-8")
     )
@@ -341,8 +333,6 @@ def test_remote_client_enables_app_performance_only_on_workflow_dispatch():
 
 
 def test_remote_client_concurrency_and_app_gate_wiring():
-    import yaml
-
     workflow = yaml.safe_load(
         (REPO_ROOT / ".github/workflows/remote-client.yml").read_text(encoding="utf-8")
     )
@@ -392,8 +382,6 @@ def test_remote_client_concurrency_and_app_gate_wiring():
 
 def test_android_apk_workflow_does_not_duplicate_pr_branch_compilations():
     """日常 PR 分支推送不得再触发 android-apk.yml 整包 APK 编译，仅保留 main 与手动触发。"""
-    import yaml
-
     workflow = yaml.safe_load(
         (REPO_ROOT / ".github/workflows/android-apk.yml").read_text(encoding="utf-8")
     )
@@ -406,8 +394,6 @@ def test_android_apk_workflow_does_not_duplicate_pr_branch_compilations():
 
 def test_ci_skips_draft_prs_and_robolectric_cache_persists_on_failure():
     """Draft PR 跳过 main 级全量 ci.yml（转 Ready 时自动触发），且 Robolectric 缓存开启 save-always。"""
-    import yaml
-
     ci_workflow = yaml.safe_load(
         (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     )
@@ -444,8 +430,6 @@ def test_ci_skips_draft_prs_and_robolectric_cache_persists_on_failure():
 ])
 def test_only_verified_distribution_apks_reach_uploads(workflow, job, variant):
     """发布凭据只注入各自的步骤，上传必须经过统一的分发包检查。"""
-    import yaml
-
     jobs = yaml.safe_load((REPO_ROOT / f".github/workflows/{workflow}.yml").read_text())["jobs"]
     steps = jobs[job]["steps"]
     build = next(i for i, s in enumerate(steps) if s.get("run") == f"bash apps/android/tools/build_distribution_apk.sh {variant}")

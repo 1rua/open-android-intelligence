@@ -24,10 +24,20 @@ import com.openandroidintelligence.mobile.phone.PhoneActions
 import com.openandroidintelligence.mobile.phone.PhoneFailure
 import com.openandroidintelligence.mobile.phone.PhoneResult
 import com.openandroidintelligence.mobile.phone.PhoneSettings
+import com.openandroidintelligence.mobile.phone.transport.PhoneDispatcher
+import com.openandroidintelligence.mobile.phone.transport.PhoneRequest
+import com.openandroidintelligence.mobile.phone.transport.PhoneRequestBook
+import com.openandroidintelligence.mobile.phone.transport.fields
+import java.util.UUID
+import kotlin.coroutines.ContinuationInterceptor
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -67,24 +77,75 @@ internal class ScreenOverlayInvalidationTest : ScreenSnapshotFixture() {
         assertEquals("SCREEN_DEVICE_LOCKED", (runCatching { old.requireContentAccess() }.exceptionOrNull() as? PhoneFailure)?.code)
     }
 
+    @Test fun 手动确认期间排队的读屏先返回执行中且取消后不会补读() = runBlocking {
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) return@runBlocking
+        // 真实操作先切换到 IO 线程，沿用主线程的实际时钟，避免虚拟时钟提前触发超时。
+        Dispatchers.setMain(coroutineContext[ContinuationInterceptor] as CoroutineDispatcher)
+        val backend = GenerationBackend()
+        withPhoneActions(CapabilityAuthorizationMode.MANUAL, NativePhoneScreen(service, backend)) { phone ->
+            PhoneRequestBook(service).use { book ->
+                withTimeout(10_000) {
+                    val dispatcher = PhoneDispatcher(this, "desktop", book, System::currentTimeMillis, {}) { call, owner, check, before, waiting ->
+                        phone.execute(call.operation, call.args, owner, check, before, waiting, "desktop")
+                    }
+                    checkQueuedRead(dispatcher)
+                }
+            }
+        }
+        // 所有请求都已退出，只有取得点击目标快照时的那一次读屏。
+        assertEquals(1, backend.reads)
+        assertTrue(backend.effects.isEmpty())
+    }
+
+    private suspend fun checkQueuedRead(dispatcher: PhoneDispatcher) {
+        fun call(op: String, args: JsonValue.JObject = fields()) =
+            PhoneRequest(UUID.randomUUID().toString(), op, args, System.currentTimeMillis() + 90_000)
+        suspend fun target(op: String, request: PhoneRequest) =
+            dispatcher.handle(call(op, fields("targetRequestId" to request.id))).state
+
+        val initial = dispatcher.handle(call("ui.dump_tree"))
+        assertEquals(initial.error, "completed", initial.state)
+        val snapshot = JsonFields.string(requireNotNull(initial.result).data, "snapshotId")
+        val tap = call("ui.tap", fields("snapshotId" to snapshot, "x" to 20, "y" to 40))
+        val shown = dispatcher.handle(tap)
+        assertEquals(shown.error, "awaiting_confirmation", shown.state)
+
+        // 与轮询入口一样串行领取，上一条回执返回后才查询或取消。
+        val read = call("ui.dump_tree")
+        val queued = withTimeoutOrNull(5_000) { dispatcher.handle(read) }
+        assertEquals(queued?.error ?: "读屏排队时应先返回回执", "running", queued?.state)
+        assertEquals("running", target("request.status", read))
+        assertEquals("awaiting_confirmation", target("request.status", tap))
+        assertEquals("cancelled", target("request.cancel", read))
+        assertEquals("cancelled", target("request.cancel", tap))
+        assertEquals("cancelled", target("request.status", read))
+    }
+
     private fun withScreenPhone(test: suspend (suspend (String) -> PhoneResult) -> Unit) = runTest {
         if (!BuildConfig.ALLOW_PHONE_CONTROL) return@runTest
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        withPhoneActions(CapabilityAuthorizationMode.READ_ONLY, realScreenPort(gestureContext())) { phone ->
+            installTargetWindow()
+            suspend fun read(op: String) = phone.execute(op, Json.parse("{}") as JsonValue.JObject, "desktop",
+                {}, { error("读屏不应派发动作") }, { error("读屏无需写操作确认") })
+            test(::read)
+        }
+    }
+
+    private suspend fun withPhoneActions(
+        mode: CapabilityAuthorizationMode, screen: NativePhoneScreen, test: suspend (PhoneActions) -> Unit,
+    ) {
         val settings = PhoneSettings(service)
         val group = BuiltInDeviceCapability.SCREEN
-        settings.setDeviceCapabilityPolicy(group, CapabilityPolicy(true, CapabilityAuthorizationMode.READ_ONLY), settings.policy(group))
+        settings.setDeviceCapabilityPolicy(group, CapabilityPolicy(true, mode), settings.policy(group))
         val component = ComponentName(service, ScreenAccessibilityService::class.java)
         Settings.Secure.putString(service.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, component.flattenToString())
-        val phone = PhoneActions(service)
-        suspend fun read(op: String) = phone.execute(op, Json.parse("{}") as JsonValue.JObject, "desktop",
-            {}, { error("读屏不应派发动作") }, { error("读屏无需写操作确认") })
         val manager = RecordingWindow(service.getSystemService(WindowManager::class.java))
         PhoneControlOverlay(service, manager).use { ui ->
             PhoneLocalControlUiRegistry.current = ui
-            NativePhoneScreenRegistry.current = realScreenPort(gestureContext())
+            NativePhoneScreenRegistry.current = screen
             try {
-                installTargetWindow()
-                test(::read)
+                test(PhoneActions(service))
             } finally {
                 NativePhoneScreenRegistry.current = null
             }

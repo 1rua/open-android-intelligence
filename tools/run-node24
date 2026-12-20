@@ -17,7 +17,9 @@ fail() {
 
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 workspace_dir=$(CDPATH='' cd -- "${script_dir}/.." && pwd)
-toolchains_dir="${workspace_dir}/.toolchains"
+# 与本地验证入口共用工具链，相对路径以仓库根目录为基准。
+toolchains_dir=${OAI_TOOLCHAINS_ROOT:-"${workspace_dir}/.toolchains"}
+[[ "$toolchains_dir" = /* ]] || toolchains_dir="${workspace_dir}/${toolchains_dir}"
 archive_path="${toolchains_dir}/${NODE_ARCHIVE}"
 node_dir="${toolchains_dir}/node-v24.18.0-linux-x64"
 node_bin="${node_dir}/bin"

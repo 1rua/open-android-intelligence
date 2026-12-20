@@ -238,11 +238,16 @@ internal val CODEX_FUNCTION_RESULT_TYPES = setOf("functionCallOutput", "function
 internal val CODEX_TOOL_ITEM_TYPES = CODEX_EXECUTION_ITEM_TYPES + CODEX_FUNCTION_CALL_TYPES + CODEX_FUNCTION_RESULT_TYPES
 internal val CODEX_TEAM_ITEM_TYPES = setOf("collabAgentToolCall", "subAgentActivity")
 
-internal fun identifiedAcpUserChunk(frame: JsonValue, nativeSessionId: String): Pair<String, JsonValue>? {
-    if (frame.text("method") != "session/update") return null
-    val params = frame.at("params") ?: return null
+/** 补帧先核对原生会话，兼容更新内容直接放在参数中的格式。 */
+internal fun JsonValue.acpSessionUpdate(nativeSessionId: String): Pair<JsonValue, JsonValue>? {
+    if (text("method") != "session/update") return null
+    val params = at("params") ?: return null
     if (!matchesTimelineNativeSession(params, nativeSessionId)) return null
-    val update = params.at("update") ?: params
+    return params to (params.at("update") ?: params)
+}
+
+internal fun identifiedAcpUserChunk(frame: JsonValue, nativeSessionId: String): Pair<String, JsonValue>? {
+    val (params, update) = frame.acpSessionUpdate(nativeSessionId) ?: return null
     if (acpTimelineUpdateKind(update) != "user_message_chunk") return null
     val messageId = update.acpUserMessageId() ?: return null
     val content = visibleAcpUserBlock(params, update) ?: return null
