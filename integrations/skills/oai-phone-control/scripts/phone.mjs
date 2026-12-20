@@ -119,8 +119,9 @@ function serve(exchange, options) {
   });
 }
 
-function selectionRequired({ scope, devices }) {
-  return { state: 'not_dispatched', error: 'DEVICE_SELECTION_REQUIRED', scope, devices };
+function selectionRequired({ scope, devices, truncated }) {
+  return { state: 'not_dispatched', error: 'DEVICE_SELECTION_REQUIRED', scope, devices,
+    ...(truncated && { truncated }) };
 }
 
 async function selectTarget(job, options) {
@@ -138,7 +139,7 @@ async function selectTarget(job, options) {
   const windowMs = Math.min(25_000, Math.ceil(options.timeoutMs / 2));
   const list = await execute(probe, { ...options, timeoutMs: windowMs });
   if (list.state !== 'completed') return list;
-  if (list.devices.length > 1) return selectionRequired(list);
+  if (list.truncated || list.devices.length > 1) return selectionRequired(list);
   options.timeoutMs = job.expiresAtMs - Date.now();
   if (!list.devices.length || options.timeoutMs <= 0) {
     return { state: 'not_dispatched', error: 'PHONE_TIMEOUT', requestId: job.requestId };

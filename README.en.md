@@ -41,9 +41,18 @@ When you run AI assistants like Claude Code, Codex, Hermes, or DSH on your compu
 1. Install the official [DSH Remote plugin](https://github.com/liguobao/ds-harness-remote) on the computer and keep DSH running.
 2. Install the Android app from [Releases](https://github.com/1rua/open-android-intelligence/releases). Sign in to the same Remote account or pair the phone with the computer.
 3. To chat, select the computer, agent and workspace on your phone. Chat works without phone control permissions.
-4. For phone control, copy the entire [oai-phone-control](integrations/skills/oai-phone-control/) folder into your agent’s skills directory on the DSH computer. DSH can load it from `~/.dsh/skills/` or `~/.agents/skills/`. Keep the scripts and references together.
-5. Have the agent follow the [Skill instructions](integrations/skills/oai-phone-control/SKILL.md) to add loopback port `41783` to the local Remote settings. No public port is needed. On your phone, select this computer and enable the capabilities you want. Enable background standby to keep receiving requests while using other apps.
-6. Ask the agent on the computer to check the phone’s status and read the current screen. The agent needs local command execution and access to the DSH runtime or an existing Node.js installation. The script exits after each call. The first call after an idle period may take a few seconds.
+
+Both Full and Play include the sending phone’s name and full Remote client ID in a `<device_context>` block at the start of ordinary chat messages. The app hides this block, but the desktop transcript and the model can see it. Play supports chat only.
+
+### Control a phone from your computer
+
+1. Install the Full version on the phone. Copy the entire [oai-phone-control](integrations/skills/oai-phone-control/) folder into your agent’s skills directory on the DSH computer. DSH can load it from `~/.dsh/skills/` or `~/.agents/skills/`. Keep the scripts and references together.
+2. Have the agent follow the [Skill instructions](integrations/skills/oai-phone-control/SKILL.md) to add loopback port `41783` to the local Remote settings. No public port is needed. On your phone, select this computer and enable the capabilities you want. Enable background standby to keep receiving requests while using other apps.
+3. Ask the agent on the computer to check the phone’s status and read the current screen. The agent needs local command execution and access to the DSH runtime or an existing Node.js installation. The script exits after each call. The first call after an idle period may take a few seconds.
+
+Ask “Which phones are connected?” on the computer. The Skill runs `phone devices` to find responding OAI phones. With permission to read this Host’s Remote status, the agent can also list other connected clients. Each phone has its own binding keyed by its full Remote client ID, so even phones with the same name stay distinct. You can ask from one phone to check notifications on another. The target phone controls access.
+
+While the phone is locked, the agent can query notifications, the SMS inbox and call logs only if background tasks are enabled for the current account, standby is active and the phone grants access. Sending SMS requires an unlocked phone. Local confirmation and screen access also require the screen to be on.
 
 ## Project Layout
 

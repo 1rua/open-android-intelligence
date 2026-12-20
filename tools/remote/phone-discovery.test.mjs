@@ -78,8 +78,8 @@ function oldBinding(runtime, deviceId, pending = false) {
   return key;
 }
 
-async function signedProbe(post, deviceId, key) {
-  const nonce = randomUUID(), deviceName = '工作手机';
+async function signedProbe(post, deviceId, key, deviceName = '工作手机') {
+  const nonce = randomUUID();
   const reply = await post({ deviceId, nonce, discovery: true });
   assert.equal(reply.status, 200);
   const { challenge } = reply.body;
@@ -104,6 +104,35 @@ test('只有持有原绑定的手机能确认身份，拒绝改名、错机、�
     { deviceId, name: '工作手机', platform: 'android', responded: true, binding: 'verified' },
   ]);
   assert.deepEqual(readdirSync(runtime.directory), ['binding.json']);
+});
+
+test('待确认密钥已核验的设备名在重复发现中保留', async () => {
+  const runtime = fixture(), deviceId = randomUUID();
+  const key = oldBinding(runtime, deviceId, true);
+  const { post, result } = await listen(runtime);
+  await identify(post, deviceId, '先到的未签名名称');
+  assert.equal((await post(await signedProbe(post, deviceId, key))).status, 204);
+  await identify(post, deviceId, '后到的未签名名称');
+  assert.deepEqual(await post({ deviceId, nonce: randomUUID(), bindingMissing: true }), { status: 204, body: null });
+  const list = await result;
+  assert.deepEqual(list.devices, [
+    { deviceId, name: '工作手机', platform: 'android', responded: true, binding: 'pending' },
+  ]);
+  assert.equal(JSON.stringify(list).includes(key.toString('base64')), false);
+  assert.deepEqual(readdirSync(runtime.directory), ['pending.json']);
+});
+
+test('同一绑定的旧版验证晚到时保留已核验的手机名称', async () => {
+  const runtime = fixture(), deviceId = randomUUID();
+  const key = oldBinding(runtime, deviceId);
+  const { post, result } = await listen(runtime);
+  assert.equal((await post(await signedProbe(post, deviceId, key))).status, 204);
+  const nonce = randomUUID();
+  const { body: { challenge } } = await post({ deviceId, nonce });
+  const proof = createHmac('sha256', key).update(`claim:${deviceId}:${nonce}:${challenge}`).digest('hex');
+  assert.equal((await post({ deviceId, nonce, challenge, proof })).status, 204);
+  const { devices } = await result;
+  assert.deepEqual(devices.map(row => [row.name, row.binding]), [['工作手机', 'verified']]);
 });
 
 test('省略目标的多机请求只返回本地候选，不派发任务也不把旧记录当成在线设备', async () => {
@@ -145,6 +174,72 @@ test('旧手机发现不需要升级或写入密钥，有绑定时仍须通过�
     [deviceId, 'verified', true], [other, 'unbound', true],
   ]);
   assert.deepEqual(readdirSync(runtime.directory), ['binding.json']);
+});
+
+function oldProbe(post, deviceId) {
+  return post({ deviceId, nonce: randomUUID(), bindingMissing: true });
+}
+
+test('未核验候选达限后仍接受重复发现、目录内响应和已签名手机', async () => {
+  const runtime = fixture(), signedId = randomUUID();
+  const key = oldBinding(runtime, signedId);
+  const connectedClients = Array.from({ length: 129 }, (_, i) => ({ deviceId: randomUUID(), name: String(i) }));
+  const deviceIds = Array.from({ length: 128 }, () => randomUUID());
+  const hostControl = async () => ({ host: { connectedClients } });
+  const { post, result } = await listen({ ...runtime, hostControl }, {}, 'devices', 2000);
+  for (const deviceId of deviceIds) {
+    assert.deepEqual(await oldProbe(post, deviceId), { status: 204, body: null });
+  }
+  const extraId = randomUUID();
+  assert.deepEqual(await oldProbe(post, extraId), { status: 429, body: {} });
+  const nonce = randomUUID();
+  const probe = await post({ deviceId: extraId, nonce, discovery: true });
+  assert.equal(probe.status, 200);
+  assert.deepEqual(await post({ deviceId: extraId, deviceName: '额外候选', nonce, discovery: true,
+    challenge: probe.body.challenge }), { status: 429, body: {} });
+  await identify(post, deviceIds[0], '已发现设备');
+  assert.equal((await oldProbe(post, deviceIds[0])).status, 204);
+  assert.equal((await oldProbe(post, connectedClients[0].deviceId)).status, 204);
+  assert.equal((await post(await signedProbe(post, signedId, key))).status, 204);
+  const list = await result;
+  assert.equal(list.scope, 'host_and_phone_probes');
+  assert.equal(list.truncated, true);
+  assert.deepEqual(list.devices.map(row => row.deviceId), [
+    ...connectedClients.map(row => row.deviceId), ...deviceIds, signedId,
+  ]);
+  assert.equal(list.devices[0].responded, true);
+  assert.equal(list.devices.at(-1).binding, 'verified');
+});
+
+test('在途挑战已满而拒收其他手机时不能把唯一已响应的手机当作唯一目标', async () => {
+  const runtime = fixture(), first = randomUUID();
+  const { post, result } = await listen(runtime, {}, 'phone.status', 3000);
+  await identify(post, first, '已响应的手机');
+  const hello = () => post({ deviceId: randomUUID(), nonce: randomUUID(), discovery: true });
+  for (let i = 0; i < 128; i++) assert.equal((await hello()).status, 200);
+  assert.equal((await hello()).status, 429);
+  const list = await result;
+  assert.equal(list.error, 'DEVICE_SELECTION_REQUIRED');
+  assert.equal(list.truncated, true);
+  assert.deepEqual(list.devices.map(row => row.deviceId), [first]);
+  assert.deepEqual(readdirSync(runtime.temp), []);
+});
+
+test('首次无目标状态查询在候选截断时明确提示并等待选机', async () => {
+  const runtime = fixture();
+  const deviceIds = Array.from({ length: 128 }, () => randomUUID());
+  const { post, result } = await listen(runtime, {}, 'phone.status', 3000);
+  for (const deviceId of deviceIds) {
+    assert.equal((await oldProbe(post, deviceId)).status, 204);
+  }
+  assert.equal((await oldProbe(post, randomUUID())).status, 429);
+  const list = await result;
+  assert.equal(list.state, 'not_dispatched');
+  assert.equal(list.error, 'DEVICE_SELECTION_REQUIRED');
+  assert.equal(list.scope, 'phone_probes');
+  assert.equal(list.truncated, true);
+  assert.deepEqual(list.devices.map(row => row.deviceId), deviceIds);
+  assert.deepEqual(readdirSync(runtime.temp), []);
 });
 
 test('只读真机验收只允许指定已确认的绑定，不能因为有其他手机就绑定新设备', async () => {
@@ -215,6 +310,23 @@ test('原版主机允许名称中间换行和制表，保留客户端并使名�
   const rows = (await result).devices;
   assert.deepEqual(rows.map(row => row.name), ['A B C', '8']);
   assert.deepEqual(rows.map(row => row.deviceId), connectedClients.map(row => row.deviceId));
+});
+
+test('手机名按原文验签后将 Unicode 行和段分隔符转为空格', async () => {
+  const runtime = fixture(), deviceId = randomUUID(), unbound = randomUUID();
+  const key = oldBinding(runtime, deviceId);
+  const connectedClients = [{ deviceId, name: '目录\u2028名称\u2029A' }];
+  const { post, result } = await listen(runtime, { connectedClients });
+  const deviceName = '工作\u2028手机\u2029A';
+  const signed = await signedProbe(post, deviceId, key, deviceName);
+  assert.equal((await post({ ...signed, deviceName: '工作 手机 A' })).status, 403);
+  assert.equal((await post(await signedProbe(post, deviceId, key, deviceName))).status, 204);
+  await identify(post, unbound, '访客\u2028手机\u2029B');
+  assert.deepEqual((await result).devices, [
+    { deviceId, name: '工作 手机 A', registeredName: '目录 名称 A', platform: 'android',
+      connected: true, responded: true, binding: 'verified' },
+    { deviceId: unbound, name: '访客 手机 B', platform: 'android', responded: true, binding: 'unbound' },
+  ]);
 });
 
 test('主机目录拒绝访问时仍然列出已响应手机，不能带出错误原文', async () => {

@@ -1,8 +1,8 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdtempSync, renameSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { BindingStore, isId } from './bindings.mjs';
-import { stagePrivateFile } from './private-file.mjs';
+import { writePrivateImage } from './private-file.mjs';
 
 export const port = 41783;
 const chunkBytes = 96 * 1024;
@@ -70,7 +70,7 @@ function readImage(value, job, state) {
 function saveImage(data, temp) {
   const directory = mkdtempSync(join(temp, 'oai-phone-'));
   const file = join(directory, 'screen.png');
-  stagePrivateFile(directory, data, temporary => renameSync(temporary, file));
+  writePrivateImage(file, data);
   return file;
 }
 
