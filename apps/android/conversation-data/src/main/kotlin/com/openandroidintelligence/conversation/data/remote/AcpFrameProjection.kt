@@ -54,7 +54,7 @@ private fun RemoteTimelineProjection.projectUserBlocks(
     id: String, content: List<JsonValue>, source: Source, explicitTurn: String?,
 ): List<VerifiedConversationEvent> {
     // 迟到的同 ID 用户分片不能重开上一轮。
-    if (!source.historical && generationState == GenerationState.FAILED && id !in rows) {
+    if (!source.quickControlReplay && generationState == GenerationState.FAILED && id !in rows) {
         ensureAcpLiveGeneration()
         generationState = GenerationState.RUNNING
     }
@@ -218,7 +218,9 @@ private fun RemoteTimelineProjection.recoverAcpCatchUp(frames: List<JsonValue>, 
     val recoverOtherContent = currentAcpMessage(source) == null && !hasLiveAcpExecutionSegment()
     // 补帧沿用原事件投影，只把展示来源标为快照。
     val catchUpSource = source.copy(catchUpReplay = true)
-    return flushedHistory + frames.flatMap { replayAcpCatchUpFrame(it, users, recoverOtherContent, catchUpSource) }
+    val replayed = frames.flatMap { replayAcpCatchUpFrame(it, users, recoverOtherContent, catchUpSource) }
+    // 终态可能迟于下一轮到达。本批用户分片须随补帧一起结算。
+    return flushedHistory + replayed + projectBufferedUsers(acpDeviceFragments.finish(catchUpSource, recoverOtherContent))
 }
 
 private fun RemoteTimelineProjection.hasLiveAcpExecutionSegment(): Boolean = liveContent.keys.any { id ->
@@ -249,6 +251,19 @@ private fun RemoteTimelineProjection.replayAcpCatchUpFrame(
         return upsertAcpUserContent(id, snapshot, source)
     }
     // 即使实时正文已到达，仍需补收终态工具结果与任务更新。
-    if (!(recoverOtherContent || isAcpToolCatchUpFrame(frame) || frame.isAcpTaskUpdate())) return emptyList()
+    if (!(recoverOtherContent || isAcpToolCatchUpFrame(frame) || frame.isAcpTaskUpdate())) {
+        return recoverPendingUser(frame, source)
+    }
     return accept(frame, source.historical, source.time, catchUpReplay = true, projectQuickControl = source.projectQuickControl)
+}
+
+private fun RemoteTimelineProjection.recoverPendingUser(frame: JsonValue, source: Source): List<VerifiedConversationEvent> {
+    if (frame.text("method") != "session/update" || RemoteBodyVisibility.isHidden(frame)) return emptyList()
+    val params = frame.at("params") ?: return emptyList()
+    if (!matchesTimelineNativeSession(params, nativeSessionId)) return emptyList()
+    val update = params.at("update") ?: params
+    if (acpTimelineUpdateKind(update) != "user_message_chunk" || update.acpUserMessageId() != null) return emptyList()
+    val block = visibleAcpUserBlock(params, update) ?: return emptyList()
+    val turn = explicitNativeFrameTurn(params, update) ?: toolTurn
+    return projectBufferedUsers(acpDeviceFragments.recoverKnown(block, source, turn))
 }

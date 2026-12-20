@@ -42,9 +42,8 @@ private fun deviceContext(name: String, id: String): String {
 
 /** 只暂缓设备来源开头，不把其他用户消息当作正在生成的回复。 */
 internal fun List<JsonValue>.hasPartialDeviceContext(): Boolean {
-    val first = firstOrNull()?.text("text")?.trimStart()?.takeIf { it.isNotEmpty() } ?: return false
-    if (DEVICE_CONTEXT_CLOSE in first) return false
-    if (!first.startsWith(DEVICE_CONTEXT_OPEN) && !DEVICE_CONTEXT_OPEN.startsWith(first)) return false
-    val text = takeWhile { it.text("type") in TEXT_BLOCK_TYPES }.joinToString("") { it.text("text").orEmpty() }.trimStart()
+    // 附件会结束相邻文本段。此时已能分别过滤来源、展示附件和后续说明。
+    if (any { it.text("type") !in TEXT_BLOCK_TYPES }) return false
+    val text = joinToString("") { it.text("text").orEmpty() }
     return ContextInjectionFilter.hasIncompleteOaiDeviceContext(text)
 }

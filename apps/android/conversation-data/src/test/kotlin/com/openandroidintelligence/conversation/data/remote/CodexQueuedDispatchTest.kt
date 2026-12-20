@@ -11,6 +11,7 @@ import com.openandroidintelligence.conversation.remote.EndpointKey
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
@@ -31,6 +32,36 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CodexQueuedDispatchTest {
+    @Test fun `读取设备名期间原轮结束或被替换时引导不会派发`() = runTest {
+        for (nextTurn in listOf(false, true)) {
+            val host = Host()
+            val resume = CompletableDeferred<Unit>()
+            val repository = repository(host, deviceNameProvider = {
+                if (host.prompts.isNotEmpty()) resume.await()
+                "手机"
+            })
+            try {
+                repository.submitMessage(conversationId, OutgoingMessage(ClientMessageId("first"), "previous"))
+                runCurrent()
+                val result = async {
+                    runCatching { repository.steerMessage(conversationId, OutgoingMessage(ClientMessageId("follow"), "补充")) }
+                }
+                runCurrent()
+                assertFalse(result.isCompleted)
+                host.turn("completed", "previous-turn")
+                if (nextTurn) host.turn("started", "other")
+                runCurrent()
+                resume.complete(Unit)
+                val failure = result.await().exceptionOrNull() as? RemoteSessionException
+                assertEquals("STALE_GENERATION", failure?.code)
+                assertEquals(RemoteDeliveryOutcome.NOT_SENT, failure?.deliveryOutcome)
+                assertTrue(host.steers.isEmpty())
+            } finally {
+                repository.close()
+            }
+        }
+    }
+
     @Test fun `引导使用当前设备名称且只发给原生当前轮次`() = runTest {
         val host = Host()
         var name = "旧手机名"

@@ -5,6 +5,7 @@ import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import com.openandroidintelligence.gateway.remote.protocol.isDeviceFieldExample
 import org.json.JSONObject
 
 /** 把状态编码为有整帧预算的 JSON。重试使用更小的预算并省略补丁正文。 */
@@ -103,7 +104,11 @@ fun decodeTurnFileChanges(dto: AssistantStateDto): Map<String, TurnFileChangeSum
 
 /** 把状态里的时间线投影还原为界面使用的 [TimelineEntry]，并经过统一上下文过滤管线兜底。 */
 fun decodeTimeline(dto: AssistantStateDto): List<TimelineEntry> =
-    dto.timeline.map { it.toTimelineEntry() }.filterNot { entry ->
+    dto.timeline.mapIndexed { index, row ->
+        val entry = row.toTimelineEntry()
+        if (entry.text.isEmpty() && row.startsFieldExample(dto.timeline.getOrNull(index + 1))) entry.copy(text = row.text)
+        else entry
+    }.filterNot { entry ->
         val isLocalSynthetic = entry.approval != null || entry.systemThreadId != null || entry.executionFact
         ContextInjectionFilter.shouldDropMessage(
             text = entry.text,
@@ -115,3 +120,13 @@ fun decodeTimeline(dto: AssistantStateDto): List<TimelineEntry> =
             isLocalSyntheticHint = isLocalSynthetic,
         )
     }
+
+/** 逐行兜底过滤时须保留主进程已判定的普通示例。预算截断、跨轮次和真实设备来源均不恢复。 */
+private fun AssistantTimelineEntryDto.startsFieldExample(next: AssistantTimelineEntryDto?): Boolean {
+    if (next == null || generationId == null || generationId != next.generationId) return false
+    if (!wholeUserText() || !next.wholeUserText()) return false
+    if (!ContextInjectionFilter.hasTruncatedOaiDeviceContext(text) || "</device_context>" !in next.text) return false
+    return isDeviceFieldExample(text + next.text)
+}
+
+private fun AssistantTimelineEntryDto.wholeUserText() = sender == "user" && !streaming && !textTruncated

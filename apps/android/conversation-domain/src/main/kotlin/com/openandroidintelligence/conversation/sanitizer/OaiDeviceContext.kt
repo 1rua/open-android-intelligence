@@ -27,6 +27,6 @@ internal fun incompleteOaiDeviceContext(text: String): Boolean {
     return !match.lookingAt() && match.hitEnd()
 }
 
-/** 最终摘要不把普通标签示例当成未闭合设备信息。 */
+/** 只有开始接收字段值才可能带有设备信息。标签、左花括号和字段名可单独讨论。 */
 internal fun truncatedOaiDeviceContext(text: String): Boolean =
-    incompleteOaiDeviceContext(text) && text.startsWith(OPEN) && text.substring(OPEN.length).trimStart().startsWith('{')
+    text.startsWith(OPEN) && text.substringAfter(':', "").isNotBlank() && incompleteOaiDeviceContext(text)

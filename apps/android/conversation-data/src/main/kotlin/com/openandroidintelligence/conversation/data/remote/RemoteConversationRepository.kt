@@ -4,7 +4,6 @@ import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
-import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -386,14 +385,21 @@ class RemoteConversationRepository(
         current()
         if (SessionCapability.STEER !in carrier.capabilities || message.attachmentIds.isNotEmpty()) throw RemoteSessionException("STEERING_UNSUPPORTED")
         val target = projection(conversationId)
-        val generation = target.generationId ?: throw RemoteSessionException("NO_RUNNING_GENERATION")
+        val generation = target.steerGeneration() ?: throw RemoteSessionException("NO_RUNNING_GENERATION")
         val text = deviceContextFor(message)?.let { "$it\n\n${message.text}" } ?: message.text
         current()
-        // 读取设备名称期间可能切换轮次，引导仍只能发送给原轮次。
-        if (target.generationId != generation) throw RemoteSessionException("STALE_GENERATION", deliveryOutcome = RemoteDeliveryOutcome.NOT_SENT)
-        carrier.steer(RemoteLocalIds.decode(conversationId), generation, message.clientMessageId.value, text)
+        // 读取设备名、等待切换模型和上传分块都不持锁。直到实际发送时仍要核对原轮次。
+        val dispatch = RemoteSteerDispatch(target) { isCurrent() && target.steerGeneration() == generation }
+        dispatch.requireCurrent()
+        withContext(dispatch) {
+            carrier.steer(RemoteLocalIds.decode(conversationId), generation, message.clientMessageId.value, text)
+        }
         current()
         return MessageAcceptance(message.clientMessageId.value, message.clientMessageId.value, generation, MessageDeliveryMode.STEER, false)
+    }
+
+    private fun RemoteTimelineProjection.steerGeneration(): String? = synchronized(this) {
+        generationId?.takeIf { terminal(it) == null && generationState.holdsRemoteQueue }
     }
 
     override suspend fun cancelGeneration(generationId: String, requestId: String): CancelGenerationResult {

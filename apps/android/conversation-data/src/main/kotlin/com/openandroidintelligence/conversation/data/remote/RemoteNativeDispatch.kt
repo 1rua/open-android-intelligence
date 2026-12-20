@@ -15,14 +15,19 @@ internal fun RemoteTimelineProjection.acceptNativeFrame(value: JsonValue, method
         else -> emptyList()
     }
     val explicit = explicitNativeFrameTurn(params, update)
-    val active = currentTurn(source)
-    val turn = explicit ?: active
+    val turn = explicit ?: implicitFrameTurn(source, kind)
     if (dropsFailedNativeContent(method, kind, turn, source)) return emptyList()
     if (kind in ACP_TOOL_UPDATE_KINDS) {
-        return acceptNativeAcpToolFrame(params, update, source, explicit, active, isUpdate = kind == "tool_call_update")
+        return acceptNativeAcpToolFrame(params, update, source, explicit, currentTurn(source), isUpdate = kind == "tool_call_update")
     }
     val frameTurn = nativeFrameProjectionTurn(turn, explicit != null, kind, source.historical) { terminal(it) != null }
     return inToolTurn(frameTurn) { nativeFrames.project(method, params, source) }
+}
+
+/** 补帧中没有轮次号的用户消息继承外层终态的轮次，其余帧沿用当前会话的轮次。 */
+private fun RemoteTimelineProjection.implicitFrameTurn(source: Source, kind: String?): String? {
+    if (source.catchUpReplay && kind == "user_message_chunk") return toolTurn ?: currentTurn(source)
+    return currentTurn(source)
 }
 
 private fun RemoteTimelineProjection.dropsFailedNativeContent(method: String, acpKind: String?, turn: String?, source: Source): Boolean =

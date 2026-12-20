@@ -60,10 +60,25 @@ internal class RemoteRecoveryDispatch(private val window: RecoveryDispatch) : Ab
 internal suspend fun <T : Any> RemoteRecoveryDispatch?.beforeDeadline(block: suspend () -> T): T =
     if (this == null) block() else prepare(block)
 
+/** 只把轮次守卫安装在最终写请求上。分块准备和关闭句柄应能在轮次变化后正常收尾。 */
+internal class RemoteSteerDispatch(target: RemoteTimelineProjection, private val current: () -> Boolean) :
+    AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<RemoteSteerDispatch>
+    val guard = RemoteRpcSendGuard(target, isCurrent = current)
+
+    fun requireCurrent() {
+        if (!current()) throw RemoteSessionException("STALE_GENERATION", deliveryOutcome = RemoteDeliveryOutcome.NOT_SENT)
+    }
+}
+
 /** 只有最终正文和分片提交可认领本次发送，订阅、预读和清理不得提前认领。 */
 internal suspend fun <T> dispatchCarrierWrite(before: (suspend () -> Unit)?, send: suspend () -> T): T {
+    before?.invoke()
+    currentCoroutineContext()[RemoteSteerDispatch]?.let { steer ->
+        steer.requireCurrent()
+        return withContext(steer.guard) { send() }
+    }
     if (before == null) return send()
-    before()
     val recovery = currentCoroutineContext()[RemoteRecoveryDispatch] ?: return send()
     return withContext(recovery.guard) { send() }
 }

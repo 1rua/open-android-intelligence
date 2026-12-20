@@ -480,4 +480,7 @@ object ContextInjectionFilter {
 
     /** 是否仍可能是尚未收齐的 OAI 来源前缀，用于回显分片暂缓展示。 */
     fun hasIncompleteOaiDeviceContext(text: String): Boolean = incompleteOaiDeviceContext(text.trimStart())
+
+    /** 未收齐但已有设备字段的前缀，需要合并后清理，避免后半段单独出现。 */
+    fun hasTruncatedOaiDeviceContext(text: String): Boolean = truncatedOaiDeviceContext(text.trimStart())
 }

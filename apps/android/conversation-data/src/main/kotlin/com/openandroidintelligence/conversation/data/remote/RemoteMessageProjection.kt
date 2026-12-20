@@ -99,8 +99,12 @@ private fun RemoteTimelineProjection.buildTimelineMessage(
         reasoning = steps.toMessageReasonings(),
         timelineSteps = steps,
     )
+    val visible = if (placement.source.literalDevicePrefix && frame.role == "user" && sanitized.parts.isEmpty()) {
+        // 仅恢复本机已用后续分片排除的来源前缀。正文块仍经过用户来源和可见性检查。
+        rawParts
+    } else sanitized.parts
     return TimelineMessage(
-        placement.id, frame.role, sanitized.parts, previous?.timestamp?.takeIf { it > 0L } ?: placement.timestamp,
+        placement.id, frame.role, visible, previous?.timestamp?.takeIf { it > 0L } ?: placement.timestamp,
         if (placement.streaming) "STREAMING" else "CONFIRMED", ConversationId(sessionId),
         clientMessageId = clientId,
         generationId = generation,
