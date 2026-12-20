@@ -33,7 +33,7 @@ harness-tasks.json.tmp
 node_modules/
 *.tsbuildinfo
 frontend-preview/
-/legacy/bridge-runtime/dist/
+dist/
 /legacy/bridge-runtime/ingress/open-android-intelligence-tsnet
 
 # ==============================================================================
@@ -42,8 +42,8 @@ frontend-preview/
 apps/android/local.properties
 apps/android/.kotlin/
 apps/android/**/build/
-apps/android/**/*.apk
-apps/android/**/*.aab
+*.apk
+*.aab
 .gradle/
 # 隔离的 Gradle 用户目录（worktree 并行构建时用，含依赖缓存，禁止提交）
 .gradle-home/
@@ -52,7 +52,9 @@ apps/android/**/*.aab
 /third_party/tailscale
 *.tsnet-toolchain.env
 **/*.aar
-oai-release.keystore
+*.keystore
+*.jks
+!apps/android/app/keystore/debug.keystore
 
 # ==============================================================================
 # Python

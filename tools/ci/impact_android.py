@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-from android_tasks import read_regression_sections
+from android_tasks import FULL_EXTRA_TESTS, VARIANT_BASE, VARIANT_TESTS, read_regression_sections
 
 # 分组与 app-regression.txt 一致，core 总是运行。
 APP_SECTIONS = ("core", "settings", "conversations", "phone")
@@ -44,6 +44,60 @@ FAST_INPUTS = {
     "tools/sync_release_tag.py", "tools/test_sync_release_tag.py",
     "tools/measure-installed-apk.mjs", "tools/measure-installed-apk.test.mjs", "tools/InstalledApkStorageProbe.java",
 }
+
+# 构建配置常会直接扩大通道范围，变体选测仍须独立读取原始路径。
+DISTRIBUTION_CONFIG = DISTRIBUTION_INPUTS | {
+    "build.gradle.kts", "settings.gradle.kts", "gradle.properties", "gradle/libs.versions.toml",
+    "app/build.gradle.kts", "app/version.properties",
+}
+VARIANT_HINTS = {
+    "permissions": (
+        "/phone/shared/DeviceCapabilityPermission", "/phone/shared/PreviousPhonePermissions",
+        "/phone/shared/PhoneSettings", "/phone/PhoneActions", "/phone/notifications/NotificationScope",
+        "/phone/screen/AccessibilityServiceState", "/settings/capabilities/", "/settings/security/",
+        "/SettingsCapabilityUi", "/settings/SettingsNavHost", "/settings/SettingsDestinations",
+        "/settings/SettingsAdaptivePanes", "/onboarding/Permission", "/onboarding/screens/PermissionsScreen",
+        "/onboarding/OnboardingFlow", "/onboarding/OnboardingSystemSettings", "/onboarding/OnboardingState",
+        "/strings_capabilities.xml", "/strings_permissions.xml", "/strings_onboarding.xml",
+    ),
+    "standby": (
+        "/phone/standby/", "/RemoteHostStandby", "/RemoteConnectionSettingsScreen", "/RemoteRuntimeAccount",
+        "/RemoteAccountConnection", "/phone/transport/RemotePhoneRuntime", "/strings_phone_standby.xml",
+        "/RemoteRuntime.kt", "/RemoteRuntimeNotifications.kt", "/RemoteRuntimeObservers.kt",
+        "/RemoteRuntimeNetwork.kt", "/RemoteClientActivity.kt",
+        "/remote/runtime/RemoteAccountRuntime.kt", "/remote/runtime/RemoteAccountRestore.kt",
+        "/remote/runtime/RemoteAccountRevocation.kt", "/remote/runtime/RemoteSharedHistoryPrefetch.kt",
+    ),
+    "backup": ("/settings/backup/", "/phone/shared/PhoneSettings", "/phone/notifications/NotificationScope"),
+    "distribution": ("/OpenAndroidIntelligenceApplication.",),
+}
+
+
+def variant_checks(paths: list[str], unknown: bool) -> list[str]:
+    """按原始变更取并集，跨组变更、删除以及重命名均不能被首个命中覆盖。"""
+    if unknown:
+        return sorted(VARIANT_TESTS)
+    checks: set[str] = set()
+    for path in paths:
+        if not path.startswith("apps/android/"):
+            continue
+        rest = path.removeprefix("apps/android/")
+        if rest in DISTRIBUTION_CONFIG or re.fullmatch(r"[^/]+/src/(?!androidTest|test)[^/]+/AndroidManifest\.xml", rest):
+            checks.add("distribution")
+        if rest.endswith((".kt", ".java", ".xml")):
+            checks.update(group for group, hints in VARIANT_HINTS.items() if any(hint in rest for hint in hints))
+        if rest.startswith("app/src/test/"):
+            checks.update(_variant_test_groups(Path(rest).stem))
+    return sorted(checks)
+
+
+def _variant_test_groups(name: str) -> set[str]:
+    if name in VARIANT_BASE:
+        return {"distribution"}
+    return {
+        group for group, tests in VARIANT_TESTS.items()
+        if name in tests or name in FULL_EXTRA_TESTS.get(group, ())
+    }
 
 
 def classify_android(

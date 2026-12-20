@@ -1,5 +1,6 @@
 // 仅用于模拟真机边界，所有画面、窗口和敏感信息均为合成数据。
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
@@ -83,10 +84,12 @@ export function remote(adjust = () => undefined) {
   let settings = false;
   let scrolled = false;
   let last;
-  async function invoke(command, { temp }) {
+  async function invoke(command, { temp, onRequest }) {
     const { op, args } = command;
+    const requestId = randomUUID();
+    onRequest?.(requestId);
     calls.push(command);
-    const reply = { requestId: marker, deviceId: marker, state: 'completed' };
+    const reply = { requestId, deviceId: marker, state: 'completed' };
     if (op === 'phone.status') reply.result = status();
     else if (op.endsWith('.query')) reply.result = { records: [{ number: marker, body: marker }], truncated: false };
     else if (op === 'ui.dump_tree') {

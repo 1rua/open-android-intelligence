@@ -98,15 +98,31 @@ def test_android_preflight_executes_i18n_gates_and_fast_tests_the_checkers():
     assert "tools/test_test_string_resources_integrity.py" in fast_arguments
 
 
-def test_daily_app_compile_runs_selected_phone_tests():
+def test_app_lanes_receive_variant_checks_and_daily_phone_sections():
     import yaml
 
     jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/remote-client.yml").read_text())["jobs"]
     action = yaml.safe_load((REPO_ROOT / ".github/actions/android-lane/action.yml").read_text())
-    lane = next(step for step in jobs["android-app-compile"]["steps"] if "with" in step and "lane" in step["with"])
-    assert "outputs.app_sections" in lane["with"]["app-sections"]
-    commands = "\n".join(step.get("run", "") for step in action["runs"]["steps"])
-    assert "--group phone" in commands and "--group app-compile" in commands
+    assert jobs["changes"]["outputs"]["app_checks"] == "${{ steps.impact.outputs.app_checks }}"
+    for job in ("android-app-compile", "android-app", "android-play"):
+        step = next(step for step in jobs[job]["steps"] if step.get("uses") == "./.github/actions/android-lane")
+        assert step["with"]["app-checks"] == "${{ needs.changes.outputs.app_checks }}"
+        if job != "android-play":
+            assert step["with"]["app-sections"] == "${{ needs.changes.outputs.app_sections }}"
+    assert "app-checks" in action["inputs"]
+
+
+def test_standby_checks_prepare_the_remote_runtime_even_without_phone_section():
+    import yaml
+
+    action = yaml.safe_load((REPO_ROOT / ".github/actions/android-lane/action.yml").read_text())
+    # RemoteRuntimePhoneTest 在两个变体都经 Node 启动固定回环端，待命入口可能仅命中 core。
+    steps = action["runs"]["steps"]
+    setup = [step for step in steps if "setup-node@" in step.get("uses", "") or
+             "npm ci --prefix tools/remote-" in step.get("run", "")]
+    assert len(setup) == 3
+    for step in setup:
+        assert "|| contains(inputs.app-checks, 'standby')" in step["if"]
 
 
 def test_release_workflows_decouple_dev_preview_and_keep_stable_gate():
@@ -288,6 +304,7 @@ def test_remote_ci_runs_phone_and_chat_checks(workflow, job):
     # 自动回归只允许加载替换了设备入口的测试，不执行真机命令。
     arguments = shlex.split(scripts["test:phone-skill"])
     assert "tools/remote/phone-device-smoke.test.mjs" in arguments
+    assert "tools/remote/phone-device-smoke-evidence.test.mjs" in arguments
     assert "tools/remote/phone-device-smoke.mjs" not in arguments
     assert "tools/remote/phone-device-smoke.mjs" not in commands
     assert "media-source.test.mjs" in scripts["test:remote"]

@@ -11,21 +11,22 @@
 
 仅在用户授权的电脑上手动执行。用仓库指定的 Node 24，从项目根目录运行，无需安装其他控制工具。先按 [Skill 说明](../../integrations/skills/oai-phone-control/SKILL.md)完成目标手机绑定。脚本不会创建绑定、切换设备、修改端口或重启服务。
 
-| 命令 | 检查内容 |
+| 授权范围 | 命令 |
 | --- | --- |
-| `node tools/remote/phone-device-smoke.mjs` | 默认只读。核对能力开关、系统权限、锁屏和急停状态，读取界面树和带编号的截图。通知、短信、通话记录各最多查询一条，仅报告数量和是否截断 |
-| `node tools/remote/phone-device-smoke.mjs --plain` | 同上，使用保留隐私遮蔽且不带编号的截图 |
-| `node tools/remote/phone-device-smoke.mjs --control` | 完成只读检查后，另行打开系统设置，前后滚动同一列表，再返回并确认已离开设置 |
+| 已绑定，仅查手机报告的锁屏、急停、权限和能力开关 | `npm --silent run phone:doctor` |
+| 另查通知、短信和通话记录各至多一条，仅报告条数与截断 | `npm --silent run phone:verify -- --scenario data` |
+| 只查状态、界面树和截图，跳过三类数据 | `npm --silent run phone:verify -- --scenario screen` |
+| 同时允许以上检查 | `npm --silent run phone:verify` |
 
-仅在用户同意上述三项数据查询后运行。锁屏时，手机还须核对当前账号已允许后台任务并实际处于待命。手机拒绝锁屏读取时立即停止。即使三项读取通过，锁屏时也不会观察或控制屏幕，报告中对应项仍为 `BLOCKED`。
+`phone:doctor` 通过真实连接发出一次状态请求，不检查 ADB、APK 版本或签名。锁屏数据查询还需手机允许后台任务且处于待命。查看全部选项用 `npm --silent run phone:verify -- --help`。
 
 可加 `--device <已绑定设备ID>` 核对目标，`--timeout <秒数>` 设置每条请求的等待时间，默认 90 秒。只有用户明确允许操作系统设置时才加 `--control`。屏幕能力须已开启，处于自动模式且无障碍服务可用。脚本只允许启动 `com.android.settings`、滚动和返回。每一步都重新读树，核对前台应用、唯一活动窗口和可辨识的设置首页列表。锁屏、急停、需要手动确认、窗口切换或列表不明确时停止相关操作。不会点击控件、调整安全设置、发送短信或重做失败动作。
 
-同一窗口内的文字刷新只记录在 `checks.afterCapture.sameContent`，不阻止后续核验。脚本根据新快照选择目标，核对同一列表项相对列表顶部的移动方向。标题折叠或展开时，如果应用窗口和列表左右边、下沿保持固定，也可通过列表上沿的移动方向确认滚动。
+指定设备或回执文件时直接用 Node，避免 npm 在命令横幅或日志中回显参数。先创建已忽略的 `tmp/`，再运行 `node tools/remote/phone-device-smoke.mjs --scenario screen --evidence tmp/screen.jsonl`。文件须为新文件。每条记录带毫秒时间。原请求编号仅供在同一台手机上核对，按私有数据保管。
 
-整页翻过后可能没有共同列表项。仅当同一列表内可辨认的多行项目全部更换、行布局也改变时，才会在重新核对新页面后执行原定的一次后向滚动。回到原来的项目和布局才确认这次往返。仅文字变化或整窗平移不能证明滚动，证据不足时停止，不重做动作。
-
-标准输出只有一行脱敏 JSON。退出码 0 表示请求的检查均为 `VERIFIED`。未请求控制时该项为 `SKIPPED`。退出码 2 表示至少一项 `BLOCKED`，退出码 1 表示存在 `FAILED`。查看 `checks.control.steps` 可知哪些操作已通过后续观察。受阻或结果不明时不要重放动作。
+- `prepared` 出现在监听前。缺少对应 `receipt` 时结果未知，不能推断手机是否收到了请求。按[原请求查单](../../integrations/skills/oai-phone-control/SKILL.md)，不重做动作，不转存原始响应。
+- `receipt` 是请求状态。只有 `observed` 表示后续界面已证实动作效果。整页更换须核对往返后的项目和布局，文字变化本身不能证明滚动。
+- `check` 是单项判定。缺少 `summary` 表示整轮记录不完整，末尾残行不能作为回执。标准输出保留单行 JSON，退出码 0、2、1 分别对应 `VERIFIED`、`BLOCKED`、`FAILED`。
 
 截图由 Skill 留在系统临时目录下私有的 `oai-phone-smoke-trash-*` 目录，含敏感画面，仅供用户人工复核和清理。脚本校验 PNG 完整性与尺寸，不把截图写入仓库。报告不输出文件路径、设备标识、短信正文、号码或节点文字。
 

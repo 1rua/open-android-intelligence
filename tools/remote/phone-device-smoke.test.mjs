@@ -226,10 +226,14 @@ test('急停仅查状态，权限关闭时不读取对应数据，手动确认�
   assert.deepEqual(report.effects, []);
 });
 
-test('暂停或关闭后台待命时只保留固定原因，立即停止查询、观察和控制', async () => {
+test('暂停、撤权或关闭后台待命时只保留固定原因，立即停止查询、观察和控制', async () => {
   for (const [step, reason] of [
     ['phone.status', 'PHONE_BACKGROUND_DISABLED'],
     ['notifications.query', 'PHONE_BACKGROUND_DISABLED'],
+    ['notifications.query', 'LOCAL_AUTHORIZATION_CHANGED'],
+    ['notifications.query', 'PHONE_CONTROL_DISABLED'],
+    ['notifications.query', 'LOCAL_USER_REJECTED'],
+    ['notifications.query', 'SYSTEM_PERMISSION_REVOKED'],
     ['ui.dump_tree', 'LOCAL_CONTROL_PAUSED'],
     ['ui.capture_som', 'LOCAL_CONTROL_PAUSED'],
     ['ui.launch_app', 'LOCAL_CONTROL_PAUSED'],
