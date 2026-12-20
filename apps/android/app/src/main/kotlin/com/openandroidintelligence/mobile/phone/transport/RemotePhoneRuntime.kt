@@ -54,8 +54,8 @@ internal class RemotePhoneRuntime(
     @Volatile private var opening: Job? = null
     @Volatile private var idle: RemoteRpcChannel? = null
 
-    fun start() {
-        runtime.scope.launch(Dispatchers.IO) {
+    fun start(scope: CoroutineScope = CoroutineScope(runtime.scope.coroutineContext + Dispatchers.IO)) {
+        scope.launch {
             val enabled = combine(visible, account.standbyActive, requests.count) { _, _, _ -> mayStart() || requests.busy }
             val access = combine(account.account, account.clientFailureSnapshot, account.clientControlGeneration,
                 route, enabled) { active, failure, generation, current, allowed ->
@@ -128,7 +128,7 @@ internal class RemotePhoneRuntime(
                 if (failure !is RemoteRpcException) Log.w(PHONE_LOG, "PHONE_CONNECTION_UNAVAILABLE")
                 true
             }) {
-                val target = session.selected ?: restoreTarget(session.access.account) ?: return
+                val target = session.selected ?: return restoreTarget(session.access.account)
                 val hostId = target.hostId ?: return
                 if (session.channel == null) !openWhenIdle(session.access, hostId) else {
                     if (session.channel.scope.hostDeviceId != hostId) return
@@ -141,13 +141,13 @@ internal class RemotePhoneRuntime(
         }
     }
 
-    private fun restoreTarget(active: RemoteActiveAccount): Selection? {
+    /** 只补发缺失的选择。新选择由下一次完整的会话快照启动，避免同一通道被重复探测。 */
+    private fun restoreTarget(active: RemoteActiveAccount) {
         val previous = selected.value
-        if (previous?.account == active) return previous
+        if (previous?.account == active) return
         val hostId = credentials.selectedHost(active) ?: runtime.workspaceCatalogCache.loadSavedSelection(active)?.endpoint?.key?.hostId
-        if (hostId == null || !account.hasTrustedHost(active, hostId)) return null
+        if (hostId == null || !account.hasTrustedHost(active, hostId)) return
         selected.compareAndSet(previous, Selection(active, hostId))
-        return null
     }
 
     /** 用户选择和预取优先。没有会话时也由同一把选择锁交接通道。 */

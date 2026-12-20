@@ -23,11 +23,15 @@ import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestSupport
 import com.openandroidintelligence.mobile.phone.PhoneActions
 import java.nio.file.Files
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
@@ -188,12 +192,42 @@ class RemoteRuntimePhoneTest : RemoteRuntimeRedesignTestSupport() {
         assertEquals(original.scope, stopped())
         val restored = next()
         assertNotEquals(original.scope, restored)
+        assertTrue("恢复探测前旧通道应已关闭", original.closed)
+        assertEquals(connection.channel(EMPTY_HOST).scope, restored)
         assertEquals(EMPTY_HOST, restored.hostDeviceId)
         connection.emitClosure(original)
         standby.value = false
         assertEquals(restored, stopped())
         assertNull(runtime.controller.value)
         assertTrue(probes.tryReceive().isFailure)
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun 通道先就绪且目标选择紧随其后时只启动一次探测() = runTest {
+        watchProbes()
+        runtime.restoreSessionIfAvailable().finish()
+        runtime.discover(connection.host(EMPTY_HOST)).finish()
+        val active = requireNotNull(connection.account.value)
+        val original = connection.channel(EMPTY_HOST)
+        // 禁止自动恢复已保存的选择，先观察通道，再模拟用户明确选中同一台电脑。
+        trusted = false
+        val phone = RemotePhoneRuntime(runtime, PhoneActions(context))
+        phone.visibilityChanged(true)
+        phone.start(backgroundScope)
+        runCurrent()
+        assertTrue(probes.tryReceive().isFailure)
+
+        phone.channelChanged(original)
+        launch { phone.select(active, EMPTY_HOST) }
+        runCurrent()
+
+        assertEquals(original.scope, probes.tryReceive().getOrThrow())
+        assertNull("关闭前不能在同一通道重复探测", probes.tryReceive().getOrNull())
+        assertNull("目标的延迟通知不能中断已经开始的同一轮探测", ended.tryReceive().getOrNull())
+        phone.channelChanged(null)
+        runCurrent()
+        assertEquals(original.scope, ended.tryReceive().getOrThrow())
     }
 
     @Test fun 空闲待命允许已确认会话预取但不借给其他账号和主机() = runBlocking {
