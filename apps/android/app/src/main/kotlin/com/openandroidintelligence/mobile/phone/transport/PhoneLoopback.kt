@@ -27,7 +27,7 @@ internal class PhoneLoopback(
     private val channel: RemoteRpcChannel,
     private val requireCurrent: () -> Unit,
 ) {
-    suspend fun claim(body: JsonValue.JObject) = post("/oai/claim", body, requireCurrent)
+    suspend fun claim(body: JsonValue.JObject, authorize: () -> Unit = requireCurrent) = post("/oai/claim", body, authorize)
 
     suspend fun result(body: JsonValue.JObject, authorize: () -> Unit) {
         check(post("/oai/result", body, authorize) != null) { "PHONE_RESULT_UNACKNOWLEDGED" }

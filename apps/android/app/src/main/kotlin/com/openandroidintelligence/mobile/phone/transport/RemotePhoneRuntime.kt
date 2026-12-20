@@ -16,6 +16,7 @@ import com.openandroidintelligence.mobile.hasPendingNetworkLoss
 import com.openandroidintelligence.mobile.openDiagnosticChannel
 import com.openandroidintelligence.mobile.phone.PhoneActions
 import com.openandroidintelligence.mobile.publishMainChannel
+import com.openandroidintelligence.mobile.remoteDeviceName
 import com.openandroidintelligence.mobile.runWorkspaceOperation
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -198,9 +199,12 @@ internal class RemotePhoneRuntime(
             check(current(access, channel.scope.hostDeviceId) && runtime.channel === channel && !runtime.hasPendingNetworkLoss())
             check(account.authenticatedPeer(channel.scope.connectionId) == peer)
         }
-        val endpoint = PhoneProtocol(PhoneLoopback(channel, requireCurrent), channel.scope.clientDeviceId, runtime.clock,
-            { credentials.binding(access.account, owner) },
-            { key -> requireCurrent(); credentials.bind(access.account, owner, key) })
+        val endpoint = PhoneProtocol(
+            http = PhoneLoopback(channel, requireCurrent), deviceId = channel.scope.clientDeviceId, clock = runtime.clock,
+            savedKey = { credentials.binding(access.account, owner) },
+            saveKey = { key -> requireCurrent(); credentials.bind(access.account, owner, key) },
+            deviceName = { remoteDeviceName(runtime.context) }, canDiscover = ::mayStart,
+        )
         val dispatcher = PhoneDispatcher(this, owner, book, runtime.clock, requireCurrent, requests) { request, id, check, effect, waiting ->
             actions.execute(request.operation, request.args, id, check, effect, waiting, channel.scope.hostDeviceId) {
                 account.account.value == access.account && account.hostStandbyEnabled.value && account.standbyActive.value

@@ -6,9 +6,11 @@ import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityProtector
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteAccountRecords
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentialVault
+import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.runtime.RemoteClientFailure
 import com.openandroidintelligence.gateway.schema.JsonFields
+import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.mobile.RemoteAccountConnection
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.EMPTY_HOST
@@ -22,6 +24,7 @@ import com.openandroidintelligence.mobile.RemotePrefetchTarget
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestSupport
 import com.openandroidintelligence.mobile.phone.PhoneActions
 import java.nio.file.Files
+import java.util.Base64
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
@@ -103,12 +106,31 @@ class RemoteRuntimePhoneTest : RemoteRuntimeRedesignTestSupport() {
     private suspend fun next() = withTimeout(TEST_TIMEOUT) { probes.receive() }
     private suspend fun stopped() = withTimeout(TEST_TIMEOUT) { ended.receive() }
 
+    @Test fun 手机空闲探测声明支持设备发现且不提前发送设备名称() = runBlocking {
+        val hello = CompletableDeferred<JsonValue.JObject>()
+        connection.phoneProbe = { channel, params ->
+            check(channel.hostDeviceId == EMPTY_HOST)
+            check(params.text("path") == "/oai/claim")
+            val bytes = Base64.getDecoder().decode(params.text("body"))
+            hello.complete(requireNotNull(JsonFields.obj(RemoteWireJson.decode(bytes))))
+            awaitCancellation()
+        }
+        runtime.onAppForegrounded()
+        runtime.restoreSessionIfAvailable().finish()
+        runtime.discover(connection.host(EMPTY_HOST)).finish()
+        val request = withTimeout(TEST_TIMEOUT) { hello.await() }
+        assertEquals(connection.clientDeviceId, request.text("deviceId"))
+        assertEquals(true, JsonFields.bool(request, "discovery"))
+        assertNull(JsonFields.field(request, "deviceName"))
+        assertFalse(requireNotNull(runtime.remotePhone).hasActiveRequest)
+    }
+
     @Test fun 未启用待命时退后台仍向原电脑交付回执随后停止探测() = runBlocking {
         PhoneScriptInteropTest.Script().use { script ->
             connection.clientDeviceId = java.util.UUID.randomUUID().toString()
             val delivering = CompletableDeferred<Unit>()
             val finish = CompletableDeferred<Unit>()
-            val start = script.command(fields("op" to "start", "action" to "phone.status"))
+            val start = script.command(fields("op" to "start", "action" to "phone.status", "deviceId" to connection.clientDeviceId))
             assertEquals(true, JsonFields.bool(start, "ready"))
             connection.phoneProbe = { channel, params ->
                 check(channel.hostDeviceId == EMPTY_HOST)
@@ -116,7 +138,7 @@ class RemoteRuntimePhoneTest : RemoteRuntimeRedesignTestSupport() {
                     delivering.complete(Unit)
                     finish.await()
                 }
-                script.command(params)
+                script.loopback(channel, params)
             }
             runtime.onAppForegrounded()
             runtime.restoreSessionIfAvailable().finish()

@@ -36,15 +36,92 @@ class PhoneScriptInteropTest {
     private val context get() = ApplicationProvider.getApplicationContext<Application>()
     private val clientId = UUID.randomUUID().toString()
     private val connection = RemoteRpcConnectionScope("https://remote.example", "owner", "desktop", clientId, "session", 1L)
+    private val sameName = "同名: 手机📱"
 
     @Test fun 原版回环领取真实脚本任务且分片图片与聊天共享连接() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             PhoneRequestBook(context).use { book ->
-                Script().use { script -> verify(scope, script, book) }
+                Script(pauseImageUpload = true).use { script -> verify(scope, script, book) }
             }
         } finally {
             scope.coroutineContext.job.cancelAndJoin()
+        }
+    }
+
+    @Test fun 原版回环发现两台同名手机并核对各自绑定() = runBlocking {
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) return@runBlocking
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            Script().use { script ->
+                val first = InteropPhone(scope, connection, script) { sameName }
+                val other = connection.copy(clientDeviceId = UUID.randomUUID().toString(), connectionId = "other", generation = 2)
+                val second = InteropPhone(scope, other, script) { sameName }
+                try {
+                    verifyDiscovery(script, first, second)
+                } finally {
+                    first.close()
+                    second.close()
+                }
+            }
+        } finally {
+            scope.coroutineContext.job.cancelAndJoin()
+        }
+    }
+
+    private suspend fun verifyDiscovery(script: Script, first: InteropPhone, second: InteropPhone) {
+        assertEquals(mapOf(first.id to "unbound", second.id to "unbound"), discover(script, first, second))
+        for ((target, other) in listOf(first to second, second to first, first to second)) {
+            start(script, "phone.status", deviceId = target.id)
+            assertFalse(other.probe { error("未选中的手机不能接收任务") })
+            assertTrue(target.probe { request ->
+                assertEquals("phone.status", request.operation)
+                PhoneReply("completed", PhoneResult(fields("ready" to true)))
+            })
+            val reply = script.command(fields("op" to "finish"))
+            assertEquals("completed", reply.text("state"))
+            assertEquals(target.id, reply.text("deviceId"))
+        }
+        assertEquals(mapOf(first.id to "verified", second.id to "verified"), discover(script, first, second))
+    }
+
+    private suspend fun discover(script: Script, first: InteropPhone, second: InteropPhone): Map<String, String> {
+        start(script, "devices")
+        val probes = coroutineScope {
+            val firstResult = async { first.probe { error("发现不能执行控制任务") } }
+            val secondResult = async { second.probe { error("发现不能执行控制任务") } }
+            listOf(firstResult.await(), secondResult.await())
+        }
+        assertEquals(listOf(false, false), probes)
+        val reply = script.command(fields("op" to "finish"))
+        assertEquals("completed", reply.text("state"))
+        assertEquals("phone_probes", reply.text("scope"))
+        val devices = JsonFields.objects(reply, "devices")
+        assertEquals(2, devices.size)
+        return devices.associate { row ->
+            assertEquals(sameName, row.text("name"))
+            assertEquals(true, JsonFields.bool(row, "responded"))
+            row.text("deviceId") to row.text("binding")
+        }
+    }
+
+    private class InteropPhone(
+        scope: CoroutineScope, connection: RemoteRpcConnectionScope, script: Script, deviceName: suspend () -> String,
+    ) {
+        val id = connection.clientDeviceId
+        private val client = Wire()
+        private val host = Wire().also { it.peer = client; client.peer = it }
+        private val channel = RemoteRpcSession(connection, emptySet(), client, scope)
+        private val server = RemoteRpcSession(connection, emptySet(), host, scope, script)
+        private var binding: ByteArray? = null
+        private val phone = PhoneProtocol(PhoneLoopback(channel) { check(!client.closed) }, id, System::currentTimeMillis,
+            { binding?.copyOf() }, { key -> check(binding == null); binding = key.copyOf() }, deviceName)
+
+        suspend fun probe(handle: suspend (PhoneRequest) -> PhoneReply) = phone.receive(handle)
+
+        suspend fun close() {
+            channel.close()
+            server.close()
         }
     }
 
@@ -60,7 +137,8 @@ class PhoneScriptInteropTest {
             val dispatcher = dispatcher(scope, book, image)
             var binding: ByteArray? = null
             val phone = PhoneProtocol(PhoneLoopback(channel) { check(!client.closed) }, clientId, System::currentTimeMillis,
-                { binding?.copyOf() }, { key -> check(binding == null); binding = key.copyOf() })
+                { binding?.copyOf() }, { key -> check(binding == null); binding = key.copyOf() },
+                deviceName = { error("普通控制请求不应读取设备名称") })
             val status = execute(script, phone, dispatcher, "phone.status")
             assertEquals(32, binding?.size)
             assertStatus(status)
@@ -84,7 +162,7 @@ class PhoneScriptInteropTest {
             assertFalse(client.closed)
             checkBackgroundReceipts(script, phone, book, target)
             binding = null
-            script.command(fields("op" to "start", "action" to "phone.status"))
+            start(script, "phone.status", deviceId = clientId)
             assertFalse(phone.receive(dispatcher::handle))
             val lost = script.command(fields("op" to "finish"))
             assertEquals("PHONE_REBIND_REQUIRED", lost.text("error"))
@@ -161,13 +239,18 @@ class PhoneScriptInteropTest {
     private suspend fun execute(
         script: Script, phone: PhoneProtocol, dispatcher: PhoneDispatcher, operation: String, args: JsonValue.JObject = fields(),
     ): JsonValue.JObject {
-        val start = script.command(fields("op" to "start", "action" to operation, "args" to args))
-        assertEquals(true, JsonFields.bool(start, "ready"))
-        assertEquals("fixture", start.text("source"))
+        start(script, operation, args, clientId)
         assertTrue(phone.receive(dispatcher::handle))
         val result = script.command(fields("op" to "finish"))
         assertEquals(clientId, result.text("deviceId"))
         return result
+    }
+
+    private fun start(script: Script, operation: String, args: JsonValue.JObject = fields(), deviceId: String? = null) {
+        val target = if (deviceId == null) emptyArray() else arrayOf("deviceId" to deviceId)
+        val start = script.command(fields("op" to "start", "action" to operation, "args" to args, *target))
+        assertEquals(true, JsonFields.bool(start, "ready"))
+        assertEquals("fixture", start.text("source"))
     }
 
     private fun png(): ByteArray {
@@ -194,7 +277,7 @@ class PhoneScriptInteropTest {
         }
     }
 
-    internal class Script : RemoteRpcHostHandler, AutoCloseable {
+    internal class Script(private val pauseImageUpload: Boolean = false) : RemoteRpcHostHandler, AutoCloseable {
         private val path = "tools/remote-interop/phone-loopback.mjs"
         private val root = generateSequence(File(requireNotNull(System.getProperty("user.dir")))) { it.parentFile }.first { File(it, path).isFile }
         private val node = System.getenv("OAI_NODE") ?: "node"
@@ -214,19 +297,22 @@ class PhoneScriptInteropTest {
             return requireNotNull(JsonFields.obj(RemoteWireJson.parse(requireNotNull(output.readLine()))))
         }
 
+        fun loopback(scope: RemoteRpcConnectionScope, params: JsonValue.JObject) =
+            command(JsonValue.JObject(params.fields + ("peer" to JsonValue.JString(scope.connectionId))))
+
         override fun events(scope: RemoteRpcConnectionScope) = emptyFlow<RemoteRpcEvent>()
 
         override suspend fun invoke(scope: RemoteRpcConnectionScope, method: String, params: JsonValue.JObject): JsonValue {
             if (method == "harness.transport.describe") return fields("capabilities" to listOf("harness.remote.v3"))
             check(method == "loopback.call")
-            if (JsonFields.string(params, "path") == "/oai/result") {
+            if (pauseImageUpload && JsonFields.string(params, "path") == "/oai/result") {
                 chunks++
                 if (chunks == 2) {
                     firstChunk.complete(Unit)
                     withTimeout(10_000) { continueUpload.await() }
                 }
             }
-            return command(params)
+            return loopback(scope, params)
         }
 
         override fun close() {

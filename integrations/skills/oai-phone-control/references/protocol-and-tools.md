@@ -28,9 +28,29 @@ Agent 没有本机控制工具时，仅在用户已授权配置默认 DSH Web、
 - 文件模式返回 `configured` 和 `activation: "reload_required"` 表示已更新文件。运行中的 Host 需要重新加载配置，告知用户手动重载或重启 Host。尚未启动的 Host 下次启动时读取文件。
 - 文件模式返回 `already_configured` 和 `activation: "unverified"` 表示文件已有端口，运行中的 Host 是否已读取仍需验证。不要重复写入。
 
-执行一次 `phone phone.status --timeout 70` 验证实际连接。确保手机 App 位于前台或已开启后台待命。端口曾被拒绝时，手机会在 60 秒后再检查。状态成功即可使用。
+确保手机 App 位于前台或已开启后台待命。刚放行端口时运行 `phone devices --timeout 70`，因为手机在端口被拒绝后会等 60 秒再检查。确认目标后执行 `phone phone.status --device <目标ID> --timeout 70` 验证实际连接。
 
 超时后先核对目标电脑、手机连接和待命状态。若确认运行中的 Host 仍拒绝端口，优先使用已授权的本机接口保存。无法生效时报告阻断原因，禁止自动重启、循环改写配置或因单次超时重绑。
+
+## 发现设备
+
+1. 通过已授权的本机 Remote 控制入口调用 `status`，参数为 `{}`。原版 Web 的所有者入口为 `POST /ds-harness-remote/status`，读取返回的 `result.value.host.connectedClients`。已解包的控制函数直接返回 `host.connectedClients`。只取本机这一份客户端快照，不读取凭据，不用 `remote_list_hosts` 或注册设备目录代替。
+2. 仅将该数组包装成 `{"connectedClients":[...]}`，以标准输入传给 `phone devices -`。每项保留 `deviceId`、`name`、可选 `platform` 和 `mode`。不要传完整状态、账号或配置。已持有本机授权控制函数的 Node 调用方也可以直接使用 `runPhone({op:'devices',args:{},timeoutMs:25000}, {hostControl})`。该函数按 `hostControl('status', {}, signal)` 返回解包后的状态。
+3. 无读取权限或没有此入口时，执行 `phone devices`。仅使用这台电脑的临时回环监听，不要求手机先发聊天消息。
+
+成功结果的 `devices` 按完整 ID 去重。`scope=host_and_phone_probes` 合并了主机快照与响应，`scope=phone_probes` 只包含本次响应。`hostError` 表示控制入口不可用、超时或列表无效。空列表只表示在上述范围内未发现设备。
+
+| 字段 | 解释 |
+| --- | --- |
+| `name` | 设备名。名称冲突时优先显示已核验的手机现名，另列 `registeredName`。未核验时保留目录名，另列 `reportedName` 供用户确认。 |
+| `connected: true` | 本机 Host 快照中有此连接。字段缺省时没有该项证据。 |
+| `responded` | 手机在本次窗口中回应了探测。Play 版仅支持聊天，旧版手机可能只返回 ID。 |
+| `binding: verified` | 本次已验证有效绑定，实际权限仍看对应操作的手机裁决。 |
+| `saved`、`pending` | 电脑有绑定记录但本次尚未验证，或首次绑定、恢复绑定仍待确认。 |
+| `unbound`、`rebind_required`、`reauthorization_required` | 没有本机绑定、手机缺少原绑定、电脑缺少手机所用的绑定。未核验的名称和 ID 仅供辨认。 |
+| `invalid` | 本机记录损坏或权限不安全。停止对该 ID 的操作并报告问题，勿自动覆盖。 |
+
+同一电脑可分别绑定多台手机。已知唯一绑定时可以省略 `--device`。没有任何绑定的首次无目标状态查询会先收集手机响应，再向唯一候选查询。返回 `DEVICE_SELECTION_REQUIRED` 时未派发任务，按当前意图选择完整 ID 后调用。`scope=bindings` 只列本地保存的候选，需要查看连接时另行发现。快照操作、状态追踪和取消必须沿用原手机的 ID。
 
 ## 数据与屏幕参数
 
@@ -70,10 +90,10 @@ Agent 没有本机控制工具时，仅在用户已授权配置默认 DSH Web、
 
 ## 恢复绑定
 
-电脑只在当前系统用户的 `.oai-phone-control` 私有目录保存目标标识和此 Skill 的随机绑定密钥。不要显示、复制或提交绑定文件。已绑定手机每次核验双方身份，校验失败不会自动替换。
+电脑在当前系统用户的 `.oai-phone-control` 私有目录按设备独立保存目标标识和绑定密钥。原有单机绑定继续可用。不要显示、复制或提交绑定文件。已绑定手机每次核验双方身份，校验失败不会自动替换。
 
 首次绑定若在手机保存前或回传时断线，可重新执行只读的 `phone phone.status --device <目标ID>`。电脑会先等待该手机的完整签名状态回执，再确认绑定，期间不能调用其他能力。
 
 - `PHONE_REBIND_REQUIRED` 表示手机已丢失原绑定，或上次更换绑定尚未完成。先核实设备和电脑授权，再显式执行 `phone phone.status --device <目标ID> --rebind`。在新状态回执验证通过前，原绑定保持有效。若换绑中断，重复同一条状态命令即可。
 - `PHONE_REAUTHORIZATION_REQUIRED` 表示手机保留了电脑无法验证的绑定。请用户在手机重新登录并授权目标电脑，然后重新查询状态。
-- 只有用户确认更换手机或明确需要恢复绑定时才使用 `--rebind`。恢复后核对设备和开关，先前结果不明的写操作仍应使用原标识查询。
+- 只有用户明确需要恢复该 ID 的绑定时才使用 `--rebind`。添加另一台手机直接指定其 ID 查询状态。恢复后核对设备和开关，先前结果不明的写操作仍应使用原标识查询。

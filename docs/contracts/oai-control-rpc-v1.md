@@ -9,12 +9,24 @@
 - `describe` 返回的端口列表只说明转发许可。端口未获允许时报告配置问题。空闲时没有脚本监听属于预期情况，无需重建聊天连接。
 - 同一设备上的登录、电脑选择和实际授权共同限定请求来源。退出账号、切换电脑和连接替换均终止旧请求的执行资格。普通聊天、通知和历史记录都不能作为控制指令。
 
+## 聊天来源与操作目标
+
+Full 和 Play 通过 Harness、Codex、ACP 提交普通消息时，在开头附加一个 `<device_context>` 文本段。其 JSON 中 `source` 为 `oai-android`，`deviceName` 为手机设置名，`deviceId` 来自当前认证通道的 `clientDeviceId`。按一次提交附加，合并批次只出现一次。斜杠命令保持原状，ACP 内容块和长度都已满时优先保留原始输入。
+
+Android 显示时隐藏来源段，电脑原生会话和模型可能保留它。来源仅供辨认这条消息，允许用户指定另一台手机。来自正文的标记没有认证效力，不能授权操作，不能从历史继承。Play 版的来源标记不会开启控机。
+
+## 只读发现
+
+- `phone devices` 临时收集探测，默认 25 秒。在已有授权的主机控制入口可读取 `status` 时，取 `host.connectedClients` 与响应按完整 ID 合并。主机连接、探测响应、已验证绑定和本机权限分别判断。没有目录时只报告本次响应范围。
+- 手机在 `/oai/claim` 首包声明 `discovery: true`。发现脚本只返回同名标志与一次性 `challenge`。手机再次核对前台或后台待命资格，提交原 `deviceId`、`nonce`、`challenge`、`discovery: true` 和 `deviceName`。持有绑定时，`proof` 为使用该绑定密钥对 UTF-8 文本 `discovery:<deviceId>:<nonce>:<challenge>:<deviceName>` 计算的 HMAC-SHA256 小写十六进制值。响应 204，双方均不创建或替换绑定。
+- 旧手机可按原领取挑战核验 ID，发现阶段不发送任务或新密钥。无绑定的响应只作为候选。电脑按设备独立保存有效绑定和待确认绑定，兼容旧单机记录。多候选未点名时返回 `DEVICE_SELECTION_REQUIRED`，不按先后顺序分配操作。
+
 ## 请求和结果
 
 1. 手机向 `/oai/claim` 提交 `deviceId` 和本次随机值 `nonce`。电脑返回一次性 `challenge`。首次绑定通过 `phone.status` 建立，双方保存该电脑与手机间的绑定。已有绑定不能被陌生响应替换。
 2. 手机带校验值再次提交。电脑返回签名的 `payload`，其内容为 Base64 编码的 UTF-8 JSON，包含 `requestId`、`op`、`args` 和 `expiresAtMs`。手机核验绑定、请求有效期和授权后才执行。操作参数见[指令参考](../../integrations/skills/oai-phone-control/references/protocol-and-tools.md)。
 3. 手机将回执序列化为 UTF-8 JSON，按顺序分片提交到 `/oai/result`。每片包含 `requestId`、`index`、`total`、`chunk` 和校验值。脚本校验片序、请求归属及内容后组装完整结果。
-4. 回执包含 `requestId`、`state` 以及适用的 `result`、`error` 和 `targetRequestId`。截图通过同一通道返回。脚本在电脑临时目录写入图片，向 Agent 返回 `imagePath`，供支持图像输入的工具读取。
+4. 回执包含 `requestId`、`state` 以及适用的 `result`、`error` 和 `targetRequestId`。脚本补充目标 `deviceId`，后续查询、取消和快照操作沿用该设备。截图通过同一通道返回。脚本在电脑临时目录写入图片，向 Agent 返回 `imagePath`，供支持图像输入的工具读取。
 
 ## 操作和授权
 

@@ -1,6 +1,7 @@
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync } from 'node:fs';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { mkdtempSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
+import { BindingStore, isId } from './bindings.mjs';
 import { stagePrivateFile } from './private-file.mjs';
 
 export const port = 41783;
@@ -9,88 +10,17 @@ const maxResultBytes = 64 * 1024 * 1024;
 const states = new Set(['completed', 'failed', 'denied', 'awaiting_confirmation', 'running', 'outcome_unknown', 'cancelled']);
 const pngHeader = Buffer.from('89504e470d0a1a0a', 'hex');
 
-export function isId(value) {
-  return typeof value === 'string' && /^[a-zA-Z0-9_-]{16,128}$/.test(value);
-}
+export { isId };
 
 export function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-// 只在当前系统用户的私有目录读写本 Skill 的绑定，拒绝链接和共享文件。
-function checkPrivate(path, directory) {
-  const info = lstatSync(path, { throwIfNoEntry: false });
-  if (!info) return false;
-  const typeMatches = directory ? info.isDirectory() : info.isFile() && info.nlink === 1;
-  const unsafe = process.platform !== 'win32' && (info.uid !== process.getuid() || (info.mode & 0o077));
-  if (!typeMatches || unsafe) throw Error('INSECURE_BINDING');
-  return true;
-}
-
-function loadBinding(directory, name) {
-  const path = join(directory, name);
-  if (!checkPrivate(path, false)) return undefined;
-  const { deviceId, bindingKey } = JSON.parse(readFileSync(path, 'utf8'));
-  if (!isId(deviceId) || !/^[A-Za-z0-9+/]{43}=$/.test(bindingKey)) throw Error('INVALID_BINDING');
-  return { deviceId, key: Buffer.from(bindingKey, 'base64') };
-}
-
-function savePending(directory, deviceId, key) {
-  const data = JSON.stringify({ deviceId, bindingKey: key.toString('base64') });
-  stagePrivateFile(directory, data, temporary => renameSync(temporary, join(directory, 'pending.json')));
-}
-
-// 已存手机端的待确认密钥可直接证明身份，电脑端绝不把已存密钥发回领取方。
-class BindingStore {
-  constructor({ directory, deviceId, rebind }, op) {
-    if (!checkPrivate(directory, true)) mkdirSync(directory, { mode: 0o700 });
-    this.directory = directory;
-    this.active = loadBinding(directory, 'binding.json');
-    this.pending = loadBinding(directory, 'pending.json');
-    this.deviceId = deviceId ?? this.active?.deviceId ?? this.pending?.deviceId;
-    this.rebind = rebind && op === 'phone.status' && Boolean(deviceId);
-    this.#validate(op);
-  }
-
-  #validate(op) {
-    if (!this.active && op !== 'phone.status') throw Error('PHONE_STATUS_REQUIRED');
-    if (this.active && this.active.deviceId !== this.deviceId && !this.rebind) throw Error('DEVICE_MISMATCH');
-  }
-
-  candidates(deviceId, missing) {
-    if (missing) {
-      if (this.active && !this.rebind) return [];
-      return [{ key: randomBytes(32), fresh: true }];
-    }
-    const result = [];
-    if (this.active?.deviceId === deviceId) result.push(this.active);
-    if (this.pending?.deviceId === deviceId) result.push(this.pending);
-    return result;
-  }
-
-  // 新候选只在领到状态查询时写入，任何其他操作都需要已确认的绑定。
-  begin(deviceId, candidate) {
-    if (candidate === this.active) return true;
-    if (this.active && !this.rebind) return false;
-    if (candidate.fresh) savePending(this.directory, deviceId, candidate.key);
-    return true;
-  }
-
-  confirm(deviceId, candidate) {
-    if (candidate === this.active) return;
-    const saved = loadBinding(this.directory, 'pending.json');
-    if (saved?.deviceId !== deviceId || !timingSafeEqual(saved.key, candidate.key)) throw Error('BINDING_CHANGED');
-    const existing = checkPrivate(join(this.directory, 'binding.json'), false);
-    if (existing && !this.rebind) throw Error('PHONE_REBIND_REQUIRED');
-    renameSync(join(this.directory, 'pending.json'), join(this.directory, 'binding.json'));
-  }
 }
 
 function sign(key, message) {
   return createHmac('sha256', key).update(message).digest('hex');
 }
 
-function verified(key, message, proof) {
+export function verified(key, message, proof) {
   if (typeof proof !== 'string' || !/^[0-9a-f]{64}$/.test(proof)) return false;
   return timingSafeEqual(Buffer.from(sign(key, message)), Buffer.from(proof));
 }

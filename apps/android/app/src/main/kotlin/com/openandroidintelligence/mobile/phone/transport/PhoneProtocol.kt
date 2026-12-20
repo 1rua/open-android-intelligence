@@ -56,14 +56,42 @@ internal class PhoneProtocol(
     private val clock: () -> Long,
     private val savedKey: () -> ByteArray?,
     private val saveKey: suspend (ByteArray) -> Unit,
+    private val deviceName: suspend () -> String,
+    private val canDiscover: () -> Boolean = { true },
 ) {
     suspend fun receive(handle: suspend (PhoneRequest) -> PhoneReply): Boolean {
         val nonce = UUID.randomUUID().toString()
         val prior = savedKey()
-        val hello = if (prior == null) fields("deviceId" to deviceId, "nonce" to nonce, "bindingMissing" to true)
-            else fields("deviceId" to deviceId, "nonce" to nonce)
-        val response = http.claim(hello) ?: return false
-        val challenge = response.uuid("challenge")
+        try {
+            val missing = if (prior == null) arrayOf("bindingMissing" to true) else emptyArray()
+            val hello = fields("deviceId" to deviceId, "nonce" to nonce, "discovery" to true, *missing)
+            val response = http.claim(hello) ?: return false
+            val challenge = response.uuid("challenge")
+            if (JsonFields.bool(response, "discovery") == true) {
+                require(response.fields.size == 2)
+                respondToDiscovery(nonce, challenge, prior)
+                return false
+            }
+            return receiveJob(response, nonce, challenge, prior, handle)
+        } finally {
+            prior?.fill(0)
+        }
+    }
+
+    /** 设备发现只回答本次挑战，不绑定、不执行任务，也不缩短手机的探测间隔。 */
+    private suspend fun respondToDiscovery(nonce: String, challenge: String, prior: ByteArray?) {
+        if (!canDiscover()) return
+        val name = deviceName()
+        val proof = if (prior == null) emptyArray() else arrayOf("proof" to mac(prior, "discovery:$deviceId:$nonce:$challenge:$name"))
+        val response = fields("discovery" to true, "deviceId" to deviceId, "deviceName" to name,
+            "nonce" to nonce, "challenge" to challenge, *proof)
+        check(http.claim(response) { check(canDiscover()) { "PHONE_BACKGROUND_DISABLED" } } == null)
+    }
+
+    private suspend fun receiveJob(
+        response: JsonValue.JObject, nonce: String, challenge: String, prior: ByteArray?,
+        handle: suspend (PhoneRequest) -> PhoneReply,
+    ): Boolean {
         val key = bindingKey(response, prior)
         try {
             val proof = mac(key, "claim:$deviceId:$nonce:$challenge")
@@ -78,7 +106,7 @@ internal class PhoneProtocol(
             send(key, request.id, reply)
             return true
         } finally {
-            key.fill(0)
+            if (prior == null) key.fill(0)
         }
     }
 

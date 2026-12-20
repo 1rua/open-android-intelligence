@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createHmac, randomUUID } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -122,7 +122,10 @@ test('首次状态绑定后复核身份和双向签名，拒绝旧挑战、跨�
   const runtime = fixture();
   const old = await bind(runtime);
   if (process.platform !== 'win32') {
-    assert.equal(statSync(join(runtime.directory, 'binding.json')).mode & 0o777, 0o600);
+    assert.equal(statSync(runtime.directory).mode & 0o777, 0o700);
+    const files = readdirSync(runtime.directory);
+    assert.equal(files.length, 1);
+    assert.equal(statSync(join(runtime.directory, files[0])).mode & 0o777, 0o600);
   }
   const session = await start(runtime, 'ui.dump_tree');
   const other = { deviceId: randomUUID(), nonce: randomUUID() };
@@ -238,6 +241,78 @@ async function signedStatus(runtime, key) {
   return client;
 }
 
+test('两台手机使用各自的绑定，无需换绑即可往返切换', async () => {
+  const first = fixture();
+  const second = { ...first, deviceId: randomUUID() };
+  const original = await bind(first);
+  const other = await bind(second);
+  assert.notDeepEqual(original.key, other.key);
+  await signedStatus(first, original.key);
+  await signedStatus(second, other.key);
+});
+
+test('同一电脑已绑定多台手机时，省略目标不会派发任务', async () => {
+  const first = fixture();
+  const second = { ...first, deviceId: randomUUID() };
+  await bind(first);
+  await bind(second);
+  let listening = false;
+  const result = await runPhone({ op: 'sms.send', args: {}, timeoutMs: 200 },
+    { ...first, deviceId: undefined, onReady: () => { listening = true; } });
+  assert.equal(listening, false);
+  assert.equal(result.state, 'not_dispatched');
+  assert.equal(result.error, 'DEVICE_SELECTION_REQUIRED');
+  assert.deepEqual(new Set(result.devices.map(row => row.deviceId)), new Set([first.deviceId, second.deviceId]));
+});
+
+test('默认目标发出挑战后新增绑定，旧快照不能继续派发', async () => {
+  const first = fixture();
+  const original = await bind(first);
+  const waiting = await start({ ...first, deviceId: undefined }, 'ui.dump_tree');
+  const candidate = await challenge(waiting, first.deviceId, original.key);
+  // 测试用独立临时端口模拟另一个进程在选机快照之后完成绑定。
+  await bind({ ...first, deviceId: randomUUID() });
+  await assert.rejects(waiting.post('claim', candidate.input), /fetch failed/);
+  const result = await waiting.result;
+  assert.equal(result.state, 'not_dispatched');
+  assert.equal(result.error, 'DEVICE_SELECTION_REQUIRED');
+});
+
+test('兼容旧有效绑定和待确认绑定，恢复一个目标后其他目标仍可使用原密钥', async () => {
+  const first = fixture();
+  const second = { ...first, deviceId: randomUUID() };
+  const original = randomBytes(32);
+  const pending = randomBytes(32);
+  mkdirSync(first.directory, { mode: 0o700 });
+  for (const [name, deviceId, key] of [['binding.json', first.deviceId, original], ['pending.json', second.deviceId, pending]]) {
+    writeFileSync(join(first.directory, name), JSON.stringify({ deviceId, bindingKey: key.toString('base64') }), { mode: 0o600 });
+  }
+  await signedStatus(first, original);
+  await assert.rejects(runPhone({ op: 'sms.send', args: {} }, second), /PHONE_STATUS_REQUIRED/);
+  await signedStatus(second, pending);
+  await signedStatus(first, original);
+  await signedStatus(second, pending);
+});
+
+test('另一台已绑定手机不能领取目标手机任务或伪造该任务回执', async () => {
+  const first = fixture();
+  const second = { ...first, deviceId: randomUUID() };
+  const original = await bind(first);
+  const other = await bind(second);
+  const session = await start(first, 'ui.dump_tree');
+  assert.equal((await session.post('claim', { deviceId: second.deviceId, nonce: randomUUID() })).status, 204);
+  const client = await challenge(session, first.deviceId, original.key);
+  const job = await claim(session, client);
+  const receipt = { requestId: job.requestId, state: 'completed', result: { snapshotId: 'first' } };
+  assert.equal((await session.post('result', chunks(receipt, other.key)[0])).status, 403);
+  assert.deepEqual(await finish(session, receipt, original.key), { ...receipt, deviceId: first.deviceId });
+  const next = await start(second, 'ui.dump_tree');
+  const nextJob = await claim(next, await challenge(next, second.deviceId, other.key));
+  assert.equal((await next.post('result', chunks(receipt, other.key)[0])).status, 403);
+  const nextReceipt = { ...receipt, requestId: nextJob.requestId, result: { snapshotId: 'second' } };
+  assert.deepEqual(await finish(next, nextReceipt, other.key), { ...nextReceipt, deviceId: second.deviceId });
+});
+
 test('首次领取后手机尚未保存密钥，重查状态可恢复，旧候选密钥不重发', async () => {
   const runtime = fixture();
   const candidate = await interruptedStatus(runtime);
@@ -279,25 +354,34 @@ test('手机丢失密钥时不派发、不透露原密钥，明确重绑且回�
   await signedStatus(runtime, interrupted.key);
 });
 
-test('换手机被拒绝或回执损坏时不改变有效目标，授权后才能切换', async () => {
+test('指定手机重绑被拒绝或回执损坏时保留每台手机的有效绑定', async () => {
   const runtime = fixture();
   const old = await bind(runtime);
-  const other = { ...runtime, deviceId: randomUUID(), rebind: true };
-  const session = await start(other, 'phone.status');
+  const other = { ...runtime, deviceId: randomUUID() };
+  const previous = await bind(other);
+  const rebind = { ...other, rebind: true };
+  const session = await start(rebind, 'phone.status');
   const client = await challenge(session, other.deviceId);
   const job = await claim(session, client);
   const denied = { requestId: job.requestId, state: 'denied', error: 'PHONE_CONTROL_DISABLED' };
   assert.equal((await finish(session, denied, client.key)).state, 'denied');
   await signedStatus(runtime, old.key);
-  const broken = await start(other, 'phone.status');
+  await signedStatus(other, previous.key);
+  const sensitive = await start(other, 'sms.send', { recipient: '10000', text: '测试' });
+  const pending = await challenge(sensitive, other.deviceId, client.key);
+  assert.equal((await sensitive.post('claim', pending.input)).status, 204);
+  assert.equal((await sensitive.result).error, 'PHONE_REBIND_REQUIRED');
+  const broken = await start(rebind, 'phone.status');
   const retry = await challenge(broken, other.deviceId, client.key);
   const next = await claim(broken, retry);
   const [invalid] = chunks({ requestId: next.requestId, state: 'completed' }, retry.key);
   assert.deepEqual(await broken.post('result', invalid), { status: 400, body: {} });
   assert.equal((await broken.result).error, 'MISSING_RESULT');
   await signedStatus(runtime, old.key);
+  await signedStatus(other, previous.key);
+  await signedStatus(rebind, client.key);
+  await signedStatus(runtime, old.key);
   await signedStatus(other, client.key);
-  await assert.rejects(runPhone({ op: 'phone.status', args: {} }, runtime), /DEVICE_MISMATCH/);
 });
 
 test('手机仍有密钥且电脑无匹配记录时明确要求本机重新授权', async () => {
@@ -385,7 +469,7 @@ async function interruptAck(t, session, receipt, key, signal) {
 test('换绑确认送出前收到中断，原绑定仍生效，待确认密钥可继续恢复', async t => {
   const runtime = fixture();
   const old = await bind(runtime);
-  const next = { ...runtime, deviceId: randomUUID(), rebind: true };
+  const next = { ...runtime, rebind: true };
   const session = await start(next, 'phone.status');
   const client = await challenge(session, next.deviceId);
   const { requestId } = await claim(session, client);

@@ -1,6 +1,6 @@
 // 仅供已绑定的真机验收。每次请求走仓库中的原始 Skill，永不重放动作，也不自动授权。
 import { lstatSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -26,7 +26,7 @@ const stopReasons = new Set([
 ]);
 const safeErrors = new Set([
   ...stopReasons,
-  'PHONE_TIMEOUT', 'PORT_BUSY', 'INTERRUPTED', 'PHONE_STATUS_REQUIRED', 'DEVICE_MISMATCH',
+  'PHONE_TIMEOUT', 'PORT_BUSY', 'INTERRUPTED', 'PHONE_STATUS_REQUIRED', 'DEVICE_MISMATCH', 'DEVICE_SELECTION_REQUIRED',
   'PHONE_REBIND_REQUIRED', 'PHONE_REAUTHORIZATION_REQUIRED', 'PHONE_CONTROL_DISABLED',
   'LOCAL_CAPABILITY_DISABLED', 'LOCAL_READ_ONLY',
   'LOCAL_AUTHORIZATION_CHANGED', 'LOCAL_USER_REJECTED', 'SYSTEM_PERMISSION_REVOKED',
@@ -52,6 +52,7 @@ function requireFact(condition, reason, verdict) {
 function failureRecord(error) {
   if (error instanceof CheckFailure) return error.record;
   const reason = safeErrors.has(error?.message) ? error.message : 'CHECK_FAILED';
+  if (reason === 'PHONE_STATUS_REQUIRED') return { verdict: 'BLOCKED', reason };
   return { verdict: 'FAILED', reason };
 }
 
@@ -60,7 +61,7 @@ function completed(reply) {
   if (state === 'completed') return reply;
   const reason = safeErrors.has(reply?.error) ? reply.error : 'ACTION_NOT_COMPLETED';
   // 已派发后才暂停时结果仍不确定，保留失败状态，不以权限阻断掩盖。
-  const blocked = ['denied', 'awaiting_confirmation', 'cancelled'].includes(state) ||
+  const blocked = [state, reason].some(value => ['denied', 'awaiting_confirmation', 'cancelled', 'DEVICE_SELECTION_REQUIRED'].includes(value)) ||
     (state === 'failed' && (stopReasons.has(reason) ||
       ['SCREEN_REDACTION_UNPROVABLE', 'SCREEN_OVERLAY_EXCLUSION_UNSUPPORTED'].includes(reason)));
   throw new CheckFailure(reason, blocked ? 'BLOCKED' : 'FAILED', state);
@@ -393,10 +394,7 @@ async function exerciseSettings(invoke, reference, steps) {
 }
 
 function boundPhone(command, options) {
-  const path = join(homedir(), '.oai-phone-control', 'binding.json');
-  const binding = lstatSync(path, { throwIfNoEntry: false });
-  requireFact(binding?.isFile(), 'PHONE_STATUS_REQUIRED', 'BLOCKED');
-  return runPhone(command, options);
+  return runPhone(command, { ...options, boundOnly: true });
 }
 
 function reportChecks(checks) {

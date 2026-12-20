@@ -5,11 +5,13 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { readBindings } from './bindings.mjs';
 import { Exchange, isId, isObject, port } from './exchange.mjs';
+import { Discovery } from './discovery.mjs';
 import { configure, mergePorts } from './profile.mjs';
 
 const actions = new Set([
-  'phone.status', 'notifications.query', 'sms.query', 'sms.send', 'call_log.query',
+  'devices', 'phone.status', 'notifications.query', 'sms.query', 'sms.send', 'call_log.query',
   'ui.dump_tree', 'ui.capture_som', 'ui.tap', 'ui.long_press', 'ui.swipe',
   'ui.drag', 'ui.scroll', 'ui.input_text', 'ui.global_action', 'ui.launch_app',
   'request.status', 'request.cancel',
@@ -41,7 +43,7 @@ function parseCommand() {
   const [op, stdin, ...extra] = positionals;
   if (extra.length || (stdin && stdin !== '-')) throw Error('USE_STDIN');
   const args = stdin === '-' ? JSON.parse(readFileSync(0, 'utf8')) : {};
-  const timeoutMs = Number(values.timeout ?? 90) * 1000;
+  const timeoutMs = Number(values.timeout ?? (op === 'devices' ? 25 : 90)) * 1000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) throw Error('INVALID_TIMEOUT');
   return { op, args, timeoutMs, apply: values.apply, rebind: values.rebind, deviceId: values.device };
 }
@@ -94,12 +96,20 @@ function serve(exchange, options) {
       handle(request, response, exchange, resolve).catch(reject);
     });
     const stop = () => reject(Error('INTERRUPTED'));
-    const timer = setTimeout(() => reject(Error('PHONE_TIMEOUT')), options.timeoutMs);
+    const timer = setTimeout(() => {
+      if (exchange instanceof Discovery) resolve();
+      else reject(Error('PHONE_TIMEOUT'));
+    }, options.timeoutMs);
     process.once('SIGTERM', stop);
     process.once('SIGINT', stop);
     server.on('error', reject);
-    server.listen(options.port, '127.0.0.1', () => options.onReady?.(server.address().port));
+    const abort = new AbortController();
+    server.listen(options.port, '127.0.0.1', () => {
+      if (exchange instanceof Discovery) void exchange.readHost(options.hostControl, abort.signal);
+      options.onReady?.(server.address().port);
+    });
     options.close = () => {
+      abort.abort();
       clearTimeout(timer);
       process.off('SIGTERM', stop);
       process.off('SIGINT', stop);
@@ -107,6 +117,33 @@ function serve(exchange, options) {
       server.closeAllConnections();
     };
   });
+}
+
+function selectionRequired({ scope, devices }) {
+  return { state: 'not_dispatched', error: 'DEVICE_SELECTION_REQUIRED', scope, devices };
+}
+
+async function selectTarget(job, options) {
+  const bindings = readBindings(options.directory);
+  if (bindings.size > 1) {
+    const devices = Array.from(bindings, ([deviceId, record]) => ({
+      deviceId, binding: record.active ? 'saved' : 'pending',
+    }));
+    return selectionRequired({ scope: 'bindings', devices });
+  }
+  if (bindings.size || job.op !== 'phone.status' || options.boundOnly) return;
+  // 首次未点名时先只读收集。多个候选不能通过响应顺序决定绑定对象。
+  const probe = new Discovery(job, options);
+  // 自定义短时限也要为下一次探测和状态回执留出时间。
+  const windowMs = Math.min(25_000, Math.ceil(options.timeoutMs / 2));
+  const list = await execute(probe, { ...options, timeoutMs: windowMs });
+  if (list.state !== 'completed') return list;
+  if (list.devices.length > 1) return selectionRequired(list);
+  options.timeoutMs = job.expiresAtMs - Date.now();
+  if (!list.devices.length || options.timeoutMs <= 0) {
+    return { state: 'not_dispatched', error: 'PHONE_TIMEOUT', requestId: job.requestId };
+  }
+  options.deviceId = list.devices[0].deviceId;
 }
 
 export async function runPhone(command, runtime = {}) {
@@ -119,14 +156,25 @@ export async function runPhone(command, runtime = {}) {
     directory: join(homedir(), '.oai-phone-control'), temp: tmpdir(), port, ...runtime, ...command,
   };
   const job = { op, args, requestId: randomUUID(), expiresAtMs: Date.now() + timeoutMs };
-  const exchange = new Exchange(job, options);
+  if (op === 'devices') {
+    if (options.deviceId) throw Error('INVALID_OPERATION');
+    return execute(new Discovery(job, options), options);
+  }
+  if (!options.deviceId) {
+    const outcome = await selectTarget(job, options);
+    if (outcome) return outcome;
+  }
+  return execute(new Exchange(job, options), options);
+}
+
+async function execute(exchange, options) {
   try {
     const acknowledged = await serve(exchange, options);
     return exchange.complete(acknowledged);
   } catch (error) {
     const code = error.code === 'EADDRINUSE' ? 'PORT_BUSY' : error.message;
     return {
-      requestId: job.requestId, deviceId: exchange.deviceId, targetRequestId: args.targetRequestId,
+      requestId: exchange.job.requestId, deviceId: exchange.deviceId, targetRequestId: exchange.job.args.targetRequestId,
       state: exchange.claimed ? 'outcome_unknown' : 'not_dispatched', error: safeError(code),
     };
   } finally {
