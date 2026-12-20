@@ -43,6 +43,67 @@ class QualitySnapshotTest(unittest.TestCase):
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
+    def test_entrypoint_must_remain_executable_in_git_even_when_disk_mode_is_ignored(self):
+        entry = "apps/android/gradlew"
+        self.write(entry, "#!/bin/sh\nexit 0\n")
+        self.git("config", "core.filemode", "false")
+        self.git("add", "pyproject.toml")
+        self.git("add", "--chmod=+x", entry)
+        base = self.commit("测试: 提交可执行的构建入口")
+        self.git("update-index", "--chmod=-x", entry)
+        (self.repo / entry).chmod(0o755)
+        (row,) = self.lint("--staged", expected=1)
+        self.assertEqual((row["path"], row["rule"]), (entry, "executable-mode"))
+        self.assertIn("git add --chmod=+x", row["message"])
+        self.commit("测试: 模拟提交后丢失执行权限")
+        self.git("add", "--chmod=+x", entry)
+        self.assertEqual(self.lint("--staged", expected=0), [])
+        self.assertEqual(self.lint("--base", base, expected=1), [row])
+
+    def test_ignore_policy_checks_staged_secrets_and_nested_source_visibility(self):
+        rules = (ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.write(".gitignore", rules)
+        self.git("add", "pyproject.toml", ".gitignore")
+        base = self.commit("测试: 提交工程忽略规则")
+        self.assertEqual(self.lint("--all", expected=0), [])
+        self.write(".gitignore", rules + "\n!.env.local\ntests/\n")
+        self.git("add", ".gitignore")
+        self.write(".gitignore", rules)
+        self.assertEqual(self.lint(expected=0), [])
+        rows = self.lint("--staged", expected=1)
+        self.assertEqual({row["rule"] for row in rows}, {"ignore-private", "ignore-source"})
+        self.commit("测试: 误放行本机环境并屏蔽子模块测试")
+        self.assertEqual(self.lint("--base", base, expected=1), rows)
+
+    def test_moving_a_required_hook_out_of_the_index_cannot_disable_its_check(self):
+        entry = ".githooks/pre-commit"
+        self.write(entry, "#!/bin/sh\nexit 0\n")
+        self.git("add", "pyproject.toml")
+        self.git("add", "--chmod=+x", entry)
+        base = self.commit("测试: 登记提交钩子")
+        (self.repo / entry).rename(self.scratch / "saved-hook")
+        self.git("add", "-u", entry)
+        (self.scratch / "saved-hook").rename(self.repo / entry)
+        (row,) = self.lint("--staged", expected=1)
+        self.assertEqual((row["path"], row["rule"]), (entry, "missing-entrypoint"))
+        self.commit("测试: 仅在工作区保留钩子")
+        self.assertEqual(self.lint("--base", base, expected=1), [row])
+
+    def test_review_notes_stay_local_and_only_staged_paths_block_submission(self):
+        self.git("add", "pyproject.toml")
+        base = self.commit("测试: 初始化文档目录")
+        self.write("docs/README.md", "# 入口\n")
+        self.write("docs/reviews/notes.md", "# 审查记录\n")
+        self.write("2026-12-20-steps.md", "# 过程\n")
+        self.write("docs/contracts/feature-v1.md", "# 协议\n")
+        self.git("add", "docs")
+        (review,) = self.lint("--staged", expected=1)
+        self.assertEqual(review["path"], "docs/reviews/notes.md")
+        self.git("add", "2026-12-20-steps.md")
+        self.commit("测试: 模拟提交临时复盘记录")
+        rows = self.lint("--base", base, expected=1)
+        self.assertEqual({row["path"] for row in rows}, {"docs/reviews/notes.md", "2026-12-20-steps.md"})
+
     def test_removing_module_that_shadows_namespace_package_reveals_new_cycle(self):
         shadow = "from types import SimpleNamespace\n\nleaf = SimpleNamespace(VALUE=1)\n"
         self.write("shadowed.py", shadow)

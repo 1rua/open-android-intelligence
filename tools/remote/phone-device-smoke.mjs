@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { crc32, inflateSync } from 'node:zlib';
 import { runPhone } from '../../integrations/skills/oai-phone-control/scripts/phone.mjs';
+import { checkRecorder, completed, failureRecord, requireFact, withEvidence } from './phone-device-smoke-report.mjs';
 
 const settings = 'com.android.settings';
 const appWindow = 1;
@@ -19,53 +20,6 @@ const queryTypes = [
   ['call_log.query', 'call', 'readCallLog'],
 ];
 const modes = new Set(['manual', 'read_only', 'automatic']);
-const states = new Set(['completed', 'failed', 'denied', 'awaiting_confirmation', 'running', 'outcome_unknown', 'cancelled', 'not_dispatched']);
-// 手机端已明确限制操作时，保留原因并结束本轮验收，后续步骤不再发起请求。
-const stopReasons = new Set([
-  'LOCAL_CONTROL_PAUSED', 'PHONE_BACKGROUND_DISABLED', 'SCREEN_DEVICE_LOCKED', 'LOCAL_EMERGENCY_STOP',
-]);
-const safeErrors = new Set([
-  ...stopReasons,
-  'PHONE_TIMEOUT', 'PORT_BUSY', 'INTERRUPTED', 'PHONE_STATUS_REQUIRED', 'DEVICE_MISMATCH', 'DEVICE_SELECTION_REQUIRED',
-  'PHONE_REBIND_REQUIRED', 'PHONE_REAUTHORIZATION_REQUIRED', 'PHONE_CONTROL_DISABLED',
-  'LOCAL_CAPABILITY_DISABLED', 'LOCAL_READ_ONLY',
-  'LOCAL_AUTHORIZATION_CHANGED', 'LOCAL_USER_REJECTED', 'SYSTEM_PERMISSION_REVOKED',
-  'ACCESSIBILITY_SERVICE_UNAVAILABLE', 'NOTIFICATION_LISTENER_UNAVAILABLE',
-  'NOTIFICATION_ACCESS_REQUIRED', 'READ_SMS_REQUIRED', 'READ_CALL_LOG_REQUIRED',
-  'SNAPSHOT_STALE', 'SCREEN_REDACTION_UNPROVABLE', 'SCREEN_LOCAL_UI_CHANGED',
-  'SCREEN_WINDOW_UNAVAILABLE', 'SCREEN_CAPTURE_STALE_FRAME', 'SCREEN_OVERLAY_EXCLUSION_UNSUPPORTED',
-  'SCREEN_TARGET_NOT_SCROLLABLE', 'SCREEN_STATE_UNAVAILABLE', 'SCREEN_LOCAL_UI_LAYOUT_TIMEOUT',
-]);
-
-// 只允许预定义的字段进入报告。错误、节点或短信中出现的任意额外文字不能写到终端。
-class CheckFailure extends Error {
-  constructor(reason, verdict = 'FAILED', state) {
-    super(reason);
-    this.record = { verdict, reason, state };
-  }
-}
-
-function requireFact(condition, reason, verdict) {
-  if (!condition) throw new CheckFailure(reason, verdict);
-}
-
-function failureRecord(error) {
-  if (error instanceof CheckFailure) return error.record;
-  const reason = safeErrors.has(error?.message) ? error.message : 'CHECK_FAILED';
-  if (reason === 'PHONE_STATUS_REQUIRED') return { verdict: 'BLOCKED', reason };
-  return { verdict: 'FAILED', reason };
-}
-
-function completed(reply) {
-  const state = states.has(reply?.state) ? reply.state : 'invalid';
-  if (state === 'completed') return reply;
-  const reason = safeErrors.has(reply?.error) ? reply.error : 'ACTION_NOT_COMPLETED';
-  // 已派发后才暂停时结果仍不确定，保留失败状态，不以权限阻断掩盖。
-  const blocked = [state, reason].some(value => ['denied', 'awaiting_confirmation', 'cancelled', 'DEVICE_SELECTION_REQUIRED'].includes(value)) ||
-    (state === 'failed' && (stopReasons.has(reason) ||
-      ['SCREEN_REDACTION_UNPROVABLE', 'SCREEN_OVERLAY_EXCLUSION_UNSUPPORTED'].includes(reason)));
-  throw new CheckFailure(reason, blocked ? 'BLOCKED' : 'FAILED', state);
-}
 
 function boolean(value) {
   requireFact(typeof value === 'boolean', 'INVALID_STATUS');
@@ -351,9 +305,9 @@ function confirmCapture(before, capture, after) {
 }
 
 async function action(invoke, op, args) {
-  const { result } = await invoke(op, args);
+  const { requestId, result } = await invoke(op, args);
   requireFact(result?.performed === true, 'NOT_PERFORMED');
-  return observe(invoke);
+  return { requestId, tree: await observe(invoke) };
 }
 
 async function checkedList(invoke, last, roundTrip) {
@@ -363,33 +317,34 @@ async function checkedList(invoke, last, roundTrip) {
   return { tree, list };
 }
 
-async function exerciseSettings(invoke, reference, steps) {
+async function exerciseSettings(invoke, reference, observed) {
   const initial = await freshTree(invoke, true);
   activeNodes(initial);
   requireFact(sameWindow(reference, initial), 'SCREEN_CHANGED_BEFORE_LAUNCH', 'BLOCKED');
   const opened = await action(invoke, 'ui.launch_app', { packageName: settings, snapshotId: initial.snapshotId });
-  let last = settingsList(opened);
-  steps.push('opened');
+  let last = settingsList(opened.tree);
+  observed('opened', opened.requestId);
   let origin;
   for (const direction of ['forward', 'backward']) {
     const { tree, list } = await checkedList(invoke, last, origin);
     const after = await action(invoke, 'ui.scroll', { snapshotId: tree.snapshotId, nodeId: list.nodeId, direction });
-    last = settingsList(after, list);
+    last = settingsList(after.tree, list);
     if (origin) {
-      requireFact(last.page === origin, 'SCROLL_NOT_OBSERVED');
-      steps.push('forward');
+      requireFact(last.page === origin.page, 'SCROLL_NOT_OBSERVED');
+      observed('forward', origin.requestId);
     } else if (!observedScroll(list, last, direction)) {
       requireFact(direction === 'forward' && replacedPage(list, last), 'SCROLL_NOT_OBSERVED');
-      origin = list.page;
+      // 整页更换时，必须等往返验证后才能确认原先的前向滚动。
+      origin = { page: list.page, requestId: after.requestId };
       continue;
     }
-    steps.push(direction);
+    observed(direction, after.requestId);
   }
   const { tree } = await checkedList(invoke, last, origin);
   const after = await action(invoke, 'ui.global_action', { snapshotId: tree.snapshotId, globalAction: 'back' });
-  activeNodes(after);
-  requireFact(after.foregroundPackage && after.foregroundPackage !== settings, 'BACK_NOT_OBSERVED');
-  steps.push('back');
+  activeNodes(after.tree);
+  requireFact(after.tree.foregroundPackage && after.tree.foregroundPackage !== settings, 'BACK_NOT_OBSERVED');
+  observed('back', after.requestId);
   return { leftSettings: true };
 }
 
@@ -414,7 +369,7 @@ async function checkQueries(check, invoke, status) {
   }
 }
 
-async function checkScreen({ check, invoke, status, checks, temp, plain, control }) {
+async function checkScreen({ check, invoke, status, checks, temp, plain, control, evidence }) {
   let before, capture, after;
   await check('ui.dump_tree', async () => {
     allowed(status, 'screen', 'accessibility');
@@ -436,23 +391,36 @@ async function checkScreen({ check, invoke, status, checks, temp, plain, control
   });
   if (!control) {
     checks.control = { verdict: 'SKIPPED' };
+    evidence?.check('control', checks.control);
     return;
   }
   const steps = [];
   await check('control', async () => {
     requireFact(checks.afterCapture.verdict === 'VERIFIED', 'CAPTURE_CHECK_REQUIRED', 'BLOCKED');
-    return exerciseSettings(invoke, after, steps);
+    return exerciseSettings(invoke, after, (step, requestId) => {
+      steps.push(step);
+      evidence?.write({ event: 'observed', step, requestId });
+    });
   });
   checks.control.steps = steps;
 }
 
-export async function runSmoke({ deviceId, timeoutMs = 90_000, plain = false, control = false } = {}, call = boundPhone) {
+export async function runSmoke(options = {}, call = boundPhone) {
+  const { scenario = 'all', control = false } = options;
+  requireFact(['status', 'data', 'screen', 'all'].includes(scenario), 'INVALID_SCENARIO');
+  const screen = scenario === 'all' || scenario === 'screen';
+  requireFact(!control || screen, 'CONTROL_REQUIRES_SCREEN');
+  return withEvidence(options.evidence, evidence => runChecks({ ...options, scenario, screen, evidence }, call));
+}
+
+async function runChecks({ deviceId, timeoutMs = 90_000, plain = false, control, scenario, screen, evidence }, call) {
   const checks = {};
+  const check = checkRecorder(checks, evidence);
   const snapshots = new Set();
-  const temp = privateScratch();
-  let stopped = false;
+  const temp = screen ? privateScratch() : undefined;
   async function invoke(op, args = {}) {
-    const reply = completed(await call({ op, args, deviceId, timeoutMs }, { temp }));
+    const command = { op, args, deviceId, timeoutMs };
+    const reply = completed(await (evidence ? evidence.request(call, command, { temp }) : call(command, { temp })));
     requireFact(typeof reply.deviceId === 'string' && (!deviceId || reply.deviceId === deviceId), 'DEVICE_MISMATCH');
     deviceId = reply.deviceId;
     const id = reply.result?.snapshotId;
@@ -462,31 +430,41 @@ export async function runSmoke({ deviceId, timeoutMs = 90_000, plain = false, co
     }
     return reply;
   }
-  async function check(name, operation) {
-    try {
-      requireFact(!stopped, 'STOPPED', 'BLOCKED');
-      checks[name] = { verdict: 'VERIFIED', ...await operation() };
-    } catch (error) {
-      const record = failureRecord(error);
-      checks[name] = record;
-      if (record.verdict === 'FAILED' || stopReasons.has(record.reason)) stopped = true;
-    }
-  }
   await check('phone.status', async () => statusFields((await invoke('phone.status')).result));
   const status = checks['phone.status'].verdict === 'VERIFIED' ? checks['phone.status'] : null;
-  await checkQueries(check, invoke, status);
-  await checkScreen({ check, invoke, status, checks, temp, plain, control });
+  if (scenario === 'all' || scenario === 'data') await checkQueries(check, invoke, status);
+  if (screen) await checkScreen({ check, invoke, status, checks, temp, plain, control, evidence });
   return reportChecks(checks);
 }
+
+const help = `用法：node tools/remote/phone-device-smoke.mjs [选项]
+  --scenario status|data|screen|all
+    status 只查状态。data 另查通知、短信、通话记录各最多一条。
+    screen 另查界面树和截图。all 为默认值，包含全部只读检查。
+  --device <完整设备 ID>  指定已绑定手机
+  --timeout <秒数>       每条请求的等待时间，默认 90 秒
+  --plain               截图不带编号
+  --control             仅限 screen 或 all，另行打开设置、前后滚动并返回
+  --evidence <新文件>    逐步保存脱敏 JSONL 回执，不覆盖已有文件
+  --help                显示帮助
+仅在用户授权范围内执行。结果不明时禁止重做动作。
+`;
 
 async function main() {
   try {
     const { values } = parseArgs({ options: {
       device: { type: 'string' }, timeout: { type: 'string' }, control: { type: 'boolean' }, plain: { type: 'boolean' },
+      scenario: { type: 'string', multiple: true }, evidence: { type: 'string' }, help: { type: 'boolean' },
     } });
+    if (values.help) return process.stdout.write(help);
+    // 状态预检不能被后加的场景选项扩大范围。
+    requireFact(!values.scenario || values.scenario.length === 1, 'INVALID_SCENARIO');
     const timeoutMs = Number(values.timeout ?? 90) * 1000;
     requireFact(Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 2147483647, 'INVALID_TIMEOUT');
-    const report = await runSmoke({ deviceId: values.device, timeoutMs, control: values.control, plain: values.plain });
+    const report = await runSmoke({
+      deviceId: values.device, timeoutMs, control: values.control, plain: values.plain,
+      scenario: values.scenario?.[0], evidence: values.evidence,
+    });
     process.stdout.write(JSON.stringify(report) + '\n');
     process.exitCode = { VERIFIED: 0, BLOCKED: 2, FAILED: 1 }[report.verdict];
   } catch (error) {

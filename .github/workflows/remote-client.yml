@@ -81,6 +81,7 @@ jobs:
       runs_android_play: ${{ steps.impact.outputs.runs_android_play }}
       app_regressions_allowed: ${{ steps.impact.outputs.app_regressions_allowed }}
       app_sections: ${{ steps.impact.outputs.app_sections }}
+      app_checks: ${{ steps.impact.outputs.app_checks }}
       full_required: ${{ steps.impact.outputs.full_required }}
     steps:
       - uses: actions/checkout@v7
@@ -532,8 +533,7 @@ jobs:
 
   android-app-compile:
     name: Android App Compile Check
-    # 日常 PR 跳过重型 App Robolectric 大回归时，独立并行校验 :app 主代码与测试源码均可编译，
-    # 避免带语法/签名错误的改动绿灯合入 dev 并打断 dev-release.yml。
+    # 日常 PR 定向验证手机和变体行为，没有匹配测试时编译主代码及测试源码。
     needs: changes
     if: needs.changes.outputs.runs_android_app_compile == 'true'
     runs-on: ubuntu-latest
@@ -546,6 +546,7 @@ jobs:
         with:
           lane: app-compile
           app-sections: ${{ needs.changes.outputs.app_sections }}
+          app-checks: ${{ needs.changes.outputs.app_checks }}
           test-parallel-forks: '1'
 
   android-app:
@@ -566,6 +567,7 @@ jobs:
         with:
           lane: app-pr
           app-sections: ${{ needs.changes.outputs.app_sections }}
+          app-checks: ${{ needs.changes.outputs.app_checks }}
           test-parallel-forks: ${{ inputs.app-forks || '4' }}
           app-jvm-mode: ${{ inputs.app-jvm-mode || 'isolated' }}
           app-test-seed: ${{ inputs.app-seed || '135' }}
@@ -591,11 +593,8 @@ jobs:
       - uses: ./.github/actions/android-lane
         with:
           lane: play
-          # 2 forks instead of 4: this lane's tests take ~50 s in total and the
-          # lane is dominated by compilation, so extra forks buy almost nothing
-          # while making the CPU scheduling visibly tighter. ColdStartConnectionTest
-          # asserts a 100 ms connection-grace window, and it flaked under 4-way
-          # contention. The lane still runs in parallel with the app lane.
+          app-checks: ${{ needs.changes.outputs.app_checks }}
+          # 保留两个并发进程，避免高负载影响冷启动测试的连接宽限窗口。
           test-parallel-forks: '2'
 
   gate:

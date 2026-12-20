@@ -1,8 +1,6 @@
 # Open Android Intelligence (OAI) 全局测试与质量门禁体系
 
-本文档描述仓库现行的全仓测试基础设施、增量调度规则、静态安全门禁及本地与 CI 协作机制。本地测试调度与 GitHub Actions 共用同一套影响分析与任务清单，避免“本地通过而流水线漏测或失配”。
-
----
+在仓库根目录执行命令。新工作树先用 `npm run agent:status` 查看分支、提交、变更数、提交钩子和当前测试入口选用的工具链。它只读本地状态，不访问 GitHub 或真机。
 
 ## 1. 三级验证体系
 
@@ -14,7 +12,7 @@
 | **PR** | `npm run test:pr` | 加入字符串资源完整性、Remote 互通、受影响模块和 App 分组回归 | 提交前 |
 | **Full** | `npm run test:full` | 全部工具及 Android 模块、Full 与 Play 变体回归 | 发布前 |
 
-手机操作还需执行 `npm run test:phone-skill`，再按[连接验证指南](skills/verify-android-dsh-remote/SKILL.md)区分脚本互通、已安装 Host、Android 真机和各条网络路径的证据。模拟接收端不能证明真实屏幕变化或短信已由系统提交。
+手机功能先运行 `npm run test:phone-skill`。真机按[授权范围选择场景](tools/remote/README.md#真机抽查)，连接与待命按[验证指南](skills/verify-android-dsh-remote/SKILL.md)取证。模拟回执不能证明真机操作效果。
 
 协议测试 `npm run test:remote` 使用 Node 24.18.0 或更高的 24.x 版本。系统版本不符时，Linux x64 会尝试复用已安装的仓库工具链，不自动下载。其他平台请先切换到兼容的 Node 版本。
 
@@ -29,20 +27,19 @@
 ### 2.1 影响分类器：`tools/ci/impact.py`
 `tools/ci/impact.py` 是本地 `smart-test.py` 与 GitHub Actions 工作流共享的唯一调度真相源，将新增、移除、重命名和未提交的文件映射到需要运行的测试组。组名与模块对应关系见 [Android 任务清单](tools/ci/android_tasks.py)。
 
-核心调度规则：
-1. **反向依赖自动扩散（`MODULE_DEPENDENTS`）**：修改底层库模块时（如 `:gateway-client`、`:conversation-domain`、`:ui-resources`），自动同时激活所有消费方模块所属的测试 lane、安全预检（`runs_android_preflight`）及 `:app` 轻量编译兜底（`runs_android_app_compile`）。
-2. **重型 App/Play 回归分层触发（`should_run_app_regressions`）**：耗时的 `android-app`（`Android App Regressions`）与 `android-play`（`Android Play Variant`）仅在推送/合并到 `main`、`dev`（保障 `dev-release.yml` 金丝雀预览发布前验证）或 `release/*` / `release-*` 分支、Git Tag、发版 PR（目标或源分支为 `main` / `release/*` / `release-*`）、PR 显式打上全量/发版标签（`run-full-ci` / `full-regression` / `full-ci` / `release`）或手动 `workflow_dispatch` 时放行；日常普通 `feature/*` / `fix/*` PR 在 CI 中并行运行受影响模块的定向单测、安全预检、`Fast Gate` 以及 `:app` 主代码/测试轻量编译校验（`Android App Compile Check`，防止语法或签名破坏合入 `dev`），将关键路径控制在 5 分钟以内。
-3. **安全与契约路径强制全量（`SECURITY_OR_CONTRACT_PATHS` / `PREFIXES`）**：改动 Gradle 构建脚本、`libs.versions.toml`、`package.json`、`package-lock.json`、安全包路径、禁用表面或 i18n 门禁脚本、CI 工作流/Action 或影响分析自身时，设置 `full_required=true` 并拉起当前触发作用域下全部允许的 lane（日常 PR 含全部模块单测、安全门禁与 `:app` 编译兜底；`main`/`dev`/`release*` 推送、发版 PR、显式打标签或手动触发时含完整 App/Play 回归）。
-4. **本地与 CI 策略分层说明**：本地执行 `npm run test:pr`（`tools/smart-test.py`）属于开发者主动发起的准入自检，显式传入 `allow_app_regressions=True` 以继续保留本地 `:app` 分组单测能力，且纯 Android Kotlin 源码改动不会误触发 Python CI 规划测试；GitHub Actions 日常 PR 则默认关闭重型 App/Play Robolectric 套件并由 `Android App Compile Check` 守住编译底线，待合入 `dev`（金丝雀预览发布前）或 `main` / 打全量标签时补跑完整 App/Play 回归。
-5. **保守兜底原则**：出现未归类路径或空 diff（如浅克隆缺失基线）时，自动设置 `unknown=true` 与 `full_required=true`，宁可全量也不漏测。
-6. **纯文档豁免**：`docs/`、`tmp/` 与非测试/非特定许可资产的 `*.md` / `*.txt` 变更不触发代码编译与测试 lane。
+- 日常 PR 按模块依赖选测。`app_sections` 决定 Full 功能组，`app_checks` 单独标记权限与引导、待命、备份和分发。两者可同时命中，后者在 `android-app-compile` 中分两次运行 Full 和 Play 定向测试。只涉及手机组的路径仍跑原 Full 手机组。无匹配用例时该任务只编译。
+- 本地 PR、发布或全量检查保留各自的原有回归范围，同一变体按类去重。未知路径、缺少有效差异或构建契约改动会扩大范围。具体触发条件见[影响分析](tools/ci/impact.py)和[变体选测](tools/ci/impact_android.py)。
 
-### 2.2 Gradle 任务翻译器：`tools/ci/android_tasks.py`
-将 `impact.py` 的分类结果翻译为精确的 `./gradlew` 参数组：
-- 严守 Gradle `--tests` 绑定规则（`--tests` 可能同时影响同一命令中的多个测试任务），将无过滤的模块级任务与带 `--tests=` 过滤器的 App 分组任务拆分为独立 Gradle 调用。
-- 无论触发哪个子集，始终保留 `noVpnSurfaceCheck` 安全门禁。
+### 2.2 Android 定向回归
 
----
+```sh
+npm run test:android -- :app:testFullDebugUnitTest --tests=RemoteRuntimePhoneTest
+npm run test:android -- :app:testPlayDebugUnitTest --tests=SettingsBackupAuthorizationRollbackTest
+```
+
+[本地入口](tools/run-smart-test.sh)优先使用显式配置的 JDK、SDK，缺省时复用 `.toolchains` 下的 JDK 21、Android SDK 及 Linux x64 的固定 Node。可用 `OAI_TOOLCHAINS_ROOT` 指定已有工具链目录。在有 `flock` 的环境中，以上命令和三级验证共用该目录的 Gradle 锁。直接运行 `./gradlew` 不经过这把锁。SDK 36 用例提示 `requires Java 21` 时检查 `JAVA_HOME`。强制重跑多个任务时，逐个任务添加 `--rerun`。
+
+复现并发故障时，像 [RemoteRuntimePhoneTest](apps/android/app/src/test/kotlin/com/openandroidintelligence/mobile/phone/transport/RemoteRuntimePhoneTest.kt) 一样固定事件顺序。例如先让通道就绪，再延迟电脑选择通知，断言没有重复探测，并核实旧通道事件不会改变当前连接。
 
 ## 3. 核心专项质量门禁
 
@@ -73,7 +70,9 @@
 
 ### 3.4 源码质量门禁
 
-使用 `make bootstrap` 安装检查工具、Python 测试依赖和 Git 提交钩子。开发时运行 `npm run lint` 检查未提交的源码，提交钩子读取暂存区，CI 使用 `npm run lint -- --base <提交>` 检查提交范围。已有 Node 依赖且只需刷新检查工具时运行 `make quality-tools`。
+全新环境使用 `make bootstrap`。依赖已就绪时，`make hooks` 仅为本仓库启用提交检查，影响同一仓库的关联工作树。已有自定义钩子时，保留原配置，在原提交钩子里调用 `.githooks/pre-commit`。缺检查工具时运行 `make quality-tools`。
+
+`npm run lint` 检查工作区，提交钩子使用 `--staged`，CI 使用 `--base <提交>`。可执行权限以 Git 索引或相应提交为准。
 
 `npm --silent run lint -- --all --json` 输出全仓诊断。新增规则采用 500 行文件、50 行函数、圈复杂度 10 和控制块嵌套 4 的限值，各工具按对应语言语法计数。增量检查拒绝新增诊断和既有超长文件或函数继续增长。历史超长函数只有在同一作用域内能唯一匹配声明时才可沿用长度基线。全仓模式报告所有现存诊断。退出码 `0` 表示通过，`1` 表示发现违规，`2` 表示工具或源码读取失败。
 
@@ -94,6 +93,6 @@ Kotlin、Java、Python、JavaScript/TypeScript 和 Shell 使用各自的检查�
 
 | 工作流文件 | 触发时机 | 职责分工与核心步骤 |
 | --- | --- | --- |
-| [.github/workflows/remote-client.yml](.github/workflows/remote-client.yml) | 针对 `dev`/`main`/`release*` 的 PR（含全量标签 `labeled`/`unlabeled`）与推送、`workflow_dispatch` | **增量并发门禁**：`changes` 作业调用 `tools/ci/impact.py` 结合触发上下文计算受影响 lane、`runs_android_preflight`、`runs_android_app_compile`、`app_regressions_allowed` 与 `app_sections`；日常 PR 并行拉起 `fast`、`remote-sources`、`android-preflight`、`android-app-compile`（`:app` 主代码与测试源码轻量编译兜底）与受影响模块/remote lane（关闭 `android-app` / `android-play`），`dev`/`main`/`release*` 分支推送、发版 PR、显式打标签或手动触发时再放行完整 App/Play 回归；`concurrency` 按 PR 号即时取消过时 PR 与全量标签变更的旧运行，普通标签增删落入独立 `label-noop` 组静默跳过不打断运行中的 PR CI，同时保留发布分支推送排队 |
+| [.github/workflows/remote-client.yml](.github/workflows/remote-client.yml) | 针对 `dev`/`main`/`release*` 的 PR（含全量标签 `labeled`/`unlabeled`）与推送、`workflow_dispatch` | 按影响范围选测。新提交替代同一 PR 的旧运行，普通标签不打断运行 |
 | [.github/workflows/android-apk.yml](.github/workflows/android-apk.yml) | 仅 `push` → `main` 与 `workflow_dispatch` | **调试 APK 产物构建**：日常 `feature/*`/`fix/*` PR 分支推送不再自动触发整包 APK 编译，消除与 `remote-client.yml` 的重复编译与并发竞争；`dev` 推送由 `dev-release.yml` 承担预览发布，`main` 推送继续产出 `app-full-debug` 供 `tools/download-latest-apk` 下载 |
 | [.github/workflows/ci.yml](.github/workflows/ci.yml) | 面向主分支和手动触发 | 完整检查 Remote 固定来源、工具回归、Android 测试与 APK 构建 |

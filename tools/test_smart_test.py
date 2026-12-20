@@ -288,6 +288,21 @@ def test_unknown_path_expands_local_and_ci_scope():
     assert impact["affects_android_storage"]
 
 
+@pytest.mark.parametrize("name", [
+    "RemoteAccountRuntime", "RemoteAccountRestore", "RemoteAccountRevocation", "RemoteSharedHistoryPrefetch",
+])
+def test_gateway_standby_lifecycle_runs_play_checks_alongside_the_module(name):
+    runner = load_runner()
+    folder = "apps/android/gateway-client/src/main/kotlin/com/openandroidintelligence/gateway/remote/runtime/"
+    path = folder + name + ".kt"
+    assert (runner.REPO_ROOT / path).is_file()
+    plan = runner.analyze_impact([path])
+    commands = runner.android_test_invocations("pr", plan, runner.android_app_sections([path]))
+    assert ":gateway-client:testDebugUnitTest" in commands[0]
+    assert commands[-1][0] == ":app:testPlayDebugUnitTest"
+    assert "--tests=RemoteRuntimePhoneTest" in commands[-1]
+
+
 @pytest.mark.parametrize("path", [
     "apps/android/gateway-client/src/main/kotlin/x/Client.kt",
     "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteRuntime.kt",
@@ -300,3 +315,23 @@ def test_pure_android_kotlin_edit_does_not_trigger_python_ci_planning_tests_loca
     assert impact["affects_configuration"] is False
     assert runner.execute_strategy("fast", impact) == 0
     assert not any("pytest" in command for command in commands)
+
+
+def test_pr_combines_full_and_targeted_play_but_keeps_fast_and_release_costs():
+    runner = load_runner()
+    source = "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/"
+    changes = [source + "phone/shared/PhoneSettings.kt", source + "settings/backup/SettingsBackupDocument.kt"]
+    impact = runner.analyze_impact(changes)
+    commands = []
+    runner.run_command = lambda command, **kwargs: commands.append(command) or (41 if ":app:testPlayDebugUnitTest" in command else 0)
+
+    assert runner.execute_strategy("pr", impact, runner.android_app_sections(changes)) == 41
+    full, play = [command for command in commands if any(arg.startswith("--tests=") for arg in command)]
+    for command, variant in ((full, "Full"), (play, "Play")):
+        assert [arg for arg in command if arg.startswith(":")] == [f":app:test{variant}DebugUnitTest"]
+        assert command.count("--tests=PhoneSettingsTest") == 1
+        assert command.count("--tests=SettingsBackupAuthorizationRollbackTest") == 1
+    assert runner.android_test_invocations("fast", impact) == [["noVpnSurfaceCheck"]]
+    assert runner.android_test_invocations("full", impact)[-1] == [":app:testFullDebugUnitTest", ":app:testPlayDebugUnitTest"]
+    other = runner.analyze_impact([source + "settings/appearance/AppearanceSettingsScreen.kt"])
+    assert not any(":app:testPlayDebugUnitTest" in command for command in runner.android_test_invocations("pr", other))

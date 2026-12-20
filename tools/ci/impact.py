@@ -3,7 +3,7 @@
 
 使用 `--base origin/dev --head HEAD --github-output` 输出通道及 App 预检标记。
 保留新增、删除与重命名两侧的路径。无法读取或分类的差异扩大至所有可运行的通道。
-日常 PR 推迟耗时的 App/Play 回归，仍保留其他相关通道与 App 主代码及测试编译。
+日常 PR 推迟耗时的 App/Play 回归，保留定向行为测试、其他相关通道和 App 编译。
 """
 
 from __future__ import annotations
@@ -133,7 +133,7 @@ def should_run_app_regressions(
     2. 发版 PR（目标为 main 或 release/* / release-*，或源分支以 release/ / release- 开头）；
     3. PR 带有显式全量或发版标签（run-full-ci / full-regression / full-ci / release）；
     4. 手动触发（workflow_dispatch）。
-    其余日常普通 feature/fix PR（含无上下文的默认调用）返回 False，仅跑受影响模块单测、轻量 :app 编译与 Fast Gate。
+    日常 PR 仍由轻量通道运行涉及的手机及变体行为测试。
     """
     event = (event_name or "").strip().lower()
     raw_ref = (ref or "").strip().lower()
@@ -191,6 +191,10 @@ def _apply_app_regression_gate(
 ) -> dict[str, object]:
     lanes = result["lanes"]
     assert isinstance(lanes, dict)
+    result["app_checks"] = impact_android.variant_checks(result["paths"], result["unknown"])
+    if result["app_checks"]:
+        # 分发工具原先只运行签名测试，同时补验实际构建开关和合并清单。
+        lanes["android-app"] = lanes["android-play"] = True
     app_impacted = any(lanes[lane] for lane in APP_REGRESSION_LANES)
     result["app_impacted"] = app_impacted
     result["app_regressions_allowed"] = bool(allow_app_regressions)
@@ -245,22 +249,17 @@ def classify(
         result["unknown"] = True
         result["full_required"] = True
     else:
-        for _, path in pairs:
+        # 先命中强制全量路径时仍检查其余文件，未知文件需要额外补齐两种变体。
+        unclassified = []
+        for status, path in pairs:
             if path in SECURITY_OR_CONTRACT_PATHS or path.startswith(SECURITY_OR_CONTRACT_PREFIXES):
                 result["full_required"] = True
-
-        if not result["full_required"]:
-            unclassified: list[str] = []
-            for status, path in pairs:
-                if not classify_path(status, path, lanes, sections):
-                    unclassified.append(path)
-            if unclassified:
-                # A single path we cannot place widens the matrix, even when a sibling
-                # path (docs, a known module) was classified: otherwise one recognised
-                # file would mask an unrecognised executable change.
-                result["unknown"] = True
-                result["full_required"] = True
-                result["unclassified_paths"] = unclassified
+            elif not classify_path(status, path, lanes, sections):
+                unclassified.append(path)
+        if unclassified:
+            result["unknown"] = True
+            result["full_required"] = True
+            result["unclassified_paths"] = unclassified
 
     if result["full_required"]:
         for lane in LANES:
@@ -376,6 +375,7 @@ def to_github_output(result: dict[str, object]) -> str:
     sections = result.get("app_sections") or set()
     assert isinstance(sections, set)
     lines.append("app_sections=" + ",".join(sorted(sections)))
+    lines.append("app_checks=" + ",".join(result["app_checks"]))
     lines.append(
         f"runs_android_preflight={'true' if result.get('android_preflight') else 'false'}"
     )

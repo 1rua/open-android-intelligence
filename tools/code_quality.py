@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from quality.checks import collect_findings
 from quality.findings import added_findings, file_length
 from quality.git_sources import compared_configs, git, snapshot, snapshot_config, snapshot_pins, source_paths
+from quality.repository import repository_findings
 from quality.ruff_policy import required_ruff_findings, ruff_policy_findings
 
 
@@ -61,6 +62,7 @@ def inspect_sources(options):
         after_dir = scratch / "after"
         config = snapshot_config(root, scratch / "config", ref)
         policy_findings = ruff_policy_findings(root, config, scratch / "ruff-probe")
+        policy_findings.update(repository_findings(ref, base, scratch / "repository-probe"))
         if not paths:
             return policy_findings
         after = snapshot(paths, after_dir, ref, current_pins)

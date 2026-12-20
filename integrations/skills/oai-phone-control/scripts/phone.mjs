@@ -164,7 +164,10 @@ export async function runPhone(command, runtime = {}) {
     const outcome = await selectTarget(job, options);
     if (outcome) return outcome;
   }
-  return execute(new Exchange(job, options), options);
+  const exchange = new Exchange(job, options);
+  // 已核对绑定，尚未开始监听。同步保存请求编号失败时不得让手机领取任务。
+  runtime.onRequest?.(job.requestId);
+  return execute(exchange, options);
 }
 
 async function execute(exchange, options) {
