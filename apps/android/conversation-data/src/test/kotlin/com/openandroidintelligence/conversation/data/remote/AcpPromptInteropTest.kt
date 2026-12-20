@@ -3,9 +3,11 @@ package com.openandroidintelligence.conversation.data.remote
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
 import com.openandroidintelligence.conversation.ports.ConversationScope
+import com.openandroidintelligence.conversation.ports.MessageBatch
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PageRequest
@@ -37,6 +39,77 @@ import org.junit.Test
 class AcpPromptInteropTest {
     private val scope = ConversationScope("profile", "host", "account", "install")
     private val resumed = RemoteLocalIds.encode("history")
+
+    @Test fun `合并后的 ACP 正文达到协议上限时仍完整提交且只有一个设备来源`() = runTest {
+        val host = Host("opencode")
+        val repository = repository(host, deviceNameProvider = { "手机" })
+        // 原版 ACP 允许单个文本块 262144 字符，批次的分隔换行也计入长度。
+        val first = OutgoingMessage(ClientMessageId("first"), "甲".repeat(131_071))
+        val second = OutgoingMessage(ClientMessageId("second"), "乙".repeat(131_072))
+        val body = "${first.text}\n${second.text}"
+        try {
+            val receipt = repository.submitBatch(resumed, MessageBatch("batch", listOf(first, second)))
+            runCurrent()
+            val textBlocks = host.prompts.single().requiredArray("prompt").map { it.requiredText("text") }
+            assertEquals(2, textBlocks.size)
+            assertEquals("<device_context>{\"deviceId\":\"client\",\"deviceName\":\"手机\",\"source\":\"oai-android\"}</device_context>", textBlocks.first())
+            assertTrue(body == textBlocks.last())
+            assertTrue(textBlocks.all { it.length <= 262_144 })
+            assertEquals(setOf("first", "second"), receipt.memberIds.keys)
+        } finally {
+            repository.close()
+        }
+    }
+
+    @Test fun `ACP 文本和块数都已达上限时优先完整派发用户内容`() = runTest {
+        val host = Host("opencode")
+        val paths = (1..15).map { "./附件-$it.md" }
+        val repository = repository(host, deviceNameProvider = { "手机" }, attachmentContent = { _, path ->
+            listOf(obj("type" to "text", "text" to path))
+        })
+        val body = "甲".repeat(262_144)
+        try {
+            repository.submitMessage(resumed, OutgoingMessage(ClientMessageId("source"), body, paths))
+            runCurrent()
+            val blocks = host.prompts.single().requiredArray("prompt").map { it.requiredText("text") }
+            assertEquals(16, blocks.size)
+            assertTrue(body == blocks.first())
+            assertEquals(paths, blocks.drop(1))
+        } finally {
+            repository.close()
+        }
+    }
+
+    @Test fun `ACP 手机来源拆成实时分片也不显示，回读历史仍只显示一条原稿`() = runTest {
+        val host = Host("hermes")
+        val updates = mutableListOf<List<MessagePart>>()
+        val repository = repository(host, deviceNameProvider = { "手机" }, onEvent = { event ->
+            if (event is VerifiedConversationEvent.TimelineUpsert && event.message.sender == "user") {
+                updates += event.message.parts
+            }
+        })
+        val request = ClientMessageId("from-phone")
+        val id = "remote-acp-user:message:phone"
+        val context = "<device_context>{\"deviceId\":\"client\",\"deviceName\":\"手机\",\"source\":\"oai-android\"}</device_context>"
+        val text = "$context\n\n请检查"
+        host.promptEchoes = listOf(text.take(11), text.substring(11, 41), text.substring(41))
+            .map { messageChunk("user_message_chunk", "user", it, "phone") }
+        try {
+            repository.submitMessage(resumed, OutgoingMessage(request, "请检查"))
+            runCurrent()
+            val expected = listOf(MessagePart.Text("请检查"))
+            assertEquals(listOf(expected), updates.distinct())
+            assertEquals(id, repository.queryMessage(resumed, request)?.id)
+
+            host.historyRecords = listOf(archiveMessage(0, "user", id, text, turnId = "request:from-phone"))
+            val user = repository.fetchReconciliationSnapshot(resumed).messages.single { it.sender == "user" }
+            assertEquals(id, user.id)
+            assertEquals(request, user.clientMessageId)
+            assertEquals(expected, user.parts)
+        } finally {
+            repository.close()
+        }
+    }
 
     @Test fun `ACP 归档的两段正文接管同轮聚合流并保留独立的用户回显`() = runTest {
         val host = Host("hermes").apply {
@@ -70,10 +143,10 @@ class AcpPromptInteropTest {
         "content" to obj("type" to "text", "text" to text, "source" to obj("kind" to source)),
     )
 
-    private fun archiveMessage(seq: Int, role: String, id: String, text: String): JsonValue {
+    private fun archiveMessage(seq: Int, role: String, id: String, text: String, turnId: String = "request:acp-local"): JsonValue {
         val source = if (role == "user") "user" else "model"
         return obj("type" to "event", "event" to obj("seq" to seq, "type" to "$role/message", "data" to obj(
-            "turnId" to "request:acp-local",
+            "turnId" to turnId,
             "message" to obj("id" to id, "role" to role, "source" to obj("kind" to source),
                 "content" to listOf(obj("type" to "text", "text" to text, "source" to obj("kind" to source)))),
         )))
@@ -277,12 +350,16 @@ class AcpPromptInteropTest {
         host: Host,
         active: () -> String = { resumed },
         onEvent: (VerifiedConversationEvent) -> Unit = {},
+        deviceNameProvider: (suspend () -> String)? = null,
+        attachmentContent: suspend (String, String) -> List<JsonValue> = { _, _ ->
+            listOf(obj("type" to "image", "mimeType" to "image/png",
+                "data" to "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN9sAAAAASUVORK5CYII="))
+        },
     ): RemoteConversationRepository {
         val carrier = AcpSessionCarrier(host, host.backend)
         return RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, active,
-            attachmentContent = { _, _ -> listOf(obj("type" to "image", "mimeType" to "image/png",
-                "data" to "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN9sAAAAASUVORK5CYII=")) },
-            onEvent = { _, event -> onEvent(event) })
+            attachmentContent = attachmentContent,
+            onEvent = { _, event -> onEvent(event) }, deviceNameProvider = deviceNameProvider)
     }
 
     /** 对照 Host 的严格允许字段、分块封装及独立历史读取进程。 */
@@ -364,7 +441,10 @@ class AcpPromptInteropTest {
             assertEquals(backend, params.text("backend"))
             val native = params.requiredText("sessionId")
             if (supportsLoad && native !in liveSessions) throw reject("ACP_SESSION_NOT_LOADED", "会话尚未加载。")
-            assertTrue(params.requiredArray("prompt").isNotEmpty())
+            val blocks = params.requiredArray("prompt")
+            if (blocks.size !in 1..16 || blocks.any { it.text("type") == "text" && it.requiredText("text").length !in 1..262_144 }) {
+                throw reject("INVALID_MESSAGE", "The ACP prompt is outside the allowed block sizes.")
+            }
             prompts += params
             promptEchoes.forEach { update(native, it) }
             events.emit(RemoteRpcEvent("agent.acp.frame", obj("streamId" to "session:$native", "frame" to obj(

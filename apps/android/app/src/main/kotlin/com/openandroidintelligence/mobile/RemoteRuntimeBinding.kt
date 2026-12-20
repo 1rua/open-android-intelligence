@@ -64,6 +64,7 @@ internal fun RemoteRuntime.buildOnlineWorkspaceBinding(
             nativeConversationNotifications.prepareTimelineSnapshotReconciliation(local.scope, endpointId(key), conversationId)
         },
         allocateProjectionRevision = local.mirror.openRemoteProjectionSource(),
+        deviceNameProvider = { remoteDeviceName(context) },
     ).apply { bindCodexArchiveEvidence(local.mirror::readCodexArchiveEvidence) }
     return OnlineWorkspaceBinding(mediaSource, realAttachments, repo, attachmentDraftState)
 }

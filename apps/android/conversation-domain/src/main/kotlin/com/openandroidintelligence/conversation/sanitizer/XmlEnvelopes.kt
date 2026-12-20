@@ -144,6 +144,7 @@ private fun shouldStripUnclosedEnvelope(
     streaming: Boolean,
 ): Boolean {
     if (streaming) return true
+    if (open.tagName == "device_context" && truncatedOaiDeviceContext(text.substring(tagStart))) return true
     if (role != SenderRole.ASSISTANT) return false
     if (!isStrictRootContextTag(open.tagName)) return false
     return !looksLikeInlineTagMentionInProse(text, tagStart, open.endExclusive)

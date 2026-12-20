@@ -123,13 +123,13 @@ class CodexHistoryRequestSettlementTest {
     }
 
     @Test fun `Codex 完整归档的不同同文用户只接受明确条目回执`() = runTest {
-        for (receiptId in listOf(null, "own-item")) {
-            val history = CodexHistoryChannel { repeatedUserHistory() }
+        for ((receiptId, withSource) in listOf(null to false, null to true, "own-item" to true)) {
+            val history = CodexHistoryChannel { repeatedUserHistory(withSource) }
             val host = Host(history) {
                 if (receiptId == null) promptReceipt()
                 else obj("turn" to obj("id" to nativeTurn, "items" to listOf(userItem(receiptId))))
             }
-            val repository = repository(host, mutableListOf())
+            val repository = repository(host, mutableListOf(), deviceNameProvider = if (withSource) ({ "本机" }) else null)
             val request = ClientMessageId("same-text")
             try {
                 repository.submitMessage(local, OutgoingMessage(request, "继续"))
@@ -137,6 +137,7 @@ class CodexHistoryRequestSettlementTest {
                 val users = repository.timeline(local, PageRequest()).messages.filter { it.sender == "user" }
                 assertEquals(listOf("own-item", "another-item"), users.map { it.id })
                 assertEquals(listOf(request.takeIf { receiptId != null }, null), users.map { it.clientMessageId })
+                assertEquals(List(2) { listOf(MessagePart.Text("继续")) }, users.map { it.parts })
             } finally {
                 repository.close()
             }
@@ -368,12 +369,15 @@ class CodexHistoryRequestSettlementTest {
         assertEquals(GenerationState.RUNNING, snapshot.state)
     }
 
-    private fun TestScope.repository(host: Host, statuses: MutableList<VerifiedConversationEvent.MessageStatus>): RemoteConversationRepository {
+    private fun TestScope.repository(
+        host: Host, statuses: MutableList<VerifiedConversationEvent.MessageStatus>,
+        deviceNameProvider: (suspend () -> String)? = null,
+    ): RemoteConversationRepository {
         val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(host.scope.origin), "account", "host", BackendId("codex"), "workspace")
         val workspace = RemoteWorkspace(AgentEndpoint(key, "工作区"), "/fixture", setOf(CODEX_HISTORY_TEST_THREAD))
         return RemoteConversationRepository(CodexSessionCarrier(host), workspace, backgroundScope, { local }, onEvent = { _, event ->
             if (event is VerifiedConversationEvent.MessageStatus) statuses += event
-        })
+        }, deviceNameProvider = deviceNameProvider)
     }
 
     private class Host(
@@ -417,16 +421,22 @@ class CodexHistoryRequestSettlementTest {
 
         fun promptReceipt() = obj("turn" to obj("id" to nativeTurn))
 
-        fun repeatedUserHistory() = obj("cursor" to 3, "nextTurn" to 1, "header" to obj("id" to "codex:$CODEX_HISTORY_TEST_THREAD"),
+        fun repeatedUserHistory(withSource: Boolean) = obj("cursor" to 3, "nextTurn" to 1,
+            "header" to obj("id" to "codex:$CODEX_HISTORY_TEST_THREAD"),
             "records" to listOf(
                 numberedEvent(0, "turn/start", "nativeTurnId" to nativeTurn),
-                numberedEvent(1, "user/message", "message" to archivedUser("own-item")),
-                numberedEvent(2, "user/message", "message" to archivedUser("another-item")),
+                numberedEvent(1, "user/message", "message" to archivedUser("own-item", if (withSource) "client" to "本机" else null)),
+                numberedEvent(2, "user/message", "message" to archivedUser("another-item", if (withSource) "other-phone" to "另一台手机" else null)),
                 completedTurn(3, 1),
             ))
 
-        fun archivedUser(id: String) = obj("id" to id, "role" to "user", "source" to obj("kind" to "user"),
-            "content" to listOf(obj("type" to "text", "text" to "继续", "source" to obj("kind" to "user"))))
+        fun archivedUser(id: String, device: Pair<String, String>?): JsonValue {
+            val source = device?.let { (deviceId, name) ->
+                "<device_context>{\"deviceId\":\"$deviceId\",\"deviceName\":\"$name\",\"source\":\"oai-android\"}</device_context>\n\n"
+            }.orEmpty()
+            return obj("id" to id, "role" to "user", "source" to obj("kind" to "user"),
+                "content" to listOf(obj("type" to "text", "text" to "${source}继续", "source" to obj("kind" to "user"))))
+        }
 
         fun activePage(activeId: String = nativeTurn) = obj("cursor" to 1, "nextTurn" to 1, "activeTurnId" to activeId, "records" to listOf(
             numberedEvent(0, "turn/start"), numberedEvent(1, "step/start", "step" to 1),

@@ -32,20 +32,36 @@ internal fun RemoteTimelineProjection.projectAcpUserChunk(params: JsonValue, upd
     val messageId = update.acpUserMessageId()
     val finalized = beforeAcpUserChunk(messageId, source)
     val chunk = visibleAcpUserBlock(params, update) ?: return finalized
-    // 缺少明确的消息 ID 时不能猜测分片的消息边界。
-    val id = messageId?.let { "remote-acp-user:message:$it" } ?: nextAcpId("remote-acp-user")
+    val explicitTurn = explicitNativeFrameTurn(params, update)
+    if (messageId == null) {
+        val input = acpDeviceFragments.accept(chunk, source, toolTurn)
+        return finalized + projectBufferedUsers(input)
+    }
+    val id = "remote-acp-user:message:$messageId"
+    val content = acpUserContent.getOrPut(id) { mutableListOf() }.apply { add(chunk) }
+    if (acpDeviceFragments.waitForSource(id, content, source, toolTurn)) return finalized
+    return finalized + projectUserBlocks(id, content, source, explicitTurn)
+}
+
+internal fun RemoteTimelineProjection.projectBufferedUsers(inputs: List<AcpDeviceFragments.Input>) =
+    inputs.flatMap { input ->
+        inToolTurn(input.turn) {
+            projectUserBlocks(input.id ?: nextAcpId("remote-acp-user"), input.blocks, input.source, input.turn)
+        }
+    }
+
+private fun RemoteTimelineProjection.projectUserBlocks(
+    id: String, content: List<JsonValue>, source: Source, explicitTurn: String?,
+): List<VerifiedConversationEvent> {
     // 迟到的同 ID 用户分片不能重开上一轮。
     if (!source.historical && generationState == GenerationState.FAILED && id !in rows) {
         ensureAcpLiveGeneration()
         generationState = GenerationState.RUNNING
     }
-    val content = if (messageId != null) acpUserContent.getOrPut(id) { mutableListOf() }.apply { add(chunk) }
-        else listOf(chunk)
     if (!source.historical) userEchoes.observeAcp(toolTurn, id, content)
     val newUser = id !in rows
     val events = upsertAcpUserContent(id, content, source)
-    val split = splitAcpOnUserMessage(newUser, events, explicitNativeFrameTurn(params, update), source)
-    return finalized + split + events
+    return splitAcpOnUserMessage(newUser, events, explicitTurn, source) + events
 }
 
 private fun RemoteTimelineProjection.splitAcpOnUserMessage(
@@ -143,9 +159,10 @@ internal fun RemoteTimelineProjection.projectAcpTerminal(params: JsonValue, upda
     val state = acpTimelineTerminalState(update)
     val failure = if (state == GenerationState.FAILED) remoteConversationFailure(update) else null
     if (source.historical) {
+        val pending = projectBufferedUsers(acpDeviceFragments.finish(source))
         val ended = explicitId ?: historicalAcpMessage?.id ?: historicalTurnId
         val finalized = flushTrailingHistoricalAcpTurn(source)
-        return recovered + finalized + ended?.let { recordTerminal(it, state, source, failure) }.orEmpty()
+        return recovered + pending + finalized + ended?.let { recordTerminal(it, state, source, failure) }.orEmpty()
     }
     return recovered + finishLiveAcpTurn(explicitId, update, state, failure, source)
 }
@@ -161,10 +178,12 @@ private fun RemoteTimelineProjection.finishLiveAcpTurn(
     bindLiveAcpTurnRequest(explicitId, update, previousGeneration)
     val id = explicitId ?: generationId ?: liveAcpMessage?.id ?: nextAcpId("acp-turn")
     if (generationId == null) generationId = id
+    if (resolveGeneration(id) != generationId) return recordTerminal(id, state, source, failure)
+    // 旧用户输入先于失败终态显示，不能把刚刚确认归属的原稿当作新一轮问题。
+    val pending = projectBufferedUsers(acpDeviceFragments.finish(source))
     val diagnostic = recordTerminal(id, state, source, failure)
-    if (resolveGeneration(id) != generationId) return diagnostic
     unclaimedAcpResults.clear()
-    return finalizeStreaming("turn-end:${++liveSequence}", source, previousGeneration) + diagnostic
+    return pending + finalizeStreaming("turn-end:${++liveSequence}", source, previousGeneration) + diagnostic
 }
 
 private fun RemoteTimelineProjection.bindLiveAcpTurnRequest(explicitId: String?, update: JsonValue, previousGeneration: String?) {
@@ -226,6 +245,7 @@ private fun RemoteTimelineProjection.replayAcpCatchUpFrame(
         val snapshot = users.remove(id) ?: return emptyList()
         if (!includesKnownAcpUserChunks(snapshot, acpUserContent[id].orEmpty())) return emptyList()
         acpUserContent[id] = snapshot
+        if (acpDeviceFragments.waitForSource(id, snapshot, source, toolTurn)) return emptyList()
         return upsertAcpUserContent(id, snapshot, source)
     }
     // 即使实时正文已到达，仍需补收终态工具结果与任务更新。

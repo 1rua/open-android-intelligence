@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -27,6 +28,7 @@ class RemoteConversationRepository(
     internal val onTimelineSnapshot: (EndpointKey, String, RemoteReconciliationSnapshot) -> Unit = { _, _, _ -> },
     internal val prepareTimelineSnapshot: ((EndpointKey, String) -> ((RemoteReconciliationSnapshot) -> Unit)?)? = null,
     private val allocateProjectionRevision: (() -> Long)? = null,
+    internal val deviceNameProvider: (suspend () -> String)? = null,
 ) : ConversationRepository, GenerationTracker, EventCommitBarrier, StreamHealthSource, MessageOutcomeQuery {
     internal val connectionScope = carrier.channel.scope
     internal val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
@@ -383,8 +385,13 @@ class RemoteConversationRepository(
     override suspend fun steerMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance {
         current()
         if (SessionCapability.STEER !in carrier.capabilities || message.attachmentIds.isNotEmpty()) throw RemoteSessionException("STEERING_UNSUPPORTED")
-        val generation = projection(conversationId).generationId ?: throw RemoteSessionException("NO_RUNNING_GENERATION")
-        carrier.steer(RemoteLocalIds.decode(conversationId), generation, message.clientMessageId.value, message.text)
+        val target = projection(conversationId)
+        val generation = target.generationId ?: throw RemoteSessionException("NO_RUNNING_GENERATION")
+        val text = deviceContextFor(message)?.let { "$it\n\n${message.text}" } ?: message.text
+        current()
+        // 读取设备名称期间可能切换轮次，引导仍只能发送给原轮次。
+        if (target.generationId != generation) throw RemoteSessionException("STALE_GENERATION", deliveryOutcome = RemoteDeliveryOutcome.NOT_SENT)
+        carrier.steer(RemoteLocalIds.decode(conversationId), generation, message.clientMessageId.value, text)
         current()
         return MessageAcceptance(message.clientMessageId.value, message.clientMessageId.value, generation, MessageDeliveryMode.STEER, false)
     }

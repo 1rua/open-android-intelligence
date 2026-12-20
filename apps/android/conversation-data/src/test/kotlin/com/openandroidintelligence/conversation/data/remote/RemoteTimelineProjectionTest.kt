@@ -122,6 +122,95 @@ class RemoteTimelineProjectionTest : RemoteTimelineFixture() {
         assertEquals("用户前用户后\n助手前助手后", text(projection))
     }
 
+    @Test fun `ACP 的来源被切成极短首片和多段用户分片时始终只显示原文`() {
+        val header = """<device_context>{"deviceId":"phone-id","deviceName":"手机","source":"oai-android"}</device_context>"""
+        for (identity in listOf(emptyList(), listOf("messageId" to "user-1"))) {
+            for (offset in 1 until header.length) {
+                val projection = RemoteTimelineProjection(local, backend = "hermes")
+                projection.beginTurn("request")
+                val chunks = listOf(header.take(offset), header.substring(offset, header.lastIndex), ">\n\n原文")
+                val visible = chunks.flatMap { projection.accept(acp("user_message_chunk", it, identity)) }
+                    .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
+                assertEquals("分片位置 $offset", listOf(listOf(MessagePart.Text("原文"))), visible.map { it.message.parts })
+            }
+        }
+    }
+
+    @Test fun `ACP 区分独立小于号和被截断的设备信息，下一轮不接续旧前缀`() {
+        for (identity in listOf(emptyList(), listOf("messageId" to "comparison"))) {
+            val projection = RemoteTimelineProjection(local, backend = "hermes")
+            projection.beginTurn("compare")
+            projection.accept(acp("user_message_chunk", "<", identity))
+            projection.accept(acp("prompt_completed"))
+            assertEquals("<", text(projection))
+            projection.beginTurn("truncated")
+            projection.accept(acp("user_message_chunk", "<device_context>"))
+            projection.accept(acp("user_message_chunk", """{"deviceId":"phone-id","deviceName":"手机"""))
+            projection.accept(acp("prompt_completed"))
+            projection.beginTurn("other")
+            projection.accept(acp("user_message_chunk", "下一条消息"))
+            assertEquals("<\n下一条消息", text(projection))
+        }
+    }
+
+    @Test fun `ACP 终态补帧仅带半截设备来源时不发布用户行`() {
+        val projection = RemoteTimelineProjection(local, backend = "hermes")
+        projection.beginTurn("truncated")
+        val partial = acp("user_message_chunk", """<device_context>{"deviceId":"phone-id","deviceName":"手机""",
+            listOf("messageId" to "u"))
+        val messages = projection.accept(partial) +
+            projection.accept(acp("prompt_completed", extra = listOf("catchUp" to listOf(partial))))
+        assertTrue(messages.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().none { it.message.sender == "user" })
+        assertEquals("", text(projection))
+    }
+
+    @Test fun `ACP 无编号的来源片段不被目录更新和上轮迟到终态打断`() {
+        val projection = RemoteTimelineProjection(local, backend = "cursor")
+        projection.beginTurn("old")
+        projection.accept(acp("prompt_completed", extra = listOf("turnId" to "old")))
+        projection.beginTurn("active")
+        projection.accept(acp("user_message_chunk", """<device_context>{"deviceId":"phone-id","""))
+        projection.accept(acp("session_info_update", extra = listOf("title" to "测试标题")))
+        projection.accept(acp("prompt_completed", extra = listOf("turnId" to "old")))
+        projection.accept(acp("user_message_chunk", """"deviceName":"手机","source":"oai-android"}</device_context>原文"""))
+        assertEquals("原文", text(projection))
+        assertEquals("active", projection.generationId)
+    }
+
+    @Test fun `ACP 用户讨论字段的示例缺少完整来源结构时保留各条消息`() {
+        val projection = RemoteTimelineProjection(local, backend = "hermes")
+        val messages = listOf(
+            """<device_context>{"deviceId":"demo"} 这个字段是什么意思？""",
+            """<device_context>{"deviceId":"demo","source":"other"}""",
+            "新消息",
+        )
+        messages.forEach { projection.accept(acp("user_message_chunk", it)) }
+        projection.accept(acp("prompt_completed"))
+        assertEquals(messages.joinToString("\n"), text(projection))
+    }
+
+    @Test fun `ACP 失败时还原暂存的小于号不会误开新轮次`() {
+        for (identity in listOf(emptyList(), listOf("messageId" to "comparison"))) {
+            val projection = RemoteTimelineProjection(local, backend = "hermes")
+            projection.beginTurn("request")
+            projection.accept(acp("user_message_chunk", "<", identity))
+            projection.accept(acp("prompt_failed"))
+            assertEquals("request", projection.generationId)
+            assertEquals(GenerationState.FAILED, projection.generationState)
+            assertEquals(listOf(MessagePart.Text("<")), projection.rows.values.single { it.sender == "user" }.parts)
+        }
+    }
+
+    @Test fun `ACP 接收来源期间确认原生轮次后仍能识别同一条消息`() {
+        val projection = RemoteTimelineProjection(local, backend = "cursor")
+        projection.beginTurn("request:client")
+        projection.accept(acp("user_message_chunk", """<device_context>{"deviceId":"phone-id","""))
+        projection.acceptPromptGeneration("request:client", "native-turn")
+        projection.accept(acp("user_message_chunk", """"deviceName":"手机","source":"oai-android"}</device_context>原文"""))
+        assertEquals("原文", text(projection))
+        assertEquals("native-turn", projection.rows.values.single().generationId)
+    }
+
     @Test fun `ACP缺少或空消息标识时保持独立用户消息`() {
         val projection = RemoteTimelineProjection(local)
         projection.accept(acp("user_message_chunk", "无标识"))

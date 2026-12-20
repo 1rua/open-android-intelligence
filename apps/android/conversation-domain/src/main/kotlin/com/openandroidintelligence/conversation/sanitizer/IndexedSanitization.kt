@@ -73,17 +73,18 @@ internal fun sanitizeTextIndexed(text: String, role: SenderRole, streaming: Bool
     if (text.isEmpty()) return IndexedText("", IntArray(0))
     val input = IndexedText(text, IntArray(text.length) { it }).trimmed()
     if (input.text.isEmpty()) return input
-    var current = peelIndexed(input, role, streaming, inner = false)
+    val peeled = peelIndexed(input, role, streaming, inner = false)
+    var current = peeled.value
     if (current.text.isNotEmpty()) {
         val protected = findProtectedCodeRanges(current.text, streaming)
         val tags = findMidStrictTagRanges(current.text, protected, role)
         if (tags.isNotEmpty()) current = current.removeRanges(tags).trimmed()
     }
     // 仅剥离过外层上下文后才解开输入外壳，保留用户直接输入的标签示例。
-    if (current !== input && current.text.isNotEmpty()) {
+    if (current !== peeled.baseline && current.text.isNotEmpty()) {
         unwrapSingleBodyContainerRange(current.text, streaming)?.let { range ->
             val body = current.slice(range.first, range.last + 1).trimmed()
-            current = peelIndexed(body, role, streaming, inner = true)
+            current = peelIndexed(body, role, streaming, inner = true).value
         }
     }
     return if (streaming) trimStreamingSuffix(current) else current.trimmed()
@@ -100,24 +101,34 @@ private fun trimStreamingSuffix(value: IndexedText): IndexedText {
     return current.trimmed()
 }
 
-private fun peelIndexed(input: IndexedText, role: SenderRole, streaming: Boolean, inner: Boolean): IndexedText {
+private data class PeeledText(val value: IndexedText, val baseline: IndexedText)
+
+private fun peelIndexed(input: IndexedText, role: SenderRole, streaming: Boolean, inner: Boolean): PeeledText {
     var current = input
+    var baseline = input
     repeat(MAX_PEEL_ITERATIONS) {
-        if (current.text.isEmpty()) return current
+        if (current.text.isEmpty()) return PeeledText(current, baseline)
+        val deviceContextEnd = leadingOaiDeviceContextEnd(current.text)
+        if (deviceContextEnd != null) {
+            // 这段来源由 OAI 加在原稿之前，后方正文仍是独立的用户原始输入。
+            current = current.slice(deviceContextEnd, current.text.length).trimmed()
+            baseline = current
+            return@repeat
+        }
         val ranges = findProtectedCodeRanges(current.text, streaming)
-        val stripped = inner || current !== input
+        val stripped = inner || current !== baseline
         val result = peelBoundary(current, ranges, role, streaming, stripped)
         current = when {
             result != null -> result
-            inner -> return current
+            inner -> return PeeledText(current, baseline)
             else -> {
                 val telemetry = findUnambiguousTelemetryLineRanges(current.text, ranges)
-                if (telemetry.isEmpty()) return current
+                if (telemetry.isEmpty()) return PeeledText(current, baseline)
                 current.removeRanges(telemetry).trimmed()
             }
         }
     }
-    return current
+    return PeeledText(current, baseline)
 }
 
 private fun peelBoundary(

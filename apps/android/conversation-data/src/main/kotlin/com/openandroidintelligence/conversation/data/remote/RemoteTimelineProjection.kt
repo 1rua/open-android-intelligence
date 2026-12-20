@@ -233,6 +233,7 @@ internal class RemoteTimelineProjection(internal val sessionId: String, internal
     internal var historicalAcpMessage: AcpAssistantMessage? = null
     internal val acpHistoricalUserIds = mutableSetOf<String>()
     internal val acpUserContent = mutableMapOf<String, MutableList<JsonValue>>()
+    internal val acpDeviceFragments = AcpDeviceFragments(::canonicalTimelineTurn)
     internal var liveSequence = 0L
     internal val acpProjectionId by lazy { UUID.randomUUID().toString() }
 
@@ -250,6 +251,7 @@ internal class RemoteTimelineProjection(internal val sessionId: String, internal
         latestTurnNumber: Long? = null,
     ): FinishedHistoricalReplay {
         val source = Source(historical = true, time = lastHistoricalTimestamp, historyRead = historyRead)
+        val pendingUsers = projectBufferedUsers(acpDeviceFragments.finish(source))
         val reportedActive = activeGenerationId?.trim()?.takeIf { it.isNotEmpty() }
         val tail = historicalNumberedTurnEnds.finish(historicalTurnId, lastHistoricalNumberedTurn,
             latestTurnNumber.takeUnless { inferTrailingActiveTurnAlias }, inferTrailingActiveTurnAlias)
@@ -263,7 +265,7 @@ internal class RemoteTimelineProjection(internal val sessionId: String, internal
             finalizeStreaming("codex-recovered-terminal:${it.generationId}", source.copy(time = it.occurredAt))
         }.orEmpty()
         val ended = receipt?.let { RemoteFollowTurnEnd(it.generationId, submittedGenerationId, newTerminal = true) }
-        return FinishedHistoricalReplay(aligned + trailing + finalized, ended, codexActive)
+        return FinishedHistoricalReplay(pendingUsers + aligned + trailing + finalized, ended, codexActive)
     }
 
     fun markAcpQuestionRequested(): String {

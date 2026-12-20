@@ -35,6 +35,70 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class HarnessQueuedDispatchTest {
+    @Test fun `普通发送携带可安全解析的完整手机身份且不改变原稿`() = runTest {
+        val host = Host()
+        val name = "手机\"&</device_context>```"
+        val repository = repository(host, deviceNameProvider = { name })
+        val message = OutgoingMessage(ClientMessageId("source"), "原始问题")
+        try {
+            repository.submitMessage(conversationId, message)
+            runCurrent()
+            val text = host.prompts.single().requiredArray("content").single().requiredText("text")
+            val body = text.substringAfter("<device_context>").substringBefore("</device_context>")
+            assertTrue(text.startsWith("<device_context>"))
+            assertEquals(obj("source" to "oai-android", "deviceName" to name, "deviceId" to host.scope.clientDeviceId).fields.toMap(),
+                Json.parse(body).objectValue().fields.toMap())
+            assertEquals(1, "</device_context>".toRegex().findAll(text).count())
+            assertEquals("\n\n原始问题", text.substringAfter("</device_context>"))
+            assertEquals("原始问题", message.text)
+        } finally {
+            repository.close()
+        }
+    }
+
+    @Test fun `原生斜杠命令保持原始文本`() = runTest {
+        val host = Host()
+        val repository = repository(host, deviceNameProvider = { error("命令不读取设备名称") })
+        try {
+            repository.submitMessage(conversationId, OutgoingMessage(ClientMessageId("command"), "/compact"))
+            runCurrent()
+            assertEquals("/compact", host.prompts.single().requiredArray("content").single().requiredText("text"))
+        } finally {
+            repository.close()
+        }
+    }
+
+    @Test fun `只发送图片时保留独立附件块且仍带手机来源`() = runTest {
+        val host = Host()
+        val repository = repository(host, deviceNameProvider = { "手机" })
+        try {
+            repository.submitMessage(conversationId, OutgoingMessage(ClientMessageId("image"), "", listOf("image-draft")))
+            runCurrent()
+            val content = host.prompts.single().requiredArray("content")
+            assertEquals(deviceContext("手机"), content.first().requiredText("text"))
+            assertEquals(Json.canonical(image), Json.canonical(content.drop(1).single()))
+        } finally {
+            repository.close()
+        }
+    }
+
+    @Test fun `Harness 引导随当前轮提交且带上手机来源`() = runTest {
+        val host = Host()
+        val repository = repository(host, deviceNameProvider = { "手机" })
+        try {
+            repository.timeline(conversationId, PageRequest())
+            host.turn(1, "start", "running-turn")
+            runCurrent()
+            val receipt = repository.steerMessage(conversationId, OutgoingMessage(ClientMessageId("follow"), "继续"))
+            val request = host.prompts.single()
+            assertEquals("running-turn", receipt.generationId)
+            assertEquals("steer", request.requiredText("mode"))
+            assertEquals("${deviceContext("手机")}\n\n继续", request.requiredArray("content").single().requiredText("text"))
+        } finally {
+            repository.close()
+        }
+    }
+
     @Test fun `队首图片分块上传时收到新轮开始会保留原队首`() = runTest { verifyQueuedDispatch(PauseAt.CHUNK) }
 
     @Test fun `队首等待模型回执时收到新轮开始会保留原队首`() = runTest { verifyQueuedDispatch(PauseAt.MODEL) }
@@ -55,7 +119,8 @@ class HarnessQueuedDispatchTest {
 
     private suspend fun TestScope.verifyQueuedDispatch(pauseAt: PauseAt) {
         val host = Host(pauseAt)
-        val repository = repository(host)
+        var name = "旧手机名"
+        val repository = repository(host, deviceNameProvider = { name })
         val attachments = if (pauseAt == PauseAt.CHUNK) listOf("image-draft") else emptyList()
         val head = OutgoingMessage(ClientMessageId("head"), "head", attachments, delivery = MessageDeliveryMode.QUEUE)
         val tail = OutgoingMessage(ClientMessageId("tail"), "tail", delivery = MessageDeliveryMode.QUEUE)
@@ -86,17 +151,16 @@ class HarnessQueuedDispatchTest {
             assertTrue(host.transfers.isEmpty())
             modelWrite?.let { assertEquals(selection, it.await()) }
 
+            name = "新手机名"
             host.turn(4, "end", "remote-turn")
             runCurrent()
             assertEquals(listOf(head.clientMessageId.value), host.promptIds())
-            val expectedContent = listOf(obj("type" to "text", "text" to "head")) +
-                if (pauseAt == PauseAt.CHUNK) listOf(image) else emptyList()
-            val actualContent = host.prompts.single().requiredArray("content")
-            assertEquals(expectedContent.map(Json::canonical), actualContent.map(Json::canonical))
+            assertQueuedContent(host.prompts.single(), "head", withImage = pauseAt == PauseAt.CHUNK)
             assertEquals(listOf(tail.clientMessageId), repository.queuedIds())
             host.turn(5, "end", "head-turn")
             runCurrent()
             assertEquals(listOf(head.clientMessageId.value, tail.clientMessageId.value), host.promptIds())
+            assertQueuedContent(host.prompts.last(), "tail", withImage = false)
             assertTrue(repository.queuedIds().isEmpty())
         } finally {
             repository.close()
@@ -105,7 +169,16 @@ class HarnessQueuedDispatchTest {
 
     private suspend fun RemoteConversationRepository.queuedIds() = pendingDeliveries(conversationId).map { it.clientMessageId }
 
-    private fun TestScope.repository(host: Host): RemoteConversationRepository {
+    private fun assertQueuedContent(prompt: JsonValue, text: String, withImage: Boolean) {
+        val expected = listOf(obj("type" to "text", "text" to "${deviceContext("新手机名")}\n\n$text")) +
+            if (withImage) listOf(image) else emptyList()
+        assertEquals(expected.map(Json::canonical), prompt.requiredArray("content").map(Json::canonical))
+    }
+
+    private fun deviceContext(name: String) =
+        "<device_context>{\"deviceId\":\"client\",\"deviceName\":\"$name\",\"source\":\"oai-android\"}</device_context>"
+
+    private fun TestScope.repository(host: Host, deviceNameProvider: (suspend () -> String)? = null): RemoteConversationRepository {
         val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(host.scope.origin), "account", "host", BackendId("harness"), "workspace")
         val workspace = RemoteWorkspace(AgentEndpoint(key, "Harness"), "/fixture", setOf(sessionId))
         return RemoteConversationRepository(HarnessSessionCarrier(host), workspace, backgroundScope, { conversationId },
@@ -113,7 +186,7 @@ class HarnessQueuedDispatchTest {
                 assertEquals(conversationId, id)
                 assertEquals("image-draft", draft)
                 listOf(image)
-            })
+            }, deviceNameProvider = deviceNameProvider)
     }
 
     private enum class PauseAt { CHUNK, MODEL }

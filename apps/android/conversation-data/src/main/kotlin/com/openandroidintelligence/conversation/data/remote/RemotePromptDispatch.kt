@@ -16,7 +16,10 @@ internal suspend fun RemoteConversationRepository.submitMessageInternal(conversa
     head?.requireIdle(queueBlocked(conversationId))
     queueIfBusy(conversationId, message)?.let { return it }
     head?.beginPreparation()
-    val content = recovery.beforeDeadline { message.prepareRemoteContent { attachmentContent(conversationId, it) } }
+    val content = recovery.beforeDeadline {
+        val prepared = message.prepareRemoteContent { attachmentContent(conversationId, it) }
+        withDeviceContext(message, prepared)
+    }
     val nativeSessionId = RemoteLocalIds.decode(conversationId)
     val preparing = carrier.promptPreparation != null || recovery != null
     val turns = pending.computeIfAbsent(conversationId) { linkedMapOf() }

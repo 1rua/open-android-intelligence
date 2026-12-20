@@ -31,6 +31,26 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CodexQueuedDispatchTest {
+    @Test fun `引导使用当前设备名称且只发给原生当前轮次`() = runTest {
+        val host = Host()
+        var name = "旧手机名"
+        val repository = repository(host, deviceNameProvider = { name })
+        try {
+            repository.submitMessage(conversationId, OutgoingMessage(ClientMessageId("first"), "previous"))
+            runCurrent()
+            name = "新手机名"
+            val receipt = repository.steerMessage(conversationId, OutgoingMessage(ClientMessageId("follow"), "继续检查"))
+            val request = host.steers.single()
+            val text = request.requiredArray("input").single().requiredText("text")
+            assertEquals("previous-turn", request.requiredText("expectedTurnId"))
+            assertEquals("previous-turn", receipt.generationId)
+            assertEquals(1, host.prompts.size)
+            assertEquals("<device_context>{\"deviceId\":\"client\",\"deviceName\":\"新手机名\",\"source\":\"oai-android\"}</device_context>\n\n继续检查", text)
+        } finally {
+            repository.close()
+        }
+    }
+
     @Test fun `队首等待 thread resume 时收到新轮开始会保留原顺序`() = runTest { verifyQueuedDispatch(PauseAt.RESUME) }
 
     @Test fun `队首等待分块提交时收到新轮开始会保留原顺序`() = runTest { verifyQueuedDispatch(PauseAt.CHUNK) }
@@ -136,6 +156,7 @@ class CodexQueuedDispatchTest {
 
     private fun TestScope.repository(
         host: Host, statuses: MutableList<VerifiedConversationEvent.MessageStatus> = mutableListOf(),
+        deviceNameProvider: (suspend () -> String)? = null,
     ): RemoteConversationRepository {
         val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(host.scope.origin), "account", "host", BackendId("codex"), "workspace")
         val workspace = RemoteWorkspace(AgentEndpoint(key, "fixture"), "workspace")
@@ -143,14 +164,15 @@ class CodexQueuedDispatchTest {
             attachmentContent = { _, draft ->
                 assertEquals("image-draft", draft)
                 listOf(image)
-            }, onEvent = { _, event -> if (event is VerifiedConversationEvent.MessageStatus) statuses += event })
+            }, onEvent = { _, event -> if (event is VerifiedConversationEvent.MessageStatus) statuses += event },
+            deviceNameProvider = deviceNameProvider)
     }
 
     private suspend fun RemoteConversationRepository.queuedIds() = pendingDeliveries(conversationId).map { it.clientMessageId }
 
     private enum class PauseAt { RESUME, CHUNK, REPLY }
 
-    private class Host(private val step: PauseAt) : RemoteRpcChannel {
+    private class Host(private val step: PauseAt? = null) : RemoteRpcChannel {
         override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "connection", 1)
         override val capabilities = setOf("codex.appserver.v1")
         override val events = MutableSharedFlow<RemoteRpcEvent>()
@@ -159,6 +181,7 @@ class CodexQueuedDispatchTest {
         val paused = CompletableDeferred<Unit>()
         val resume = CompletableDeferred<Unit>()
         val prompts = mutableListOf<List<JsonValue>>()
+        val steers = mutableListOf<JsonValue>()
         val interrupts = mutableListOf<String>()
 
         fun promptTexts() = prompts.map { it.first().requiredText("text") }
@@ -196,8 +219,10 @@ class CodexQueuedDispatchTest {
                     val input = params.requiredArray("input")
                     prompts += input
                     if (prompts.size > 1) pause(PauseAt.REPLY)
-                    obj("turn" to obj("id" to "${input.first().requiredText("text")}-turn", "status" to "inProgress"))
+                    val text = input.first().requiredText("text").substringAfter("</device_context>\n\n")
+                    obj("turn" to obj("id" to "$text-turn", "status" to "inProgress"))
                 }
+                "turn/steer" -> obj().also { steers += params }
                 "turn/interrupt" -> obj().also { interrupts += params.requiredText("turnId") }
                 else -> error("UNEXPECTED_CODEX_METHOD:$method")
             }

@@ -184,6 +184,8 @@ object ContextInjectionFilter {
     private fun isStandaloneCompleteInjectionPart(rawPart: String): Boolean {
         val trimmed = rawPart.trim()
         if (trimmed.isEmpty()) return false
+        // 分片中的设备来源必须先拼完整，单独去掉前半段会暴露后续的字段。
+        if (incompleteOaiDeviceContext(trimmed)) return false
         if (!mayContainContextInjectionMarker(trimmed)) return false
         return sanitizeTextIndexed(trimmed, role = SenderRole.USER, streaming = false).text.isEmpty()
     }
@@ -472,4 +474,10 @@ object ContextInjectionFilter {
     /** 判断 XML 标签名是否符合机器上下文注入信封特征，排除混合大小写 UI 组件与常见 HTML 标记。 */
     fun isContextEnvelopeTag(rawTagName: String): Boolean =
         ContextEnvelopeVocabulary.isContextEnvelopeTag(rawTagName)
+
+    /** 是否以完整的 OAI 设备来源开始，用于识别后端回显中的独立来源文字。 */
+    fun hasLeadingOaiDeviceContext(text: String): Boolean = leadingOaiDeviceContextEnd(text.trimStart()) != null
+
+    /** 是否仍可能是尚未收齐的 OAI 来源前缀，用于回显分片暂缓展示。 */
+    fun hasIncompleteOaiDeviceContext(text: String): Boolean = incompleteOaiDeviceContext(text.trimStart())
 }
