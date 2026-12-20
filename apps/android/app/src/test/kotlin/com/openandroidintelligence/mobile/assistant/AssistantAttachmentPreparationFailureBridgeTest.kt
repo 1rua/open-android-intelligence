@@ -155,6 +155,8 @@ class AssistantAttachmentPreparationFailureBridgeTest {
                 failure.release.complete(Unit)
                 await { "failed-screen" in results && controller.isAssistantHandoffReady() }
                 assertNull(results.getValue("failed-screen").draftId)
+                // 切换目标和恢复历史分别完成。保持两次导入交错，只在发送前等新会话允许提交。
+                await { controller.state.value.let { it.activeThreadId == next && it.historyHydrated } }
                 assertAcceptedDraft("send-new-thread", "新对话的草稿", keptId)
             } finally {
                 failure.release.complete(Unit)
