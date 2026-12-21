@@ -47,10 +47,7 @@ internal class SettingsRouter(
     }
 
     fun currentRoute(): String? {
-        val destination = nav.currentBackStackEntry ?: return null
-        return if (destination.destination.route == SettingsRoutes.CAPABILITY) capabilitySettingsRoute(
-            destination.arguments?.getString("pluginId").orEmpty(), destination.arguments?.getString("capability").orEmpty(),
-        ) else destination.destination.route
+        return nav.currentBackStackEntry?.destination?.route
     }
     fun open(requestedRoute: String) {
         val route = canonicalSettingsRoute(requestedRoute)

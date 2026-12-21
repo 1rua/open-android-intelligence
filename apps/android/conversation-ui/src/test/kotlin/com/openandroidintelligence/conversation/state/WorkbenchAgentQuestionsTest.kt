@@ -62,31 +62,7 @@ class WorkbenchAgentQuestionsTest {
             assertEquals(listOf(b), controller.state.value.agentQuestions)
             assertTrue(repository.actions.isEmpty())
 
-            controller.setRemoteConversationOnline(false)
-            controller.submitQuestionAction("b", epochB, b.id, answer)
-            controller.setRemoteConversationOnline(true)
-            repository.cards("b").value = listOf(b.copy(deadlineAtMillis = 100L))
-            runCurrent()
-            controller.submitQuestionAction("b", epochB, b.id, answer)
-            assertTrue(repository.actions.isEmpty())
-
-            repository.cards("b").value = listOf(b.copy(canCancel = true))
-            runCurrent()
-            controller.submitQuestionAction("b", epochB, b.id, answer)
-            runCurrent()
-            assertEquals(listOf(Triple("b", b.id, answer)), repository.actions)
-            // 仓储返回认领成功时，卡片仍等待权威帧。
-            assertEquals(AgentQuestionState.PENDING, controller.state.value.agentQuestions.single().state)
-            val queued = b.copy(state = AgentQuestionState.QUEUED, nextTurn = true, canSubmit = false)
-            repository.cards("b").value = listOf(queued)
-            runCurrent()
-            assertEquals(listOf(queued), controller.state.value.agentQuestions)
-            controller.submitQuestionAction("b", epochB, b.id, answer)
-            assertEquals(1, repository.actions.size)
-            repository.cards("b").value = listOf(queued.copy(canSubmit = true))
-            runCurrent()
-            controller.submitQuestionAction("b", epochB, b.id, answer)
-            assertEquals(2, repository.actions.size)
+            verifyCurrentQuestion(controller, repository, b, epochB, answer)
 
             controller.openThread("a")
             repository.cards("a").value = listOf(a)
@@ -97,6 +73,40 @@ class WorkbenchAgentQuestionsTest {
         } finally {
             controller.close()
         }
+    }
+
+    private fun kotlinx.coroutines.test.TestScope.verifyCurrentQuestion(
+        controller: WorkbenchController,
+        repository: QuestionRepository,
+        b: AgentQuestionCard,
+        epochB: Long,
+        answer: AgentQuestionAction,
+    ) {
+        controller.setRemoteConversationOnline(false)
+        controller.submitQuestionAction("b", epochB, b.id, answer)
+        controller.setRemoteConversationOnline(true)
+        repository.cards("b").value = listOf(b.copy(deadlineAtMillis = 100L))
+        runCurrent()
+        controller.submitQuestionAction("b", epochB, b.id, answer)
+        assertTrue(repository.actions.isEmpty())
+
+        repository.cards("b").value = listOf(b.copy(canCancel = true))
+        runCurrent()
+        controller.submitQuestionAction("b", epochB, b.id, answer)
+        runCurrent()
+        assertEquals(listOf(Triple("b", b.id, answer)), repository.actions)
+        // 仓储返回认领成功时，卡片仍等待权威帧。
+        assertEquals(AgentQuestionState.PENDING, controller.state.value.agentQuestions.single().state)
+        val queued = b.copy(state = AgentQuestionState.QUEUED, nextTurn = true, canSubmit = false)
+        repository.cards("b").value = listOf(queued)
+        runCurrent()
+        assertEquals(listOf(queued), controller.state.value.agentQuestions)
+        controller.submitQuestionAction("b", epochB, b.id, answer)
+        assertEquals(1, repository.actions.size)
+        repository.cards("b").value = listOf(queued.copy(canSubmit = true))
+        runCurrent()
+        controller.submitQuestionAction("b", epochB, b.id, answer)
+        assertEquals(2, repository.actions.size)
     }
 
     private class QuestionRepository : ConversationRepository {

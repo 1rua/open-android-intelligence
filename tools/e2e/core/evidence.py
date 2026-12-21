@@ -97,6 +97,68 @@ def _encode_pil_image(img: Any, quality: int) -> tuple[bytes, str]:
     return buf.getvalue(), "image/png"
 
 
+def _highlight_bounds(draw, mode, target_bounds, scale, target_w, target_h):
+    if target_bounds is not None:
+        x1, y1, x2, y2 = target_bounds
+        sx1 = max(0, min(target_w - 1, int(round(x1 * scale))))
+        sy1 = max(0, min(target_h - 1, int(round(y1 * scale))))
+        sx2 = max(sx1 + 1, min(target_w - 1, int(round(x2 * scale))))
+        sy2 = max(sy1 + 1, min(target_h - 1, int(round(y2 * scale))))
+        if mode == "before":
+            draw.rectangle(
+                [sx1, sy1, sx2, sy2],
+                fill=HIGHLIGHT_RGBA_FILL,
+                outline=HIGHLIGHT_RGBA_STROKE,
+                width=3,
+            )
+        else:
+            draw.rectangle(
+                [sx1, sy1, sx2, sy2],
+                outline=HIGHLIGHT_RGBA_STROKE,
+                width=2,
+            )
+
+
+def _highlight_point(draw, mode, tap_point, target_bounds, scale, target_w, target_h):
+    point = tap_point
+    if point is None and target_bounds is not None:
+        point = (
+            (target_bounds[0] + target_bounds[2]) // 2,
+            (target_bounds[1] + target_bounds[3]) // 2,
+        )
+
+    if point is not None:
+        cx = max(0, min(target_w - 1, int(round(point[0] * scale))))
+        cy = max(0, min(target_h - 1, int(round(point[1] * scale))))
+        if mode == "before":
+            # 白色外圈增强深色界面对比度，中心为 #FF1744 实心红点
+            r_outer = 9
+            r_inner = 6
+            draw.ellipse(
+                [cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer],
+                fill=RING_WHITE_RGBA,
+            )
+            draw.ellipse(
+                [cx - r_inner, cy - r_inner, cx + r_inner, cy + r_inner],
+                fill=HIGHLIGHT_RGBA_STROKE,
+            )
+        elif mode == "after":
+            # 对比参考空心圆环 + 十字准星标记原操作落点
+            r_ring = 11
+            draw.ellipse(
+                [cx - r_ring - 1, cy - r_ring - 1, cx + r_ring + 1, cy + r_ring + 1],
+                outline=RING_WHITE_RGBA,
+                width=4,
+            )
+            draw.ellipse(
+                [cx - r_ring, cy - r_ring, cx + r_ring, cy + r_ring],
+                outline=HIGHLIGHT_RGBA_STROKE,
+                width=2,
+            )
+            draw.line([cx - 5, cy, cx + 5, cy], fill=HIGHLIGHT_RGBA_STROKE, width=2)
+            draw.line([cx, cy - 5, cx, cy + 5], fill=HIGHLIGHT_RGBA_STROKE, width=2)
+
+
 def render_annotated_image_b64(
     raw_bytes: bytes,
     *,
@@ -137,63 +199,8 @@ def render_annotated_image_b64(
         overlay = Image.new("RGBA", resized.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay, "RGBA")
 
-        if target_bounds is not None:
-            x1, y1, x2, y2 = target_bounds
-            sx1 = max(0, min(target_w - 1, int(round(x1 * scale))))
-            sy1 = max(0, min(target_h - 1, int(round(y1 * scale))))
-            sx2 = max(sx1 + 1, min(target_w - 1, int(round(x2 * scale))))
-            sy2 = max(sy1 + 1, min(target_h - 1, int(round(y2 * scale))))
-            if mode == "before":
-                draw.rectangle(
-                    [sx1, sy1, sx2, sy2],
-                    fill=HIGHLIGHT_RGBA_FILL,
-                    outline=HIGHLIGHT_RGBA_STROKE,
-                    width=3,
-                )
-            else:
-                draw.rectangle(
-                    [sx1, sy1, sx2, sy2],
-                    outline=HIGHLIGHT_RGBA_STROKE,
-                    width=2,
-                )
-
-        point = tap_point
-        if point is None and target_bounds is not None:
-            point = (
-                (target_bounds[0] + target_bounds[2]) // 2,
-                (target_bounds[1] + target_bounds[3]) // 2,
-            )
-
-        if point is not None:
-            cx = max(0, min(target_w - 1, int(round(point[0] * scale))))
-            cy = max(0, min(target_h - 1, int(round(point[1] * scale))))
-            if mode == "before":
-                # 白色外圈增强深色界面对比度，中心为 #FF1744 实心红点
-                r_outer = 9
-                r_inner = 6
-                draw.ellipse(
-                    [cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer],
-                    fill=RING_WHITE_RGBA,
-                )
-                draw.ellipse(
-                    [cx - r_inner, cy - r_inner, cx + r_inner, cy + r_inner],
-                    fill=HIGHLIGHT_RGBA_STROKE,
-                )
-            elif mode == "after":
-                # 对比参考空心圆环 + 十字准星标记原操作落点
-                r_ring = 11
-                draw.ellipse(
-                    [cx - r_ring - 1, cy - r_ring - 1, cx + r_ring + 1, cy + r_ring + 1],
-                    outline=RING_WHITE_RGBA,
-                    width=4,
-                )
-                draw.ellipse(
-                    [cx - r_ring, cy - r_ring, cx + r_ring, cy + r_ring],
-                    outline=HIGHLIGHT_RGBA_STROKE,
-                    width=2,
-                )
-                draw.line([cx - 5, cy, cx + 5, cy], fill=HIGHLIGHT_RGBA_STROKE, width=2)
-                draw.line([cx, cy - 5, cx, cy + 5], fill=HIGHLIGHT_RGBA_STROKE, width=2)
+        _highlight_bounds(draw, mode, target_bounds, scale, target_w, target_h)
+        _highlight_point(draw, mode, tap_point, target_bounds, scale, target_w, target_h)
 
         composed = Image.alpha_composite(resized, overlay)
         encoded_bytes, mime = _encode_pil_image(composed, quality=quality)
@@ -326,6 +333,14 @@ class EvidenceRecorder:
             _LOGGER.warning("证据图像编码失败：%s", type(error).__name__)
             return None, "image/webp"
 
+    def _safe_input(self, input_value: str | None, secret: bool) -> str | None:
+        if input_value is None:
+            return None
+        if secret:
+            self.add_secret(input_value)
+            return MASKED_SECRET
+        return self.redact_text(input_value)
+
     def record_action(
         self,
         step_name: str,
@@ -349,25 +364,9 @@ class EvidenceRecorder:
                 f"tag={target.tag}" if target.tag else f"text={target.text!r}"
             )
 
-        stored_input = input_value
-        if input_value is not None and secret:
-            self.add_secret(input_value)
-            stored_input = MASKED_SECRET
-        elif stored_input is not None:
-            stored_input = self.redact_text(stored_input)
-
-        before_b64, before_mime = self._encode_safe(
-            before_png,
-            mode="before",
-            target_bounds=bounds,
-            tap_point=effective_tap,
-        )
-        after_b64, after_mime = self._encode_safe(
-            after_png,
-            mode="after",
-            target_bounds=bounds,
-            tap_point=effective_tap,
-        )
+        stored_input = self._safe_input(input_value, secret)
+        before_b64, before_mime = self._encode_safe(before_png, mode="before", target_bounds=bounds, tap_point=effective_tap)
+        after_b64, after_mime = self._encode_safe(after_png, mode="after", target_bounds=bounds, tap_point=effective_tap)
 
         ev = StepEvidence(
             index=len(self.steps) + 1,

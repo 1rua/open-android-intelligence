@@ -41,7 +41,6 @@ import com.openandroidintelligence.mobile.settings.SettingsPageScaffold
 import com.openandroidintelligence.mobile.updates.AppUpdatePreferences
 import com.openandroidintelligence.mobile.updates.defaultAppUpdateChannel
 import com.openandroidintelligence.mobile.updates.installedAppBuild
-import com.openandroidintelligence.notification.control.NotificationControlRegistry
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -251,15 +250,13 @@ private fun backupCoordinator(
             context = context.applicationContext,
             appearance = app.appearancePreferences,
             profiles = LocalProfileStore(context.applicationContext),
-            grants = app.pairingGrants,
-            pluginHost = app.pluginHost,
+            grants = app.phoneSettings,
             // 有运行时就用它的实例（导入后能立即刷新界面）；没有运行时则直接读同一份
             // 偏好文件——此时不存在「另一个实例的缓存值过期」的问题。
             replyNotifications = remoteRuntime?.replyNotifications ?: ReplyNotificationSettings(context.applicationContext),
             runtime = remoteRuntime?.localSettings,
-            devicePush = app.devicePush?.runtime,
             appUpdates = AppUpdatePreferences(context.applicationContext, defaultAppUpdateChannel(installed)),
-            notificationPolicy = NotificationControlRegistry.policyPort(),
+            notificationPolicy = app.phoneSettings.notificationScope,
             remoteRuntime = remoteRuntime,
             runtimeRefresh = remoteRuntime?.let { remote -> object : SettingsRuntimeRefresh {
                 override fun reloadDebounceSettings() = remote.reloadDebounceSettings()

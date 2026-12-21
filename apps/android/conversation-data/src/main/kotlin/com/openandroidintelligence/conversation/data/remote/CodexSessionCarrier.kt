@@ -108,17 +108,12 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
         beforeDispatch: suspend () -> Unit,
     ): JsonValue = sendPrompt(sessionId, content, model, beforeDispatch)
 
-    internal suspend fun sendPrompt(
+    private suspend fun sendPrompt(
         sessionId: String, content: List<JsonValue>, model: RemoteModelSelection?,
         beforeDispatch: (suspend () -> Unit)? = null,
-        verifyResumedThread: Boolean = false,
     ): JsonValue {
         val readOrder = permissionPresets.beginRead()
         val resumed = call("thread/resume", obj("threadId" to sessionId))
-        // 主动推送只允许投到用户已选的同一线程，恢复回执不一致时还没有提交正文。
-        if (verifyResumedThread && resumed.at("thread")?.text("id") != sessionId) {
-            throw RemoteSessionException("PUSH_SESSION_MISMATCH")
-        }
         permissionPresets.recordRead(sessionId, codexPermissionPreset(resumed), readOrder)
         val params = listOf("threadId" to sessionId, "input" to content) + listOfNotNull(
             model?.key?.modelId?.let { "model" to it }, model?.effortId?.let { "effort" to it })

@@ -243,20 +243,22 @@ class RemoteAuthenticatedMediaSourceTest {
                 val value = if (request.text("endpoint") == "workspaceFiles/stat") {
                     stats++
                     obj("absolutePath" to "/work/report.bin", "version" to if (failure == "after" && stats == 3) "changed" else "one", "bytes" to 2)
-                } else when (failure) {
-                    "version" -> response(bytes, version = "changed")
-                    "offset" -> response(bytes, offset = 1)
-                    "bytes" -> response(byteArrayOf(1))
-                    "eof" -> response(byteArrayOf(1), eof = true)
-                    "base64" -> obj("absolutePath" to "/work/report.bin", "version" to "one", "bytes" to 2, "offset" to 0, "data" to "AQI", "eof" to true)
-                    else -> response(bytes)
-                }
+                } else failedChunk(failure, bytes)
                 obj("ok" to true, "value" to value)
             }
             val id = file(source)
             assertNotNull(failure, runCatching { source.consumeOriginal(source.metadata(conversation, id)) { it.readBytes() } }.exceptionOrNull())
         }
     }
+
+    private fun failedChunk(failure: String, bytes: ByteArray) = when (failure) {
+            "version" -> response(bytes, version = "changed")
+            "offset" -> response(bytes, offset = 1)
+            "bytes" -> response(byteArrayOf(1))
+            "eof" -> response(byteArrayOf(1), eof = true)
+            "base64" -> obj("absolutePath" to "/work/report.bin", "version" to "one", "bytes" to 2, "offset" to 0, "data" to "AQI", "eof" to true)
+            else -> response(bytes)
+        }
     @Test fun `连接或账号切换使迟到内容失效`() = runBlocking {
         val channel = Channel(); var current = true; val source = source(channel, current = { current }); val bytes = byteArrayOf(1)
         harness(channel, bytes)

@@ -33,27 +33,31 @@ class CursorQuestionAdapter(private val sessionId: String, private val channel: 
             form = form,
             canSubmit = true,
             canCancel = true,
-            respond = respond@{ action ->
-                val args = when (action) {
-                    is AgentQuestionAction.Answer -> {
-                        val result = if (textOnly) {
-                            if (!form.accepts(action.answers)) return@respond RemoteQuestionResult.UNSUPPORTED_ANSWER
-                            obj("response" to action.answers.single().customText)
-                        } else {
-                            form.encodeAnswers(action.answers) ?: return@respond RemoteQuestionResult.UNSUPPORTED_ANSWER
-                        }
-                        obj("requestHandle" to handle, "decision" to "allow-once", "result" to result)
-                    }
-                    AgentQuestionAction.Cancel -> obj("requestHandle" to handle, "decision" to "cancel")
-                }
-                questionWrite {
-                    val result = channel.invoke("agent.acp.respond", args)
-                    if (result.flag("resolved") != true) RemoteQuestionResult.UNKNOWN
-                    else if (action is AgentQuestionAction.Answer) RemoteQuestionResult.ANSWERED
-                    else RemoteQuestionResult.CANCELLED
-                }
-            },
+            respond = { action -> respond(handle, form, textOnly, action) },
         )
+    }
+
+    private suspend fun respond(
+        handle: String, form: AgentQuestionForm, textOnly: Boolean, action: AgentQuestionAction,
+    ): RemoteQuestionResult {
+        val args = when (action) {
+            is AgentQuestionAction.Answer -> {
+                val result = if (textOnly) {
+                    if (!form.accepts(action.answers)) return RemoteQuestionResult.UNSUPPORTED_ANSWER
+                    obj("response" to action.answers.single().customText)
+                } else {
+                    form.encodeAnswers(action.answers) ?: return RemoteQuestionResult.UNSUPPORTED_ANSWER
+                }
+                obj("requestHandle" to handle, "decision" to "allow-once", "result" to result)
+            }
+            AgentQuestionAction.Cancel -> obj("requestHandle" to handle, "decision" to "cancel")
+        }
+        return questionWrite {
+            val result = channel.invoke("agent.acp.respond", args)
+            if (result.flag("resolved") != true) RemoteQuestionResult.UNKNOWN
+            else if (action is AgentQuestionAction.Answer) RemoteQuestionResult.ANSWERED
+            else RemoteQuestionResult.CANCELLED
+        }
     }
 }
 

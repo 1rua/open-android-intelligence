@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_background_title">Allow background activity</string>
+    <string name="phone_background_purpose">With “Allow background tasks” on in “Connection and account”, this helps your phone stay connected when locked. It may use more battery.</string>
+    <string name="phone_background_unavailable">Could not open battery settings. Allow OAI to run in the background in system settings.</string>
+    <string name="phone_control_channel">Live phone control</string>
+    <string name="phone_control_active_title">Your computer is controlling your phone</string>
+    <string name="phone_control_paused_title">Phone control paused</string>
+    <string name="phone_control_active_chip">Active</string>
+    <string name="phone_control_paused_chip">Paused</string>
+    <string name="phone_control_pause_action">Pause</string>
+    <string name="phone_control_resume_action">Resume</string>
+</resources>

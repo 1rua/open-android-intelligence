@@ -27,7 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import com.openandroidintelligence.conversation.theme.Dimensions
-import com.openandroidintelligence.kernel.AuditSummarySnapshot
+import com.openandroidintelligence.mobile.diagnostics.AuditSummarySnapshot
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.settings.SettingsPageScaffold
 import com.openandroidintelligence.ui.resources.R as UiR

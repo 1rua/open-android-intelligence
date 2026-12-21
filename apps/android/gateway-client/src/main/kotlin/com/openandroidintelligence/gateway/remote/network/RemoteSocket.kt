@@ -54,7 +54,9 @@ internal class RemoteSocket(
     @Volatile private var latestArrivalMs = 0L
     val lastArrivalMs: Long get() = latestArrivalMs
     @Volatile var limits = RemoteFrameLimits()
-    private val socket = http.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+    private val route = RemoteSocketRoute(http.socketFactory)
+    internal fun localAddress() = route.localAddress()
+    private val socket = http.newBuilder().socketFactory(route).build().newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) { if (terminal.get() != null) webSocket.cancel() else opened.complete(Unit) }
         override fun onMessage(webSocket: WebSocket, text: String) {
             receiveText(webSocket, text)
@@ -238,10 +240,13 @@ internal fun remoteSocketCloseCode(code: Int, reason: String): String = when {
     code == 4004 -> "DEVICE_REVOKED"
     code == 4002 -> "AUTH_INVALID"
     code in setOf(4009, 4001, 1013) && reason.trim() == "server shutdown" -> "SERVER_SHUTDOWN"
-    code == 4009 && reason.trim() == "heartbeat timeout" || code == 4001 && reason.trim() == "CONNECTION_FAILED" -> "HEARTBEAT_TIMEOUT"
+    isHeartbeatTimeout(code, reason.trim()) -> "HEARTBEAT_TIMEOUT"
     code == 4001 -> com.openandroidintelligence.gateway.remote.auth.safeRoleErrorCode(reason.trim(), "TRANSPORT_CLOSED")
     else -> "TRANSPORT_CLOSED"
 }
+
+private fun isHeartbeatTimeout(code: Int, reason: String) =
+    code == 4009 && reason == "heartbeat timeout" || code == 4001 && reason == "CONNECTION_FAILED"
 
 /** 限于固定上游明确允许恢复的关闭原因，网关重定向不继承凭据。 */
 internal fun retryableControlClose(code: Int, reason: String): Boolean {

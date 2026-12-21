@@ -78,72 +78,38 @@ class WorkbenchImeAnimationPerfTest {
     @Test
     fun `多工作区场景下IME逐帧上推保持贴底可见且无性能退化`() {
         val controller = buildControllerWithHistory()
-        val workspaceMenu = buildMultiWorkspaceMenu(workspaceCount = 5, threadsPerWorkspace = 40)
-        var hostView: View? = null
-        val counts = mutableMapOf<String, Int>()
-        fun count(tag: String): Int = counts[tag] ?: 0
-        fun resetCounts() = counts.clear()
-
-        compose.setContent {
-            hostView = LocalView.current
-            CompositionLocalProvider(
-                LocalWorkbenchCompositionObserver provides { tag -> counts[tag] = (counts[tag] ?: 0) + 1 },
-            ) {
-                MaterialTheme {
-                    Box(Modifier.size(411.dp, 891.dp)) {
-                        WorkbenchScreen(
-                            controller = controller,
-                            gatewayLabel = "https://remote.example",
-                            onOpenSettings = {},
-                            onPickCamera = {},
-                            onPickGallery = {},
-                            onPickDocument = {},
-                            onVoiceInput = {},
-                            onLogout = {},
-                            workspaceMenu = workspaceMenu,
-                        )
-                    }
-                }
-            }
-        }
-
-        compose.runOnIdle { controller.openThread("thread-active") }
-        compose.waitForIdle()
-        compose.onNodeWithText("最新消息结尾标记", substring = true).assertIsDisplayed()
-        assertTrue("首次挂载应记录 workbench 组合", count("workbench") >= 1)
-        assertTrue("首次挂载应记录 workspace_browser 组合", count("workspace_browser") >= 1)
-
-        val view = requireNotNull(hostView)
+        val monitor = CompositionMonitor()
+        val view = monitor.mount(controller)
         val inputNode = compose.onNodeWithText("输入消息或 / 命令...")
         val initialTop = inputNode.fetchSemanticsNode().boundsInRoot.top
 
         // 1) 点击输入框获焦：描边动画在绘制层执行，最多因 isFocused 翻转组合 1 次 composer_input
-        resetCounts()
+        monitor.resetCounts()
         inputNode.performClick()
         compose.waitForIdle()
-        val focusWorkbench = count("workbench")
-        val focusWsBrowser = count("workspace_browser")
-        val focusComposerInput = count("composer_input")
+        val focusWorkbench = monitor.count("workbench")
+        val focusWsBrowser = monitor.count("workspace_browser")
+        val focusComposerInput = monitor.count("composer_input")
 
         // 2) IME 20 帧上推：WorkbenchScreen、关闭态 WorkspaceConversationBrowser 与 ComposerInputField 均为 0 次重组
-        resetCounts()
+        monitor.resetCounts()
         val steps = 20
         val startNs = System.nanoTime()
         for (frame in 1..steps) {
             dispatchImeBottomInset(view, frame * 40)
         }
         val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
-        val imeWorkbench = count("workbench")
-        val imeWsBrowser = count("workspace_browser")
-        val imeComposerInput = count("composer_input")
+        val imeWorkbench = monitor.count("workbench")
+        val imeWsBrowser = monitor.count("workspace_browser")
+        val imeComposerInput = monitor.count("composer_input")
         val liftedTop = inputNode.fetchSemanticsNode().boundsInRoot.top
 
         // 3) 阳性对照 + 打字隔离：修改草稿会触发 workbench 重组，但关闭态 workspace_browser 仍应跳过（0 次）
-        resetCounts()
+        monitor.resetCounts()
         compose.runOnIdle { controller.editDraft("验证探针阳性对照") }
         compose.waitForIdle()
-        val draftWorkbench = count("workbench")
-        val draftWsBrowser = count("workspace_browser")
+        val draftWorkbench = monitor.count("workbench")
+        val draftWsBrowser = monitor.count("workspace_browser")
 
         println(
             "[BENCH-IME-FIXED] initialTop=$initialTop liftedTop=$liftedTop " +
@@ -152,7 +118,18 @@ class WorkbenchImeAnimationPerfTest {
                 "draftControl(wb=$draftWorkbench,ws=$draftWsBrowser) " +
                 "totalMs=${"%.2f".format(elapsedMs)} perFrameMs=${"%.2f".format(elapsedMs / steps)}"
         )
+        assertKeyboardMovement(initialTop, liftedTop, focusWorkbench, focusWsBrowser, focusComposerInput)
 
+        assertEquals("IME 20 帧上推期间 WorkbenchScreen 不应重组", 0, imeWorkbench)
+        assertEquals("IME 20 帧上推期间关闭态工作区浏览器不应重组", 0, imeWsBrowser)
+        assertEquals("IME 20 帧上推期间输入框内容不应重组", 0, imeComposerInput)
+        assertTrue("阳性对照应观测到草稿变更触发 WorkbenchScreen 重组", draftWorkbench >= 1)
+        assertEquals("打字触发草稿变更时关闭态工作区浏览器仍应跳过重组", 0, draftWsBrowser)
+    }
+
+    private fun assertKeyboardMovement(
+        initialTop: Float, liftedTop: Float, focusWorkbench: Int, focusWsBrowser: Int, focusComposerInput: Int,
+    ) {
         assertTrue("输入框应随 IME 上推：initialTop=$initialTop liftedTop=$liftedTop", liftedTop < initialTop - 500f)
         // 停留在底部时，键盘推起后最新消息尾部仍应保持可见
         compose.onNodeWithText("最新消息结尾标记", substring = true).assertIsDisplayed()
@@ -162,11 +139,46 @@ class WorkbenchImeAnimationPerfTest {
             "聚焦描边动画下沉绘制层后 composer_input 最多因聚焦态翻转重组 1 次（当前 $focusComposerInput）",
             focusComposerInput <= 1,
         )
-        assertEquals("IME 20 帧上推期间 WorkbenchScreen 不应重组", 0, imeWorkbench)
-        assertEquals("IME 20 帧上推期间关闭态工作区浏览器不应重组", 0, imeWsBrowser)
-        assertEquals("IME 20 帧上推期间输入框内容不应重组", 0, imeComposerInput)
-        assertTrue("阳性对照应观测到草稿变更触发 WorkbenchScreen 重组", draftWorkbench >= 1)
-        assertEquals("打字触发草稿变更时关闭态工作区浏览器仍应跳过重组", 0, draftWsBrowser)
+    }
+
+    private inner class CompositionMonitor {
+        val counts = mutableMapOf<String, Int>()
+        fun count(tag: String): Int = counts[tag] ?: 0
+        fun resetCounts() = counts.clear()
+
+        fun mount(controller: WorkbenchController): View {
+            val workspaceMenu = buildMultiWorkspaceMenu(workspaceCount = 5, threadsPerWorkspace = 40)
+            var hostView: View? = null
+            compose.setContent {
+                hostView = LocalView.current
+                CompositionLocalProvider(
+                    LocalWorkbenchCompositionObserver provides { tag -> counts[tag] = (counts[tag] ?: 0) + 1 },
+                ) {
+                    MaterialTheme {
+                        Box(Modifier.size(411.dp, 891.dp)) {
+                            WorkbenchScreen(
+                                controller = controller,
+                                gatewayLabel = "https://remote.example",
+                                onOpenSettings = {},
+                                onPickCamera = {},
+                                onPickGallery = {},
+                                onPickDocument = {},
+                                onVoiceInput = {},
+                                onLogout = {},
+                                workspaceMenu = workspaceMenu,
+                            )
+                        }
+                    }
+                }
+            }
+
+            compose.runOnIdle { controller.openThread("thread-active") }
+            compose.waitForIdle()
+            compose.onNodeWithText("最新消息结尾标记", substring = true).assertIsDisplayed()
+            assertTrue("首次挂载应记录 workbench 组合", count("workbench") >= 1)
+            assertTrue("首次挂载应记录 workspace_browser 组合", count("workspace_browser") >= 1)
+            return requireNotNull(hostView)
+        }
     }
 
     @Test
@@ -257,36 +269,7 @@ class WorkbenchImeAnimationPerfTest {
     @Test
     fun `多工作区抽屉缓存过滤后搜索仍能按净化后的标题匹配`() {
         val controller = buildControllerWithHistory()
-        val menu = WorkspaceMenuState(
-            agentTitle = "主力电脑 · DSH",
-            groups = listOf(
-                WorkspaceConversationGroup(
-                    workspaceKey = "ws-1",
-                    title = "活跃工作区",
-                    isActive = true,
-                    threads = Loadable.Ready(
-                        listOf(
-                            ConversationSummary(ConversationId("a1"), "普通任务甲", 2000L),
-                        ),
-                    ),
-                ),
-                WorkspaceConversationGroup(
-                    workspaceKey = "ws-2",
-                    title = "次工作区",
-                    isActive = false,
-                    threads = Loadable.Ready(
-                        listOf(
-                            ConversationSummary(
-                                ConversationId("b1"),
-                                "<environment_context><cwd>/repo</cwd></environment_context>\n排查数据库锁超时",
-                                3000L,
-                            ),
-                            ConversationSummary(ConversationId("b2"), "界面样式调整", 1000L),
-                        ),
-                    ),
-                ),
-            ),
-        )
+        val menu = searchableWorkspaceMenu()
 
         compose.setContent {
             MaterialTheme {
@@ -318,6 +301,39 @@ class WorkbenchImeAnimationPerfTest {
         compose.waitForIdle()
         compose.onNodeWithText("排查数据库锁超时").assertIsDisplayed()
         compose.onNodeWithText("界面样式调整").assertDoesNotExist()
+    }
+
+    private fun searchableWorkspaceMenu(): WorkspaceMenuState {
+        return WorkspaceMenuState(
+            agentTitle = "主力电脑 · DSH",
+            groups = listOf(
+                WorkspaceConversationGroup(
+                    workspaceKey = "ws-1",
+                    title = "活跃工作区",
+                    isActive = true,
+                    threads = Loadable.Ready(
+                        listOf(
+                            ConversationSummary(ConversationId("a1"), "普通任务甲", 2000L),
+                        ),
+                    ),
+                ),
+                WorkspaceConversationGroup(
+                    workspaceKey = "ws-2",
+                    title = "次工作区",
+                    isActive = false,
+                    threads = Loadable.Ready(
+                        listOf(
+                            ConversationSummary(
+                                ConversationId("b1"),
+                                "<environment_context><cwd>/repo</cwd></environment_context>\n排查数据库锁超时",
+                                3000L,
+                            ),
+                            ConversationSummary(ConversationId("b2"), "界面样式调整", 1000L),
+                        ),
+                    ),
+                ),
+            ),
+        )
     }
 
     @Test
@@ -358,21 +374,7 @@ class WorkbenchImeAnimationPerfTest {
     }
 
     private fun buildControllerWithHistory(): WorkbenchController {
-        val history = (1..15).map { i ->
-            TimelineMessage(
-                id = "msg-$i",
-                sender = if (i % 2 == 1) "user" else "assistant",
-                parts = listOf(MessagePart.Text("第 $i 条对话内容：" + "这是一段正常的历史消息正文。".repeat(12))),
-                timestamp = 10_000L + i,
-                conversationId = ConversationId("thread-active"),
-            )
-        } + TimelineMessage(
-            id = "msg-latest",
-            sender = "assistant",
-            parts = listOf(MessagePart.Text("这是最新一条助手回复，用于确认键盘弹起后依然保持在可视区域底部：最新消息结尾标记")),
-            timestamp = 10_100L,
-            conversationId = ConversationId("thread-active"),
-        )
+        val history = messagesForScrolling()
         val repo = object : ConversationRepository {
             override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
                 ConversationPage(
@@ -407,6 +409,24 @@ class WorkbenchImeAnimationPerfTest {
                     )
             },
             scopeFactory = { ConversationScope("p", "g", "a", "i") },
+        )
+    }
+
+    private fun messagesForScrolling(): List<TimelineMessage> {
+        return (1..15).map { i ->
+            TimelineMessage(
+                id = "msg-$i",
+                sender = if (i % 2 == 1) "user" else "assistant",
+                parts = listOf(MessagePart.Text("第 $i 条对话内容：" + "这是一段正常的历史消息正文。".repeat(12))),
+                timestamp = 10_000L + i,
+                conversationId = ConversationId("thread-active"),
+            )
+        } + TimelineMessage(
+            id = "msg-latest",
+            sender = "assistant",
+            parts = listOf(MessagePart.Text("这是最新一条助手回复，用于确认键盘弹起后依然保持在可视区域底部：最新消息结尾标记")),
+            timestamp = 10_100L,
+            conversationId = ConversationId("thread-active"),
         )
     }
 

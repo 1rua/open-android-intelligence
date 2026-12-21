@@ -25,7 +25,6 @@ class RemoteHostStandbySettingTest : RemoteRuntimeRedesignTestSupport() {
     private val writes = mutableListOf<Pair<RemoteActiveAccount, Boolean>>()
     private var writable = true
     override fun accountBoundary(): RemoteAccountConnection = object : RemoteAccountConnection by connection {
-        override val hostStandby = MutableStateFlow(true)
         override val hostStandbyEnabled = MutableStateFlow(false)
         override suspend fun setHostStandbyEnabled(account: RemoteActiveAccount, enabled: Boolean): Boolean {
             writes += account to enabled
@@ -38,8 +37,13 @@ class RemoteHostStandbySettingTest : RemoteRuntimeRedesignTestSupport() {
     @Test fun 保存失败显示原开关状态并允许手动重试() {
         val selected = connection.restorableAccount
         connection.account.value = selected
-        compose.setContent { MaterialTheme { RemoteHostStandbySetting(runtime.accountRuntime, selected) } }
+        compose.setContent { MaterialTheme { RemoteHostStandbySetting(runtime, selected) } }
         val row = compose.onNodeWithText("允许后台任务")
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) {
+            row.assertDoesNotExist()
+            assertEquals(0, writes.size)
+            return
+        }
         row.assertIsOff().performClick()
         row.assertIsOn()
         compose.onNodeWithText("手机控制 已开启").assertIsDisplayed()

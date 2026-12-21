@@ -153,6 +153,10 @@ class AssistantStateJsonTest {
         assertEquals("操作未完成，请检查当前连接或对话", state.notice)
         assertTrue(state.isGenerating)
         assertFalse(state.isStopping)
+        assertPublishedTimeline(state)
+    }
+
+    private fun assertPublishedTimeline(state: AssistantState) {
         assertTrue(state.timelineTruncated)
         assertEquals(2, state.timeline.size)
         assertTrue(state.timeline[0].isUser)

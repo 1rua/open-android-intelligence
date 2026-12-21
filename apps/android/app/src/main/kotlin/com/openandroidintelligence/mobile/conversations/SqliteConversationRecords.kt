@@ -8,7 +8,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import android.util.LruCache
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.gateway.schema.*
-import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
+import com.openandroidintelligence.mobile.storage.EncryptedDocuments
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream

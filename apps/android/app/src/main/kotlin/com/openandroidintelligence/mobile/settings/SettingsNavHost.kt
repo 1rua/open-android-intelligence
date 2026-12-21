@@ -6,6 +6,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.res.stringResource
+import com.openandroidintelligence.ui.resources.R as UiR
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -35,12 +37,10 @@ import androidx.navigation.NamedNavArgument
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavHostController
-import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import androidx.navigation.navArgument
 import com.openandroidintelligence.conversation.motion.AppTransitions
 import com.openandroidintelligence.conversation.motion.LocalPredictiveOverlayBackController
 import com.openandroidintelligence.conversation.motion.NavPageTransitionRole
@@ -49,16 +49,15 @@ import com.openandroidintelligence.conversation.motion.ProvideSharedVisibilitySc
 import com.openandroidintelligence.conversation.motion.navPageTransitionDecoration
 import com.openandroidintelligence.conversation.motion.predictiveBackSlideTransform
 import com.openandroidintelligence.conversation.motion.rememberPredictiveBackState
-import com.openandroidintelligence.kernel.AuditSummarySnapshot
-import com.openandroidintelligence.kernel.DeveloperTrustMode
+import com.openandroidintelligence.mobile.diagnostics.AuditSummarySnapshot
+import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.PlatformSettingsEnvironment
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.SettingsRoutes
 import com.openandroidintelligence.mobile.SettingsViewModel
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogStore
-import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
-import com.openandroidintelligence.mobile.plugins.PluginManagementScreen
+import com.openandroidintelligence.mobile.phone.BuiltInDeviceCapability
 import com.openandroidintelligence.mobile.settings.appearance.AppearanceSettingsScreen
 import com.openandroidintelligence.mobile.settings.advanced.AdvancedSettingsScreen
 import com.openandroidintelligence.mobile.settings.advanced.BuildDetailsScreen
@@ -66,7 +65,6 @@ import com.openandroidintelligence.mobile.settings.advanced.OpenSourceNoticesScr
 import com.openandroidintelligence.mobile.settings.backup.SettingsBackupRoute
 import com.openandroidintelligence.mobile.settings.capabilities.BuiltInCapabilitySettingsScreen
 import com.openandroidintelligence.mobile.settings.capabilities.DeviceCapabilitiesScreen
-import com.openandroidintelligence.mobile.settings.capabilities.CapabilitySettingsScreen
 import com.openandroidintelligence.mobile.settings.logs.SettingsLogRoute
 import com.openandroidintelligence.mobile.settings.notifications.NotificationSettingsScreen
 import com.openandroidintelligence.mobile.settings.security.SecuritySettingsScreen
@@ -83,7 +81,6 @@ internal fun SettingsNavHost(
     onBack: () -> Unit,
     modifier: Modifier,
     presentation: SettingsPresentation,
-    onRequestScreenCaptureAuthorization: () -> Unit,
     remoteRuntime: com.openandroidintelligence.mobile.RemoteRuntime? = null,
     hostOpen: Boolean = true,
 ) {
@@ -100,7 +97,7 @@ internal fun SettingsNavHost(
     val color = MaterialTheme.colorScheme.surfaceContainerLow
     val app = LocalContext.current.applicationContext as? OpenAndroidIntelligenceApplication
     val screens = SettingsPages(
-        router, viewModel, environment, presentation, onRequestScreenCaptureAuthorization, remoteRuntime,
+        router, viewModel, environment, presentation, remoteRuntime,
         notificationChange, dialogs, app, color, reduce,
     )
     Box(host.background(color).clipToBounds()) {
@@ -114,7 +111,7 @@ internal fun SettingsNavHost(
     }
     // 同级跳转优先恢复来源，其他情况仍由 NavHost 处理预测性返回。
     BackHandler(enabled = hostOpen && history.value.sources.isNotEmpty(), onBack = router::back)
-    SettingsSafetyDialogs(viewModel, dialogs)
+    if (BuildConfig.ALLOW_PHONE_CONTROL) SettingsSafetyDialogs(viewModel, dialogs)
 }
 
 @Composable
@@ -222,7 +219,7 @@ private fun SettingsPageStack(
         val roleProvider: (String) -> NavPageTransitionRole? = { transitionRoles[it] }
         with(screens) {
             generalPages(roleProvider)
-            capabilityPages(roleProvider)
+            if (BuildConfig.ALLOW_PHONE_CONTROL) capabilityPages(roleProvider)
             administrationPages(roleProvider)
         }
     }
@@ -233,7 +230,6 @@ private class SettingsPages(
     val viewModel: SettingsViewModel,
     val environment: PlatformSettingsEnvironment,
     val presentation: SettingsPresentation,
-    val onRequestScreenCaptureAuthorization: () -> Unit,
     val remoteRuntime: com.openandroidintelligence.mobile.RemoteRuntime?,
     val setNotifications: (Boolean) -> Unit,
     val dialogs: SettingsDialogs,
@@ -272,35 +268,15 @@ private class SettingsPages(
     fun NavGraphBuilder.capabilityPages(roleProvider: (String) -> NavPageTransitionRole?) {
         settingsComposable(SettingsRoutes.PAIRING, containerColor, roleProvider, reduce) {
             DeviceCapabilitiesScreen(environment, presentation, router::back,
-                onOpenCapability = { router.open(builtInCapabilityRoute(it.routeKey)) },
-                onOpenPlugins = { router.open(SettingsRoutes.PLUGINS) })
+                onOpenCapability = { router.open(builtInCapabilityRoute(it.routeKey)) })
         }
-        addBuiltInDeviceCapabilityPages(containerColor, roleProvider, reduce, environment, localRuntime, presentation, router::back)
-        settingsComposable(
-            route = SettingsRoutes.CAPABILITY,
-            containerColor = containerColor,
-            roleProvider = roleProvider,
-            reduced = reduce,
-            arguments = listOf(navArgument("pluginId") { type = NavType.StringType }, navArgument("capability") { type = NavType.StringType }),
-        ) { destination ->
-            CapabilitySettingsScreen(destination.arguments?.getString("pluginId").orEmpty(), destination.arguments?.getString("capability").orEmpty(),
-                environment, localRuntime, presentation, router::back, onRequestScreenCaptureAuthorization,
-                onOpenPlugins = { router.open(SettingsRoutes.PLUGINS) })
-        }
-        settingsComposable(SettingsRoutes.PLUGINS, containerColor, roleProvider, reduce) {
-            val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-            PluginManagementScreen(uiState.allowRuntimePlugins, uiState.pluginRuntimesWired, router::back,
-                onOpenNotificationSettings = { router.open(SettingsRoutes.NOTIFICATIONS) }, presentation = presentation,
-                onOpenCapability = { plugin, capability -> router.open(capabilitySettingsRoute(plugin, capability)) },
-                onOpenScreen = { router.open(SettingsRoutes.SCREEN_CAPABILITY) }, onOpenAuthorizations = { router.open(SettingsRoutes.PAIRING) })
-        }
+        addBuiltInDeviceCapabilityPages(containerColor, roleProvider, reduce, environment, presentation, router::back)
     }
 
     fun NavGraphBuilder.administrationPages(roleProvider: (String) -> NavPageTransitionRole?) {
         settingsComposable(SettingsRoutes.SECURITY, containerColor, roleProvider, reduce) {
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
             SecuritySettingsScreen(uiState, presentation, router::back,
-                onToggleTrustMode = { if (it) dialogs.trust = true else viewModel.disableTrustMode() },
                 onOpenAudit = { router.open(SettingsRoutes.AUDIT_LOG) }, onRequestEmergencyStop = { dialogs.emergency = true })
         }
         settingsLogDestinations(containerColor, roleProvider, reduce, presentation, router::back, app?.runtimeLogStore, viewModel.auditSummary)
@@ -327,32 +303,33 @@ private class SettingsPages(
 }
 
 private class SettingsDialogs(
-    trustState: androidx.compose.runtime.MutableState<Boolean>,
     emergencyState: androidx.compose.runtime.MutableState<Boolean>,
 ) {
-    var trust by trustState
     var emergency by emergencyState
 }
 
 @Composable
 private fun rememberSettingsDialogs() = SettingsDialogs(
-    rememberSaveable { mutableStateOf(false) }, rememberSaveable { mutableStateOf(false) },
+    rememberSaveable { mutableStateOf(false) },
 )
 
 @Composable
 private fun SettingsSafetyDialogs(viewModel: SettingsViewModel, state: SettingsDialogs) {
-    if (state.trust) AlertDialog(
-        properties = DialogProperties(dismissOnClickOutside = false),
-        onDismissRequest = { state.trust = false }, title = { Text("开启开发者信任模式？") },
-        text = { Text("原生插件将使用本应用的权限并访问全部数据。请仅在信任插件来源时开启。\n\n${DeveloperTrustMode.Acknowledgement.REQUIRED_TEXT}") },
-        confirmButton = { TextButton(shapes = ButtonDefaults.shapes(), onClick = { viewModel.enableTrustMode(); state.trust = false }) { Text("我已知晓并开启") } },
-        dismissButton = { TextButton(shapes = ButtonDefaults.shapes(), onClick = { state.trust = false }) { Text("取消") } })
     if (state.emergency) AlertDialog(
         properties = DialogProperties(dismissOnClickOutside = false),
-        onDismissRequest = { state.emergency = false }, title = { Text("紧急停止所有插件？") },
-        text = { Text("将立即停止所有插件并撤销临时授权，需重启应用恢复。保存的设置与系统权限不变。") },
-        confirmButton = { TextButton(shapes = ButtonDefaults.shapes(), onClick = { viewModel.emergencyStop(); state.emergency = false }) { Text("确认停止", color = MaterialTheme.colorScheme.error) } },
-        dismissButton = { TextButton(shapes = ButtonDefaults.shapes(), onClick = { state.emergency = false }) { Text("取消") } })
+        onDismissRequest = { state.emergency = false }, title = { Text(stringResource(UiR.string.phone_stop_confirm)) },
+        text = { Text(stringResource(UiR.string.phone_stop_detail)) },
+        confirmButton = {
+            TextButton(shapes = ButtonDefaults.shapes(), onClick = { viewModel.emergencyStop(); state.emergency = false }) {
+                Text(stringResource(UiR.string.phone_stop_action), color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = {
+            TextButton(shapes = ButtonDefaults.shapes(), onClick = { state.emergency = false }) {
+                Text(stringResource(UiR.string.common_action_cancel))
+            }
+        },
+    )
 }
 
 private fun NavGraphBuilder.settingsLogDestinations(
@@ -379,13 +356,12 @@ private fun NavGraphBuilder.addBuiltInDeviceCapabilityPages(
     roleProvider: (String) -> NavPageTransitionRole?,
     reduced: Boolean,
     environment: PlatformSettingsEnvironment,
-    runtime: com.openandroidintelligence.mobile.LocalSettingsRuntime?,
     presentation: SettingsPresentation,
     onBack: () -> Unit,
 ) {
     for (group in BuiltInDeviceCapability.entries) {
         settingsComposable(builtInCapabilityRoute(group.routeKey), containerColor, roleProvider, reduced) {
-            BuiltInCapabilitySettingsScreen(group, environment, runtime, presentation, onBack)
+            BuiltInCapabilitySettingsScreen(group, environment, presentation, onBack)
         }
     }
 }

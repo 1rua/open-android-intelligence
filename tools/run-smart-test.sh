@@ -1,10 +1,96 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-python=.toolchains/code-quality/venv/bin/python
+toolchains=${OAI_TOOLCHAINS_ROOT:-"$PWD/.toolchains"}
+[[ "$toolchains" = /* ]] || toolchains="$PWD/$toolchains"
+
+# 显式配置的相对路径以仓库根目录为基准，进入 Android 子目录后仍然有效。
+for toolchain_var in JAVA_HOME ANDROID_HOME ANDROID_SDK_ROOT; do
+  toolchain_value=${!toolchain_var:-}
+  if [[ -n "$toolchain_value" && "$toolchain_value" != /* ]]; then
+    export "$toolchain_var=$PWD/$toolchain_value"
+  fi
+done
+
+# 仅复用已安装的环境，开发者显式选择的 JDK、SDK 和 Gradle 缓存优先。
+if [[ -z ${JAVA_HOME:-} ]]; then
+  for jdk in "$toolchains"/jdk-21-extract/*; do
+    if [[ -x "$jdk/bin/javac" ]]; then
+      export JAVA_HOME="$jdk"
+      break
+    fi
+  done
+fi
+if [[ -z ${ANDROID_HOME:-} && -z ${ANDROID_SDK_ROOT:-} && -d "$toolchains/android-sdk" ]]; then
+  export ANDROID_HOME="$toolchains/android-sdk"
+fi
+if [[ -f .nvmrc ]]; then
+  node_bin="$toolchains/node-v$(<.nvmrc)-linux-x64/bin"
+  if [[ -x "$node_bin/node" && "$(uname -sm)" = "Linux x86_64" ]]; then
+    export PATH="$node_bin:$PATH"
+  fi
+fi
+
+show_development_status() {
+  local hook branch commit changes java sdk
+  branch=$(git branch --show-current)
+  commit=$(git rev-parse --short HEAD)
+  changes=$(git --no-optional-locks status --porcelain --no-renames --untracked-files=all -z | tr -cd '\000' | wc -c)
+  hook=$(git rev-parse --git-path hooks/pre-commit)
+  if [[ "$hook" -ef .githooks/pre-commit && -x "$hook" ]]; then
+    hook=已启用
+  elif [[ -f "$hook" && -x "$hook" ]]; then
+    hook='自定义，需核对是否调用仓库检查'
+  else
+    hook='未启用仓库检查（make hooks）'
+  fi
+  java=$("${JAVA_HOME:+$JAVA_HOME/bin/}javac" -version 2>/dev/null || echo '缺少 JDK')
+  sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+  if [[ -f apps/android/local.properties ]]; then sdk=本地配置
+  elif [[ -d "$sdk" ]]; then sdk=目录存在
+  else sdk=未发现; fi
+  printf '%s %s | 变更 %d | 提交钩子 %s\n' "${branch:-HEAD}" "$commit" "$changes" "$hook"
+  printf 'Node %s | %s | Android SDK %s\n' "$(node --version 2>/dev/null || echo '未发现')" "$java" "$sdk"
+}
+
+check_test_filters() {
+  local argument tasks=0 filters=0
+  while (( $# )); do
+    argument=$1
+    shift
+    case "$argument" in
+      --tests=*) filters=1 ;;
+      --tests|--exclude-task|-x)
+        if [[ $argument = --tests ]]; then filters=1; fi
+        shift || break
+        ;;
+      test|*:test|test*UnitTest|*:test*UnitTest) tasks=$((tasks + 1)) ;;
+    esac
+  done
+  if (( filters && tasks > 1 )); then
+    printf '使用 --tests 时请分开运行各测试任务，避免误筛其他模块或变体。\n' >&2
+    return 2
+  fi
+}
+
+level=$1
+shift
+if [[ $level = status ]]; then
+  show_development_status
+  exit 0
+fi
+if [[ $level = gradle ]]; then
+  check_test_filters "$@"
+  cd apps/android
+  if command -v flock >/dev/null; then
+    mkdir -p "$toolchains"
+    exec flock --close "$toolchains/android-gradle-validation.lock" ./gradlew "$@"
+  fi
+  exec ./gradlew "$@"
+fi
+
+python="$toolchains/code-quality/venv/bin/python"
 if [[ ! -x "$python" ]] || ! "$python" -c 'import pytest, yaml' 2>/dev/null; then
   python=python3
 fi
-level=$1
-shift
 exec "$python" tools/smart-test.py --level "$level" "$@"

@@ -49,6 +49,12 @@ internal class RemoteTunnelRtc(
 
     fun activeGeneration(): Long? = synchronized(stateLock) { generation.takeIf(::isActive) }
 
+    suspend fun verifyPrefetchRoute(network: RemotePrefetchNetwork): () -> Boolean {
+        val owner = synchronized(stateLock) { peer } ?: throw RemoteRpcException("RTC_CLOSED")
+        val route = owner.verifyPrefetchRoute(network)
+        return { synchronized(stateLock) { peer === owner } && route() }
+    }
+
     suspend fun sendCiphertext(carrier: RtcDataChannelTransport, bytes: ByteArray, prefetch: Boolean) {
         if (!prefetch) {
             carrier.sendCiphertext(bytes)

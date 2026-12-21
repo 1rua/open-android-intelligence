@@ -1,0 +1,11 @@
+<resources>
+    <string name="phone_stop">紧急停止所有设备能力</string>
+    <string name="phone_stop_confirm">紧急停止所有设备能力？</string>
+    <string name="phone_stop_action">确认停止</string>
+    <string name="phone_stop_section">紧急停止</string>
+    <string name="phone_stop_summary">立即停止，重启应用后恢复</string>
+    <string name="phone_stopped">已停止，重启应用后恢复</string>
+    <string name="phone_stop_detail">将立即停止设备操作，需重启应用恢复。保存的设置与系统权限不变。</string>
+    <string name="phone_settings_summary">屏幕、短信、通知与通话记录</string>
+    <string name="phone_settings_unmatched">%1$d 项设备能力策略未导入：本机没有对应能力，请在对应能力页重新设置。</string>
+</resources>

@@ -22,24 +22,22 @@ object ConversationTitlePolicy {
         if (rawText == "/new" || rawText.startsWith("/new ")) {
             return ""
         }
-        if (rawText.isBlank()) {
-            val firstAttachment = attachmentNames.firstOrNull { it.isNotBlank() }?.trim()
-            return when {
-                firstAttachment != null -> {
-                    val lower = firstAttachment.lowercase(Locale.ROOT)
-                    when {
-                        lower.endsWith(".m4a") || lower.endsWith(".aac") || lower.contains("voice") -> "语音消息"
-                        lower.contains("screen") || lower.contains("crop") -> "屏幕选区"
-                        else -> truncateGraphemes(firstAttachment, locale)
-                    }
-                }
-                firstMessage.attachmentIds.isNotEmpty() -> "附件内容"
-                else -> ""
-            }
-        }
+        if (rawText.isBlank()) return attachmentTitle(firstMessage, attachmentNames, locale)
 
         val firstLine = rawText.lines().firstOrNull { it.isNotBlank() }?.trim() ?: ""
         return truncateGraphemes(firstLine, locale)
+    }
+
+    private fun attachmentTitle(firstMessage: OutgoingMessage, attachmentNames: List<String>, locale: Locale): String {
+        val name = attachmentNames.firstOrNull { it.isNotBlank() }?.trim()
+            ?: return if (firstMessage.attachmentIds.isNotEmpty()) "附件内容" else ""
+        val lower = name.lowercase(Locale.ROOT)
+        // 继续沿用语音和截屏的默认标题。
+        return when {
+            lower.endsWith(".m4a") || lower.endsWith(".aac") || lower.contains("voice") -> "语音消息"
+            lower.contains("screen") || lower.contains("crop") -> "屏幕选区"
+            else -> truncateGraphemes(name, locale)
+        }
     }
 
     fun generateTitle(firstMessage: OutgoingMessage, locale: Locale): String =
@@ -68,4 +66,3 @@ object ConversationTitlePolicy {
         }
     }
 }
-

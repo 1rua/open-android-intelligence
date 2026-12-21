@@ -15,11 +15,11 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.openandroidintelligence.kernel.AuditEventSummary
-import com.openandroidintelligence.kernel.AuditOutcome
-import com.openandroidintelligence.kernel.AuditSummarySnapshot
-import com.openandroidintelligence.kernel.AuditSummarySource
-import com.openandroidintelligence.kernel.AuditSummaryStatus
+import com.openandroidintelligence.mobile.diagnostics.AuditEventSummary
+import com.openandroidintelligence.mobile.diagnostics.AuditOutcome
+import com.openandroidintelligence.mobile.diagnostics.AuditSummarySnapshot
+import com.openandroidintelligence.mobile.diagnostics.AuditSummarySource
+import com.openandroidintelligence.mobile.diagnostics.AuditSummaryStatus
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogEvent
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogLevel
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogProcess

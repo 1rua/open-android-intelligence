@@ -7,8 +7,8 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { createTsVmLoader, loadVerifiedFixtures } from './shared-vm-loader.mjs';
 
-// 复用 MCP 集成已锁定的 zod 依赖，不在探针中维护第二份依赖版本。
-const integrationRequire = createRequire(new URL('../../integrations/oai-android-mcp/package.json', import.meta.url));
+// 复用 Remote 互通测试已锁定的 zod 依赖，不在探针中维护第二份依赖版本。
+const integrationRequire = createRequire(new URL('../remote-interop/package.json', import.meta.url));
 
 import { upstreamModules } from '../remote-interop/upstream-modules.mjs';
 const upstream = await upstreamModules();

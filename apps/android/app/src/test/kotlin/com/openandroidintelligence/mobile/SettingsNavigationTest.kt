@@ -1,5 +1,6 @@
 package com.openandroidintelligence.mobile
 
+import com.openandroidintelligence.mobile.diagnostics.AuditOutcome
 import android.app.Application
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
@@ -22,8 +23,6 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
-import com.openandroidintelligence.kernel.*
-import com.openandroidintelligence.mobile.plugins.thirdPartyOnlyHost
 import com.openandroidintelligence.mobile.settings.notifications.NotificationSettingsScreen
 import com.openandroidintelligence.mobile.settings.security.SecuritySettingsScreen
 import com.openandroidintelligence.mobile.settings.capabilities.DeviceCapabilitiesScreen
@@ -50,9 +49,7 @@ class SettingsNavigationTest {
         val context = ApplicationProvider.getApplicationContext<Application>()
         val environment = environment()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-        val host = thirdPartyOnlyHost(context, environment.pairingGrants, environment.trustMode,
-            NativePluginLoader(environment.trustMode), "settings-navigation-test")
-        val runtime = RemoteRuntime(context, scope, host, environment.pairingGrants)
+        val runtime = RemoteRuntime(context, scope)
         try {
             compose.setContent {
                 dispatcher = checkNotNull(LocalOnBackPressedDispatcherOwner.current).onBackPressedDispatcher
@@ -60,7 +57,9 @@ class SettingsNavigationTest {
                     SettingsScreen(environment, { closes++ }, runtime = runtime.localSettings, remoteRuntime = runtime)
                 }
             }
-            listOf("外观与交互", "连接与账号", "通知与提醒", "设备能力（测试中）", "安全与隐私", "高级设置与关于").forEach { category ->
+            val categories = listOfNotNull("外观与交互", "连接与账号", "通知与提醒",
+                "设备能力（测试中）".takeIf { BuildConfig.ALLOW_PHONE_CONTROL }, "安全与隐私", "高级设置与关于")
+            categories.forEach { category ->
                 compose.onNodeWithText(category).performScrollTo().performClick()
                 val pageTitle = category
                 try {
@@ -73,8 +72,13 @@ class SettingsNavigationTest {
                     // 主动连接与当前账号都可合法显示“未登录”，断言须绑定具体角色行。
                     compose.onNode(hasText(context.getString(UiR.string.remote_role_signed_out)) and
                         hasAnyAncestor(hasTestTag("remote-client-status")), useUnmergedTree = true).assertIsDisplayed()
-                    compose.onNodeWithText("允许后台任务").assertIsDisplayed().assertIsOff().assertIsNotEnabled()
-                    compose.onNodeWithText("手机控制 已关闭").assertIsDisplayed()
+                    if (BuildConfig.ALLOW_PHONE_CONTROL) {
+                        compose.onNodeWithText("允许后台任务").assertIsDisplayed().assertIsOff().assertIsNotEnabled()
+                        compose.onNodeWithText("手机控制 已关闭").assertIsDisplayed()
+                    } else {
+                        compose.onNodeWithText("允许后台任务").assertDoesNotExist()
+                        compose.onNodeWithText("手机控制 已关闭").assertDoesNotExist()
+                    }
                 }
                 compose.runOnIdle { dispatcher.onBackPressed() }
                 compose.onNodeWithText("设置").assertIsDisplayed()
@@ -139,20 +143,19 @@ class SettingsNavigationTest {
     }
 
     @Config(qualifiers = "zh-rCN-w480dp-h960dp-mdpi")
-    @Test fun pluginStatusFollowsTrustModeAndStoppedControlsCannotDispatchRequests() {
+    @Test fun stoppedControlsCannotDispatchRequests() {
         var events = 0
         compose.setContent {
             MaterialTheme {
                 SecuritySettingsScreen(
-                    SettingsUiState(isEmergencyStopped = true, allowDeveloperTrustMode = true),
-                    SettingsPresentation.SCREEN, {}, { events++ }, {}, { events++ },
+                    SettingsUiState(isEmergencyStopped = true),
+                    SettingsPresentation.SCREEN, {}, {}, { events++ },
                 )
             }
         }
-        assertConsecutive("开发者信任模式", "插件运行环境")
-        for (label in listOf("开发者信任模式", "紧急停止所有插件")) {
-            compose.onNodeWithText(label).performScrollTo().assertIsNotEnabled().performTouchInput { click() }
-        }
+        val stop = compose.onNodeWithText("紧急停止所有设备能力")
+        if (BuildConfig.ALLOW_PHONE_CONTROL) stop.performScrollTo().assertIsNotEnabled().performTouchInput { click() }
+        else stop.assertDoesNotExist()
         assertEquals(0, events)
     }
 
@@ -164,17 +167,17 @@ class SettingsNavigationTest {
     }
 
     @Config(qualifiers = "zh-rCN-w480dp-h960dp-mdpi")
-    @Test fun deviceOperationsStayGroupedAndPluginManagementStaysSeparate() {
+    @Test fun deviceOperationsStayGrouped() {
         val settings = environment()
         compose.setContent {
             MaterialTheme {
-                DeviceCapabilitiesScreen(settings, SettingsPresentation.SCREEN, {}, {}, {})
+                DeviceCapabilitiesScreen(settings, SettingsPresentation.SCREEN, {}, {})
             }
         }
         assertConsecutive("屏幕", "短信")
         assertConsecutive("短信", "通知")
         assertConsecutive("通知", "通话")
-        compose.onNodeWithText("插件管理").assertIsDisplayed()
+        compose.onNodeWithText("插件管理").assertDoesNotExist()
     }
 
     private fun assertSafeAuditSummary() {
@@ -189,17 +192,5 @@ class SettingsNavigationTest {
         compose.onNodeWithText("private-request", substring = true).assertDoesNotExist()
     }
 
-    private fun environment(): PlatformSettingsEnvironment {
-        val context = ApplicationProvider.getApplicationContext<Application>()
-        val trust = DeveloperTrustMode()
-        val sink = InMemoryAuditSink()
-        val audit = AndroidAuditStore(sink)
-        val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
-        grants.bind(PairingGrantBinding("https://core.example", "test-account", "test-install"))
-        val kernel = PluginKernel(
-            HostEnvelope(emptySet()), PhoneLimits(emptySet()), emptyMap(), audit, trust,
-            NativePluginLoader(trust), CapabilityProviderSelector(emptyMap()), { id -> grants.currentKernelGrant(id) },
-        )
-        return PlatformSettingsEnvironment(trust, audit, sink, true, kernel, grants, AppearancePreferences(context))
-    }
+    private fun environment(): PlatformSettingsEnvironment = nativeTestSettings()
 }

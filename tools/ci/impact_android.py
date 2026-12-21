@@ -3,63 +3,101 @@
 import re
 from pathlib import Path
 
-from android_tasks import read_regression_sections
+from android_tasks import FULL_EXTRA_TESTS, VARIANT_BASE, VARIANT_TESTS, read_regression_sections
 
 # 分组与 app-regression.txt 一致，core 总是运行。
-APP_SECTIONS = ("core", "settings", "conversations", "plugins", "push-notifications")
+APP_SECTIONS = ("core", "settings", "conversations", "phone")
 ALL_APP_SECTIONS = set(APP_SECTIONS)
 
-
 # 没有独立 App 回归分组的模块会影响多个页面，因此覆盖全部分组。
-MODULE_LANE_TO_APP_SECTION = {
-    "notifications": "settings",
-    "conversation": "conversations",
-    "plugins": "plugins",
-}
+MODULE_LANE_TO_APP_SECTION = {"conversation": "conversations"}
 
-# 库改动也应触发消费模块的测试，按各模块 Gradle 声明的依赖维护。
+# 依赖改动同时运行对应消费模块测试，包括助理使用的对话界面与存储测试夹具。
 MODULE_DEPENDENTS = {
-    "gateway-client": ("device", "conversation", "plugins"),
-    "control-ports": ("gateway", "conversation", "plugins", "notifications"),
-    "capability-ports": ("plugins", "notifications"),
-    "platform-kernel": ("conversation", "plugins", "notifications", "device"),
-    "plugin-package": ("plugins",),
-    "plugin-runtime-wasm": ("plugins",),
-    "encrypted-store": ("notifications", "conversation"),
-    "policy-engine": ("notifications", "plugins"),
-    "device-primitives": ("device", "plugins"),
-    "conversation-domain": ("conversation", "plugins"),
-    "ui-resources": ("conversation", "device"),
-    "design-system": ("conversation", "plugins"),
+    "gateway-client": ("conversation", "platform"),
+    "core-model": ("storage", "gateway"),
+    "encrypted-store": ("gateway", "conversation"),
+    "conversation-domain": ("storage", "gateway", "platform"),
+    "conversation-ui": ("platform",),
+    "ui-resources": ("conversation",),
+    "design-system": ("conversation",),
 }
 
 ANDROID_MODULE_LANES = {
-    "control-ports": "device",
-    "capability-ports": "device",
-    "screen-control": "device",
-    "device-primitives": "device",
-    "platform-kernel": "platform",
-    "plugin-package": "plugins",
-    "plugin-runtime-wasm": "plugins",
-    "plugin-ui": "plugins",
     "core-model": "platform",
-    "capability-sync-runtime": "platform",
-    "artifact-ports": "platform",
     "assistant-holder": "platform",
     "ui-resources": "platform",
     "design-system": "platform",
-    "notification-control": "notifications",
-    "notification-host": "notifications",
-    "notification-collector": "notifications",
-    "sms-collector": "notifications",
-    "call-log-collector": "notifications",
-    "policy-engine": "notifications",
-    "encrypted-store": "notifications",
+    "encrypted-store": "storage",
     "conversation-domain": "conversation",
     "conversation-data": "conversation",
     "conversation-ui": "conversation",
     "gateway-client": "gateway",
 }
+
+# 分发签名检查依赖真实 SDK。只测量安装占用的 Node 用例由快速门禁直接运行。
+DISTRIBUTION_INPUTS = {
+    "tools/build_distribution_apk.sh", "tools/distribution_apk.py", "tools/test_distribution_apk.py",
+    "tools/verify-debug-signing.sh", "tools/app_release_metadata.py",
+}
+FAST_INPUTS = {
+    "tools/sync_release_tag.py", "tools/test_sync_release_tag.py",
+    "tools/measure-installed-apk.mjs", "tools/measure-installed-apk.test.mjs", "tools/InstalledApkStorageProbe.java",
+}
+
+# 构建配置常会直接扩大通道范围，变体选测仍须独立读取原始路径。
+DISTRIBUTION_CONFIG = DISTRIBUTION_INPUTS | {
+    "build.gradle.kts", "settings.gradle.kts", "gradle.properties", "gradle/libs.versions.toml",
+    "app/build.gradle.kts", "app/version.properties",
+}
+VARIANT_HINTS = {
+    "permissions": (
+        "/phone/shared/DeviceCapabilityPermission", "/phone/shared/PreviousPhonePermissions",
+        "/phone/shared/PhoneSettings", "/phone/PhoneActions", "/phone/notifications/NotificationScope",
+        "/phone/screen/AccessibilityServiceState", "/settings/capabilities/", "/settings/security/",
+        "/SettingsCapabilityUi", "/settings/SettingsNavHost", "/settings/SettingsDestinations",
+        "/settings/SettingsAdaptivePanes", "/onboarding/Permission", "/onboarding/screens/PermissionsScreen",
+        "/onboarding/OnboardingFlow", "/onboarding/OnboardingSystemSettings", "/onboarding/OnboardingState",
+        "/strings_capabilities.xml", "/strings_permissions.xml", "/strings_onboarding.xml",
+    ),
+    "standby": (
+        "/phone/standby/", "/RemoteHostStandby", "/RemoteConnectionSettingsScreen", "/RemoteRuntimeAccount",
+        "/RemoteAccountConnection", "/phone/transport/RemotePhoneRuntime", "/strings_phone_standby.xml",
+        "/RemoteRuntime.kt", "/RemoteRuntimeNotifications.kt", "/RemoteRuntimeObservers.kt",
+        "/RemoteRuntimeNetwork.kt", "/RemoteClientActivity.kt",
+        "/remote/runtime/RemoteAccountRuntime.kt", "/remote/runtime/RemoteAccountRestore.kt",
+        "/remote/runtime/RemoteAccountRevocation.kt", "/remote/runtime/RemoteSharedHistoryPrefetch.kt",
+    ),
+    "backup": ("/settings/backup/", "/phone/shared/PhoneSettings", "/phone/notifications/NotificationScope"),
+    "distribution": ("/OpenAndroidIntelligenceApplication.",),
+}
+
+
+def variant_checks(paths: list[str], unknown: bool) -> list[str]:
+    """按原始变更取并集，跨组变更、删除以及重命名均不能被首个命中覆盖。"""
+    if unknown:
+        return sorted(VARIANT_TESTS)
+    checks: set[str] = set()
+    for path in paths:
+        if not path.startswith("apps/android/"):
+            continue
+        rest = path.removeprefix("apps/android/")
+        if rest in DISTRIBUTION_CONFIG or re.fullmatch(r"[^/]+/src/(?!androidTest|test)[^/]+/AndroidManifest\.xml", rest):
+            checks.add("distribution")
+        if rest.endswith((".kt", ".java", ".xml")):
+            checks.update(group for group, hints in VARIANT_HINTS.items() if any(hint in rest for hint in hints))
+        if rest.startswith("app/src/test/"):
+            checks.update(_variant_test_groups(Path(rest).stem))
+    return sorted(checks)
+
+
+def _variant_test_groups(name: str) -> set[str]:
+    if name in VARIANT_BASE:
+        return {"distribution"}
+    return {
+        group for group, tests in VARIANT_TESTS.items()
+        if name in tests or name in FULL_EXTRA_TESTS.get(group, ())
+    }
 
 
 def classify_android(
@@ -75,7 +113,10 @@ def classify_android(
     if rest.startswith("app/"):
         _mark_android_app(path, rest, lanes, sections, repository)
         return True
-    if rest in {"tools/sync_release_tag.py", "tools/test_sync_release_tag.py"}:
+    if rest in DISTRIBUTION_INPUTS:
+        lanes["fast"] = lanes["distribution"] = True
+        return True
+    if rest in FAST_INPUTS:
         lanes["fast"] = True
         return True
     # 其余发布工具由发布工作流验证。
@@ -108,16 +149,12 @@ def _mark_android_app(
 
 
 def _add_app_source_sections(rest: str, sections: set[str]) -> None:
-    # 入门和更新功能由设置组覆盖。屏幕授权状态与控制审批还影响其他组。
     if "/onboarding/" in rest or "/updates/" in rest:
         sections.add("settings")
-    if "/screen/" not in rest:
-        return
-    sections.add("push-notifications")
+    if any(part in rest for part in ("/phone/", "/screen/", "/notifications/")):
+        sections.add("phone")
     if rest.endswith("/AccessibilityServiceState.kt"):
         sections.add("settings")
-    if rest.endswith("/TemporaryApprovalCopy.kt"):
-        sections.add("plugins")
 
 
 def app_test_sections(path: str, repository: Path) -> set[str]:
@@ -147,23 +184,18 @@ def app_test_sections(path: str, repository: Path) -> set[str]:
 
 # 从较窄的能力路径到较宽的目录依次匹配，采用第一个命中。
 APP_FEATURE_HINTS = (
-    # 推送和通知也可能在设置目录下，先匹配它们。
-    ("push-notifications", "android-notifications", (
-        "/push/", "/notifications/",
-    )),
-    ("settings", "android-notifications", (
+    ("phone", "android-gateway", ("/phone/",)),
+    ("phone", "android-platform", ("/screen/", "/notifications/")),
+    ("settings", "android-platform", (
         "/settings/", "SettingsScreen", "SettingsNavHost", "SettingsViewModel",
     )),
     ("conversations", "android-conversation", (
         "/conversations/", "/conversation/", "Conversation",
     )),
-    ("plugins", "android-device", (
-        "/plugins/", "Plugin",
-    )),
     ("core", "android-gateway", (
         "/gateway/", "/connection/", "/auth/", "Gateway",
     )),
-    ("core", "android-device", (
+    ("core", "android-platform", (
         "/screen/", "/onboarding/", "Screen",
     )),
 )

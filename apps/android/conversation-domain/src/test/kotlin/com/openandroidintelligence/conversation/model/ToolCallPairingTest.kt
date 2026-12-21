@@ -75,6 +75,12 @@ class ToolCallPairingTest {
         assertEquals(1_000L, merged.occurredAt)
         assertEquals(5L, merged.orderSequence)
 
+        verifyNoDowngrade(merged)
+
+        verifyLateFailure(initial)
+    }
+
+    private fun verifyNoDowngrade(merged: NativeExecutionStep) {
         // 2. 已完成步骤不能被后续无输出 RUNNING/UNKNOWN 快照降级或抹除输出
         val downgrade = NativeExecutionStep(
             stepId = "call_1",
@@ -89,7 +95,9 @@ class ToolCallPairingTest {
         assertEquals(NativeExecutionStatus.COMPLETED, preserved.status)
         assertEquals("total 8", preserved.output)
         assertEquals("bash", preserved.toolName)
+    }
 
+    private fun verifyLateFailure(initial: NativeExecutionStep) {
         // 3. UNKNOWN（未返回结果）在迟到结果到达时可升级为 COMPLETED / FAILED
         val unknownStep = initial.copy(status = NativeExecutionStatus.UNKNOWN, revision = 2L)
         val lateFailure = NativeExecutionStep(
@@ -146,20 +154,12 @@ class ToolCallPairingTest {
         assertEquals(1_000L, reconnected.occurredAt)
         assertEquals(3L, reconnected.orderSequence)
 
-        // 2. 等修订号 RUNNING -> COMPLETED 同样升级
-        val equalRevDone = runningHighRev.copy(
-            stepId = "call_reconnect_1",
-            toolName = "tool",
-            arguments = "",
-            output = "equal-rev-ok",
-            status = NativeExecutionStatus.COMPLETED,
-            revision = 10L,
-        )
-        val equalUpgraded = runningHighRev.applyNewerSnapshot(equalRevDone)
-        assertEquals(NativeExecutionStatus.COMPLETED, equalUpgraded.status)
-        assertEquals("equal-rev-ok", equalUpgraded.output)
-        assertEquals("read_file", equalUpgraded.toolName)
+        verifyEqualRevision(runningHighRev)
 
+        verifyMetadataEnrichment()
+    }
+
+    private fun verifyMetadataEnrichment() {
         // 3. 已终态收到低/高修订号非终态：不倒退状态且不破坏输出，但可非破坏补全原占位工具名与空参数
         val placeholderDone = NativeExecutionStep(
             stepId = "call_meta",
@@ -186,6 +186,22 @@ class ToolCallPairingTest {
         assertEquals("""{"q":"foo"}""", enriched.arguments)
         assertEquals("ok", enriched.output)
         assertEquals("msg-2", enriched.sourceMessageId)
+    }
+
+    private fun verifyEqualRevision(runningHighRev: NativeExecutionStep) {
+        // 2. 等修订号 RUNNING -> COMPLETED 同样升级
+        val equalRevDone = runningHighRev.copy(
+            stepId = "call_reconnect_1",
+            toolName = "tool",
+            arguments = "",
+            output = "equal-rev-ok",
+            status = NativeExecutionStatus.COMPLETED,
+            revision = 10L,
+        )
+        val equalUpgraded = runningHighRev.applyNewerSnapshot(equalRevDone)
+        assertEquals(NativeExecutionStatus.COMPLETED, equalUpgraded.status)
+        assertEquals("equal-rev-ok", equalUpgraded.output)
+        assertEquals("read_file", equalUpgraded.toolName)
     }
 
     @Test

@@ -5,9 +5,7 @@ import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityStore
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentialVault
 import com.openandroidintelligence.gateway.remote.authproduction.REMOTE_HOST_STANDBY_RECORD
-import com.openandroidintelligence.gateway.remote.authproduction.RemoteInstallationIdentityStore
 import com.openandroidintelligence.gateway.remote.identity.RemoteRole
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,49 +15,40 @@ import kotlinx.coroutines.flow.asStateFlow
 internal class RemoteHostStandbyPolicy(
     private val vault: RemoteCredentialVault, private val store: RemoteIdentityStore,
 ) {
-    @Volatile var foregroundVisible = true
-    @Volatile var serviceActive = false
-    @Volatile private var grantedAccount: RemoteActiveAccount? = null
     private val mutableEnabled = MutableStateFlow(false)
     val enabled = mutableEnabled.asStateFlow()
+    private val mutableActive = MutableStateFlow(false)
+    val active = mutableActive.asStateFlow()
 
-    fun mayRun(active: RemoteActiveAccount) = foregroundVisible || serviceActive && grantedAccount == active
+    fun publish(enabled: Boolean) {
+        if (!enabled) mutableActive.value = false
+        mutableEnabled.value = enabled
+    }
+
+    fun serviceRunning(running: Boolean) {
+        mutableActive.value = running && mutableEnabled.value
+    }
 
     fun canRestore() = readOrDeny { vault.activeAccount()?.let(::hasStoredStandby) == true }
 
-    /** 仅在旧版安装身份尚未迁移时读取两角色，暂锁时不生成替代密钥。 */
-    fun ensureInstallation(active: RemoteActiveAccount, installation: RemoteInstallationIdentityStore): Boolean {
-        if (installation.existingIdentities() != null) return true
-        val host = store.readStoredRole(active, RemoteRole.HOST).first ?: return false
-        val client = store.readStoredRole(active, RemoteRole.CLIENT)
-        client.second?.let { throw RemoteRpcException(it) }
-        installation.loadOrCreate(client.first?.identity, host.identity)
-        return true
-    }
-
     fun hasStoredStandby(active: RemoteActiveAccount) = readOrDeny {
         vault.readActiveRecord(active, REMOTE_HOST_STANDBY_RECORD)?.decodeToString() == active.epoch.toString() &&
-            hasHostRole(active)
+            hasClient(active)
     }
 
-    fun hasHostRole(active: RemoteActiveAccount, allowTemporarilyLocked: Boolean = true): Boolean = readOrDeny {
+    private fun hasClient(active: RemoteActiveAccount): Boolean = readOrDeny {
         val failures = vault.roleFailures(active)
-        if (failures.hostStop != null || failures.hostRegistration != null) return@readOrDeny false
-        val (credential, error) = store.readStoredRole(active, RemoteRole.HOST)
+        if (failures.clientStop != null || failures.clientRegistration != null) return@readOrDeny false
+        val (credential, _) = store.readStoredRole(active, RemoteRole.CLIENT)
         vault.requireCurrent(active)
-        credential != null || (allowTemporarilyLocked && error == "REMOTE_IDENTITY_LOCKED")
+        credential != null
     }
 
     fun save(active: RemoteActiveAccount, enable: Boolean): Boolean = readOrDeny {
-        if (enable && !hasHostRole(active, allowTemporarilyLocked = false)) return@readOrDeny false
+        if (enable && !hasClient(active)) return@readOrDeny false
         vault.writeActiveRecord(active, REMOTE_HOST_STANDBY_RECORD,
             if (enable) active.epoch.toString().encodeToByteArray() else "disabled".encodeToByteArray())
         true
-    }
-
-    fun publish(active: RemoteActiveAccount?) {
-        grantedAccount = active
-        mutableEnabled.value = active != null
     }
 
     private inline fun readOrDeny(action: () -> Boolean): Boolean = try {
@@ -77,7 +66,7 @@ internal class RemoteHostStandbyPolicy(
     }
 
     private fun deny(failure: Exception): Boolean {
-        Log.w(RemoteHostControl.TAG, "STANDBY_UNAVAILABLE ${failure.javaClass.simpleName}")
+        Log.w("OAI-Remote-Client", "STANDBY_UNAVAILABLE ${failure.javaClass.simpleName}")
         return false
     }
 }

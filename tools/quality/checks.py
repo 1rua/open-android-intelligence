@@ -10,8 +10,7 @@ from tempfile import TemporaryDirectory
 from quality.findings import MAX_FUNCTION_LINES, Finding
 from quality.git_sources import language_of
 from quality.python_cycles import python_cycle_scopes, reachable_modules
-from quality.rust_checks import rust_findings
-from quality.shape import bash_shape, java_shape, lizard_shape, python_shape
+from quality.shape import bash_shape, java_shape, python_shape
 
 RUFF_SYNTAX = "invalid-syntax"
 
@@ -214,8 +213,8 @@ def shellcheck(_root, _config_dir, target, paths):
         yield Finding(result["file"], result["line"], f"SC{result['code']}", result["message"])
 
 
-LINTERS = {"python": python_findings, "javascript": eslint, "kotlin": detekt, "java": checkstyle, "shell": shellcheck, "rust": rust_findings}
-SHAPE = {"rust": lizard_shape, "shell": bash_shape}
+LINTERS = {"python": python_findings, "javascript": eslint, "kotlin": detekt, "java": checkstyle, "shell": shellcheck}
+SHAPE = {"shell": bash_shape}
 
 
 def collect_findings(root, config_dir, target, sources):
@@ -227,6 +226,4 @@ def collect_findings(root, config_dir, target, sources):
             yield from LINTERS[language](root, config_dir, target, paths)
         if language in SHAPE:
             for path in paths:
-                if language == "rust" and not path.endswith(".rs"):
-                    continue
                 yield from SHAPE[language](path, (target / path).read_text(encoding="utf-8"))

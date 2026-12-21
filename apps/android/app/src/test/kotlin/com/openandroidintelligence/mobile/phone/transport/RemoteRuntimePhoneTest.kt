@@ -1,0 +1,308 @@
+package com.openandroidintelligence.mobile.phone.transport
+
+import android.app.Application
+import android.net.ConnectivityManager
+import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityProtector
+import com.openandroidintelligence.gateway.remote.authproduction.RemoteAccountRecords
+import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
+import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentialVault
+import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
+import com.openandroidintelligence.gateway.remote.runtime.RemoteClientFailure
+import com.openandroidintelligence.gateway.schema.JsonFields
+import com.openandroidintelligence.gateway.schema.JsonValue
+import com.openandroidintelligence.mobile.BuildConfig
+import com.openandroidintelligence.mobile.RemoteAccountConnection
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.EMPTY_HOST
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.PRIMARY
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.TARGET
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.TEST_TIMEOUT
+import com.openandroidintelligence.mobile.setPhoneStandby
+import com.openandroidintelligence.mobile.allowsHistoryPrefetch
+import com.openandroidintelligence.mobile.standbyPrefetchChannel
+import com.openandroidintelligence.mobile.RemotePrefetchTarget
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestSupport
+import com.openandroidintelligence.mobile.phone.PhoneActions
+import java.nio.file.Files
+import java.util.Base64
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowNetwork
+
+/** 用真实工作台交接通道，把网络出口挂起以精确观察探测取消与连接复用。 */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
+class RemoteRuntimePhoneTest : RemoteRuntimeRedesignTestSupport() {
+    private val generation = MutableStateFlow(1L)
+    private val standby = MutableStateFlow(false)
+    private val failure = MutableStateFlow<RemoteClientFailure?>(null)
+    private val clientEnabled = MutableStateFlow(true)
+    private val probes = Channel<RemoteRpcConnectionScope>(Channel.UNLIMITED)
+    private val ended = Channel<RemoteRpcConnectionScope>(Channel.UNLIMITED)
+
+    private val vault by lazy {
+        val keys = mutableSetOf<String>()
+        val protector = object : RemoteIdentityProtector {
+            override fun hasKey(scopeKey: String) = scopeKey in keys
+            override fun seal(scopeKey: String, plaintext: ByteArray, associatedData: ByteArray) =
+                plaintext.copyOf().also { keys.add(scopeKey) }
+            override fun open(scopeKey: String, ciphertext: ByteArray, associatedData: ByteArray) = ciphertext.copyOf()
+        }
+        RemoteCredentialVault(Files.createTempDirectory("test-remote-phone").toFile(), protector).apply {
+            val active = connection.restorableAccount
+            check(activate(active.origin, active.accountId, revokeActive()) == active)
+        }
+    }
+    private var singleHost = false
+    private var trusted = true
+
+    override fun phoneActions() = PhoneActions(context)
+    override fun accountBoundary(): RemoteAccountConnection = object : RemoteAccountConnection by connection {
+        override val clientWorkEnabled get() = clientEnabled.value
+        override fun setClientWorkEnabled(enabled: Boolean) {
+            clientEnabled.value = enabled
+        }
+        override val standbyActive = standby
+        override val hostStandbyEnabled = standby
+        override fun accountRecords(namespace: String) = RemoteAccountRecords(vault, namespace)
+        override fun hasTrustedHost(active: RemoteActiveAccount, hostId: String) = trusted && active == account.value
+        override suspend fun setHostStandbyEnabled(account: RemoteActiveAccount, enabled: Boolean): Boolean {
+            if (account != connection.account.value) return false
+            standby.value = enabled
+            return true
+        }
+        override suspend fun listHosts() =
+            if (singleHost) listOf(connection.host(EMPTY_HOST)) else connection.listHosts()
+        override val clientControlGeneration = generation
+        override val clientFailureSnapshot = failure
+    }
+
+    private fun watchProbes() {
+        connection.phoneProbe = { channel, _ ->
+            probes.send(channel)
+            try {
+                awaitCancellation()
+            } finally {
+                ended.trySend(channel)
+            }
+        }
+    }
+
+    private suspend fun next() = withTimeout(TEST_TIMEOUT) { probes.receive() }
+    private suspend fun stopped() = withTimeout(TEST_TIMEOUT) { ended.receive() }
+
+    @Test fun 手机空闲探测声明支持设备发现且不提前发送设备名称() = runBlocking {
+        val hello = CompletableDeferred<JsonValue.JObject>()
+        connection.phoneProbe = { channel, params ->
+            check(channel.hostDeviceId == EMPTY_HOST)
+            check(params.text("path") == "/oai/claim")
+            val bytes = Base64.getDecoder().decode(params.text("body"))
+            hello.complete(requireNotNull(JsonFields.obj(RemoteWireJson.decode(bytes))))
+            awaitCancellation()
+        }
+        runtime.onAppForegrounded()
+        runtime.restoreSessionIfAvailable().finish()
+        runtime.discover(connection.host(EMPTY_HOST)).finish()
+        val request = withTimeout(TEST_TIMEOUT) { hello.await() }
+        assertEquals(connection.clientDeviceId, request.text("deviceId"))
+        assertEquals(true, JsonFields.bool(request, "discovery"))
+        assertNull(JsonFields.field(request, "deviceName"))
+        assertFalse(requireNotNull(runtime.remotePhone).hasActiveRequest)
+    }
+
+    @Test fun 未启用待命时退后台仍向原电脑交付回执随后停止探测() = runBlocking {
+        PhoneScriptInteropTest.Script().use { script ->
+            connection.clientDeviceId = java.util.UUID.randomUUID().toString()
+            val delivering = CompletableDeferred<Unit>()
+            val finish = CompletableDeferred<Unit>()
+            val start = script.command(fields("op" to "start", "action" to "phone.status", "deviceId" to connection.clientDeviceId))
+            assertEquals(true, JsonFields.bool(start, "ready"))
+            connection.phoneProbe = { channel, params ->
+                check(channel.hostDeviceId == EMPTY_HOST)
+                if (JsonFields.string(params, "path") == "/oai/result") {
+                    delivering.complete(Unit)
+                    finish.await()
+                }
+                script.loopback(channel, params)
+            }
+            runtime.onAppForegrounded()
+            runtime.restoreSessionIfAvailable().finish()
+            runtime.discover(connection.host(EMPTY_HOST)).finish()
+            withTimeout(TEST_TIMEOUT) { delivering.await() }
+            runtime.onAppBackgrounded()
+            assertFalse(standby.value)
+            assertTrue(clientEnabled.value)
+            runtime.onNetworkAvailable(routeChanged = true)
+            finish.complete(Unit)
+            withTimeout(TEST_TIMEOUT) { clientEnabled.first { !it } }
+            val result = script.command(fields("op" to "finish"))
+            assertEquals(if (BuildConfig.ALLOW_PHONE_CONTROL) "completed" else "denied", result.text("state"))
+            withTimeout(TEST_TIMEOUT) { requireNotNull(runtime.remotePhone).connected.first { it == null } }
+            assertNull(runtime.controller.value)
+        }
+    }
+
+    @Test fun 前后台待命和控制代际变化复用聊天通道并在撤权时停止() = runBlocking {
+        watchProbes()
+        runtime.onAppForegrounded()
+        openPrimary()
+        val chat = connection.channel(PRIMARY)
+        assertEquals(chat.scope, next())
+        standby.value = true
+        runtime.onAppBackgrounded()
+        generation.value++
+        assertEquals(chat.scope, stopped())
+        assertEquals(chat.scope, next())
+        assertSame(chat, connection.channel(PRIMARY))
+        assertFalse(chat.closed)
+        failure.value = RemoteClientFailure(requireNotNull(connection.account.value), "DEVICE_REVOKED")
+        assertEquals(chat.scope, stopped())
+    }
+
+    @Test fun 无工作区时漫游仍能通信则保持待命且真实断开后按原电脑恢复() = runBlocking {
+        watchProbes()
+        runtime.onAppForegrounded()
+        runtime.restoreSessionIfAvailable().finish()
+        runtime.discover(connection.host(EMPTY_HOST)).finish()
+        val original = next()
+        standby.value = true
+        runtime.onAppBackgrounded()
+        runtime.monitorDefaultNetwork().start()
+        val callback = shadowOf(context.getSystemService(ConnectivityManager::class.java)).networkCallbacks.single()
+        val first = ShadowNetwork.newInstance(201)
+        callback.onAvailable(first)
+        callback.onLost(first)
+        callback.onAvailable(ShadowNetwork.newInstance(202))
+        assertEquals(original, connection.channel(EMPTY_HOST).scope)
+        assertFalse(connection.channel(EMPTY_HOST).closed)
+        assertTrue(ended.tryReceive().isFailure)
+        runtime.onNetworkLost()
+        assertEquals(original, stopped())
+        runtime.onNetworkAvailable()
+        val restored = next()
+        assertNotEquals(original, restored)
+        assertEquals(EMPTY_HOST, restored.hostDeviceId)
+        assertNull(runtime.controller.value)
+    }
+
+    @Test fun 无会话时允许探测已选电脑且断线自动恢复并隔离过期事件() = runBlocking {
+        watchProbes()
+        runtime.restoreSessionIfAvailable().finish()
+        runtime.inspectAvailableAgents(connection.host(EMPTY_HOST)).finish()
+        assertTrue(connection.channel(EMPTY_HOST).closed)
+        runtime.discover(connection.host(EMPTY_HOST)).finish()
+        assertNull(runtime.controller.value)
+        val original = connection.channel(EMPTY_HOST)
+        standby.value = true
+        assertEquals(original.scope, next())
+        connection.emitClosure(original)
+        assertEquals(original.scope, stopped())
+        val restored = next()
+        assertNotEquals(original.scope, restored)
+        assertTrue("恢复探测前旧通道应已关闭", original.closed)
+        assertEquals(connection.channel(EMPTY_HOST).scope, restored)
+        assertEquals(EMPTY_HOST, restored.hostDeviceId)
+        connection.emitClosure(original)
+        standby.value = false
+        assertEquals(restored, stopped())
+        assertNull(runtime.controller.value)
+        assertTrue(probes.tryReceive().isFailure)
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun 通道先就绪且目标选择紧随其后时只启动一次探测() = runTest {
+        watchProbes()
+        runtime.restoreSessionIfAvailable().finish()
+        runtime.discover(connection.host(EMPTY_HOST)).finish()
+        val active = requireNotNull(connection.account.value)
+        val original = connection.channel(EMPTY_HOST)
+        // 禁止自动恢复已保存的选择，先观察通道，再模拟用户明确选中同一台电脑。
+        trusted = false
+        val phone = RemotePhoneRuntime(runtime, PhoneActions(context))
+        phone.visibilityChanged(true)
+        phone.start(backgroundScope)
+        runCurrent()
+        assertTrue(probes.tryReceive().isFailure)
+
+        phone.channelChanged(original)
+        launch { phone.select(active, EMPTY_HOST) }
+        runCurrent()
+
+        assertEquals(original.scope, probes.tryReceive().getOrThrow())
+        assertNull("关闭前不能在同一通道重复探测", probes.tryReceive().getOrNull())
+        assertNull("目标的延迟通知不能中断已经开始的同一轮探测", ended.tryReceive().getOrNull())
+        phone.channelChanged(null)
+        runCurrent()
+        assertEquals(original.scope, ended.tryReceive().getOrThrow())
+    }
+
+    @Test fun 空闲待命允许已确认会话预取但不借给其他账号和主机() = runBlocking {
+        watchProbes()
+        runtime.onAppForegrounded()
+        openPrimary()
+        assertEquals(PRIMARY, next().hostDeviceId)
+        standby.value = true
+        val active = requireNotNull(connection.account.value)
+        val agent = requireNotNull(runtime.agentConnection.value.activeAgent)
+        val target = RemotePrefetchTarget("version", agent, active.epoch)
+        assertFalse(runtime.allowsHistoryPrefetch(target))
+        runtime.onAppBackgrounded()
+        assertTrue(runtime.allowsHistoryPrefetch(target))
+        assertSame(connection.channel(PRIMARY), runtime.standbyPrefetchChannel(target))
+        assertFalse(runtime.allowsHistoryPrefetch(target.copy(accountEpoch = active.epoch + 1)))
+        assertFalse(runtime.allowsHistoryPrefetch(target.copy(agent = agent.copy(hostId = TARGET))))
+        runtime.onAppForegrounded()
+        assertFalse(runtime.allowsHistoryPrefetch(target))
+    }
+
+    @Test fun 仅自动浏览不授权且用户开启待命后才采用唯一可信电脑() = runBlocking {
+        watchProbes()
+        singleHost = true
+        runtime.onAppForegrounded()
+        runtime.restoreSessionIfAvailable().finish()
+        runtime.inspectAvailableAgents(connection.host(EMPTY_HOST)).finish()
+        assertTrue(connection.channel(EMPTY_HOST).closed)
+        assertTrue(probes.tryReceive().isFailure)
+        val active = requireNotNull(connection.account.value)
+        trusted = false
+        assertTrue(runtime.setPhoneStandby(active, true))
+        assertNull(runtime.remotePhone?.connected?.value)
+        assertTrue(runtime.setPhoneStandby(active, false))
+        trusted = true
+        assertTrue(runtime.setPhoneStandby(active, true))
+        assertEquals(EMPTY_HOST, next().hostDeviceId)
+        assertNull(runtime.controller.value)
+    }
+
+    @Test fun 浏览另一台电脑仍探测当前聊天电脑且选中工作区才切换() = runBlocking {
+        watchProbes()
+        runtime.onAppForegrounded()
+        openPrimary()
+        assertEquals(PRIMARY, next().hostDeviceId)
+        runtime.discover(connection.host(TARGET)).finish()
+        assertEquals(PRIMARY, stopped().hostDeviceId)
+        assertEquals(TARGET, runtime.agentConnection.value.browsedHostId)
+        assertEquals(PRIMARY, next().hostDeviceId)
+        assertEquals(PRIMARY, runtime.remotePhone?.connected?.value?.hostId)
+        runtime.switchHost(TARGET).finish()
+        assertEquals(TARGET, next().hostDeviceId)
+        assertEquals(TARGET, runtime.remotePhone?.connected?.value?.hostId)
+        assertActive(TARGET, "harness")
+    }
+}

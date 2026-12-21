@@ -76,13 +76,13 @@ class RemoteGenerationCancellationTest {
             id
         })
         val first = kotlin.concurrent.thread {
-            try { repo.activeConversationChanged() } catch (cause: Throwable) { failure.set(cause) }
+            runCatching { repo.activeConversationChanged() }.onFailure(failure::set)
         }
         assertTrue(read.await(5, java.util.concurrent.TimeUnit.SECONDS))
         val next = RemoteLocalIds.encode("thread:下一会话")
         active.set(next)
         val second = kotlin.concurrent.thread {
-            try { attempted.countDown(); repo.activeConversationChanged() } catch (cause: Throwable) { failure.set(cause) }
+            runCatching { attempted.countDown(); repo.activeConversationChanged() }.onFailure(failure::set)
         }
         try {
             assertTrue(attempted.await(5, java.util.concurrent.TimeUnit.SECONDS))

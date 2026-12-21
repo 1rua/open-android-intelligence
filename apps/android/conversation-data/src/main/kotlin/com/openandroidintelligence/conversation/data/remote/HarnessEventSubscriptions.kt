@@ -126,11 +126,9 @@ internal class HarnessEventSubscriptions(
     private suspend fun collectFrames() {
         try {
             // 同一连接换工作区时，等待旧流完成关闭再打开。
-            connectionLock.withLock { frames().collect(::accept) }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            GatewayLog.protocolEvidence("harness.events", mapOf("code" to "HARNESS_EVENTS_UNAVAILABLE"))
+            remoteOperation { connectionLock.withLock { frames().collect(::accept) } }.onFailure {
+                GatewayLog.protocolEvidence("harness.events", mapOf("code" to "HARNESS_EVENTS_UNAVAILABLE"))
+            }
         } finally {
             val notification = synchronized(monitor) {
                 val deliveries = closeSourceLocked()
@@ -147,37 +145,13 @@ internal class HarnessEventSubscriptions(
         val deliveries = synchronized(monitor) {
             when (value.text("type")) {
                 "ready" -> {
-                    val id = value.text("clientId")?.takeIf(String::isNotBlank)
-                        ?: throw RemoteSessionException("HARNESS_EVENTS_UNAVAILABLE")
-                    if (ready?.clientId != id) {
-                        // 新开流会换答复客户端，Host 重放的待处理事件仍使用原 eventId。
-                        // 若在同一条流内直接替换身份，则不复用旧答复权限。
-                        if (ready != null) approvalIdentity = Any()
-                        val binding = Ready(value, id, approvalIdentity)
-                        ready = binding
-                        pending.clear()
-                        subscribers.forEach {
-                            it.approvalSource?.close()
-                            it.approvalSource = approvalSource(it, binding)
-                        }
-                    }
-                    subscribers.map { it to RemoteFollowFrame(value, sharedEventsStatus = RemoteSharedEventsStatus.Ready) }
+                    onReady(value)
                 }
                 "waterfall" -> {
-                    val event = value.text("event") ?: return
-                    if (ready == null || event !in INTERACTIONS) return
-                    val id = value.text("eventId")?.takeIf(String::isNotBlank) ?: return
-                    val sessionId = value.text("agentId")?.takeIf(String::isNotBlank) ?: return
-                    if (id in pending) return
-                    pending[id] = Pending(sessionId, event, value)
-                    deliveriesFor(sessionId, value)
+                    onInteraction(value) ?: return
                 }
                 "cancel" -> {
-                    val id = value.text("eventId") ?: return
-                    val request = pending[id] ?: return
-                    if (value.at("agentId") != null && value.text("agentId") != request.sessionId) return
-                    pending.remove(id)
-                    deliveriesFor(request.sessionId, value)
+                    onCancellation(value) ?: return
                 }
                 "emit" -> {
                     val sessionId = value.array("args")?.firstOrNull()?.stringValue() ?: return
@@ -190,12 +164,47 @@ internal class HarnessEventSubscriptions(
         deliver(deliveries)
     }
 
+    private fun onReady(value: JsonValue): List<Pair<Subscriber, RemoteFollowFrame>> {
+        val id = value.text("clientId")?.takeIf(String::isNotBlank)
+            ?: throw RemoteSessionException("HARNESS_EVENTS_UNAVAILABLE")
+        if (ready?.clientId != id) {
+            // 新开流会换答复客户端，Host 重放的待处理事件仍使用原 eventId。
+            // 若在同一条流内直接替换身份，则不复用旧答复权限。
+            if (ready != null) approvalIdentity = Any()
+            val binding = Ready(value, id, approvalIdentity)
+            ready = binding
+            pending.clear()
+            subscribers.forEach {
+                it.approvalSource?.close()
+                it.approvalSource = approvalSource(it, binding)
+            }
+        }
+        return subscribers.map { it to RemoteFollowFrame(value, sharedEventsStatus = RemoteSharedEventsStatus.Ready) }
+    }
+
+    private fun onInteraction(value: JsonValue): List<Pair<Subscriber, RemoteFollowFrame>>? {
+        val event = value.text("event") ?: return null
+        if (ready == null || event !in INTERACTIONS) return null
+        val id = value.text("eventId")?.takeIf(String::isNotBlank) ?: return null
+        val sessionId = value.text("agentId")?.takeIf(String::isNotBlank) ?: return null
+        if (id in pending) return null
+        pending[id] = Pending(sessionId, event, value)
+        return deliveriesFor(sessionId, value)
+    }
+
+    private fun onCancellation(value: JsonValue): List<Pair<Subscriber, RemoteFollowFrame>>? {
+        val id = value.text("eventId") ?: return null
+        val request = pending[id] ?: return null
+        if (value.at("agentId") != null && value.text("agentId") != request.sessionId) return null
+        pending.remove(id)
+        return deliveriesFor(request.sessionId, value)
+    }
+
     private suspend fun deliver(deliveries: List<Pair<Subscriber, RemoteFollowFrame>>) {
         for ((subscriber, frame) in deliveries) {
-            try {
-                subscriber.frames.send(frame)
-            } catch (_: CancellationException) {
-                // 单个监听退出时继续分发。整个仓储关闭时则停止。
+            runCatching { subscriber.frames.send(frame) }.onFailure { failure ->
+                if (failure !is CancellationException) throw failure
+                // 单个监听退出时继续分发，仓储关闭则停止。
                 currentCoroutineContext().ensureActive()
             }
         }
@@ -210,10 +219,14 @@ internal class HarnessEventSubscriptions(
         val body = event.at("data") ?: value.at("payload") ?: event
         val id = body.text("approvalId") ?: body.text("requestHandle") ?: return emptyList()
         val request = pending[id]?.takeIf { it.event == "approval/request" } ?: return emptyList()
-        if (APPROVAL_SCOPE_FIELDS.any { body.at(it) != null && body.text(it) != request.sessionId }) return emptyList()
-        if (approvalOutcome(body.text("outcome") ?: body.text("decision")) == null) return emptyList()
+        if (!matchesResolution(body, request)) return emptyList()
         request.replay = null
         return deliveriesFor(request.sessionId, value)
+    }
+
+    private fun matchesResolution(body: JsonValue, request: Pending): Boolean {
+        if (APPROVAL_SCOPE_FIELDS.any { body.at(it) != null && body.text(it) != request.sessionId }) return false
+        return approvalOutcome(body.text("outcome") ?: body.text("decision")) != null
     }
 
     private fun closeSourceLocked(): List<Pair<Subscriber, RemoteFollowFrame>> {
@@ -232,18 +245,20 @@ internal class HarnessEventSubscriptions(
     private fun acknowledged(response: JsonValue): Boolean {
         var value = response
         repeat(2) {
-            if (value.at("error")?.let { it != JsonValue.JNull } == true ||
-                value.flag("ok") == false || value.flag("success") == false
-            ) return false
+            if (rejected(value)) return false
             if (value.flag("ok") == true && value.at("data") == null) {
                 val wrapper = value as? JsonValue.JObject
                 value = value.at("value") ?: if (wrapper?.fields?.size == 1) JsonValue.JNull else value
             }
         }
-        if (value.at("error")?.let { it != JsonValue.JNull } == true ||
-            value.flag("ok") == false || value.flag("success") == false
-        ) return false
-        val body = value.at("data") ?: value
+        if (rejected(value)) return false
+        return isReceipt(value.at("data") ?: value)
+    }
+
+    private fun rejected(value: JsonValue) = value.at("error")?.let { it != JsonValue.JNull } == true ||
+        value.flag("ok") == false || value.flag("success") == false
+
+    private fun isReceipt(body: JsonValue): Boolean {
         if (body.flag("accepted") == false) return false
         return body == JsonValue.JNull || (body as? JsonValue.JObject)?.fields?.isEmpty() == true ||
             body.flag("accepted") == true || body.flag("resolved") == true

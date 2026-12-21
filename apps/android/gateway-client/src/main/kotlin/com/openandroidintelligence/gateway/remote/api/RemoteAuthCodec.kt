@@ -35,10 +35,6 @@ object RemoteAuthCodec {
         deviceName: String = "OAI Android"): RemoteAuthRequest =
         register("/api/v1/devices/register", identity, role, accountToken.value, deviceName)
 
-    fun registerOwnedRole(identity: RemoteStaticIdentity, role: RemoteRole, authorizingAccessToken: String,
-        deviceName: String = "OAI Android"): RemoteAuthRequest =
-        register("/api/v1/devices/register-owned-role", identity, role, authorizingAccessToken, deviceName)
-
     fun refresh(deviceId: RemoteDeviceId, refreshToken: String): RemoteAuthRequest {
         require(refreshToken.length >= 16) { "REMOTE_REFRESH_TOKEN_INVALID" }
         return RemoteAuthRequest(
@@ -64,7 +60,7 @@ object RemoteAuthCodec {
                 "platform" to "android",
                 "identityKey" to java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(identity.publicKey),
                 "clientVersion" to com.openandroidintelligence.gateway.client.BuildConfig.OAI_REMOTE_CLIENT_VERSION,
-                // 虚拟 Host 显式使用协议兼容基线，不表示 Android 安装了 Harness 引擎。
+                // 双端互通测试中，主机描述符须带协议约定的引擎版本。
                 *if (role == RemoteRole.HOST) arrayOf("harnessVersion" to
                     com.openandroidintelligence.gateway.remote.protocol.RemoteProtocol.HARNESS_COMPATIBILITY_VERSION) else emptyArray(),
             ),

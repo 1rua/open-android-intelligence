@@ -3,13 +3,9 @@ import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.Properties
 import org.gradle.api.DefaultTask
-import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
-import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.Optional
-import org.gradle.api.tasks.OutputDirectory
-import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 
@@ -71,7 +67,7 @@ tasks.withType<Test>().configureEach {
         doFirst { File(performancePath).mkdirs() }
     }
     // 源码守卫也读取其他 UI 模块。跨模块新增违规必须使测试缓存失效。
-    val uiModules = listOf("app", "conversation-ui", "assistant-holder", "plugin-ui", "screen-control", "design-system")
+    val uiModules = listOf("app", "conversation-ui", "assistant-holder", "design-system")
     val uiSetFile = rootProject.layout.projectDirectory.file("ci/ui-source-sets.txt")
     val uiSets = providers.fileContents(uiSetFile).asText.get().lines().filter(String::isNotBlank)
     inputs.file(uiSetFile).withPathSensitivity(PathSensitivity.RELATIVE)
@@ -83,95 +79,6 @@ tasks.withType<Test>().configureEach {
     inputs.files(uiSources).withPropertyName("uiSources").withPathSensitivity(PathSensitivity.RELATIVE)
     inputs.file(rootProject.file("ci/material-token-baseline.txt")).withPropertyName("materialTokenBaseline")
         .withPathSensitivity(PathSensitivity.RELATIVE)
-    // 参考插件的真实编译产物与清单：测试用它们构造与发布同构的签名包，
-    // 因此这些输入变动必须让测试失效，不能复用旧结果。
-    for (spec in listOf(
-        "sms" to "sms.wasm",
-        "notifications" to "notifications.wasm",
-        "call-log" to "call_log.wasm",
-        "screen-reader" to "screen_reader.wasm",
-        "screen-capture" to "screen_capture.wasm",
-        "screen-control" to "screen_control.wasm",
-    )) {
-        inputs.files(rootProject.projectDir.resolve("../../plugins/target/wasm32-unknown-unknown/release/${spec.second}"))
-            .withPropertyName("compiled${spec.first.replace("-", "")}Reference".replaceFirstChar(Char::uppercase))
-        inputs.file(rootProject.projectDir.resolve("../../plugins/${spec.first}/manifest.json"))
-            .withPropertyName("${spec.first.replace("-", "")}ReferenceManifest")
-    }
-    inputs.dir(rootProject.projectDir.resolve("../../plugins/schemas")).withPropertyName("referenceSchemas")
-}
-
-// Full releases carry the same signed .alp installed through the ordinary verifier.
-// An absent optional local input must clear yesterday's assets, never reuse them.
-//
-// 官方插件各自独立：缺失某一项只让它自己的入口如实说明「本包未附带」，
-// 不会连带其他插件。只有显式要求（-Poai.requireBundledPlugins=true）时，
-// 任意一项缺失才让构建失败——发布流程正是用它保证不会漏包。
-internal data class BundledPluginSpec(val name: String, val pluginId: String, val wasm: String)
-
-internal val bundledPlugins = listOf(
-    BundledPluginSpec("notifications", "org.openandroidintelligence.notifications", "notifications.wasm"),
-    BundledPluginSpec("sms", "org.openandroidintelligence.sms", "sms.wasm"),
-    BundledPluginSpec("call-log", "org.openandroidintelligence.call-log", "call_log.wasm"),
-    BundledPluginSpec("screen-reader", "org.openandroidintelligence.screen-reader", "screen_reader.wasm"),
-    BundledPluginSpec("screen-capture", "org.openandroidintelligence.screen-capture", "screen_capture.wasm"),
-    BundledPluginSpec("screen-control", "org.openandroidintelligence.screen-control", "screen_control.wasm"),
-)
-val bundledPluginsDirectory = providers.environmentVariable("OAI_BUNDLED_PLUGINS_DIR").orElse("")
-val requireBundledPlugins = providers.gradleProperty("oai.requireBundledPlugins").map(String::toBoolean).orElse(false)
-
-abstract class StageBundledPlugins : DefaultTask() {
-    /**
-     * 目录内按插件名取 `<name>.alp`；未设置时为空。
-     *
-     * 用 RELATIVE 而非 NONE：暂存逻辑按文件名逐项取包，输入目录里的
-     * 重命名/删除必须让任务失效，否则会保留上次的暂存资产、绕过
-     * 缺包检查（发布强制开关会被旧产物骗过）。
-     */
-    @get:InputDirectory
-    @get:Optional
-    @get:PathSensitive(PathSensitivity.RELATIVE)
-    abstract val signedPackages: DirectoryProperty
-
-    /** 逗号分隔的 `<name>=<pluginId>`，供任务自证资产与插件身份对应。 */
-    @get:Input
-    abstract val pluginIds: Property<String>
-
-    @get:Input
-    abstract val bundleRequired: Property<Boolean>
-
-    @get:OutputDirectory
-    abstract val outputDirectory: DirectoryProperty
-
-    @TaskAction
-    fun stage() {
-        val destination = outputDirectory.get().asFile
-        check(!destination.exists() || destination.deleteRecursively()) { "BUNDLED_PLUGINS_CLEANUP_FAILED" }
-        check(destination.mkdirs()) { "BUNDLED_PLUGINS_DIRECTORY_FAILED" }
-        val source = signedPackages.orNull?.asFile
-        val expected = pluginIds.get().split(',').filter(String::isNotBlank)
-        val missing = mutableListOf<String>()
-        for (entry in expected) {
-            val name = entry.substringBefore('=')
-            val packageFile = source?.resolve("$name.alp")
-            if (packageFile?.isFile != true) { missing += name; continue }
-            check(packageFile.length() in 1..(32L * 1024 * 1024)) { "BUNDLED_PLUGINS_INVALID:$name" }
-            val asset = destination.resolve("bundled-plugins/$name.alp")
-            asset.parentFile.mkdirs()
-            packageFile.copyTo(asset, overwrite = true)
-        }
-        check(missing.isEmpty() || !bundleRequired.get()) {
-            "BUNDLED_PLUGINS_REQUIRED: set OAI_BUNDLED_PLUGINS_DIR to a directory containing " +
-                missing.joinToString { "$it.alp" }
-        }
-    }
-}
-
-val stageBundledPlugins = tasks.register<StageBundledPlugins>("stageBundledPlugins") {
-    bundleRequired.set(requireBundledPlugins)
-    pluginIds.set(bundledPlugins.joinToString(",") { "${it.name}=${it.pluginId}" })
-    bundledPluginsDirectory.get().takeIf(String::isNotBlank)?.let { signedPackages.set(file(it)) }
-    outputDirectory.set(layout.buildDirectory.dir("generated/bundled-plugins/assets"))
 }
 
 // 固定调试签名（app/keystore/debug.keystore，见同目录 README.md）在根工程
@@ -236,12 +143,18 @@ val releaseSigningSnapshot = ReleaseSigningSnapshot(
     keyPassword = releaseKeyPassword,
 )
 
+// 仅分发流水线显式开启，日常调试、仪表测试和模拟器仍使用标准包。
+val distributionApk = providers.gradleProperty("oai.distributionApk").map(String::toBooleanStrict).orElse(false).get()
+// 更新检查与打包共用发行架构，本机构建即使支持模拟器也按发行包判断兼容性。
+val distributionAbi = "arm64-v8a"
+
 android {
     namespace = "com.openandroidintelligence.mobile"
     defaultConfig {
         applicationId = "com.openandroidintelligence.mobile"
         versionName = appVersionName
         versionCode = appVersionCode
+        buildConfigField("String", "DISTRIBUTION_ABI", "\"$distributionAbi\"")
         buildConfigField("String", "UPDATE_CHANNEL", "\"$appReleaseChannel\"")
         buildConfigField("String", "GIT_COMMIT", "\"$appCommit\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -251,13 +164,12 @@ android {
     productFlavors {
         create("full") {
             dimension = "distribution"
-            buildConfigField("boolean", "ALLOW_RUNTIME_PLUGINS", "true")
-            buildConfigField("boolean", "ALLOW_DEVELOPER_TRUST_MODE", "true")
+            if (distributionApk) ndk.abiFilters += distributionAbi
+            buildConfigField("boolean", "ALLOW_PHONE_CONTROL", "true")
         }
         create("play") {
             dimension = "distribution"
-            buildConfigField("boolean", "ALLOW_RUNTIME_PLUGINS", "false")
-            buildConfigField("boolean", "ALLOW_DEVELOPER_TRUST_MODE", "false")
+            buildConfigField("boolean", "ALLOW_PHONE_CONTROL", "false")
         }
     }
 
@@ -288,14 +200,30 @@ android {
             }
         }
     }
-    buildTypes.getByName("release") {
-        isDebuggable = false
-        signingConfig = signingConfigs.getByName("release")
+    buildTypes {
+        // 只启用代码和资源缩减，不改变调试标志、源码集、日志或签名身份。
+        if (distributionApk) configureEach { optimization { enable = true } }
+        getByName("release") {
+            isDebuggable = false
+            signingConfig = signingConfigs.getByName("release")
+        }
     }
     testOptions.unitTests.apply {
         isIncludeAndroidResources = true
         val recordScreenshots = providers.gradleProperty("oai.recordScreenshots").map(String::toBooleanStrict).orElse(false)
         all {
+            // 互通用例直接启动手机脚本，脚本和固定官方源码有变化时须重新验证。
+            val scripts = rootProject.fileTree("../../integrations/skills/oai-phone-control/scripts") {
+                include("*.mjs")
+            }
+            val host = rootProject.file("../../tools/remote-interop/phone-loopback.mjs")
+            val loader = rootProject.file("../../tools/remote/shared-vm-loader.mjs")
+            it.inputs.files(scripts, host, loader).withPropertyName("phoneInterop").withPathSensitivity(PathSensitivity.RELATIVE)
+            listOf("tools/remote-interop", "tools/remote-server").forEach { source ->
+                it.inputs.files(rootProject.fileTree("../../$source") { exclude("node_modules/**", "dist/**") })
+                    .withPathSensitivity(PathSensitivity.RELATIVE)
+            }
+            it.inputs.property("phoneHostAvailable", host.isFile)
             // Resolve to a plain String: closing over a Project-derived File
             // captured the script/Project object and made the configuration
             // cache unstorable.
@@ -320,11 +248,19 @@ android {
     }
 }
 
-// Let AGP own the generated asset and its producer instead of exposing a raw
-// sourceSets directory that Lint models read without a dependency. Play has no bundle.
 androidComponents {
+    // 构建类型与 Play 共用，恢复其默认配置，避免分发参数改变 Play 包。
+    if (distributionApk) {
+        beforeVariants(selector().withFlavor("distribution" to "play")) { variant ->
+            variant.isMinifyEnabled = false
+            variant.shrinkResources = false
+        }
+    }
     onVariants(selector().withFlavor("distribution" to "full")) { variant ->
-        variant.sources.assets?.addGeneratedSourceDirectory(stageBundledPlugins, StageBundledPlugins::outputDirectory)
+        if (distributionApk) {
+            variant.packaging.dex.useLegacyPackaging.set(true)
+            variant.packaging.jniLibs.useLegacyPackaging.set(true)
+        }
     }
 }
 
@@ -389,25 +325,16 @@ tasks.matching { it.name.matches(Regex("(package|bundle).*Release|sign.*ReleaseB
 dependencies {
     implementation(project(":design-system"))
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    implementation("com.google.android.material:material:1.14.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation(project(":ui-resources"))
     implementation(project(":core-model"))
     implementation(project(":assistant-holder"))
-    implementation(project(":capability-ports"))
-    implementation(project(":control-ports"))
-    implementation(project(":notification-control"))
     implementation(project(":gateway-client"))
-    implementation(project(":platform-kernel"))
-    implementation(project(":plugin-package"))
-    implementation(project(":plugin-runtime-wasm"))
-    implementation(project(":plugin-ui"))
     implementation(project(":encrypted-store"))
     implementation(project(":conversation-domain"))
     implementation(project(":conversation-data"))
     implementation(project(":conversation-ui"))
-    // 通知采集宿主装配：ContentProvider 自注册 + Manifest 合并只需运行期在场，
-    // app 代码不得 import host 符号（裁决 D6：采集器不进 app 编译期可见面）。
-    runtimeOnly(project(":notification-host"))
-    runtimeOnly(project(":device-primitives"))
 
     implementation(platform(libs.compose.bom))
     implementation("androidx.compose.ui:ui")
@@ -429,6 +356,7 @@ dependencies {
     // 应用更新使用独立客户端；Call.cancel 可立即中止正在读取的响应。
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
     testImplementation("io.github.takahirom.roborazzi:roborazzi:1.81.0")
     testImplementation("org.jetbrains.kotlin:kotlin-compiler-embeddable:2.2.10")
     // API 36 tests require JDK 21; application bytecode remains Java 17.

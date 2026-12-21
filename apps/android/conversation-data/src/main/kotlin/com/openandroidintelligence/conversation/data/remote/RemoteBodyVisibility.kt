@@ -22,22 +22,24 @@ internal object RemoteBodyVisibility {
     fun isHidden(value: JsonValue, toolResult: Boolean = false): Boolean {
         return metadata(value).any { node ->
             hiddenFlags.any { node.flag(it) == true } ||
-                declaredRoles(node).any { role ->
-                    !(toolResult && role in toolResultKinds) && when (ContextInjectionFilter.classifySender(role)) {
-                        ContextInjectionFilter.SenderRole.USER, ContextInjectionFilter.SenderRole.ASSISTANT -> false
-                        else -> true
-                    }
-                } ||
+                declaredRoles(node).any { hiddenRole(it, toolResult) } ||
                 ContextInjectionFilter.isHiddenVisibility(node.text("visibility")) ||
                 ContextInjectionFilter.isHiddenVisibility(node.text("displayVisibility")) ||
                 ContextInjectionFilter.isHiddenContentBlockType(node.text("type")) ||
-                (node.text("messageType") ?: node.text("message_type") ?: node.text("kind"))?.let {
-                    !(toolResult && it in toolResultKinds) && ContextInjectionFilter.isInternalMessageType(it)
-                } == true ||
-                declaredSources(node).any {
-                    !(toolResult && it in toolResultKinds) && ContextInjectionFilter.isInjectedSourceKind(it)
-                }
+                hiddenKind(node, toolResult) || hiddenSource(node, toolResult)
         }
+    }
+
+    private fun hiddenRole(role: String, toolResult: Boolean) = !(toolResult && role in toolResultKinds) &&
+        ContextInjectionFilter.classifySender(role) !in setOf(ContextInjectionFilter.SenderRole.USER, ContextInjectionFilter.SenderRole.ASSISTANT)
+
+    private fun hiddenKind(node: JsonValue, toolResult: Boolean): Boolean {
+        val kind = node.text("messageType") ?: node.text("message_type") ?: node.text("kind") ?: return false
+        return !(toolResult && kind in toolResultKinds) && ContextInjectionFilter.isInternalMessageType(kind)
+    }
+
+    private fun hiddenSource(node: JsonValue, toolResult: Boolean) = declaredSources(node).any {
+        !(toolResult && it in toolResultKinds) && ContextInjectionFilter.isInjectedSourceKind(it)
     }
 
     fun allowsUserBlock(block: JsonValue, inheritsHumanSource: Boolean): Boolean {

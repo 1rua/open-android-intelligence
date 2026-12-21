@@ -1,6 +1,7 @@
 package com.openandroidintelligence.mobile.assistant
 
 import com.openandroidintelligence.conversation.state.WorkbenchController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -94,47 +95,78 @@ internal class AssistantConversationWorkspace(
         controllers[sessionToken]?.state?.value?.activeThreadId
 
     @Synchronized override fun close() {
-        closed = true
-        val owned = controllers.toMap()
-        val jobs = observers.values.toList()
-        controllers.clear()
-        detached.clear()
-        observers.clear()
+        val (owned, jobs) = detachAll()
         jobs.forEach(Job::cancel)
         owned.values.forEach(WorkbenchController::close)
-        owned.keys.forEach { token -> runCatching { onSessionReleased(token) } }
+        owned.keys.forEach(::notifyReleased)
         publishActiveWork()
     }
 
-    /**
-     * 账号/Agent 切换时关闭整个工作区。
-     *
-     * 与 [close] 不同，这里等待每个控制器把本地提交收尾；切换期间调用方被取消
-     * 也不能让旧会话的关闭半途而废，因此收尾阶段使用 [NonCancellable]。
-     */
+    @Synchronized private fun detachAll(): Pair<Map<String, WorkbenchController>, List<Job>> {
+        closed = true
+        val snapshot = controllers.toMap() to observers.values.toList()
+        controllers.clear()
+        detached.clear()
+        observers.clear()
+        return snapshot
+    }
+
+    /** 切换账号或 Agent 要先完成所有本地提交的收尾，再传播取消。 */
     suspend fun closeAndAwait() {
-        val (owned, jobs) = synchronized(this) {
-            if (closed && controllers.isEmpty()) return
-            closed = true
-            val snapshot = controllers.toMap() to observers.values.toList()
-            controllers.clear()
-            detached.clear()
-            observers.clear()
-            snapshot
-        }
+        val (owned, jobs) = detachAll()
         jobs.forEach(Job::cancel)
-        withContext(NonCancellable) {
-            owned.forEach { (token, controller) ->
-                try {
-                    controller.closeAndAwait()
-                } catch (_: Throwable) {
-                    // 收尾失败仍要释放；同步 close 至少停止事件订阅与后台任务。
-                    runCatching { controller.close() }
+        var cancellation: CancellationException? = null
+        try {
+            withContext(NonCancellable) {
+                for ((token, controller) in owned) {
+                    try {
+                        try {
+                            closeController(controller)
+                        } finally {
+                            notifyReleased(token)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        if (cancellation == null) cancellation = cancelled
+                    }
                 }
-                runCatching { onSessionReleased(token) }
             }
+        } finally {
+            publishActiveWork()
         }
-        publishActiveWork()
+        cancellation?.let { throw it }
+    }
+
+    private suspend fun closeController(controller: WorkbenchController) {
+        var finished = false
+        try {
+            cleanup {
+                controller.closeAndAwait()
+                finished = true
+            }
+        } finally {
+            // 收尾失败仍要释放，同步关闭至少停止事件订阅与后台任务。
+            if (!finished) cleanup(controller::close)
+        }
+    }
+
+    private fun notifyReleased(token: String) = cleanup { onSessionReleased(token) }
+
+    private inline fun cleanup(block: () -> Unit) {
+        try {
+            block()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: IllegalStateException) {
+            reportReleaseFailure(failure)
+        } catch (failure: IllegalArgumentException) {
+            reportReleaseFailure(failure)
+        } catch (failure: java.io.IOException) {
+            reportReleaseFailure(failure)
+        }
+    }
+
+    private fun reportReleaseFailure(failure: Exception) {
+        java.util.logging.Logger.getLogger("AssistantWorkspace").warning("ASSISTANT_RELEASE_FAILED:" + failure.javaClass.simpleName)
     }
 
     @Synchronized private fun closeIfDetachedIdle(sessionToken: String, controller: WorkbenchController) {
@@ -147,7 +179,7 @@ internal class AssistantConversationWorkspace(
         detached -= sessionToken
         observers.remove(sessionToken)?.cancel()
         controller.close()
-        runCatching { onSessionReleased(sessionToken) }
+        notifyReleased(sessionToken)
         publishActiveWork()
     }
 

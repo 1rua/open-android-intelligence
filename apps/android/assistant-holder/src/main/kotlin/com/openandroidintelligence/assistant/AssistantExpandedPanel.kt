@@ -52,6 +52,11 @@ import com.openandroidintelligence.ui.design.isReduced
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.BoxWithConstraintsScope
+import androidx.compose.runtime.MutableState
+import androidx.compose.ui.unit.Dp
 
 /** 展开面板根节点：整块「会话框 + 输入栏」的测量边界。 */
 internal const val ASSISTANT_EXPANDED_PANEL_TAG = "assistant-expanded-panel"
@@ -135,46 +140,9 @@ internal fun <T> AssistantExpandedPanel(
     itemContent: @Composable LazyItemScope.(T) -> Unit,
 ) {
     val reduceMotion = LocalMotionPolicy.current.isReduced
-    val density = LocalDensity.current
-    val configuration = LocalConfiguration.current
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
-
-    // 跟随开关归面板所有：收起再展开时用户仍停留在原来的阅读位置，
-    // 只有「确实回到最新」或点了按钮才恢复自动贴底。
-    var followLatest by rememberSaveable { mutableStateOf(true) }
-    val atLatest by remember(listState) {
-        derivedStateOf { AssistantSessionWindowPolicy.shouldFollowLatest(listState) }
-    }
-
-    // 手指一落下就停止跟随，避免流式输出在用户阅读时继续把内容往下拽。
-    val dragging by listState.interactionSource.collectIsDraggedAsState()
-    LaunchedEffect(dragging) {
-        if (dragging) followLatest = false
-    }
-    // 用户自己滑回最新处（或点按钮滚回）后恢复跟随，避免「已经贴底却还显示回到最新」。
-    LaunchedEffect(listState) {
-        snapshotFlow {
-            listState.isScrollInProgress to AssistantSessionWindowPolicy.shouldFollowLatest(listState)
-        }.distinctUntilChanged().collect { (scrolling, latest) ->
-            if (!scrolling) followLatest = latest
-        }
-    }
-
-    // 尾巴身份而不是条目数：流式输出可能不新增条目，但最后一条的身份会变。
-    val tailSignature = messages.size to messages.lastOrNull()?.let { message ->
-        itemKey?.invoke(message) ?: message
-    }
-    var previousTailSignature by remember { mutableStateOf(tailSignature) }
-    LaunchedEffect(tailSignature) {
-        if (tailSignature == previousTailSignature) return@LaunchedEffect
-        // 先记录再判断：用户正在看历史时新消息同样要「已知」，否则回到最新后
-        // 下一条消息会被误判成第一次出现而少一次贴底。
-        previousTailSignature = tailSignature
-        if (!followLatest || messages.isEmpty()) return@LaunchedEffect
-        if (reduceMotion) listState.scrollToItem(0) else listState.animateScrollToItem(0)
-    }
-
+    val following = rememberPanelFollow(listState, messages, itemKey, reduceMotion)
     AnimatedVisibility(
         visible = expanded,
         enter = expandVertically(
@@ -188,124 +156,172 @@ internal fun <T> AssistantExpandedPanel(
         modifier = modifier,
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            // 上限只有一个计算点：
-            // - 宿主显式给了可用高度 → 用它算一次（它未扣 inset、未乘 0.7）；
-            // - 否则用本条目的测量约束；无穷大时退回屏幕高度，保证 LazyColumn 有界。
-            val baseHeightPx = availableHeightPx ?: if (constraints.maxHeight == Constraints.Infinity) {
-                with(density) { configuration.screenHeightDp.dp.toPx() }.roundToInt()
-            } else {
-                with(density) { maxHeight.toPx() }.roundToInt()
-            }
-            val imeHeightPx = WindowInsets.ime.getBottom(density)
-            val topInsetPx = WindowInsets.safeDrawing.getTop(density)
-            val maxPanelHeight = with(density) {
-                AssistantSessionWindowPolicy
-                    .calculateMaxHeight(baseHeightPx, imeHeightPx, topInsetPx)
-                    .toDp()
-            }
-
+            val maxPanelHeight = panelHeight(availableHeightPx)
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = maxPanelHeight)
-                    .testTag(ASSISTANT_EXPANDED_PANEL_TAG),
+                Modifier.fillMaxWidth().heightIn(max = maxPanelHeight).testTag(ASSISTANT_EXPANDED_PANEL_TAG),
             ) {
-                Surface(
-                    shape = ConversationBoxShape,
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    contentColor = MaterialTheme.colorScheme.onSurface,
-                    border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
-                    // 会话框吃掉上限内除输入栏外的全部高度：整块面板永远不超过上限，
-                    // 内容再多也只在内部 LazyColumn 里滚动。
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .testTag(ASSISTANT_CONVERSATION_BOX_TAG),
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        if (header != null) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(
-                                        start = Dimensions.SpaceMedium,
-                                        end = Dimensions.SpaceMedium,
-                                        top = Dimensions.SpaceCompact,
-                                        bottom = Dimensions.SpaceSmall,
-                                    ),
-                            ) {
-                                header()
-                            }
-                        }
-                        if (messages.isEmpty() && emptyContent != null) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(Dimensions.SpaceMedium),
-                            ) {
-                                emptyContent()
-                            }
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .weight(1f),
-                            ) {
-                                LazyColumn(
-                                    state = listState,
-                                    // 反向布局：索引 0 是最新一条，永远贴着输入栏；
-                                    // 新消息追加时不需要整段跳转就可见。
-                                    reverseLayout = true,
-                                    contentPadding = PaddingValues(
-                                        // 横向必须留白：会话框是圆角的 Surface，会按形状裁剪；
-                                        // 没有内边距时气泡两侧会直接顶到卡片边缘被切掉。
-                                        start = Dimensions.TimelineHorizontal,
-                                        end = Dimensions.TimelineHorizontal,
-                                        top = Dimensions.SpaceSmall,
-                                        bottom = Dimensions.SpaceSmall,
-                                    ),
-                                    verticalArrangement = Arrangement.spacedBy(Dimensions.TimelineSpacing),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag(ASSISTANT_SESSION_LIST_TAG),
-                                ) {
-                                    items(
-                                        items = messages.asReversed(),
-                                        key = itemKey,
-                                        itemContent = itemContent,
-                                    )
-                                }
-                                ScrollToLatestButton(
-                                    visible = !atLatest && messages.isNotEmpty(),
-                                    onClick = {
-                                        followLatest = true
-                                        scope.launch {
-                                            if (reduceMotion) {
-                                                listState.scrollToItem(0)
-                                            } else {
-                                                listState.animateScrollToItem(0)
-                                            }
-                                        }
-                                    },
-                                    modifier = Modifier.align(Alignment.BottomCenter),
-                                )
-                            }
+                ConversationSurface(header) {
+                    if (messages.isEmpty() && emptyContent != null) {
+                        Box(Modifier.fillMaxWidth().padding(Dimensions.SpaceMedium)) { emptyContent() }
+                    } else {
+                        ConversationList(listState, messages, itemKey, itemContent) {
+                            following.value = true
+                            scope.launch { listState.scrollToLatest(reduceMotion) }
                         }
                     }
                 }
-                if (composer != null) {
-                    // 输入栏自带卡片外观（见 `AssistantCompactBar`）：这里不再套第二层
-                    // Surface，否则展开态会出现双边框/双圆角（需求 5.3「只有一个输入栏」）。
-                    // 标签仍由这一层提供，既有容器契约与测试保持不变。
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag(ASSISTANT_INPUT_BAR_TAG),
-                    ) {
-                        composer()
-                    }
-                }
+                if (composer != null) InputBar(composer)
             }
         }
+    }
+}
+
+@Composable
+private fun InputBar(composer: @Composable () -> Unit) {
+    // 紧凑输入栏自带卡片外观，外层只保留测量与测试标签。
+    Box(Modifier.fillMaxWidth().testTag(ASSISTANT_INPUT_BAR_TAG)) { composer() }
+}
+
+@Composable
+private fun <T> rememberPanelFollow(
+    listState: LazyListState, messages: List<T>, itemKey: ((T) -> Any)?, reduceMotion: Boolean,
+): MutableState<Boolean> {
+    // 跟随开关归面板所有：收起再展开时用户仍停留在原来的阅读位置，
+    // 只有「确实回到最新」或点了按钮才恢复自动贴底。
+    val following = rememberSaveable { mutableStateOf(true) }
+    // 手指一落下就停止跟随，避免流式输出在用户阅读时继续把内容往下拽。
+    val dragging by listState.interactionSource.collectIsDraggedAsState()
+    LaunchedEffect(dragging) {
+        if (dragging) following.value = false
+    }
+    // 用户自己滑回最新处（或点按钮滚回）后恢复跟随，避免「已经贴底却还显示回到最新」。
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            listState.isScrollInProgress to AssistantSessionWindowPolicy.shouldFollowLatest(listState)
+        }.distinctUntilChanged().collect { (scrolling, latest) ->
+            if (!scrolling) following.value = latest
+        }
+    }
+
+    // 尾巴身份而不是条目数：流式输出可能不新增条目，但最后一条的身份会变。
+    val tailSignature = messages.size to messages.lastOrNull()?.let { message ->
+        itemKey?.invoke(message) ?: message
+    }
+    var previousTailSignature by remember { mutableStateOf(tailSignature) }
+    LaunchedEffect(tailSignature) {
+        if (tailSignature == previousTailSignature) return@LaunchedEffect
+        // 先记录再判断：用户正在看历史时新消息同样要「已知」，否则回到最新后
+        // 下一条消息会被误判成第一次出现而少一次贴底。
+        previousTailSignature = tailSignature
+        if (!following.value || messages.isEmpty()) return@LaunchedEffect
+        listState.scrollToLatest(reduceMotion)
+    }
+    return following
+}
+
+private suspend fun LazyListState.scrollToLatest(reduceMotion: Boolean) {
+    if (reduceMotion) scrollToItem(0) else animateScrollToItem(0)
+}
+
+@Composable
+private fun BoxWithConstraintsScope.panelHeight(availableHeightPx: Int?): Dp {
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    // 上限只有一个计算点：
+    // - 宿主显式给了可用高度 → 用它算一次（它未扣 inset、未乘 0.7）；
+    // - 否则用本条目的测量约束；无穷大时退回屏幕高度，保证 LazyColumn 有界。
+    val baseHeightPx = availableHeightPx ?: if (constraints.maxHeight == Constraints.Infinity) {
+        with(density) { configuration.screenHeightDp.dp.toPx() }.roundToInt()
+    } else {
+        with(density) { maxHeight.toPx() }.roundToInt()
+    }
+    val imeHeightPx = WindowInsets.ime.getBottom(density)
+    val topInsetPx = WindowInsets.safeDrawing.getTop(density)
+    return with(density) {
+        AssistantSessionWindowPolicy
+            .calculateMaxHeight(baseHeightPx, imeHeightPx, topInsetPx)
+            .toDp()
+    }
+}
+
+@Composable
+private fun ColumnScope.ConversationSurface(header: (@Composable () -> Unit)?, body: @Composable ColumnScope.() -> Unit) {
+    Surface(
+        shape = ConversationBoxShape,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
+        // 会话框吃掉上限内除输入栏外的全部高度：整块面板永远不超过上限，
+        // 内容再多也只在内部 LazyColumn 里滚动。
+        modifier = Modifier
+            .fillMaxWidth()
+            .weight(1f)
+            .testTag(ASSISTANT_CONVERSATION_BOX_TAG),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            if (header != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            start = Dimensions.SpaceMedium,
+                            end = Dimensions.SpaceMedium,
+                            top = Dimensions.SpaceCompact,
+                            bottom = Dimensions.SpaceSmall,
+                        ),
+                ) {
+                    header()
+                }
+            }
+            body()
+        }
+    }
+}
+
+@Composable
+private fun <T> ColumnScope.ConversationList(
+    listState: LazyListState,
+    messages: List<T>,
+    itemKey: ((T) -> Any)?,
+    itemContent: @Composable LazyItemScope.(T) -> Unit,
+    onLatest: () -> Unit,
+) {
+    val atLatest by remember(listState) {
+        derivedStateOf { AssistantSessionWindowPolicy.shouldFollowLatest(listState) }
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .weight(1f),
+    ) {
+        LazyColumn(
+            state = listState,
+            // 反向布局：索引 0 是最新一条，永远贴着输入栏；
+            // 新消息追加时不需要整段跳转就可见。
+            reverseLayout = true,
+            contentPadding = PaddingValues(
+                // 横向必须留白：会话框是圆角的 Surface，会按形状裁剪；
+                // 没有内边距时气泡两侧会直接顶到卡片边缘被切掉。
+                start = Dimensions.TimelineHorizontal,
+                end = Dimensions.TimelineHorizontal,
+                top = Dimensions.SpaceSmall,
+                bottom = Dimensions.SpaceSmall,
+            ),
+            verticalArrangement = Arrangement.spacedBy(Dimensions.TimelineSpacing),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag(ASSISTANT_SESSION_LIST_TAG),
+        ) {
+            items(
+                items = messages.asReversed(),
+                key = itemKey,
+                itemContent = itemContent,
+            )
+        }
+        ScrollToLatestButton(
+            visible = !atLatest && messages.isNotEmpty(),
+            onClick = onLatest,
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
     }
 }

@@ -37,6 +37,14 @@ class RemotePrefetchNetwork(private val connectivity: ConnectivityManager, val n
         if (!isAvailable()) throw RemoteRpcException("HISTORY_PREFETCH_WIFI_LOST")
     }
 
+    /** 普通中继连接没有绑定任务 Wi-Fi，必须用实际本地地址排除蜂窝、VPN 和其他网络。 */
+    @Suppress("DEPRECATION") // 需要核对所有可见网络的地址，不能只检查默认网络。
+    internal fun acceptsRelay(address: InetAddress?): Boolean {
+        if (address == null || !isAvailable() || connectivity.activeNetwork != network) return false
+        if (address !in addressesOf(network)) return false
+        return connectivity.allNetworks.none { it != network && address in addressesOf(it) }
+    }
+
     internal fun rtcNetwork(): RemotePrefetchRtcNetwork {
         requireRtcAvailable()
         return RemotePrefetchRtcNetwork(::canUseRtc, ::wifiAddresses)

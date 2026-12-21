@@ -9,12 +9,11 @@ import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicLong
 
 /** 同一控制连接可承载多个隧道。此处只使用进程内代次，外部标识不进日志。 */
-internal class RemoteSignalTrace(role: RemoteRole, push: Boolean, prefetch: Boolean) {
+internal class RemoteSignalTrace(role: RemoteRole, prefetch: Boolean) {
     val epoch = nextEpoch.incrementAndGet()
     private val owner = when {
-        push -> "PUSH"
         prefetch -> "PREFETCH"
-        role == RemoteRole.HOST -> "VIRTUAL_HOST"
+        role == RemoteRole.HOST -> "HOST"
         else -> "CLIENT"
     }
     private val common = mapOf("controlEpoch" to epoch, "role" to owner)

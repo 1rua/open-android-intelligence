@@ -1,27 +1,20 @@
 name: Android test lane
 description: >-
-  Runs one Android test lane: checkout, JDK, SDK, Gradle, fixture restore,
-  a single Gradle invocation, and failure-evidence upload.
+  共用 Android 工具链和缓存，独立执行各变体的过滤任务并保存失败报告。
 
-# 为什么是一个 composite action 而不是复制 8 份 YAML：
-# 每个 lane 的差异只有「跑哪些任务」和「是否需要签名插件」，其余全部相同。
-# 复制粘贴会让「某个 lane 忘了下载 fixture」这类错误只在 CI 上暴露。
+# 统一各测试通道的工具版本、依赖恢复、Gradle 参数和失败报告。
 
 inputs:
   lane:
     description: Lane passed to tools/ci/android_tasks.py --group/--shard.
     required: true
-  wasm-artifact:
-    description: >-
-      Artifact name holding the compiled reference WASM plugins. Only the app and
-      play lanes read those payloads; module lanes pass an empty value and skip
-      the download, which keeps them off the fixture build's critical path.
-    required: false
-    default: ''
   app-sections:
     description: >-
-      Comma-separated app-test sections to run for the `app-pr` lane, taken from
-      the impact analysis. Empty means every section; "core" is always included.
+      变更涉及的 App 分组。日常 PR 保留手机组，完整 App 通道始终包含 core。
+    required: false
+    default: ''
+  app-checks:
+    description: 逗号分隔的变体行为检查分组。
     required: false
     default: ''
   test-parallel-forks:
@@ -64,23 +57,23 @@ runs:
     # has checked out the repository, because the action's own files come from
     # that checkout.
 
-    - name: 安装固定Remote服务端测试的Node
-      if: inputs.lane == 'android-gateway'
+    - name: 安装固定 Remote 服务端测试的 Node
+      id: remote_node
+      if: inputs.lane == 'android-gateway' || contains(inputs.app-checks, 'standby') || contains(inputs.app-sections, 'phone') || (inputs.lane == 'app-pr' && !inputs.app-sections)
       uses: actions/setup-node@v7
       with:
         node-version: '24.18.0'
         cache: npm
-        cache-dependency-path: tools/remote-server/package-lock.json
+        cache-dependency-path: |
+          tools/remote-server/package-lock.json
+          tools/remote-interop/package-lock.json
 
-    - name: 安装固定Remote服务端隔离依赖
-      if: inputs.lane == 'android-gateway'
+    - name: 安装固定 Remote 服务端和互通测试的隔离依赖
+      if: steps.remote_node.outcome == 'success'
       shell: bash
-      run: npm ci --prefix tools/remote-server --prefer-offline --no-audit --fund=false
-
-    - name: 安装官方客户端与手机Host互通隔离依赖
-      if: inputs.lane == 'android-gateway'
-      shell: bash
-      run: npm ci --prefix tools/remote-interop --prefer-offline --no-audit --fund=false
+      run: |
+        npm ci --prefix tools/remote-server --prefer-offline --no-audit --fund=false
+        npm ci --prefix tools/remote-interop --prefer-offline --no-audit --fund=false
 
     - name: Set up JDK 21
       uses: actions/setup-java@v6
@@ -110,7 +103,7 @@ runs:
     # user.home 重定向到 apps/android/.gradle/robolectric-home，两处路径一并缓存，
     # 并按 lane 隔离键名避免轻量通道先命中后锁死完整 SDK 缓存。
     - name: Cache Robolectric runtime jars
-      if: inputs.lane != 'phone-mcp-interop' && inputs.lane != 'app-compile'
+      if: inputs.lane != 'app-compile' || contains(inputs.app-sections, 'phone') || inputs.app-checks != ''
       uses: actions/cache@v4
       with:
         path: |
@@ -124,13 +117,6 @@ runs:
         # 即使单条测试失败也保留已下载的 Robolectric 运行时依赖，避免下次重跑反复冲击 Maven Central 触发 429。
         save-always: true
 
-    - name: Restore the WASM fixtures
-      if: inputs.wasm-artifact != ''
-      uses: actions/download-artifact@v8
-      with:
-        name: ${{ inputs.wasm-artifact }}
-        path: plugins/target/wasm32-unknown-unknown/release
-
     - name: Install the Gradle wrapper
       shell: bash
       working-directory: apps/android
@@ -143,6 +129,7 @@ runs:
         LC_ALL: C.UTF-8
         OAI_TEST_PARALLEL_FORKS: ${{ inputs.test-parallel-forks }}
         OAI_APP_SECTIONS: ${{ inputs.app-sections }}
+        OAI_APP_CHECKS: ${{ inputs.app-checks }}
         OAI_APP_JVM_MODE: ${{ inputs.app-jvm-mode }}
         OAI_APP_TEST_SEED: ${{ inputs.app-test-seed }}
         OAI_APP_JIT: ${{ inputs.app-jit }}
@@ -151,20 +138,11 @@ runs:
       run: |
         set -euo pipefail
         case "${{ inputs.lane }}" in
-          phone-mcp-interop)
-            # 使用同一 checkout、JDK/SDK/Gradle 缓存，先编译当前源码再运行原工具。
-            node ../../tools/remote/phone-mcp-interop.ts
-            exit 0
-            ;;
-          android-device|android-platform|android-notifications|android-conversation|android-gateway|android-plugins)
+          android-platform|android-storage|android-conversation|android-gateway)
             planner=(python3 ../../tools/ci/android_tasks.py --group modules --lane "${{ inputs.lane }}")
             ;;
           app-pr)
-            if [ -n "${OAI_APP_SECTIONS:-}" ]; then
-              planner=(python3 ../../tools/ci/android_tasks.py --group app-pr --sections "$OAI_APP_SECTIONS")
-            else
-              planner=(python3 ../../tools/ci/android_tasks.py --group app-pr)
-            fi
+            planner=(python3 ../../tools/ci/android_tasks.py --group app-pr --sections "$OAI_APP_SECTIONS")
             case "$OAI_APP_JVM_MODE" in
               isolated) ;;
               reuse) planner+=(--jvm-reuse --seed "$OAI_APP_TEST_SEED") ;;
@@ -172,7 +150,7 @@ runs:
             esac
             ;;
           app-compile)
-            planner=(python3 ../../tools/ci/android_tasks.py --group app-compile)
+            planner=(python3 ../../tools/ci/android_tasks.py --group app-compile --sections "$OAI_APP_SECTIONS")
             ;;
           play)
             planner=(python3 ../../tools/ci/android_tasks.py --group play)
@@ -183,32 +161,38 @@ runs:
             ;;
         esac
 
-        # `mapfile` returns success even when its producer fails, so a planner
-        # rejection would yield an empty array and Gradle would run its default
-        # `help` task — reporting a green lane that tested nothing. Capture the
-        # output first and check both the exit status and the result.
-        if ! planned="$("${planner[@]}")"; then
-          echo "::error::Task planner failed for lane '${{ inputs.lane }}'"
-          exit 1
-        fi
-        mapfile -t args <<< "$planned"
-        # `mapfile` on a single empty line yields one empty element.
-        if [ "${#args[@]}" -eq 0 ] || [ -z "${args[0]:-}" ]; then
-          echo "::error::Task planner produced no tasks for lane '${{ inputs.lane }}'"
-          exit 1
-        fi
+        # 分别检查规划器退出状态和非空参数，防止空任务令 Gradle 执行默认 help 后误报通过。
+        run_planned_tasks() {
+          local planned
+          local -a args command
+          if ! planned="$("$@")"; then
+            echo "::error::Task planner failed for lane '${{ inputs.lane }}'"
+            exit 1
+          fi
+          mapfile -t args <<< "$planned"
+          if [ "${#args[@]}" -eq 0 ] || [ -z "${args[0]:-}" ]; then
+            echo "::error::Task planner produced no tasks for lane '${{ inputs.lane }}'"
+            exit 1
+          fi
 
-        printf 'gradle %s\n' "${args[*]}"
-        command=(./gradlew "${args[@]}" -Poai.testParallelForks="$OAI_TEST_PARALLEL_FORKS" --stacktrace)
-        if [ "${{ inputs.lane }}" = "app-pr" ]; then
-          command+=(-Poai.testJit="$OAI_APP_JIT" -Poai.testGc="$OAI_APP_GC")
-        fi
-        if [ "$OAI_APP_PERFORMANCE" = "true" ]; then
-          command+=(-Poai.testPerformance=true --profile --info --console=plain)
-          python3 ../../tools/ci/android_app_performance.py run \
-            --output app/build/reports/app-performance -- "${command[@]}"
-        else
-          "${command[@]}"
+          printf 'gradle %s\n' "${args[*]}"
+          command=(./gradlew "${args[@]}" -Poai.testParallelForks="$OAI_TEST_PARALLEL_FORKS" --stacktrace)
+          if [ "${{ inputs.lane }}" = "app-pr" ]; then
+            command+=(-Poai.testJit="$OAI_APP_JIT" -Poai.testGc="$OAI_APP_GC")
+          fi
+          if [ "$OAI_APP_PERFORMANCE" = "true" ]; then
+            command+=(-Poai.testPerformance=true --profile --info --console=plain)
+            python3 ../../tools/ci/android_app_performance.py run \
+              --output app/build/reports/app-performance -- "${command[@]}"
+          else
+            "${command[@]}"
+          fi
+        }
+
+        run_planned_tasks "${planner[@]}" --checks "$OAI_APP_CHECKS"
+        # 过滤条件不能跨任务共享。定向 Play 复用同一工具链，失败和报告均归入当前门禁。
+        if [[ "${{ inputs.lane }}" == app-compile && -n "$OAI_APP_CHECKS" ]]; then
+          run_planned_tasks python3 ../../tools/ci/android_tasks.py --group play-checks --checks "$OAI_APP_CHECKS"
         fi
 
     - name: 汇总 App 性能与用例清单

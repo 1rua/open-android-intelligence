@@ -156,7 +156,6 @@ class RemoteHistoryPrefetchCredentialsTest {
         assertEquals(fixture.client.revision, fixture.readClient().revision)
         assertEquals(fixture.host.revision, fixture.readHost().revision)
         assertNull(fixture.vault.roleFailures(fixture.account).clientStop)
-        assertNull(fixture.vault.roleFailures(fixture.account).hostStop)
     }
 
     private class Fixture(origin: String = "https://remote.example", clientTokens: RemoteTokenPair = tokens("old", NOW - 1)) {

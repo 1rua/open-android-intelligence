@@ -33,25 +33,7 @@ class WorkbenchPersistenceThreadTest {
                 replyTimeouts=WorkbenchController.ReplyTimeouts(enabled=false))
         }
         try {
-            withContext(ui) { controller.openThread("conv_io") }
-            withTimeout(5_000) { persistence.coldReadStarted.await() }
-            withContext(ui) {
-                assertEquals(Loadable.Loading,controller.state.value.timeline)
-                controller.editDraft("恢复完成前保留的新草稿")
-                controller.sendDraft()
-                assertTrue("磁盘历史尚未恢复时不能提交消息",host.sent.isEmpty())
-            }
-            persistence.coldReadGate.countDown()
-            withTimeout(5_000) { controller.state.first { state ->
-                state.timeline is Loadable.Ready && state.hasRecoverableSubmissions
-            } }
-            withContext(ui) {
-                val rows=(controller.state.value.timeline as Loadable.Ready).value
-                assertEquals(listOf("已保存的旧消息"),rows.map { it.text })
-                assertEquals("恢复完成前保留的新草稿",controller.state.value.draft)
-                controller.editDraft("新的已确认提交")
-                controller.sendDraft()
-            }
+            restoreBeforeSend(ui, controller, host, persistence)
             val sent=withTimeout(5_000) { host.submitted.await() }
             withTimeout(5_000) { controller.state.first { state ->
                 (state.timeline as? Loadable.Ready)?.value?.any { it.key=="server_${sent.clientMessageId.value}" } == true
@@ -74,6 +56,33 @@ class WorkbenchPersistenceThreadTest {
             controller.close()
             lifecycle.cancelAndJoin()
             ui.close()
+        }
+    }
+
+    private suspend fun restoreBeforeSend(
+        ui: CoroutineDispatcher,
+        controller: WorkbenchController,
+        host: Host,
+        persistence: ThreadCheckingPersistence,
+    ) {
+        withContext(ui) { controller.openThread("conv_io") }
+        withTimeout(5_000) { persistence.coldReadStarted.await() }
+        withContext(ui) {
+            assertEquals(Loadable.Loading,controller.state.value.timeline)
+            controller.editDraft("恢复完成前保留的新草稿")
+            controller.sendDraft()
+            assertTrue("磁盘历史尚未恢复时不能提交消息",host.sent.isEmpty())
+        }
+        persistence.coldReadGate.countDown()
+        withTimeout(5_000) { controller.state.first { state ->
+            state.timeline is Loadable.Ready && state.hasRecoverableSubmissions
+        } }
+        withContext(ui) {
+            val rows=(controller.state.value.timeline as Loadable.Ready).value
+            assertEquals(listOf("已保存的旧消息"),rows.map { it.text })
+            assertEquals("恢复完成前保留的新草稿",controller.state.value.draft)
+            controller.editDraft("新的已确认提交")
+            controller.sendDraft()
         }
     }
 

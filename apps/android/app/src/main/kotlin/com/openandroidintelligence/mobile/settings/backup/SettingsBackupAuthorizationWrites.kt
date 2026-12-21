@@ -1,17 +1,17 @@
 package com.openandroidintelligence.mobile.settings.backup
 
-import com.openandroidintelligence.kernel.CapabilityPolicy
-import com.openandroidintelligence.kernel.PairingGrantState
-import com.openandroidintelligence.kernel.PairingGrantStateHolder
-import com.openandroidintelligence.notification.control.NotificationPolicyPort
-import com.openandroidintelligence.notification.control.NotificationPolicySnapshot
-import com.openandroidintelligence.notification.control.NotificationPolicyUpdate
-import com.openandroidintelligence.notification.control.NotificationPolicyUpdateOutcome
+import com.openandroidintelligence.mobile.phone.CapabilityPolicy
+import com.openandroidintelligence.mobile.phone.PhonePreferences
+import com.openandroidintelligence.mobile.phone.PhoneSettings
+import com.openandroidintelligence.mobile.phone.NotificationSelection
+import com.openandroidintelligence.mobile.phone.NotificationPolicySnapshot
+import com.openandroidintelligence.mobile.phone.NotificationPolicyUpdate
+import com.openandroidintelligence.mobile.phone.NotificationPolicyUpdateOutcome
 
 /** 失败回滚仅处理本次提交，版本冲突时保留权威的当前值。 */
 internal class SettingsBackupAuthorizationWrites(
-    private val notificationPolicy: NotificationPolicyPort,
-    private val grants: PairingGrantStateHolder,
+    private val notificationPolicy: NotificationSelection,
+    private val grants: PhoneSettings,
 ) {
     private var notificationRestore: NotificationPolicyUpdate? = null
     private var capabilityRestore: CapabilityRestore? = null
@@ -21,7 +21,7 @@ internal class SettingsBackupAuthorizationWrites(
         notificationRestore = NotificationPolicyUpdate(committed.revision, packageIds = before.packageIds)
     }
 
-    fun commitCapabilities(before: PairingGrantState, changed: Map<String, CapabilityPolicy>): Boolean {
+    fun commitCapabilities(before: PhonePreferences, changed: Map<String, CapabilityPolicy>): Boolean {
         capabilityWritePending = true
         val committed = grants.compareAndSetCapabilityPolicies(before.revision, changed)
         capabilityWritePending = false
@@ -57,10 +57,6 @@ internal data class MergedCapabilityPolicies(
  *
  * 两条不可动摇的规则：
  * 1. 只写回本机**真实存在**的声明（`installed`），文件里多出来的键不创建条目；
- * 2. 本机基线**必须来自授权权威**（`baselineOf`）。没有显式条目的能力在
- *    `PairingGrantStateHolder.capabilityPolicy()` 里是 `CapabilityPolicy()`（`enabled = true`），
- *    能否真正执行由既有的原语授权检查决定。若在这里自己造一个 `enabled = false`，
- *    导入会把「默认开启」的能力悄悄关掉，与「总开关沿用本机值」的承诺正好相反。
  */
 internal fun mergeCapabilityPolicies(
     incoming: Map<String, CapabilityPolicyValue>,

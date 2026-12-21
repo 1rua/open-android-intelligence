@@ -24,6 +24,8 @@ internal interface RemoteRtcPeerSession : AutoCloseable {
     suspend fun acceptAnswer(sdp: String)
     fun acceptIce(value: JsonValue.JObject)
     suspend fun selectedTransport(): String
+    suspend fun verifyPrefetchRoute(network: RemotePrefetchNetwork): () -> Boolean =
+        throw RemoteRpcException("HISTORY_PREFETCH_RTC_WIFI_UNAVAILABLE")
     suspend fun sendPrefetchCiphertext(carrier: RtcDataChannelTransport, bytes: ByteArray): Unit =
         throw RemoteRpcException("HISTORY_PREFETCH_RTC_WIFI_UNAVAILABLE")
     suspend fun awaitOpen(): RtcDataChannelTransport
@@ -54,6 +56,7 @@ internal class RemoteRtcPeer(
     private val boundary = RemoteRtcCallbackBoundary(
         cleanup = ::cleanupNative, onClosing = ::onClosing, executor = channelTasks,
     )
+    private val sharedPrefetchRoute = SharedPrefetchRtcRoute()
     private val transportObserver = RtcTransportObserver(scope, boundary, channelTasks, ::readSelectedTransport)
     override val observedTransport: StateFlow<RemoteTransportType?> = transportObserver.observedTransport
     private lateinit var factory: PeerConnectionFactory
@@ -111,6 +114,7 @@ internal class RemoteRtcPeer(
             }
         }
         override fun onSelectedCandidatePairChanged(event: CandidatePairChangeEvent) {
+            sharedPrefetchRoute.changed()
             prefetchRoute?.invalidate()
             transportObserver.requestRefresh()
             diagnostics.observeSelectedPairChange()
@@ -157,6 +161,11 @@ internal class RemoteRtcPeer(
         }
         boundary.native { peer.addIceCandidate(candidate) }
     }
+    override suspend fun verifyPrefetchRoute(network: RemotePrefetchNetwork): () -> Boolean {
+        val route = sharedPrefetchRoute.verify(network.rtcNetwork(), ::readStats)
+        return { !boundary.isClosed && route() }
+    }
+
     override suspend fun selectedTransport(): String = transportObserver.selectedTransport()
 
     override suspend fun sendPrefetchCiphertext(carrier: RtcDataChannelTransport, bytes: ByteArray) =

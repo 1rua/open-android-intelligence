@@ -30,11 +30,8 @@ import com.openandroidintelligence.gateway.remote.network.AuthenticatedRemotePee
 import com.openandroidintelligence.gateway.remote.network.RemoteHostDevice
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
-import com.openandroidintelligence.gateway.remote.runtime.RemoteHostConnectionState
-import com.openandroidintelligence.kernel.*
 import com.openandroidintelligence.mobile.assistant.AssistantHandoffResult
 import com.openandroidintelligence.mobile.assistant.AssistantHandoffTarget
-import com.openandroidintelligence.mobile.plugins.thirdPartyOnlyHost
 import com.openandroidintelligence.ui.resources.R as UiR
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -206,12 +203,8 @@ class RemoteRootInteractionTest {
 
     @Test fun connectionSettingsLogoutRequiresConfirmationAndCancellationPreservesTheAccount() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        val audit = AndroidAuditStore(InMemoryAuditSink())
-        val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
-        val trust = DeveloperTrustMode()
-        val host = thirdPartyOnlyHost(context, grants, trust, NativePluginLoader(trust), "logout-ui-test")
         val account = TestAccount()
-        val runtime = RemoteRuntime(context, scope, host, grants, accountFactory = { account })
+        val runtime = RemoteRuntime(context, scope, accountFactory = { account })
         try {
             compose.setContent {
                 LaunchedEffect(runtime) { runtime.restoreSessionIfAvailable().join() }
@@ -247,7 +240,6 @@ class RemoteRootInteractionTest {
     private class TestAccount : RemoteAccountConnection {
         override val account = MutableStateFlow<RemoteActiveAccount?>(null)
         override val state = MutableStateFlow(RemoteAccountConnectionState.READY)
-        override val hostState = MutableStateFlow(RemoteHostConnectionState.STOPPED)
         var logouts = 0
         override suspend fun login(origin: String, email: String, password: String): RemoteLoginResult = error("不执行真实登录")
         override suspend fun restore() = RemoteActiveAccount("https://ui-logout.example", "ui-account", 1).also { account.value = it }

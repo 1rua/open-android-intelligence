@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shlex
 import shutil
@@ -10,7 +11,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .adb_command import E2EDeviceError, clear_before_launch, run_adb_command
+from .adb_command import E2EDeviceError, run_adb_command
+from .device_apps import DEFAULT_APK_REL_PATH, DEFAULT_APP_ACTIVITY, DEFAULT_APP_PACKAGE, DeviceApps
+from .device_emulator import DeviceEmulator
 from .layout_pruner import (
     SemanticNode,
     prune_android_cli_json,
@@ -18,12 +21,7 @@ from .layout_pruner import (
 )
 from .project_paths import resolve_repo_root, resolve_toolchains_root
 
-# Android 应用默认包名与主启动入口（见 AndroidManifest.xml）
-DEFAULT_APP_PACKAGE = "com.openandroidintelligence.mobile"
-DEFAULT_APP_ACTIVITY = ".MainActivityThemed"
-DEFAULT_APK_REL_PATH = Path(
-    "apps/android/app/build/outputs/apk/full/debug/app-full-debug.apk"
-)
+__all__ = ["AdbAndroidDriver", "DEFAULT_APP_ACTIVITY", "DEFAULT_APP_PACKAGE", "DEFAULT_APK_REL_PATH", "E2EDeviceError"]
 
 
 def _encode_adb_input_text(text: str) -> str:
@@ -33,7 +31,7 @@ def _encode_adb_input_text(text: str) -> str:
     return shlex.quote(encoded)
 
 
-class AdbAndroidDriver:
+class AdbAndroidDriver(DeviceApps, DeviceEmulator):
     """面向 Compose / Android 真机与模拟器的 ADB 底层驱动。"""
 
     def __init__(
@@ -59,19 +57,6 @@ class AdbAndroidDriver:
         if path_adb:
             return path_adb
         return "adb"
-
-    def _locate_emulator(self) -> str:
-        """定位 AVD emulator 可执行文件（优先 `.toolchains/android-sdk/emulator/emulator`）。"""
-        toolchains = resolve_toolchains_root(self.repo_root)
-        sdk_emu = toolchains / "android-sdk" / "emulator" / "emulator"
-        if sdk_emu.is_file() and os.access(sdk_emu, os.X_OK):
-            return str(sdk_emu)
-        path_emu = shutil.which("emulator")
-        if path_emu:
-            return path_emu
-        raise E2EDeviceError(
-            f"未找到 Android emulator 可执行文件（已检查 {sdk_emu} 与 PATH）"
-        )
 
     def _adb_base_cmd(self, with_serial: bool = True) -> list[str]:
         """构造带可选 `-s <serial>` 的基础 adb 命令前缀。"""
@@ -130,6 +115,37 @@ class AdbAndroidDriver:
         self.serial = devices[0]
         return self.serial
 
+    def _ready_error(self, timeout: float) -> str | None:
+        boot = self._run(["shell", "getprop", "sys.boot_completed"], check=False, timeout=timeout)
+        value = (boot.stdout or "").strip()
+        if boot.returncode == 0 and value == "1":
+            return None
+        if boot.returncode == 0 and not value:
+            ping = self._run(["shell", "true"], check=False, timeout=timeout)
+            if ping.returncode == 0:
+                return None
+            return (ping.stderr or ping.stdout or f"adb shell true 失败 (code={ping.returncode})").strip()
+        return (boot.stderr or f"sys.boot_completed={value!r} (code={boot.returncode})").strip()
+
+    def _probe_target(self, timeout: float) -> tuple[str | None, str]:
+        devices = self.list_connected_devices()
+        if self.serial and self.serial not in devices:
+            return None, f"目标设备 {self.serial} 暂不在线，当前在线设备: {devices}"
+        if not self.serial and len(devices) > 1:
+            raise E2EDeviceError(f"检测到多台在线设备 {devices}，请通过 --device 显式指定序列号")
+        if not devices:
+            return None, "未发现处于 device 状态的在线设备"
+        previous = self.serial
+        self.serial = self.serial or devices[0]
+        completed = False
+        try:
+            error = self._ready_error(timeout)
+            completed = True
+        finally:
+            if not completed:
+                self.serial = previous
+        return (self.serial, "") if error is None else (None, error)
+
     def wait_for_device(
         self, timeout: float = 30.0, poll_interval: float = 0.4
     ) -> str:
@@ -146,57 +162,9 @@ class AdbAndroidDriver:
                 )
             probe_timeout = min(self.command_timeout, max(1.0, remaining))
             try:
-                devices = self.list_connected_devices()
-                target: str | None = None
-                if self.serial:
-                    if self.serial in devices:
-                        target = self.serial
-                    else:
-                        last_error = (
-                            f"目标设备 {self.serial} 暂不在线，当前在线设备: {devices}"
-                        )
-                elif len(devices) == 1:
-                    target = devices[0]
-                elif len(devices) > 1:
-                    raise E2EDeviceError(
-                        f"检测到多台在线设备 {devices}，请通过 --device 显式指定序列号"
-                    )
-                else:
-                    last_error = "未发现处于 device 状态的在线设备"
-
+                target, last_error = self._probe_target(probe_timeout)
                 if target is not None:
-                    prev_serial = self.serial
-                    self.serial = target
-                    try:
-                        boot_proc = self._run(
-                            ["shell", "getprop", "sys.boot_completed"],
-                            check=False,
-                            timeout=probe_timeout,
-                        )
-                        boot_val = (boot_proc.stdout or "").strip()
-                        if boot_proc.returncode == 0 and boot_val == "1":
-                            return target
-                        if boot_proc.returncode == 0 and boot_val == "":
-                            ping_proc = self._run(
-                                ["shell", "true"],
-                                check=False,
-                                timeout=probe_timeout,
-                            )
-                            if ping_proc.returncode == 0:
-                                return target
-                            last_error = (
-                                ping_proc.stderr
-                                or ping_proc.stdout
-                                or f"adb shell true 失败 (code={ping_proc.returncode})"
-                            ).strip()
-                        else:
-                            last_error = (
-                                boot_proc.stderr
-                                or f"sys.boot_completed={boot_val!r} (code={boot_proc.returncode})"
-                            ).strip()
-                    except Exception:
-                        self.serial = prev_serial
-                        raise
+                    return target
             except E2EDeviceError as exc:
                 if "多台在线设备" in str(exc):
                     raise
@@ -209,104 +177,6 @@ class AdbAndroidDriver:
                 )
             time.sleep(min(max(0.01, float(poll_interval)), remaining))
 
-    def get_current_user_id(self) -> int | None:
-        """查询当前设备前台活动用户的整数 UID（支持多用户隔离场景）。"""
-        self.ensure_device_connected()
-        proc = self._run(
-            ["shell", "am", "get-current-user"],
-            check=False,
-            timeout=self.command_timeout,
-        )
-        if proc.returncode != 0:
-            return None
-        for raw_line in (proc.stdout or "").splitlines():
-            line = raw_line.strip()
-            if line and line.isascii() and line.isdigit():
-                return int(line)
-        return None
-
-    def _is_package_installed_for_user(
-        self, package: str, user_id: int | None
-    ) -> bool:
-        """检查指定用户下是否已安装目标包。"""
-        cmd = ["shell", "pm", "path"]
-        if user_id is not None:
-            cmd.extend(["--user", str(user_id)])
-        cmd.append(package)
-        proc = self._run(cmd, check=False, timeout=self.command_timeout)
-        return proc.returncode == 0 and "package:" in (proc.stdout or "")
-
-    def _install_existing_for_user(self, package: str, user_id: int) -> None:
-        """为指定活动用户启用设备上已安装的应用包。"""
-        cmd = ["shell", "pm", "install-existing", "--user", str(user_id), package]
-        proc = self._run(
-            cmd,
-            check=False,
-            timeout=max(self.command_timeout, 30.0),
-        )
-        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
-        lowered = combined.lower()
-        if (
-            proc.returncode != 0
-            or "failed" in lowered
-            or "exception" in lowered
-            or "doesn't exist" in lowered
-            or "error:" in lowered
-        ):
-            raise E2EDeviceError(
-                f"为用户 {user_id} 启用已安装应用失败 ({' '.join(cmd)}): {combined or f'code={proc.returncode}'}"
-            )
-
-    def is_package_installed(
-        self, package: str = DEFAULT_APP_PACKAGE, user_id: int | None = None
-    ) -> bool:
-        """检查当前活动用户（或显式指定用户）下是否已安装指定包名。"""
-        self.ensure_device_connected()
-        target_user = self.get_current_user_id() if user_id is None else user_id
-        return self._is_package_installed_for_user(package, target_user)
-
-    def install_apk_if_needed(
-        self,
-        apk_path: Path | str | None = None,
-        package: str = DEFAULT_APP_PACKAGE,
-        force: bool = False,
-        user_id: int | None = None,
-    ) -> bool:
-        """按需将调试 APK 安装到当前活动用户；返回 True 表示实际执行了安装。"""
-        self.ensure_device_connected()
-        target_user = self.get_current_user_id() if user_id is None else user_id
-        target_apk = (
-            Path(apk_path) if apk_path is not None else self.repo_root / DEFAULT_APK_REL_PATH
-        )
-        if not target_apk.is_absolute():
-            target_apk = (self.repo_root / target_apk).resolve()
-
-        already_installed = self._is_package_installed_for_user(package, target_user)
-        if already_installed and not force:
-            return False
-
-        if not target_apk.is_file():
-            # 若本地无 APK 构建产物但设备主用户已安装，尝试为当前多用户直接启用现有包
-            if (
-                not force
-                and target_user is not None
-                and self._is_package_installed_for_user(package, None)
-            ):
-                self._install_existing_for_user(package, target_user)
-                if self._is_package_installed_for_user(package, target_user):
-                    return True
-            raise E2EDeviceError(f"未找到待安装 APK 文件: {target_apk}")
-
-        install_timeout = max(self.command_timeout, 90.0)
-        self._run(
-            ["install", "-r", "-d", str(target_apk)], timeout=install_timeout
-        )
-        if target_user is not None and not self._is_package_installed_for_user(
-            package, target_user
-        ):
-            self._install_existing_for_user(package, target_user)
-        return True
-
     def dump_semantics(self) -> list[SemanticNode]:
         """采集并精简当前屏幕的无障碍语义树。
 
@@ -317,45 +187,11 @@ class AdbAndroidDriver:
         self.ensure_device_connected()
         errors: list[str] = []
 
-        # 策略 1：直接将 XML 流式导出至 stdout（无设备端落盘开销）
-        try:
-            proc = self._run(
-                ["exec-out", "uiautomator", "dump", "/dev/tty"],
-                check=False,
-                timeout=self.command_timeout,
-            )
-            if "<hierarchy" in (proc.stdout or ""):
-                nodes = prune_layout_xml(proc.stdout)
-                if nodes:
-                    return nodes
-                errors.append("uiautomator /dev/tty 解析结果为空")
-            else:
-                errors.append(
-                    f"uiautomator /dev/tty 未返回 hierarchy (code={proc.returncode})"
-                )
-        except E2EDeviceError as exc:
-            errors.append(str(exc))
-
-        # 策略 2：回退到设备固定路径文件覆盖写入后再读取
-        dump_remote = "/sdcard/window_dump.xml"
-        try:
-            self._run(
-                ["shell", "uiautomator", "dump", dump_remote],
-                timeout=self.command_timeout,
-            )
-            cat_proc = self._run(
-                ["exec-out", "cat", dump_remote], timeout=self.command_timeout
-            )
-            if "<hierarchy" in (cat_proc.stdout or ""):
-                nodes = prune_layout_xml(cat_proc.stdout)
-                if nodes:
-                    return nodes
-                errors.append("window_dump.xml 解析结果为空")
-            else:
-                errors.append("window_dump.xml 未包含 hierarchy 根节点")
-        except E2EDeviceError as exc:
-            errors.append(str(exc))
-
+        for probe in (self._stream_layout, self._file_layout):
+            try:
+                return probe()
+            except E2EDeviceError as exc:
+                errors.append(str(exc))
         # 策略 3：回退到 `android layout` CLI JSON
         if self._android_cli:
             cmd = [self._android_cli, "layout", "--full"]
@@ -381,6 +217,26 @@ class AdbAndroidDriver:
 
         raise E2EDeviceError(f"无法采集界面语义树: {'; '.join(errors)}")
 
+    def _stream_layout(self) -> list[SemanticNode]:
+        proc = self._run(["exec-out", "uiautomator", "dump", "/dev/tty"], check=False, timeout=self.command_timeout)
+        if "<hierarchy" not in (proc.stdout or ""):
+            raise E2EDeviceError(f"uiautomator /dev/tty 未返回 hierarchy (code={proc.returncode})")
+        nodes = prune_layout_xml(proc.stdout)
+        if not nodes:
+            raise E2EDeviceError("uiautomator /dev/tty 解析结果为空")
+        return nodes
+
+    def _file_layout(self) -> list[SemanticNode]:
+        dump_remote = "/sdcard/window_dump.xml"
+        self._run(["shell", "uiautomator", "dump", dump_remote], timeout=self.command_timeout)
+        proc = self._run(["exec-out", "cat", dump_remote], timeout=self.command_timeout)
+        if "<hierarchy" not in (proc.stdout or ""):
+            raise E2EDeviceError("window_dump.xml 未包含 hierarchy 根节点")
+        nodes = prune_layout_xml(proc.stdout)
+        if not nodes:
+            raise E2EDeviceError("window_dump.xml 解析结果为空")
+        return nodes
+
     def capture_screenshot_bytes(self) -> bytes:
         """抓取当前设备屏幕 PNG 原始字节。"""
         self.ensure_device_connected()
@@ -395,110 +251,6 @@ class AdbAndroidDriver:
                 f"设备截图返回非法 PNG 数据 (len={len(raw)})"
             )
         return raw
-
-    @staticmethod
-    def _format_component(package: str, activity: str) -> str:
-        """规范化拼接 `package/activity` 组件名。"""
-        return activity if "/" in activity else f"{package}/{activity}"
-
-    def _resolve_launcher_activity_for_user(
-        self, package: str, user_id: int | None
-    ) -> str | None:
-        """按指定用户通过 PackageManager 解析当前启用的 LAUNCHER 主入口组件名。"""
-        cmd = ["shell", "cmd", "package", "resolve-activity", "--brief"]
-        if user_id is not None:
-            cmd.extend(["--user", str(user_id)])
-        cmd.extend(
-            [
-                "-a",
-                "android.intent.action.MAIN",
-                "-c",
-                "android.intent.category.LAUNCHER",
-                package,
-            ]
-        )
-        proc = self._run(cmd, check=False, timeout=self.command_timeout)
-        if proc.returncode != 0:
-            return None
-        for raw_line in reversed((proc.stdout or "").splitlines()):
-            line = raw_line.strip()
-            if not line or line.startswith("No activity"):
-                continue
-            if "/" in line and " " not in line and not line.startswith("priority="):
-                return line
-        return None
-
-    def resolve_launcher_activity(
-        self, package: str = DEFAULT_APP_PACKAGE, user_id: int | None = None
-    ) -> str | None:
-        """通过 PackageManager 解析当前活动用户实际启用的 LAUNCHER 主入口组件名。"""
-        self.ensure_device_connected()
-        target_user = self.get_current_user_id() if user_id is None else user_id
-        return self._resolve_launcher_activity_for_user(package, target_user)
-
-    def _launcher_components(self, package: str, activity: str | None, user_id: int | None) -> list[str]:
-        """默认入口跟随当前图标，调用方指定其它组件时优先启动该组件。"""
-        resolved = self._resolve_launcher_activity_for_user(package, user_id)
-        requested = self._format_component(package, activity) if activity else None
-        aliases = (resolved, requested) if activity == DEFAULT_APP_ACTIVITY else (requested, resolved)
-        components = (*aliases, self._format_component(package, ".MainActivity"))
-        return list(dict.fromkeys(component for component in components if component))
-
-    def start_app(
-        self,
-        package: str = DEFAULT_APP_PACKAGE,
-        activity: str | None = DEFAULT_APP_ACTIVITY,
-        cold: bool = True,
-        clear_data: bool = False,
-        user_id: int | None = None,
-    ) -> None:
-        """启动目标 Android 应用（自动兼容多用户隔离与切换桌面图标别名导致的入口变更）。"""
-        self.ensure_device_connected()
-        target_user = self.get_current_user_id() if user_id is None else user_id
-        user_args = ["--user", str(target_user)] if target_user is not None else []
-
-        if clear_data:
-            clear_before_launch(self._run, package, user_args, self.command_timeout)
-        elif cold:
-            self._run(
-                ["shell", "am", "force-stop", *user_args, package],
-                timeout=self.command_timeout,
-            )
-
-        candidates = self._launcher_components(package, activity, target_user)
-        start_timeout = max(self.command_timeout, 25.0)
-        errors: list[str] = []
-        for component in candidates:
-            flags: list[str] = []
-            if cold:
-                flags.append("-S")
-            flags.extend([*user_args, "-W", "-n", component])
-            proc = self._run(
-                ["shell", "am", "start", *flags],
-                check=False,
-                timeout=start_timeout,
-            )
-            combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
-            has_am_error = (
-                proc.returncode != 0
-                or "does not exist" in combined
-                or "Error type " in combined
-                or "\nError:" in f"\n{combined}"
-            )
-            if not has_am_error:
-                return
-            errors.append(f"{component}: {combined or f'code={proc.returncode}'}")
-
-        monkey_proc = self._run(
-            ["shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1"],
-            check=False,
-            timeout=start_timeout,
-        )
-        if monkey_proc.returncode == 0:
-            return
-        monkey_err = (monkey_proc.stderr or monkey_proc.stdout or "").strip()
-        errors.append(f"monkey: {monkey_err or f'code={monkey_proc.returncode}'}")
-        raise E2EDeviceError(f"无法启动应用 {package}: {'; '.join(errors)}")
 
     def tap_point(self, x: int, y: int) -> None:
         """点击屏幕指定坐标像素点。"""
@@ -594,120 +346,6 @@ class AdbAndroidDriver:
         # ADB 仅在指定监听器缺失时返回这条诊断。
         self._run(["reverse", "--remove", target], accepted_error=f"error: listener '{target}' not found")
 
-    @staticmethod
-    def _terminate_process(
-        proc: subprocess.Popen[Any] | None, timeout: float = 10.0
-    ) -> None:
-        """温和等待并在超时后终止后台模拟器进程。"""
-        if proc is None:
-            return
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.terminate()
-        else:
-            return
-        try:
-            proc.wait(timeout=3.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=2.0)
-
-    def start_emulator_snapshot(
-        self,
-        avd_name: str,
-        snapshot_name: str,
-        *,
-        timeout: float = 60.0,
-    ) -> subprocess.Popen[Any]:
-        """无头冷启指定 AVD 并加载黄金快照，随后等待设备通过 ADB 上线。"""
-        if not avd_name or not snapshot_name:
-            raise E2EDeviceError("avd_name 与 snapshot_name 均不能为空")
-
-        emu_bin = self._locate_emulator()
-        toolchains = resolve_toolchains_root(self.repo_root)
-        env = os.environ.copy()
-        avd_home = toolchains / "avd-home" / ".android" / "avd"
-        if "ANDROID_AVD_HOME" not in env and avd_home.is_dir():
-            env["ANDROID_AVD_HOME"] = str(avd_home)
-        android_sdk = toolchains / "android-sdk"
-        if "ANDROID_SDK_ROOT" not in env and android_sdk.is_dir():
-            env["ANDROID_SDK_ROOT"] = str(android_sdk)
-
-        cmd = [
-            emu_bin,
-            f"@{avd_name}",
-            "-snapshot",
-            snapshot_name,
-            "-no-snapshot-save",
-            "-no-window",
-            "-no-audio",
-            "-no-boot-anim",
-            "-no-metrics",
-            "-gpu",
-            "swiftshader_indirect",
-        ]
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(self.repo_root),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except OSError as exc:
-            raise E2EDeviceError(f"无法启动模拟器 {' '.join(cmd)}: {exc}") from exc
-
-        self._launched_emulator_proc = proc
-        if proc.poll() is not None:
-            self._launched_emulator_proc = None
-            raise E2EDeviceError(
-                f"模拟器进程冷启后提前退出 (code={proc.returncode}): {' '.join(cmd)}"
-            )
-        try:
-            self.wait_for_device(timeout=timeout)
-        except Exception:
-            self._terminate_process(proc)
-            if self._launched_emulator_proc is proc:
-                self._launched_emulator_proc = None
-            raise
-        return proc
-
-    def stop_emulator(
-        self,
-        proc: subprocess.Popen[Any] | None = None,
-        *,
-        timeout: float = 15.0,
-    ) -> None:
-        """通过 `adb emu kill` 关闭运行中模拟器并收尾等待进程退出。"""
-        target_proc = proc or self._launched_emulator_proc
-        try:
-            if self.serial or self.list_connected_devices():
-                self.emu_command("kill", timeout=min(self.command_timeout, 8.0))
-        except E2EDeviceError:
-            pass
-        self._terminate_process(target_proc, timeout=timeout)
-        if target_proc is self._launched_emulator_proc:
-            self._launched_emulator_proc = None
-
-    def emu_command(self, *args: str, timeout: float | None = None) -> str:
-        """向模拟器控制台发送 `adb emu ...` 指令（如快照列举或加载）。"""
-        self.ensure_device_connected()
-        proc = self._run(
-            ["emu", *args],
-            check=False,
-            timeout=timeout or self.command_timeout,
-        )
-        detail = (proc.stderr or proc.stdout or "").strip()
-        if proc.returncode != 0 or any(
-            line.strip().startswith("KO:") for line in detail.splitlines()
-        ):
-            raise E2EDeviceError(
-                f"模拟器指令失败: adb emu {' '.join(args)} -> {detail}"
-            )
-        return (proc.stdout or "").strip()
-
     def recent_crash_log(
         self, package: str | None = None, lines: int = 80
     ) -> str:
@@ -745,4 +383,5 @@ class AdbAndroidDriver:
                 return "\n".join(filtered)
             return main_text or text
         except E2EDeviceError:
+            logging.getLogger(__name__).debug("无法读取崩溃日志", exc_info=True)
             return ""

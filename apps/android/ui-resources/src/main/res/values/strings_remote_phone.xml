@@ -1,0 +1,34 @@
+<resources>
+    <string name="remote_phone_confirm">远程手机操作需要本机确认：%1$s</string>
+    <string name="remote_phone_executing">正在执行远程手机操作</string>
+    <string name="remote_phone_allow">本次允许</string>
+    <string name="remote_phone_deny">拒绝</string>
+    <string name="remote_phone_stop">立即停止</string>
+    <string name="remote_phone_sms_confirmation_title">确认发送短信</string>
+    <string name="remote_phone_sms_confirmation">收件人：%1$s\nSIM 订阅号：%2$d\n正文：\n%3$s</string>
+    <string name="remote_phone_sms_no_sim">收件人：%1$s\n当前无活动 SIM 卡，将由系统尝试发送。\n正文：\n%2$s</string>
+    <string name="phone_confirmation_source">已连接的电脑：%1$s\n%2$s</string>
+    <string name="phone_target_display">当前应用：%1$s\n%2$s</string>
+    <string name="phone_target_node">控件 %1$s</string>
+    <string name="phone_target_point">坐标 (%1$d, %2$d)</string>
+    <string name="phone_action_tap">点击%1$s</string>
+    <string name="phone_action_long_press">长按%1$s，持续 %2$d 毫秒</string>
+    <string name="phone_action_long_press_node">长按%1$s</string>
+    <string name="phone_action_drag">从 (%1$d, %2$d) 拖动到 (%3$d, %4$d)</string>
+    <string name="phone_action_swipe">从 (%1$d, %2$d) 滑动到 (%3$d, %4$d)</string>
+    <string name="phone_action_input">在控件 %1$s 中输入 %2$d 个字符</string>
+    <string name="phone_action_scroll">滚动控件 %1$s，方向为%2$s</string>
+    <string name="phone_action_navigation">执行系统操作“%1$s”</string>
+    <string name="phone_action_launch">启动应用 %1$s</string>
+    <string name="phone_nav_home">主屏幕</string>
+    <string name="phone_nav_back">返回</string>
+    <string name="phone_nav_recents">最近任务</string>
+    <string name="phone_nav_notifications">通知栏</string>
+    <string name="phone_nav_quick">快捷设置</string>
+    <string name="phone_scroll_forward">前进</string>
+    <string name="phone_scroll_backward">后退</string>
+    <string name="phone_scroll_up">向上</string>
+    <string name="phone_scroll_down">向下</string>
+    <string name="phone_scroll_left">向左</string>
+    <string name="phone_scroll_right">向右</string>
+</resources>

@@ -50,6 +50,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.mobile.AppearancePreferences
 import com.openandroidintelligence.mobile.AppearanceSettings
+import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.ui.resources.R as UiR
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -85,10 +86,7 @@ class OnboardingSystemAccessTest {
         ShadowRoleManager.reset()
         shadowOf(roleManager).addAvailableRole(RoleManager.ROLE_ASSISTANT)
         ShadowToast.reset()
-        previousEnabledServices = Settings.Secure.getString(
-            app.contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-        )
+        previousEnabledServices = Settings.Secure.getString(app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
         setEnabledServices("")
         // 缺失的系统页面必须真正抛出 ActivityNotFoundException，才能检查逐级回退。
         shadowOf(app).checkActivities(true)
@@ -97,11 +95,7 @@ class OnboardingSystemAccessTest {
     @After
     fun tearDown() {
         shadowOf(app).checkActivities(false)
-        Settings.Secure.putString(
-            app.contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-            previousEnabledServices,
-        )
+        setEnabledServices(previousEnabledServices)
         ShadowRoleManager.reset()
         ShadowToast.reset()
     }
@@ -111,8 +105,8 @@ class OnboardingSystemAccessTest {
         registerSystemSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
         showPermissions()
 
+        if (assertUnavailableOnPlay("screen_capture")) return
         cardButton("screen_capture", UiR.string.perm_action_settings).performScrollTo().performClick()
-
         assertEquals(listOf(Settings.ACTION_ACCESSIBILITY_SETTINGS), attempts)
         val launched = shadowOf(activity).nextStartedActivity
         assertNotNull("点击屏幕采集卡后应打开系统无障碍设置", launched)
@@ -131,6 +125,7 @@ class OnboardingSystemAccessTest {
         registerSystemSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
         showPermissions()
 
+        if (assertUnavailableOnPlay("screen_capture")) return
         cardText("screen_capture", UiR.string.onboarding_accessibility_disabled).assertExists()
         cardButton("screen_capture", UiR.string.perm_action_settings).performScrollTo().performClick()
         pauseActivity()
@@ -264,7 +259,7 @@ class OnboardingSystemAccessTest {
     fun screenSettingsFallsBackToGeneralSettingsWhenTheAccessibilityPageCannotStart() {
         registerSystemSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS, Settings.ACTION_SETTINGS)
         showPermissions(rejectedActions = setOf(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-
+        if (assertUnavailableOnPlay("screen_capture")) return
         cardButton("screen_capture", UiR.string.perm_action_settings).performScrollTo().performClick()
 
         assertEquals(
@@ -308,7 +303,7 @@ class OnboardingSystemAccessTest {
             "screen_capture" to UiR.string.onboarding_accessibility_disabled,
             "assistant_role" to UiR.string.perm_status_role_not_set,
         )
-        cards.forEach { (card, statusRes) ->
+        cards.filterKeys { it != "screen_capture" || BuildConfig.ALLOW_PHONE_CONTROL }.forEach { (card, statusRes) ->
             val button = cardButton(card, UiR.string.perm_action_settings)
                 .performScrollTo().fetchSemanticsNode().boundsInRoot
             val statusNode = cardText(card, statusRes).assertIsDisplayed()
@@ -336,7 +331,8 @@ class OnboardingSystemAccessTest {
     private fun assertSingleRequest(card: String, permission: String) {
         shadowOf(app).checkActivities(false)
         shadowOf(app).denyPermissions(permission)
-        showPermissions(primitives = setOf("kernel.sms.send"))
+        showPermissions(primitives = setOf("sms.send"))
+        if (card != "camera" && assertUnavailableOnPlay(card)) return
         compose.runOnIdle { assertEquals(null, shadowOf(activity).lastRequestedPermission) }
         cardButton(card, UiR.string.perm_action_enable).performScrollTo().performClick()
         compose.runOnIdle {
@@ -347,8 +343,16 @@ class OnboardingSystemAccessTest {
 
     @Test fun unavailableNotificationAccessSettingsExplainWhyTheActionCannotOpen() {
         showPermissions()
+        if (assertUnavailableOnPlay("notification_access")) return
         cardButton("notification_access", UiR.string.perm_action_settings).performScrollTo().performClick()
         assertEquals(activity.getString(UiR.string.onboarding_permissions_unavailable), ShadowToast.getTextOfLatestToast())
+    }
+
+    private fun assertUnavailableOnPlay(card: String): Boolean {
+        if (BuildConfig.ALLOW_PHONE_CONTROL) return false
+        compose.onNodeWithTag("permission-card-$card").assertDoesNotExist()
+        assertTrue(attempts.isEmpty())
+        return true
     }
 
     @Test fun bubbleSettingsAreOptionalAndOnlyOpenOnExplicitRequest() {
@@ -408,7 +412,7 @@ class OnboardingSystemAccessTest {
                             state = OnboardingState(stage = OnboardingStage.PERMISSIONS),
                             appearanceSettings = AppearanceSettings(),
                             appearancePreferences = preferences,
-                            pluginPrimitives = primitives,
+                            devicePermissions = primitives,
                             onStageChange = onStageChange,
                             onGatewaySelected = {},
                             onFinished = {},
@@ -453,13 +457,11 @@ class OnboardingSystemAccessTest {
         }
     }
 
-    private fun setEnabledServices(value: String) {
+    private fun setEnabledServices(value: String?) {
         Settings.Secure.putString(app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, value)
     }
 
-    private fun pauseActivity() {
-        compose.activityRule.scenario.moveToState(Lifecycle.State.STARTED)
-    }
+    private fun pauseActivity() = compose.activityRule.scenario.moveToState(Lifecycle.State.STARTED)
 
     private fun resumeActivity() {
         compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
@@ -476,11 +478,8 @@ class OnboardingSystemAccessTest {
         val layout = layouts.single()
         val text = activity.getString(textRes)
         // 普通 Text 的语义段落宽度可能是父级约束，逐行检查实际文字边界。
-        assertEquals(
-            "$card 的文案应完整显示：$text",
-            text.length,
-            layout.getLineEnd(layout.lineCount - 1, visibleEnd = true),
-        )
+        val lastCharacter = layout.getLineEnd(layout.lineCount - 1, visibleEnd = true)
+        assertEquals("$card 的文案应完整显示：$text", text.length, lastCharacter)
         for (line in 0 until layout.lineCount) {
             assertFalse("$card 的文案不可省略：$text", layout.isLineEllipsized(line))
             assertTrue(

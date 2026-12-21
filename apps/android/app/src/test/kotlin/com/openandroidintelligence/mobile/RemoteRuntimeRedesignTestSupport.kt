@@ -19,19 +19,10 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteTransportType
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
 import com.openandroidintelligence.gateway.remote.runtime.RemoteDataConnectionClosure
-import com.openandroidintelligence.gateway.remote.runtime.RemoteHostConnectionState
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
-import com.openandroidintelligence.kernel.AndroidAuditStore
-import com.openandroidintelligence.kernel.DeveloperTrustMode
-import com.openandroidintelligence.kernel.HostEnvelope
-import com.openandroidintelligence.kernel.InMemoryAuditSink
-import com.openandroidintelligence.kernel.InMemoryPairingGrantStore
-import com.openandroidintelligence.kernel.NativePluginLoader
-import com.openandroidintelligence.kernel.PairingGrantStateHolder
-import com.openandroidintelligence.kernel.PhoneLimits
-import com.openandroidintelligence.kernel.PluginKernel
+import com.openandroidintelligence.mobile.phone.PhoneActions
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.ACCOUNT
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.ACP_SESSION
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.CHILD_SESSION
@@ -55,7 +46,6 @@ import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.obj
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.permissions
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.text
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.todos
-import com.openandroidintelligence.mobile.plugins.thirdPartyOnlyHost
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -91,6 +81,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
         private set
     protected lateinit var runtime: RemoteRuntime
         private set
+    protected open fun phoneActions(): PhoneActions? = null
     protected open fun accountBoundary(): RemoteAccountConnection = connection
     protected open fun reconnectRandomSample(): Double = kotlin.random.Random.nextDouble()
     protected open suspend fun awaitRuntimeDelay(millis: Long) {
@@ -123,21 +114,10 @@ abstract class RemoteRuntimeRedesignTestSupport {
     }
 
     private fun buildRuntime(coldStart: Boolean = false): RemoteRuntime {
-        val audit = AndroidAuditStore(InMemoryAuditSink())
-        val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
-        val trust = DeveloperTrustMode()
-        val pluginHost = thirdPartyOnlyHost(context, grants, trust, NativePluginLoader(trust), "remote-redesign-tests")
-        pluginHost.attach(PluginKernel(
-            HostEnvelope(pluginHost.hostCapabilities), PhoneLimits(pluginHost.phoneCapabilities), pluginHost.runtimes,
-            audit, trust, pluginHost.nativeLoader, pluginHost.selector, grants::currentKernelGrant,
-            mediate = pluginHost::mediate, authorizeInvocation = pluginHost::authorizeKernelInvocation,
-        ))
         return RemoteRuntime(
             context = context,
             scope = CoroutineScope(root + Dispatchers.Unconfined),
-            pluginHost = pluginHost,
-            grants = grants,
-            confirmLocally = { _, _, _ -> false },
+            phoneActions = phoneActions(),
             accountFactory = { accountBoundary() },
             localDocumentKeyProvider = key,
             recoveryPolicy = ConnectionRecoveryPolicy(offlineGracePeriodMillis = 0L, graceRetryAttempts = 0),
@@ -190,16 +170,20 @@ abstract class RemoteRuntimeRedesignTestSupport {
         @Volatile var restorableAccount = RemoteActiveAccount(ORIGIN, ACCOUNT, 1)
         override val account = MutableStateFlow<RemoteActiveAccount?>(null)
         override val state = MutableStateFlow(RemoteAccountConnectionState.READY)
-        override val hostState = MutableStateFlow(RemoteHostConnectionState.ONLINE)
         private val directory = listOf(PRIMARY, TARGET, PI_HOST, EMPTY_HOST).map { id ->
             RemoteHostDevice(id, id, "linux", "member-$id", online = true)
         }
         override val dataConnectionClosures = MutableSharedFlow<RemoteDataConnectionClosure>(replay = 1)
         private val channels = CopyOnWriteArrayList<FakeChannel>()
         @Volatile var primaryCapabilities = setOf(HARNESS, CODEX)
+        @Volatile var clientDeviceId = "client"
+        @Volatile var phoneProbe: suspend (RemoteRpcConnectionScope, JsonValue.JObject) -> JsonValue =
+            { _, _ -> error("未授权手机探测") }
         @Volatile var connectHook: suspend (String) -> Unit = {}
         @Volatile var closeHook: suspend (FakeChannel) -> Unit = {}
         @Volatile var workspaceHook: suspend (String) -> Unit = {}
+        @Volatile var secondWorkspaceSessionIds = listOf("s2", "s3", "s4")
+        @Volatile var sessionsByRecentUpdate = listOf(MAIN_SESSION, NEXT_SESSION, "s2", "s3", "s4")
         @Volatile var workspaceEndsBeforeBaselineForHost: String? = null
         @Volatile var codexPresetHook: suspend () -> Unit = {}
         @Volatile var jobKillHook: suspend (String) -> Unit = {}
@@ -250,7 +234,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
         initialTransport: RemoteTransportType,
     ) : RemoteRpcChannel {
         override val scope = requireNotNull(owner.account.value).let { account ->
-            RemoteRpcConnectionScope(account.origin, account.accountId, hostId, "client", "connection-$generation", generation)
+            RemoteRpcConnectionScope(account.origin, account.accountId, hostId, owner.clientDeviceId, "connection-$generation", generation)
         }
         override val activeTransport = MutableStateFlow<RemoteTransportType?>(initialTransport)
         override val events = MutableSharedFlow<RemoteRpcEvent>(extraBufferCapacity = 32)
@@ -285,6 +269,11 @@ abstract class RemoteRuntimeRedesignTestSupport {
 
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
             if (closed) throw RemoteRpcException("TRANSPORT_CLOSED", RemoteDeliveryOutcome.NOT_SENT)
+            if (method == "loopback.call") return owner.phoneProbe(scope, params)
+            return invokeChat(method, params)
+        }
+
+        private suspend fun invokeChat(method: String, params: JsonValue.JObject): JsonValue {
             return when (method) {
                 "harness.remote.stream.open" -> openHarnessStream(params)
                 "codex.app.stream.open" -> openCodexStream(params)
@@ -313,7 +302,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
                 }
                 emitFrame(stream, obj("type" to "baseline", "value" to obj("items" to listOf(
                     obj("workspaceId" to "one", "path" to "/one", "sessionIds" to listOf(MAIN_SESSION, NEXT_SESSION, CHILD_SESSION)),
-                    obj("workspaceId" to "two", "path" to "/two", "sessionIds" to listOf("s2", "s3", "s4")),
+                    obj("workspaceId" to "two", "path" to "/two", "sessionIds" to owner.secondWorkspaceSessionIds),
                 ))))
             }
             return obj()
@@ -361,7 +350,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
         }
 
         private fun readHarnessSession(endpoint: String, args: JsonValue.JObject): JsonValue = when (endpoint) {
-            "session/list" -> obj("items" to listOf(MAIN_SESSION, NEXT_SESSION, "s2", "s3", "s4").mapIndexed { index, id ->
+            "session/list" -> obj("items" to owner.sessionsByRecentUpdate.mapIndexed { index, id ->
                 obj("sessionId" to id, "title" to id, "createdAt" to (index + 1), "updatedAt" to (10 - index))
             } + obj("sessionId" to CHILD_SESSION, "title" to CHILD_TITLE, "parentSessionId" to MAIN_SESSION,
                 "origin" to "subagent", "running" to true))

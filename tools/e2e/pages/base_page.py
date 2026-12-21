@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Sequence
 from typing import Any
@@ -87,6 +88,7 @@ class BasePage:
             self.ctx.wait.wait_for(checked, timeout=timeout, require_stable=False)
             return True
         except SmartWaitTimeoutError:
+            logging.getLogger(__name__).debug("短时探测未发现目标节点")
             return False
 
     def click(

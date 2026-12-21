@@ -8,12 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -22,11 +17,9 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.clipRect
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -47,6 +40,11 @@ import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
 import com.openandroidintelligence.ui.resources.R as UiR
 import kotlin.math.roundToInt
+import androidx.compose.runtime.State
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
 
 /** 截图铺满画布时压暗的比例：选区内的原始像素保持全亮，便于确认裁剪内容。 */
 private const val DimOverlayAlpha = 0.52f
@@ -114,37 +112,10 @@ private fun EditableSelection(
 ) {
     val density = LocalDensity.current
     val reduceMotion = LocalMotionPolicy.current.isReduced
-    val haptics = LocalHapticFeedback.current
-    val textMeasurer = rememberTextMeasurer()
-
-    // 24dp 的宣称号称必须真的按 dp 换算成像素，否则 3x 屏幕上「至少 24dp」只有 24px。
+    // 按当前密度换算最小选区的像素尺寸，否则 3x 屏幕上「至少 24dp」只有 24px。
     val minimumSizePx = with(density) { Dimensions.SpaceLarge.toPx() }
-    val handleHitRadiusPx = with(density) { Dimensions.SpaceLarge.toPx() }
-    val sampleStepPx = with(density) { FreehandSampleStep.toPx() }
-
-    var canvasSize by remember(screenshot) { mutableStateOf(IntSize.Zero) }
-    var selection by remember(screenshot) { mutableStateOf<SelectionBounds?>(null) }
-    var draftStart by remember(screenshot) { mutableStateOf<Offset?>(null) }
-    var draftCurrent by remember(screenshot) { mutableStateOf<Offset?>(null) }
-    var activeHandle by remember(screenshot) { mutableStateOf<SelectionHandle?>(null) }
-    var freehand by remember(screenshot) { mutableStateOf(false) }
-    var freehandPathVersion by remember(screenshot) { mutableIntStateOf(0) }
-    val freehandPoints = remember(screenshot) { mutableStateListOf<Offset>() }
-    val freehandPath = remember(screenshot) { Path() }
-    var hapticArmed by remember(screenshot) { mutableStateOf(false) }
-
-    val canvasWidth = canvasSize.width.toFloat()
-    val canvasHeight = canvasSize.height.toFloat()
-    // 自由圈选的有效性只在松手时结算一次：拖动期不再让组合读点集，
-    // 每一帧只重绘路径（D15），不触发重组。
-    var freehandSelectionValid by remember(screenshot) { mutableStateOf(false) }
-    val hasVisibleSelection = selection != null || draftStart != null
-    val validSelection = selection?.isValid(
-        canvasWidth = canvasWidth,
-        canvasHeight = canvasHeight,
-        minimumSize = minimumSizePx,
-    ) == true && (!freehand || freehandSelectionValid)
-
+    val draft = remember(screenshot) { SelectionDraft() }
+    val hasVisibleSelection = draft.selection != null || draft.draftStart != null
     // 选区框出现/变化时的描边淡化（reduced 直接到位）。
     val strokeAlpha = animateFloatAsState(
         targetValue = if (hasVisibleSelection) 1f else 0f,
@@ -157,294 +128,218 @@ private fun EditableSelection(
         label = "selection-dim-alpha",
     )
 
+    Box(modifier = Modifier.fillMaxSize()) {
+        draft.SelectionImage(screenshot, dimAlpha, onCanvasSizeChanged)
+        draft.SelectionOutline(screenshot, strokeAlpha, minimumSizePx)
+        if (onFreehandConfirmed != null) {
+            // 没有自由圈选回调就不展示模式开关：不给出一个必然失效的入口。
+            SelectionModeToggle(
+                freehand = draft.freehand,
+                onToggle = draft::toggleMode,
+                modifier = Modifier.align(Alignment.TopEnd),
+            )
+        }
+        draft.DraftActions(
+            minimumSizePx, onCropConfirmed, onCancel, onFreehandConfirmed, Modifier.align(Alignment.BottomCenter),
+        )
+        draft.SelectionDescription()
+    }
+}
+
+@Composable
+private fun SelectionDraft.SelectionDescription() {
+    val density = LocalDensity.current
+    val boundsDescription = selection?.let { bounds ->
+        stringResource(
+            UiR.string.conv_selection_current_bounds,
+            (bounds.width / density.density).roundToInt(),
+            (bounds.height / density.density).roundToInt(),
+        )
+    } ?: stringResource(UiR.string.conv_selection_none_selected)
+    Box(Modifier.fillMaxSize().semantics { stateDescription = boundsDescription })
+}
+
+@Composable
+private fun SelectionDraft.DraftActions(
+    minimumSizePx: Float,
+    onCropConfirmed: (Float, Float, Float, Float) -> Unit,
+    onCancel: () -> Unit,
+    onFreehandConfirmed: ((List<Offset>) -> Unit)?,
+    modifier: Modifier,
+) {
+    val canvasWidth = canvasSize.width.toFloat()
+    val canvasHeight = canvasSize.height.toFloat()
+    val validSelection = selection?.isValid(
+        canvasWidth = canvasWidth,
+        canvasHeight = canvasHeight,
+        minimumSize = minimumSizePx,
+    ) == true && (!freehand || freehandSelectionValid)
+    SelectionControls(
+        selection = if (freehand) null else selection,
+        canvasSize = canvasSize,
+        validSelection = validSelection,
+        freehand = freehand,
+        onSelectionChange = { updated ->
+            selection = updated.clamp(
+                canvasWidth = canvasWidth,
+                canvasHeight = canvasHeight,
+            )
+        },
+        onConfirm = {
+            val current = selection
+            if (current != null && validSelection) {
+                if (freehand) {
+                    onFreehandConfirmed?.invoke(freehandPoints.toList())
+                } else {
+                    onCropConfirmed(current.left, current.top, current.right, current.bottom)
+                }
+            }
+        },
+        onCancel = onCancel,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun SelectionDraft.SelectionImage(
+    screenshot: ImageBitmap, dimAlpha: State<Float>, onCanvasSizeChanged: ((IntSize) -> Unit)?,
+) {
+    // 遮罩必须压暗整帧，用 M3 的 scrim 语义角色而不是硬编码黑色。
+    val dimColor = MaterialTheme.colorScheme.scrim
+    // 图像层：只在截图/尺寸变化时重建缓存，不在每帧重新准备绘制参数。
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onSizeChanged {
+                canvasSize = it
+                onCanvasSizeChanged?.invoke(it)
+            }
+            .drawWithCache {
+                val image = screenshot
+                val destination = IntSize(size.width.roundToInt(), size.height.roundToInt())
+                onDrawBehind {
+                    // 在绘制阶段读取状态：拖动中只重绘，不重建缓存，也不重排布局。
+                    drawImage(image, dstSize = destination)
+                    drawRect(color = dimColor.copy(alpha = dimAlpha.value))
+                    val bounds = visibleBounds()
+                    if (freehand && freehandPathVersion > 0) {
+                        clipPath(freehandPath) {
+                            drawImage(image, dstSize = destination)
+                        }
+                    } else if (bounds != null) {
+                        // 选区内保持原始亮度，让用户在确认前核对裁剪内容。
+                        clipRect(
+                            left = bounds.left,
+                            top = bounds.top,
+                            right = bounds.right,
+                            bottom = bounds.bottom,
+                        ) {
+                            drawImage(image, dstSize = destination)
+                        }
+                    }
+                }
+            },
+    )
+}
+
+@Composable
+private fun SelectionDraft.SelectionOutline(screenshot: ImageBitmap, strokeAlpha: State<Float>, minimumSizePx: Float) {
+    val density = LocalDensity.current
+    val textMeasurer = rememberTextMeasurer()
     val primaryColor = MaterialTheme.colorScheme.primary
     val onPrimary = MaterialTheme.colorScheme.onPrimary
     val tertiaryColor = MaterialTheme.colorScheme.tertiary
     val labelStyle = MaterialTheme.typography.labelMedium.copy(color = onPrimary)
-    // 遮罩必须压暗整帧，用 M3 的 scrim 语义角色而不是硬编码黑色。
-    val dimColor = MaterialTheme.colorScheme.scrim
     val labelCornerPx = with(density) { AppRadius.ExtraSmall.toPx() }
     val strokePx = with(density) { Dimensions.StrokeMedium.toPx() }
-
-    Box(modifier = Modifier.fillMaxSize()) {
-        // 图像层：只在截图/尺寸变化时重建缓存，不在每帧重新准备绘制参数。
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .onSizeChanged {
-                    canvasSize = it
-                    onCanvasSizeChanged?.invoke(it)
-                }
-                .drawWithCache {
-                    val image = screenshot
-                    val destination = IntSize(size.width.roundToInt(), size.height.roundToInt())
-                    onDrawBehind {
-                        // 在绘制阶段读取状态：拖动中只重绘，不重建缓存，也不重排布局。
-                        drawImage(image, dstSize = destination)
-                        drawRect(color = dimColor.copy(alpha = dimAlpha.value))
-                        val bounds = if (draftStart != null && draftCurrent != null) {
-                            normalizeSelection(draftStart!!, draftCurrent!!)
-                        } else {
-                            selection
-                        }
-                        if (freehand && freehandPathVersion > 0) {
-                            clipPath(freehandPath) {
-                                drawImage(image, dstSize = destination)
-                            }
-                        } else if (bounds != null) {
-                            // 选区内保持原始亮度，让用户在确认前核对裁剪内容。
-                            clipRect(
-                                left = bounds.left,
-                                top = bounds.top,
-                                right = bounds.right,
-                                bottom = bounds.bottom,
-                            ) {
-                                drawImage(image, dstSize = destination)
-                            }
-                        }
-                    }
-                },
-        )
-
-        // 选区层：描边、控制柄、拖动中的实时尺寸标签。
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .drawBehind {
-                    if (freehand && freehandPathVersion > 0) {
-                        drawPath(
-                            path = freehandPath,
-                            color = primaryColor,
-                            style = Stroke(width = strokePx),
-                        )
-                    }
-                    val bounds = if (draftStart != null && draftCurrent != null) {
-                        normalizeSelection(draftStart!!, draftCurrent!!)
-                    } else {
-                        selection
-                    } ?: return@drawBehind
-                    val stroke = strokePx
-                    drawRect(
-                        color = primaryColor.copy(alpha = strokeAlpha.value),
-                        topLeft = Offset(bounds.left, bounds.top),
-                        size = Size(bounds.width, bounds.height),
-                        style = Stroke(width = stroke),
-                    )
-                    if (!freehand) {
-                        val handleRadius = 5.dp.toPx()
-                        val handleColor = tertiaryColor.copy(alpha = strokeAlpha.value)
-                        drawCircle(handleColor, handleRadius, Offset(bounds.left, bounds.top))
-                        drawCircle(handleColor, handleRadius, Offset(bounds.right, bounds.top))
-                        drawCircle(handleColor, handleRadius, Offset(bounds.left, bounds.bottom))
-                        drawCircle(handleColor, handleRadius, Offset(bounds.right, bounds.bottom))
-                        drawCircle(
-                            handleColor,
-                            handleRadius * 0.8f,
-                            Offset(bounds.left, (bounds.top + bounds.bottom) / 2f),
-                        )
-                        drawCircle(
-                            handleColor,
-                            handleRadius * 0.8f,
-                            Offset(bounds.right, (bounds.top + bounds.bottom) / 2f),
-                        )
-                        drawCircle(
-                            handleColor,
-                            handleRadius * 0.8f,
-                            Offset((bounds.left + bounds.right) / 2f, bounds.top),
-                        )
-                        drawCircle(
-                            handleColor,
-                            handleRadius * 0.8f,
-                            Offset((bounds.left + bounds.right) / 2f, bounds.bottom),
-                        )
-                    }
-                    // 拖动中实时显示尺寸（dp），避免用户靠猜判断是否达到下限。
-                    val label = "${(bounds.width / density.density).roundToInt()} × " +
-                        "${(bounds.height / density.density).roundToInt()} dp"
-                    val measured = textMeasurer.measure(AnnotatedString(label), labelStyle)
-                    val padding = with(density) { Dimensions.SpaceTiny.toPx() }
-                    val labelWidth = measured.size.width + padding * 2
-                    val labelHeight = measured.size.height + padding
-                    val labelX = bounds.left.coerceIn(0f, (size.width - labelWidth).coerceAtLeast(0f))
-                    val labelY = (bounds.top - labelHeight - 2.dp.toPx())
-                        .coerceAtLeast(0f)
-                        .coerceAtMost((size.height - labelHeight).coerceAtLeast(0f))
-                    drawRoundRect(
+    // 选区层：描边、控制柄、拖动中的实时尺寸标签。
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .drawBehind {
+                if (freehand && freehandPathVersion > 0) {
+                    drawPath(
+                        path = freehandPath,
                         color = primaryColor,
-                        topLeft = Offset(labelX, labelY),
-                        size = Size(labelWidth, labelHeight),
-                        cornerRadius = CornerRadius(labelCornerPx),
-                    )
-                    drawText(
-                        textLayoutResult = measured,
-                        topLeft = Offset(labelX + padding, labelY + padding / 2),
+                        style = Stroke(width = strokePx),
                     )
                 }
-                .pointerInput(screenshot, freehand) {
-                    detectDragGestures(
-                        onDragStart = { offset ->
-                            val current = selection
-                            val handle = if (!freehand && current != null) {
-                                selectionHandleAt(offset, current, handleHitRadiusPx)
-                            } else {
-                                null
-                            }
-                            activeHandle = handle
-                            if (handle == null) {
-                                draftStart = offset
-                                draftCurrent = offset
-                                freehandPoints.clear()
-                                freehandPath.reset()
-                                if (freehand) {
-                                    freehandPoints.add(offset)
-                                    freehandPath.moveTo(offset.x, offset.y)
-                                    freehandPathVersion++
-                                }
-                            } else {
-                                hapticArmed = current != null &&
-                                    current.width >= minimumSizePx &&
-                                    current.height >= minimumSizePx
-                            }
-                        },
-                        onDrag = { change, dragAmount ->
-                            change.consume()
-                            val handle = activeHandle
-                            val current = selection
-                            if (handle != null && current != null) {
-                                val resized = resizeSelection(
-                                    bounds = current,
-                                    handle = handle,
-                                    deltaX = dragAmount.x,
-                                    deltaY = dragAmount.y,
-                                    canvasWidth = canvasWidth,
-                                    canvasHeight = canvasHeight,
-                                    minimumSize = minimumSizePx,
-                                )
-                                selection = resized
-                                val reachedMinimum = resized.width >= minimumSizePx &&
-                                    resized.height >= minimumSizePx
-                                if (reachedMinimum && !hapticArmed) {
-                                    hapticArmed = true
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                } else if (!reachedMinimum) {
-                                    hapticArmed = false
-                                }
-                            } else {
-                                val point = Offset(
-                                    x = change.position.x.coerceIn(0f, canvasWidth),
-                                    y = change.position.y.coerceIn(0f, canvasHeight),
-                                )
-                                draftCurrent = point
-                                if (freehand) {
-                                    val last = freehandPoints.lastOrNull()
-                                    // 上限与裁剪端保持一致：超出的点直接丢弃，
-                                    // 否则长手势会因为 >4096 而整体提交失败。
-                                    if ((last == null || (point - last).getDistance() >= sampleStepPx) &&
-                                        freehandPoints.size < MAX_FREEHAND_SAMPLES
-                                    ) {
-                                        freehandPoints.add(point)
-                                        freehandPath.lineTo(point.x, point.y)
-                                        freehandPathVersion++
-                                    }
-                                }
-                            }
-                        },
-                        onDragEnd = {
-                            val handle = activeHandle
-                            val start = draftStart
-                            val current = draftCurrent
-                            if (handle == null && start != null && current != null) {
-                                selection = if (freehand && freehandPoints.size >= 3) {
-                                    SelectionBounds(
-                                        left = freehandPoints.minOf { it.x },
-                                        top = freehandPoints.minOf { it.y },
-                                        right = freehandPoints.maxOf { it.x },
-                                        bottom = freehandPoints.maxOf { it.y },
-                                    )
-                                } else {
-                                    normalizeSelection(start, current)
-                                }.clamp(canvasWidth = canvasWidth, canvasHeight = canvasHeight)
-                                freehandSelectionValid = freehand && freehandPoints.size >= 3 &&
-                                    polygonArea(freehandPoints) >= minimumSizePx * minimumSizePx
-                                if (freehand && freehandPoints.size < 3) {
-                                    selection = null
-                                    freehandPoints.clear()
-                                    freehandPath.reset()
-                                    freehandPathVersion++
-                                }
-                            }
-                            activeHandle = null
-                            draftStart = null
-                            draftCurrent = null
-                            hapticArmed = false
-                        },
-                        onDragCancel = {
-                            freehandSelectionValid = false
-                            activeHandle = null
-                            draftStart = null
-                            draftCurrent = null
-                            if (freehand) {
-                                freehandPoints.clear()
-                                freehandPath.reset()
-                                freehandPathVersion++
-                            }
-                        },
-                    )
-                },
-        )
-
-        if (onFreehandConfirmed != null) {
-            // 没有自由圈选回调就不展示模式开关：不给出一个必然失效的入口。
-            SelectionModeToggle(
-                freehand = freehand,
-                onToggle = {
-                    freehand = !freehand
-                    freehandSelectionValid = false
-                    selection = null
-                    draftStart = null
-                    draftCurrent = null
-                    freehandPoints.clear()
-                    freehandPath.reset()
-                    freehandPathVersion++
-                },
-                modifier = Modifier.align(Alignment.TopEnd),
-            )
-        }
-
-        SelectionControls(
-            selection = if (freehand) null else selection,
-            canvasSize = canvasSize,
-            validSelection = validSelection,
-            freehand = freehand,
-            onSelectionChange = { updated ->
-                selection = updated.clamp(
-                    canvasWidth = canvasWidth,
-                    canvasHeight = canvasHeight,
+                val bounds = visibleBounds() ?: return@drawBehind
+                val stroke = strokePx
+                drawRect(
+                    color = primaryColor.copy(alpha = strokeAlpha.value),
+                    topLeft = Offset(bounds.left, bounds.top),
+                    size = Size(bounds.width, bounds.height),
+                    style = Stroke(width = stroke),
                 )
-            },
-            onConfirm = {
-                val current = selection
-                if (current != null && validSelection) {
-                    if (freehand) {
-                        onFreehandConfirmed?.invoke(freehandPoints.toList())
-                    } else {
-                        onCropConfirmed(current.left, current.top, current.right, current.bottom)
-                    }
+                if (!freehand) {
+                    drawHandles(bounds, tertiaryColor.copy(alpha = strokeAlpha.value))
                 }
-            },
-            onCancel = onCancel,
-            modifier = Modifier.align(Alignment.BottomCenter),
-        )
+                drawSizeLabel(bounds, textMeasurer, labelStyle, primaryColor, labelCornerPx)
+            }
+            .then(dragGestures(screenshot, minimumSizePx)),
+    )
+}
 
-        val boundsDescription = selection?.let { bounds ->
-            stringResource(
-                UiR.string.conv_selection_current_bounds,
-                (bounds.width / density.density).roundToInt(),
-                (bounds.height / density.density).roundToInt(),
-            )
-        } ?: stringResource(UiR.string.conv_selection_none_selected)
-        Box(Modifier.fillMaxSize().semantics { stateDescription = boundsDescription })
+@Composable
+private fun SelectionDraft.dragGestures(screenshot: ImageBitmap, minimumSizePx: Float): Modifier {
+    val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
+    val handleHitRadiusPx = with(density) { Dimensions.SpaceLarge.toPx() }
+    val sampleStepPx = with(density) { FreehandSampleStep.toPx() }
+    val canvasWidth = canvasSize.width.toFloat()
+    val canvasHeight = canvasSize.height.toFloat()
+    return Modifier.pointerInput(screenshot, freehand) {
+        detectDragGestures(
+            onDragStart = { startDrag(it, handleHitRadiusPx, minimumSizePx) },
+            onDrag = { change, dragAmount ->
+                change.consume()
+                drag(change.position, dragAmount, canvasWidth, canvasHeight, minimumSizePx, sampleStepPx, haptics)
+            },
+            onDragEnd = { finishDrag(canvasWidth, canvasHeight, minimumSizePx) },
+            onDragCancel = this@dragGestures::cancelDrag,
+        )
     }
+}
+
+private fun DrawScope.drawHandles(bounds: SelectionBounds, handleColor: Color) {
+    val handleRadius = 5.dp.toPx()
+    val middleX = (bounds.left + bounds.right) / 2f
+    val middleY = (bounds.top + bounds.bottom) / 2f
+    drawCircle(handleColor, handleRadius, Offset(bounds.left, bounds.top))
+    drawCircle(handleColor, handleRadius, Offset(bounds.right, bounds.top))
+    drawCircle(handleColor, handleRadius, Offset(bounds.left, bounds.bottom))
+    drawCircle(handleColor, handleRadius, Offset(bounds.right, bounds.bottom))
+    drawCircle(handleColor, handleRadius * 0.8f, Offset(bounds.left, middleY))
+    drawCircle(handleColor, handleRadius * 0.8f, Offset(bounds.right, middleY))
+    drawCircle(handleColor, handleRadius * 0.8f, Offset(middleX, bounds.top))
+    drawCircle(handleColor, handleRadius * 0.8f, Offset(middleX, bounds.bottom))
+}
+
+private fun DrawScope.drawSizeLabel(
+    bounds: SelectionBounds, textMeasurer: TextMeasurer, labelStyle: TextStyle, primaryColor: Color, labelCornerPx: Float,
+) {
+    // 拖动中实时显示尺寸（dp），避免用户靠猜判断是否达到下限。
+    val label = "${(bounds.width / density).roundToInt()} × " +
+        "${(bounds.height / density).roundToInt()} dp"
+    val measured = textMeasurer.measure(AnnotatedString(label), labelStyle)
+    val padding = Dimensions.SpaceTiny.toPx()
+    val labelWidth = measured.size.width + padding * 2
+    val labelHeight = measured.size.height + padding
+    val labelX = bounds.left.coerceIn(0f, (size.width - labelWidth).coerceAtLeast(0f))
+    val labelY = (bounds.top - labelHeight - 2.dp.toPx())
+        .coerceAtLeast(0f)
+        .coerceAtMost((size.height - labelHeight).coerceAtLeast(0f))
+    drawRoundRect(
+        color = primaryColor,
+        topLeft = Offset(labelX, labelY),
+        size = Size(labelWidth, labelHeight),
+        cornerRadius = CornerRadius(labelCornerPx),
+    )
+    drawText(
+        textLayoutResult = measured,
+        topLeft = Offset(labelX + padding, labelY + padding / 2),
+    )
 }
 
 internal fun polygonArea(points: List<Offset>): Float {

@@ -15,7 +15,7 @@ import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.PRIMARY
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.TEST_TIMEOUT
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.agent
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.local
-import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
+import com.openandroidintelligence.mobile.storage.EncryptedDocuments
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
@@ -28,6 +28,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
@@ -110,6 +111,9 @@ class RemoteRuntimeStorageRecoveryTest : RemoteRuntimeRedesignTestSupport() {
         val state = runtime.workspaceContext.value
         assertEquals(WorkspaceCatalogPhase.READY, state.catalogPhase)
         assertEquals(ConversationOrganization(), state.organizationsByWorkspace[sibling])
+        val warning = ShadowLog.getLogsForTag("RemoteRuntime").last { it.msg.startsWith("WORKSPACE_ORGANIZATION_READ_FAILED") }
+        assertNull(warning.throwable)
+        assertEquals("WORKSPACE_ORGANIZATION_READ_FAILED:JsonError", warning.msg)
         assertThrows(JsonError::class.java) { runtime.readLocalOrganization(scope) }
     }
 

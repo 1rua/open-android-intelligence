@@ -222,24 +222,13 @@ internal fun rememberImagePreviewState(
 ): ImagePreviewState {
     val decoder = LocalImagePreviewDecoder.current
     val scope = LocalImagePreviewScope.current
-    val hasBytes = bytes != null && bytes.isNotEmpty()
-    val withinPreviewBudget = hasBytes && bytes!!.size <= MAX_IMAGE_PREVIEW_DECODE_BYTES
+    val hasBytes = bytes?.isNotEmpty() == true
+    val withinPreviewBudget = usablePreview(bytes)
     val ownedBytes = remember(scope, attachmentId, bytes, maxEdgePx, decoder) {
-        bytes?.takeIf { it.isNotEmpty() && it.size <= MAX_IMAGE_PREVIEW_DECODE_BYTES }?.copyOf()
+        bytes?.takeIf(::usablePreview)?.copyOf()
     }
     var load by remember(scope, attachmentId) { mutableStateOf<ImagePreviewLoad?>(null) }
-    val currentLoad = load?.takeIf {
-        it.sourceBytes === bytes && it.ownedBytes === ownedBytes &&
-            it.maxEdgePx == maxEdgePx && it.decoder === decoder
-    }
-    val visibleState = when {
-        !hasBytes -> ImagePreviewState.Missing
-        !withinPreviewBudget -> ImagePreviewState.Failed
-        currentLoad != null -> currentLoad.state
-        else -> ImagePreviewState.Pending(
-            if (scope == null) null else load?.state.lastGoodBitmap(),
-        )
-    }
+    val visibleState = previewState(load, bytes, ownedBytes, decoder, maxEdgePx, scope)
 
     LaunchedEffect(scope, attachmentId, bytes, ownedBytes, maxEdgePx, decoder) {
         if (!hasBytes || !withinPreviewBudget) {
@@ -247,22 +236,8 @@ internal fun rememberImagePreviewState(
             return@LaunchedEffect
         }
         val lastGood = if (scope == null) null else load?.state.lastGoodBitmap()
-        load = ImagePreviewLoad(
-            bytes,
-            ownedBytes,
-            maxEdgePx,
-            decoder,
-            ImagePreviewState.Pending(lastGood),
-        )
-        val result = try {
-            decoder.decode(ownedBytes, maxEdgePx)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            null
-        } finally {
-            ownedBytes?.fill(0)
-        }
+        load = ImagePreviewLoad(bytes, ownedBytes, maxEdgePx, decoder, ImagePreviewState.Pending(lastGood))
+        val result = decodeOwnedPreview(decoder, ownedBytes, maxEdgePx)
         currentCoroutineContext().ensureActive()
         load = ImagePreviewLoad(
             bytes,
@@ -272,6 +247,33 @@ internal fun rememberImagePreviewState(
             result?.let(ImagePreviewState::Ready) ?: ImagePreviewState.Failed,
         )
     }
+    return visiblePreview(visibleState, load)
+}
+
+private fun usablePreview(bytes: ByteArray?) = bytes != null && bytes.isNotEmpty() && bytes.size <= MAX_IMAGE_PREVIEW_DECODE_BYTES
+
+private fun previewState(
+    load: ImagePreviewLoad?, bytes: ByteArray?, ownedBytes: ByteArray?, decoder: ImagePreviewDecoder, maxEdgePx: Int, scope: Any?,
+): ImagePreviewState {
+    if (bytes == null || bytes.isEmpty()) return ImagePreviewState.Missing
+    if (!usablePreview(bytes)) return ImagePreviewState.Failed
+    val currentLoad = load?.takeIf {
+        it.sourceBytes === bytes && it.ownedBytes === ownedBytes &&
+            it.maxEdgePx == maxEdgePx && it.decoder === decoder
+    }
+    return currentLoad?.state ?: ImagePreviewState.Pending(if (scope == null) null else load?.state.lastGoodBitmap())
+}
+
+private suspend fun decodeOwnedPreview(decoder: ImagePreviewDecoder, ownedBytes: ByteArray?, maxEdgePx: Int): ImageBitmap? =
+    try {
+        runCatching { decoder.decode(ownedBytes, maxEdgePx) }.onFailure {
+            if (it is CancellationException || it !is Exception) throw it
+        }.getOrNull()
+    } finally {
+        ownedBytes?.fill(0)
+    }
+
+private fun visiblePreview(visibleState: ImagePreviewState, load: ImagePreviewLoad?): ImagePreviewState {
     return when {
         visibleState is ImagePreviewState.Pending && visibleState.lastGood == null -> {
             (load?.state as? ImagePreviewState.Ready)?.let { ImagePreviewState.Pending(it.bitmap) }
@@ -355,15 +357,7 @@ internal fun rememberDecodedPreview(
     }
     var decoded by remember(bytes) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(bytes, maxEdgePx, decoder) {
-        decoded = try {
-            decoder.decode(ownedBytes, maxEdgePx)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            null
-        } finally {
-            ownedBytes?.fill(0)
-        }
+        decoded = decodeOwnedPreview(decoder, ownedBytes, maxEdgePx)
     }
     return decoded
 }

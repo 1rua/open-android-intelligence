@@ -59,34 +59,28 @@ class VoiceRecording(
 
     fun start() {
         check(!released && !active)
-        try {
+        runCatching {
             recorder.start(file)
             startedAtMillis = elapsedRealtimeMillis()
             active = true
-        } catch (cause: Exception) {
-            close()
-            throw cause
-        }
+        }.onFailure { if (it is Exception) close() }.getOrThrow()
     }
 
     fun finish(): RecordedVoice {
         check(active && !released)
-        try {
+        return runCatching {
             recorder.stop()
             if (file.length() == 0L) throw IOException("EMPTY_VOICE_RECORDING")
             val durationMs = (elapsedRealtimeMillis() - startedAtMillis).coerceAtLeast(0L)
             active = false
             release()
-            return RecordedVoice(file, durationMs)
-        } catch (cause: Exception) {
-            close()
-            throw cause
-        }
+            RecordedVoice(file, durationMs)
+        }.onFailure { if (it is Exception) close() }.getOrThrow()
     }
 
     /** 供 [VoiceLevelMeter] 采样；只在录制进行中读取真实设备振幅。 */
     override fun maxAmplitude(): Int =
-        if (active && !released) runCatching { recorder.maxAmplitude() }.getOrDefault(0) else 0
+        if (active && !released) readVoiceAmplitude { recorder.maxAmplitude() } else 0
 
     private fun release() {
         if (!released) {
@@ -105,7 +99,7 @@ class VoiceRecording(
         fun create(context: Context): VoiceRecording {
             val directory = File(context.cacheDir, "voice-recordings").apply { mkdirs() }
             val file = File.createTempFile("voice_", ".m4a", directory)
-            return try {
+            return runCatching {
                 VoiceRecording(file, object : VoiceRecorderDevice {
                     @Suppress("DEPRECATION")
                     private val recorder = MediaRecorder()
@@ -123,10 +117,8 @@ class VoiceRecording(
 
                     override fun stop() {
                         try {
-                            recorder.stop()
-                        } catch (e: RuntimeException) {
-                            file.delete()
-                            throw e
+                            runCatching { recorder.stop() }
+                                .onFailure { if (it is RuntimeException) file.delete() }.getOrThrow()
                         } finally {
                             runCatching { recorder.reset() }
                             runCatching { recorder.release() }
@@ -140,10 +132,7 @@ class VoiceRecording(
 
                     override fun maxAmplitude(): Int = recorder.maxAmplitude
                 })
-            } catch (cause: Exception) {
-                file.delete()
-                throw cause
-            }
+            }.onFailure { if (it is Exception) file.delete() }.getOrThrow()
         }
     }
 }

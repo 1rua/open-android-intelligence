@@ -1,12 +1,17 @@
 package com.openandroidintelligence.mobile
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Intent
 import android.graphics.Rect
 import android.os.Build
+import android.os.PowerManager
 import android.os.SystemClock
+import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import androidx.annotation.RequiresApi
 import androidx.annotation.StringRes
 import androidx.test.platform.app.InstrumentationRegistry
@@ -26,11 +31,28 @@ import org.junit.Assert.assertTrue
 internal class AssistantWindowAccessibility(private val host: Activity) {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val automation = instrumentation.uiAutomation
+    private val packageName = instrumentation.targetContext.packageName
+    private val displayId = requireNotNull(host.display).displayId
+    private val windowFlags = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+        AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+    @Volatile private var assistantWindowId: Int? = null
+    private var sampledWindowId: Int? = null
+    private var windowSummary = ""
 
     fun checkExpandedConversation() {
+        val original = automation.serviceInfo
+        val originalFlags = original.flags
+        original.flags = originalFlags or windowFlags
+        automation.serviceInfo = original
         val intent = Intent(host, AssistantActivity::class.java).setAction(Intent.ACTION_ASSIST)
-        instrumentation.runOnMainSync { host.startActivity(intent) }
         try {
+            awaitHostWindow()
+            automation.setOnAccessibilityEventListener { event ->
+                if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                    event.packageName?.toString() == packageName && event.className?.toString() == AssistantActivity::class.java.name
+                ) assistantWindowId = event.windowId
+            }
+            instrumentation.runOnMainSync { host.startActivity(intent) }
             val ready = awaitAssistantWindow { root ->
                 root.named(UiR.string.assistant_handle_content_desc) != null &&
                     root.named(UiR.string.assistant_compact_action_screen_crop) != null
@@ -46,11 +68,56 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
             checkHierarchy(advisory)
             advisory.button(UiR.string.assistant_notice_dismiss_desc)
         } finally {
-            if (automation.rootInActiveWindow?.named(UiR.string.assistant_compact_action_screen_crop) != null) {
-                assertTrue("应能返回测试窗口", automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
-                automation.waitForIdle(300, 5_000)
+            try {
+                returnToHost()
+            } finally {
+                automation.setOnAccessibilityEventListener(null)
+                original.flags = originalFlags
+                automation.serviceInfo = original
             }
         }
+    }
+
+    private fun returnToHost() {
+        // 即使首帧断言失败也应收起测试拉起的跨进程浮窗，避免键盘事件落入遗留任务。
+        if (host.hasWindowFocus()) return
+        val assistant = sampledWindowId ?: assistantWindowId ?: return
+        if (applicationRoots().none { it.windowId == assistant }) return
+        assertTrue("应能返回测试窗口", automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+        automation.waitForIdle(300, 5_000)
+    }
+
+    /** 事件流空闲时，前一用例的临时窗口仍可能占有焦点。先核验宿主，再启动跨进程助理。 */
+    private fun awaitHostWindow() {
+        val deadline = SystemClock.elapsedRealtime() + 5_000
+        var focused = false
+        do {
+            instrumentation.runOnMainSync { focused = host.hasWindowFocus() }
+            val roots = applicationRoots()
+            if (focused && roots.any { it.window?.isFocused == true }) return
+            SystemClock.sleep(100)
+        } while (SystemClock.elapsedRealtime() < deadline)
+        throw AssertionError("测试宿主未取得可读的前台应用窗口，宿主焦点=$focused，$windowSummary")
+    }
+
+    private fun applicationRoots(): List<AccessibilityNodeInfo> {
+        // 仅使用宿主显示屏的交互窗口，不能跨屏或从被遮挡窗口的历史事件中取样。
+        automation.clearCache()
+        val windows = automation.windowsOnAllDisplays[displayId].orEmpty()
+        val active = automation.rootInActiveWindow
+        val apps = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+        val roots = apps.filter { it.isFocused || it.isActive }.mapNotNull { window ->
+            window.getRoot(0) ?: active?.takeIf { it.windowId == window.id }
+        }
+        val own = roots.filter { it.packageName?.toString() == packageName && it.isVisibleToUser }
+        val focused = windows.firstOrNull { it.isFocused }
+        val interactive = host.getSystemService(PowerManager::class.java).isInteractive
+        val locked = host.getSystemService(KeyguardManager::class.java).isKeyguardLocked
+        val registered = automation.serviceInfo.flags and windowFlags == windowFlags
+        windowSummary = "屏幕=$displayId，亮屏=$interactive，锁屏=$locked，窗口标志=$registered，" +
+            "应用窗=${apps.size}，可读根=${roots.size}，本包=${own.size}，聚焦窗=${focused?.id}/${focused?.type}，" +
+            "活动窗=${active?.windowId}/${active?.window?.type}，助理事件窗=$assistantWindowId"
+        return own
     }
 
     private fun checkHandle(root: AccessibilityNodeInfo) {
@@ -80,12 +147,24 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
     /** 首次连接主进程后，助理才会开放交接和输入操作。仅从应用自己的前台窗口取样。 */
     private fun awaitAssistantWindow(ready: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo {
         val deadline = SystemClock.elapsedRealtime() + 20_000
+        var snapshot = "尚未读取本包节点"
         do {
-            val root = automation.rootInActiveWindow
-            if (root?.packageName?.toString() == host.packageName && ready(root)) return root
+            for (root in applicationRoots()) {
+                // 用同一窗口完成手柄与圈选核验、真实点击和提示复查，不能跨窗口拼接证据。
+                val expected = sampledWindowId ?: assistantWindowId
+                if (expected != null && expected != root.windowId) continue
+                if (ready(root)) {
+                    sampledWindowId = root.windowId
+                    return root
+                }
+                // 仅记录固定控件是否出现，不输出正文、草稿或窗口内容。
+                val handle = root.named(UiR.string.assistant_handle_content_desc) != null
+                val crop = root.named(UiR.string.assistant_compact_action_screen_crop) != null
+                snapshot = "可见节点数=${root.visibleNodes().count()}，手柄=$handle，圈选=$crop"
+            }
             SystemClock.sleep(100)
         } while (SystemClock.elapsedRealtime() < deadline)
-        throw AssertionError("未在应用前台窗口读到所需的助理无障碍节点")
+        throw AssertionError("未在应用前台窗口读到所需的助理无障碍节点，$windowSummary，$snapshot")
     }
 
     private fun AccessibilityNodeInfo.button(@StringRes label: Int): AccessibilityNodeInfo {

@@ -6,4 +6,55 @@
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
+    <!-- 仅支持手机待命的版本在用户主动点击后请求系统解除电池优化。 -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <permission android:name="${applicationId}.permission.SMS_SENT" android:protectionLevel="signature" />
+    <uses-permission android:name="${applicationId}.permission.SMS_SENT" />
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <uses-permission android:name="android.permission.SEND_SMS" />
+    <!-- 短信能力按设备实际支持情况启用，客户端本身不要求电话硬件。 -->
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <queries>
+        <intent><action android:name="android.settings.ACCESSIBILITY_SETTINGS" /></intent>
+    </queries>
+    <application>
+        <service
+            android:name=".RemoteHostStandbyService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="用户主动开启后台任务后，维持手机到已选电脑的出站连接，接收受本机授权约束的手机操作请求" />
+        </service>
+        <receiver android:name=".RemoteHostBootReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+        <service
+            android:name="com.openandroidintelligence.screen.ScreenAccessibilityService"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/oai_screen_accessibility" />
+        </service>
+        <!-- 沿用系统登记的组件名，已有通知使用权在覆盖安装后仍然有效。 -->
+        <service
+            android:name="com.openandroidintelligence.notifications.OpenAndroidIntelligenceNotificationListenerService"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+        <receiver android:name=".phone.standby.PhoneControlNotificationReceiver" android:exported="false" />
+    </application>
 </manifest>

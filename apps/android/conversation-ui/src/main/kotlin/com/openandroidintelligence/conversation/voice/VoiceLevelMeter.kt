@@ -60,7 +60,7 @@ class VoiceLevelMeter(
     override fun close() = stop()
 
     private fun readLevel(): Float =
-        runCatching { normalizeAmplitude(source.maxAmplitude()) }.getOrDefault(0f)
+        normalizeAmplitude(readVoiceAmplitude { source.maxAmplitude() })
 
     companion object {
         const val DEFAULT_POLL_INTERVAL_MS: Long = 50L
@@ -71,3 +71,10 @@ class VoiceLevelMeter(
             amplitude.coerceIn(0, MAX_AMPLITUDE).toFloat() / MAX_AMPLITUDE
     }
 }
+
+/** 录音设备在释放边界可能拒绝读取振幅，按已有静音值反馈。 */
+internal inline fun readVoiceAmplitude(read: () -> Int): Int =
+    runCatching(read).fold(onSuccess = { it }, onFailure = { failure ->
+        if (failure is kotlinx.coroutines.CancellationException || failure !is Exception) throw failure
+        0
+    })

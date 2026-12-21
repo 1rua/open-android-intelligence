@@ -25,4 +25,4 @@ private fun materialSourceFiles(root: File): Sequence<File> = UI_MODULES.asSeque
     }
 }
 
-private val UI_MODULES = listOf("app", "conversation-ui", "plugin-ui", "assistant-holder", "screen-control", "design-system")
+private val UI_MODULES = listOf("app", "conversation-ui", "assistant-holder", "design-system")

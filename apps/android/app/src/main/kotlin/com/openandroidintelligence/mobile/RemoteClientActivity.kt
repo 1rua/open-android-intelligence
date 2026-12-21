@@ -28,7 +28,7 @@ internal class RemoteClientActivity(
     fun refresh() {
         if (!background) return
         val jobs = pending().filter { it.isActive }
-        account.setClientWorkEnabled(hasWork() || jobs.isNotEmpty())
+        account.setClientWorkEnabled(account.standbyActive.value || hasWork() || jobs.isNotEmpty())
         jobs.filter { observed.add(it) }.forEach { job ->
             job.invokeOnCompletion {
                 synchronized(this) { observed.remove(job) }

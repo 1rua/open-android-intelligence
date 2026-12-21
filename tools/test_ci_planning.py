@@ -128,7 +128,7 @@ def test_empty_diff_is_treated_as_full_not_as_no_op(impact):
 
 
 @pytest.mark.parametrize("path", [
-    "apps/android/control-ports/src/main/kotlin/com/openandroidintelligence/control/remote/ControlRequest.kt",
+    "apps/android/gateway-client/src/main/kotlin/com/openandroidintelligence/gateway/remote/security/Authority.kt",
     "apps/android/gradle.properties",
     "apps/android/build.gradle.kts",
     "apps/android/app/build.gradle.kts",
@@ -163,7 +163,7 @@ def test_core_security_paths_widen_the_matrix(impact):
 
 
 def test_single_android_module_defers_app_and_play_on_daily_pr_and_enables_on_full_gate(impact):
-    path = ("M", "apps/android/platform-kernel/src/main/PairingGrant.kt")
+    path = ("M", "apps/android/assistant-holder/src/main/Assistant.kt")
 
     pr_result = impact.classify([path])
     pr_lanes = active_lanes(pr_result)
@@ -199,12 +199,12 @@ def test_deleted_test_file_still_runs_its_lane(impact):
 
 def test_rename_counts_both_sides(impact):
     result = impact.classify([
-        ("D", "plugins/sms/src/lib.rs"),
-        ("A", "plugins/sms-v2/src/lib.rs"),
+        ("D", "integrations/skills/oai-phone-control/scripts/phone.mjs"),
+        ("A", "tools/renamed.mjs"),
     ])
     lanes = active_lanes(result)
     assert "fast" in lanes
-    assert "android-plugins" in lanes
+    assert "remote" in lanes
     assert "android-app" not in lanes
     assert "android-play" not in lanes
 
@@ -249,7 +249,7 @@ def test_gateway_change_runs_consumer_lanes(impact):
     ])["lanes"]
     assert lanes["android-gateway"] is True
     assert lanes["android-conversation"] is True
-    assert lanes["android-device"] is True
+    assert lanes["android-platform"] is True
 
 
 def test_github_output_uses_underscore_names(impact):
@@ -270,8 +270,10 @@ def test_github_output_uses_underscore_names(impact):
     "tools/remote/fixtures/media-upstream/source.json",
     "tools/remote/fixtures/media-upstream/LICENSE",
     "tools/remote/fixtures/media-upstream/packages/plugin/src/workspace-bridge.ts",
-    "tools/remote/phone-mcp-interop.ts",
-    "tools/remote-interop/original-client.mjs",
+    "tools/remote/phone-skill.test.mjs",
+    "tools/remote/phone-device-smoke.mjs",
+    "tools/remote/phone-device-smoke.test.mjs",
+    "tools/remote-interop/plugin-fixtures/dsh-remote/source.json",
     "tools/remote-interop/release-fixtures/source.json",
     "tools/remote-interop/harness-fixtures/source.json",
 ])
@@ -287,35 +289,43 @@ def test_remote_android_fixture_routes_to_gateway_without_legacy_dsh(impact):
     assert result["lanes"]["android-gateway"]
 
 
-def test_control_ports_remote_types_reach_gateway_and_ui_consumers(impact):
-    pair = ("M", "apps/android/control-ports/src/main/kotlin/com/openandroidintelligence/control/remote/TaskScope.kt")
-    pr_result = impact.classify([pair])
-    pr_expected = {"fast", "remote", "android-device", "android-gateway", "android-conversation", "android-plugins", "android-notifications"}
-    assert pr_expected <= active_lanes(pr_result)
-    assert "android-app" not in active_lanes(pr_result)
-    assert "android-play" not in active_lanes(pr_result)
-    assert not pr_result["unknown"]
-
-    full_result = impact.classify([pair], allow_app_regressions=True)
-    assert pr_expected | {"android-app", "android-play"} <= active_lanes(full_result)
-    assert not full_result["unknown"]
-
-
-def test_phone_mcp_routes_to_remote_without_legacy_adapters(impact):
-    result = impact.classify([("M", "integrations/oai-android-mcp/src/stdio.mjs")])
-    assert result["lanes"]["remote"]
+@pytest.mark.parametrize("path", [
+    "integrations/skills/oai-phone-control/SKILL.md",
+    "integrations/skills/oai-phone-control/references/protocol-and-tools.md",
+])
+def test_phone_skill_instructions_route_to_remote(impact, path):
+    result = impact.classify([("M", path)])
+    assert active_lanes(result) == {"remote"}
     assert not result["full_required"]
 
 
 @pytest.mark.parametrize("path", [
-    "apps/android/gateway-client/src/main/kotlin/com/openandroidintelligence/gateway/remote/facade/PhoneControlBus.kt",
-    "apps/android/gateway-client/src/test/kotlin/com/openandroidintelligence/gateway/remote/facade/PhoneVirtualHostProbe.kt",
-    "apps/android/control-ports/src/main/kotlin/com/openandroidintelligence/control/remote/ControlOperation.kt",
+    "integrations/skills/oai-phone-control/scripts/phone.mjs",
+    "integrations/skills/oai-phone-control/scripts/exchange.mjs",
+    "tools/remote-interop/phone-loopback.mjs",
+    "tools/remote-interop/plugin-fixtures/dsh-remote/loopback-host.ts",
 ])
-def test_phone_jvm_inputs_trigger_original_tools_interop(impact, path):
+def test_phone_inputs_run_node_and_app_interop(impact, path):
+    result = impact.classify([("M", path)])
+    assert result["lanes"]["remote"]
+    assert result["android_app_compile"]
+    assert "phone" in result["app_sections"]
+    full = impact.classify([("M", path)], allow_app_regressions=True)
+    assert full["lanes"]["android-app"]
+
+
+@pytest.mark.parametrize("path", [
+    "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/phone/transport/PhoneProtocol.kt",
+    "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/phone/PhoneActions.kt",
+])
+def test_phone_jvm_inputs_trigger_skill_and_gateway(impact, path):
     for status in ("A", "M", "D"):
         result = impact.classify([(status, path)])
-        assert result["lanes"]["remote"]
+        assert {"android-gateway", "remote"} <= active_lanes(result)
+        assert "phone" in result["app_sections"]
+        assert result["android_app_compile"]
+        full = impact.classify([(status, path)], allow_app_regressions=True)
+        assert {"android-app", "android-play"} <= active_lanes(full)
 
 
 @pytest.mark.parametrize("path", [
@@ -326,7 +336,6 @@ def test_phone_jvm_inputs_trigger_original_tools_interop(impact, path):
     ".nvmrc",
     "Makefile",
     "pyproject.toml",
-    "vitest.config.ts",
     ".githooks/pre-commit",
     "legacy/old_script.py",
     "e2e/smoke.spec.ts",
@@ -468,3 +477,19 @@ def test_sync_release_tag_changes_route_to_fast_gate(impact):
         assert result["lanes"]["fast"]
         assert not result["unknown"]
         assert not result["full_required"]
+
+
+@pytest.mark.parametrize("name", [
+    "measure-installed-apk.mjs", "measure-installed-apk.test.mjs", "InstalledApkStorageProbe.java",
+    "build_distribution_apk.sh", "distribution_apk.py", "test_distribution_apk.py",
+])
+def test_package_tools_select_fast_gate_and_only_signing_tests_need_sdk(impact, name):
+    result = impact.classify([("M", "apps/android/tools/" + name)])
+    assert result["lanes"]["fast"]
+    assert not result["full_required"]
+    assert result["lanes"]["distribution"] == ("distribution_apk" in name)
+
+
+def test_distribution_tests_also_cover_unknown_and_full_changes(impact):
+    for paths in ([], [("M", "unknown-script")], [("M", ".github/workflows/remote-client.yml")]):
+        assert "runs_distribution=true" in impact.to_github_output(impact.classify(paths))

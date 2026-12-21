@@ -121,12 +121,7 @@ def _render_failure_banner(failed_steps: list[StepEvidence]) -> str:
     return f'<section class="failure-zone"><h2>失败诊断置顶</h2>{"".join(cards)}</section>'
 
 
-def _render_step_card(step: StepEvidence) -> str:
-    """生成单个时间线步骤展示卡片。"""
-    is_fail = step.status != "PASS"
-    badge_cls = "badge-fail" if is_fail else "badge-pass"
-    card_cls = "step-card step-fail" if is_fail else "step-card"
-
+def _step_metadata(step: StepEvidence) -> list[str]:
     meta_items: list[str] = [
         f"<span>类型: {html.escape(step.kind)}</span>",
         f"<span>耗时: {step.duration_ms:.0f} ms</span>",
@@ -137,6 +132,16 @@ def _render_step_card(step: StepEvidence) -> str:
         meta_items.append(f"<span>落点: {step.tap_point}</span>")
     if step.input_value is not None:
         meta_items.append(f"<span>输入: <code>{html.escape(step.input_value)}</code></span>")
+    return meta_items
+
+
+def _render_step_card(step: StepEvidence) -> str:
+    """生成单个时间线步骤展示卡片。"""
+    is_fail = step.status != "PASS"
+    badge_cls = "badge-fail" if is_fail else "badge-pass"
+    card_cls = "step-card step-fail" if is_fail else "step-card"
+
+    meta_items = _step_metadata(step)
 
     before_html = _img_tag(step.before_image_b64, step.before_mime, f"Step {step.index} Before")
     after_html = _img_tag(step.after_image_b64, step.after_mime, f"Step {step.index} After")
@@ -178,6 +183,102 @@ def _render_step_card(step: StepEvidence) -> str:
     """
 
 
+_REPORT_STYLE = """  :root {
+    --bg: #0f1117;
+    --card: #181b24;
+    --border: #2a3040;
+    --text: #e6ebf5;
+    --muted: #98a2b3;
+    --pass: #12b76a;
+    --fail: #ff1744;
+    --fail-bg: rgba(255, 23, 68, 0.12);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    line-height: 1.5;
+  }
+  .container { max-width: 1120px; margin: 0 auto; }
+  .summary-bar {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 18px 22px; margin-bottom: 20px;
+  }
+  .summary-top { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; justify-content: space-between; }
+  .summary-stats { color: var(--muted); font-size: 14px; display: flex; gap: 16px; flex-wrap: wrap; }
+  .badge {
+    display: inline-block; padding: 2px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 700; letter-spacing: 0.4px;
+  }
+  .badge-pass { background: rgba(18, 183, 106, 0.18); color: #32d583; border: 1px solid #12b76a; }
+  .badge-fail { background: rgba(255, 23, 68, 0.22); color: #ff6b81; border: 1px solid #ff1744; }
+  .meta-table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }
+  .meta-table th { text-align: left; color: var(--muted); width: 180px; padding: 4px 8px; border-top: 1px solid var(--border); }
+  .meta-table td { padding: 4px 8px; border-top: 1px solid var(--border); word-break: break-all; }
+  .compress-note {
+    margin-bottom: 16px; padding: 10px 14px; border-radius: 8px;
+    background: rgba(247, 144, 9, 0.15); border: 1px solid #f79009; font-size: 13px;
+  }
+  .failure-zone { margin-bottom: 26px; }
+  .failure-zone h2 { color: #ff6b81; margin: 0 0 12px 0; }
+  .failure-card {
+    background: var(--fail-bg); border: 2px solid var(--fail); border-radius: 12px; padding: 16px; margin-bottom: 14px;
+  }
+  .failure-header { display: flex; align-items: center; gap: 10px; }
+  .failure-header h3 { margin: 0; color: #ff8a9e; }
+  .failure-error {
+    margin: 10px 0; padding: 10px 12px; background: rgba(0, 0, 0, 0.35);
+    border-left: 4px solid var(--fail); font-family: monospace; font-size: 13px; color: #ffd4dc;
+  }
+  .failure-body { display: grid; grid-template-columns: minmax(220px, 340px) 1fr; gap: 16px; align-items: start; }
+  .failure-shot img, .shot-col img { max-width: 100%; border-radius: 8px; border: 1px solid var(--border); display: block; }
+  .step-card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 16px; margin-bottom: 16px;
+  }
+  .step-fail { border-color: var(--fail); background: rgba(255, 23, 68, 0.06); }
+  .step-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+  .step-meta { color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 12px; }
+  .step-err { color: #ff8a9e; margin-bottom: 10px; font-family: monospace; font-size: 13px; }
+  .shots-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+  .shot-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .img-empty {
+    padding: 28px; text-align: center; color: var(--muted);
+    border: 1px dashed var(--border); border-radius: 8px; font-size: 13px;
+  }
+  details.layout-box, details.tb-box { margin-top: 10px; background: rgba(0,0,0,0.28); border-radius: 8px; padding: 8px 12px; }
+  summary { cursor: pointer; font-size: 13px; color: #b2c2e0; }
+  pre { margin: 8px 0 0 0; font-size: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  @media (max-width: 720px) { .failure-body { grid-template-columns: 1fr; } }
+"""
+
+
+def _render_summary(scenario_name, passed, steps, metadata, failed_steps):
+    status_text = "PASS" if passed else "FAIL"
+    status_cls = "badge-pass" if passed else "badge-fail"
+    total_ms = sum(s.duration_ms for s in steps)
+    meta_rows = "".join(
+        f"<tr><th>{html.escape(str(k))}</th><td><code>{html.escape(str(v))}</code></td></tr>"
+        for k, v in metadata.items()
+    )
+    return f"""  <header class="summary-bar">
+    <div class="summary-top">
+      <div>
+        <span class="badge {status_cls}">{status_text}</span>
+        <strong style="font-size:18px;margin-left:8px;">场景: {html.escape(scenario_name)}</strong>
+      </div>
+      <div class="summary-stats">
+        <span>步骤数: {len(steps)}</span>
+        <span>失败数: {len(failed_steps)}</span>
+        <span>步骤累计耗时: {total_ms / 1000.0:.2f}s</span>
+        <span>生成时间: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</span>
+      </div>
+    </div>
+    <table class="meta-table">{meta_rows}</table>
+  </header>"""
+
+
 def _build_html_document(
     scenario_name: str,
     passed: bool,
@@ -187,14 +288,8 @@ def _build_html_document(
 ) -> str:
     """拼装完整的自包含单文件 HTML 报告文本。"""
     status_text = "PASS" if passed else "FAIL"
-    status_cls = "badge-pass" if passed else "badge-fail"
-    total_ms = sum(s.duration_ms for s in steps)
     failed_steps = [s for s in steps if s.status != "PASS"]
 
-    meta_rows = "".join(
-        f"<tr><th>{html.escape(str(k))}</th><td><code>{html.escape(str(v))}</code></td></tr>"
-        for k, v in metadata.items()
-    )
     notice_html = (
         f'<div class="compress-note">{html.escape(compression_note)}</div>'
         if compression_note
@@ -210,93 +305,11 @@ def _build_html_document(
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>OAI E2E 视觉报告 - {html.escape(scenario_name)} [{status_text}]</title>
 <style>
-  :root {{
-    --bg: #0f1117;
-    --card: #181b24;
-    --border: #2a3040;
-    --text: #e6ebf5;
-    --muted: #98a2b3;
-    --pass: #12b76a;
-    --fail: #ff1744;
-    --fail-bg: rgba(255, 23, 68, 0.12);
-  }}
-  * {{ box-sizing: border-box; }}
-  body {{
-    margin: 0; padding: 24px; background: var(--bg); color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    line-height: 1.5;
-  }}
-  .container {{ max-width: 1120px; margin: 0 auto; }}
-  .summary-bar {{
-    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
-    padding: 18px 22px; margin-bottom: 20px;
-  }}
-  .summary-top {{ display: flex; flex-wrap: wrap; align-items: center; gap: 12px; justify-content: space-between; }}
-  .summary-stats {{ color: var(--muted); font-size: 14px; display: flex; gap: 16px; flex-wrap: wrap; }}
-  .badge {{
-    display: inline-block; padding: 2px 10px; border-radius: 999px;
-    font-size: 12px; font-weight: 700; letter-spacing: 0.4px;
-  }}
-  .badge-pass {{ background: rgba(18, 183, 106, 0.18); color: #32d583; border: 1px solid #12b76a; }}
-  .badge-fail {{ background: rgba(255, 23, 68, 0.22); color: #ff6b81; border: 1px solid #ff1744; }}
-  .meta-table {{ width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }}
-  .meta-table th {{ text-align: left; color: var(--muted); width: 180px; padding: 4px 8px; border-top: 1px solid var(--border); }}
-  .meta-table td {{ padding: 4px 8px; border-top: 1px solid var(--border); word-break: break-all; }}
-  .compress-note {{
-    margin-bottom: 16px; padding: 10px 14px; border-radius: 8px;
-    background: rgba(247, 144, 9, 0.15); border: 1px solid #f79009; font-size: 13px;
-  }}
-  .failure-zone {{ margin-bottom: 26px; }}
-  .failure-zone h2 {{ color: #ff6b81; margin: 0 0 12px 0; }}
-  .failure-card {{
-    background: var(--fail-bg); border: 2px solid var(--fail); border-radius: 12px; padding: 16px; margin-bottom: 14px;
-  }}
-  .failure-header {{ display: flex; align-items: center; gap: 10px; }}
-  .failure-header h3 {{ margin: 0; color: #ff8a9e; }}
-  .failure-error {{
-    margin: 10px 0; padding: 10px 12px; background: rgba(0, 0, 0, 0.35);
-    border-left: 4px solid var(--fail); font-family: monospace; font-size: 13px; color: #ffd4dc;
-  }}
-  .failure-body {{ display: grid; grid-template-columns: minmax(220px, 340px) 1fr; gap: 16px; align-items: start; }}
-  .failure-shot img, .shot-col img {{ max-width: 100%; border-radius: 8px; border: 1px solid var(--border); display: block; }}
-  .step-card {{
-    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
-    padding: 16px; margin-bottom: 16px;
-  }}
-  .step-fail {{ border-color: var(--fail); background: rgba(255, 23, 68, 0.06); }}
-  .step-head {{ display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-bottom: 12px; }}
-  .step-meta {{ color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 12px; }}
-  .step-err {{ color: #ff8a9e; margin-bottom: 10px; font-family: monospace; font-size: 13px; }}
-  .shots-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }}
-  .shot-label {{ font-size: 12px; color: var(--muted); margin-bottom: 6px; }}
-  .img-empty {{
-    padding: 28px; text-align: center; color: var(--muted);
-    border: 1px dashed var(--border); border-radius: 8px; font-size: 13px;
-  }}
-  details.layout-box, details.tb-box {{ margin-top: 10px; background: rgba(0,0,0,0.28); border-radius: 8px; padding: 8px 12px; }}
-  summary {{ cursor: pointer; font-size: 13px; color: #b2c2e0; }}
-  pre {{ margin: 8px 0 0 0; font-size: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }}
-  code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
-  @media (max-width: 720px) {{ .failure-body {{ grid-template-columns: 1fr; }} }}
-</style>
+{_REPORT_STYLE}</style>
 </head>
 <body>
 <div class="container">
-  <header class="summary-bar">
-    <div class="summary-top">
-      <div>
-        <span class="badge {status_cls}">{status_text}</span>
-        <strong style="font-size:18px;margin-left:8px;">场景: {html.escape(scenario_name)}</strong>
-      </div>
-      <div class="summary-stats">
-        <span>步骤数: {len(steps)}</span>
-        <span>失败数: {len(failed_steps)}</span>
-        <span>步骤累计耗时: {total_ms / 1000.0:.2f}s</span>
-        <span>生成时间: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</span>
-      </div>
-    </div>
-    <table class="meta-table">{meta_rows}</table>
-  </header>
+{_render_summary(scenario_name, passed, steps, metadata, failed_steps)}
   {notice_html}
   {failure_html}
   <section>
@@ -377,36 +390,7 @@ def _redact_steps(
     return cleaned
 
 
-def write_html_report(
-    report_dir: Path | str,
-    scenario_name: str,
-    passed: bool,
-    steps: Sequence[StepEvidence],
-    metadata: dict[str, Any] | None = None,
-    secrets: Sequence[str] = (),
-) -> Path:
-    """写入自包含 `report.html`（确保 <= 15MB）与 `report.json`，返回 `report.html` 路径。"""
-    out_dir = Path(report_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    secret_list = tuple(s for s in secrets if s)
-    safe_meta = _redact_metadata(metadata, secret_list)
-    step_list = _redact_steps(steps, secret_list)
-
-    json_payload = {
-        "scenario": scenario_name,
-        "passed": bool(passed),
-        "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "step_count": len(step_list),
-        "failed_count": sum(1 for s in step_list if s.status != "PASS"),
-        "metadata": safe_meta,
-        "steps": [s.to_json_dict() for s in step_list],
-    }
-    json_path = out_dir / "report.json"
-    json_path.write_text(
-        json.dumps(json_payload, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-
+def _bounded_html(scenario_name, passed, step_list, safe_meta) -> bytes:
     working_steps = step_list
     note = ""
     html_text = _build_html_document(scenario_name, passed, working_steps, safe_meta)
@@ -443,6 +427,40 @@ def write_html_report(
             scenario_name, passed, working_steps, safe_meta, compression_note=note
         ).encode("utf-8")
 
+    return html_bytes
+
+
+def write_html_report(
+    report_dir: Path | str,
+    scenario_name: str,
+    passed: bool,
+    steps: Sequence[StepEvidence],
+    metadata: dict[str, Any] | None = None,
+    secrets: Sequence[str] = (),
+) -> Path:
+    """写入自包含 `report.html`（确保 <= 15MB）与 `report.json`，返回 `report.html` 路径。"""
+    out_dir = Path(report_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    secret_list = tuple(s for s in secrets if s)
+    safe_meta = _redact_metadata(metadata, secret_list)
+    step_list = _redact_steps(steps, secret_list)
+
+    json_payload = {
+        "scenario": scenario_name,
+        "passed": bool(passed),
+        "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "step_count": len(step_list),
+        "failed_count": sum(1 for s in step_list if s.status != "PASS"),
+        "metadata": safe_meta,
+        "steps": [s.to_json_dict() for s in step_list],
+    }
+    json_path = out_dir / "report.json"
+    json_path.write_text(
+        json.dumps(json_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    html_bytes = _bounded_html(scenario_name, passed, step_list, safe_meta)
     html_path = out_dir / "report.html"
     html_path.write_bytes(html_bytes)
     return html_path

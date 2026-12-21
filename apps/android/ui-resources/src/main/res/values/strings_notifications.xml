@@ -11,8 +11,6 @@
     <string name="notif_channel_service_desc">用于保持与服务器的实时连接，保证助手的后台响应能力</string>
     <string name="notif_channel_messages_name">助手消息与提醒</string>
     <string name="notif_channel_messages_desc">接收来自智能助手的对话回复、任务处理结果与主动提醒</string>
-    <string name="notif_channel_screen_capture_name">屏幕圈选采集</string>
-    <string name="notif_channel_screen_capture_desc">屏幕圈选依赖系统投屏授权，采集期间显示此常驻通知。</string>
     <string name="notif_channel_agent_session_name">助手后台会话</string>
     <string name="notif_channel_agent_session_desc">仅在助手任务运行期间接收会话回复</string>
     <string name="notif_channel_live_update_name">助手实时任务状态</string>
@@ -23,8 +21,6 @@
     <!-- 常驻服务前台通知文案 -->
     <string name="notif_service_running_title">OAI 正在后台运行</string>
     <string name="notif_service_running_content">保持与服务器的实时连接</string>
-    <string name="notif_screen_capturing_title">屏幕圈选采集中</string>
-    <string name="notif_screen_capturing_content">正在使用你授予的系统投屏权限采集屏幕截图。</string>
     <string name="notif_agent_session_title">助手任务处理中</string>
     <string name="notif_agent_session_content">正在后台接收会话回复</string>
 

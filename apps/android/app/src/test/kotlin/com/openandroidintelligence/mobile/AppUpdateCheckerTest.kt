@@ -495,6 +495,6 @@ class AppUpdateCheckerTest {
         private const val RELEASES = "https://api.github.com/repos/1rua/open-android-intelligence/releases"
         private const val LATEST_RELEASE = "$RELEASES/latest"
         private val CERTIFICATE = "a".repeat(64)
-        private val installed = InstalledAppBuild("2.1.1-dev", 100, "d".repeat(40), "development", "com.openandroidintelligence.mobile", "full", CERTIFICATE)
+        private val installed = InstalledAppBuild("2.1.1-dev", 100, "d".repeat(40), "development", "com.openandroidintelligence.mobile", "full", CERTIFICATE, setOf("arm64-v8a"))
     }
 }

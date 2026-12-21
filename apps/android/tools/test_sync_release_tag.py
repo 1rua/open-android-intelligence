@@ -20,6 +20,7 @@ if str(TOOLS_DIR) not in sys.path:
 import sync_release_tag as sync_tag  # noqa: E402
 
 OLD_SHA = "0" * 40
+SHA_WITH_STATUS_DIGITS = "4014030000000000000000000000000000000403"
 TARGET_SHA = "c57640109448149daa4319e02b8cf15bc47e61aa"
 TAG_OBJECT_SHA = "a" * 40
 TEST_TOKEN = "ghs_super_secret_token_value_123456"
@@ -223,8 +224,8 @@ class SyncReleaseTagTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "max_attempts"):
             sync_tag.sync_release_tag("1rua/open-android-intelligence", "v2.2.1-dev", TARGET_SHA, token=TEST_TOKEN, max_attempts=0)
 
-    def test_git_fallback_retries_transient_error_and_does_not_misclassify_sha_digits(self):
-        sha_with_status_digits = "4014030000000000000000000000000000000403"
+    def test_git_fallback_retries_transient_error(self):
+        sha_with_status_digits = SHA_WITH_STATUS_DIGITS
         calls: list[list[str]] = []
         git_push_attempts = [
             subprocess.CompletedProcess(
@@ -259,6 +260,20 @@ class SyncReleaseTagTest(unittest.TestCase):
 
         self.assertEqual([cmd[0] for cmd in calls], ["gh", "gh", "git", "git", "git"])
         self.assertEqual(slept, [1.0, 1.0])
+
+    def test_git_fallback_needs_an_exact_tag_name_and_sha(self):
+        for reference in (f"{OLD_SHA} refs/tags/v2", f"{TARGET_SHA} refs/tags/v2-other"):
+            responses = [
+                subprocess.CompletedProcess(["gh"], 1, "", "unexpected EOF"),
+                subprocess.CompletedProcess(["git"], 0, "", ""),
+                subprocess.CompletedProcess(["git"], 0, reference, ""),
+            ]
+            with self.subTest(reference=reference), patch.object(sync_tag, "run_command", side_effect=responses), redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(sync_tag.TagSyncError, "远端标签校验不一致"):
+                    sync_tag.sync_release_tag("owner/repo", "v2", TARGET_SHA, token=TEST_TOKEN, max_attempts=1)
+
+    def test_git_fallback_does_not_misclassify_sha_digits(self):
+        sha_with_status_digits = SHA_WITH_STATUS_DIGITS
 
         # 当 git push 因非策略错误失败且错误输出包含 401/403 的 SHA 字符串时，不得误判为 PolicyRejectionError。
         def fake_non_policy_failure(args, *, env=None):

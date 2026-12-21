@@ -26,6 +26,8 @@ import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 
 /**
  * 全 App 唯一的展开/折叠容器。
@@ -82,36 +84,7 @@ fun HorizontalDisclosureReveal(
     val clipShapePath = remember { Path() }
 
     LaunchedEffect(reduced) {
-        if (reduced) {
-            if (revealProgress.value != 1f) {
-                revealProgress.snapTo(1f)
-            }
-            if (alphaProgress.value < 1f) {
-                alphaProgress.animateTo(
-                    targetValue = 1f,
-                    animationSpec = MotionSpecs.disclosureFade(reduced = true),
-                )
-            }
-        } else {
-            coroutineScope {
-                if (revealProgress.value < 1f) {
-                    launch {
-                        revealProgress.animateTo(
-                            targetValue = 1f,
-                            animationSpec = MotionSpecs.disclosureRevealProgress(reduced = false),
-                        )
-                    }
-                }
-                if (alphaProgress.value < 1f) {
-                    launch {
-                        alphaProgress.animateTo(
-                            targetValue = 1f,
-                            animationSpec = MotionSpecs.disclosureFade(reduced = false),
-                        )
-                    }
-                }
-            }
-        }
+        animateDisclosure(reduced, revealProgress, alphaProgress)
     }
 
     Box(
@@ -120,34 +93,53 @@ fun HorizontalDisclosureReveal(
                 alpha = alphaProgress.value.coerceIn(0f, 1f)
             }
             .drawWithContent {
-                val progress = revealProgress.value.coerceIn(0f, 1f)
-                if (progress <= 0f) return@drawWithContent
-                if (progress >= 0.999f) {
-                    drawContent()
-                    return@drawWithContent
-                }
-                val revealWidth = size.width * progress
-                if (revealWidth <= 0f || size.height <= 0f) return@drawWithContent
-                val left = if (layoutDirection == LayoutDirection.Rtl) size.width - revealWidth else 0f
-                val right = if (layoutDirection == LayoutDirection.Rtl) size.width else revealWidth
-                val maxRadius = minOf(revealWidth, size.height) / 2f
-                val radiusPx = cornerRadius.toPx().coerceIn(0f, maxRadius)
-                clipShapePath.rewind()
-                clipShapePath.addRoundRect(
-                    RoundRect(
-                        left = left,
-                        top = 0f,
-                        right = right,
-                        bottom = size.height,
-                        cornerRadius = CornerRadius(radiusPx, radiusPx),
-                    ),
-                )
-                clipPath(clipShapePath) {
-                    this@drawWithContent.drawContent()
-                }
+                drawDisclosure(revealProgress.value.coerceIn(0f, 1f), clipShapePath, cornerRadius)
             },
     ) {
         content()
+    }
+}
+
+private suspend fun animateDisclosure(
+    reduced: Boolean,
+    revealProgress: Animatable<Float, AnimationVector1D>,
+    alphaProgress: Animatable<Float, AnimationVector1D>,
+) {
+    if (reduced && revealProgress.value != 1f) revealProgress.snapTo(1f)
+    coroutineScope {
+        if (!reduced && revealProgress.value < 1f) {
+            launch { revealProgress.animateTo(1f, MotionSpecs.disclosureRevealProgress(reduced = false)) }
+        }
+        if (alphaProgress.value < 1f) {
+            launch { alphaProgress.animateTo(1f, MotionSpecs.disclosureFade(reduced)) }
+        }
+    }
+}
+
+private fun ContentDrawScope.drawDisclosure(progress: Float, clipShapePath: Path, cornerRadius: Dp) {
+    if (progress <= 0f) return
+    if (progress >= 0.999f) {
+        drawContent()
+        return
+    }
+    val revealWidth = size.width * progress
+    if (revealWidth <= 0f || size.height <= 0f) return
+    val left = if (layoutDirection == LayoutDirection.Rtl) size.width - revealWidth else 0f
+    val right = if (layoutDirection == LayoutDirection.Rtl) size.width else revealWidth
+    val maxRadius = minOf(revealWidth, size.height) / 2f
+    val radiusPx = cornerRadius.toPx().coerceIn(0f, maxRadius)
+    clipShapePath.rewind()
+    clipShapePath.addRoundRect(
+        RoundRect(
+            left = left,
+            top = 0f,
+            right = right,
+            bottom = size.height,
+            cornerRadius = CornerRadius(radiusPx, radiusPx),
+        ),
+    )
+    clipPath(clipShapePath) {
+        this@drawDisclosure.drawContent()
     }
 }
 

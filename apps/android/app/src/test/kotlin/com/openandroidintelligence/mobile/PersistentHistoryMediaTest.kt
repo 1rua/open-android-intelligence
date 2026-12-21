@@ -5,7 +5,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.mobile.conversations.EncryptedHistoryMediaCache
-import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
+import com.openandroidintelligence.mobile.storage.EncryptedDocuments
 import com.openandroidintelligence.gateway.schema.Json
 import java.io.ByteArrayInputStream
 import java.io.File

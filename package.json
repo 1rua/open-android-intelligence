@@ -7,24 +7,20 @@
     "node": ">=24.18.0 <25"
   },
   "scripts": {
-    "test": "node --test tools/check-remote-sources.test.mjs && npm test --prefix plugin-tooling",
+    "test": "node --test tools/check-remote-sources.test.mjs apps/android/tools/measure-installed-apk.test.mjs",
     "lint": "bash tools/quality/lint.sh",
+    "agent:status": "bash tools/run-smart-test.sh status",
+    "test:android": "bash tools/run-smart-test.sh gradle",
     "test:fast": "bash tools/run-smart-test.sh fast",
     "test:pr": "bash tools/run-smart-test.sh pr",
     "test:full": "bash tools/run-smart-test.sh full",
-    "typecheck": "tsc --noEmit && npm run typecheck --prefix plugin-tooling",
+    "typecheck": "tsc --noEmit",
     "lock:check": "node tools/check-remote-sources.mjs",
     "ci:plan": "python3 tools/ci/impact.py",
-    "test:remote": "node --experimental-vm-modules --test tools/remote/projection-scope.test.mjs tools/remote/media-source.test.mjs tools/remote/phone-mcp-interop.test.mjs tools/remote/upstream-protocol.test.mjs tools/remote-interop/control-lease.test.mjs",
-    "test:phone-mcp:unit": "npm test --prefix integrations/oai-android-mcp",
-    "test:phone-mcp:interop": "node tools/remote/phone-mcp-interop.ts",
-    "test:phone-mcp": "npm run test:phone-mcp:unit && npm run test:phone-mcp:interop"
-  },
-  "dependencies": {
-    "@noble/curves": "2.2.0",
-    "ajv": "8.20.0",
-    "ajv-formats": "3.0.1",
-    "canonicalize": "3.0.0"
+    "test:remote": "node tools/remote/run-tests.mjs --experimental-vm-modules --test tools/remote/projection-scope.test.mjs tools/remote/media-source.test.mjs tools/remote/upstream-protocol.test.mjs tools/remote-interop/control-lease.test.mjs",
+    "test:phone-skill": "node --test tools/remote/phone-skill.test.mjs tools/remote/phone-discovery.test.mjs tools/remote/phone-profile.test.mjs tools/remote/phone-device-smoke.test.mjs tools/remote/phone-device-smoke-evidence.test.mjs",
+    "phone:doctor": "node tools/remote/phone-device-smoke.mjs --scenario status",
+    "phone:verify": "node tools/remote/phone-device-smoke.mjs"
   },
   "devDependencies": {
     "@material/material-color-utilities": "0.4.0",
@@ -32,9 +28,8 @@
     "eslint": "9.39.5",
     "eslint-parser-oxc": "0.1.1",
     "eslint-plugin-import-x": "4.18.1",
-    "fast-check": "4.9.0",
     "tsx": "4.23.1",
     "typescript": "7.0.2",
-    "vitest": "4.1.11"
+    "yaml": "2.9.1"
   }
 }

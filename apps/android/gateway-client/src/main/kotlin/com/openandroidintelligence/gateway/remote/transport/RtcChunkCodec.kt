@@ -43,22 +43,10 @@ class RtcChunkCodec(private val clockMillis: () -> Long = { System.nanoTime() / 
         val id = input.getInt(4).toLong() and 0xffff_ffffL
         val index = input.getShort(8).toInt() and 0xffff
         val total = input.getShort(10).toInt() and 0xffff
-        if (id == 0L || total < 2 || total > MAX_TOTAL || index >= total) fail("RTC_CHUNK_METADATA_INVALID")
         val length = frame.size - HEADER_BYTES
-        if (length > PAYLOAD_BYTES || index < total - 1 && length != PAYLOAD_BYTES || index == total - 1 && length == 0) {
-            fail("RTC_CHUNK_LENGTH_INVALID")
-        }
+        validateChunk(id, index, total, length)
         val now = clockMillis()
-        val stale = assemblies.filterValues { now - it.updatedAt > MAX_ASSEMBLY_AGE_MS }.keys
-        stale.forEach { assemblies.remove(it)?.erase() }
-        val assembly = assemblies[id] ?: run {
-            if (index != 0 || assemblies.size >= MAX_IN_FLIGHT) fail("RTC_CHUNK_SEQUENCE_INVALID")
-            Assembly(total, now).also { assemblies[id] = it }
-        }
-        if (assembly.total != total || index != assembly.chunks.size) {
-            assemblies.remove(id)?.erase()
-            fail("RTC_CHUNK_SEQUENCE_INVALID")
-        }
+        val assembly = assemblyFor(id, index, total, now)
         if (assembly.receivedBytes + length > MAX_MESSAGE_BYTES) {
             assemblies.remove(id)?.erase()
             fail("RTC_MESSAGE_TOO_LARGE")
@@ -70,6 +58,27 @@ class RtcChunkCodec(private val clockMillis: () -> Long = { System.nanoTime() / 
         assemblies.remove(id)
         return ByteBuffer.allocate(assembly.receivedBytes).apply { assembly.chunks.forEach { put(it) } }.array()
             .also { assembly.erase() }
+    }
+
+    private fun validateChunk(id: Long, index: Int, total: Int, length: Int) {
+        if (id == 0L || total < 2 || total > MAX_TOTAL || index >= total) fail("RTC_CHUNK_METADATA_INVALID")
+        if (length > PAYLOAD_BYTES || index < total - 1 && length != PAYLOAD_BYTES || index == total - 1 && length == 0) {
+            fail("RTC_CHUNK_LENGTH_INVALID")
+        }
+    }
+
+    private fun assemblyFor(id: Long, index: Int, total: Int, now: Long): Assembly {
+        val stale = assemblies.filterValues { now - it.updatedAt > MAX_ASSEMBLY_AGE_MS }.keys
+        stale.forEach { assemblies.remove(it)?.erase() }
+        val assembly = assemblies[id] ?: run {
+            if (index != 0 || assemblies.size >= MAX_IN_FLIGHT) fail("RTC_CHUNK_SEQUENCE_INVALID")
+            Assembly(total, now).also { assemblies[id] = it }
+        }
+        if (assembly.total != total || index != assembly.chunks.size) {
+            assemblies.remove(id)?.erase()
+            fail("RTC_CHUNK_SEQUENCE_INVALID")
+        }
+        return assembly
     }
 
     @Synchronized

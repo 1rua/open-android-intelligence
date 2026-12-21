@@ -3,9 +3,9 @@
 本文档是 Open Android Intelligence（OAI）Android 客户端的权威设计系统规范。全篇严格以 **Google Material Design 3（MD3）官方文档**（`m3.material.io`）及 **Jetpack Compose Material 3 官方实现指南**（`developer.android.com`）为准绳，覆盖色彩、动效、交互、排版、形状、海拔、自适应布局与组件选用，并将官方标准映射至本项目的多模块架构与自动化守卫门禁。
 
 > **适用范围与技术基线**
-> - `:design-system` 为 `:app`、`:conversation-ui`、`:assistant-holder` 与 `:plugin-ui` 提供主题、动效、窗口信息和公共原语。文案由 `:ui-resources` 维护。原生急停浮窗通过 `:control-ports` 获取主题，`:screen-control` 无需加载 Compose。
+> - `:design-system` 为 `:app`、`:conversation-ui` 与 `:assistant-holder` 提供主题、动效、窗口信息和公共原语。文案由 `:ui-resources` 维护。原生急停浮窗沿用应用主题，屏幕功能集中在 `mobile/phone/screen`。
 > - Android 客户端以 Android 12 为安装下限（`minSdk 31`），使用 `targetSdk 35`、`compileSdk 37.1`、JDK 21。项目锁定 [Compose BOM 2026.12.00](https://developer.android.com/develop/ui/compose/bom/bom-mapping)、Compose UI 1.13.1、Material 3 1.5.0 和 Adaptive 1.3.0。
-> - [MD3 Expressive 全面重构规格](docs/specs/2026-12-13-android-md3-expressive-full-refactor.zh-CN.md) 记录迁移前的审计、依赖实验和交互契约。第 7 节列出实现与回归入口。
+> - MD3 Expressive 全面重构背景的审计、依赖实验和交互契约详见 Git 历史规格记录，第 7 节列出实现与回归入口。
 > - 核心原则：**一切界面均优先采用 Material 3 Expressive 官方语义令牌与标准组件**；自定义样式仅允许在标准组件无法表达业务安全边界或品牌语义签名（如无障碍无焦点急停浮窗、圈选层、应用图标）时使用，且仍须严格复用官方色彩、动效与交互原语，**严禁手绘假 MD3 控件或非标准按压缩放**。
 
 ---
@@ -31,7 +31,7 @@ Material Design 3 的色彩系统基于 **HCT（Hue 色相 / Chroma 色度 / Ton
 
 | 优先级 | 来源 | 实现方式 | 规范要求 |
 | --- | --- | --- | --- |
-| 1 | **系统动态取色（Dynamic Color / Monet）** | Android 12+（API 31+）调用官方 `dynamicLightColorScheme(context)` / `dynamicDarkColorScheme(context)` | **默认开启（遵循 [ADR-0049](docs/adr/0049-default-to-android-12-dynamic-color-with-brand-fallback.md)）**；严禁自行解析壁纸计算色值，开启后全量角色由系统 Monet 引擎提供 |
+| 1 | **系统动态取色（Dynamic Color / Monet）** | Android 12+（API 31+）调用官方 `dynamicLightColorScheme(context)` / `dynamicDarkColorScheme(context)` | **默认开启（遵循 ADR-0049）**；严禁自行解析壁纸计算色值，开启后全量角色由系统 Monet 引擎提供 |
 | 2 | **静态预设色板（Static Baseline / Presets）** | 基于单一种子色经官方 **HCT（`material-color-utilities`）** 推导完整 `ColorScheme`（含 `*Fixed` 角色） | 当用户关闭动态取色或设备不支持时生效（默认回退品牌炽橙 `EMBER`，保留 6 套预设）；所有预设均须满足同一套 MD3 Tone 映射与对比度门禁 |
 | 3 | **扩展语义色（Custom Semantic Colors）** | `LocalAppStateColors` 提供 `success` / `warning` 及其容器与前景角色，并接入官方 **Color Harmonization** | 仅用于 MD3 标准角色未覆盖的「成功 / 警告待确认」结果表达；向当前主题主色做受限色相调和以融入动态配色，同时保持绿/琥珀语义识别与 ≥ 4.5:1 对比度 |
 
@@ -386,7 +386,7 @@ Android 15（API 35）起强制 Edge-to-Edge，所有 Activity 均须遵循以�
 
 ## 6. OAI 核心界面组件映射与安全边界
 
-本节将上述 MD3 官方规范落实到 OAI 项目的 7 个核心界面表面，并明确产品安全与真实性约束：
+本节将上述 MD3 官方规范落实到 OAI 项目的 6 个核心界面表面，并明确产品安全与真实性约束：
 
 | OAI 界面表面 | 所属模块 | 推荐 MD3 组件与表面层级 | 色彩、动效与交互要点 |
 | --- | --- | --- | --- |
@@ -395,8 +395,7 @@ Android 15（API 35）起强制 Edge-to-Edge，所有 Activity 均须遵循以�
 | **3. 默认数字助理与圈选层** | `:assistant-holder`、`:design-system`、`:conversation-ui` | 悬浮输入栏 ↔ 停靠球（`surfaceContainerHigh` + Level 3 海拔、`ExtraLarge`/`Full` 形状）+ 全屏圈选覆层 | 复用 `:design-system` 主题与 `LocalMotionPolicy.current.isReduced`（严禁漏判系统动画关闭）；移除硬编码按压缩放；无真实外部截图时明确展示不可用态，松手不自动越权提交 |
 | **4. 设置中心与本机能力管理** | `:app`、`:design-system` | 官方 M3 Expressive **Segmented List**（分组独立圆角列表项 + 2dp 缝隙 + 官方 `ListItem` / `ListItemShapes`）+ 原生 `Switch`（共享交互源）+ `ButtonGroup` / `SegmentedButton` / `RadioButton` | 接入官方 `material3-adaptive` `ListDetailPaneScaffold`；彻底移除 100ms 延时胶囊化与整行缩水；能力独立开关与三级授权模式状态文案清晰无歧义 |
 | **5. 气泡会话窗口（Bubble）** | `:app`、`:design-system` | 标准 `Scaffold` + `TopAppBar` + 透明系统栏（复用 `applySystemBarContrast`） | 与主应用共享完全一致的 `MaterialExpressiveTheme`、`LocalMotionPolicy` 与安全区策略 |
-| **6. 本机敏感确认与无障碍急停浮窗** | `:app`、`:screen-control` | `AlertDialog`（应用内）或 `TYPE_ACCESSIBILITY_OVERLAY` 无焦点浮窗（与 `:design-system` 主题角色对齐，消除硬编码错误色与散值圆角） | 强制清晰展示调用方、动作内容与影响范围；急停按钮热区 `≥ 48dp × 48dp` 且使用高对比 `error`/`onError`；禁止点击穿透确认浮窗；锁屏期间不拉起界面 |
-| **7. 插件声明式 UI** | `:plugin-ui`、`:design-system` | 严格受限于 `:design-system` MD3 令牌与标准组件的 `Surface` / `Card` / `Text` / `Button` / `selectableGroup` 单选行 | 仅允许映射 `MaterialTheme.colorScheme` 与 `typography`，补齐无障碍 `Role.RadioButton` 与 48dp 触控热区，禁止插件透传任意硬编码色值或自定义不受控动画 |
+| **6. 本机敏感确认与无障碍急停浮窗** | `:app` | `AlertDialog`（应用内）或 `TYPE_ACCESSIBILITY_OVERLAY` 无焦点浮窗（与 `:design-system` 主题角色对齐，消除硬编码错误色与散值圆角） | 强制清晰展示调用方、动作内容与影响范围；急停按钮热区 `≥ 48dp × 48dp` 且使用高对比 `error`/`onError`；禁止点击穿透确认浮窗；锁屏期间不拉起界面 |
 
 **跨界面通用铁律**：
 1. **文案国际化**：所有面向用户的 UI 文案与无障碍 `contentDescription` 必须在 `apps/android/ui-resources/src/main/res/values/strings_*.xml` 中集中维护，严禁在 Kotlin 代码中硬编码中文字符串（受 `tools/check_hardcoded_chinese.py` 与 `tools/check_string_resources_integrity.py` 门禁检查）。
@@ -416,7 +415,7 @@ Android 15（API 35）起强制 Edge-to-Edge，所有 Activity 均须遵循以�
 | 动效与减少动态 | [MotionSpecs.kt](apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/motion/MotionSpecs.kt)、[MotionPolicy.kt](apps/android/design-system/src/main/kotlin/com/openandroidintelligence/ui/design/MotionPolicy.kt)、[页面转场](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/motion/AppTransitions.kt) | `MotionPhysicsTest`、`AppTransitionsTest`、`ExpressiveMotionNavigationTest` |
 | 分组列表和开关 | [SettingsComponents.kt](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/SettingsComponents.kt) | `SettingsSegmentedListTest`、`SettingsSwitchFeedbackTest` |
 | 五档窗口和铰链 | [AdaptiveLayout.kt](apps/android/design-system/src/main/kotlin/com/openandroidintelligence/design/adaptive/AdaptiveLayout.kt)、[工作台分栏](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/WorkbenchLayoutShell.kt) | `AdaptiveLayoutTest`、`SettingsResponsiveHostRegressionTest`、`WorkbenchLayoutRegressionTest` |
-| 原生急停和确认 | [PhoneControlOverlayView.kt](apps/android/screen-control/src/main/kotlin/com/openandroidintelligence/screen/PhoneControlOverlayView.kt)、[应用内确认](apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/screen/ScreenControlConfirmationDialog.kt) | `PhoneControlOverlayTest`、`ScreenControlConfirmationDialogTest` |
+| 原生急停和确认 | [PhoneControlOverlayView.kt](apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/phone/screen/PhoneControlOverlayView.kt) | `PhoneControlOverlayTest`、`SmsPhoneControlOverlayTest` |
 
 ### 7.2 迁移现状
 
@@ -432,7 +431,7 @@ Android 15（API 35）起强制 Edge-to-Edge，所有 Activity 均须遵循以�
 | G6 | `Shapes()` 提供标准槽位，卡片使用 Medium。仅需数值的画布和拼接边缘使用对应尺寸令牌。 |
 | G7 | 新装默认 Monet，保留用户已选开关和预设。关闭动态色且未指定预设时使用 EMBER。官方 HCT 工具从图标炽橙和其他五套原主色生成深浅角色及固定角色。成功和警告色随主题主色调和。 |
 | G8 | 使用系统字体与 Material 3 的 15 档字阶，保留中文正文行高及代码等宽样式。 |
-| G9 | 图标、附件、抽屉和插件选项按至少 48dp 检查。单选组暴露选中状态，助理提供可朗读操作。 |
+| G9 | 图标、附件、抽屉和设备授权选项按至少 48dp 检查。单选组暴露选中状态，助理提供可朗读操作。 |
 | G10 | 页面按表面角色分层。原生急停使用 `error` 和 `onError`、Material 按钮与系统主题回退，保留无焦点和实体触摸限制。 |
 | G11 | 工作台与设置采用 `ListDetailPaneScaffold` 及 `HingePolicy.AvoidSeparating`。平板会话栏默认展开，标题末端可收起。两栏由 `AnimatedPane` 联动，减少动态时直接切换。收起后主会话使用可用宽度，从会话顶栏恢复侧栏。保留搜索、滚动位置和草稿，触屏打开抽屉时不自动编辑搜索框，品牌名随字号换行。会话管理不可用时不显示升级提示，相关操作保持禁用。气泡通知与普通通知直接进入 [WorkbenchScreen](apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/WorkbenchScreen.kt) 的目标会话，切换会话使用同一抽屉，保留气泡独立草稿，使用系统返回关闭。 |
 | G12 | 源码守卫要求零存量，Compose Lint 不加载豁免。旧手绘控件的私有参数断言已退役，保留业务行为、可访问性和视觉回归。 |

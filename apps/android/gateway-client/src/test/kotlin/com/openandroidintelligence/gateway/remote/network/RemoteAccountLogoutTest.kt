@@ -7,10 +7,8 @@ import com.openandroidintelligence.gateway.remote.protocol.*
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.Json
-import com.openandroidintelligence.gateway.schema.JsonValue
 import java.nio.file.Files
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.emptyFlow
 import okhttp3.*
 import okhttp3.mockwebserver.*
 import org.junit.Assert.*
@@ -56,7 +54,7 @@ class RemoteAccountLogoutTest {
             assertNull(vault.activeAccount())
             RemoteRole.entries.forEach { assertNull(store.load(RemoteIdentityScope("https://remote.example", "旧账号", it))) }
             val saved = vault.installationIdentityStore { "测试手机" }.loadOrCreate()
-            assertTrue(identities[0].sameIdentity(saved.client)); assertTrue(identities[1].sameIdentity(saved.host))
+            assertTrue(identities[0].sameIdentity(saved.client)); assertTrue(identities[1].sameIdentity(requireNotNull(saved.legacyHost)))
             assertNull(runtime.restore())
         } finally { parent.cancel() }
     }
@@ -84,14 +82,13 @@ class RemoteAccountLogoutTest {
                 try {
                     runtime.login(origin, nextAccount, "password")
                     assertEquals(nextAccount, runtime.account.value!!.accountId)
-                    for ((index, role) in RemoteRole.entries.withIndex()) {
-                        val saved = store.load(RemoteIdentityScope(origin, nextAccount, role))!!
-                        assertTrue(original[index].sameIdentity(saved.identity))
-                        assertEquals("n".repeat(16), saved.tokens.accessToken)
-                        assertEquals("s".repeat(16), saved.tokens.refreshToken)
-                        assertTrue("重新授权不能继承旧账号或旧登录的pin", saved.peers.isEmpty())
-                        if (nextAccount != "旧账号") assertNull(store.load(RemoteIdentityScope(origin, "旧账号", role)))
-                    }
+                    val saved = requireNotNull(store.load(RemoteIdentityScope(origin, nextAccount, RemoteRole.CLIENT)))
+                    assertTrue(original[0].sameIdentity(saved.identity))
+                    assertEquals("n".repeat(16), saved.tokens.accessToken)
+                    assertEquals("s".repeat(16), saved.tokens.refreshToken)
+                    assertTrue("重新授权不能继承旧登录的对端公钥", saved.peers.isEmpty())
+                    assertNull(store.load(RemoteIdentityScope(origin, nextAccount, RemoteRole.HOST)))
+                    if (nextAccount != "旧账号") assertNull(store.load(RemoteIdentityScope(origin, "旧账号", RemoteRole.CLIENT)))
                 } finally { parent.cancel(); runtime.logout() }
             }
         }
@@ -166,7 +163,7 @@ class RemoteAccountLogoutTest {
         val epoch = vault.revokeActive(); vault.activate(origin, account, epoch)
         return identities
     }
-    @Test fun 恢复读取旧账号期间退出必须串行且结束后不能发布旧身份或新Host() = runBlocking {
+    @Test fun 恢复读取旧账号期间退出必须串行且结束后不能发布旧身份或新连接() = runBlocking {
         val server = MockWebServer()
         server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {}))
         server.start()
@@ -174,17 +171,13 @@ class RemoteAccountLogoutTest {
         val protector = Protector(); val vault = RemoteCredentialVault(directory, protector)
         val origin = server.url("/").toString().removeSuffix("/")
         val store = RemoteIdentityStore(vault, protector)
-        store.save(RemoteIdentityScope(origin, "owner", RemoteRole.HOST), RemoteRoleCredential(
-            RemoteStaticIdentityFactory.generate(RemoteDeviceId("phone-host")),
+        store.save(RemoteIdentityScope(origin, "owner", RemoteRole.CLIENT), RemoteRoleCredential(
+            RemoteStaticIdentityFactory.generate(RemoteDeviceId("phone-client")),
             RemoteTokenPair("a".repeat(16), System.currentTimeMillis() + 600000, "r".repeat(16), System.currentTimeMillis() + 1200000)))
         val epoch = vault.revokeActive(); vault.activate(origin, "owner", epoch)
         val entered = java.util.concurrent.CountDownLatch(1); val release = java.util.concurrent.CountDownLatch(1)
         val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val handler = object : RemoteRpcHostHandler {
-            override fun events(scope: RemoteRpcConnectionScope) = emptyFlow<RemoteRpcEvent>()
-            override suspend fun invoke(scope: RemoteRpcConnectionScope, method: String, params: JsonValue.JObject) = obj()
-        }
-        val runtime = RemoteAccountRuntime(RuntimeEnvironment.getApplication(), parent, handler, vault, protector)
+        val runtime = RemoteAccountRuntime(RuntimeEnvironment.getApplication(), parent, vault, protector)
         protector.beforeOpen = { entered.countDown(); check(release.await(5, java.util.concurrent.TimeUnit.SECONDS)) }
         try {
             val restoring = async(Dispatchers.Default) { runtime.restore() }
@@ -196,13 +189,12 @@ class RemoteAccountLogoutTest {
             withTimeout(5000) { restoring.await(); signingOut.await() }
             assertNull(runtime.account.value)
             assertEquals(RemoteAccountConnectionState.SIGNED_OUT, runtime.state.value)
-            assertEquals(RemoteHostConnectionState.STOPPED, runtime.hostState.value)
             assertNull(runtime.restore())
             withTimeout(5000) { while (parent.coroutineContext[Job]!!.children.any()) delay(1) }
         } finally { release.countDown(); runtime.logout(); parent.cancel(); server.shutdown() }
     }
 
-    @Test fun 撤销读取或写入失败仍关闭两个真实角色并保留可重试错误() = runBlocking {
+    @Test fun 撤销读取或写入失败仍关闭客户端并保留可重试错误() = runBlocking {
         for (readFailure in listOf(true, false)) {
             val target = RemoteStaticIdentityFactory.generate(RemoteDeviceId("target-host"))
             val requested = CompletableDeferred<Unit>()
@@ -238,22 +230,17 @@ class RemoteAccountLogoutTest {
                 RemoteTokenPair("a".repeat(16), System.currentTimeMillis() + 600000, "r".repeat(16), System.currentTimeMillis() + 1200000)))
             val epoch = vault.revokeActive(); val active = vault.activate(origin, "owner", epoch)
             val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-            val handler = object : RemoteRpcHostHandler {
-                override fun events(scope: RemoteRpcConnectionScope) = emptyFlow<RemoteRpcEvent>()
-                override suspend fun invoke(scope: RemoteRpcConnectionScope, method: String, params: JsonValue.JObject) = obj()
-            }
-            val runtime = RemoteAccountRuntime(RuntimeEnvironment.getApplication(), parent, handler, vault, protector)
+            val runtime = RemoteAccountRuntime(RuntimeEnvironment.getApplication(), parent, vault, protector)
             try {
                 runtime.restore()
                 val connecting = parent.async { runCatching { runtime.connect(target.deviceId.value) } }
-                withTimeout(5000) { requested.await(); while (sockets.size < 2) delay(1) }
-                assertEquals(setOf("host", "client"), sockets.values.toSet())
+                withTimeout(5000) { requested.await(); while (sockets.isEmpty()) delay(1) }
+                assertEquals(setOf("client"), sockets.values.toSet())
                 protector.failOpen = readFailure; protector.failSeal = !readFailure
                 val failure = runCatching { runtime.logout() }.exceptionOrNull() as RemoteRpcException
                 assertEquals("REMOTE_LOGOUT_INCOMPLETE", failure.code)
                 assertNull(runtime.account.value)
                 assertEquals(RemoteAccountConnectionState.DISCONNECTED, runtime.state.value)
-                assertEquals(RemoteHostConnectionState.STOPPED, runtime.hostState.value)
                 assertTrue(withTimeout(3000) { connecting.await() }.isFailure)
                 withTimeout(5000) { while (!closed.containsAll(sockets.keys) || parent.coroutineContext[Job]!!.children.any()) delay(1) }
                 assertThrows(RemoteRpcException::class.java) { runBlocking { runtime.connect(target.deviceId.value) } }

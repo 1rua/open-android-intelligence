@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+Impact = dict[str, bool | list[str]]
 
 
 def _load_ci_tool(name: str):
@@ -40,7 +41,7 @@ def get_git_diff_files(since_ref: str | None) -> list[str]:
         return []
 
 
-def analyze_impact(changed_files: list[str]) -> dict[str, bool]:
+def analyze_impact(changed_files: list[str]) -> Impact:
     """本地与 CI 使用同一影响图，未知改动扩大范围且不再启动旧服务。"""
     classifier = _load_ci_tool("impact")
     plan = classifier.classify(
@@ -53,16 +54,15 @@ def analyze_impact(changed_files: list[str]) -> dict[str, bool]:
         "is_full_required": full,
         "affects_security_or_contract": full,
         "affects_configuration": bool(lanes["fast"]),
+        "affects_distribution": bool(lanes["distribution"]),
         "affects_remote": bool(lanes["remote"]),
-        "affects_phone_mcp": bool(lanes["remote"]),
-        "affects_plugins": any(path.startswith(("plugins/", "plugin-tooling/")) for path in changed_files) or full,
-        "affects_android_control": bool(lanes["android-device"]),
-        "affects_android_kernel": bool(lanes["android-platform"]),
+        "affects_android_platform": bool(lanes["android-platform"]),
         "affects_android_conversation": bool(lanes["android-conversation"]),
         "affects_android_gateway": bool(lanes["android-gateway"]),
-        "affects_android_notifications": bool(lanes["android-notifications"]),
+        "affects_android_storage": bool(lanes["android-storage"]),
         "affects_android_app": bool(lanes["android-app"]),
         "affects_android_settings": "settings" in plan["app_sections"],
+        "app_checks": plan["app_checks"],
     }
 
 def run_command(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> int:
@@ -71,6 +71,10 @@ def run_command(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | N
     merged_env = os.environ.copy()
     if env:
         merged_env.update(env)
+    # 和单独运行 Android 任务共用一把锁，其他检查仍可并行。
+    if cmd[0] == "./gradlew" and cwd == REPO_ROOT / "apps/android":
+        cmd = ["bash", "tools/run-smart-test.sh", "gradle", *cmd[1:]]
+        cwd = REPO_ROOT
     res = subprocess.run(cmd, cwd=cwd or REPO_ROOT, env=merged_env)
     return res.returncode
 
@@ -79,9 +83,8 @@ def run_command(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | N
 # analyze_impact 的既有语义（以及据此写成的回归测试），同时让真正的
 # 任务清单只存在一份。
 IMPACT_TO_ANDROID_LANES = (
-    ("affects_android_control", "android-device"),
-    ("affects_android_kernel", "android-platform"),
-    ("affects_android_notifications", "android-notifications"),
+    ("affects_android_platform", "android-platform"),
+    ("affects_android_storage", "android-storage"),
     ("affects_android_conversation", "android-conversation"),
     ("affects_android_gateway", "android-gateway"),
 )
@@ -105,18 +108,12 @@ def android_app_sections(changed_files: list[str]) -> list[str] | None:
 
 
 def android_test_invocations(
-    level: str, impact: dict[str, bool], app_sections: list[str] | None = None
+    level: str, impact: Impact, app_sections: list[str] | None = None
 ) -> list[list[str]]:
-    """Gradle invocations to run, in order.
+    """依次运行安全检查、模块测试和 App 回归。
 
-    Gradle binds `--tests` to the last Test task named before it, so a filtered
-    task must be alone in its invocation. Module tasks (unfiltered) can share
-    one invocation; the filtered app task cannot share with anything.
-
-    The forbidden-surface gate is scheduled for every non-`full` level,
-    independently of which lanes were selected: it is the repository's core
-    safety check and must not disappear just because a change happened to be
-    app-only or module-only.
+    所有级别都保留安全检查。每个带过滤条件的测试任务须单独执行，
+    以免其他变体或不应收窄的模块测试套用同一过滤条件。
     """
     planner = _load_ci_tool("android_tasks")
     invocations: list[list[str]] = []
@@ -149,14 +146,16 @@ def android_test_invocations(
     invocations.append(["noVpnSurfaceCheck"] + module_tasks)
 
     if full_required or impact.get("affects_android_app") or impact.get("affects_android_settings"):
-        # Same section selection CI uses, so local PR admission and the PR gate
-        # test the same classes. A full-required change widens to every section.
-        invocations.append(planner.pr_args_for_sections(None if full_required else app_sections))
+        # Full 原有范围保持不变，变体测试按类名去重。Play 使用单独的过滤任务。
+        checks = impact.get("app_checks", [])
+        invocations.append(planner.pr_args_for_sections(None if full_required else app_sections, checks=checks))
+        if checks:
+            invocations.append(planner.play_args(checks, targeted=True))
 
     return invocations
 
 
-def _static_checks(level: str, impact: dict[str, bool]):
+def _static_checks(level: str, impact: Impact):
     yield "阶段 1: 静态安全与契约门禁", ["npm", "run", "lock:check"]
     has_android_impact = impact.get("is_full_required") or any(
         value for key, value in impact.items() if key.startswith("affects_android_")
@@ -168,14 +167,17 @@ def _static_checks(level: str, impact: dict[str, bool]):
         yield "阶段 1.2: XML 资源完整性校验", [sys.executable, "tools/test_string_resources_integrity.py"]
 
 
-def _component_checks(level: str, impact: dict[str, bool]):
-    if impact["affects_plugins"] or level == "full":
-        yield "插件工具与清单回归", ["npm", "test", "--prefix", "plugin-tooling"]
-    if impact.get("affects_phone_mcp") or level == "full":
-        # 快速反馈不编译 Android，PR 和全量验证包含 Kotlin 门面互通。
-        phone_mcp_task = "test:phone-mcp:unit" if level == "fast" else "test:phone-mcp"
-        yield "手机 MCP 官方 SDK 与桥接回归", ["npm", "run", phone_mcp_task]
+def _component_checks(level: str, impact: Impact):
+    if impact.get("affects_remote") or level == "full":
+        yield "手机 Skill 操作、配置和回传", ["npm", "run", "test:phone-skill"]
+    if impact.get("affects_distribution") or level == "full":
+        # 本地仅运行脚本与边界测试。完整临时 APK 由 CI 配置真实 SDK 后签名并验证。
+        yield "分发签名脚本和包体边界", [
+            sys.executable, "-m", "unittest", "discover", "-s", "apps/android/tools",
+            "-p", "test_distribution_apk.py", "-k", "DistributionBoundaryTest", "-k", "DistributionScriptTest",
+        ]
     if impact.get("affects_configuration") or level == "full":
+        yield "根工具与安装包预算回归", ["npm", "test"]
         yield "CI 规划与门禁自身回归", [
             sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
             "tools/test_smart_test.py", "tools/test_ci_planning.py", "tools/test_ci_android_planning.py",
@@ -191,7 +193,7 @@ def _component_checks(level: str, impact: dict[str, bool]):
         yield "固定 Remote 服务端回归", ["npm", "test", "--prefix", "tools/remote-server"]
 
 
-def _run_android_checks(level: str, impact: dict[str, bool], app_sections: list[str] | None) -> int:
+def _run_android_checks(level: str, impact: Impact, app_sections: list[str] | None) -> int:
     android_dir = REPO_ROOT / "apps/android"
     invocations = android_test_invocations(level, impact, app_sections)
     if not (android_dir / "gradlew").is_file():
@@ -206,7 +208,7 @@ def _run_android_checks(level: str, impact: dict[str, bool], app_sections: list[
 
 
 def execute_strategy(
-    level: str, impact: dict[str, bool], app_sections: list[str] | None = None
+    level: str, impact: Impact, app_sections: list[str] | None = None
 ) -> int:
     print(f"=== 智能测试验证计划 [Level: {level.upper()}] ===")
     print(f"影响范围评估: {impact}")

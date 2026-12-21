@@ -14,12 +14,9 @@ import com.openandroidintelligence.gateway.remote.network.AuthenticatedRemotePee
 import com.openandroidintelligence.gateway.remote.network.RemoteHostDevice
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
-import com.openandroidintelligence.gateway.remote.runtime.RemoteHostConnectionState
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
-import com.openandroidintelligence.kernel.*
-import com.openandroidintelligence.mobile.plugins.thirdPartyOnlyHost
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -51,14 +48,7 @@ class RemoteHarnessCatalogTest {
 
     @Before fun setup() {
         Dispatchers.setMain(UnconfinedTestDispatcher())
-        val audit = AndroidAuditStore(InMemoryAuditSink())
-        val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
-        val trust = DeveloperTrustMode()
-        val host = thirdPartyOnlyHost(context, grants, trust, NativePluginLoader(trust), "harness-catalog-tests")
-        host.attach(PluginKernel(HostEnvelope(host.hostCapabilities), PhoneLimits(host.phoneCapabilities),
-            host.runtimes, audit, trust, host.nativeLoader, host.selector, grants::currentKernelGrant,
-            mediate = host::mediate, authorizeInvocation = host::authorizeKernelInvocation))
-        runtime = RemoteRuntime(context, scope, host, grants, { _, _, _ -> false }, { account }, key)
+        runtime = RemoteRuntime(context, scope, accountFactory = { account }, localDocumentKeyProvider = key)
     }
 
     @After fun close() = runBlocking {
@@ -206,7 +196,6 @@ class RemoteHarnessCatalogTest {
     private class Account : RemoteAccountConnection {
         override val account = MutableStateFlow<RemoteActiveAccount?>(null)
         override val state = MutableStateFlow(RemoteAccountConnectionState.READY)
-        override val hostState = MutableStateFlow(RemoteHostConnectionState.ONLINE)
         var harnessAvailable = true
         var harnessWorkspaceReads = 0
         var harnessHistoryReads = 0

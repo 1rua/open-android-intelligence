@@ -57,22 +57,24 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
             }
             val result = dispatchCarrierWrite(beforeDispatch) { commitTransfer(id, envelope, timeoutMs) }
             if (result.text("kind") == "inline") return result.at("response")?.unwrapJsonRpc() ?: JsonValue.JNull
-            val response = try {
-                if (result.text("transferId") != id) throw RemoteSessionException("REMOTE_INVALID_TRANSFER")
-                readTransfer(result)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                // commit 已到 Host，读回执失败不能证明 prompt 没有运行。
-                throw RemoteSessionException("REMOTE_RESPONSE_UNAVAILABLE", failure.conversationFailure(), RemoteDeliveryOutcome.UNKNOWN)
-            }
-            return response.unwrapJsonRpc()
+            return transferResponse(result, id)
         } finally {
             bytes.fill(0)
             if (dispatched) closeAfterUse("TRANSFER_CLOSE") {
                 rpc.invoke("$prefix.transfer.close", obj("transferId" to id), timeoutMs = 5_000)
             }
         }
+    }
+
+    private suspend fun transferResponse(result: JsonValue, id: String): JsonValue {
+        val response = remoteOperation {
+            if (result.text("transferId") != id) throw RemoteSessionException("REMOTE_INVALID_TRANSFER")
+            readTransfer(result)
+        }.getOrElse { failure ->
+            // 提交已到达宿主，读取回执失败无法判断消息是否运行。
+            throw RemoteSessionException("REMOTE_RESPONSE_UNAVAILABLE", failure.conversationFailure(), RemoteDeliveryOutcome.UNKNOWN)
+        }
+        return response.unwrapJsonRpc()
     }
 
     private suspend fun commitTransfer(id: String, envelope: JsonValue.JObject, timeoutMs: Long): JsonValue = try {
@@ -103,8 +105,7 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
                 }
                 val encoded = part.requiredText("data")
                 if (encoded.length > ((CHUNK_BYTES + 2) / 3) * 4) throw RemoteSessionException("REMOTE_INVALID_TRANSFER")
-                val data = try { Base64.getDecoder().decode(encoded) }
-                catch (_: IllegalArgumentException) { throw RemoteSessionException("REMOTE_INVALID_TRANSFER") }
+                val data = decodeRemoteBytes(encoded, "REMOTE_INVALID_TRANSFER")
                 try {
                     if (data.size != minOf(CHUNK_BYTES, total - index * CHUNK_BYTES) || Base64.getEncoder().encodeToString(data) != encoded) {
                         throw RemoteSessionException("REMOTE_INVALID_TRANSFER")
@@ -244,4 +245,10 @@ private fun JsonValue.unwrapJsonRpc(): JsonValue {
         throw RemoteSessionException("REMOTE_JSON_RPC_ERROR", remoteConversationFailure(this), RemoteDeliveryOutcome.REJECTED)
     }
     return at("result") ?: this
+}
+
+internal fun decodeRemoteBytes(encoded: String, code: String): ByteArray = try {
+    Base64.getDecoder().decode(encoded)
+} catch (failure: IllegalArgumentException) {
+    throw RemoteSessionException(code).apply { initCause(failure) }
 }

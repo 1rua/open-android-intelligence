@@ -38,12 +38,27 @@ class SecureMessageCodec {
         val index = input.getShort(9).toInt() and 0xffff
         val total = input.getShort(11).toInt() and 0xffff
         val totalBytes = input.getInt(13).toLong() and 0xffff_ffffL
+        val expected = validateFragment(frame, id, index, total, totalBytes)
+        val assembly = assemblyFor(id, index, total, totalBytes)
+        assembly.chunks += frame.copyOfRange(HEADER_BYTES, frame.size)
+        assembly.receivedBytes += expected
+        if (assembly.chunks.size < total) return null
+        assemblies.remove(id)
+        if (assembly.receivedBytes != assembly.totalBytes) invalid("SECURE_MESSAGE_LENGTH_INVALID")
+        return ByteBuffer.allocate(assembly.totalBytes).apply { assembly.chunks.forEach(::put) }.array()
+    }
+
+    private fun validateFragment(frame: ByteArray, id: Long, index: Int, total: Int, totalBytes: Long): Int {
         if (id == 0L || total < 2 || index >= total || totalBytes <= RemoteProtocol.SECURE_FRAGMENT_CHUNK_BYTES ||
             totalBytes > RemoteProtocol.MAX_SECURE_MESSAGE_BYTES || total != chunkCount(totalBytes.toInt())) {
             invalid("SECURE_FRAGMENT_METADATA_INVALID")
         }
         val expected = minOf(RemoteProtocol.SECURE_FRAGMENT_CHUNK_BYTES, totalBytes.toInt() - index * RemoteProtocol.SECURE_FRAGMENT_CHUNK_BYTES)
         if (frame.size - HEADER_BYTES != expected) invalid("SECURE_FRAGMENT_LENGTH_INVALID")
+        return expected
+    }
+
+    private fun assemblyFor(id: Long, index: Int, total: Int, totalBytes: Long): Assembly {
         val assembly = assemblies[id] ?: run {
             if (index != 0 || assemblies.size >= MAX_IN_FLIGHT) invalid("SECURE_FRAGMENT_SEQUENCE_INVALID")
             Assembly(total, totalBytes.toInt()).also { assemblies[id] = it }
@@ -51,12 +66,7 @@ class SecureMessageCodec {
         if (assembly.total != total || assembly.totalBytes != totalBytes.toInt() || index != assembly.chunks.size) {
             invalid("SECURE_FRAGMENT_SEQUENCE_INVALID")
         }
-        assembly.chunks += frame.copyOfRange(HEADER_BYTES, frame.size)
-        assembly.receivedBytes += expected
-        if (assembly.chunks.size < total) return null
-        assemblies.remove(id)
-        if (assembly.receivedBytes != assembly.totalBytes) invalid("SECURE_MESSAGE_LENGTH_INVALID")
-        return ByteBuffer.allocate(assembly.totalBytes).apply { assembly.chunks.forEach(::put) }.array()
+        return assembly
     }
 
     @Synchronized

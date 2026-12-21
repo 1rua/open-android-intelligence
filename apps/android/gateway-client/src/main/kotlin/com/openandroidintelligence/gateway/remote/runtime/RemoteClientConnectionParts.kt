@@ -101,7 +101,6 @@ internal fun safeClientErrorCode(code: String, fallback: String) =
     if (code == "CLIENT_CLOSED") code else safeRoleErrorCode(code, fallback)
 
 enum class RemoteAccountConnectionState { SIGNED_OUT, READY, CONNECTING, CONNECTED, DISCONNECTED }
-enum class RemoteHostConnectionState { STOPPED, CONNECTING, ONLINE, FAILED }
 
 internal fun clientTunnelClosure(connection: RemoteRpcConnectionScope, code: String) =
     RemoteDataConnectionClosure(connection, safeRoleErrorCode(code, "TRANSPORT_CLOSED"))

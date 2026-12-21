@@ -21,7 +21,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.navigation.NavBackStackEntry
-import com.openandroidintelligence.kernel.AuditSummarySnapshot
+import com.openandroidintelligence.mobile.diagnostics.AuditSummarySnapshot
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogStore
 import java.io.OutputStream

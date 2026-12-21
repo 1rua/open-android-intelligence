@@ -18,20 +18,20 @@ class RemoteGenerationStateTest {
         val attempted = CountDownLatch(1)
         val failures = AtomicReference<Throwable?>()
         val first = thread(start = true) {
-            try { source.publish {
+            runCatching { source.publish {
                 val old = current.get()
                 captured.countDown()
                 check(release.await(5, TimeUnit.SECONDS))
                 old
-            } } catch (failure: Throwable) { failures.set(failure) }
+            } }.onFailure(failures::set)
         }
         assertTrue(captured.await(5, TimeUnit.SECONDS))
         current.set(GenerationSnapshot("G2", GenerationState.RUNNING, "conversation"))
         val second = thread(start = true) {
-            try {
+            runCatching {
                 attempted.countDown()
                 source.publish { current.get() }
-            } catch (failure: Throwable) { failures.set(failure) }
+            }.onFailure(failures::set)
         }
         try {
             assertTrue(attempted.await(5, TimeUnit.SECONDS))

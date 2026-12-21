@@ -3,7 +3,7 @@
 
 使用 `--base origin/dev --head HEAD --github-output` 输出通道及 App 预检标记。
 保留新增、删除与重命名两侧的路径。无法读取或分类的差异扩大至所有可运行的通道。
-日常 PR 推迟耗时的 App/Play 回归，仍保留其他相关通道与 App 主代码及测试编译。
+日常 PR 推迟耗时的 App/Play 回归，保留定向行为测试、其他相关通道和 App 编译。
 """
 
 from __future__ import annotations
@@ -38,7 +38,6 @@ local_changed_paths = impact_git.local_changed_paths
 # A match here widens the matrix to everything: these changes can invalidate any
 # lane's assumptions, so narrowing by "which file changed" would be unsound.
 SECURITY_OR_CONTRACT_PREFIXES = (
-    "apps/android/control-ports/src/main/kotlin/com/openandroidintelligence/control/remote/",
     "apps/android/gateway-client/src/main/kotlin/com/openandroidintelligence/gateway/remote/security/",
     "apps/android/gradle/mvp-forbidden-surfaces.gradle.kts",
     "apps/android/gradle/wrapper/",
@@ -64,6 +63,7 @@ SECURITY_OR_CONTRACT_PATHS = {
     "tools/ci_planning_test_support.py",
     "tools/ci/android_tasks.py",
     "tools/ci/android_app_performance.py",
+    "tools/ci/android_gradle_profile.py",
     "tools/ci/android_performance_sampler.py",
     "tools/test_android_app_performance.py",
     "tools/test_android_jvm_reuse.py",
@@ -98,14 +98,13 @@ RELEASE_BRANCH_PREFIXES = ("release/", "release-")
 
 # Lanes are the unit of CI scheduling. Each maps to one or more GitHub jobs.
 LANES = (
-    "fast",          # protocol/JS/plugin-tooling static + unit gates
-    "remote",        # 固定 ACP 投影关闭风险观察
-    "android-device",       # device primitives, local authorization
-    "android-platform",     # platform kernel recovery
-    "android-notifications",  # settings/notification policy/encrypted state
-    "android-conversation",   # conversation ordering/rendering/persistence
+    "fast",                   # 固定原文、工具与发布检查
+    "distribution",           # 快速门禁中需要 Android SDK 的分发测试
+    "remote",                 # 电脑 Skill、固定 ACP 与媒体原文回归
+    "android-platform",       # 核心模型、设计系统和助理
+    "android-storage",        # 本机加密存储
+    "android-conversation",   # 对话、渲染和持久化
     "android-gateway",        # Remote 客户端传输与连接
-    "android-plugins",        # plugin package/runtime/UI modules
     "android-app",            # full app unit tests (heaviest lane)
     "android-play",           # Play variant integration
 )
@@ -134,7 +133,7 @@ def should_run_app_regressions(
     2. 发版 PR（目标为 main 或 release/* / release-*，或源分支以 release/ / release- 开头）；
     3. PR 带有显式全量或发版标签（run-full-ci / full-regression / full-ci / release）；
     4. 手动触发（workflow_dispatch）。
-    其余日常普通 feature/fix PR（含无上下文的默认调用）返回 False，仅跑受影响模块单测、轻量 :app 编译与 Fast Gate。
+    日常 PR 仍由轻量通道运行涉及的手机及变体行为测试。
     """
     event = (event_name or "").strip().lower()
     raw_ref = (ref or "").strip().lower()
@@ -192,6 +191,10 @@ def _apply_app_regression_gate(
 ) -> dict[str, object]:
     lanes = result["lanes"]
     assert isinstance(lanes, dict)
+    result["app_checks"] = impact_android.variant_checks(result["paths"], result["unknown"])
+    if result["app_checks"]:
+        # 分发工具原先只运行签名测试，同时补验实际构建开关和合并清单。
+        lanes["android-app"] = lanes["android-play"] = True
     app_impacted = any(lanes[lane] for lane in APP_REGRESSION_LANES)
     result["app_impacted"] = app_impacted
     result["app_regressions_allowed"] = bool(allow_app_regressions)
@@ -246,22 +249,17 @@ def classify(
         result["unknown"] = True
         result["full_required"] = True
     else:
-        for _, path in pairs:
+        # 先命中强制全量路径时仍检查其余文件，未知文件需要额外补齐两种变体。
+        unclassified = []
+        for status, path in pairs:
             if path in SECURITY_OR_CONTRACT_PATHS or path.startswith(SECURITY_OR_CONTRACT_PREFIXES):
                 result["full_required"] = True
-
-        if not result["full_required"]:
-            unclassified: list[str] = []
-            for status, path in pairs:
-                if not classify_path(status, path, lanes, sections):
-                    unclassified.append(path)
-            if unclassified:
-                # A single path we cannot place widens the matrix, even when a sibling
-                # path (docs, a known module) was classified: otherwise one recognised
-                # file would mask an unrecognised executable change.
-                result["unknown"] = True
-                result["full_required"] = True
-                result["unclassified_paths"] = unclassified
+            elif not classify_path(status, path, lanes, sections):
+                unclassified.append(path)
+        if unclassified:
+            result["unknown"] = True
+            result["full_required"] = True
+            result["unclassified_paths"] = unclassified
 
     if result["full_required"]:
         for lane in LANES:
@@ -277,11 +275,33 @@ def _is_document_path(path: str) -> bool:
 
 
 def _classify_remote_path(path: str, lanes: dict[str, bool]) -> bool:
+    if path == "tools/run-node24":
+        lanes["fast"] = lanes["remote"] = True
+        return True
     if path.startswith("tools/remote-interop/"):
         lanes["android-gateway"] = True
-    elif not path.startswith(("integrations/oai-android-mcp/", "tools/remote/", "tools/remote-server/")):
+    elif not path.startswith(("tools/remote/", "tools/remote-server/")):
         return False
     lanes["remote"] = True
+    return True
+
+
+def _phone_input(path: str, lanes: dict[str, bool], sections: set[str]) -> bool:
+    if path.startswith("integrations/skills/oai-phone-control/"):
+        lanes["remote"] = True
+        if not path.endswith(".mjs"):
+            return True
+    elif path not in ("tools/remote-interop/phone-loopback.mjs", "tools/remote/shared-vm-loader.mjs") and not path.startswith((
+        "tools/remote-interop/plugin-fixtures/", "tools/remote-interop/upstream-modules.",
+        "tools/remote-server/fixtures/packages/protocol/",
+    )):
+        return False
+    # JVM 互通直接运行脚本和固定上游。同一输入发生变化时重新选中这组 App 测试。
+    lanes["remote"] = True
+    if path.startswith("tools/remote-interop/"):
+        lanes["android-gateway"] = True
+    lanes["android-app"] = True
+    sections.add("phone")
     return True
 
 
@@ -291,25 +311,17 @@ def classify_path(status: str, path: str, lanes: dict[str, bool], sections: set[
     if path.startswith("apps/android/gateway-client/src/main/assets/licenses/remote/"):
         lanes["fast"] = True
         return True
+    # Skill 正文也是实际入口，修改参数说明时同步运行传输与配置回归。
+    if _phone_input(path, lanes, sections):
+        return True
     if _is_document_path(path):
         return True
-
-    if path.startswith(("plugins/", "plugin-tooling/")):
-        lanes["fast"] = True
-        # 插件运行时模块单测直接验证真实编译后的 WASM 载荷，日常 PR 无需等整套 App 回归。
-        lanes["android-plugins"] = True
-        # Plugin payloads are installed and executed by the app tests.
-        lanes["android-app"] = True
-        lanes["android-play"] = True
-        sections.add("plugins")
-        return True
-
     if _classify_remote_path(path, lanes):
         return True
 
     if path.startswith("apps/android/"):
-        # Kotlin 门面及请求类型也是原生 remote_* 探针输入，不能只按 Node 文件触发。
-        if path.startswith(("apps/android/gateway-client/", "apps/android/control-ports/")):
+        # 手机和电脑共享传输参数，两个入口均触发协议回归。
+        if path.startswith("apps/android/gateway-client/") or "/phone/" in path:
             lanes["remote"] = True
         return classify_android(status, path, lanes, sections)
 
@@ -322,7 +334,6 @@ def classify_path(status: str, path: str, lanes: dict[str, bool], sections: set[
         ".nvmrc",
         "Makefile",
         "pyproject.toml",
-        "vitest.config.ts",
     } or path.startswith((".githooks/", "legacy/", "e2e/")):
         lanes["fast"] = True
         return True
@@ -364,6 +375,7 @@ def to_github_output(result: dict[str, object]) -> str:
     sections = result.get("app_sections") or set()
     assert isinstance(sections, set)
     lines.append("app_sections=" + ",".join(sorted(sections)))
+    lines.append("app_checks=" + ",".join(result["app_checks"]))
     lines.append(
         f"runs_android_preflight={'true' if result.get('android_preflight') else 'false'}"
     )

@@ -14,20 +14,13 @@ LANGUAGES = {
         "javascript": (".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"),
         "kotlin": (".kt", ".kts"),
         "java": (".java",),
-        "rust": (".rs",),
         "shell": (".sh", ".bash"),
     }.items()
     for suffix in suffixes
 }
 
 
-def rust_workspace_file(path):
-    return path.startswith("plugins/") and Path(path).name in {"Cargo.toml", "Cargo.lock"}
-
-
 def language_of(path):
-    if rust_workspace_file(path):
-        return "rust"
     if path in SHELL_ENTRYPOINTS or path.startswith(".githooks/"):
         return "shell"
     return LANGUAGES.get(Path(path).suffix)
@@ -67,9 +60,6 @@ def source_paths(ref, base, full, pinned, newly_unpinned):
     languages.update({language_of(path) for path in selected} & {"javascript", "python"})
     if languages:
         selected.update(path for path in all_sources(ref) if path not in pinned and language_of(path) in languages)
-    if any(path.startswith("plugins/") and language_of(path) == "rust" for path in selected):
-        # 即便本次只删除模块，也要用工作区清单检查剩余 crate。
-        selected.add("plugins/Cargo.toml")
     return sorted(selected)
 
 
@@ -93,7 +83,7 @@ def tracked_blobs(ref):
 
 def context_files(targets, blobs):
     # 基线中独有的 Python 模块仍参与导入解析，例如遮蔽同名的命名空间包。
-    languages = {language_of(path) for path in targets} & {"rust", "javascript", "python"}
+    languages = {language_of(path) for path in targets} & {"javascript", "python"}
     if not languages:
         return set()
     candidates = blobs if blobs is not None else all_sources()
@@ -105,7 +95,6 @@ CONFIG_LANGUAGES = {
     "eslint.config.mjs": "javascript",
     "tools/quality/detekt.yml": "kotlin",
     "tools/quality/checkstyle.xml": "java",
-    "tools/quality/clippy.toml": "rust",
 }
 
 

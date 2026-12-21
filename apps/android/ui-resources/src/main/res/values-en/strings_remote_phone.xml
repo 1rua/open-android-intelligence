@@ -1,0 +1,34 @@
+<resources>
+    <string name="remote_phone_confirm">Confirm this action on your phone: %1$s</string>
+    <string name="remote_phone_executing">Performing a remote action</string>
+    <string name="remote_phone_allow">Allow once</string>
+    <string name="remote_phone_deny">Deny</string>
+    <string name="remote_phone_stop">Stop now</string>
+    <string name="remote_phone_sms_confirmation_title">Confirm SMS</string>
+    <string name="remote_phone_sms_confirmation">Recipient: %1$s\nSIM subscription ID: %2$d\nMessage:\n%3$s</string>
+    <string name="remote_phone_sms_no_sim">Recipient: %1$s\nNo active SIM. Android will attempt to send the message.\nMessage:\n%2$s</string>
+    <string name="phone_confirmation_source">Connected computer: %1$s\n%2$s</string>
+    <string name="phone_target_display">Current app: %1$s\n%2$s</string>
+    <string name="phone_target_node">Control %1$s</string>
+    <string name="phone_target_point">Coordinates (%1$d, %2$d)</string>
+    <string name="phone_action_tap">Tap %1$s</string>
+    <string name="phone_action_long_press">Press and hold %1$s for %2$d ms</string>
+    <string name="phone_action_long_press_node">Press and hold %1$s</string>
+    <string name="phone_action_drag">Drag from (%1$d, %2$d) to (%3$d, %4$d)</string>
+    <string name="phone_action_swipe">Swipe from (%1$d, %2$d) to (%3$d, %4$d)</string>
+    <string name="phone_action_input">Enter %2$d characters in control %1$s</string>
+    <string name="phone_action_scroll">Scroll control %1$s in direction %2$s</string>
+    <string name="phone_action_navigation">Use system action “%1$s”</string>
+    <string name="phone_action_launch">Launch app %1$s</string>
+    <string name="phone_nav_home">Home</string>
+    <string name="phone_nav_back">Back</string>
+    <string name="phone_nav_recents">Recent apps</string>
+    <string name="phone_nav_notifications">Notifications</string>
+    <string name="phone_nav_quick">Quick settings</string>
+    <string name="phone_scroll_forward">forward</string>
+    <string name="phone_scroll_backward">backward</string>
+    <string name="phone_scroll_up">up</string>
+    <string name="phone_scroll_down">down</string>
+    <string name="phone_scroll_left">left</string>
+    <string name="phone_scroll_right">right</string>
+</resources>

@@ -38,18 +38,17 @@ internal fun sendRecordedVoice(
         val selection = voice.selection()
         val durationMs = voice.durationMs
         val mediaType = selection.mediaType
-        val bytes = try {
-            selection.contentSource.openStream().use { it.readBytes() }
-        } catch (_: Exception) {
-            null
-        }
+        val bytes = readVoice(selection)
         // 与圈选附件一致：Binder 命令、提示与状态读写都在主线程发起，管道写入留在后台线程。
         handler.post {
             if (bytes == null || bytes.isEmpty()) {
                 client.showAdvisory(client.context.getString(UiR.string.assistant_voice_read_failed))
                 return@post
             }
-            val pipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrElse {
+            val pipe = try {
+                ParcelFileDescriptor.createPipe()
+            } catch (failure: java.io.IOException) {
+                reportVoiceFailure("pipe", failure)
                 client.showAdvisory(client.context.getString(UiR.string.assistant_voice_read_failed))
                 return@post
             }
@@ -60,29 +59,56 @@ internal fun sendRecordedVoice(
                 mediaType = mediaType,
             )
             if (!delivered) {
-                pipe.forEach { runCatching { it.close() } }
+                pipe.forEach { closeVoicePipe(it) }
                 return@post
             }
             // 命令已被主进程接收：界面据此展开会话。命令接收 ≠ 上传成功，
             // 但界面需要的是"消息已进入时间线"，后续状态帧会给出真实结果。
             onSent()
             // 主进程若超时仍未读完，关闭写端让那边失败关闭；音频不留在半截状态。
-            val timeout = Runnable { runCatching { pipe[1].close() } }
+            val timeout = Runnable { closeVoicePipe(pipe[1]) }
             handler.postDelayed(timeout, deliveryTimeoutMillis)
-            Thread({
-                try {
-                    ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]).use { it.write(bytes) }
-                } catch (_: Exception) {
-                    // 读端提前关闭是允许的：主进程自己会给出失败提示。
-                } finally {
-                    handler.removeCallbacks(timeout)
-                    runCatching { pipe[0].close() }
-                }
-            }, "assistant-voice-delivery").start()
+            writeVoiceBytes(pipe, bytes, handler, timeout)
         }
     } finally {
         voice.close()
     }
+}
+
+private fun readVoice(selection: com.openandroidintelligence.conversation.ports.LocalAttachmentSelection): ByteArray? = try {
+    selection.contentSource.openStream().use { it.readBytes() }
+} catch (failure: java.io.IOException) {
+    reportVoiceFailure("read", failure)
+    null
+} catch (failure: SecurityException) {
+    reportVoiceFailure("read", failure)
+    null
+}
+
+private fun writeVoiceBytes(pipe: Array<ParcelFileDescriptor>, bytes: ByteArray, handler: Handler, timeout: Runnable) {
+    Thread({
+        try {
+            ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]).use { it.write(bytes) }
+        } catch (failure: java.io.IOException) {
+            // 读端提前关闭时主进程负责给出提示，诊断只保留失败类型。
+            reportVoiceFailure("write", failure)
+        } finally {
+            handler.removeCallbacks(timeout)
+            closeVoicePipe(pipe[0])
+        }
+    }, "assistant-voice-delivery").start()
+}
+
+private fun closeVoicePipe(descriptor: ParcelFileDescriptor) {
+    try {
+        descriptor.close()
+    } catch (failure: java.io.IOException) {
+        reportVoiceFailure("close", failure)
+    }
+}
+
+private fun reportVoiceFailure(stage: String, failure: Exception) {
+    if (AssistantDiagnostics.enabled) android.util.Log.d(AssistantDiagnostics.TAG, "voice/$stage: ${failure.javaClass.simpleName}")
 }
 
 /** 与屏幕附件一致：主进程 10 秒内读不完就放弃这次交付。 */

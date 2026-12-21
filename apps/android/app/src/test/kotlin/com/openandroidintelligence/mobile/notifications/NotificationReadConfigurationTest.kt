@@ -25,14 +25,12 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ApplicationProvider
-import com.openandroidintelligence.core.model.NotificationFieldAccess
 import com.openandroidintelligence.mobile.SettingsPresentation
-import com.openandroidintelligence.notification.control.NotificationControlRegistry
-import com.openandroidintelligence.notification.control.NotificationPolicyPort
-import com.openandroidintelligence.notification.control.NotificationPolicySnapshot
-import com.openandroidintelligence.notification.control.NotificationPolicyUpdate
-import com.openandroidintelligence.notification.control.NotificationPolicyUpdateOutcome
-import com.openandroidintelligence.mobile.settings.capabilities.NotificationReadConfiguration
+import com.openandroidintelligence.mobile.phone.ObservableNotificationSelection
+import com.openandroidintelligence.mobile.phone.NotificationPolicySnapshot
+import com.openandroidintelligence.mobile.phone.NotificationPolicyUpdate
+import com.openandroidintelligence.mobile.phone.NotificationPolicyUpdateOutcome
+import com.openandroidintelligence.mobile.settings.capabilities.NotificationReadScopeInlineSection
 import com.openandroidintelligence.ui.resources.R as UiR
 import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
@@ -57,12 +55,9 @@ class NotificationReadConfigurationTest {
     @get:Rule val compose = createComposeRule()
 
     private val context get() = ApplicationProvider.getApplicationContext<Application>()
-    private val initialPolicy = NotificationControlRegistry.policyPort()
-    private val binding = NotificationControlRegistry.bindingPort()
     private lateinit var policy: RecordingNotificationPolicy
 
     @After fun restorePorts() {
-        NotificationControlRegistry.install(initialPolicy, binding)
         InstalledNotificationAppCache.clear()
         failAppQuery.set(false)
     }
@@ -78,7 +73,7 @@ class NotificationReadConfigurationTest {
         mail.assertIsOff().performClick()
         awaitSelection(MAIL)
         mail.assertIsOn()
-        assertEquals(listOf(NotificationPolicyUpdate(5uL, packageIds = listOf(MAIL))), policy.updates)
+        assertEquals(listOf(NotificationPolicyUpdate(5L, packageIds = listOf(MAIL))), policy.updates)
         closePicker()
 
         assertSummary(1)
@@ -86,25 +81,24 @@ class NotificationReadConfigurationTest {
         openPicker()
         findApp(MAIL).assertIsOn().performClick()
         awaitSelection()
-        assertEquals(NotificationPolicyUpdate(6uL, packageIds = emptyList()), policy.updates.last())
+        assertEquals(NotificationPolicyUpdate(6L, packageIds = emptyList()), policy.updates.last())
         closePicker()
         assertSummary(0)
     }
 
-    @Test fun uncheckingOneAppKeepsConcurrentAllowlistAndSystemAccessChanges() {
+    @Test fun uncheckingOneAppKeepsConcurrentAllowlistChanges() {
         installApp(MAIL, "示例邮件")
         render(MAIL, CHAT)
         openPicker()
         policy.beforeNextWrite = { current ->
-            current.copy(granted = false, packageIds = listOf(OTHER_MAIL, MAIL), revision = current.revision + 1uL)
+            current.copy(packageIds = listOf(OTHER_MAIL, MAIL), revision = current.revision + 1L)
         }
 
         findApp(MAIL).assertIsOn().performClick()
 
         awaitSelection(OTHER_MAIL)
         findApp(MAIL).assertIsOff()
-        assertEquals(false, policy.snapshot().granted)
-        assertEquals(NotificationPolicyUpdate(6uL, packageIds = listOf(OTHER_MAIL)), policy.updates.single())
+        assertEquals(NotificationPolicyUpdate(6L, packageIds = listOf(OTHER_MAIL)), policy.updates.single())
         closePicker()
         assertSummary(1)
     }
@@ -242,12 +236,11 @@ class NotificationReadConfigurationTest {
 
     @Composable
     private fun Content(presentation: SettingsPresentation) {
-        MaterialTheme { Column { NotificationReadConfiguration(presentation) } }
+        MaterialTheme { Column { NotificationReadScopeInlineSection(presentation, policy) } }
     }
 
     private fun setPolicy(vararg packages: String) {
         policy = RecordingNotificationPolicy(packages.sorted())
-        NotificationControlRegistry.install(policy, binding)
     }
 
     private fun installApp(packageId: String, label: String) {
@@ -313,10 +306,10 @@ class NotificationReadConfigurationTest {
         compose.waitUntil(5_000) { compose.onAllNodes(close and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
     }
 
-    private class RecordingNotificationPolicy(packages: List<String>) : NotificationPolicyPort {
+    private class RecordingNotificationPolicy(packages: List<String>) : ObservableNotificationSelection {
         private val state = MutableStateFlow(NotificationPolicySnapshot(
-            installed = true, granted = true, packageIds = packages,
-            fieldAccess = NotificationFieldAccess.CONTENT, revision = 5uL,
+            installed = true, packageIds = packages,
+            revision = 5L,
         ))
         val updates = CopyOnWriteArrayList<NotificationPolicyUpdate>()
         @Volatile var beforeNextWrite: ((NotificationPolicySnapshot) -> NotificationPolicySnapshot)? = null
@@ -337,7 +330,7 @@ class NotificationReadConfigurationTest {
             val current = state.value
             if (current.revision != request.expectedRevision) return NotificationPolicyUpdateOutcome.Rejected("REVISION_STALE")
             updates += request
-            val next = current.copy(packageIds = request.packageIds ?: current.packageIds, revision = current.revision + 1uL)
+            val next = current.copy(packageIds = request.packageIds, revision = current.revision + 1L)
             state.value = next
             return NotificationPolicyUpdateOutcome.Accepted(next)
         }

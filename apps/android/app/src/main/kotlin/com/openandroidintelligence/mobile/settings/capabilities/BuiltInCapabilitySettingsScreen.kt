@@ -37,17 +37,17 @@ import com.openandroidintelligence.control.ScreenHostRegistry
 import com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.theme.Dimensions
-import com.openandroidintelligence.design.components.AppLoadingIndicator
-import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
-import com.openandroidintelligence.kernel.CapabilityPolicy
-import com.openandroidintelligence.mobile.LocalSettingsRuntime
+import com.openandroidintelligence.mobile.phone.CapabilityAuthorizationMode
+import com.openandroidintelligence.mobile.phone.CapabilityPolicy
 import com.openandroidintelligence.mobile.PlatformSettingsEnvironment
 import com.openandroidintelligence.mobile.SettingsPresentation
-import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
-import com.openandroidintelligence.mobile.plugins.DeviceCapabilityGrantInspector
-import com.openandroidintelligence.mobile.plugins.DeviceCapabilityGrantState
-import com.openandroidintelligence.mobile.plugins.ProductionPluginHost
-import com.openandroidintelligence.mobile.plugins.isNotificationListenerReady
+import com.openandroidintelligence.mobile.phone.BuiltInDeviceCapability
+import com.openandroidintelligence.mobile.phone.DeviceCapabilityGrantInspector
+import com.openandroidintelligence.mobile.phone.DeviceCapabilityGrantState
+import com.openandroidintelligence.mobile.phone.PhoneSettings
+import com.openandroidintelligence.mobile.BuildConfig
+import com.openandroidintelligence.notifications.OpenAndroidIntelligenceNotificationListenerService
+import com.openandroidintelligence.mobile.phone.isNotificationListenerReady
 import com.openandroidintelligence.mobile.screen.accessibilityServiceReady
 import com.openandroidintelligence.mobile.screen.probeAccessibilityBinding
 import com.openandroidintelligence.mobile.settings.SettingsPageColumn
@@ -65,39 +65,30 @@ import kotlinx.coroutines.withContext
 internal fun BuiltInCapabilitySettingsScreen(
     group: BuiltInDeviceCapability,
     environment: PlatformSettingsEnvironment,
-    runtime: LocalSettingsRuntime?,
     presentation: SettingsPresentation,
     onBack: () -> Unit,
-    host: ProductionPluginHost? = capabilityHost(LocalContext.current, environment),
 ) {
-    val grant = rememberCommittedGrant(environment.pairingGrants)
-    if (host != null && grant == null) {
-        SettingsPageScaffold(stringResource(group.titleRes()), presentation, onBack) { padding ->
-            SettingsPageColumn(padding) { AppLoadingIndicator() }
-        }
-        return
-    }
-    val editor = remember(host, group, environment.pairingGrants) { CapabilityPolicyEditor() }
-    val saved = grant?.takeIf { host != null }?.capabilityPolicy(group.policyKey)
-    val policy = editor.requested ?: group.normalize(saved ?: CapabilityPolicy(enabled = false))
+    val host = environment.phoneSettings
+    val grant by host.state.collectAsState()
+    val editor = remember(host, group) { CapabilityPolicyEditor() }
+    val policy = editor.requested ?: group.normalize(grant.capabilityPolicy(group.policyKey))
+    val editable = BuildConfig.ALLOW_PHONE_CONTROL && grant.localError == null
     var permissionRevision by remember { mutableIntStateOf(0) }
     val status = rememberDeviceCapabilityReadiness(group, host, policy, permissionRevision, editor.requested != null)
     val scope = rememberCoroutineScope()
     fun update(next: CapabilityPolicy) {
-        if (host == null || !editor.enqueue(policy, next)) return
+        if (!editable || !editor.enqueue(policy, next)) return
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            if (editor.save(host, group, policy)) runtime?.refreshCapabilities?.invoke()
+            editor.save(host, group, policy)
         }
     }
-    CapabilityDetailLayout(group, policy, status, host != null, presentation, onBack, ::update,
-        saveFailed = editor.failed,
+    CapabilityDetailLayout(group, policy, status, editable, presentation, onBack, ::update,
+        saveFailed = editor.failed || grant.localError != null,
         onPermissionResult = {
             permissionRevision++
-            host?.notifyCapabilityStateChanged()
-            runtime?.refreshCapabilities?.invoke()
         },
-        coreFooter = { BuiltInCapabilityCoreFooter(group, presentation) },
-    ) { BuiltInCapabilityConfiguration(group, presentation, environment.devicePush) }
+        coreFooter = { BuiltInCapabilityCoreFooter(group, presentation, host) },
+    )
 }
 
 /** 选择立即反馈。每次写入以先前确认的策略为前提，遇到外部修改或失败即停止。 */
@@ -117,7 +108,7 @@ private class CapabilityPolicyEditor {
         return pending == null
     }
 
-    suspend fun save(host: ProductionPluginHost, group: BuiltInDeviceCapability, previous: CapabilityPolicy): Boolean {
+    suspend fun save(host: PhoneSettings, group: BuiltInDeviceCapability, previous: CapabilityPolicy): Boolean {
         failed = false
         try {
             persistChanges(host, group, previous)
@@ -133,7 +124,7 @@ private class CapabilityPolicyEditor {
         return !failed
     }
 
-    private suspend fun persistChanges(host: ProductionPluginHost, group: BuiltInDeviceCapability, previous: CapabilityPolicy) {
+    private suspend fun persistChanges(host: PhoneSettings, group: BuiltInDeviceCapability, previous: CapabilityPolicy) {
         var expected = previous
         while (requested != expected) {
             try {
@@ -159,8 +150,8 @@ private class CapabilityPolicyEditor {
 }
 
 @Composable
-private fun BuiltInCapabilityCoreFooter(group: BuiltInDeviceCapability, presentation: SettingsPresentation) {
-    if (group == BuiltInDeviceCapability.NOTIFICATION) NotificationReadScopeInlineSection(presentation)
+private fun BuiltInCapabilityCoreFooter(group: BuiltInDeviceCapability, presentation: SettingsPresentation, host: PhoneSettings) {
+    if (group == BuiltInDeviceCapability.NOTIFICATION) NotificationReadScopeInlineSection(presentation, host.notificationScope)
 }
 
 @Composable
@@ -175,7 +166,6 @@ internal fun CapabilityDetailLayout(
     saveFailed: Boolean = false,
     onPermissionResult: () -> Unit = {},
     coreFooter: @Composable () -> Unit = {},
-    configuration: @Composable () -> Unit,
 ) {
     val title = stringResource(group.titleRes())
     SettingsPageScaffold(title, presentation, onBack, backDescription = stringResource(UiR.string.common_action_back)) { padding ->
@@ -190,9 +180,6 @@ internal fun CapabilityDetailLayout(
                     CapabilityAuthorizationModeCard(group, policy, editable, onPolicyChange)
                     coreFooter()
                 }
-            }
-            if (group == BuiltInDeviceCapability.NOTIFICATION || group == BuiltInDeviceCapability.SMS) {
-                configuration()
             }
             // 降为只读时立即移除写权限入口。升为可写时等新权限核实后再显示。
             val permissionsMode = if (policy.mode == CapabilityAuthorizationMode.READ_ONLY) policy.mode
@@ -260,33 +247,32 @@ internal data class DeviceCapabilityReadiness(
 internal fun pageIsReady(
     group: BuiltInDeviceCapability,
     mode: CapabilityAuthorizationMode,
-    readyOperations: Set<String>,
     permissions: Set<String>,
     manualConfirmationReady: Boolean = false,
-): Boolean = group.requiredOperations(mode).all { it.id in readyOperations } &&
+): Boolean =
     builtInSystemPermissionRequirements(group, mode).all { it.key in permissions } &&
     (!needsSmsConfirmation(group, mode) || manualConfirmationReady)
 
 @Composable
 private fun rememberDeviceCapabilityReadiness(
     group: BuiltInDeviceCapability,
-    host: ProductionPluginHost?,
+    host: PhoneSettings,
     policy: CapabilityPolicy,
     permissionRevision: Int,
     saving: Boolean,
 ): DeviceCapabilityReadiness {
     val context = LocalContext.current
     val refreshKey = rememberCapabilityResume(context) to permissionRevision
-    val hostRevision = host?.revision?.collectAsState()?.value
     val accessibility by ScreenHostRegistry.accessibilityConnected.collectAsState()
-    val listenerConnected by rememberNotificationListenerConnected(refreshKey = refreshKey)
+    val listenerConnected by OpenAndroidIntelligenceNotificationListenerService.connected.collectAsState()
+    val stopped by host.emergencyStopped.collectAsState()
     val confirmationRevision = if (needsSmsConfirmation(group, policy.mode)) {
         PhoneLocalControlUiRegistry.changes.collectAsState().value
     } else null
-    // 写入期间内核临时拒绝操作。页面保留上次核实的结果，待新模式和权限全部查完后一起发布。
+    // 页面保留上次核实的结果，待新模式和权限全部查完后一起发布。
     return key(group, host) {
         val facts by produceState(
-            DeviceCapabilityReadiness(false, emptySet()), policy, saving, hostRevision, refreshKey,
+            DeviceCapabilityReadiness(false, emptySet()), policy, saving, stopped, refreshKey,
             accessibility, listenerConnected, confirmationRevision,
         ) {
             if (!saving) {
@@ -315,15 +301,14 @@ private fun rememberCapabilityResume(context: Context): Int {
 }
 
 internal fun readDeviceCapabilityReadiness(
-    context: Context, group: BuiltInDeviceCapability, host: ProductionPluginHost?, mode: CapabilityAuthorizationMode,
+    context: Context, group: BuiltInDeviceCapability, host: PhoneSettings, mode: CapabilityAuthorizationMode,
 ): DeviceCapabilityReadiness {
     val inspector = DeviceCapabilityGrantInspector(context, ::isNotificationListenerReady,
-        accessibilityEnabled = { accessibilityServiceReady(context) }, captureAuthorized = { false })
+        accessibilityEnabled = { accessibilityServiceReady(context) })
     val permissions = builtInSystemPermissionRequirements(group, mode)
         .filter { inspector.state(it) == DeviceCapabilityGrantState.GRANTED }
         .mapTo(linkedSetOf()) { it.key }
-    if (group == BuiltInDeviceCapability.NOTIFICATION) host?.reconcileNotificationPolicyGrant()
-    val ready = host?.readyDeviceOperations(group, mode).orEmpty()
     val confirmationReady = needsSmsConfirmation(group, mode) && manualSmsConfirmationReady(context)
-    return DeviceCapabilityReadiness(pageIsReady(group, mode, ready, permissions, confirmationReady), permissions, mode)
+    val enabled = BuildConfig.ALLOW_PHONE_CONTROL && !host.emergencyStopped.value
+    return DeviceCapabilityReadiness(enabled && pageIsReady(group, mode, permissions, confirmationReady), permissions, mode)
 }

@@ -2,7 +2,6 @@ package com.openandroidintelligence.mobile.notifications
 
 import android.app.Application
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -11,15 +10,12 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.platform.SoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasText
@@ -29,17 +25,13 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.mobile.SettingsPresentation
-import com.openandroidintelligence.mobile.push.PushFilterEditor
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
 import com.openandroidintelligence.ui.resources.R as UiR
@@ -289,28 +281,6 @@ class NotificationAppPickerMotionAndLayoutTest {
     }
 
     @Test
-    @Config(qualifiers = "en-w360dp-h640dp-160dpi")
-    fun `推送关键词胶囊输入框填写后仍保留无障碍字段用途`() {
-        compose.setContent {
-            MaterialTheme {
-                PushFilterEditor(
-                    labelRes = UiR.string.capability_push_keywords_hint,
-                    values = emptySet(),
-                    enabled = true,
-                    tagPrefix = "push-sms",
-                    onChange = {},
-                )
-            }
-        }
-        val expectedHint = context.getString(UiR.string.capability_push_keywords_hint)
-        compose.onNodeWithTag("push-sms-input").performTextReplacement("code")
-        val filterConfig = compose.onNodeWithTag("push-sms-input").fetchSemanticsNode().config
-        assertEquals("code", filterConfig.getOrNull(SemanticsProperties.EditableText)?.text)
-        assertEquals(listOf(expectedHint), filterConfig.getOrNull(SemanticsProperties.ContentDescription))
-        compose.onNodeWithContentDescription(expectedHint).assertIsDisplayed()
-    }
-
-    @Test
     @Config(qualifiers = "en-w320dp-h640dp-160dpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun `窄屏英文大字模式下应用搜索占位提示完整可见`() {
@@ -331,62 +301,6 @@ class NotificationAppPickerMotionAndLayoutTest {
             }
         }
         assertTextCompletelyVisible(context.getString(UiR.string.capability_app_search))
-    }
-
-    @Test
-    @Config(qualifiers = "en-w320dp-h640dp-160dpi")
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun `窄屏英文大字模式下电话号码筛选占位提示完整可见`() {
-        compose.setContent {
-            val baseDensity = LocalDensity.current
-            CompositionLocalProvider(LocalDensity provides Density(baseDensity.density, fontScale = 2f)) {
-                MaterialTheme {
-                    Box(Modifier.width(256.dp)) {
-                        PushFilterEditor(
-                            labelRes = UiR.string.capability_push_phone_numbers_hint,
-                            values = emptySet(),
-                            enabled = true,
-                            tagPrefix = "push-sms",
-                            onChange = {},
-                        )
-                    }
-                }
-            }
-        }
-        assertTextCompletelyVisible(context.getString(UiR.string.capability_push_phone_numbers_hint))
-    }
-
-    @Test
-    @Config(qualifiers = "en-w320dp-h640dp-160dpi")
-    fun `大字模式下胶囊输入框保留完成键盘动作并收起软键盘`() {
-        var hideCount = 0
-        val keyboard = object : SoftwareKeyboardController {
-            override fun show() = Unit
-            override fun hide() { hideCount++ }
-        }
-        compose.setContent {
-            val baseDensity = LocalDensity.current
-            CompositionLocalProvider(
-                LocalDensity provides Density(baseDensity.density, fontScale = 2f),
-                LocalSoftwareKeyboardController provides keyboard,
-            ) {
-                MaterialTheme {
-                    PushFilterEditor(
-                        labelRes = UiR.string.capability_push_phone_numbers_hint,
-                        values = emptySet(),
-                        enabled = true,
-                        tagPrefix = "push-sms",
-                        onChange = {},
-                    )
-                }
-            }
-        }
-        val input = compose.onNodeWithTag("push-sms-input")
-        input.performClick().assertIsFocused()
-        input.performTextReplacement("10086")
-        assertEquals(ImeAction.Done, input.fetchSemanticsNode().config.getOrNull(SemanticsProperties.ImeAction))
-        input.performImeAction()
-        assertEquals(1, hideCount)
     }
 
     private fun assertTextNotEllipsized(text: String) {

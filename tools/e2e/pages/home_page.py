@@ -158,36 +158,7 @@ class HomeScreen(BasePage):
 
         # 单台在线 Host 时客户端会自动发现 Agent，留出足够双次语义采样窗口避免在 busy 禁用态重复点击 Host
         if matched_loc not in (self.AGENT_HARNESS, self.AGENT_ANY):
-            try:
-                matched_loc, _ = self._wait_any_dismissing_permissions(
-                    (self.WORKBENCH_ROOT, self.AGENT_HARNESS, self.AGENT_ANY),
-                    timeout=6.0,
-                )
-            except SmartWaitTimeoutError:
-                host_by_name = BySemantics(text_contains=auth.host_name, clickable=True)
-                target_loc, _ = self._wait_any_dismissing_permissions(
-                    (
-                        self.WORKBENCH_ROOT,
-                        self.AGENT_HARNESS,
-                        self.AGENT_ANY,
-                        host_by_name,
-                        self.HOST_ANY_CLICKABLE,
-                    ),
-                    timeout=timeout,
-                )
-                if target_loc in (host_by_name, self.HOST_ANY_CLICKABLE):
-                    desc = (
-                        f"选择目标远程主机: {auth.host_name}"
-                        if target_loc == host_by_name
-                        else "选择可用远程主机触发发现"
-                    )
-                    self.click(target_loc, desc, timeout=timeout)
-                    matched_loc, _ = self._wait_any_dismissing_permissions(
-                        (self.WORKBENCH_ROOT, self.AGENT_HARNESS, self.AGENT_ANY),
-                        timeout=timeout,
-                    )
-                else:
-                    matched_loc = target_loc
+            matched_loc = self._discover_agent(auth, timeout)
 
         if matched_loc == self.WORKBENCH_ROOT:
             self.assert_visible(self.WORKBENCH_ROOT, "已进入对话工作台", timeout=max(timeout, 30.0))
@@ -204,3 +175,18 @@ class HomeScreen(BasePage):
             timeout=max(timeout, 30.0),
         )
         self.assert_visible(self.WORKBENCH_ROOT, "验证路由进入对话工作台", timeout=max(timeout, 30.0))
+
+    def _discover_agent(self, auth: IsolatedAuthEndpoint, timeout: float) -> BySemantics:
+        destinations = (self.WORKBENCH_ROOT, self.AGENT_HARNESS, self.AGENT_ANY)
+        try:
+            return self._wait_any_dismissing_permissions(destinations, timeout=6.0)[0]
+        except SmartWaitTimeoutError:
+            host = BySemantics(text_contains=auth.host_name, clickable=True)
+            target, _ = self._wait_any_dismissing_permissions(
+                (*destinations, host, self.HOST_ANY_CLICKABLE), timeout=timeout,
+            )
+        if target not in (host, self.HOST_ANY_CLICKABLE):
+            return target
+        desc = f"选择目标远程主机: {auth.host_name}" if target == host else "选择可用远程主机触发发现"
+        self.click(target, desc, timeout=timeout)
+        return self._wait_any_dismissing_permissions(destinations, timeout=timeout)[0]

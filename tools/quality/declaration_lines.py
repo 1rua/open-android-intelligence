@@ -7,7 +7,7 @@ from pathlib import Path
 from pygments.lexers import get_lexer_by_name, get_lexer_for_filename
 from pygments.token import Comment, Operator, Punctuation, String
 
-BRACE_LANGUAGES = {".java", ".kt", ".kts", ".rs", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"}
+BRACE_LANGUAGES = {".java", ".kt", ".kts", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"}
 GROUP_DELTA = {"(": 1, ")": -1, "[": 1, "]": -1}
 CONTINUATION = {"=", "=>", "->", ",", ".", ":"}
 

@@ -15,12 +15,6 @@ import com.openandroidintelligence.conversation.workbench.WorkbenchScreen
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
 import com.openandroidintelligence.mobile.onboarding.OnboardingFlow
 import com.openandroidintelligence.mobile.onboarding.OnboardingState
-import com.openandroidintelligence.mobile.plugins.NativePluginSurface
-import com.openandroidintelligence.mobile.plugins.ProductionPluginHost
-import com.openandroidintelligence.mobile.plugins.ProtectedConversationCards
-import com.openandroidintelligence.plugin.ui.NativeUiContext
-import com.openandroidintelligence.plugin.ui.NativeUiMessage
-import com.openandroidintelligence.plugin.ui.NativeUiProvider
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
@@ -46,30 +40,8 @@ internal fun RemoteOnboardingHost(
                 activity.finish()
             }
         },
-        pluginPrimitives = app.pluginHost.verifiedCapabilities().flatMap { it.primitives }.toSet(),
         modifier = Modifier.fillMaxSize(),
     )
-}
-
-@Composable
-internal fun RemoteNativePluginHost(
-    app: OpenAndroidIntelligenceApplication,
-    activeNative: Pair<String, NativeUiProvider>,
-    controller: WorkbenchController?,
-    origin: String,
-    settingsOpen: Boolean,
-    onSettingsChange: (Boolean) -> Unit,
-    requestScreenCaptureAuthorization: () -> Unit,
-) {
-    PlatformSettingsDrawer(
-        open = settingsOpen,
-        onDismiss = { onSettingsChange(false) },
-        settingsContent = { presentation, close ->
-            RemoteSettings(app, requestScreenCaptureAuthorization, presentation, close, hostOpen = settingsOpen)
-        },
-    ) {
-        RemoteNativePluginSurface(app.pluginHost, activeNative, controller, origin) { onSettingsChange(true) }
-    }
 }
 
 @Composable
@@ -83,7 +55,6 @@ internal fun RemoteLoginHostSection(
     activity: ComponentActivity,
     settingsOpen: Boolean,
     onSettingsOpenChange: (Boolean) -> Unit,
-    requestScreenCaptureAuthorization: () -> Unit,
 ) {
     val busy = agentConn.busy || loginEntryState.busy
     RemoteLoginSettingsHost(
@@ -102,7 +73,7 @@ internal fun RemoteLoginHostSection(
         },
         onOAuthLogin = { loginEntry.startOAuth(activity, RemoteOAuthProvider.valueOf(it.uppercase())) },
         settingsContent = { presentation, close ->
-            RemoteSettings(app, requestScreenCaptureAuthorization, presentation, close, hostOpen = settingsOpen)
+            RemoteSettings(app, presentation, close, hostOpen = settingsOpen)
         },
         endpointContent = { RemoteLoginAgentSelector(runtime) },
     )
@@ -120,7 +91,6 @@ internal fun RemoteActiveWorkbenchSection(
     voiceInput: RemoteVoiceInputController,
     workbenchSettingsOpen: Boolean,
     onSettingsOpenChange: (Boolean) -> Unit,
-    requestScreenCaptureAuthorization: () -> Unit,
 ) {
     val workbenchThreads by remember(current) {
         current.state.map { it.threads }.distinctUntilChanged()
@@ -156,7 +126,6 @@ internal fun RemoteActiveWorkbenchSection(
                 dismissedError = true
                 runtime.dismissConnectionError()
             },
-            requestScreenCaptureAuthorization = requestScreenCaptureAuthorization,
         )
     }
 }
@@ -179,7 +148,6 @@ private fun RemoteWorkbenchScreenMount(
     workbenchSettingsOpen: Boolean,
     onSettingsOpenChange: (Boolean) -> Unit,
     onDismissBannerError: () -> Unit,
-    requestScreenCaptureAuthorization: () -> Unit,
 ) {
     val avatar = rememberRemoteAccountAvatarPicker(runtime)
     WorkbenchScreen(
@@ -202,10 +170,9 @@ private fun RemoteWorkbenchScreenMount(
         accountAvatar = avatar.image,
         onChangeAvatar = avatar.pick,
         connectionHealth = bannerState.connectionHealth,
-        pluginCards = { ProtectedConversationCards(app.pluginHost, runtime.connectedAccountId) { onSettingsOpenChange(true) } },
         settingsOpen = workbenchSettingsOpen,
         onSettingsOpenChange = onSettingsOpenChange,
-        settingsPanel = { close -> RemoteSettings(app, requestScreenCaptureAuthorization, presentation, close, hostOpen = workbenchSettingsOpen) },
+        settingsPanel = { close -> RemoteSettings(app, presentation, close, hostOpen = workbenchSettingsOpen) },
         workspaceMenu = rememberWorkspaceMenu(agentConn, workspaceCtx, workbenchThreads, workbenchOrganization, runtime),
         modelSelector = rememberComposerModelSelector(workspaceCtx, runtime),
         hostMenu = rememberDrawerHostMenu(agentConn, runtime),
@@ -232,7 +199,6 @@ private fun RemoteWorkbenchScreenMount(
 @Composable
 internal fun RemoteSettings(
     app: OpenAndroidIntelligenceApplication,
-    requestScreenCaptureAuthorization: () -> Unit,
     presentation: SettingsPresentation = SettingsPresentation.SIDEBAR,
     onBack: () -> Unit,
     hostOpen: Boolean = true,
@@ -243,36 +209,6 @@ internal fun RemoteSettings(
         runtime = app.remoteRuntime.localSettings,
         remoteRuntime = app.remoteRuntime,
         presentation = presentation,
-        onRequestScreenCaptureAuthorization = requestScreenCaptureAuthorization,
         hostOpen = hostOpen,
-    )
-}
-
-/** 本机选中的原生全屏界面继续使用原宿主外壳与当前工作台操作。 */
-@Composable
-internal fun RemoteNativePluginSurface(
-    host: ProductionPluginHost,
-    nativeUi: Pair<String, NativeUiProvider>,
-    controller: WorkbenchController?,
-    origin: String,
-    openSettings: () -> Unit,
-) {
-    val workbench = controller?.state?.collectAsState()?.value
-    NativePluginSurface(
-        host = host,
-        id = nativeUi.first,
-        provider = nativeUi.second,
-        context = NativeUiContext(
-            gatewayLabel = origin,
-            conversationId = workbench?.activeThreadId,
-            title = workbench?.activeThreadTitle.orEmpty(),
-            draft = workbench?.draft.orEmpty(),
-            messages = (workbench?.displayedTimeline as? Loadable.Ready)?.value.orEmpty()
-                .map { NativeUiMessage(it.key, it.sender, it.text, it.isStreaming) },
-            editDraft = { controller?.editDraft(it) },
-            send = { controller?.sendDraft() },
-            stop = { controller?.stopGeneration() },
-            openSettings = openSettings,
-        ),
     )
 }

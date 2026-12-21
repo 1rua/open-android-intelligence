@@ -52,6 +52,7 @@ private data class Notice(val title: String, val text: String?)
 
 internal fun readNotice(assets: AssetManager, path: String): String? = try {
     assets.open(path).bufferedReader(Charsets.UTF_8).use { it.readText() }
-} catch (_: IOException) {
+} catch (failure: IOException) {
+    android.util.Log.w("OpenSourceNotices", "NOTICE_READ_FAILED", failure)
     null
 }

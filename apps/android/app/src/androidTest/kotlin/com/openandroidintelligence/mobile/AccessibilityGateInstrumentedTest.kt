@@ -22,11 +22,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assert
@@ -36,9 +38,6 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
-import androidx.compose.ui.test.assertIsSelected
-import androidx.compose.ui.test.assertIsNotSelected
-import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
@@ -48,8 +47,10 @@ import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.tryPerformAccessibilityChecks
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
@@ -75,12 +76,6 @@ import com.openandroidintelligence.conversation.workbench.SessionQuickControlUiS
 import com.openandroidintelligence.conversation.workbench.ComposerBar
 import com.openandroidintelligence.conversation.workbench.MarkdownToolCallView
 import com.openandroidintelligence.conversation.workbench.TimelineBlock
-import com.openandroidintelligence.plugin.ui.PluginDeclarativeUi
-import com.openandroidintelligence.plugin.ui.PluginUiActionValue
-import com.openandroidintelligence.plugin.ui.UiActionId
-import com.openandroidintelligence.plugin.ui.UiComponent
-import com.openandroidintelligence.plugin.ui.UiContribution
-import com.openandroidintelligence.plugin.ui.UiSelectOption
 import com.openandroidintelligence.ui.resources.R as UiR
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
@@ -120,6 +115,7 @@ class AccessibilityGateInstrumentedTest {
         appearance.assertIsDisplayed()
     }
 
+    @OptIn(ExperimentalTestApi::class)
     @Test fun settingsSwitchExposesStateAndRespondsToKeyboardFocus() {
         compose.enableAccessibilityChecks()
         val title = resourceText(UiR.string.settings_streaming_haptic_feedback)
@@ -142,7 +138,8 @@ class AccessibilityGateInstrumentedTest {
             instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_TAB)
         }
         switch.assertIsFocused().tryPerformAccessibilityChecks()
-        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_ENTER)
+        // 保留系统 Tab 获取的焦点，由同一测试窗口分发完整回车按下和抬起事件。
+        switch.performKeyInput { pressKey(Key.Enter) }
         switch.assertIsOff()
     }
 
@@ -178,34 +175,9 @@ class AccessibilityGateInstrumentedTest {
         compose.runOnIdle { assertEquals(1, clicks) }
     }
 
-    @Test fun pluginChoicesExposeOneSelectionAndDispatchOnlyThroughTheHost() {
-        val selection = mutableStateOf("a")
-        var actions = 0
+    @Test fun smsChoicesExposeOneSelectionAndDispatchOnlyThroughTheHost() {
         compose.enableAccessibilityChecks()
-        compose.setContent {
-            OpenAndroidIntelligenceTheme(darkTheme = true, dynamicColor = false, reduceMotion = true) {
-                val choice = UiComponent.Select(
-                    id = "source", label = "数据源", value = selection.value,
-                    options = listOf(UiSelectOption("a", "选项甲"), UiSelectOption("b", "选项乙")),
-                    action = UiActionId.SET_SETTING,
-                )
-                Surface(Modifier.fillMaxSize()) {
-                    PluginDeclarativeUi(UiContribution("plugin", null, choice), onAction = { id, action, value ->
-                        assertEquals("source", id)
-                        assertEquals(UiActionId.SET_SETTING, action)
-                        selection.value = (value as PluginUiActionValue.ChoiceValue).optionId
-                        actions++
-                    })
-                }
-            }
-        }
-        val group = SemanticsMatcher.keyIsDefined(SemanticsProperties.SelectableGroup)
-        val first = compose.onNodeWithText("选项甲").assertAccessibleControl(Role.RadioButton)
-        val second = compose.onNodeWithText("选项乙").assertAccessibleControl(Role.RadioButton)
-        first.assert(hasAnyAncestor(group)).assertIsSelected()
-        second.assert(hasAnyAncestor(group)).assertIsNotSelected().performClick().assertIsSelected()
-        first.assertIsNotSelected()
-        compose.runOnIdle { assertEquals(1, actions) }
+        checkSmsAuthorizationChoices()
     }
 
     @Test fun composerAnnouncesSendAndAttachmentActionsInDynamicColor() {
@@ -401,22 +373,6 @@ class AccessibilityGateInstrumentedTest {
         compose.onNodeWithTag("onboarding-permissions-next").assertAccessibleControl(Role.Button)
         compose.onNodeWithTag("onboarding-permissions-skip").assertAccessibleControl(Role.Button).performClick()
         compose.runOnIdle { assertEquals(1, skips) }
-    }
-
-    @Test fun sensitiveConfirmationHasAnAccessibleDenial() {
-        var denials = 0
-        val expiry = System.currentTimeMillis() + 60_000
-        compose.enableAccessibilityChecks()
-        compose.setContent {
-            OpenAndroidIntelligenceTheme(darkTheme = false, dynamicColor = false, reduceMotion = true) {
-                com.openandroidintelligence.mobile.screen.ScreenControlConfirmationDialog(
-                    "sample", "plugin", "org.openandroidintelligence.sms.query@1.0.0", "{}", "测试 Agent",
-                    "核对测试请求", "query", expiry, onApprove = { error("拒绝不得授权") }, onDeny = { denials++ },
-                )
-            }
-        }
-        compose.onNodeWithTag("screen-confirmation-deny").assertAccessibleControl(Role.Button).performClick()
-        compose.runOnIdle { assertEquals(1, denials) }
     }
 
     @Test fun assistantActivityExposesTheExpandedSessionControls() {

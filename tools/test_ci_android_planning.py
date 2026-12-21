@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 import pytest
-from ci_planning_test_support import REPO_ROOT, active_lanes
+from ci_planning_test_support import REPO_ROOT, active_lanes, run_app_lane
 from ci_planning_test_support import impact as impact
 from ci_planning_test_support import tasks as tasks
 
@@ -22,37 +22,37 @@ def test_app_sections_narrow_to_the_touched_domain(impact):
         "onboarding/AssistantRole.kt",
         {"core", "settings"},
         ["AssistantRoleTest"],
-        {"android-device"},
+        {"android-platform"},
     ),
     (
         "onboarding/OnboardingState.kt",
         {"core", "settings"},
         ["OnboardingStateTest"],
-        {"android-device"},
+        {"android-platform"},
     ),
     (
         "onboarding/PermissionCatalog.kt",
         {"core", "settings"},
         ["PermissionCatalogTest"],
-        {"android-device"},
+        {"android-platform"},
     ),
     (
         "onboarding/data/RemoteTutorials.kt",
         {"core", "settings"},
         ["RemoteTutorialsTest"],
-        {"android-device"},
+        {"android-platform"},
     ),
     (
         "onboarding/motion/ButtonRevealTransition.kt",
         {"core", "settings"},
         ["ButtonRevealGeometryTest"],
-        {"android-device"},
+        {"android-platform"},
     ),
     (
         "updates/AppUpdateScreen.kt",
         {"core", "settings"},
         ["AppUpdateScreenTest"],
-        {"android-device"},
+        {"android-platform"},
     ),
     (
         "updates/AppUpdateViewModel.kt",
@@ -67,40 +67,10 @@ def test_app_sections_narrow_to_the_touched_domain(impact):
         set(),
     ),
     (
-        "screen/ScreenCapabilityController.kt",
-        {"core", "push-notifications"},
-        ["ScreenCapabilityPresentationTest"],
-        {"android-device"},
-    ),
-    (
-        "screen/ScreenCaptureSystemConsent.kt",
-        {"core", "push-notifications"},
-        ["ScreenCaptureSystemConsentTest"],
-        {"android-device"},
-    ),
-    (
-        "screen/DeviceAuthorizationCopy.kt",
-        {"core", "push-notifications"},
-        ["DeviceAuthorizationCopyTest"],
-        {"android-device"},
-    ),
-    (
-        "screen/AccessibilityServiceState.kt",
-        {"core", "push-notifications", "settings"},
-        ["AccessibilityServiceWiringTest", "NotificationScopeOwnershipTest"],
-        {"android-device"},
-    ),
-    (
-        "screen/TemporaryApprovalCopy.kt",
-        {"core", "push-notifications", "plugins"},
-        ["TemporaryApprovalCopyTest", "ProductionPluginHostTest", "ClientCapabilityAuthorizationTest"],
-        {"android-device"},
-    ),
-    (
-        "plugins/DeviceCapabilityPermissions.kt",
-        {"core", "plugins"},
-        ["ScreenCaptureGrantRoutingTest", "DeviceCapabilityPermissionsTest"],
-        {"android-device"},
+        "phone/shared/DeviceCapabilityPermissions.kt",
+        {"core", "phone"},
+        ["DeviceCapabilityPermissionsTest"],
+        {"android-gateway", "remote"},
     ),
 ])
 def test_production_source_selects_its_real_app_regressions(
@@ -161,14 +131,14 @@ def test_app_test_with_multiple_classes_selects_every_owner(impact, tmp_path, mo
     source = tmp_path / path
     source.parent.mkdir(parents=True)
     source.write_text(
-        "class AppUpdateViewModelTest {}\nclass PluginPackageInputTest {}\n",
+        "class AppUpdateViewModelTest {}\nclass DeviceCapabilityPermissionsTest {}\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(impact, "REPO_ROOT", tmp_path)
 
     result = impact.classify([("M", path)])
 
-    assert result["app_sections"] == {"core", "settings", "plugins"}
+    assert result["app_sections"] == {"core", "settings", "phone"}
 
 
 def test_missing_app_test_source_does_not_guess_its_only_class(impact, tmp_path, monkeypatch):
@@ -205,22 +175,27 @@ def test_unknown_scope_widens_app_sections(impact):
     assert result["app_sections"] == set(impact.APP_SECTIONS)
 
 
-def test_push_paths_win_over_broad_settings_hint(impact):
-    result = impact.classify([
-        ("M", "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/push/PushSettingsScreen.kt"),
-    ])
-    assert "push-notifications" in result["app_sections"]
+def test_phone_paths_win_over_broad_settings_hint(impact, tasks):
+    source = "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/phone/shared/PhoneSettings.kt"
+    result = impact.classify([("M", source)])
+    assert "phone" in result["app_sections"]
+    assert {"remote", "android-gateway"} <= active_lanes(result)
+    commands = tasks.phone_args()
+    assert commands[0] == ":app:testFullDebugUnitTest"
+    assert set(commands[1:]) == {f"--tests={name}" for name in tasks.read_regression_sections()["phone"]}
+    assert "--tests=DeviceCapabilityPermissionsTest" in commands
+    assert "--tests=PhoneScriptInteropTest" in commands
+    assert "--tests=PhoneActionsTest" in commands
 
 
 def test_ui_resources_change_runs_consumer_lanes_and_all_app_sections(impact):
-    """共享资源改动覆盖平台、对话、设备及允许执行的 App 回归。"""
+    """共享资源改动覆盖平台、对话和 App 手机能力回归。"""
     pair = ("M", "apps/android/ui-resources/src/main/res/values/strings_common.xml")
     pr_result = impact.classify([pair])
     pr_lanes = pr_result["lanes"]
     assert pr_lanes["fast"] is False
     assert pr_lanes["android-platform"] is True
     assert pr_lanes["android-conversation"] is True
-    assert pr_lanes["android-device"] is True
     assert pr_lanes["android-app"] is False
     assert pr_lanes["android-play"] is False
     assert pr_lanes["android-gateway"] is False
@@ -272,7 +247,7 @@ def test_pr_app_invocation_puts_the_task_before_its_filters(tasks):
 
 def test_regression_manifest_sections_are_complete_and_unique(tasks):
     sections = tasks.read_regression_sections()
-    assert set(sections) == {"core", "settings", "conversations", "plugins", "push-notifications"}
+    assert set(sections) == {"core", "settings", "conversations", "phone"}
     assert sections["core"], "the always-run core section must not be empty"
     entries = tasks.read_regression_manifest()
     assert len(entries) >= 60
@@ -289,7 +264,7 @@ def test_section_filter_always_includes_core(tasks):
         assert f"--tests={name}" in narrow
     for name in tasks.read_regression_sections()["settings"]:
         assert f"--tests={name}" in narrow
-    for name in tasks.read_regression_sections()["plugins"]:
+    for name in tasks.read_regression_sections()["phone"]:
         assert f"--tests={name}" not in narrow
 
 
@@ -342,7 +317,9 @@ def test_unknown_lane_is_rejected(tasks, capsys):
 def test_play_lane_enables_parallel_forks(tasks):
     arguments = tasks.play_args()
     assert arguments[0] == ":app:testPlayDebugUnitTest"
-    assert len([a for a in arguments if a.startswith("--tests=")]) >= 10
+    cases = [a.removeprefix("--tests=") for a in arguments if a.startswith("--tests=")]
+    assert len(cases) >= 10
+    assert set(cases) <= app_test_class_names()
 
 
 def test_app_compile_lane_targets_full_debug_and_unit_test_kotlin(tasks):
@@ -386,3 +363,129 @@ def test_android_module_lanes_contains_no_phantom_modules(impact):
         if not (android_root / module).is_dir()
     ]
     assert missing == []
+
+
+MAIN = "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/"
+FULL = ":app:testFullDebugUnitTest"
+PLAY = ":app:testPlayDebugUnitTest"
+
+
+def test_variant_filters_ignore_empty_entries_and_whitespace(tasks, tmp_path):
+    flags = {"app_sections": " phone, ", "app_checks": "permissions, standby, ,"}
+    full, play = run_app_lane(tmp_path, flags)
+    checks = ["permissions", "standby"]
+    for actual, expected in (
+        (full, tasks.app_compile_args(["phone"], checks)),
+        (play, tasks.play_args(checks, targeted=True)),
+    ):
+        assert [arg for arg in actual if not arg.startswith(("-P", "--stacktrace"))] == expected
+
+
+@pytest.mark.parametrize("checks, error", [
+    ("permissions, invalid, ", "未知的变体检查分组 'invalid'"),
+    (" , ", "定向 Play 验证缺少测试分组"),
+])
+def test_targeted_play_rejects_unknown_or_missing_checks(tasks, checks, error):
+    with pytest.raises(SystemExit, match=error):
+        tasks.main(["--group", "play-checks", "--checks", checks])
+
+
+@pytest.mark.parametrize("path, required", [
+    (MAIN + "phone/shared/DeviceCapabilityPermissions.kt", {"DeviceCapabilityPermissionsTest", "PermissionCatalogTest"}),
+    (MAIN + "phone/shared/DeviceCapabilityPermissionRequests.kt", {"DeviceCapabilityPermissionsTest", "OnboardingSystemAccessTest"}),
+    (MAIN + "phone/shared/PreviousPhonePermissions.kt", {"PhoneSettingsTest", "PhoneActionsTest"}),
+    (MAIN + "phone/notifications/NotificationScope.kt", {"PhoneSettingsTest", "SettingsBackupAuthorizationRollbackTest"}),
+    (MAIN + "settings/capabilities/DeviceCapabilitiesScreen.kt", {"BuiltInCapabilityNavigationTest", "PhoneBackgroundAccessTest"}),
+    (MAIN + "onboarding/PermissionCatalog.kt", {"PermissionCatalogTest", "OnboardingSystemAccessTest"}),
+    (MAIN + "onboarding/screens/PermissionsScreen.kt", {"OnboardingControlsTest", "PermissionCatalogTest"}),
+    (MAIN + "phone/standby/PhoneBackgroundAccess.kt", {"PhoneBackgroundAccessTest", "RemoteHostStandbyServiceTest"}),
+    (MAIN + "RemoteHostStandbyService.kt", {"RemoteHostStandbyServiceTest", "RemoteHostStandbySettingTest"}),
+    (MAIN + "RemoteRuntime.kt", {"RemoteRuntimePhoneTest"}),
+    (MAIN + "RemoteRuntimeNotifications.kt", {"RemoteRuntimePhoneTest"}),
+    (MAIN + "RemoteRuntimeObservers.kt", {"RemoteRuntimePhoneTest"}),
+    (MAIN + "RemoteRuntimeNetwork.kt", {"RemoteRuntimePhoneTest"}),
+    (MAIN + "RemoteClientActivity.kt", {"RemoteRuntimePhoneTest"}),
+    *[("apps/android/gateway-client/src/main/kotlin/com/openandroidintelligence/gateway/remote/runtime/" +
+       name + ".kt", {"RemoteHostStandbyServiceTest", "RemoteRuntimePhoneTest"}) for name in (
+           "RemoteHostStandbyPolicy", "RemoteAccountRuntime", "RemoteAccountRestore",
+           "RemoteAccountRevocation", "RemoteSharedHistoryPrefetch",
+       )],
+    (MAIN + "settings/backup/SettingsBackupCoordinator.kt", {"SettingsBackupCoordinatorTest", "SettingsBackupAuthorizationRollbackTest"}),
+    ("apps/android/app/src/main/AndroidManifest.xml", {"PhoneActionsTest", "PermissionCatalogTest", "InstalledNotificationAppsTest"}),
+    ("apps/android/app/src/full/AndroidManifest.xml", {"SettingsCapabilityUiTest", "InstalledNotificationAppsTest"}),
+    ("apps/android/assistant-holder/src/main/AndroidManifest.xml", {"InstalledNotificationAppsTest"}),
+    ("apps/android/app/src/debug/AndroidManifest.xml", {"PermissionCatalogTest"}),
+    ("apps/android/app/build.gradle.kts", {"PhoneSettingsTest", "PermissionCatalogTest"}),
+    ("apps/android/build.gradle.kts", {"DistributionVariantTest", "SettingsCapabilityUiTest"}),
+    ("apps/android/tools/build_distribution_apk.sh", {"PhoneSettingsTest", "PermissionCatalogTest"}),
+])
+def test_daily_android_risk_paths_reach_both_variants(impact, tasks, tmp_path, path, required):
+    assert (REPO_ROOT / path).is_file()
+    plan = impact.classify([("M", path)])
+    flags = dict(line.split("=", 1) for line in impact.to_github_output(plan).splitlines())
+    assert flags["runs_android_app_compile"] == "true"
+    assert flags["runs_android_app"] == flags["runs_android_play"] == "false"
+    commands = run_app_lane(tmp_path, flags)
+    assert [command[0] for command in commands] == [FULL, PLAY]
+    for command in commands:
+        assert [arg for arg in command if arg.startswith(":")] == [command[0]]
+        names = [arg.removeprefix("--tests=") for arg in command if arg.startswith("--tests=")]
+        assert required | {"AndroidApiCompatibilityTest", "DistributionVariantTest"} <= set(names)
+        assert set(names) < set(tasks.read_regression_manifest())
+        assert len(names) == len(set(names))
+
+
+def test_mixed_phone_and_authorization_paths_keep_each_test_once(impact, tasks, tmp_path):
+    paths = [
+        MAIN + "phone/PhoneActions.kt",
+        MAIN + "settings/backup/SettingsBackupAuthorizationWrites.kt",
+        MAIN + "settings/capabilities/BuiltInCapabilitySystemPermissions.kt",
+        MAIN + "RemoteConnectionSettingsScreen.kt",
+    ]
+    assert all((REPO_ROOT / path).is_file() for path in paths)
+    changes = [("M", path) for path in paths]
+    flags = dict(line.split("=", 1) for line in impact.to_github_output(impact.classify(changes)).splitlines())
+    full, play = run_app_lane(tmp_path, flags)
+    for name in tasks.read_regression_sections()["phone"] + ["BuiltInCapabilitySystemPermissionsTest"]:
+        assert full.count("--tests=" + name) == 1
+    for command in (full, play):
+        for name in ("RemoteHostStandbySettingTest", "SettingsBackupAuthorizationRollbackTest", "PermissionCatalogTest"):
+            assert command.count("--tests=" + name) == 1
+    # 标签或发布通道不再调用日常通道，原有清单及新增行为验证都必须保留。
+    heavy = impact.classify(changes, allow_app_regressions=True)
+    flags = dict(line.split("=", 1) for line in impact.to_github_output(heavy).splitlines())
+    assert flags["runs_android_app_compile"] == "false"
+    release_full, = run_app_lane(tmp_path, flags, "app-pr")
+    release_play, = run_app_lane(tmp_path, flags, "play")
+    assert set(tasks.pr_args_for_sections(sorted(heavy["app_sections"]))) <= set(release_full)
+    assert set(tasks.play_args()) <= set(release_play)
+    for daily, release in ((full, release_full), (play, release_play)):
+        assert all(release.count(arg) == 1 for arg in daily if arg.startswith("--tests="))
+
+
+def test_daily_play_failure_fails_the_lane_even_for_deleted_manifest(impact, tmp_path):
+    changes = [("D", "apps/android/app/src/play/AndroidManifest.xml"), ("A", "docs/moved.md")]
+    flags = dict(line.split("=", 1) for line in impact.to_github_output(impact.classify(changes)).splitlines())
+    commands = run_app_lane(tmp_path, flags, failed_task=PLAY)
+    assert [command[0] for command in commands] == [FULL, PLAY]
+
+
+@pytest.mark.parametrize("source, expected", [
+    ("settings/appearance/AppearanceSettingsScreen.kt", "app_compile_args"),
+    ("phone/screen/ScreenTreeReader.kt", "phone_args"),
+])
+def test_unrelated_app_edits_keep_existing_cost(impact, tasks, tmp_path, source, expected):
+    assert (REPO_ROOT / MAIN / source).is_file()
+    plan = impact.classify([("M", MAIN + source)])
+    flags = dict(line.split("=", 1) for line in impact.to_github_output(plan).splitlines())
+    command, = run_app_lane(tmp_path, flags)
+    assert [arg for arg in command if not arg.startswith(("-P", "--stacktrace"))] == getattr(tasks, expected)()
+
+
+def test_unknown_paths_keep_all_variant_checks_alongside_configuration(impact, tasks):
+    for allowed in (True, False):
+        plan = impact.classify([("M", "package.json"), ("A", "new-engine/permissions.c")],
+                               allow_app_regressions=allowed)
+        assert plan["unknown"]
+        assert plan["unclassified_paths"] == ["new-engine/permissions.c"]
+        assert set(plan["app_checks"]) == set(tasks.VARIANT_TESTS)

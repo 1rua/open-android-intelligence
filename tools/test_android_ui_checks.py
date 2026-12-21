@@ -42,13 +42,13 @@ def test_ui_checks_are_required_for_android_prs():
     assert "MaterialTokenGuardTest" in checks
     assert "ConversationScreenshotTest" in checks
     assert "AssistantScreenshotTest" in checks
-    assert "PluginScreenshotTest" in checks
     assert "AppScreenshotTest" in checks
     assert "-Poai.composeChecks=true" in checks
     assert "oai.recordScreenshots" not in checks
     device = str(jobs["android-accessibility"]["steps"])
     assert "connectedFullDebugAndroidTest" in device
     assert "AccessibilityGateInstrumentedTest" in device
+    assert "smsChoicesExposeOneSelectionAndDispatchOnlyThroughTheHost" in device
     assert "android_ui_checks.py report" in device
 
 
@@ -75,11 +75,17 @@ def test_isolated_device_exercises_real_end_to_end_scenarios():
     import yaml
 
     jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/remote-client.yml").read_text(encoding="utf-8"))["jobs"]
-    emulator = next(step for step in jobs["android-accessibility"]["steps"] if "emulator-runner" in step.get("uses", ""))
+    steps = jobs["android-accessibility"]["steps"]
+    emulator = next(step for step in steps if "emulator-runner" in step.get("uses", ""))
+    build = next(step for step in steps if ":app:assembleFullDebug :app:assembleFullDebugAndroidTest" in step.get("run", ""))
+    assert steps.index(build) < steps.index(emulator)
     commands = emulator["with"]["script"].splitlines()
+    stay_on = commands.index("adb shell svc power stayon true")
+    wake = commands.index("adb shell input keyevent KEYCODE_WAKEUP")
+    check = next(i for i, command in enumerate(commands) if ":app:connectedFullDebugAndroidTest" in command)
     install = next(i for i, command in enumerate(commands) if "adb install" in command)
     run = next(i for i, command in enumerate(commands) if "OAI_E2E_LIVE=1" in command and "tools/e2e" in command)
-    assert install < run
+    assert stay_on < wake < check < install < run
 
 
 def test_design_system_rechecks_all_consumers():
@@ -88,7 +94,7 @@ def test_design_system_rechecks_all_consumers():
     classifier = load("impact")
     plan = classifier.classify([("M", "apps/android/design-system/src/main/kotlin/Theme.kt")])
     assert not plan["unknown"]
-    assert {"android-platform", "android-conversation", "android-plugins"} <= set(active_lanes(plan))
+    assert {"android-platform", "android-conversation"} <= set(active_lanes(plan))
 
 
 def test_first_enrollment_rejects_legacy_exemptions(tmp_path):

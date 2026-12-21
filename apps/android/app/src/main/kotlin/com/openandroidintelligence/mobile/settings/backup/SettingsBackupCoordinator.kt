@@ -18,16 +18,13 @@ import com.openandroidintelligence.mobile.ThemePreference
 import com.openandroidintelligence.mobile.conversations.DebouncePreferences
 import com.openandroidintelligence.mobile.conversations.EncryptedNativeConversationOrganizationStore
 import com.openandroidintelligence.mobile.conversations.NativeLocalPartitions
-import com.openandroidintelligence.mobile.plugins.ProductionPluginHost
-import com.openandroidintelligence.mobile.push.DevicePushRuntime
-import com.openandroidintelligence.mobile.push.PushConfiguration
 import com.openandroidintelligence.mobile.updates.AppUpdateChannel
 import com.openandroidintelligence.mobile.updates.AppUpdatePreferences
 import com.openandroidintelligence.mobile.updates.installedAppBuild
-import com.openandroidintelligence.notification.control.NotificationPolicyPort
-import com.openandroidintelligence.notification.control.NotificationPolicyUpdate
-import com.openandroidintelligence.notification.control.NotificationPolicyUpdateOutcome
-import com.openandroidintelligence.kernel.PairingGrantStateHolder
+import com.openandroidintelligence.mobile.phone.NotificationSelection
+import com.openandroidintelligence.mobile.phone.NotificationPolicyUpdate
+import com.openandroidintelligence.mobile.phone.NotificationPolicyUpdateOutcome
+import com.openandroidintelligence.mobile.phone.PhoneSettings
 import java.security.MessageDigest
 import java.time.Clock
 import java.time.Instant
@@ -84,8 +81,8 @@ fun localRuntimeRefresh(runtime: com.openandroidintelligence.mobile.LocalSetting
  * 它只经由各设置**原有权威**读写，不新建第二套存储：
  * 外观 → [AppearancePreferences]，通知提醒 → [ReplyNotificationSettings]，
  * 消息合并 → [DebouncePreferences]，会话组织 → 加密的会话组织存储，
- * 能力策略 → [PairingGrantStateHolder]，更新渠道 → [AppUpdatePreferences]，
- * 通知采集范围 → 现有的 [NotificationPolicyPort]，主动推送 → [DevicePushRuntime]。
+ * 能力策略 → [PhoneSettings]，更新渠道 → [AppUpdatePreferences]，
+ * 通知采集范围 → 现有的 [NotificationSelection]。
  *
  * 导入失败时撤回已写入的设置。授权类设置只有在本次提交的版本仍有效时才回滚，
  * 回滚冲突与存储错误均如实返回。重复导入相同值不会推进通知策略版本。
@@ -98,13 +95,11 @@ class SettingsBackupCoordinator(
     private val context: Context,
     private val appearance: AppearancePreferences,
     private val profiles: LocalProfileStore,
-    private val grants: PairingGrantStateHolder,
-    private val pluginHost: ProductionPluginHost?,
+    private val grants: PhoneSettings,
     private val replyNotifications: ReplyNotificationSettings?,
     private val runtime: com.openandroidintelligence.mobile.LocalSettingsRuntime?,
-    private val devicePush: DevicePushRuntime?,
     private val appUpdates: AppUpdatePreferences,
-    private val notificationPolicy: NotificationPolicyPort,
+    private val notificationPolicy: NotificationSelection,
     private val keyProvider: AesGcmKeyProvider? = null,
     private val clock: Clock = Clock.systemDefaultZone(),
     /**
@@ -147,7 +142,6 @@ class SettingsBackupCoordinator(
         capabilities = currentCapabilities(),
         updates = UpdatesSection(appUpdates.readChannel().name),
         notificationCollection = currentNotificationCollection(),
-        devicePush = currentDevicePush(),
     )
 
     private fun currentAppearance(): AppearanceSection {
@@ -235,7 +229,7 @@ class SettingsBackupCoordinator(
         val state = grants.state.value ?: return null
         // 授权状态损坏时如实不导出：此时写出的策略不代表任何真实生效的配置。
         if (state.localError != null) return null
-        val installed = pluginHost?.verifiedCapabilityPolicyKeys().orEmpty()
+        val installed = grants.policyKeys
         val policies = state.capabilityPolicies
             .filterKeys { it in installed }
             .mapValues { CapabilityPolicyValue.of(it.value) }
@@ -246,22 +240,6 @@ class SettingsBackupCoordinator(
         val snapshot = runCatching { notificationPolicy.snapshot() }.getOrNull() ?: return null
         if (!snapshot.installed) return null
         return NotificationCollectionSection(packageIds = snapshot.packageIds.sorted())
-    }
-
-    private fun currentDevicePush(): DevicePushSection? {
-        val configuration = runCatching { devicePush?.snapshot()?.configuration }.getOrNull() ?: return null
-        return DevicePushSection(
-            scope = PushScopeValue(
-                packageIds = configuration.notifications.scope.packageIds.sorted(),
-                notificationKeywords = configuration.notifications.scope.keywords.sorted(),
-                senderAddresses = configuration.sms.scope.senderAddresses.sorted(),
-                smsScopeMode = configuration.sms.scope.mode.name,
-                smsKeywords = configuration.sms.scope.keywords.sorted(),
-            ),
-            retentionHours = configuration.retentionHours,
-            maxEvents = configuration.maxEvents,
-            maxQueueBytes = configuration.maxQueueBytes,
-        )
     }
 
     data class Preview(
@@ -315,9 +293,9 @@ class SettingsBackupCoordinator(
         val applied = mutableListOf<String>()
         val skipped = mutableListOf<String>()
         val deferred = mutableListOf<String>()
-        try {
-            applySections(sections, authorizationWrites, applied, skipped, deferred)
-        } catch (failure: Exception) {
+        val result = runCatching { applySections(sections, authorizationWrites, applied, skipped, deferred) }
+        result.exceptionOrNull()?.let { failure ->
+            if (failure !is Exception) throw failure
             pendingRuntimeRefreshes.clear()
             val unrestored = runCatching { snapshot.restore(authorizationWrites) }.getOrElse { listOf("设置") }
             if (failure is CancellationException) throw failure
@@ -364,7 +342,6 @@ class SettingsBackupCoordinator(
         applyCapabilities(sections.capabilities, applied, skipped, authorizationWrites)
         applyNotificationCollection(sections.notificationCollection, applied, skipped, authorizationWrites)
         // 范围收窄会移除队列事件并安排撤销，只有前面的可回滚项目都成功后才执行。
-        applyDevicePush(sections.devicePush, applied, skipped, deferred)
     }
 
     private fun applyAppearance(section: AppearanceSection?, applied: MutableList<String>) {
@@ -448,23 +425,23 @@ class SettingsBackupCoordinator(
         section ?: return
         if (section.organizations.isEmpty()) return
         remoteRuntime?.let { remote ->
-            val scopes = remote.localOrganizationScopes().associateBy { remoteOrganizationProfile(it) to it.gatewayId }
-            section.organizations.forEach { entry ->
-                val local = scopes[entry.profileId to entry.agentId]
-                if (local == null) skipped += context.getString(UiR.string.remote_backup_workspace_missing)
-                else {
-                    remote.updateLocalOrganization(local, ConversationOrganization(sortMode = ConversationSortMode.entries.first { it.wireValue == entry.sortMode },
-                        customOrder = entry.customOrder, folders = entry.folders.map { ConversationFolder(it.folderId, it.name) }, assignments = entry.assignments))
-                    applied += section.summary()
-                    pendingRuntimeRefreshes += { runtimeRefresh?.refreshThreads() }
-                }
-            }
+            applyRemoteOrganizations(remote, section, applied, skipped)
             return
         }
         val installId = installId() ?: run {
             skipped += "会话排序未导入：本机安装标识尚未生成。"
             return
         }
+        applyLocalOrganizations(installId, section, applied, skipped, deferred)
+    }
+
+    private fun applyLocalOrganizations(
+        installId: String,
+        section: ConversationSection,
+        applied: MutableList<String>,
+        skipped: MutableList<String>,
+        deferred: MutableList<String>,
+    ) {
         val localProfiles = profiles.list().associateBy { backupProfileKey(it.localProfileId) }
         var written = 0
         var missingProfile = 0
@@ -492,8 +469,31 @@ class SettingsBackupCoordinator(
             pendingRuntimeRefreshes += { runtimeRefresh?.refreshThreads() }
             deferred += "会话排序与文件夹已保存；若列表未立即变化，重新进入会话列表即可。"
         }
+        reportMissingOrganizations(missingProfile, missingAgent, skipped)
+    }
+
+    private fun reportMissingOrganizations(missingProfile: Int, missingAgent: Int, skipped: MutableList<String>) {
         if (missingProfile > 0) skipped += "$missingProfile 条会话排序未导入：本机还没有对应账号。"
         if (missingAgent > 0) skipped += "$missingAgent 条会话排序未导入：本机还没有对应 Agent。"
+    }
+
+    private fun applyRemoteOrganizations(
+        remote: com.openandroidintelligence.mobile.RemoteRuntime,
+        section: ConversationSection,
+        applied: MutableList<String>,
+        skipped: MutableList<String>,
+    ) {
+        val scopes = remote.localOrganizationScopes().associateBy { remoteOrganizationProfile(it) to it.gatewayId }
+        section.organizations.forEach { entry ->
+            val local = scopes[entry.profileId to entry.agentId]
+            if (local == null) skipped += context.getString(UiR.string.remote_backup_workspace_missing)
+            else {
+                remote.updateLocalOrganization(local, ConversationOrganization(sortMode = ConversationSortMode.entries.first { it.wireValue == entry.sortMode },
+                    customOrder = entry.customOrder, folders = entry.folders.map { ConversationFolder(it.folderId, it.name) }, assignments = entry.assignments))
+                applied += section.summary()
+                pendingRuntimeRefreshes += { runtimeRefresh?.refreshThreads() }
+            }
+        }
     }
 
     private fun applyConnection(
@@ -588,39 +588,6 @@ class SettingsBackupCoordinator(
         }
     }
 
-    private fun applyDevicePush(
-        section: DevicePushSection?,
-        applied: MutableList<String>,
-        skipped: MutableList<String>,
-        deferred: MutableList<String>,
-    ) {
-        section ?: return
-        val push = devicePush ?: run {
-            skipped += "主动推送范围未导入：本机加密队列不可用。"
-            return
-        }
-        val current = runCatching { push.snapshot() }.getOrNull() ?: run {
-            skipped += "主动推送范围未导入：无法读取本机推送配置。"
-            return
-        }
-        val configuration = current.configuration
-        val next = configuration.importing(section)
-        if (next == configuration) {
-            applied += section.summary() + "（本机已是该值）"
-            return
-        }
-        try {
-            push.configure(next, expectedConfiguration = configuration)
-        } catch (_: IllegalArgumentException) {
-            // 触发条件只有一种：新容量小于当前排队量。换句用户能照做的话，而不是抛原文。
-            throw IllegalStateException("推送容量不能小于当前排队的事件数，请先清理队列或调大上限。")
-        }
-        applied += section.summary()
-        // 收窄来源范围或缩短保留期会立即删除不再符合条件的排队事件，且会向 Core 排定撤销；
-        // 这两件事都无法撤销，必须提前/事后都说清楚。
-        deferred += "主动推送范围已更新；不再符合新范围或已超保留期的排队事件已移除，该操作不可撤销。"
-    }
-
     private fun applyCapabilities(
         section: CapabilitiesSection?,
         applied: MutableList<String>,
@@ -637,7 +604,7 @@ class SettingsBackupCoordinator(
             skipped += "设备能力策略未导入：本机授权状态异常，请重启应用后重试。"
             return
         }
-        val installed = pluginHost?.verifiedCapabilityPolicyKeys().orEmpty()
+        val installed = grants.policyKeys
         if (installed.isEmpty()) {
             skipped += "设备能力策略未导入：当前没有已安装的能力可对应。"
             return
@@ -649,10 +616,8 @@ class SettingsBackupCoordinator(
             current = configured,
             baselineOf = state::capabilityPolicy,
         )
-        // 键里有作者指纹、Schema 摘要与风险等级；插件升级后会变化。这不是「已是最新」，
-        // 而是「这条策略在本机没有对应声明」——必须让用户知道要手动重配，而不是静默算作已恢复。
         if (merged.unmatched > 0) {
-            skipped += "${merged.unmatched} 项设备能力策略未导入：本机插件声明已变化（升级或重装），请在对应能力页重新设置。"
+            skipped += context.getString(UiR.string.phone_settings_unmatched, merged.unmatched)
         }
         val changed = merged.policies.filter { (key, value) -> configured[key] != value }
         if (changed.isEmpty()) {
@@ -804,7 +769,11 @@ class SettingsBackupCoordinator(
         runCatching { organizationStore(scope).read(agentId) }.getOrNull()
 
     private fun partitionAgents(scope: ConversationScope): Set<String> =
-        runCatching { NativeLocalPartitions(context, scope, keyProvider).agents() }.getOrDefault(emptySet())
+        runCatching { NativeLocalPartitions(context, scope, keyProvider).agents() }.getOrElse { failure ->
+            if (failure is CancellationException || failure !is Exception) throw failure
+            android.util.Log.w("SettingsBackup", "SAVED_PARTITIONS_UNAVAILABLE:" + failure.javaClass.simpleName)
+            emptySet()
+        }
 
     private companion object {
         const val RUNTIME_PREFERENCES = "open_android_intelligence_runtime"
@@ -836,26 +805,6 @@ internal fun backupProfileKey(profileId: String): String =
 private fun ConversationOrganization.isDefault(): Boolean =
     revision == 0L && sortMode == ConversationSortMode.UPDATED_DESC &&
         customOrder.isEmpty() && folders.isEmpty() && assignments.isEmpty()
-
-private fun PushConfiguration.importing(section: DevicePushSection): PushConfiguration = copy(
-    // 主动推送的开关与登录状态保持本机值：只迁移范围与容量策略。
-    notifications = notifications.copy(
-        scope = notifications.scope.copy(
-            packageIds = section.scope.packageIds.toSet(),
-            keywords = section.scope.notificationKeywords.toSet(),
-        ),
-    ),
-    sms = sms.copy(
-        scope = sms.scope.copy(
-            senderAddresses = section.scope.senderAddresses.toSet(),
-            mode = com.openandroidintelligence.kernel.SmsScopeMode.valueOf(section.scope.smsScopeMode),
-            keywords = section.scope.smsKeywords.toSet(),
-        ),
-    ),
-    retentionHours = section.retentionHours,
-    maxEvents = section.maxEvents,
-    maxQueueBytes = section.maxQueueBytes,
-)
 
 private fun readableFailure(failure: Throwable): String = when (failure.message) {
     null -> "请重试。"

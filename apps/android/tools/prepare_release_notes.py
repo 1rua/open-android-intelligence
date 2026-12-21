@@ -4,9 +4,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 
 def _merged_pull_request_body(event: dict, expected_branch: str) -> str:
@@ -69,7 +69,8 @@ def prepare_release_notes(
         # 命名不同步，这条 run 必然失败，且失败原因与被合并的代码无关。
         try:
             body = _dispatch_pull_request_body(repository, commit, expected_branch)
-        except (subprocess.CalledProcessError, ValueError, json.JSONDecodeError):
+        except (subprocess.CalledProcessError, ValueError) as failure:
+            print(f"关联 PR 说明不可用，采用本地提交说明（{type(failure).__name__}）", file=sys.stderr)
             body = ""
         if body.strip():
             return body
@@ -87,20 +88,15 @@ def prepare_release_notes(
 
 def append_build_metadata(body: str, repository: Path | None = None) -> str:
     repo = repository or Path.cwd()
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", "-C", str(repo), *args, "HEAD"], text=True).strip()
+
     try:
-        count = subprocess.check_output(
-            ["git", "-C", str(repo), "rev-list", "--count", "HEAD"],
-            text=True,
-        ).strip()
-        sha = subprocess.check_output(
-            ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
-            text=True,
-        ).strip()
-        date = subprocess.check_output(
-            ["git", "-C", str(repo), "log", "-1", "--format=%ci", "HEAD"],
-            text=True,
-        ).strip()
-    except Exception:
+        count = git("rev-list", "--count")
+        sha = git("rev-parse", "--short")
+        date = git("log", "-1", "--format=%ci")
+    except (OSError, subprocess.SubprocessError, UnicodeError) as failure:
+        print(f"无法获取构建元数据，保留原说明（{type(failure).__name__}）", file=sys.stderr)
         return body
 
     metadata_header = (

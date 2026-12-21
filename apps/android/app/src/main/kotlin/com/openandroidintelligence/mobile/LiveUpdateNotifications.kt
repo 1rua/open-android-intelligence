@@ -29,7 +29,7 @@ internal class LiveUpdateNotifications(
             setSound(null, null)
         })
         // A disconnected stream cannot attest that a remote task is still running.
-        val active = session.status == NativeConversationStatus.QUEUED || session.status == NativeConversationStatus.RUNNING
+        val active = session.status.showsLiveUpdate
         if (!active || !settings.enabled.value || !settings.canPostLiveUpdates()) {
             cancel(session.target)
             return false
@@ -42,7 +42,8 @@ internal class LiveUpdateNotifications(
             }
             manager.notify(liveUpdateTag(session.target), 0, notification)
             return true
-        } catch (_: SecurityException) {
+        } catch (failure: SecurityException) {
+            logReplyFailure("LIVE_UPDATE_DENIED", failure)
             cancel(session.target)
             settings.refreshPermission()
             return false
@@ -78,15 +79,17 @@ internal class LiveUpdateNotifications(
                 .setAutoCancel(false)
                 .setOnlyAlertOnce(true)
                 .addExtras(Bundle().apply { putString("reply-account", replyAccountGroup(session.target.profileId, session.target.accountId)) })
-            // SDK 36 omits @SdkIntFull on this runtime field even though it uses
-            // the same encoding as the release constants accepted by the method.
+            return buildPromoted(builder)
+        }
+
+        /** 仅 Android 16 初版先请求着色，后续系统优先使用显式的实况请求。 */
+        fun buildPromoted(builder: Notification.Builder): Notification {
             @SuppressLint("WrongConstant")
-            val minor = Build.getMinorSdkVersion(Build.VERSION.SDK_INT_FULL)
+            val minor = if (Build.VERSION.SDK_INT > 36) 1 else Build.getMinorSdkVersion(Build.VERSION.SDK_INT_FULL)
             configurePromotion(builder, minor)
             val notification = builder.build()
             if (notification.hasPromotableCharacteristics()) return notification
-            // Some OEMs backport the newer eligibility rules without changing the
-            // minor SDK. Ask the real framework, never set FLAG_PROMOTED_ONGOING.
+            // 以系统实际判定为准，不自行设置实况状态标志。
             return builder.setColorized(minor != 0).build()
         }
 
@@ -106,3 +109,11 @@ internal fun cancelLiveUpdateNotifications(context: Context) {
     val manager = context.getSystemService(NotificationManager::class.java)
     manager.activeNotifications.filter { it.notification.channelId == LIVE_UPDATE_CHANNEL_ID }.forEach { manager.cancel(it.tag, it.id) }
 }
+
+/** 通知故障只记录处理阶段和异常类型，避免记录账号、正文或跳转地址。 */
+internal fun logReplyFailure(stage: String, failure: Throwable) {
+    android.util.Log.w("ReplyNotifications", "$stage ${failure.javaClass.simpleName}")
+}
+
+internal val NativeConversationStatus.showsLiveUpdate: Boolean
+    get() = this == NativeConversationStatus.QUEUED || this == NativeConversationStatus.RUNNING

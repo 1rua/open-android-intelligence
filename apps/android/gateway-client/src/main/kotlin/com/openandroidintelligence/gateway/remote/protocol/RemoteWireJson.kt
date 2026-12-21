@@ -1,6 +1,7 @@
 package com.openandroidintelligence.gateway.remote.protocol
 
 import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonError
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -14,12 +15,32 @@ object RemoteWireJson {
         val text = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
         parse(text)
-    } catch (_: Exception) { throw RemoteProtocolException("INVALID_WIRE_JSON") }
+    } catch (failure: java.nio.charset.CharacterCodingException) { invalidJson(failure) }
 
     fun parse(text: String): JsonValue = try {
+        parseChecked(text)
+    } catch (failure: IllegalArgumentException) { invalidJson(failure) }
+
+    /** 用户正文中可能包含对象示例。沿用深度、重复键与数字检查，未匹配时不记录协议故障。 */
+    internal fun parseObjectCandidate(text: String): JsonValue.JObject? = try {
+        parseChecked(text) as? JsonValue.JObject
+    } catch (failure: IllegalArgumentException) {
+        when {
+            failure is JsonError -> null
+            failure is RemoteProtocolException && failure.code == "INVALID_WIRE_JSON" -> null
+            else -> throw failure
+        }
+    }
+
+    private fun parseChecked(text: String): JsonValue {
         checkDepth(text)
-        Json.parse(text).also(::validate)
-    } catch (_: Exception) { throw RemoteProtocolException("INVALID_WIRE_JSON") }
+        return Json.parse(text).also(::validate)
+    }
+
+    private fun invalidJson(failure: Exception): Nothing {
+        com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure("INVALID_WIRE_JSON", failure)
+        throw RemoteProtocolException("INVALID_WIRE_JSON")
+    }
 
     fun validate(value: JsonValue) {
         val pending = ArrayDeque<JsonValue>()

@@ -1,0 +1,11 @@
+<resources>
+    <string name="phone_overlay_pause">Pause</string>
+    <string name="phone_overlay_resume">Resume</string>
+    <string name="phone_overlay_paused">Remote control paused</string>
+    <string name="phone_overlay_collapse">Collapse to a bubble</string>
+    <string name="phone_overlay_expand">Expand remote controls</string>
+    <string name="phone_overlay_up">Move up</string>
+    <string name="phone_overlay_down">Move down</string>
+    <string name="phone_overlay_left">Move left</string>
+    <string name="phone_overlay_right">Move right</string>
+</resources>

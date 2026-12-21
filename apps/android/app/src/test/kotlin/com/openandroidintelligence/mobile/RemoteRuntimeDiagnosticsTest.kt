@@ -46,6 +46,9 @@ class RemoteRuntimeDiagnosticsTest : RemoteRuntimeRedesignTestSupport() {
     }
 
     @Test fun `重复选择同一会话不记日志而跨工作区同名会话只记录一次切换`(): Unit = runBlocking {
+        // 两个工作区都要实际包含 s1，且第二个工作区默认打开 s2，才能区分明确选择与目录自动恢复。
+        connection.secondWorkspaceSessionIds += MAIN_SESSION
+        connection.sessionsByRecentUpdate = listOf("s2", MAIN_SESSION, NEXT_SESSION, "s3", "s4")
         openPrimary()
         val old = selected
         val mainId = local(MAIN_SESSION)

@@ -49,6 +49,16 @@ class RemoteWireBoundaryTest {
     }
 
     @Test
+    fun 字段示例仍拒绝重复键非法数字和过深对象并识别转义后的真实来源() {
+        fun example(body: String) = isDeviceFieldExample("<device_context>$body</device_context>")
+        assertTrue(example("""{"deviceId":"demo","details":{"name":"样机"}}"""))
+        assertFalse(example("""{"deviceId":"demo","deviceId":"重复"}"""))
+        assertFalse(example("""{"deviceId":1e309}"""))
+        assertFalse(example("""{"deviceId":${"[".repeat(128)}0${"]".repeat(128)}}"""))
+        assertFalse(example("""{"deviceId":"demo","deviceName":"手机","source":"oai\u002dandroid"}"""))
+    }
+
+    @Test
     fun 错误不携带凭据原文且帧日志隐藏payload() {
         val secret = "测试凭据不得进入异常或日志"
         val failure = assertThrows(RemoteProtocolException::class.java) { RemoteWireJson.parse("{\"accessToken\":\"$secret") }

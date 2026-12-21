@@ -7,9 +7,15 @@ fun closeRemoteConnectionResources(vararg actions: () -> Unit) {
     var failed = false
     var cancelled: CancellationException? = null
     actions.forEach { action ->
-        try { action() }
-        catch (failure: CancellationException) { if (cancelled == null) cancelled = failure }
-        catch (_: Exception) { failed = true }
+        runCatching(action).onFailure { failure ->
+            if (failure !is Exception) throw failure
+            if (failure is CancellationException) {
+                if (cancelled == null) cancelled = failure
+            } else {
+                recordRemoteFailure("CONNECTION_CLEANUP_FAILED", failure)
+                failed = true
+            }
+        }
     }
     cancelled?.let { throw it }
     if (failed) throw RemoteRpcException("CONNECTION_CLEANUP_FAILED")

@@ -50,13 +50,29 @@ class RemoteHostStandbyServiceTest {
         }
     }
 
+    /** 直接重建服务也必须遵守分发限制，Play 既不能启动前台通知，也不能恢复待命。 */
+    private fun RemoteHostStandbyService.startStandby(startId: Int): Boolean {
+        val result = onStartCommand(null, 0, startId)
+        if (BuildConfig.FLAVOR == "full") {
+            assertEquals(Service.START_STICKY, result)
+            return true
+        }
+        val shadow = shadowOf(this)
+        assertEquals(Service.START_NOT_STICKY, result)
+        assertTrue(shadow.isStoppedBySelf)
+        assertEquals(startId, shadow.stopSelfResultId)
+        assertNull(shadow.lastForegroundNotification)
+        assertFalse((application as Owner).active)
+        return false
+    }
+
     @Test fun 服务销毁和凭据恢复重叠时迟到的恢复也须释放待命() = runBlocking {
         val app = RuntimeEnvironment.getApplication() as Owner
         val gate = CompletableDeferred<Unit>()
         app.blockRestore = gate
         val controller = Robolectric.buildService(RemoteHostStandbyService::class.java).create()
         try {
-            controller.get().onStartCommand(null, 0, 5)
+            if (!controller.get().startStandby(5)) return@runBlocking
             withTimeout(5_000) { while (app.restores == 0) { shadowOf(Looper.getMainLooper()).idle(); delay(10) } }
         } finally {
             controller.destroy()
@@ -76,13 +92,69 @@ class RemoteHostStandbyServiceTest {
         val controller = Robolectric.buildService(RemoteHostStandbyService::class.java).create()
         try {
             val service = controller.get()
-            service.onStartCommand(null, 0, 8)
+            if (!service.startStandby(8)) return@runBlocking
             val shadow = shadowOf(service)
             withTimeout(5_000) { while (!shadow.isStoppedBySelf) { shadowOf(Looper.getMainLooper()).idle(); delay(10) } }
             assertEquals(8, shadow.stopSelfResultId)
             assertEquals(1, app.restores)
         } finally { controller.destroy() }
         assertEquals(1, app.releases)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun 退后台后才完成账号恢复时仅系统允许的应用启动且复用已经运行的服务() = runTest {
+        val visible = MutableStateFlow(false)
+        val enabled = MutableStateFlow(false)
+        val running = MutableStateFlow(false)
+        var exempt = false
+        var attempts = 0
+        backgroundScope.launch {
+            maintainHostStandby(enabled, running, visible, { exempt }) {
+                attempts++
+                StandbyStart.REQUESTED
+            }
+        }
+        runCurrent()
+        enabled.value = true
+        runCurrent()
+        assertEquals(0, attempts)
+        visible.value = true
+        runCurrent()
+        assertEquals(1, attempts)
+        running.value = true
+        runCurrent()
+        visible.value = false
+        runCurrent()
+        visible.value = true
+        runCurrent()
+        assertEquals(1, attempts)
+        exempt = true
+        visible.value = false
+        runCurrent()
+        running.value = false
+        runCurrent()
+        assertEquals(2, attempts)
+        enabled.value = false
+        runCurrent()
+        enabled.value = true
+        runCurrent()
+        assertEquals(3, attempts)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun 系统多次临时拒绝时逐步延长重试且撤销授权可取消() = runTest {
+        val allowed = MutableStateFlow(true)
+        var attempts = 0
+        backgroundScope.launch { allowed.startVisibleHostStandby { attempts++; StandbyStart.RESTRICTED } }
+        runCurrent()
+        advanceTimeBy(2_999)
+        assertEquals(2, attempts)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(3, attempts)
+        allowed.value = false
+        advanceTimeBy(60_000)
+        assertEquals(3, attempts)
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -113,7 +185,7 @@ class RemoteHostStandbyServiceTest {
         val controller = Robolectric.buildService(RemoteHostStandbyService::class.java).create()
         try {
             val service = controller.get()
-            assertEquals(Service.START_STICKY, service.onStartCommand(null, 0, 7))
+            if (!service.startStandby(7)) return@runBlocking
             val shadow = shadowOf(service)
             val notification = requireNotNull(shadow.lastForegroundNotification)
             assertEquals(RemoteHostStandbyService.NOTIFICATION_ID, shadow.lastForegroundNotificationId)
