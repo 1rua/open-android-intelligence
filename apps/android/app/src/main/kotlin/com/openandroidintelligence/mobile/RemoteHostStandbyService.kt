@@ -11,10 +11,12 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityLockedException
 import com.openandroidintelligence.gateway.remote.runtime.RemoteReconnectPolicy
+import com.openandroidintelligence.mobile.phone.standby.phoneBackgroundAllowed
 import com.openandroidintelligence.ui.resources.R as UiR
 import java.io.IOException
 import kotlinx.coroutines.*
@@ -25,6 +27,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 
 internal interface RemoteStandbyOwner {
+    val standbyVisible: StateFlow<Boolean>
     fun canRestoreHostStandby(): Boolean
     suspend fun restoreHostStandby(): StateFlow<Boolean>
     fun stopHostStandby()
@@ -125,8 +128,36 @@ class RemoteHostStandbyService : Service() {
             return
         }
         Log.i(STANDBY_LOG, "STANDBY_ACTIVE")
-        standby.first { eligible -> !eligible }
+        coroutineScope {
+            val background = launch {
+                (application as RemoteStandbyOwner).standbyVisible.collectLatest { visible ->
+                    if (!visible && standby.value && phoneBackgroundAllowed() == true) keepStandbyScheduled(standby)
+                }
+            }
+            standby.first { eligible -> !eligible }
+            background.cancel()
+        }
         stopSelfResult(latestStartId)
+    }
+
+    /** 只在后台且用户与系统均允许时维持调度。每次续期前重查豁免，中途停止也有硬超时。 */
+    private suspend fun keepStandbyScheduled(standby: StateFlow<Boolean>) {
+        val power = getSystemService(PowerManager::class.java) ?: return
+        try {
+            val lock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OAI:RemoteStandby")
+            lock.setReferenceCounted(false)
+            try {
+                while (standby.value && phoneBackgroundAllowed() == true) {
+                    lock.acquire(60_000L)
+                    delay(30_000L)
+                }
+            } finally {
+                if (lock.isHeld) lock.release()
+            }
+        } catch (failure: SecurityException) {
+            // 系统拒绝维持调度时仍保留服务及当前可用连接。
+            Log.w(STANDBY_LOG, "STANDBY_WAKE_DENIED " + failure.javaClass.simpleName)
+        }
     }
 
     private suspend fun restoreStandby(restartedBySystem: Boolean): StateFlow<Boolean>? {

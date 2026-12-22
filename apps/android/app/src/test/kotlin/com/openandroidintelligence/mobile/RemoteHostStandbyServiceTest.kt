@@ -7,6 +7,7 @@ import android.content.pm.ServiceInfo
 import android.content.Intent
 import android.os.Build
 import android.os.Looper
+import android.os.PowerManager
 import java.io.IOException
 import java.time.Duration
 import kotlinx.coroutines.CompletableDeferred
@@ -30,11 +31,13 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowPowerManager
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [31, 35], application = RemoteHostStandbyServiceTest.Owner::class)
 class RemoteHostStandbyServiceTest {
     class Owner : Application(), RemoteStandbyOwner {
+        override val standbyVisible = MutableStateFlow(false)
         val standby = MutableStateFlow(true)
         @Volatile var restores = 0
         @Volatile var releases = 0
@@ -73,6 +76,43 @@ class RemoteHostStandbyServiceTest {
         assertNull(shadow.lastForegroundNotification)
         assertFalse((application as Owner).active)
         return false
+    }
+
+    @Test fun 系统豁免且待命已接管时保持后台调度并在撤权后释放() = runBlocking {
+        val app = RuntimeEnvironment.getApplication() as Owner
+        val power = shadowOf(app.getSystemService(PowerManager::class.java))
+        power.setIgnoringBatteryOptimizations(app.packageName, true)
+        ShadowPowerManager.clearWakeLocks()
+        val controller = Robolectric.buildService(RemoteHostStandbyService::class.java).create()
+        val main = shadowOf(Looper.getMainLooper())
+        try {
+            if (!controller.get().startStandby(7)) return@runBlocking
+            withTimeout(5_000) { app.restored.await() }
+            withTimeout(5_000) { while (app.standby.subscriptionCount.value == 0) { main.idle(); delay(10) } }
+            main.idle()
+            assertTrue("已授权待命需要保持后台调度", ShadowPowerManager.getLatestWakeLock()?.isHeld == true)
+            main.idleFor(Duration.ofSeconds(65))
+            assertTrue(ShadowPowerManager.getLatestWakeLock().isHeld)
+            app.standbyVisible.value = true
+            main.idle()
+            assertFalse(ShadowPowerManager.getLatestWakeLock().isHeld)
+            power.setIgnoringBatteryOptimizations(app.packageName, false)
+            app.standbyVisible.value = false
+            main.idle()
+            assertFalse(ShadowPowerManager.getLatestWakeLock().isHeld)
+            app.standbyVisible.value = true
+            main.idle()
+            power.setIgnoringBatteryOptimizations(app.packageName, true)
+            app.standbyVisible.value = false
+            main.idle()
+            assertTrue(ShadowPowerManager.getLatestWakeLock().isHeld)
+            app.standby.value = false
+            main.idle()
+            assertFalse(ShadowPowerManager.getLatestWakeLock().isHeld)
+        } finally {
+            controller.destroy()
+            power.setIgnoringBatteryOptimizations(app.packageName, false)
+        }
     }
 
     @Test fun 服务销毁和凭据恢复重叠时迟到的恢复也须释放待命() = runBlocking {

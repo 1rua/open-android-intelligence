@@ -152,11 +152,15 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
         observeRemoteLifecycle()
     }
 
+    private lateinit var remoteVisibility: StateFlow<Boolean>
+    override val standbyVisible: StateFlow<Boolean> get() = remoteVisibility
+
     private fun observeRemoteLifecycle() {
         val visibility = RemoteAppVisibility(
             this, ProcessLifecycleOwner.get().lifecycle, ::onRemoteVisibilityChanged,
             onStarting = { backgroundRemoteRuntime.onAppStarting() },
         ).also { it.start() }.visible
+        remoteVisibility = visibility
         if (BuildConfig.ALLOW_PHONE_CONTROL) remoteScope.launch {
             observeStandby(visibility)
         }
