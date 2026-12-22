@@ -8,15 +8,20 @@ import com.openandroidintelligence.conversation.ports.completeConversations
 import com.openandroidintelligence.conversation.ports.sort
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal fun WorkbenchSession.refreshThreads() {
-    if (closed || mutableState.value.managingThreads) return
+    startThreadRefresh()
+}
+
+internal fun WorkbenchSession.startThreadRefresh(): Job? {
+    if (closed || mutableState.value.managingThreads) return null
     retryFolderAssignments()
     val request = CatalogRead(++threadRequestEpoch, organizationMutationEpoch, scopeFactory(), threadEpoch, activeThreadId)
     update { if (it.threads.isTimelinePublished()) it else it.copy(threads = Loadable.Loading) }
-    workScope.launch {
+    return workScope.launch {
         timelineLoadResult { loadThreads(request) }.onFailure { failure ->
             if (request.epoch != threadRequestEpoch || request.scope != scopeFactory()) return@launch
             update { state ->

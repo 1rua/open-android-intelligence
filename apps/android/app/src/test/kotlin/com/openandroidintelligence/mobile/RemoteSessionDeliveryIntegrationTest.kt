@@ -167,6 +167,27 @@ class RemoteSessionDeliveryIntegrationTest : RemoteSessionDeliveryTestSupport() 
         assertFalse("交接不能重复发送", connection.rpc.prompts.tryReceive().isSuccess)
     }
 
+    @Test fun `连续切回前台后普通消息在同一五秒窗口获得电脑回执且不重复发送`(): Unit = runBlocking {
+        val controller = ready()
+        runtime.onAppForegrounded()
+        repeat(30) {
+            runtime.onAppBackgrounded()
+            runtime.onAppForegrounded()
+        }
+        assertSame(controller, runtime.controller.value)
+        controller.editDraft("检查恢复后的普通消息")
+        // 从点击发送直到原会话显示电脑确认，整段共享一次超时。此处不等待模型回答。
+        withTimeout(5_000) {
+            controller.sendDraft()
+            connection.rpc.prompts.receive().complete(turnReceipt("resume-turn", "resume-user"))
+            controller.state.first { state ->
+                (state.timeline as? Loadable.Ready)?.value.orEmpty().any { it.isUser && it.generationId == "resume-turn" }
+            }
+        }
+        assertEquals(1, connection.rpc.followCount(native))
+        assertFalse(connection.rpc.prompts.tryReceive().isSuccess)
+    }
+
     @Test fun `Codex同一原生流更新当前会话与通知且通知使用目录标题`() = runBlocking {
         val controller = ready()
         controller.editDraft("在吗")

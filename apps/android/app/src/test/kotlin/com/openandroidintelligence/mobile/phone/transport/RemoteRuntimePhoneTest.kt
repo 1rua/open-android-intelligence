@@ -283,6 +283,33 @@ class RemoteRuntimePhoneTest : RemoteRuntimeRedesignTestSupport() {
         assertNull(runtime.controller.value)
     }
 
+    @Test fun 聊天挂载失败不能拆掉已在领取请求的待命通道(): Unit = runBlocking {
+        watchProbes()
+        runtime.onAppForegrounded()
+        openPrimary()
+        val old = connection.channel(PRIMARY)
+        assertEquals(old.scope, next())
+        standby.value = true
+        runtime.onAppBackgrounded()
+        connection.emitClosure(old)
+        assertEquals(old.scope, stopped())
+        val standbyChannel = next()
+        assertNotEquals(old.scope, standbyChannel)
+        val borrowed = connection.channel(PRIMARY)
+        keyCreationHook = { throw java.security.ProviderException("LOCAL_ATTACHMENT_KEY_FAILED") }
+        try {
+            runtime.reconnectInPlace().finish()
+            assertFalse(requireNotNull(runtime.controller.value).state.value.isOnline)
+            assertFalse("聊天故障不能取消手机请求", borrowed.closed)
+            assertTrue(ended.tryReceive().isFailure)
+        } finally {
+            keyCreationHook = {}
+        }
+        runtime.reconnectInPlace().finish()
+        assertTrue(requireNotNull(runtime.controller.value).state.value.isOnline)
+        assertEquals(standbyChannel, connection.channel(PRIMARY).scope)
+    }
+
     @Test
     @OptIn(ExperimentalCoroutinesApi::class)
     fun 通道先就绪且目标选择紧随其后时只启动一次探测() = runTest {

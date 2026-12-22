@@ -5,6 +5,7 @@ import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityStore
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentialVault
 import com.openandroidintelligence.gateway.remote.authproduction.REMOTE_HOST_STANDBY_RECORD
+import com.openandroidintelligence.gateway.remote.identity.RemoteIdentityScope
 import com.openandroidintelligence.gateway.remote.identity.RemoteRole
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
@@ -29,19 +30,21 @@ internal class RemoteHostStandbyPolicy(
         mutableActive.value = running && mutableEnabled.value
     }
 
-    fun canRestore() = readOrDeny { vault.activeAccount()?.let(::hasStoredStandby) == true }
+    fun canRestore() = readOrDeny { vault.activeAccount()?.let(::readStoredStandby) == true }
 
-    fun hasStoredStandby(active: RemoteActiveAccount) = readOrDeny {
+    fun hasStoredStandby(active: RemoteActiveAccount) = readOrDeny { readStoredStandby(active) }
+
+    /** 服务重新接管时保留读取失败类型，让暂时失败仍能重新核验原授权。 */
+    fun readStoredStandby(active: RemoteActiveAccount): Boolean =
         vault.readActiveRecord(active, REMOTE_HOST_STANDBY_RECORD)?.decodeToString() == active.epoch.toString() &&
             hasClient(active)
-    }
 
-    private fun hasClient(active: RemoteActiveAccount): Boolean = readOrDeny {
+    private fun hasClient(active: RemoteActiveAccount): Boolean {
         val failures = vault.roleFailures(active)
-        if (failures.clientStop != null || failures.clientRegistration != null) return@readOrDeny false
-        val (credential, _) = store.readStoredRole(active, RemoteRole.CLIENT)
+        if (failures.clientStop != null || failures.clientRegistration != null) return false
+        val credential = store.load(RemoteIdentityScope(active.origin, active.accountId, RemoteRole.CLIENT))
         vault.requireCurrent(active)
-        credential != null
+        return credential != null
     }
 
     fun save(active: RemoteActiveAccount, enable: Boolean): Boolean = readOrDeny {

@@ -88,7 +88,8 @@ private suspend fun RemoteRuntime.handleNetworkLoss(lossEpoch: Long, ticket: Lon
 
 private suspend fun RemoteRuntime.consumeNetworkLossForRecoveryLocked(lossEpoch: Long, ticket: Long): NetworkLossResult {
     if (lossEpoch <= handledNetworkLossEpoch.get() || lossEpoch < networkLossEpoch.get()) return NetworkLossResult.Superseded
-    val wasOnline = hotRepository?.isOnline == true
+    // 重连可能已在选择锁内回滚了旧会话，仍须处理本次断网，不能依赖已释放的句柄。
+    val wasOnline = hotRepository?.isOnline == true || agentConnection.value.dataLossStartedAtMs != null
     consumePendingNetworkLossLocked(lossEpoch)
     if (!wasOnline) {
         controller.value?.setRemoteConversationOnline(false)

@@ -44,23 +44,23 @@ private fun RemoteRuntime.ownsRefreshSelection(target: ConversationRefreshTarget
         workspaceContext.value.activeWorkspace == target.workspace && controller.value === target.controller
 
 private suspend fun RemoteRuntime.refreshConversationsFor(target: ConversationRefreshTarget) {
+    clientActivity.refresh()
     val reachable = target.channel.confirmReachable()
-    val followUp = synchronized(selectionRequestLock) {
+    val work = synchronized(selectionRequestLock) {
         // 探测期间的用户切换优先；迟到的探测结果只能操作原选择。
         if (!ownsRefreshSelection(target)) return
         if (currentRefreshTarget() != target) {
-            return@synchronized recoverForConversationRefresh()
+            return@synchronized listOf(recoverForConversationRefresh())
         }
         if (!reachable) {
             val reason = "CONNECTION_FAILED"
             noteWorkbenchDataLoss(target.channel, reason)
             target.controller.setRemoteConversationOnline(false, recoveryWindow(reason, foreground))
-            return@synchronized recoverForConversationRefresh()
+            return@synchronized listOf(recoverForConversationRefresh())
         }
-        target.controller.refreshThreads()
-        hydrateWorkspaces(force = true)
+        listOfNotNull(target.controller.startThreadRefresh(), hydrateWorkspaces(force = true))
     }
-    followUp.join()
+    work.forEach { it.join() }
 }
 
 private fun RemoteRuntime.recoverForConversationRefresh() =

@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityLockedException
 import com.openandroidintelligence.gateway.remote.runtime.RemoteReconnectPolicy
 import com.openandroidintelligence.ui.resources.R as UiR
 import java.io.IOException
@@ -121,7 +122,7 @@ class RemoteHostStandbyService : Service() {
         val standby = runWorkspaceOperation(onFailure = { failure ->
             val outcome = when (failure) {
                 is SecurityException -> StandbyStart.PERMISSION_DENIED
-                is IOException, is TimeoutCancellationException -> StandbyStart.RESTRICTED
+                is IOException, is RemoteIdentityLockedException, is TimeoutCancellationException -> StandbyStart.RESTRICTED
                 else -> StandbyStart.UNAVAILABLE
             }
             startupFailed(latestRequestId, latestStartId, outcome, failure)

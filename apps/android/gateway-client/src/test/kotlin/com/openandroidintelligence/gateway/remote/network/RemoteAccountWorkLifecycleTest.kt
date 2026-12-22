@@ -6,6 +6,7 @@ import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectio
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.remote.runtime.objectValue
 import com.openandroidintelligence.gateway.remote.runtime.requiredText
+import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
@@ -91,6 +92,37 @@ class RemoteAccountWorkLifecycleTest {
             assertFalse(runtime.hostStandbyEnabled.value)
             assertFalse(runtime.setHostStandbyEnabled(active, true))
             assertFalse(runtime.canRestoreHostStandby())
+        }
+    }
+
+    @Test
+    fun 待命服务重新接管暂遇密钥读取失败后仍能恢复同一授权() = runBlocking {
+        Fixture().use { fixture ->
+            val runtime = fixture.runtime
+            fixture.heartbeatIntervalMs = 60_000
+            fixture.login()
+            await { runtime.state.value == RemoteAccountConnectionState.CONNECTED }
+            val active = requireNotNull(runtime.account.value)
+            assertTrue(runtime.setHostStandbyEnabled(active, true))
+            assertEquals(active, runtime.restoreForStandby())
+            runtime.stopHostStandby()
+
+            fixture.failClientKeyLookup(true)
+            val failure = try {
+                runCatching { runtime.restoreForStandby() }.exceptionOrNull()
+            } finally {
+                fixture.failClientKeyLookup(false)
+            }
+            assertFalse(runtime.standbyActive.value)
+            assertTrue(runtime.hostStandbyEnabled.value)
+            assertTrue("暂时无法读取密钥应交给服务按失败类型重试", failure is IOException)
+
+            assertEquals(active, runtime.restoreForStandby())
+            assertTrue(runtime.standbyActive.value)
+            assertEquals(1, fixture.hellosFor("client").size)
+            assertTrue(runtime.setHostStandbyEnabled(active, false))
+            assertNull("撤销授权后不能借重试再次激活", runtime.restoreForStandby())
+            assertFalse(runtime.standbyActive.value)
         }
     }
 

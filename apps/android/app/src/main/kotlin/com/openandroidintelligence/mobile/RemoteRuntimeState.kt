@@ -103,12 +103,16 @@ internal fun RemoteRuntime.noteWorkbenchDataLoss(expectedChannel: RemoteRpcChann
         if (expectedChannel != null && channel !== expectedChannel) return
         if (mutableWorkspaceContext.value.activeWorkspace == null || controller.value == null) return
         updateLayerStates(agentTransform = { current ->
-            if (current.dataLossStartedAtMs == null && current.phase == AgentConnectionPhase.CONNECTED) {
-                current.copy(dataLossStartedAtMs = workbenchElapsedRealtime(), dataLossReason = reason)
+            if (current.dataLossStartedAtMs == null && current.hasEstablishedWorkbenchConnection(hotRepository?.isOnline == true)) {
+                val started = networkContinuity.checkingSince(channel) ?: workbenchElapsedRealtime()
+                current.copy(dataLossStartedAtMs = started, dataLossReason = reason)
             } else current
         })
     }
 }
+
+private fun AgentConnectionState.hasEstablishedWorkbenchConnection(repositoryOnline: Boolean) =
+    phase == AgentConnectionPhase.CONNECTED || phase == AgentConnectionPhase.RECONNECTING && repositoryOnline
 
 private fun RemoteRuntime.synthesizeLegacyState(
     agent: AgentConnectionState,

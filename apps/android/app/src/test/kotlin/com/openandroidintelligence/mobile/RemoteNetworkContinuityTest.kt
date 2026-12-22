@@ -3,6 +3,7 @@ package com.openandroidintelligence.mobile
 import android.app.Application
 import android.net.ConnectivityManager
 import android.net.LinkProperties
+import android.os.SystemClock
 import com.openandroidintelligence.conversation.model.RemoteTransportRoute
 import com.openandroidintelligence.conversation.model.StreamHealth
 import com.openandroidintelligence.conversation.state.Loadable
@@ -22,6 +23,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowNetwork
+import org.robolectric.shadows.ShadowSystemClock
+import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
@@ -113,6 +116,20 @@ class RemoteNetworkContinuityTest : RemoteRuntimeRedesignTestSupport() {
         assertFalse(workbench.state.value.localSendRecoveryActive)
         assertSame(old, connection.channel(PRIMARY))
         assertActive(PRIMARY, "codex")
+    }
+
+    @Test
+    fun 网络确认耗时计入首次断线的五秒静默期(): Unit = runBlocking {
+        val callback = connected()
+        val wifi = ShadowNetwork.newInstance(120)
+        callback.onAvailable(wifi)
+        val started = SystemClock.elapsedRealtime()
+        callback.onLost(wifi)
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(1))
+        connection.channel(PRIMARY).close()
+        now.value += 1_000L
+        val offline = awaitAgent { it.phase == AgentConnectionPhase.OFFLINE }
+        assertEquals(started, offline.dataLossStartedAtMs)
     }
 
     @Test

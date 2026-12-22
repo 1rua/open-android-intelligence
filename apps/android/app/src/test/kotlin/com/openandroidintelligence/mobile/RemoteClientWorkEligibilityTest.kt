@@ -75,6 +75,27 @@ class RemoteClientWorkEligibilityTest : RemoteRuntimeRedesignTestSupport() {
     }
 
     @Test
+    fun 在线手动刷新退出前台后保留连接直至目录完成(): Unit = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        connection.workspaceHook = { entered.complete(Unit); release.await() }
+        try {
+            val job = runtime.refreshActiveConversations()
+            withTimeout(TEST_TIMEOUT) { entered.await() }
+            runtime.onAppBackgrounded()
+            assertTrue("用户触发的刷新仍有读取在途", enabled.value)
+            release.complete(Unit)
+            job.finish()
+            withTimeout(TEST_TIMEOUT) { enabled.first { !it } }
+        } finally {
+            release.complete(Unit)
+            connection.workspaceHook = {}
+        }
+    }
+
+    @Test
     fun 空闲客户端由两个手动入口合并唤醒并恢复原会话() = runBlocking {
         runtime.onAppForegrounded()
         openPrimary()

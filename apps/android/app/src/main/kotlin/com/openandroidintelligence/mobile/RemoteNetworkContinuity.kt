@@ -23,12 +23,17 @@ internal class RemoteNetworkContinuity(
     private val controller: () -> WorkbenchController?,
     private val lost: () -> Unit,
     private val available: (Boolean) -> Unit,
+    private val elapsed: () -> Long,
 ) {
-    private class Pending(val connection: RemoteRpcChannel, val workbench: WorkbenchController?) {
+    private class Pending(val connection: RemoteRpcChannel, val workbench: WorkbenchController?, val since: Long) {
         var job: Job? = null
         var checking = false
     }
-    private var pending: Pending? = null
+    @Volatile private var pending: Pending? = null
+
+    /** 同一通道上的连续网络回调和实际关闭共用首次中断的时刻。 */
+    fun checkingSince(connection: RemoteRpcChannel?): Long? =
+        pending?.takeIf { it.connection === connection && it.workbench === controller() }?.since
 
     fun monitor(context: Context) = GatewayNetworkMonitor(
         context = context,
@@ -41,9 +46,11 @@ internal class RemoteNetworkContinuity(
     @Synchronized
     private fun onLoss() {
         pending?.job?.cancel()
-        pending = null
-        val current = channel() ?: return lost()
-        val target = Pending(current, controller())
+        val current = channel() ?: run {
+            pending = null
+            return lost()
+        }
+        val target = Pending(current, controller(), checkingSince(current) ?: elapsed())
         pending = target
         target.workbench?.setRemoteConversationOnline(false, SEND_RECOVERY_MS)
         trace(current, "LOST", "WAITING")
@@ -65,7 +72,7 @@ internal class RemoteNetworkContinuity(
             return available(true)
         }
         previous?.job?.cancel()
-        val target = Pending(current, controller())
+        val target = Pending(current, controller(), checkingSince(current) ?: elapsed())
         pending = target
         target.checking = true
         if (previous?.connection !== current) target.workbench?.setRemoteConversationOnline(false, SEND_RECOVERY_MS)
@@ -84,7 +91,6 @@ internal class RemoteNetworkContinuity(
     @Synchronized
     private fun finish(target: Pending, responding: Boolean, online: Boolean) {
         if (pending !== target) return
-        pending = null
         val current = channel()
         if (target.connection === current && controller() === target.workbench) {
             if (responding) {
@@ -95,6 +101,7 @@ internal class RemoteNetworkContinuity(
                 lost()
             }
         }
+        if (pending === target) pending = null
         if (online) available(true)
     }
 

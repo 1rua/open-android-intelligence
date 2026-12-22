@@ -13,6 +13,7 @@ import com.openandroidintelligence.gateway.remote.protocol.RemoteControlCodec
 import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
+import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
@@ -38,7 +39,11 @@ class RemoteClientControlLifecycleTest {
     private class Protector : RemoteIdentityProtector {
         private val keys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         @Volatile var lockedScope: String? = null
-        override fun hasKey(scopeKey: String) = scopeKey in keys && scopeKey != lockedScope
+        @Volatile var failingLookupScope: String? = null
+        override fun hasKey(scopeKey: String): Boolean {
+            if (scopeKey == failingLookupScope) throw IOException("模拟密钥暂时无法读取")
+            return scopeKey in keys && scopeKey != lockedScope
+        }
         override fun seal(scopeKey: String, plaintext: ByteArray, associatedData: ByteArray): ByteArray {
             return plaintext.copyOf().also { keys += scopeKey }
         }
@@ -224,6 +229,10 @@ class RemoteClientControlLifecycleTest {
         fun lockClientKey(locked: Boolean) {
             val active = requireNotNull(runtime.account.value)
             protector.lockedScope = if (locked) RemoteIdentityScope(active.origin, active.accountId, RemoteRole.CLIENT).storageKey else null
+        }
+        fun failClientKeyLookup(failing: Boolean) {
+            val active = requireNotNull(runtime.account.value)
+            protector.failingLookupScope = if (failing) RemoteIdentityScope(active.origin, active.accountId, RemoteRole.CLIENT).storageKey else null
         }
         val accountJobs get() = accountScope.coroutineContext.job.children
         suspend fun login(): RemoteLoginResult = runtime.login(origin, "owner", "password")

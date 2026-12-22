@@ -209,7 +209,13 @@ class RemoteAccountRuntime(
     /** 服务在提交前台通知后复用同一 Client。此处不创建工作台或恢复会话。 */
     suspend fun restoreForStandby(): RemoteActiveAccount? = lifecycle.withLock {
         val active = vault.activeAccount() ?: return@withLock null
-        if (!hostStandbyPolicy.hasStoredStandby(active)) return@withLock null
+        // 已恢复且允许待命的账号须区分持久授权无效与暂时读取失败。
+        val canTakeOver = if (mutableAccount.value == active && hostStandbyEnabled.value) {
+            hostStandbyPolicy.readStoredStandby(active)
+        } else {
+            hostStandbyPolicy.hasStoredStandby(active)
+        }
+        if (!canTakeOver) return@withLock null
         val current = mutableAccount.value ?: restoreLocked(active)
         if (current != active || mutableClientFailure.value != null) return@withLock null
         currentCoroutineContext().ensureActive()

@@ -68,7 +68,7 @@ class RemoteRuntime(
     @Volatile internal var activeOperationJob: Job? = null
     internal var userSelectionJob: Job? = null
     internal var forcedReconnectJob: Job? = null
-    internal var activeConversationRefresh: Pair<Long, Job>? = null
+    @Volatile internal var activeConversationRefresh: Pair<Long, Job>? = null
     @Volatile
     internal var startupRecoveryJob: Job? = null
     internal val reconnectWorker = RemoteRuntimeReconnectWorker(scope, recoveryPolicy, reconnectRandom, delayFn)
@@ -214,7 +214,7 @@ class RemoteRuntime(
     internal var reconcileObserver: Job? = null
     @Volatile internal var foreground = false
     internal val clientActivity: RemoteClientActivity by lazy { RemoteClientActivity(accountRuntime, ::hasForegroundConversationWork) {
-        listOfNotNull(activeOperationJob, startupRecoveryJob)
+        listOfNotNull(activeOperationJob, startupRecoveryJob, activeConversationRefresh?.second)
     } }
 
     private val publisher = AndroidReplyNotificationPublisher(context, replyNotifications) { target ->
@@ -439,10 +439,12 @@ class RemoteRuntime(
 
     fun reloadDebounceSettings() = runtimeReloadDebounceSettings()
 
-    internal fun monitorDefaultNetwork() = RemoteNetworkContinuity(
-        scope, delayFn, ::monitoredChannel,
-        { controller.value }, ::onNetworkLost, ::onNetworkAvailable,
-    ).monitor(context)
+    internal val networkContinuity by lazy {
+        RemoteNetworkContinuity(scope, delayFn, ::monitoredChannel, { controller.value },
+            ::onNetworkLost, ::onNetworkAvailable, workbenchElapsedRealtime)
+    }
+
+    internal fun monitorDefaultNetwork() = networkContinuity.monitor(context)
 
     /** 没有工作区时，已认证的待命通道同样先确认是否仍可通信，避免一次路由切换打断正在交付的操作。 */
     private fun monitoredChannel(): RemoteRpcChannel? {
