@@ -14,11 +14,14 @@
 | 授权范围 | 命令 |
 | --- | --- |
 | 已绑定，仅查手机报告的锁屏、急停、权限和能力开关 | `npm --silent run phone:doctor` |
+| 所有已绑定手机的只读状态 | `npm --silent run phone:doctor -- --all` |
 | 另查通知、短信和通话记录各至多一条，仅报告条数与截断 | `npm --silent run phone:verify -- --scenario data` |
 | 只查状态、界面树和截图，跳过三类数据 | `npm --silent run phone:verify -- --scenario screen` |
 | 同时允许以上检查 | `npm --silent run phone:verify` |
 
 `phone:doctor` 通过真实连接发出一次状态请求，不检查 ADB、APK 版本或签名。锁屏数据查询还需手机允许后台任务且处于待命。查看全部选项用 `npm --silent run phone:verify -- --help`。
+
+多机预检在一个默认 4 秒的窗口内收集各手机的独立回执。已有授权 Host 客户端目录时，将 `{"connectedClients":[...]}` 作为标准输入传给 `npm --silent run phone:doctor -- --all -`。没有目录仍检查本机保存的全部有效绑定。报告保留设备 ID、请求编号、响应情况、权限和能力开关，并列出未授权或未回应的设备。可指定 `--timeout 25`，旧版手机和刚放行端口的情况用更长窗口。仅查状态，不能与指定设备、屏幕控制或逐步证据文件合用。设备 ID 和请求编号按私有数据保管。
 
 可加 `--device <已绑定设备ID>` 核对目标，`--timeout <秒数>` 设置每条请求的等待时间，默认 90 秒。只有用户明确允许操作系统设置时才加 `--control`。屏幕能力须已开启，处于自动模式且无障碍服务可用。脚本只允许启动 `com.android.settings`、滚动和返回。每一步都重新读树，核对前台应用、唯一活动窗口和可辨识的设置首页列表。锁屏、急停、需要手动确认、窗口切换或列表不明确时停止相关操作。不会点击控件、调整安全设置、发送短信或重做失败动作。
 

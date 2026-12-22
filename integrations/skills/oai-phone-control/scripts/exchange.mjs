@@ -16,6 +16,19 @@ export function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+// JSON 解析和文件系统异常可能携带内容片段，只公开固定错误码。
+export function safeError(message) {
+  return /^[A-Z][A-Z_]+$/.test(message) ? message : 'INVALID_INPUT_OR_RESPONSE';
+}
+
+export function exchangeFailure(exchange, error) {
+  const code = error.code === 'EADDRINUSE' ? 'PORT_BUSY' : error.message;
+  return {
+    requestId: exchange.job.requestId, deviceId: exchange.deviceId, targetRequestId: exchange.job.args.targetRequestId,
+    state: exchange.claimed ? 'outcome_unknown' : 'not_dispatched', error: safeError(code),
+  };
+}
+
 function sign(key, message) {
   return createHmac('sha256', key).update(message).digest('hex');
 }

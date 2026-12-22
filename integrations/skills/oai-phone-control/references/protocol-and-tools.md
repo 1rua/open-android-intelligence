@@ -35,10 +35,12 @@ Agent 没有本机控制工具时，仅在用户已授权配置默认 DSH Web、
 ## 发现设备
 
 1. 通过已授权的本机 Remote 控制入口调用 `status`，参数为 `{}`。原版 Web 的所有者入口为 `POST /ds-harness-remote/status`，读取返回的 `result.value.host.connectedClients`。已解包的控制函数直接返回 `host.connectedClients`。只取本机这一份客户端快照，不读取凭据，不用 `remote_list_hosts` 或注册设备目录代替。
-2. 仅将该数组包装成 `{"connectedClients":[...]}`，以标准输入传给 `phone devices -`。每项保留 `deviceId`、`name`、可选 `platform` 和 `mode`。不要传完整状态、账号或配置。已持有本机授权控制函数的 Node 调用方也可以直接使用 `runPhone({op:'devices',args:{},timeoutMs:25000}, {hostControl})`。该函数按 `hostControl('status', {}, signal)` 返回解包后的状态。
+2. 仅将该数组包装成 `{"connectedClients":[...]}`，以标准输入传给 `phone devices -`。每项保留 `deviceId`、`name`、可选 `platform` 和 `mode`。不要传完整状态、账号或配置。已持有本机授权控制函数的 Node 调用方也可以直接使用 `runPhone({op:'devices',args:{},timeoutMs:4000}, {hostControl})`。该函数按 `hostControl('status', {}, signal)` 返回解包后的状态。
 3. 无读取权限或没有此入口时，执行 `phone devices`。仅使用这台电脑的临时回环监听，不要求手机先发聊天消息。
 
 成功结果的 `devices` 按完整 ID 去重。`scope=host_and_phone_probes` 合并了主机快照与响应，`scope=phone_probes` 只包含本次响应。`hostError` 表示控制入口不可用、超时或列表无效。空列表只表示在上述范围内未发现设备。
+
+发现默认等待 4 秒。新手机正常前后台空闲探测间隔为 2 秒。旧版手机、短时重连或异常退避可使用 `phone devices --timeout 25` 长扫描。刚放行回环端口时沿用 70 秒窗口。
 
 一次发现最多保留 128 台未验签且不在主机快照中的新候选。主机目录中的设备、已记录设备的重复发现以及通过本机绑定密钥验签的响应不占新候选名额。另有 128 个同时等待手机确认的挑战名额。任一名额用完而拒收请求时返回 HTTP 429，结果带 `truncated: true`，应告知用户本次候选列表不完整。
 
@@ -53,6 +55,14 @@ Agent 没有本机控制工具时，仅在用户已授权配置默认 DSH Web、
 | `invalid` | 本机记录损坏或权限不安全。停止对该 ID 的操作并报告问题，勿自动覆盖。 |
 
 同一电脑可分别绑定多台手机。已知唯一绑定时可以省略 `--device`。没有任何绑定的首次无目标状态查询会先收集手机响应。候选唯一且本次列表未截断时，继续查询该候选。返回 `DEVICE_SELECTION_REQUIRED` 时未派发任务，按当前意图选择完整 ID 后调用。`scope=bindings` 只列本地保存的候选，需要查看连接时另行发现。快照操作、状态追踪和取消必须沿用原手机的 ID。
+
+### 批量只读状态查询
+
+`phone phone.status --all` 在一个默认 4 秒的监听窗口内，让所有本机已确认绑定的手机分别领取 `phone.status`。允许指定 `--timeout 25` 等更长窗口。也可将已授权的主机客户端快照经标准输入传给 `phone phone.status --all -`。没有主机快照时使用本机绑定目录及本轮手机回应，仍可检查已绑定手机。目录中的 `connected` 与实际回应分别报告。
+
+- `scope=host_bindings_and_phone_probes` 表示含主机快照，`scope=bindings_and_phone_probes` 表示仅本机绑定和本轮回应。结果按完整 `deviceId` 合并。每台已派发或等待领取的设备有独立 `requestId`，任何中断都保留已确认结果及未完成的原编号。
+- 每台手机以自身 `state`、`binding` 和 `result` 判定。已绑定但无回应返回 `PHONE_TIMEOUT`。待确认或未授权的候选返回 `PHONE_STATUS_REQUIRED`，不会领取任务。绑定损坏、权限问题和主机目录失效以固定错误码呈现。
+- 批量 `state=completed` 表示本次收集窗口正常结束。只有设备自己的完整签名状态回执成功才能确认该机可响应。批量查询不建立、确认或更换绑定，不清理旧记录，也不扩大单机操作权限。`--all` 不适用于其他操作，不能与 `--device` 或 `--rebind` 合用。
 
 ## 数据与屏幕参数
 

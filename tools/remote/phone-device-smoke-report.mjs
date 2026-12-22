@@ -13,6 +13,7 @@ const interrupted = new Set(['denied', 'awaiting_confirmation', 'cancelled', 'no
 const safeErrors = new Set([
   ...stopReasons,
   'PHONE_TIMEOUT', 'PORT_BUSY', 'INTERRUPTED', 'DEVICE_MISMATCH',
+  'INVALID_BINDING', 'INSECURE_BINDING', 'BINDING_UNAVAILABLE', 'BINDING_CHANGED', 'INVALID_CLIENT_LIST',
   'LOCAL_CAPABILITY_DISABLED', 'LOCAL_READ_ONLY',
   'ACCESSIBILITY_SERVICE_UNAVAILABLE', 'NOTIFICATION_LISTENER_UNAVAILABLE',
   'NOTIFICATION_ACCESS_REQUIRED', 'READ_SMS_REQUIRED', 'READ_CALL_LOG_REQUIRED',
@@ -61,10 +62,68 @@ export function completed(reply) {
   throw new CheckFailure(reason, blocked(state, reason) ? 'BLOCKED' : 'FAILED', state);
 }
 
+const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const modes = new Set(['manual', 'read_only', 'automatic']);
+const bindings = new Set(['verified', 'saved', 'pending', 'unbound', 'invalid', 'rebind_required', 'reauthorization_required']);
+const statusBlocked = new Set(['PHONE_TIMEOUT', 'PHONE_STATUS_REQUIRED', 'PHONE_REBIND_REQUIRED', 'PHONE_REAUTHORIZATION_REQUIRED']);
+const bindingErrors = new Set(['INVALID_BINDING', 'INSECURE_BINDING', 'BINDING_UNAVAILABLE']);
+const hostErrors = new Set(['HOST_STATUS_TIMEOUT', 'HOST_STATUS_UNAVAILABLE', 'INVALID_CLIENT_LIST']);
+const routes = new Set(['LAN', 'P2P', 'TURN', 'Relay']);
+
+function boolean(value) {
+  requireFact(typeof value === 'boolean', 'INVALID_STATUS');
+  return value;
+}
+
+export function statusFields(result) {
+  const permissions = {};
+  for (const key of ['accessibility', 'notifications', 'readSms', 'sendSms', 'readPhoneState', 'readCallLog']) {
+    permissions[key] = boolean(result?.permissions?.[key]);
+  }
+  const policies = {};
+  for (const key of ['screen', 'notification', 'sms', 'call']) {
+    const entry = result?.policies?.[key];
+    requireFact(modes.has(entry?.mode), 'INVALID_STATUS');
+    policies[key] = { enabled: boolean(entry.enabled), mode: entry.mode };
+  }
+  return { locked: boolean(result.locked), emergencyStopped: boolean(result.emergencyStopped), permissions, policies };
+}
+
+function deviceStatus(row) {
+  requireMatchingDevice(row);
+  const { deviceId, requestId, binding, connected, responded, mode, state, error } = row;
+  const target = { deviceId, responded: responded === true, ...(connected === true && { connected }),
+    ...(routes.has(mode) && { mode }), ...(bindings.has(binding) && { binding }), ...(uuid.test(requestId) && { requestId }) };
+  try {
+    if (state === 'not_dispatched' && statusBlocked.has(error)) return { ...target, verdict: 'BLOCKED', state, reason: error };
+    const result = completed(row).result;
+    requireFact(binding === 'verified' && responded === true && uuid.test(requestId), 'INVALID_STATUS');
+    return { ...target, verdict: 'VERIFIED', state: 'completed', ...statusFields(result) };
+  } catch (failure) {
+    return { ...target, ...failureRecord(failure) };
+  }
+}
+
+function batchVerdict(results, bindingError, truncated) {
+  const attempted = results.filter(row => row.requestId);
+  if (bindingErrors.has(bindingError) || results.some(row => row.verdict === 'FAILED')) return { verdict: 'FAILED' };
+  if (!attempted.length) return { verdict: 'BLOCKED', reason: 'PHONE_STATUS_REQUIRED' };
+  if (truncated || attempted.some(row => row.verdict === 'BLOCKED')) return { verdict: 'BLOCKED' };
+  return { verdict: 'VERIFIED' };
+}
+
+export function batchStatusReport(reply) {
+  const { scope, devices, hostError, bindingError, truncated } = reply;
+  requireFact(['bindings_and_phone_probes', 'host_bindings_and_phone_probes'].includes(scope) && Array.isArray(devices), 'INVALID_STATUS');
+  const results = devices.map(deviceStatus);
+  const invalid = bindingErrors.has(bindingError);
+  const status = reply.state === 'completed' ? batchVerdict(results, bindingError, truncated) : failureRecord(Error(reply.error));
+  return { ...status, scope, devices: results,
+    ...(hostErrors.has(hostError) && { hostError }), ...(invalid && { bindingError }), ...(truncated === true && { truncated }) };
+}
+
 // 文件出错须终止整轮检查，不能当作一次手机拒绝后继续派发。
 class EvidenceFailure extends CheckFailure {}
-
-const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 class Evidence {
   #fd;

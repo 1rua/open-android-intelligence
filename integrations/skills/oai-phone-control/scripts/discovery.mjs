@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { readBindings } from './bindings.mjs';
+import { bindingReadError, readBindings } from './bindings.mjs';
 import { isId, isObject, verified } from './exchange.mjs';
 
 const proofRanks = { unsigned: 0, pending: 1, active: 2 };
@@ -107,7 +107,7 @@ export class Discovery {
     try {
       return readBindings(this.#directory, deviceId).get(deviceId);
     } catch (error) {
-      if (!['INVALID_BINDING', 'INSECURE_BINDING'].includes(error.message)) throw error;
+      if (!bindingReadError(error)) throw error;
       // 发现可以列出记录异常的设备，但不能把损坏的绑定当成可重新配对的空记录。
       return { invalid: true };
     }

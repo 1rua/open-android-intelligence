@@ -61,21 +61,35 @@ function loadDevice(directory, name) {
   }];
 }
 
+export function bindingReadError(error) {
+  if (['INVALID_BINDING', 'INSECURE_BINDING'].includes(error.message)) return error.message;
+  if (['ENOENT', 'EACCES', 'EPERM', 'EIO'].includes(error.code)) return 'BINDING_UNAVAILABLE';
+}
+
 // 发现只读，不创建绑定目录。旧文件按设备读入，独立记录优先，已确认的设备不受其他设备写入影响。
-export function readBindings(directory, target) {
+export function readBindings(directory, target, onInvalid) {
   const bindings = new Map();
   if (!checkPrivate(directory, true)) return bindings;
+  function read(load) {
+    try {
+      return load();
+    } catch (error) {
+      const reason = bindingReadError(error);
+      if (!onInvalid || !reason) throw error;
+      onInvalid(reason);
+    }
+  }
   // 点名查询只读目标的新记录。缺少独立记录时再查旧格式，其他设备的文件损坏不影响它。
   if (target !== undefined) {
     const entry = loadDevice(directory, recordName(target));
     if (entry) return bindings.set(...entry);
   }
-  loadLegacy(directory, bindings, 'binding.json', 'active', target);
-  loadLegacy(directory, bindings, 'pending.json', 'pending', target);
+  read(() => loadLegacy(directory, bindings, 'binding.json', 'active', target));
+  read(() => loadLegacy(directory, bindings, 'pending.json', 'pending', target));
   if (target !== undefined) return bindings;
   for (const name of readdirSync(directory)) {
     if (!/^device-[0-9a-f]{64}\.json$/.test(name)) continue;
-    const entry = loadDevice(directory, name);
+    const entry = read(() => loadDevice(directory, name));
     if (entry) bindings.set(...entry);
   }
   return bindings;
@@ -144,7 +158,7 @@ export class BindingStore {
   confirm(deviceId, candidate) {
     const current = this.#current(deviceId);
     if (matches(current.active, candidate)) return;
-    if (!matches(current.pending, candidate)) throw Error('BINDING_CHANGED');
+    if (!this.mayBind || !matches(current.pending, candidate)) throw Error('BINDING_CHANGED');
     if (current.active && !this.rebind) throw Error('PHONE_REBIND_REQUIRED');
     writeRecord(this.directory, deviceId, current, { active: candidate });
   }

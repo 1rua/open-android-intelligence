@@ -17,8 +17,8 @@ export function sign(key, value) {
 export async function start(runtime, op, args = {}, timeoutMs = 2500) {
   let ready;
   const bound = new Promise(resolve => { ready = resolve; });
-  const { deviceId, rebind } = runtime;
-  const result = runPhone({ op, args, timeoutMs, deviceId, rebind }, { ...runtime, onReady: ready });
+  const { all, deviceId, rebind } = runtime;
+  const result = runPhone({ op, args, timeoutMs, all, deviceId, rebind }, { ...runtime, onReady: ready });
   const port = await Promise.race([bound, result]);
   assert.equal(typeof port, 'number', JSON.stringify(port));
   const post = async (path, body, headers = {}) => {

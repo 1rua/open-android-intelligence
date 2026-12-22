@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { runPhone } from '../../integrations/skills/oai-phone-control/scripts/phone.mjs';
+import { bind, challenge, claim, chunks, fixture as skillFixture, start } from './phone-skill-fixtures.mjs';
 
 function fixture() {
   const temp = mkdtempSync(join(tmpdir(), 'oai-discovery-test-'));
@@ -382,4 +383,40 @@ test('单机首次状态查询在自定短时限内先发现再绑定，两个�
   assert.equal(timeout.state, 'not_dispatched');
   assert.equal(timeout.error, 'PHONE_TIMEOUT');
   assert.equal(timeout.deviceId, deviceId);
+});
+
+test('默认发现窗口四秒且可以明确选择二十五秒长扫描', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  for (const [timeoutMs, expectedMs] of [[undefined, 4000], [25000, 25000]]) {
+    const ready = Promise.withResolvers();
+    const result = runPhone({ op: 'devices', args: {}, timeoutMs }, { ...fixture(), onReady: ready.resolve });
+    await ready.promise;
+    let completed = false;
+    result.then(() => { completed = true; });
+    t.mock.timers.tick(expectedMs - 1);
+    await Promise.resolve();
+    assert.equal(completed, false);
+    t.mock.timers.tick(1);
+    assert.deepEqual(await result, { state: 'completed', scope: 'phone_probes', devices: [] });
+  }
+});
+
+test('多机状态中断时保留已确认回执和已派发但结果未知的手机编号', async () => {
+  const runtime = skillFixture(), first = runtime.deviceId, second = randomUUID();
+  const firstKey = (await bind(runtime)).key;
+  const secondKey = (await bind({ ...runtime, deviceId: second })).key;
+  const session = await start({ ...runtime, all: true, deviceId: undefined }, 'phone.status');
+  const firstJob = await claim(session, await challenge(session, first, firstKey));
+  const secondJob = await claim(session, await challenge(session, second, secondKey));
+  const receipt = { requestId: firstJob.requestId, state: 'completed', result: { locked: true } };
+  assert.equal((await session.post('result', chunks(receipt, firstKey)[0])).status, 200);
+  process.emit('SIGTERM');
+  const report = await session.result;
+  assert.equal(report.state, 'failed');
+  assert.equal(report.error, 'INTERRUPTED');
+  const rows = new Map(report.devices.map(row => [row.deviceId, row]));
+  assert.equal(rows.get(first).state, 'completed');
+  assert.equal(rows.get(first).requestId, firstJob.requestId);
+  assert.equal(rows.get(second).state, 'outcome_unknown');
+  assert.equal(rows.get(second).requestId, secondJob.requestId);
 });

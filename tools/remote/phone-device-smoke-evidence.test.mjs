@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { runPhone } from '../../integrations/skills/oai-phone-control/scripts/phone.mjs';
-import { marker, remote, writeOps } from './phone-device-smoke-fixtures.mjs';
+import { marker, remote, status, writeOps } from './phone-device-smoke-fixtures.mjs';
 import { runSmoke } from './phone-device-smoke.mjs';
 
 test('状态、数据和屏幕场景只派发对应检查，省略场景仍完整只读', async () => {
@@ -22,6 +22,30 @@ test('状态、数据和屏幕场景只派发对应检查，省略场景仍完�
   }
 });
 
+test('全部手机预检只请求状态，保留设备和请求编号并分别报告未回应和未授权', async () => {
+  const ready = 'connected_phone_a1', silent = 'connected_phone_b2', guest = 'unbound_visitor_c3';
+  const readyId = '98471788-f7bc-4123-ada3-6a5ba679ef9f', silentId = 'a6be80f2-155e-4e0f-bd07-c768994cce7b';
+  const hostSnapshot = { connectedClients: [{ deviceId: guest, name: marker }] };
+  const report = await runSmoke({ scenario: 'status', all: true, hostSnapshot }, async command => {
+    assert.deepEqual(command, { op: 'phone.status', all: true, args: hostSnapshot, timeoutMs: 4000 });
+    return {
+      state: 'completed', scope: 'host_bindings_and_phone_probes', devices: [
+        { deviceId: ready, requestId: readyId, state: 'completed', responded: true, binding: 'verified', result: status() },
+        { deviceId: silent, requestId: silentId, state: 'not_dispatched', responded: false, binding: 'saved', error: 'PHONE_TIMEOUT' },
+        { deviceId: guest, state: 'not_dispatched', responded: false, binding: 'unbound', error: 'PHONE_STATUS_REQUIRED', name: marker },
+      ],
+    };
+  });
+  assert.equal(report.verdict, 'BLOCKED');
+  assert.equal(report.scope, 'host_bindings_and_phone_probes');
+  assert.deepEqual(report.devices.map(row => [row.deviceId, row.requestId, row.verdict, row.reason, row.locked]), [
+    [ready, readyId, 'VERIFIED', undefined, false],
+    [silent, silentId, 'BLOCKED', 'PHONE_TIMEOUT', undefined],
+    [guest, undefined, 'BLOCKED', 'PHONE_STATUS_REQUIRED', undefined],
+  ]);
+  assert.equal(JSON.stringify(report).includes(marker), false);
+});
+
 test('控制仅对屏幕或完整场景开放，场景错误时连状态也不查询', async () => {
   for (const scenario of ['status', 'data', marker]) {
     const { invoke, calls } = remote();
@@ -34,6 +58,21 @@ test('控制仅对屏幕或完整场景开放，场景错误时连状态也不�
   assert.deepEqual(calls.filter(c => writeOps.includes(c.op)).map(c => c.op),
     ['ui.launch_app', 'ui.scroll', 'ui.scroll', 'ui.global_action']);
   assert.equal(calls.some(c => c.op.endsWith('.query')), false);
+});
+
+test('全机预检不能扩大为数据、屏幕或重新绑定，也不能混合指定目标', async () => {
+  for (const options of [{ scenario: 'data' }, { scenario: 'screen' }, { scenario: 'all' },
+    { control: true }, { deviceId: marker }, { evidence: marker }]) {
+    const { invoke, calls } = remote();
+    await assert.rejects(runSmoke({ scenario: 'status', all: true, ...options }, invoke), /INVALID_STATUS_ALL/);
+    assert.deepEqual(calls, []);
+  }
+  const unused = isolatedBinding();
+  for (const command of [{ op: 'sms.send' }, { op: 'notifications.query' }, { op: 'configure' }, { op: 'ports' },
+    { op: 'phone.status', rebind: true }, { op: 'phone.status', deviceId: marker }]) {
+    await assert.rejects(runPhone({ args: {}, all: true, ...command }, unused), /INVALID_OPERATION/);
+  }
+  assert.equal(JSON.parse(cli('--scenario', 'status', '--all', '--control').stdout).reason, 'INVALID_STATUS_ALL');
 });
 
 function scratch() {
