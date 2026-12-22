@@ -53,51 +53,56 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
                 ) assistantWindowId = event.windowId
             }
             instrumentation.runOnMainSync { host.startActivity(intent) }
-            val ready = awaitAssistantWindow { root ->
-                root.named(UiR.string.assistant_handle_content_desc) != null &&
-                    root.named(UiR.string.assistant_compact_action_screen_crop) != null
-            }
-            checkHierarchy(ready)
-            checkHandle(ready)
-            checkInput(ready)
-            ready.button(UiR.string.assistant_compact_action_add_attachment)
-            val crop = ready.button(UiR.string.assistant_compact_action_screen_crop)
-            assertTrue("圈选入口须支持无障碍点击", crop.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            val hint = host.getString(UiR.string.assistant_activity_no_screenshot_hint)
-            val advisory = awaitAssistantWindow { root -> root.visibleNodes().any { it.text?.toString() == hint } }
-            checkHierarchy(advisory)
-            advisory.button(UiR.string.assistant_notice_dismiss_desc)
+            // 退出时确认宿主已恢复。若检查和清理同时失败，保留原始断言并附加清理异常。
+            AutoCloseable { awaitHostWindow(closingAssistant = true) }.use { checkAssistantControls() }
         } finally {
-            try {
-                returnToHost()
-            } finally {
-                automation.setOnAccessibilityEventListener(null)
-                original.flags = originalFlags
-                automation.serviceInfo = original
-            }
+            automation.setOnAccessibilityEventListener(null)
+            original.flags = originalFlags
+            automation.serviceInfo = original
         }
     }
 
-    private fun returnToHost() {
-        // 即使首帧断言失败也应收起测试拉起的跨进程浮窗，避免键盘事件落入遗留任务。
-        if (host.hasWindowFocus()) return
-        val assistant = sampledWindowId ?: assistantWindowId ?: return
-        if (applicationRoots().none { it.windowId == assistant }) return
-        assertTrue("应能返回测试窗口", automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
-        automation.waitForIdle(300, 5_000)
+    private fun checkAssistantControls() {
+        val ready = awaitAssistantWindow { root ->
+            root.named(UiR.string.assistant_handle_content_desc) != null &&
+                root.named(UiR.string.assistant_compact_action_screen_crop) != null
+        }
+        checkHierarchy(ready)
+        checkHandle(ready)
+        checkInput(ready)
+        ready.button(UiR.string.assistant_compact_action_add_attachment)
+        val crop = ready.button(UiR.string.assistant_compact_action_screen_crop)
+        assertTrue("圈选入口须支持无障碍点击", crop.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        val hint = host.getString(UiR.string.assistant_activity_no_screenshot_hint)
+        val advisory = awaitAssistantWindow { root -> root.visibleNodes().any { it.text?.toString() == hint } }
+        checkHierarchy(advisory)
+        advisory.button(UiR.string.assistant_notice_dismiss_desc)
     }
 
-    /** 事件流空闲时，前一用例的临时窗口仍可能占有焦点。先核验宿主，再启动跨进程助理。 */
-    private fun awaitHostWindow() {
+    /** 事件流空闲不代表切换已完成。启动助理前和退出后都核对原宿主与当前可读的焦点窗口。 */
+    private fun awaitHostWindow(closingAssistant: Boolean = false) {
         val deadline = SystemClock.elapsedRealtime() + 5_000
-        var focused = false
+        var focused: Boolean
+        var canDismiss = closingAssistant
         do {
-            instrumentation.runOnMainSync { focused = host.hasWindowFocus() }
-            val roots = applicationRoots()
-            if (focused && roots.any { it.window?.isFocused == true }) return
+            val window = applicationRoots().firstOrNull { it.window?.isFocused == true }
+            focused = hostHasFocus()
+            val assistant = sampledWindowId ?: assistantWindowId
+            if (focused && window != null && window.windowId != assistant) return
+            // 系统临时窗口可能短暂抢焦点。仅对本轮已识别且当前聚焦的助理发送一次返回。
+            if (canDismiss && !focused && assistant != null && window?.windowId == assistant) {
+                assertTrue("应能返回测试窗口", automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+                canDismiss = false
+            }
             SystemClock.sleep(100)
         } while (SystemClock.elapsedRealtime() < deadline)
         throw AssertionError("测试宿主未取得可读的前台应用窗口，宿主焦点=$focused，$windowSummary")
+    }
+
+    private fun hostHasFocus(): Boolean {
+        var focused = false
+        instrumentation.runOnMainSync { focused = host.window.decorView.isAttachedToWindow && host.hasWindowFocus() }
+        return focused
     }
 
     private fun applicationRoots(): List<AccessibilityNodeInfo> {

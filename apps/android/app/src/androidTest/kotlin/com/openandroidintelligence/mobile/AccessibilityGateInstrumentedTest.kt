@@ -377,7 +377,10 @@ class AccessibilityGateInstrumentedTest {
 
     @Test fun assistantActivityExposesTheExpandedSessionControls() {
         // 独立进程的助理窗口须经系统无障碍树核验，当前进程的 Compose 规则看不到它。
-        AssistantWindowAccessibility(compose.activity).checkExpandedConversation()
+        val host = compose.activity
+        AssistantWindowAccessibility(host).checkExpandedConversation()
+        // 用例退出前必须把焦点交回原宿主，避免返回事件落入后一个用例。
+        compose.runOnUiThread { assertTrue("助理关闭后原测试窗口应重新获得焦点", host.hasWindowFocus()) }
     }
 
     @Test fun welcomeTitleAndBodyKeepRenderedContrastInBothThemes() {
