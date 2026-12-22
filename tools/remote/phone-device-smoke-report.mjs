@@ -65,7 +65,9 @@ export function completed(reply) {
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const modes = new Set(['manual', 'read_only', 'automatic']);
 const bindings = new Set(['verified', 'saved', 'pending', 'unbound', 'invalid', 'rebind_required', 'reauthorization_required']);
-const statusBlocked = new Set(['PHONE_TIMEOUT', 'PHONE_STATUS_REQUIRED', 'PHONE_REBIND_REQUIRED', 'PHONE_REAUTHORIZATION_REQUIRED']);
+const statusBlocked = new Set([
+  'PHONE_TIMEOUT', 'PHONE_STATUS_REQUIRED', 'PHONE_REBIND_REQUIRED', 'PHONE_REAUTHORIZATION_REQUIRED', 'PHONE_PROOF_REJECTED',
+]);
 const bindingErrors = new Set(['INVALID_BINDING', 'INSECURE_BINDING', 'BINDING_UNAVAILABLE']);
 const hostErrors = new Set(['HOST_STATUS_TIMEOUT', 'HOST_STATUS_UNAVAILABLE', 'INVALID_CLIENT_LIST']);
 const routes = new Set(['LAN', 'P2P', 'TURN', 'Relay']);

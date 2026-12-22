@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { runPhone } from '../../integrations/skills/oai-phone-control/scripts/phone.mjs';
+import { status } from './phone-device-smoke-fixtures.mjs';
+import { runSmoke } from './phone-device-smoke.mjs';
 import { bind, challenge, claim, chunks, fixture as skillFixture, start } from './phone-skill-fixtures.mjs';
 
 function fixture() {
@@ -419,4 +421,48 @@ test('多机状态中断时保留已确认回执和已派发但结果未知的�
   assert.equal(rows.get(first).requestId, firstJob.requestId);
   assert.equal(rows.get(second).state, 'outcome_unknown');
   assert.equal(rows.get(second).requestId, secondJob.requestId);
+});
+
+test('多机状态只记录本轮匹配挑战的未核验拒绝，后来有效的证明仍然可以领取任务', async () => {
+  const runtime = skillFixture();
+  const devices = [runtime.deviceId, ...Array.from({ length: 4 }, () => randomUUID())];
+  const keys = [];
+  for (const deviceId of devices) keys.push((await bind({ ...runtime, deviceId })).key);
+  const session = await start({ ...runtime, all: true, deviceId: undefined }, 'phone.status', {}, 1200);
+  const rejected = await challenge(session, devices[0], keys[0]);
+  const unmatched = await challenge(session, devices[2], keys[2]);
+  const recovering = await challenge(session, devices[3], keys[3]);
+  const proof = '0'.repeat(64);
+  for (const input of [
+    { ...rejected.input, proof }, { ...recovering.input, proof },
+    { ...unmatched.input, nonce: randomUUID(), proof },
+    { ...unmatched.input, challenge: randomUUID(), proof },
+    { ...rejected.input, deviceId: devices[2], proof },
+  ]) {
+    assert.deepEqual(await session.post('claim', input), { status: 403, body: {} });
+  }
+  for (const client of [recovering, await challenge(session, devices[4], keys[4])]) {
+    const job = await claim(session, client);
+    const receipt = { requestId: job.requestId, state: 'completed', result: status() };
+    assert.equal((await session.post('result', chunks(receipt, client.key)[0])).status, 200);
+  }
+  const list = await session.result;
+  assert.equal(list.state, 'completed');
+  const rows = new Map(list.devices.map(row => [row.deviceId, row]));
+  assert.deepEqual(devices.map(id => {
+    const row = rows.get(id);
+    return [row.state, row.binding, row.responded, row.error];
+  }), [
+    ['not_dispatched', 'saved', true, 'PHONE_PROOF_REJECTED'],
+    ['not_dispatched', 'saved', false, 'PHONE_TIMEOUT'],
+    ['not_dispatched', 'saved', false, 'PHONE_TIMEOUT'],
+    ['completed', 'verified', true, undefined],
+    ['completed', 'verified', true, undefined],
+  ]);
+  const report = await runSmoke({ scenario: 'status', all: true }, async () => list);
+  assert.equal(report.verdict, 'BLOCKED');
+  const checks = new Map(report.devices.map(row => [row.deviceId, row]));
+  assert.equal(checks.get(devices[0]).reason, 'PHONE_PROOF_REJECTED');
+  assert.equal(checks.get(devices[0]).verdict, 'BLOCKED');
+  for (const id of devices.slice(3)) assert.equal(checks.get(id).verdict, 'VERIFIED');
 });

@@ -104,7 +104,10 @@ export class Exchange {
   #size = 0;
   #total;
   #final;
+  #claimProofRejected = false;
   claimed = false;
+
+  get claimProofRejected() { return this.#claimProofRejected; }
 
   constructor(job, options) {
     this.job = job;
@@ -153,7 +156,12 @@ export class Exchange {
   #dispatch({ deviceId, nonce, challenge, candidates }, proof) {
     const message = `claim:${deviceId}:${nonce}:${challenge}`;
     const candidate = candidates.find(entry => verified(entry.key, message, proof));
-    if (!candidate) return { status: 403 };
+    // 只有本轮挑战和设备标识已匹配时才记录未核验的拒绝。之后仍允许正确证明继续领取。
+    if (!candidate) {
+      this.#claimProofRejected = true;
+      return { status: 403 };
+    }
+    this.#claimProofRejected = false;
     this.#challenges.delete(challenge);
     if (!this.#bindings.begin(deviceId, candidate)) return this.#rejectBinding(deviceId, true);
     this.#challenges.clear();

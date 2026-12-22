@@ -94,18 +94,24 @@ export class PhoneStatusBatch {
       rows.set(deviceId, { deviceId, responded: false, ...row, ...(row?.binding !== 'invalid' && local) });
     }
     for (const [deviceId, exchange] of this.#byDevice) {
-      const receipt = this.#receipts.get(deviceId);
       rows.set(deviceId, {
         ...rows.get(deviceId),
-        ...(receipt ?? exchangeFailure(exchange, Error(incompleteReason))),
-        binding: statusBinding(exchange, receipt?.error),
-        responded: exchange.claimed || receipt !== undefined,
+        ...statusRow(exchange, this.#receipts.get(deviceId), incompleteReason),
       });
     }
     return { ...result, scope: scope === 'host_and_phone_probes' ? 'host_bindings_and_phone_probes' : 'bindings_and_phone_probes',
       ...(this.#bindingError && { bindingError: this.#bindingError }),
       devices: Array.from(rows.values(), row => row.state ? row : withoutStatus(row)) };
   }
+}
+
+function statusRow(exchange, receipt, incompleteReason) {
+  const reason = exchange.claimProofRejected ? 'PHONE_PROOF_REJECTED' : incompleteReason;
+  return {
+    ...(receipt ?? exchangeFailure(exchange, Error(reason))),
+    binding: statusBinding(exchange, receipt?.error),
+    responded: exchange.claimed || receipt !== undefined || exchange.claimProofRejected,
+  };
 }
 
 function withoutStatus(row) {
