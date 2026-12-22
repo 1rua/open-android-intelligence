@@ -35,7 +35,7 @@ internal fun RemoteRuntime.observeRuntimeState() {
         }
     }
     scope.launch {
-        accountRuntime.clientControlGeneration.collect { requestImmediateDataReconnect(ReconnectReason.CLIENT_CONTROL_READY) }
+        accountRuntime.clientControlGeneration.collect(::onClientControlReady)
     }
     scope.launch {
         accountRuntime.clientFailureSnapshot.collect { failure ->

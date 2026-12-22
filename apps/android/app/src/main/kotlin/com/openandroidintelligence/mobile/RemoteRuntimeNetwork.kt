@@ -17,8 +17,7 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.withLock
 
 internal fun RemoteRuntime.runtimeOnNetworkAvailable(routeChanged: Boolean = false) {
-    networkConnected = true
-    remotePhone?.networkChanged(true, routeChanged)
+    synchronized(stateLock) { publishNetworkAvailability(true, routeChanged) }
     accountRuntime.refreshControlConnection()
     val generation = switchGeneration.get()
     val activeKey = workspaceContext.value.activeWorkspace ?: return
@@ -35,16 +34,32 @@ internal fun RemoteRuntime.runtimeOnNetworkAvailable(routeChanged: Boolean = fal
     }
 }
 
-internal fun RemoteRuntime.runtimeOnNetworkLost() {
-    remotePhone?.networkChanged(false, true)
-    disconnectWorkbenchForNetworkLoss(CloseReason.NETWORK_LOST)
+/** 调用方持有状态锁，共享连接的聊天和手机待命同时获知可达性。 */
+internal fun RemoteRuntime.publishNetworkAvailability(online: Boolean, routeChanged: Boolean) {
+    if (!online) controlGenerationAtLoss = accountRuntime.clientControlGeneration.value
+    networkConnected = online
+    remotePhone?.networkChanged(online, routeChanged)
 }
 
-private fun RemoteRuntime.disconnectWorkbenchForNetworkLoss(reason: CloseReason) {
+/** 只承认断网后完成的新握手，避免旧的在线通知重新放行失效通道。 */
+internal fun RemoteRuntime.onClientControlReady(generation: Long) {
+    synchronized(stateLock) {
+        if (generation != accountRuntime.clientControlGeneration.value || generation <= 0L) return
+        if (!networkConnected && generation != controlGenerationAtLoss && accountRuntime.clientWorkEnabled &&
+            accountRuntime.account.value != null && accountRuntime.clientFailureSnapshot.value == null
+        ) publishNetworkAvailability(true, false)
+    }
+    requestImmediateDataReconnect(ReconnectReason.CLIENT_CONTROL_READY)
+}
+
+internal fun RemoteRuntime.runtimeOnNetworkLost() {
+    val reason = CloseReason.NETWORK_LOST
+    noteWorkbenchDataLoss(reason = reason.name)
     connectionTrace.closeRequested(channel, reason)
     controller.value?.setRemoteConversationOnline(false, recoveryWindow(reason.name, foreground))
-    networkConnected = false
-    val lossEpoch = networkLossEpoch.incrementAndGet()
+    val lossEpoch = synchronized(stateLock) {
+        networkLossEpoch.incrementAndGet().also { publishNetworkAvailability(false, true) }
+    }
     clearChannelTransport()
     quickControl.clearQuickControlBinding()
     reconcileObserver?.cancel()
@@ -105,8 +120,6 @@ internal fun RemoteRuntime.runtimeOnBackgroundSessionRestarted() {
 
 internal fun RemoteRuntime.runtimeOnBackgroundSessionStopped() {
     AndroidConnectionTrace.lifecycle(Lifecycle.FOREGROUND_SERVICE_STOPPED, channel?.scope?.generation ?: 0)
-    // 聊天服务的超时与用户单独允许的待命是两份独立授权。
-    if (!accountRuntime.standbyActive.value && remotePhone?.hasActiveRequest != true) {
-        disconnectWorkbenchForNetworkLoss(CloseReason.FOREGROUND_SERVICE_STOPPED)
-    }
+    // 通知服务到期只重算后台工作资格，前台会话和独立待命仍可使用原通道。
+    clientActivity.refresh()
 }

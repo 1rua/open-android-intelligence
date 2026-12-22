@@ -176,11 +176,12 @@ internal fun ObserveWorkbenchTimelineEffects(
     snackbar: SnackbarHostState,
     bottomDockHeightPx: MutableIntState,
     reduceMotion: Boolean,
+    showConnectionStatus: Boolean = true,
 ) {
     ObserveTimelineLayoutEvidence(state.activeThreadId, handles.displayItems, handles.listState)
     ObserveReadingAnchor(handles.readingPosition, handles.displayItems)
     ObserveHistoryWindow(controller, state, handles)
-    ObserveWorkbenchNoticeSnackbar(controller, state, snackbar)
+    ObserveWorkbenchNoticeSnackbar(controller, state, snackbar, showConnectionStatus)
     ObserveTimelineFollowState(state, handles, bottomDockHeightPx, reduceMotion)
 }
 
@@ -248,9 +249,12 @@ private fun ObserveWorkbenchNoticeSnackbar(
     controller: WorkbenchController,
     state: WorkbenchUiState,
     snackbar: SnackbarHostState,
+    showConnectionStatus: Boolean,
 ) {
     val subscriptionFailure = state.streamFailureDetail?.takeIf { it.conversationId == state.activeThreadId }
-    val visibleNotice = state.notice?.takeUnless { it.startsWith("EVENTS_FAILED:") && subscriptionFailure != null }
+    val visibleNotice = state.notice?.takeUnless {
+        it.startsWith("EVENTS_FAILED:") && (subscriptionFailure != null || !showConnectionStatus)
+    }
     val historyFailure = WorkbenchHistoryFailure.fromNotice(visibleNotice)
     if (historyFailure != null) {
         ObserveCachedHistoryFailure(controller, state, snackbar, historyFailure)

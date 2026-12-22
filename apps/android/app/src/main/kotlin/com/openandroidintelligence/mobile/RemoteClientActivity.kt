@@ -1,9 +1,13 @@
 package com.openandroidintelligence.mobile
 
+import android.os.SystemClock
+import android.util.Log
 import com.openandroidintelligence.conversation.ports.SEND_RECOVERY_MS
+import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
+import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
 import kotlinx.coroutines.Job
 
-/** 首次进入后台后，只有当前用户工作能延长 Client 使用期。自动重连自身不计入。 */
+/** 进入后台后只保留用户工作和已授权待命需要的 Client。自动重连自身不计入。 */
 internal class RemoteClientActivity(
     private val account: RemoteAccountConnection,
     private val hasWork: () -> Boolean,
@@ -11,6 +15,34 @@ internal class RemoteClientActivity(
 ) {
     private var background = false
     private val observed = mutableSetOf<Job>()
+    private data class StandbyTakeover(val account: RemoteActiveAccount, val deadline: Long, val exempt: () -> Boolean)
+    private var takeover: StandbyTakeover? = null
+
+    /** 已受理的启动请求可以短时保留已有连接，手机控制仍须等待服务接管。 */
+    @Synchronized
+    fun standbyRequested(exempt: () -> Boolean) {
+        val owner = account.account.value ?: return
+        if (takeover != null || account.state.value != RemoteAccountConnectionState.CONNECTED ||
+            !account.clientWorkEnabled || !account.hostStandbyEnabled.value || !exempt()
+        ) return
+        takeover = StandbyTakeover(owner, SystemClock.elapsedRealtime() + STANDBY_TAKEOVER_TIMEOUT_MS, exempt)
+        Log.i(STANDBY_LOG, "STANDBY_CLIENT_RETAINED")
+        refresh()
+    }
+
+    @Synchronized
+    fun standbyRequestFinished() {
+        if (takeover != null) Log.i(STANDBY_LOG, "STANDBY_CLIENT_RELEASED")
+        takeover = null
+        refresh()
+    }
+
+    private fun retainingStandbyConnection(): Boolean {
+        val pending = takeover ?: return false
+        return account.account.value == pending.account && account.hostStandbyEnabled.value &&
+            account.clientFailureSnapshot.value == null && account.clientWorkEnabled &&
+            SystemClock.elapsedRealtime() < pending.deadline && pending.exempt()
+    }
 
     @Synchronized
     fun visible() {
@@ -28,7 +60,7 @@ internal class RemoteClientActivity(
     fun refresh() {
         if (!background) return
         val jobs = pending().filter { it.isActive }
-        account.setClientWorkEnabled(account.standbyActive.value || hasWork() || jobs.isNotEmpty())
+        account.setClientWorkEnabled(account.standbyActive.value || retainingStandbyConnection() || hasWork() || jobs.isNotEmpty())
         jobs.filter { observed.add(it) }.forEach { job ->
             job.invokeOnCompletion {
                 synchronized(this) { observed.remove(job) }

@@ -44,6 +44,7 @@ class RemoteRuntime(
     internal val delayFn: suspend (Long) -> Unit = { delay(it) },
     private val reconnectRandom: () -> Double = { Random.nextDouble() },
     internal val coldStartOnInit: Boolean = true,
+    internal val workbenchElapsedRealtime: () -> Long = SystemClock::elapsedRealtime,
 ) {
     internal val stateLock = Any()
     internal val diagnostics = RuntimeDiagnostics.from(context)
@@ -67,6 +68,7 @@ class RemoteRuntime(
     @Volatile internal var activeOperationJob: Job? = null
     internal var userSelectionJob: Job? = null
     internal var forcedReconnectJob: Job? = null
+    internal var activeConversationRefresh: Pair<Long, Job>? = null
     @Volatile
     internal var startupRecoveryJob: Job? = null
     internal val reconnectWorker = RemoteRuntimeReconnectWorker(scope, recoveryPolicy, reconnectRandom, delayFn)
@@ -205,6 +207,7 @@ class RemoteRuntime(
     internal val backgroundOwnership = Any()
     internal var ownerActive = false
     @Volatile internal var networkConnected = true
+    internal var controlGenerationAtLoss = 0L
     internal val networkLossEpoch = AtomicLong(0L)
     internal val handledNetworkLossEpoch = AtomicLong(0L)
     internal var workObserver: Job? = null
@@ -365,7 +368,10 @@ class RemoteRuntime(
     /** 离线态点击「离线模式 / 重试」：全程停留在会话页就地重连，严禁销毁控制器或跳回登录页。 */
     fun reconnectInPlace(): Job = reconnectInPlaceInternal(ReconnectReason.MANUAL_RETRY, forceClientControl = false)
 
-    /** 会话列表手动刷新：先退役当前数据面，再完整重建 Client 控制面与当前会话通道。 */
+    /** 刷新当前会话和工作区目录。已失效的连接先在原工作台恢复。 */
+    fun refreshActiveConversations(): Job = refreshActiveConversationsInternal()
+
+    /** 显式重建 Client 控制连接与当前会话通道。 */
     fun forceRefreshActiveConnection(): Job = reconnectInPlaceInternal(ReconnectReason.MANUAL_REFRESH, forceClientControl = true)
 
     fun refreshModels(id: String? = repository?.let(::modelThreadId)): Job = runtimeRefreshModels(id)

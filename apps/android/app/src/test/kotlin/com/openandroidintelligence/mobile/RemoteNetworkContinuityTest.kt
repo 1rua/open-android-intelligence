@@ -87,6 +87,35 @@ class RemoteNetworkContinuityTest : RemoteRuntimeRedesignTestSupport() {
     }
 
     @Test
+    fun 聊天通知服务到期时仍在前台的会话保持原连接() = runBlocking {
+        connected()
+        val old = connection.channel(PRIMARY)
+        val workbench = requireNotNull(runtime.controller.value)
+        runtime.onBackgroundSessionStopped()
+        runtime.onAppForegrounded()
+        assertTrue(workbench.state.value.isOnline)
+        assertFalse(old.closed)
+        assertSame(old, connection.channel(PRIMARY))
+        assertActive(PRIMARY, "codex")
+    }
+
+    @Test
+    fun 默认网络丢失超过一秒但原局域网仍应答时保留会话() = runBlocking {
+        val callback = connected()
+        val wifi = ShadowNetwork.newInstance(119)
+        val workbench = requireNotNull(runtime.controller.value)
+        val old = connection.channel(PRIMARY)
+        callback.onAvailable(wifi)
+        callback.onLost(wifi)
+        now.value += 1_100L
+        assertFalse("局域网仍然可达，不能按默认网络超时拆线", old.closed)
+        assertTrue(workbench.state.value.isOnline)
+        assertFalse(workbench.state.value.localSendRecoveryActive)
+        assertSame(old, connection.channel(PRIMARY))
+        assertActive(PRIMARY, "codex")
+    }
+
+    @Test
     fun 丢失后没有恢复则确认断网且新网络不等后台退避() = runBlocking {
         val callback = connected()
         val wifi = ShadowNetwork.newInstance(121)
@@ -97,6 +126,8 @@ class RemoteNetworkContinuityTest : RemoteRuntimeRedesignTestSupport() {
         assertTrue(workbench.state.value.localSendRecoveryActive)
         now.value += 999
         assertFalse(old.closed)
+        // 同时中断真实的数据通道，避免仅凭系统网络回调推断局域网也失效。
+        old.close()
         now.value += 1
         awaitAgent { it.phase == AgentConnectionPhase.OFFLINE }
         assertTrue(old.closed)
@@ -122,9 +153,11 @@ class RemoteNetworkContinuityTest : RemoteRuntimeRedesignTestSupport() {
         val weak = rememberWorkbenchBannerState(state, workspace, Loadable.Idle, false, workbench.state.value.localSendRecoveryActive)
         assertFalse(weak.offlineBannerVisible)
         assertEquals(null, weak.bannerError)
-        assertEquals(StreamHealth.RECONNECTING, weak.connectionHealth)
+        assertEquals(StreamHealth.FAILED, weak.connectionHealth)
+        assertFalse(weak.showConnectionStatus)
         val elapsed = rememberWorkbenchBannerState(state, workspace, Loadable.Idle, false, false)
         assertTrue(elapsed.offlineBannerVisible)
+        assertTrue(elapsed.showConnectionStatus)
         assertEquals(StreamHealth.FAILED, elapsed.connectionHealth)
         runtime.onNetworkAvailable()
         awaitAgent { it.phase == AgentConnectionPhase.CONNECTED }

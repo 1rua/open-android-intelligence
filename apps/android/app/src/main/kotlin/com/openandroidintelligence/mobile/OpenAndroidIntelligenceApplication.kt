@@ -108,7 +108,7 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
     override suspend fun restoreHostStandby(): StateFlow<Boolean> {
         if (backgroundRemoteRuntime.restoreForStandby() == null) return MutableStateFlow(false)
         gatewayNetworkMonitor.start()
-        return remoteHostStandbyEnabled
+        return standbyAccount.standbyActive
     }
     override fun stopHostStandby() = standbyAccount.stopHostStandby()
 
@@ -158,10 +158,7 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
             onStarting = { backgroundRemoteRuntime.onAppStarting() },
         ).also { it.start() }.visible
         if (BuildConfig.ALLOW_PHONE_CONTROL) remoteScope.launch {
-            maintainHostStandby(remoteHostStandbyEnabled, standbyAccount.standbyActive, visibility,
-                exempt = { phoneBackgroundAllowed() == true }) {
-                RemoteHostStandbyService.requestStart(this@OpenAndroidIntelligenceApplication)
-            }
+            observeStandby(visibility)
         }
         if (BuildConfig.ALLOW_PHONE_CONTROL) {
             PhoneControlNotifications(this).observe(remoteScope, visibility)
@@ -174,6 +171,18 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
                 }
             },
         )
+    }
+
+    private suspend fun observeStandby(visibility: StateFlow<Boolean>) {
+        val runtime = backgroundRemoteRuntime
+        val exempt = { phoneBackgroundAllowed() == true }
+        maintainHostStandby(remoteHostStandbyEnabled, standbyAccount.standbyActive, visibility, exempt) {
+            try {
+                RemoteHostStandbyService.requestStartAndAwaitFailure(this) { runtime.clientActivity.standbyRequested(exempt) }
+            } finally {
+                runtime.clientActivity.standbyRequestFinished()
+            }
+        }
     }
 
     private fun onRemoteVisibilityChanged(visible: Boolean) {

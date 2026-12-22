@@ -101,11 +101,13 @@ internal fun RemoteActiveWorkbenchSection(
     val recovering by remember(current) {
         current.state.map { it.localSendRecoveryActive }.distinctUntilChanged()
     }.collectAsState(initial = current.state.value.localSendRecoveryActive)
+    val quietAfterLoss = rememberWorkbenchDataLossGrace(runtime, agentConn.dataLossStartedAtMs)
+    val quietWhileProbing = agentConn.dataLossStartedAtMs == null && agentConn.phase == AgentConnectionPhase.CONNECTED && recovering
     val quickControl by runtime.quickControlState.collectAsState()
 
     WorkbenchSettingsHost { presentation ->
         var dismissedError by remember(agentConn.errorCode) { mutableStateOf(false) }
-        val bannerState = rememberWorkbenchBannerState(agentConn, workspaceCtx, workbenchThreads, dismissedError, recovering)
+        val bannerState = rememberWorkbenchBannerState(agentConn, workspaceCtx, workbenchThreads, dismissedError, quietAfterLoss || quietWhileProbing)
         RemoteWorkbenchScreenMount(
             app = app,
             runtime = runtime,
@@ -170,6 +172,7 @@ private fun RemoteWorkbenchScreenMount(
         accountAvatar = avatar.image,
         onChangeAvatar = avatar.pick,
         connectionHealth = bannerState.connectionHealth,
+        showConnectionStatus = bannerState.showConnectionStatus,
         settingsOpen = workbenchSettingsOpen,
         onSettingsOpenChange = onSettingsOpenChange,
         settingsPanel = { close -> RemoteSettings(app, presentation, close, hostOpen = workbenchSettingsOpen) },
@@ -189,6 +192,7 @@ private fun RemoteWorkbenchScreenMount(
                 onRetry = { runtime.reconnectInPlace() },
                 onDismiss = onDismissBannerError,
                 reconnecting = agentConn.reconnectingInPlace,
+                offlineReason = bannerState.offlineReason,
                 phase = agentConn.phase,
                 sessionReady = bannerState.sessionReady,
             )

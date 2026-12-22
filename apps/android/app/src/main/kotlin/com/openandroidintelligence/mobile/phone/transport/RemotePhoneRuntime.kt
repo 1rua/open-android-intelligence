@@ -7,12 +7,16 @@ import com.openandroidintelligence.gateway.remote.identity.RemoteRole
 import com.openandroidintelligence.gateway.remote.network.AuthenticatedRemotePeer
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
+import com.openandroidintelligence.gateway.remote.runtime.RemoteDataConnectionClosure
 import com.openandroidintelligence.gateway.remote.runtime.RemoteReconnectPolicy
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.mobile.RemoteRuntime
 import com.openandroidintelligence.mobile.carriers
+import com.openandroidintelligence.mobile.confirmReachable
 import com.openandroidintelligence.mobile.consumePendingNetworkLossLocked
 import com.openandroidintelligence.mobile.hasPendingNetworkLoss
+import com.openandroidintelligence.mobile.handleDataConnectionClosure
 import com.openandroidintelligence.mobile.openDiagnosticChannel
 import com.openandroidintelligence.mobile.phone.PhoneActions
 import com.openandroidintelligence.mobile.publishMainChannel
@@ -219,9 +223,9 @@ internal class RemotePhoneRuntime(
                 PhoneLocalControlUiRegistry.restoreActivity()
             }
             probing.value = target
-            PhoneProbeSchedule({ visible.value }).collect {
+            PhoneProbeSchedule().collect {
                 requireCurrent()
-                requests.receive(endpoint, dispatcher)
+                receiveOrCheckChannel(channel, requireCurrent) { requests.receive(endpoint, dispatcher) }
             }
         } finally {
             probing.value = null
@@ -230,6 +234,19 @@ internal class RemotePhoneRuntime(
                 PhoneLocalControlUiRegistry.endActivity(clearPause = replaced)
             }
         }
+    }
+
+    // 脚本没有监听或端口被拒仍表示电脑可达。仅传输失效才用独立请求复核。
+    private suspend inline fun receiveOrCheckChannel(
+        channel: RemoteRpcChannel, requireCurrent: () -> Unit, receive: () -> Boolean,
+    ): Boolean = try {
+        receive()
+    } catch (failure: RemoteRpcException) {
+        if (failure.origin == RemoteRpcFailureOrigin.LOCAL_TRANSPORT && !channel.confirmReachable()) {
+            requireCurrent()
+            runtime.handleDataConnectionClosure(RemoteDataConnectionClosure(channel.scope, "TRANSPORT_CLOSED"))
+        }
+        throw failure
     }
 
     private fun owner(active: RemoteActiveAccount, channel: RemoteRpcChannel, peer: AuthenticatedRemotePeer): String {

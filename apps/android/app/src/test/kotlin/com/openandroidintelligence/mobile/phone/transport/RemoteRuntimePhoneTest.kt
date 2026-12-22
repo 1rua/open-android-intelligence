@@ -7,7 +7,10 @@ import com.openandroidintelligence.gateway.remote.authproduction.RemoteAccountRe
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentialVault
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import com.openandroidintelligence.gateway.remote.runtime.RemoteClientFailure
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
@@ -174,6 +177,23 @@ class RemoteRuntimePhoneTest : RemoteRuntimeRedesignTestSupport() {
         assertEquals(chat.scope, stopped())
     }
 
+    @Test fun 断线后手动恢复聊天时无需再等网络回调就能接收电脑请求() = runBlocking {
+        watchProbes()
+        runtime.onAppForegrounded()
+        openPrimary()
+        val before = next()
+        standby.value = true
+        runtime.onNetworkLost()
+        assertEquals(before, stopped())
+        // 同一无线网已经恢复通信能力，系统尚未补发网络可用事件。
+        runtime.reconnectInPlace().finish()
+        assertTrue(requireNotNull(runtime.controller.value).state.value.isOnline)
+        runtime.onAppBackgrounded()
+        val after = next()
+        assertNotEquals(before, after)
+        assertEquals(connection.channel(PRIMARY).scope, after)
+    }
+
     @Test fun 无工作区时漫游仍能通信则保持待命且真实断开后按原电脑恢复() = runBlocking {
         watchProbes()
         runtime.onAppForegrounded()
@@ -200,6 +220,25 @@ class RemoteRuntimePhoneTest : RemoteRuntimeRedesignTestSupport() {
         assertNull(runtime.controller.value)
     }
 
+    @Test fun 后台控制握手成功时即使网络回调遗漏也恢复已选电脑待命() = runBlocking {
+        watchProbes()
+        runtime.onAppForegrounded()
+        runtime.restoreSessionIfAvailable().finish()
+        runtime.discover(connection.host(EMPTY_HOST)).finish()
+        val before = next()
+        standby.value = true
+        runtime.onAppBackgrounded()
+        runtime.onNetworkLost()
+        assertEquals(before, stopped())
+
+        // 已完成新一轮认证握手，系统没有再发送默认网络变更。
+        generation.value++
+        val restored = next()
+        assertNotEquals(before, restored)
+        assertEquals(before.hostDeviceId, restored.hostDeviceId)
+        assertNull(runtime.controller.value)
+    }
+
     @Test fun 无会话时允许探测已选电脑且断线自动恢复并隔离过期事件() = runBlocking {
         watchProbes()
         runtime.restoreSessionIfAvailable().finish()
@@ -222,6 +261,26 @@ class RemoteRuntimePhoneTest : RemoteRuntimeRedesignTestSupport() {
         assertEquals(restored, stopped())
         assertNull(runtime.controller.value)
         assertTrue(probes.tryReceive().isFailure)
+    }
+
+    @Test fun 锁屏时请求与独立探测都超时且未收到关闭事件也能恢复待命(): Unit = runBlocking {
+        runtime.restoreSessionIfAvailable().finish()
+        runtime.discover(connection.host(EMPTY_HOST)).finish()
+        val original = connection.channel(EMPTY_HOST)
+        val timeout = RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN, RemoteRpcFailureOrigin.LOCAL_TRANSPORT)
+        original.describeFailure = timeout
+        connection.phoneProbe = { channel, _ ->
+            // 旧通道表面仍在，新连接应当恢复向原电脑领取请求。
+            if (channel == original.scope) throw timeout
+            probes.send(channel)
+            awaitCancellation()
+        }
+        standby.value = true
+        val restored = next()
+        assertTrue(original.closed)
+        assertEquals(EMPTY_HOST, restored.hostDeviceId)
+        assertEquals(original.scope.generation + 1, restored.generation)
+        assertNull(runtime.controller.value)
     }
 
     @Test

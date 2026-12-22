@@ -4,10 +4,13 @@ import android.app.Application
 import android.app.Notification
 import android.app.Service
 import android.content.pm.ServiceInfo
+import android.content.Intent
 import android.os.Build
 import android.os.Looper
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -35,10 +38,12 @@ class RemoteHostStandbyServiceTest {
         @Volatile var releases = 0
         @Volatile var active = false
         var blockRestore: CompletableDeferred<Unit>? = null
+        var denyRestore = false
         val restored = CompletableDeferred<Unit>()
         override fun canRestoreHostStandby() = standby.value
         override suspend fun restoreHostStandby() = standby.also {
             restores++
+            if (denyRestore) throw SecurityException("测试服务接管权限被拒")
             // 模拟已进入凭据事务、直到返回前都无法被外部取消的本地恢复。
             blockRestore?.let { gate -> withContext(NonCancellable) { gate.await() } }
             active = true
@@ -101,6 +106,49 @@ class RemoteHostStandbyServiceTest {
         assertEquals(1, app.releases)
     }
 
+    @Test fun 恢复凭据期间重复启动服务复用在途恢复且结束最新启动() = runBlocking {
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) return@runBlocking
+        val app = RuntimeEnvironment.getApplication() as Owner
+        val gate = CompletableDeferred<Unit>()
+        app.blockRestore = gate
+        val controller = Robolectric.buildService(RemoteHostStandbyService::class.java).create()
+        try {
+            val service = controller.get()
+            assertTrue(service.startStandby(1))
+            withTimeout(5_000) { while (app.restores == 0) { shadowOf(Looper.getMainLooper()).idle(); delay(10) } }
+            assertTrue(service.startStandby(2))
+            gate.complete(Unit)
+            withTimeout(5_000) { app.restored.await() }
+            app.standby.value = false
+            val shadow = shadowOf(service)
+            withTimeout(5_000) { while (!shadow.isStoppedBySelf) { shadowOf(Looper.getMainLooper()).idle(); delay(10) } }
+            assertEquals("重复启动不能重新读取或取消在途凭据恢复", 1, app.restores)
+            assertEquals("授权结束时按最新一次系统启动编号停止服务", 2, shadow.stopSelfResultId)
+        } finally {
+            gate.complete(Unit)
+            controller.destroy()
+        }
+    }
+
+    @Test fun 服务异步接管权限被拒后向本次请求反馈拒绝() = runBlocking {
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) return@runBlocking
+        val app = RuntimeEnvironment.getApplication() as Owner
+        app.denyRestore = true
+        val pending = async(start = CoroutineStart.UNDISPATCHED) { RemoteHostStandbyService.requestStartAndAwaitFailure(app) }
+        val intent: Intent = requireNotNull(shadowOf(app).nextStartedService)
+        val controller = Robolectric.buildService(RemoteHostStandbyService::class.java).create()
+        try {
+            assertEquals(Service.START_STICKY, controller.get().onStartCommand(intent, 0, 2))
+            withTimeout(5_000) { while (!pending.isCompleted) { shadowOf(Looper.getMainLooper()).idle(); delay(10) } }
+            assertEquals(StandbyStart.PERMISSION_DENIED, pending.await())
+            assertFalse(app.active)
+            assertTrue(shadowOf(controller.get()).isStoppedBySelf)
+        } finally {
+            pending.cancel()
+            controller.destroy()
+        }
+    }
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test fun 退后台后才完成账号恢复时仅系统允许的应用启动且复用已经运行的服务() = runTest {
         val visible = MutableStateFlow(false)
@@ -142,10 +190,68 @@ class RemoteHostStandbyServiceTest {
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun 后台启动请求未由服务接管时继续恢复待命() = runTest {
+        val enabled = MutableStateFlow(true)
+        val running = MutableStateFlow(false)
+        val visible = MutableStateFlow(false)
+        var requests = 0
+        backgroundScope.launch {
+            maintainHostStandby(enabled, running, visible, { true }) {
+                requests++
+                StandbyStart.REQUESTED
+            }
+        }
+        runCurrent()
+        assertEquals(1, requests)
+
+        advanceTimeBy(60_000)
+        runCurrent()
+        assertTrue("系统已接收请求但服务未接管时仍需恢复待命", requests > 1)
+
+        running.value = true
+        runCurrent()
+        val requestsAtTakeover = requests
+        advanceTimeBy(60_000)
+        assertEquals("服务接管后不再请求启动", requestsAtTakeover, requests)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun 明确拒绝启动权限后切换前后台不重试直到重新授权() = runTest {
+        val enabled = MutableStateFlow(true)
+        val visible = MutableStateFlow(true)
+        var requests = 0
+        backgroundScope.launch {
+            maintainHostStandby(enabled, MutableStateFlow(false), visible, { false }) {
+                requests++
+                StandbyStart.PERMISSION_DENIED
+            }
+        }
+        runCurrent()
+        assertEquals(1, requests)
+        visible.value = false
+        runCurrent()
+        visible.value = true
+        runCurrent()
+        advanceTimeBy(60_000)
+        assertEquals("已有授权下的权限拒绝不能被切回前台清除", 1, requests)
+
+        enabled.value = false
+        runCurrent()
+        enabled.value = true
+        runCurrent()
+        assertEquals(2, requests)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test fun 系统多次临时拒绝时逐步延长重试且撤销授权可取消() = runTest {
         val allowed = MutableStateFlow(true)
         var attempts = 0
-        backgroundScope.launch { allowed.startVisibleHostStandby { attempts++; StandbyStart.RESTRICTED } }
+        backgroundScope.launch {
+            maintainHostStandby(allowed, MutableStateFlow(false), MutableStateFlow(true), { false }) {
+                attempts++
+                StandbyStart.RESTRICTED
+            }
+        }
         runCurrent()
         advanceTimeBy(2_999)
         assertEquals(2, attempts)
@@ -162,7 +268,12 @@ class RemoteHostStandbyServiceTest {
         val visible = MutableStateFlow(true)
         var attempts = 0
         var decision = StandbyStart.RESTRICTED
-        backgroundScope.launch { visible.startVisibleHostStandby { attempts++; decision } }
+        backgroundScope.launch {
+            maintainHostStandby(MutableStateFlow(true), MutableStateFlow(false), visible, { false }) {
+                attempts++
+                decision
+            }
+        }
         runCurrent()
         assertEquals(1, attempts)
         decision = StandbyStart.REQUESTED

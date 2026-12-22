@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
+import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.theme.Dimensions
@@ -34,7 +35,7 @@ internal fun WorkbenchBottomDock(
                 if (config.bottomDockHeightPx.intValue != size.height) config.bottomDockHeightPx.intValue = size.height
             },
     ) {
-        subscriptionFailure?.let { failure ->
+        visibleSubscriptionFailure(state, config.showConnectionStatus)?.let { failure ->
             ConversationFailureRow(
                 key = "subscription:${failure.conversationId}",
                 failure = failure.failure,
@@ -54,6 +55,10 @@ internal fun WorkbenchBottomDock(
         WorkbenchDockComposer(config, commandPopupDismissed, onCommandPopupDismissedChange)
     }
 }
+
+private fun visibleSubscriptionFailure(state: com.openandroidintelligence.conversation.state.WorkbenchUiState, showConnectionStatus: Boolean) =
+    state.streamFailureDetail?.takeIf { it.conversationId == state.activeThreadId &&
+        (showConnectionStatus || it.failure.origin != ConversationFailureOrigin.LOCAL_TRANSPORT) }
 
 @Composable
 private fun WorkbenchDockComposer(

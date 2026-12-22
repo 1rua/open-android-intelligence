@@ -1,0 +1,67 @@
+package com.openandroidintelligence.mobile
+
+import com.openandroidintelligence.conversation.remote.EndpointKey
+import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import com.openandroidintelligence.mobile.diagnostics.WorkbenchConnectionTrace.ReconnectReason
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+
+/** 列表刷新和横幅重试共享恢复入口，在线时先确认原通道仍可达。 */
+internal fun RemoteRuntime.refreshActiveConversationsInternal(): Job = synchronized(selectionRequestLock) {
+    userSelectionJob?.takeUnless { it.isCompleted }?.let { return it }
+    val target = currentRefreshTarget() ?: return recoverForConversationRefresh()
+    activeConversationRefresh?.takeIf { (generation, job) ->
+        generation == target.generation && !job.isCompleted
+    }?.let { return it.second }
+    scope.launch(start = CoroutineStart.LAZY) { refreshConversationsFor(target) }.also {
+        activeConversationRefresh = target.generation to it
+    }
+}.also { it.start() }
+
+private data class ConversationRefreshTarget(
+    val generation: Long,
+    val account: RemoteActiveAccount?,
+    val workspace: EndpointKey?,
+    val controller: WorkbenchController,
+    val channel: RemoteRpcChannel,
+)
+
+private fun RemoteRuntime.currentRefreshTarget(): ConversationRefreshTarget? {
+    val state = agentConnection.value
+    val current = controller.value ?: return null
+    val opened = channel ?: return null
+    if (state.phase != AgentConnectionPhase.CONNECTED || repository?.carrier?.channel !== opened ||
+        hotRepository?.isOnline != true || hasPendingNetworkLoss()
+    ) return null
+    return ConversationRefreshTarget(switchGeneration.get(), state.account, workspaceContext.value.activeWorkspace, current, opened)
+}
+
+private fun RemoteRuntime.ownsRefreshSelection(target: ConversationRefreshTarget) =
+    switchGeneration.get() == target.generation && agentConnection.value.account == target.account &&
+        workspaceContext.value.activeWorkspace == target.workspace && controller.value === target.controller
+
+private suspend fun RemoteRuntime.refreshConversationsFor(target: ConversationRefreshTarget) {
+    val reachable = target.channel.confirmReachable()
+    val followUp = synchronized(selectionRequestLock) {
+        // 探测期间的用户切换优先；迟到的探测结果只能操作原选择。
+        if (!ownsRefreshSelection(target)) return
+        if (currentRefreshTarget() != target) {
+            return@synchronized recoverForConversationRefresh()
+        }
+        if (!reachable) {
+            val reason = "CONNECTION_FAILED"
+            noteWorkbenchDataLoss(target.channel, reason)
+            target.controller.setRemoteConversationOnline(false, recoveryWindow(reason, foreground))
+            return@synchronized recoverForConversationRefresh()
+        }
+        target.controller.refreshThreads()
+        hydrateWorkspaces(force = true)
+    }
+    followUp.join()
+}
+
+private fun RemoteRuntime.recoverForConversationRefresh() =
+    reconnectInPlaceInternal(ReconnectReason.MANUAL_REFRESH, forceClientControl = false)

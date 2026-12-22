@@ -64,6 +64,7 @@ internal fun RemoteWorkbenchNotices(
     reconnecting: Boolean = false,
     phase: AgentConnectionPhase? = null,
     sessionReady: Boolean = false,
+    offlineReason: String? = null,
 ) {
     val reduceMotion = LocalMotionPolicy.current.isReduced
     val effectiveError = error?.takeUnless {
@@ -78,38 +79,51 @@ internal fun RemoteWorkbenchNotices(
         AnimatedVisibility(visible = offline,
             enter = expandVertically(MotionSpecs.emphasized(reduceMotion)) + fadeIn(MotionSpecs.fade(reduceMotion)),
             exit = shrinkVertically(MotionSpecs.emphasized(reduceMotion)) + fadeOut(MotionSpecs.fade(reduceMotion))) {
-            val stateColors = LocalAppStateColors.current
-            Surface(color = stateColors.warningContainer, contentColor = stateColors.onWarningContainer,
-                shape = RoundedCornerShape(AppRadius.Card),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = Dimensions.ScreenHorizontal, vertical = Dimensions.SpaceSmall)) {
-                Row(Modifier.padding(start = Dimensions.SpaceMedium, end = Dimensions.SpaceSmall,
-                    top = Dimensions.SpaceSmall, bottom = Dimensions.SpaceSmall), verticalAlignment = Alignment.CenterVertically) {
-                    if (reconnecting) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(Dimensions.SmallIcon),
-                            strokeWidth = Dimensions.StrokeMedium,
-                            color = stateColors.onWarningContainer,
-                        )
-                    } else {
-                        Icon(Icons.Default.CloudOff, contentDescription = null, modifier = Modifier.size(Dimensions.SmallIcon))
-                    }
-                    Text(
-                        text = stringResource(
-                            if (reconnecting) UiR.string.conn_status_reconnecting_in_place
-                            else UiR.string.conn_status_offline_mode_hint
-                        ),
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.weight(1f).padding(horizontal = Dimensions.SpaceSmall),
-                    )
-                    TextButton(onClick = onRetry, enabled = !reconnecting) {
-                        Text(stringResource(UiR.string.conn_action_reconnect))
-                    }
-                }
-            }
+            WorkbenchOfflineNotice(reconnecting, offlineReason, onRetry)
         }
         effectiveError?.let {
             OperationNoticeBanner(remoteConnectionFailureText(it), onDismiss, onRetry = onRetry,
                 modifier = Modifier.padding(horizontal = Dimensions.TimelineHorizontal))
         }
     }
+}
+
+@Composable
+private fun WorkbenchOfflineNotice(reconnecting: Boolean, reason: String?, onRetry: () -> Unit) {
+    val stateColors = LocalAppStateColors.current
+    Surface(color = stateColors.warningContainer, contentColor = stateColors.onWarningContainer,
+        shape = RoundedCornerShape(AppRadius.Card),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = Dimensions.ScreenHorizontal, vertical = Dimensions.SpaceSmall)) {
+        Row(Modifier.padding(start = Dimensions.SpaceMedium, end = Dimensions.SpaceSmall,
+            top = Dimensions.SpaceSmall, bottom = Dimensions.SpaceSmall), verticalAlignment = Alignment.CenterVertically) {
+            if (reconnecting) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(Dimensions.SmallIcon),
+                    strokeWidth = Dimensions.StrokeMedium,
+                    color = stateColors.onWarningContainer,
+                )
+            } else {
+                Icon(Icons.Default.CloudOff, contentDescription = null, modifier = Modifier.size(Dimensions.SmallIcon))
+            }
+            Column(modifier = Modifier.weight(1f).padding(horizontal = Dimensions.SpaceSmall)) {
+                Text(
+                    text = stringResource(if (reconnecting) UiR.string.conn_status_reconnecting_in_place else UiR.string.conn_status_offline_mode_hint),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                reason?.let { Text(remoteWorkbenchOfflineReason(it), style = MaterialTheme.typography.bodySmall) }
+            }
+            TextButton(onClick = onRetry, enabled = !reconnecting) {
+                Text(stringResource(UiR.string.conn_action_reconnect))
+            }
+        }
+    }
+}
+
+@Composable
+private fun remoteWorkbenchOfflineReason(code: String): String = when (code) {
+    "AUTH_INVALID", "TOKEN_EXPIRED" -> stringResource(UiR.string.conn_status_renewing_credentials)
+    "CLIENT_CLOSED" -> stringResource(UiR.string.conv_failure_local_transport)
+    "TRANSPORT_CLOSED", "WS_CLOSED", "RTC_CLOSED", "SERVER_SHUTDOWN", "CONNECTION_REPLACED" ->
+        stringResource(UiR.string.conv_state_stream_disconnected)
+    else -> remoteConnectionFailureText(code)
 }

@@ -43,7 +43,6 @@ internal suspend fun RemoteRuntime.switchWorkspaceControllerLocked(
         validatePreparedWorkspace(target, selectionTicket, preparedHost)
         withContext(NonCancellable) {
             retireBeforeWorkspaceInstall(sameLocalScope, preparedHost)
-            if (!hasPendingNetworkLoss()) networkConnected = true
             publishPreparedHost(preparedHost)
             publishOnlineWorkspace(target, preparation.ownedScope, handles, binding, initialThreadId)
         }

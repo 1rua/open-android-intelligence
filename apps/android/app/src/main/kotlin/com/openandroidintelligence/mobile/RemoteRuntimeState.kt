@@ -50,14 +50,12 @@ internal suspend fun RemoteRuntime.consumePendingNetworkLossLocked(targetEpoch: 
     if (targetEpoch <= handledNetworkLossEpoch.get()) return false
     withContext(NonCancellable) {
         try {
-            if (hotRepository?.isOnline == true) {
-                detachOnlineWorkspaceInPlace(StreamHealth.RECONNECTING)
-            }
-            closeChannelOnly()
+            retireDataConnectionForRecovery("NETWORK_LOSS_CLEANUP_FAILED")
         } finally {
             handledNetworkLossEpoch.updateAndGet { current -> maxOf(current, targetEpoch) }
         }
     }
+    currentCoroutineContext().ensureActive()
     return true
 }
 
@@ -70,8 +68,12 @@ internal fun RemoteRuntime.updateLayerStates(
 ) {
     synchronized(stateLock) {
         val prevWorkspace = mutableWorkspaceContext.value
-        val nextAgent = agentTransform(mutableAgentConnection.value)
+        val prevAgent = mutableAgentConnection.value
+        val transformed = agentTransform(prevAgent)
         val nextWorkspace = workspaceTransform(prevWorkspace)
+        val nextAgent = if (shouldClearWorkbenchDataLoss(prevAgent, transformed, prevWorkspace, nextWorkspace)) {
+            transformed.copy(dataLossStartedAtMs = null, dataLossReason = null)
+        } else transformed
         val agentKey = nextWorkspace.agentKey
         val workspaceCatalogChanged = nextWorkspace.agentKey != prevWorkspace.agentKey ||
             nextWorkspace.workspaces != prevWorkspace.workspaces ||
@@ -86,6 +88,25 @@ internal fun RemoteRuntime.updateLayerStates(
         mutableAgentConnection.value = nextAgent
         mutableWorkspaceContext.value = nextWorkspace
         mutableState.value = synthesizeLegacyState(nextAgent, nextWorkspace)
+    }
+}
+
+private fun shouldClearWorkbenchDataLoss(previous: AgentConnectionState, next: AgentConnectionState,
+    previousWorkspace: WorkspaceContextState, nextWorkspace: WorkspaceContextState): Boolean =
+    next.account != previous.account || previousWorkspace.activeWorkspace != nextWorkspace.activeWorkspace ||
+        next.phase == AgentConnectionPhase.AUTH_REVOKED || next.phase == AgentConnectionPhase.DISCONNECTED ||
+        next.phase == AgentConnectionPhase.CONNECTED && previous.phase != AgentConnectionPhase.CONNECTED
+
+/** 只记录当前工作区首次真正失联，自动退避和手动重试不得重新计算宽限期。 */
+internal fun RemoteRuntime.noteWorkbenchDataLoss(expectedChannel: RemoteRpcChannel? = null, reason: String? = null) {
+    synchronized(stateLock) {
+        if (expectedChannel != null && channel !== expectedChannel) return
+        if (mutableWorkspaceContext.value.activeWorkspace == null || controller.value == null) return
+        updateLayerStates(agentTransform = { current ->
+            if (current.dataLossStartedAtMs == null && current.phase == AgentConnectionPhase.CONNECTED) {
+                current.copy(dataLossStartedAtMs = workbenchElapsedRealtime(), dataLossReason = reason)
+            } else current
+        })
     }
 }
 

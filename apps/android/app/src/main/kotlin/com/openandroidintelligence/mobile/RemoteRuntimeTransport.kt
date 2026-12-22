@@ -43,6 +43,8 @@ internal fun RemoteRuntime.publishMainChannel(opened: RemoteRpcChannel, availabl
         channel = opened
         remotePhone?.channelChanged(opened)
         activeCarriers = available
+        // 已认证通道本身就能确认恢复；更晚到达的断网事件仍优先。
+        if (!hasPendingNetworkLoss()) publishNetworkAvailability(true, false)
     }
     workspaceHydration.clearFreshness()
     observeChannelTransport(opened)
