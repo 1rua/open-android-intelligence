@@ -440,20 +440,23 @@ class RemoteRuntime(
     fun reloadDebounceSettings() = runtimeReloadDebounceSettings()
 
     internal val networkContinuity by lazy {
-        RemoteNetworkContinuity(scope, delayFn, ::monitoredChannel, { controller.value },
+        RemoteNetworkContinuity(scope, delayFn, ::monitoredChannel, ::monitoredWorkbench,
             ::onNetworkLost, ::onNetworkAvailable, workbenchElapsedRealtime)
     }
 
     internal fun monitorDefaultNetwork() = networkContinuity.monitor(context)
 
-    /** 没有工作区时，已认证的待命通道同样先确认是否仍可通信，避免一次路由切换打断正在交付的操作。 */
+    /** 离线控制器只展示本地镜像，手机待命探测成功不能代替聊天重新挂载。 */
+    private fun monitoredWorkbench() = controller.value?.takeIf {
+        agentConnection.value.phase == AgentConnectionPhase.CONNECTED &&
+            hotRepository?.isOnline == true && repository?.carrier?.channel === channel
+    }
+
+    /** 已认证的待命通道同样先确认是否仍可通信，避免一次路由切换打断正在交付的操作。 */
     private fun monitoredChannel(): RemoteRpcChannel? {
         val current = channel ?: return null
         if (hasPendingNetworkLoss()) return null
-        if (agentConnection.value.phase == AgentConnectionPhase.CONNECTED) return current
-        if (controller.value != null) return null
-        val selected = remotePhone?.connected?.value ?: return null
-        return current.takeIf { selected.account == accountRuntime.account.value && selected.hostId == it.scope.hostDeviceId }
+        return current.takeIf { monitoredWorkbench() != null || remotePhone?.usesChannel(it) == true }
     }
 
     fun onNetworkAvailable(routeChanged: Boolean = false) = runtimeOnNetworkAvailable(routeChanged)

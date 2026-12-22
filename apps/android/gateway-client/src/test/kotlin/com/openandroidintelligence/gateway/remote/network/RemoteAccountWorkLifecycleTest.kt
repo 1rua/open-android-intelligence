@@ -7,6 +7,7 @@ import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.remote.runtime.objectValue
 import com.openandroidintelligence.gateway.remote.runtime.requiredText
 import java.io.IOException
+import java.nio.file.Files
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
@@ -123,6 +124,39 @@ class RemoteAccountWorkLifecycleTest {
             assertTrue(runtime.setHostStandbyEnabled(active, false))
             assertNull("撤销授权后不能借重试再次激活", runtime.restoreForStandby())
             assertFalse(runtime.standbyActive.value)
+        }
+    }
+
+    @Test
+    fun 暂时无法读取角色终态时待命须等待原授权重新核验() = runBlocking {
+        val storage = Files.createTempDirectory("standby-role-terminal")
+        Fixture(credentialsDirectory = storage).use { fixture ->
+            fixture.heartbeatIntervalMs = 60_000
+            fixture.login()
+            val runtime = fixture.runtime
+            await { runtime.state.value == RemoteAccountConnectionState.CONNECTED }
+            val active = requireNotNull(runtime.account.value)
+            assertTrue(runtime.setHostStandbyEnabled(active, true))
+            // 用目录暂时挡住终态文件，让真实的凭据读入口报 IO 错误。
+            val blocked = Files.createDirectory(storage.resolve("remote-role-terminal.bin"))
+            val alreadyRestored = runCatching { runtime.restoreForStandby() }
+            assertFalse(runtime.standbyActive.value)
+
+            fixture.restartAccountProcess(restore = false)
+            val cold = fixture.runtime
+            val afterRestart = runCatching { cold.restoreForStandby() }
+            assertFalse(cold.standbyActive.value)
+            assertNull(cold.account.value)
+            assertTrue("已恢复进程应将暂时读取失败交给服务重试", alreadyRestored.exceptionOrNull() is IOException)
+            assertTrue("冷进程应将暂时读取失败交给服务重试", afterRestart.exceptionOrNull() is IOException)
+
+            Files.move(blocked, storage.resolve("standby-test-read-block"))
+            assertEquals(active, cold.restoreForStandby())
+            assertTrue(cold.standbyActive.value)
+            assertTrue(cold.setHostStandbyEnabled(active, false))
+            Files.move(storage.resolve("standby-test-read-block"), blocked)
+            assertNull("明确关闭授权后无须读取终态或重试", cold.restoreForStandby())
+            assertFalse(cold.standbyActive.value)
         }
     }
 

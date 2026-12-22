@@ -112,7 +112,6 @@ internal suspend fun RemoteRuntime.connectAndUpgradeCurrentWorkspaceLocked(
     val ticket = switchGeneration.get()
     val key = targetWorkspace.endpoint.key
     retireReplacingDataConnection(forceFreshChannel, closeReason)
-    val standby = channel?.takeIf { remotePhone?.ownsIdleChannel(it) == true }
     val nextChannel = obtainRecoveryChannel(key.hostId, forceFreshChannel, closeReason, retryStaleClientControl)
     var installed = false
     try {
@@ -137,14 +136,14 @@ internal suspend fun RemoteRuntime.connectAndUpgradeCurrentWorkspaceLocked(
     } finally {
         // 通道已建立但工作区仍未就绪时不得留下可发送的半挂载状态。
         if (!installed && channel === nextChannel) {
-            withContext(NonCancellable) { rollbackWorkspaceRecovery(nextChannel, standby) }
+            withContext(NonCancellable) { rollbackWorkspaceRecovery(nextChannel) }
         }
     }
 }
 
-private suspend fun RemoteRuntime.rollbackWorkspaceRecovery(opened: RemoteRpcChannel, standby: RemoteRpcChannel?) {
-    // 工作区挂载失败只释放聊天持有的资源，借用中的待命通道仍需交付手机回执。
-    if (opened === standby && !hasPendingNetworkLoss()) {
+private suspend fun RemoteRuntime.rollbackWorkspaceRecovery(opened: RemoteRpcChannel) {
+    // 待命也可能在工作区挂载期间首次拿到新通道，回滚时以当前持有者为准。
+    if (!hasPendingNetworkLoss() && remotePhone?.retainForStandby(opened) == true) {
         logWorkspaceCleanupFailure("WORKSPACE_RECOVERY_ROLLBACK_FAILED") {
             detachOnlineWorkspaceInPlace(StreamHealth.RECONNECTING)
         }

@@ -114,20 +114,12 @@ class RemoteHostStandbyService : Service() {
         }
         // 系统黏性重建时先按时提交前台通知，再从当前加密凭据恢复；退出或收到终态会结束服务。
         synchronized(ownershipLock) { activeOwner = ownership }
-        observing = scope.launch { observeStandby() }
+        observing = scope.launch { observeStandby(restartedBySystem = intent == null) }
         return START_STICKY
     }
 
-    private suspend fun observeStandby() {
-        val standby = runWorkspaceOperation(onFailure = { failure ->
-            val outcome = when (failure) {
-                is SecurityException -> StandbyStart.PERMISSION_DENIED
-                is IOException, is RemoteIdentityLockedException, is TimeoutCancellationException -> StandbyStart.RESTRICTED
-                else -> StandbyStart.UNAVAILABLE
-            }
-            startupFailed(latestRequestId, latestStartId, outcome, failure)
-            return
-        }) { withContext(Dispatchers.IO) { (application as RemoteStandbyOwner).restoreHostStandby() } }
+    private suspend fun observeStandby(restartedBySystem: Boolean) {
+        val standby = restoreStandby(restartedBySystem) ?: return
         if (!standby.value) {
             startupFailed(latestRequestId, latestStartId, StandbyStart.UNAVAILABLE)
             return
@@ -137,14 +129,41 @@ class RemoteHostStandbyService : Service() {
         stopSelfResult(latestStartId)
     }
 
+    private suspend fun restoreStandby(restartedBySystem: Boolean): StateFlow<Boolean>? {
+        val retries = RemoteReconnectPolicy(jitterRatio = 0.0)
+        var attempt = 0
+        while (true) {
+            val standby = runWorkspaceOperation<StateFlow<Boolean>?>(onFailure = { failure ->
+                val outcome = when (failure) {
+                    is SecurityException -> StandbyStart.PERMISSION_DENIED
+                    is IOException, is RemoteIdentityLockedException, is TimeoutCancellationException -> StandbyStart.RESTRICTED
+                    else -> StandbyStart.UNAVAILABLE
+                }
+                if (!restartedBySystem || outcome != StandbyStart.RESTRICTED) {
+                    startupFailed(latestRequestId, latestStartId, outcome, failure)
+                    return null
+                }
+                // 冷进程尚未发布授权，系统重建的服务持有通知时自行退避并重新核验。
+                logStartupFailure(outcome, failure)
+                null
+            }) { withContext(Dispatchers.IO) { (application as RemoteStandbyOwner).restoreHostStandby() } }
+            if (standby != null) return standby
+            delay(retries.delayMs(attempt++))
+        }
+    }
+
     private fun startupFailed(requestId: Long, startId: Int, outcome: StandbyStart, failure: Throwable? = null): Int {
-        // 只记录失败分类与异常类型，避免系统异常文本包含用户数据。
-        val failureType = failure?.let { " ${it.javaClass.simpleName}" }.orEmpty()
-        Log.w(STANDBY_LOG, "STANDBY_${outcome.name}$failureType")
+        logStartupFailure(outcome, failure)
         stopSelfResult(startId)
         val receiver = synchronized(ownershipLock) { pendingStart?.takeIf { it.id == requestId }?.failure }
         receiver?.complete(outcome)
         return START_NOT_STICKY
+    }
+
+    private fun logStartupFailure(outcome: StandbyStart, failure: Throwable?) {
+        // 只记录失败分类与异常类型，避免系统异常文本包含用户数据。
+        val failureType = failure?.let { " ${it.javaClass.simpleName}" }.orEmpty()
+        Log.w(STANDBY_LOG, "STANDBY_${outcome.name}$failureType")
     }
     override fun onDestroy() {
         // 凭据读取可能晚于 onDestroy 完成。旧实例只在所有子任务退役且没有新实例接管时释放待命。

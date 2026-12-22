@@ -151,6 +151,16 @@ class RemoteCredentialVault internal constructor(
         }
         state.failures.copy(clientStop = terminal?.client ?: state.failures.clientStop)
     }
+
+    /** 已知拒绝直接生效，只有待命服务可按读取失败的原因再次核验。 */
+    internal fun readStandbyRoleFailures(account: RemoteActiveAccount): RoleFailures = locked {
+        val state = load()
+        check(state.active == account) { "REMOTE_AUTHORIZATION_SUPERSEDED" }
+        val failures = state.failures
+        if (failures.clientStop != null || failures.clientRegistration != null) return@locked failures
+        failures.copy(clientStop = loadRoleTerminal(account)?.client)
+    }
+
     internal fun stopClientUntilLogin(account: RemoteActiveAccount, code: String) = locked {
         val state = load()
         if (state.active != account) return@locked
@@ -210,8 +220,9 @@ class RemoteCredentialVault internal constructor(
     private data class RoleTerminal(val epoch: Long, val account: String,
         val client: String? = null)
     private fun loadRoleTerminal(account: RemoteActiveAccount): RoleTerminal? {
-        val bytes = roleTerminal.readCredential({
-            check(!roleTerminal.baseFile.exists()) { ROLE_TERMINAL_UNAVAILABLE }
+        val bytes = roleTerminal.readCredential({ failure ->
+            // 已有文件暂时不可读时保留 IO 类型，只有真正缺失才表示没有终态。
+            if (roleTerminal.baseFile.exists()) throw failure
             return null
         }) { it }
         val value = RemoteWireJson.decode(bytes).objectValue()

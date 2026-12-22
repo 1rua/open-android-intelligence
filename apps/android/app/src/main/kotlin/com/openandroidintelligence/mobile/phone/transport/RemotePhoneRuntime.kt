@@ -58,6 +58,7 @@ internal class RemotePhoneRuntime(
     private var lastOwner: String? = null
     @Volatile private var opening: Job? = null
     @Volatile private var idle: RemoteRpcChannel? = null
+    @Volatile private var polling: Session? = null
 
     fun start(scope: CoroutineScope = CoroutineScope(runtime.scope.coroutineContext + Dispatchers.IO)) {
         scope.launch {
@@ -92,6 +93,19 @@ internal class RemotePhoneRuntime(
     fun interruptOpening() { opening?.cancel() }
 
     fun ownsIdleChannel(channel: RemoteRpcChannel) = idle === channel && runtime.repository == null
+
+    /** 同一台电脑也可能刚换过通道，只有实际持有本次连接的探测任务才能继续交付。 */
+    fun usesChannel(channel: RemoteRpcChannel): Boolean {
+        val session = polling
+        return published.value === channel && (idle === channel ||
+            session?.channel === channel && current(session.access, channel.scope.hostDeviceId))
+    }
+
+    fun retainForStandby(channel: RemoteRpcChannel): Boolean {
+        if (!usesChannel(channel)) return false
+        idle = channel
+        return true
+    }
 
     fun adoptedByChat(channel: RemoteRpcChannel) {
         if (idle === channel) idle = null
@@ -222,12 +236,14 @@ internal class RemotePhoneRuntime(
                 lastOwner = owner
                 PhoneLocalControlUiRegistry.restoreActivity()
             }
+            polling = Session(access, target, channel)
             probing.value = target
             PhoneProbeSchedule().collect {
                 requireCurrent()
                 receiveOrCheckChannel(channel, requireCurrent) { requests.receive(endpoint, dispatcher) }
             }
         } finally {
+            polling = null
             probing.value = null
             withContext(NonCancellable + Dispatchers.Main.immediate) {
                 val replaced = account.account.value != access.account || selected.value != target

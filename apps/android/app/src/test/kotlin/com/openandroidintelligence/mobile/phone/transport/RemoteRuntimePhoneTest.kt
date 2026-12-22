@@ -283,6 +283,50 @@ class RemoteRuntimePhoneTest : RemoteRuntimeRedesignTestSupport() {
         assertNull(runtime.controller.value)
     }
 
+    @Test fun 恢复中新通道已在交付状态时聊天挂载失败仍需返回原回执() = runBlocking {
+        PhoneScriptInteropTest.Script().use { script ->
+            connection.clientDeviceId = java.util.UUID.randomUUID().toString()
+            watchProbes()
+            runtime.onAppForegrounded()
+            openPrimary()
+            assertEquals(connection.channel(PRIMARY).scope, next())
+            standby.value = true
+            runtime.onAppBackgrounded()
+            val delivering = CompletableDeferred<RemoteRpcConnectionScope>()
+            val release = CompletableDeferred<Unit>()
+            val acknowledged = CompletableDeferred<Unit>()
+            val start = script.command(fields("op" to "start", "action" to "phone.status", "deviceId" to connection.clientDeviceId))
+            assertEquals(true, JsonFields.bool(start, "ready"))
+            connection.phoneProbe = { channel, params ->
+                if (JsonFields.string(params, "path") == "/oai/result") {
+                    delivering.complete(channel)
+                    release.await()
+                }
+                // 脚本通过单个输入流串行处理命令，等回执响应完整读完再向脚本取最终结果。
+                script.loopback(channel, params).also { response ->
+                    if (release.isCompleted && JsonFields.bool(response, "done") == true) acknowledged.complete(Unit)
+                }
+            }
+            // 新通道已认证并领取了任务，工作区尚未挂载本地附件。
+            connection.workspaceHook = { withTimeout(TEST_TIMEOUT) { delivering.await() } }
+            keyCreationHook = { throw java.security.ProviderException("LOCAL_ATTACHMENT_KEY_FAILED") }
+            try {
+                runtime.reconnectInPlace().finish()
+                val shared = connection.channel(PRIMARY)
+                assertEquals(withTimeout(TEST_TIMEOUT) { delivering.await() }, shared.scope)
+                assertFalse(requireNotNull(runtime.controller.value).state.value.isOnline)
+                assertFalse("聊天挂载失败不能中断同一通道的回执", shared.closed)
+            } finally {
+                keyCreationHook = {}
+                connection.workspaceHook = {}
+                release.complete(Unit)
+            }
+            withTimeout(TEST_TIMEOUT) { acknowledged.await() }
+            val result = script.command(fields("op" to "finish"))
+            assertEquals(if (BuildConfig.ALLOW_PHONE_CONTROL) "completed" else "denied", result.text("state"))
+        }
+    }
+
     @Test fun 聊天挂载失败不能拆掉已在领取请求的待命通道(): Unit = runBlocking {
         watchProbes()
         runtime.onAppForegrounded()
@@ -301,6 +345,19 @@ class RemoteRuntimePhoneTest : RemoteRuntimeRedesignTestSupport() {
             runtime.reconnectInPlace().finish()
             assertFalse(requireNotNull(runtime.controller.value).state.value.isOnline)
             assertFalse("聊天故障不能取消手机请求", borrowed.closed)
+            assertTrue(ended.tryReceive().isFailure)
+            // 已有离线工作台时，切换系统默认网络也必须先核实待命通道。
+            runtime.monitorDefaultNetwork().start()
+            val callback = shadowOf(context.getSystemService(ConnectivityManager::class.java)).networkCallbacks.single()
+            val first = ShadowNetwork.newInstance(311)
+            callback.onAvailable(first)
+            runtime.activeOperationJob?.finish()
+            callback.onLost(first)
+            assertFalse("工作台未挂回时仍需保留健康待命", borrowed.closed)
+            callback.onAvailable(ShadowNetwork.newInstance(312))
+            // 等本次网络回调触发的恢复失败后，再解除故障并手动重试。
+            runtime.activeOperationJob?.finish()
+            assertFalse(requireNotNull(runtime.controller.value).state.value.isOnline)
             assertTrue(ended.tryReceive().isFailure)
         } finally {
             keyCreationHook = {}

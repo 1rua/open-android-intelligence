@@ -15,6 +15,7 @@ import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -73,6 +74,7 @@ class RemoteClientControlLifecycleTest {
         private val reconnectPolicy: RemoteReconnectPolicy = RemoteReconnectPolicy(),
         private val reconnectRandom: () -> Double = { 0.5 },
         private val beforePresenceResponse: (Int) -> Unit = {},
+        credentialsDirectory: Path = Files.createTempDirectory("remote-control-lifecycle"),
     ) : AutoCloseable {
         val server = MockWebServer()
         val parent = CoroutineScope(SupervisorJob() + dispatcher)
@@ -177,7 +179,7 @@ class RemoteClientControlLifecycleTest {
             server.start()
             origin = server.url("/").toString().removeSuffix("/")
             deviceName = RemoteInstallationIdentityStore.defaultDeviceName(RuntimeEnvironment.getApplication())
-            vault = RemoteCredentialVault(Files.createTempDirectory("remote-control-lifecycle").toFile(), protector)
+            vault = RemoteCredentialVault(credentialsDirectory.toFile(), protector)
             runtime = newRuntime()
         }
         private fun refresh(request: RecordedRequest): MockResponse {

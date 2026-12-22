@@ -7,6 +7,8 @@ import android.content.pm.ServiceInfo
 import android.content.Intent
 import android.os.Build
 import android.os.Looper
+import java.io.IOException
+import java.time.Duration
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
@@ -38,12 +40,14 @@ class RemoteHostStandbyServiceTest {
         @Volatile var releases = 0
         @Volatile var active = false
         var blockRestore: CompletableDeferred<Unit>? = null
+        var failFirstRestore = false
         var denyRestore = false
         val restored = CompletableDeferred<Unit>()
         override fun canRestoreHostStandby() = standby.value
         override suspend fun restoreHostStandby() = standby.also {
             restores++
             if (denyRestore) throw SecurityException("测试服务接管权限被拒")
+            if (failFirstRestore && restores == 1) throw IOException("测试凭据暂时无法读取")
             // 模拟已进入凭据事务、直到返回前都无法被外部取消的本地恢复。
             blockRestore?.let { gate -> withContext(NonCancellable) { gate.await() } }
             active = true
@@ -104,6 +108,40 @@ class RemoteHostStandbyServiceTest {
             assertEquals(1, app.restores)
         } finally { controller.destroy() }
         assertEquals(1, app.releases)
+    }
+
+    @Test fun 系统重建的服务持有通知并在暂时读失败后恢复原授权() = runBlocking {
+        val app = RuntimeEnvironment.getApplication() as Owner
+        val verified = CompletableDeferred<Unit>()
+        app.failFirstRestore = true
+        app.blockRestore = verified
+        val controller = Robolectric.buildService(RemoteHostStandbyService::class.java).create()
+        try {
+            val service = controller.get()
+            if (!service.startStandby(9)) return@runBlocking
+            val shadow = shadowOf(service)
+            val main = shadowOf(Looper.getMainLooper())
+            withTimeout(5_000) {
+                while (app.restores < 2 && !shadow.isStoppedBySelf) {
+                    main.idleFor(Duration.ofSeconds(1))
+                    delay(10)
+                }
+            }
+            assertFalse("暂时读失败后应留在已有通知的服务内重试", shadow.isStoppedBySelf)
+            assertNotNull(shadow.lastForegroundNotification)
+            assertFalse("新一轮读取完成前不得发布待命", app.active)
+
+            verified.complete(Unit)
+            withTimeout(5_000) { app.restored.await() }
+            assertTrue(app.active)
+            app.standby.value = false
+            withTimeout(5_000) { while (!shadow.isStoppedBySelf) { main.idle(); delay(10) } }
+            assertEquals(9, shadow.stopSelfResultId)
+            assertEquals("明确撤权后不再进行凭据读取", 2, app.restores)
+        } finally {
+            verified.complete(Unit)
+            controller.destroy()
+        }
     }
 
     @Test fun 恢复凭据期间重复启动服务复用在途恢复且结束最新启动() = runBlocking {

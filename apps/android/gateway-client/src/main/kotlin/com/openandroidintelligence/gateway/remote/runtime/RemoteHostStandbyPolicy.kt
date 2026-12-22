@@ -7,6 +7,7 @@ import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentia
 import com.openandroidintelligence.gateway.remote.authproduction.REMOTE_HOST_STANDBY_RECORD
 import com.openandroidintelligence.gateway.remote.identity.RemoteIdentityScope
 import com.openandroidintelligence.gateway.remote.identity.RemoteRole
+import com.openandroidintelligence.gateway.remote.identity.RemoteRoleCredential
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,25 +31,26 @@ internal class RemoteHostStandbyPolicy(
         mutableActive.value = running && mutableEnabled.value
     }
 
-    fun canRestore() = readOrDeny { vault.activeAccount()?.let(::readStoredStandby) == true }
+    fun canRestore() = readOrDeny { vault.activeAccount()?.let(::readStoredStandby) != null }
 
-    fun hasStoredStandby(active: RemoteActiveAccount) = readOrDeny { readStoredStandby(active) }
+    fun hasStoredStandby(active: RemoteActiveAccount) = readOrDeny { readStoredStandby(active) != null }
 
-    /** 服务重新接管时保留读取失败类型，让暂时失败仍能重新核验原授权。 */
-    fun readStoredStandby(active: RemoteActiveAccount): Boolean =
-        vault.readActiveRecord(active, REMOTE_HOST_STANDBY_RECORD)?.decodeToString() == active.epoch.toString() &&
-            hasClient(active)
+    /** 核验本次持久授权，保留读取失败的类型，并将已核验的凭据交给冷恢复。 */
+    fun readStoredStandby(active: RemoteActiveAccount): RemoteRoleCredential? {
+        if (vault.readActiveRecord(active, REMOTE_HOST_STANDBY_RECORD)?.decodeToString() != active.epoch.toString()) return null
+        return readClient(active)
+    }
 
-    private fun hasClient(active: RemoteActiveAccount): Boolean {
-        val failures = vault.roleFailures(active)
-        if (failures.clientStop != null || failures.clientRegistration != null) return false
+    private fun readClient(active: RemoteActiveAccount): RemoteRoleCredential? {
+        val failures = vault.readStandbyRoleFailures(active)
+        if (failures.clientStop != null || failures.clientRegistration != null) return null
         val credential = store.load(RemoteIdentityScope(active.origin, active.accountId, RemoteRole.CLIENT))
         vault.requireCurrent(active)
-        return credential != null
+        return credential
     }
 
     fun save(active: RemoteActiveAccount, enable: Boolean): Boolean = readOrDeny {
-        if (enable && !hasClient(active)) return@readOrDeny false
+        if (enable && readClient(active) == null) return@readOrDeny false
         vault.writeActiveRecord(active, REMOTE_HOST_STANDBY_RECORD,
             if (enable) active.epoch.toString().encodeToByteArray() else "disabled".encodeToByteArray())
         true
