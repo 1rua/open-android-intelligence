@@ -8,8 +8,6 @@
         tools:ignore="QueryAllPackagesPermission" />
     <!-- 仅支持手机待命的版本在用户主动点击后请求系统解除电池优化。 -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-    <!-- 仅限已获系统豁免且有前台服务通知的后台待命。 -->
-    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <permission android:name="${applicationId}.permission.SMS_SENT" android:protectionLevel="signature" />
     <uses-permission android:name="${applicationId}.permission.SMS_SENT" />
     <uses-permission android:name="android.permission.READ_SMS" />

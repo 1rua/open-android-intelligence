@@ -190,7 +190,8 @@ class RemoteAccountRuntime(
     }
 
     private suspend fun restoreLocked(active: RemoteActiveAccount): RemoteActiveAccount? {
-        val failures = vault.roleFailures(active)
+        // 终态文件暂不可读时交由冷启动重试，不能把一次读取失败缓存成永久撤权。
+        val failures = vault.readRoleFailuresForRestore(active)
         val client = store.readStoredRole(active, RemoteRole.CLIENT)
         if (client.first == null && client.second == null && failures.clientRegistration == null) return null
         restoreAccount(active, client)

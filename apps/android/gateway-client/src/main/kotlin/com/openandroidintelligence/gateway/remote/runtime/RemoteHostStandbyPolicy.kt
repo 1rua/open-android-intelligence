@@ -31,7 +31,8 @@ internal class RemoteHostStandbyPolicy(
         mutableActive.value = running && mutableEnabled.value
     }
 
-    fun canRestore() = readOrDeny { vault.activeAccount()?.let(::readStoredStandby) != null }
+    // 开机广播持有短暂的重试窗口，必须能区分暂时读不到与明确拒绝。
+    fun canRestore() = vault.activeAccount()?.let(::readStoredStandby) != null
 
     fun hasStoredStandby(active: RemoteActiveAccount) = readOrDeny { readStoredStandby(active) != null }
 
@@ -42,7 +43,7 @@ internal class RemoteHostStandbyPolicy(
     }
 
     private fun readClient(active: RemoteActiveAccount): RemoteRoleCredential? {
-        val failures = vault.readStandbyRoleFailures(active)
+        val failures = vault.readRoleFailuresForRestore(active)
         if (failures.clientStop != null || failures.clientRegistration != null) return null
         val credential = store.load(RemoteIdentityScope(active.origin, active.accountId, RemoteRole.CLIENT))
         vault.requireCurrent(active)

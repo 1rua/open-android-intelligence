@@ -152,8 +152,8 @@ class RemoteCredentialVault internal constructor(
         state.failures.copy(clientStop = terminal?.client ?: state.failures.clientStop)
     }
 
-    /** 已知拒绝直接生效，只有待命服务可按读取失败的原因再次核验。 */
-    internal fun readStandbyRoleFailures(account: RemoteActiveAccount): RoleFailures = locked {
+    /** 已知拒绝直接生效，冷启动与待命服务均按读取失败的原因再次核验。 */
+    internal fun readRoleFailuresForRestore(account: RemoteActiveAccount): RoleFailures = locked {
         val state = load()
         check(state.active == account) { "REMOTE_AUTHORIZATION_SUPERSEDED" }
         val failures = state.failures

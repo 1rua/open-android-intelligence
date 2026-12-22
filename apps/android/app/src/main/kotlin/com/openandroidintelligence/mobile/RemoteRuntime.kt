@@ -456,7 +456,8 @@ class RemoteRuntime(
     private fun monitoredChannel(): RemoteRpcChannel? {
         val current = channel ?: return null
         if (hasPendingNetworkLoss()) return null
-        return current.takeIf { monitoredWorkbench() != null || remotePhone?.usesChannel(it) == true }
+        // 同一电脑切换工作区时仓储会短暂卸下，通道仍归当前连接持有。
+        return current.takeIf { agentConnection.value.phase == AgentConnectionPhase.CONNECTED || remotePhone?.usesChannel(it) == true }
     }
 
     fun onNetworkAvailable(routeChanged: Boolean = false) = runtimeOnNetworkAvailable(routeChanged)

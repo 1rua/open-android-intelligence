@@ -70,6 +70,35 @@ class RemoteNetworkContinuityTest : RemoteRuntimeRedesignTestSupport() {
     }
 
     @Test
+    fun 同电脑切换工作区交接时路由变化先检查共享连接() = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary()
+        runtime.monitorDefaultNetwork().start()
+        val callback = shadowOf(context.getSystemService(ConnectivityManager::class.java)).networkCallbacks.single()
+        val wifi = ShadowNetwork.newInstance(344)
+        callback.onAvailable(wifi)
+        val shared = connection.channel(PRIMARY)
+        val destination = runtime.workspaceContext.value.workspaces.single { it.endpoint.key.workspaceId == "two" }
+        // 旧会话观察结束、新会话尚未发布的瞬间，系统切走默认网络。
+        var observed = false
+        var scheduledLoss = false
+        requireNotNull(runtime.workObserver).invokeOnCompletion {
+            observed = true
+            callback.onLost(wifi)
+            scheduledLoss = runtime.hasPendingNetworkLoss()
+            now.value += 1_200
+        }
+        runtime.selectWorkspace(destination).finish()
+        now.value += 1_200
+        assertTrue(observed)
+        assertFalse("交接时应先确认连接，不能立即给共享连接排队断网清理", scheduledLoss)
+        assertFalse("本机网络变化不应拆掉仍能应答的原通道", shared.closed)
+        assertSame(shared, connection.channel(PRIMARY))
+        assertEquals(destination.endpoint.key, runtime.workspaceContext.value.activeWorkspace)
+        assertTrue(requireNotNull(runtime.controller.value).state.value.isOnline)
+    }
+
+    @Test
     fun 默认路由变更且原连接失效只需恢复一次() = runBlocking {
         val callback = connected()
         val first = ShadowNetwork.newInstance(100)

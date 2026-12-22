@@ -145,12 +145,21 @@ class RemoteAccountWorkLifecycleTest {
             fixture.restartAccountProcess(restore = false)
             val cold = fixture.runtime
             val afterRestart = runCatching { cold.restoreForStandby() }
+            val boot = runCatching { cold.canRestoreHostStandby() }
             assertFalse(cold.standbyActive.value)
             assertNull(cold.account.value)
             assertTrue("已恢复进程应将暂时读取失败交给服务重试", alreadyRestored.exceptionOrNull() is IOException)
             assertTrue("冷进程应将暂时读取失败交给服务重试", afterRestart.exceptionOrNull() is IOException)
 
+            // 前台和系统服务争先恢复时，暂时读失败不能成为缓存的永久拒绝。
+            val foreground = runCatching { cold.restore() }
+            assertTrue("前台必须将读取失败交还原有重试器", foreground.exceptionOrNull() is IOException)
+            assertTrue("开机预检须告知接收器暂时读失败", boot.exceptionOrNull() is IOException)
+            assertNull(cold.account.value)
+            assertNull(cold.clientFailureSnapshot.value)
+
             Files.move(blocked, storage.resolve("standby-test-read-block"))
+            assertEquals(active, cold.restore())
             assertEquals(active, cold.restoreForStandby())
             assertTrue(cold.standbyActive.value)
             assertTrue(cold.setHostStandbyEnabled(active, false))
