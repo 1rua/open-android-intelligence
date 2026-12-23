@@ -223,6 +223,11 @@ private suspend fun RemoteRuntime.handleInPlaceReconnectFailure(failure: Excepti
         retireDataConnectionForRecovery("WORKSPACE_RECOVERY_FAILURE_CLEANUP_FAILED")
     }
     hotRepository?.setConnectionStreamHealth(StreamHealth.RECONNECTING)
+    // 新断网已使本次挂载失效。让排队的断网处理接管原工作区，避免先发布离线再误判为重复断网。
+    if (code == CloseReason.NETWORK_LOST.name && hasPendingNetworkLoss() && agentConnection.value.dataLossStartedAtMs != null) {
+        updateLayerStates(agentTransform = { it.copy(reconnectingInPlace = false) })
+        return ReconnectResult.CANCELLED
+    }
     updateLayerStates(agentTransform = {
         it.copy(phase = AgentConnectionPhase.OFFLINE, offlineConfirmed = true, reconnectingInPlace = false, errorCode = code)
     })

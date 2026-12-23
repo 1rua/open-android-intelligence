@@ -843,16 +843,16 @@ class RemoteRuntimeTest {
         ready("one")
         val gateB = CompletableDeferred<Unit>()
         connection.restoreGate = gateB
-        runtime.reconnectInPlace()   // 占住 selection 锁
+        val pendingReconnect = runtime.reconnectInPlace() // 等原重连结束后再取断网状态，避免命中刚开始重连的瞬间。
         runtime.onNetworkLost()      // L1 入队（epoch 1）
         runtime.onNetworkAvailable() // 网络短暂恢复
         runtime.onNetworkLost()      // L2 入队（epoch 2，网络最终保持断开）
         connection.restoreGate = null
         gateB.complete(Unit)
-        eventually {
-            runtime.agentConnection.value.phase == AgentConnectionPhase.RECONNECTING &&
-                runtime.controller.value?.state?.value?.isOnline == false
-        }
+        pendingReconnect.join()
+        eventually { runtime.agentConnection.value.let { it.offlineConfirmed && !it.reconnectingInPlace } }
+        assertEquals(AgentConnectionPhase.RECONNECTING, runtime.agentConnection.value.phase)
+        assertFalse(requireNotNull(runtime.controller.value).state.value.isOnline)
         // 验证网络仍断开时未误触发补连，直到显式 onNetworkAvailable 才恢复 CONNECTED。
         val channelsWhileOffline = connection.channels.size
         runtime.onNetworkAvailable()
