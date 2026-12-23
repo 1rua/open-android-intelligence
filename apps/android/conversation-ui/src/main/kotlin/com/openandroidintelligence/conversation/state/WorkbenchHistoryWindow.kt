@@ -47,8 +47,11 @@ internal class WorkbenchHistoryWindow {
             olderFailureId = failureId,
         )
 
-    fun selectRecent(page: TimelinePage, visibleIds: Set<String>, diffVersion: Long, online: Boolean): TimelinePage {
-        val start = page.messages.indexOfFirst { it.id == page.recentTurnStartId }.coerceAtLeast(0)
+    fun selectRecent(
+        page: TimelinePage, visibleIds: Set<String>, diffVersion: Long, online: Boolean,
+        progress: ConversationReadingProgress? = null,
+    ): TimelinePage {
+        val start = page.recentStartAfterReading(progress)
         val hidden = page.messages.take(start).filterNot { it.isDeleted || it.id in visibleIds }
         val hiddenIds = hidden.mapTo(hashSetOf()) { it.id }
         val visible = page.messages.filterNot { it.id in hiddenIds }
@@ -186,6 +189,34 @@ internal class WorkbenchHistoryWindow {
         deferred = slice.remaining
         return slice.visible
     }
+}
+
+/** 上次阅读之后的完整新轮只取自本次已加载的页，不额外请求旧页。 */
+private fun TimelinePage.recentStartAfterReading(progress: ConversationReadingProgress?): Int {
+    val recent = messages.indexOfFirst { it.id == recentTurnStartId }.coerceAtLeast(0)
+    if (progress == null || recent == 0) return recent
+    val last = progress.marks.lastOrNull()
+    val seen = seenReply(last)
+    unfinishedTurnStart(last, seen, recent)?.let { return it }
+    val firstUnseen = firstUnseenIndex(last, seen)
+    if (firstUnseen !in 0 until recent) return recent
+    val starts = earlierTurnStartIds.toSet()
+    return (firstUnseen until recent).firstOrNull { messages[it].id in starts } ?: recent
+}
+
+private fun TimelinePage.firstUnseenIndex(last: ReplyReadingMark?, seen: Int): Int = when {
+    seen >= 0 -> seen + 1
+    last == null -> 0
+    last.historySequence != null -> messages.indexOfFirst { (it.historySequence ?: -1) > last.historySequence }
+    else -> -1
+}
+
+private fun TimelinePage.seenReply(mark: ReplyReadingMark?): Int = messages.indexOfLast { it.id == mark?.key }
+
+// 上次离开的位置可能在旧轮正文中途，这一轮也要留在当前窗口。
+private fun TimelinePage.unfinishedTurnStart(last: ReplyReadingMark?, seen: Int, recent: Int): Int? {
+    if (last == null || seen !in 0 until recent || last.offset >= messageTextOf(messages[seen]).length) return null
+    return (seen downTo 0).firstOrNull { messages[it].id in earlierTurnStartIds } ?: seen
 }
 
 private fun splitDeferred(batch: HistoryBatch, startId: String): DeferredHistorySlice? {

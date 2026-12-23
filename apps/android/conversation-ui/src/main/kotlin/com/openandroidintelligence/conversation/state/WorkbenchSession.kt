@@ -64,6 +64,7 @@ internal class WorkbenchSession(
     val canReadConversations: () -> Boolean,
     val initialOnline: Boolean,
     val sendAtomPersistence: WorkbenchPersistence?,
+    val readingProgress: ConversationReadingProgressStore,
 ) {
     val controllerJob = SupervisorJob(scope.coroutineContext[Job])
     // 控制器协程里的未捕获异常只应结束这一条订阅，而不是带走整个进程：
@@ -218,6 +219,10 @@ internal class WorkbenchSession(
     var awaitingReply: ReplyWatchdogTarget? = null
 
     @Volatile var activeThreadId: String? = null
+        set(value) {
+            if (field != null && field != value) readingProgress.requestFlush()
+            field = value
+        }
 
     val catalogLock = Any()
     var catalogTarget: CatalogTarget? = null

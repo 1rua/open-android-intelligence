@@ -70,6 +70,7 @@ class WorkbenchController(
     initialOnline: Boolean = allowSending,
     /** 发送记录可借用宿主镜像，工作台 checkpoint 及镜像关闭仍由持有者管理。 */
     sendAtomPersistence: WorkbenchPersistence? = persistence,
+    readingProgressStore: ConversationReadingProgressStore? = null,
 ) : AutoCloseable {
     data class ReplyTimeouts(
         // 首段回复超时先重读时间线，仍没有终态则结束等待。
@@ -123,9 +124,17 @@ class WorkbenchController(
         canReadConversations = canReadConversations,
         initialOnline = initialOnline,
         sendAtomPersistence = sendAtomPersistence,
+        readingProgress = readingProgressStore ?: ConversationReadingProgressStore(scopeFactory(), dispatcher = persistenceDispatcher),
     )
 
     val state: StateFlow<WorkbenchUiState> get() = session.state
+
+    /** 恢复已展示的位置，读取不到记录时返回 null。 */
+    suspend fun loadReadingProgress(threadId: String): ConversationReadingProgress? = session.loadReadingProgress(threadId)
+
+    /** 只记录界面已实际展示的位置。 */
+    fun recordReadingProgress(threadId: String, progress: ConversationReadingProgress, flush: Boolean = false) =
+        session.recordReadingProgress(threadId, progress, flush)
 
     /** 由平台注入资源解析，调用端在界面和助手帧中共用解析后的提示。 */
     var conversationNoticeText: (Int) -> String? get() = session.conversationNoticeText

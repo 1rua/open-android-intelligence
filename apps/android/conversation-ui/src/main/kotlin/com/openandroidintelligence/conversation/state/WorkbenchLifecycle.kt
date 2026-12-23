@@ -12,6 +12,7 @@ import kotlinx.coroutines.withContext
 
 internal fun WorkbenchSession.close() {
     if (closed) return
+    if (!retiring) readingProgress.requestFlush()
     endLocalSendRecovery()
     cancelLocalRecoveryDraft(restoreComposer = false)
     closingJobs=controllerJob.children.toList()
@@ -82,6 +83,8 @@ private suspend fun WorkbenchSession.retireAndAwait() = persistenceLifecycleMute
     withContext(NonCancellable) {
         var failure = if (closed) checkpointFailure else runCatching { flushOpenPersistence() }
             .exceptionOrNull()?.let(::retirementStorageFailure)
+        // 阅读位置独立保存，失败提示不改变发送和事件持久化的收尾结果。
+        timelineLoadResult { readingProgress.flush() }.onFailure(::reportReadingProgressFailure)
         close()
         closingJobs.distinct().filter { it !== caller }.forEach { it.join() }
         failure = appendRetirementFailure(failure, cancelledSendPersistenceFailure)

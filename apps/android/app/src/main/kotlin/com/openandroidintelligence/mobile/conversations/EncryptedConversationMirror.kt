@@ -32,6 +32,10 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     internal val documents = SqliteConversationRecords(context, scopeHash,
         keyProvider ?: AndroidKeystoreOutboxKeyProvider("open_android_intelligence_mirror_v1_$scopeHash"),
         EncryptedDocuments(context,documentScope,legacyKey))
+    private val readingProgress = MirrorReadingProgress(this)
+    internal val readingProgressStore = ConversationReadingProgressStore(
+        scope, { readingProgress.load(it) }, { id, progress -> readingProgress.save(id, progress) }, ioDispatcher,
+    )
     internal val turnFileChanges = MirrorTurnFileChanges(documents)
     internal val executionEvents = MirrorExecutionEvents(documents)
     internal val historyWindows = MirrorHistoryWindows(documents, scopeHash)
@@ -398,7 +402,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         }
         advanceHistoryEpoch()
         documents.write("deleted-conversation:$id",encode(mapOf("deleted" to true)))
-        listOf("timeline", "send-atoms", "legacy-sent", "archive-state", "projection-retraction-index", "history-window", "prefetch-summary")
+        listOf("timeline", "send-atoms", "legacy-sent", "archive-state", "projection-retraction-index", "history-window", "prefetch-summary", READING_PROGRESS_RECORD)
             .forEach { type -> documents.delete("$type:$id") }
         listOf("event-revision", "message-status", "projection-retraction", "failed-generation").forEach { type ->
             documents.keys(type).filter { it.startsWith("$type:$id:") }.forEach(documents::delete)
@@ -409,6 +413,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         val organization=organization()
         saveOrganization(organization.copy(customOrder=organization.customOrder.filterNot { it == id },assignments=organization.assignments-id))
         load()?.let(::save)
+        readingProgressStore.invalidate(id)
     }
     @Synchronized fun saveTimeline(
         id: String,
