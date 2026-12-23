@@ -20,7 +20,6 @@ import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.job
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.jobRows
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.local
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.obj
-import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.permissions
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.text
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.todos
 import kotlinx.coroutines.CompletableDeferred
@@ -46,6 +45,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         val initial = awaitQuick { it.snapshot.tasks.singleOrNull()?.content == "初始待办" }
         assertEquals(local(MAIN_SESSION), initial.conversationId)
         assertEquals("workspace-write", initial.snapshot.permission?.currentPreset)
+        assertEquals(listOf("workspace-write", "danger-full-access"), initial.snapshot.permission?.options?.map { it.value })
         controller.editDraft("仍在输入的草稿")
         assertEquals(initial, runtime.quickControlState.value)
 
@@ -57,18 +57,104 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
 
         channel.emitFrame(control, obj("type" to "projection", "sessionId" to MAIN_SESSION, "changes" to listOf(
             obj("key" to "todos", "val" to todos("开始检查", "in_progress")),
-            obj("key" to "permissions", "val" to permissions("danger-full-access")),
+            obj("key" to "permissions", "val" to obj("currentValue" to "danger-full-access")),
         )))
         val updated = awaitQuick {
             it.snapshot.tasks.singleOrNull()?.content == "开始检查" && it.snapshot.permission?.currentPreset == "danger-full-access"
         }
         assertEquals(SessionTaskStatus.IN_PROGRESS, updated.snapshot.tasks.single().status)
+        assertEquals(initial.snapshot.permission?.options, updated.snapshot.permission?.options)
         assertEquals("仍在输入的草稿", controller.state.value.draft)
 
         runtime.selectPermissionPreset("workspace-write").finish()
         assertEquals("workspace-write", runtime.quickControlState.value.snapshot.permission?.currentPreset)
         assertEquals(obj("agentId" to MAIN_SESSION, "line" to "/permission workspace-write", "submittedAttachments" to emptyList<Any>()),
             channel.calls.single { it.endpoint == "commands/execute" }.args)
+    }
+
+    @Test
+    fun `首次进入会话时稍后返回的权限目录也能显示全部选项`(): Unit = runBlocking {
+        val catalogRequested = CompletableDeferred<Unit>()
+        val releaseCatalog = CompletableDeferred<Unit>()
+        connection.harnessPermissionProjection = { obj("currentValue" to "read-only") }
+        connection.harnessPermissionCatalog = {
+            catalogRequested.complete(Unit)
+            releaseCatalog.await()
+            obj("options" to listOf(
+                obj("value" to "read-only", "name" to "Read only"),
+                obj("value" to "workspace-write", "name" to "Workspace"),
+                obj("value" to "danger-full-access", "name" to "Full access"),
+            ))
+        }
+        openPrimary()
+        val channel = connection.channel(PRIMARY)
+        try {
+            withTimeout(TEST_TIMEOUT) { catalogRequested.await() }
+            // 控制流的新值早于主动读取的旧快照和目录到达。
+            val control = channel.awaitStream("session/control")
+            channel.emitFrame(control, obj("type" to "projection", "sessionId" to MAIN_SESSION,
+                "key" to "permissions", "value" to obj("currentValue" to "workspace-write")))
+            val current = awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
+            assertTrue(current.snapshot.permission?.options.orEmpty().isEmpty())
+        } finally {
+            releaseCatalog.complete(Unit)
+        }
+        // 初始快照的待办已出现，说明读取权限目录的同一个请求已完成。
+        val loaded = awaitQuick { it.snapshot.tasks.singleOrNull()?.content == "初始待办" }
+        assertEquals(listOf("read-only", "workspace-write", "danger-full-access"),
+            loaded.snapshot.permission?.options?.map { it.value })
+        assertEquals("workspace-write", loaded.snapshot.permission?.currentPreset)
+        assertTrue(channel.calls.none { it.endpoint == "commands/execute" })
+    }
+
+    @Test
+    fun `迁移提示未报告权限时由后续控制流补齐目录且实时模式继续更新`(): Unit = runBlocking {
+        val baselineReady = CompletableDeferred<Unit>()
+        val catalogStarted = CompletableDeferred<Unit>()
+        val releaseCatalog = CompletableDeferred<Unit>()
+        connection.harnessProjectionReply = {
+            obj("kind" to "migration-required", "values" to obj("todos" to todos("初始待办")))
+        }
+        connection.harnessControlBaseline = {
+            baselineReady.await()
+            obj("type" to "baseline", "value" to obj("projections" to obj(
+                MAIN_SESSION to obj("values" to obj("permissions" to obj("currentValue" to "workspace-write"))),
+            )))
+        }
+        connection.harnessPermissionCatalog = {
+            catalogStarted.complete(Unit)
+            releaseCatalog.await()
+            obj("options" to listOf(
+                obj("value" to "workspace-write", "name" to "Workspace"),
+                obj("value" to "danger-full-access", "name" to "Full access"),
+            ))
+        }
+        openPrimary()
+        val channel = connection.channel(PRIMARY)
+        val initial = awaitQuick { it.snapshot.tasks.singleOrNull()?.content == "初始待办" }
+        assertNull(initial.snapshot.permission)
+        assertFalse(catalogStarted.isCompleted)
+        try {
+            baselineReady.complete(Unit)
+            awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
+            withTimeout(TEST_TIMEOUT) { catalogStarted.await() }
+
+            // 等待目录时控制流仍须处理新的权限值和待办。
+            channel.emitHarnessControl(obj("type" to "projection", "sessionId" to MAIN_SESSION, "changes" to listOf(
+                obj("key" to "permissions", "val" to obj("currentValue" to "danger-full-access")),
+                obj("key" to "todos", "val" to todos("后续待办")),
+            )))
+            awaitQuick { it.snapshot.permission?.currentPreset == "danger-full-access" &&
+                it.snapshot.tasks.singleOrNull()?.content == "后续待办" }
+        } finally {
+            baselineReady.complete(Unit)
+            releaseCatalog.complete(Unit)
+        }
+        val loaded = awaitQuick { it.snapshot.permission?.options?.size == 2 }
+        assertEquals("danger-full-access", loaded.snapshot.permission?.currentPreset)
+        assertEquals(listOf("workspace-write", "danger-full-access"), loaded.snapshot.permission?.options?.map { it.value })
+        assertEquals(1, channel.calls.count { it.endpoint == "permissionPresets/catalog" })
+        assertTrue(channel.calls.none { it.endpoint == "commands/execute" })
     }
 
     @Test

@@ -108,14 +108,23 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         val projection = invoke("session/projections", obj("request" to obj("sessionId" to sessionId)))
         val snapshot = parseHarnessQuickControl(projection.at("values"))
         val permission = snapshot.permission?.let { current ->
-            val options = current.options.ifEmpty {
-                optionalHarnessEndpoint { parseHarnessPermissionOptions(invoke("permissionPresets/catalog")) }.orEmpty()
-            }
+            val options = current.options.ifEmpty { fetchPermissionOptions() }
             retainPermissionOptions(sessionId, current.copy(options = options))
         }
         val rows = readQuickControlSessionRows()
         return snapshot.copy(permission = permission, agentTeam = enrichTeam(sessionId, snapshot.agentTeam, rows))
     }
+
+    override suspend fun readPermissionOptions(sessionId: String): List<PermissionPresetOption> {
+        permissionOptionsBySession[sessionId]?.let { return it }
+        val options = fetchPermissionOptions()
+        // 若期间收到宿主内嵌的目录，沿用已收到的会话选项。
+        return if (options.isEmpty()) permissionOptionsBySession[sessionId].orEmpty()
+        else permissionOptionsBySession.putIfAbsent(sessionId, options) ?: options
+    }
+
+    private suspend fun fetchPermissionOptions(): List<PermissionPresetOption> =
+        optionalHarnessEndpoint { parseHarnessPermissionOptions(invoke("permissionPresets/catalog")) }.orEmpty()
 
     override fun observeQuickControl(sessionId: String): Flow<RemoteQuickControlUpdate> = flow {
         stream("session/control", obj()).collect { frame ->

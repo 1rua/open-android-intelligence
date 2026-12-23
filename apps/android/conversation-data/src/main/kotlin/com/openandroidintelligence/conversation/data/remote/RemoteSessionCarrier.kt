@@ -9,6 +9,7 @@ import com.openandroidintelligence.conversation.remote.AgentEndpoint
 import com.openandroidintelligence.conversation.remote.AgentTeamSnapshot
 import com.openandroidintelligence.conversation.remote.BackgroundJobItem
 import com.openandroidintelligence.conversation.remote.ModelKey
+import com.openandroidintelligence.conversation.remote.PermissionPresetOption
 import com.openandroidintelligence.conversation.remote.ReasoningEffortOption
 import com.openandroidintelligence.conversation.remote.SessionCapability
 import com.openandroidintelligence.conversation.remote.SessionModelOption
@@ -78,6 +79,8 @@ interface RemoteSessionCarrier {
 
     suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot = SessionQuickControlSnapshot()
     fun observeQuickControl(sessionId: String): Flow<RemoteQuickControlUpdate> = emptyFlow()
+    /** 补读单独提供的权限目录，由调用方依据已确认的会话权限能力决定是否调用。 */
+    suspend fun readPermissionOptions(sessionId: String): List<PermissionPresetOption> = emptyList()
     fun observeBackgroundJobs(sessionId: String): Flow<List<BackgroundJobItem>> = emptyFlow()
     fun followBackgroundJob(sessionId: String, jobId: String, fromOffset: Long? = null): Flow<RemoteBackgroundJobLogEvent> = emptyFlow()
     suspend fun killBackgroundJob(sessionId: String, jobId: String): Unit = throw RemoteSessionException("BACKGROUND_JOBS_UNSUPPORTED")
