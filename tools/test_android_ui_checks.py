@@ -52,7 +52,7 @@ def test_ui_checks_are_required_for_android_prs():
     assert "android_ui_checks.py report" in device
 
 
-def test_screenshots_reuse_robolectric_cache_and_use_the_ci_mirror_on_miss():
+def test_screenshots_reuse_robolectric_cache_and_rerun_all_suites():
     import yaml
 
     workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/remote-client.yml").read_text(encoding="utf-8"))
@@ -77,11 +77,6 @@ def test_screenshots_reuse_robolectric_cache_and_use_the_ci_mirror_on_miss():
     assert cache["path"] == shared["path"]
     assert cache["key"] == shared["key"].replace("${{ inputs.lane }}", "android-ui")
     assert "robolectric-${{ runner.os }}-android-conversation-" in cache["restore-keys"].splitlines()
-    # 镜像必须传入实际执行截图的测试进程。
-    mirror = "https://maven-central.storage-download.googleapis.com/maven2"
-    settings = (REPO_ROOT / "apps/android/settings.gradle.kts").read_text(encoding="utf-8")
-    assert f'"{mirror}/"' in settings
-    assert f"-Drobolectric.dependency.repo.url={mirror}" in screenshots["env"]["JAVA_TOOL_OPTIONS"].split()
 
 
 def test_ui_exceptions_stay_empty(tmp_path):

@@ -388,9 +388,6 @@ jobs:
           python3 tools/ci/android_ui_checks.py report apps/android/app/build/test-results/testFullDebugUnitTest \
             com.openandroidintelligence.mobile.MaterialTokenGuardTest
       - name: 验证静息和按下画面
-        # Robolectric 在测试进程内自行下载，缓存缺失时也使用工程的 Central 镜像。
-        env:
-          JAVA_TOOL_OPTIONS: -Drobolectric.dependency.repo.url=https://maven-central.storage-download.googleapis.com/maven2
         run: |
           ./apps/android/gradlew -p apps/android :conversation-ui:testDebugUnitTest --tests=ConversationScreenshotTest --rerun
           python3 tools/ci/android_ui_checks.py report apps/android/conversation-ui/build/test-results/testDebugUnitTest \

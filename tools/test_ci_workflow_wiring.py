@@ -478,3 +478,11 @@ def test_android_ci_uses_google_central_mirror_without_changing_local_sources():
         assert mirror not in fallback and "maven.aliyun.com" not in central
     assert source.count("allowInsecureContinueWhenDisabled") == 2
     assert "isAllowInsecureProtocol" not in source
+
+    # 截图与普通模块的 Robolectric 都由测试进程自行解析运行时。
+    build = (REPO_ROOT / "apps/android/build.gradle.kts").read_text(encoding="utf-8")
+    tests = build.split("tasks.withType<Test>().configureEach {", 1)[1].split("\n    }", 1)[0]
+    guard = 'if (providers.environmentVariable("CI").orNull.equals("true", ignoreCase = true)) {'
+    assert guard in tests
+    ci_tests = tests.split(guard, 1)[1].split("}", 1)[0]
+    assert f'systemProperty("robolectric.dependency.repo.url", "{mirror.rstrip("/")}")' in ci_tests

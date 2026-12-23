@@ -60,6 +60,10 @@ class TestRunSummary(private val taskPath: String) : TestListener {
 subprojects {
     tasks.withType<Test>().configureEach {
         addTestListener(TestRunSummary(path))
+        // Robolectric 自行解析运行时，所有 CI 测试进程在缓存缺失时共用工程的 Central 镜像。
+        if (providers.environmentVariable("CI").orNull.equals("true", ignoreCase = true)) {
+            systemProperty("robolectric.dependency.repo.url", "https://maven-central.storage-download.googleapis.com/maven2")
+        }
     }
     plugins.withId("com.android.application") {
         extensions.configure<com.android.build.api.dsl.ApplicationExtension> {
