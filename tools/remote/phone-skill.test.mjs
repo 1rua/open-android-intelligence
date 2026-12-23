@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { runPhone } from '../../integrations/skills/oai-phone-control/scripts/phone.mjs';
 import { bind, challenge, chunks, claim, finish, fixture, sign, start } from './phone-skill-fixtures.mjs';
 import './phone-skill-image-io-tests.mjs';
+import './phone-status-batch-tests.mjs';
 
 const script = 'integrations/skills/oai-phone-control/scripts/phone.mjs';
 

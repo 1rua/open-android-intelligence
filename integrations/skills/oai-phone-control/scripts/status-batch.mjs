@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { bindingReadError, readBindings } from './bindings.mjs';
+import { isBindingReadError, readBindings } from './bindings.mjs';
 import { Discovery } from './discovery.mjs';
 import { Exchange, exchangeFailure, safeError } from './exchange.mjs';
 
@@ -29,12 +29,12 @@ export class PhoneStatusBatch {
   #register(deviceId, options) {
     const request = { ...this.job, args: {}, requestId: randomUUID() };
     try {
-      const exchange = new Exchange(request, { ...options, deviceId, boundOnly: true });
+      const exchange = new Exchange(request, { ...options, deviceId, boundOnly: true, ignoreUnverifiedBindingFailure: true });
       this.#byDevice.set(deviceId, exchange);
       this.#byRequest.set(request.requestId, exchange);
     } catch (failure) {
-      const error = bindingReadError(failure);
-      if (error) this.#localRows.set(deviceId, { binding: 'invalid', error });
+      const error = failure.message;
+      if (isBindingReadError(error)) this.#localRows.set(deviceId, { binding: 'invalid', error });
       else if (failure.message === 'PHONE_STATUS_REQUIRED') this.#localRows.set(deviceId, { binding: 'unbound', error: failure.message });
       else throw failure;
     }
@@ -51,9 +51,8 @@ export class PhoneStatusBatch {
     try {
       return this.#route(exchange, exchange.claim(input));
     } catch (failure) {
-      const error = bindingReadError(failure);
-      if (!error) throw failure;
-      this.#receipts.set(exchange.deviceId, exchangeFailure(exchange, Error(error)));
+      if (!isBindingReadError(failure.message)) throw failure;
+      this.#receipts.set(exchange.deviceId, exchangeFailure(exchange, failure));
       return { status: 204 };
     }
   }
@@ -93,10 +92,12 @@ export class PhoneStatusBatch {
       const row = rows.get(deviceId);
       rows.set(deviceId, { deviceId, responded: false, ...row, ...(row?.binding !== 'invalid' && local) });
     }
+    // 派发及回执优先。未派发时仍保留监听期间发现的绑定读取错误。
     for (const [deviceId, exchange] of this.#byDevice) {
+      const { error, ...device } = rows.get(deviceId) ?? {};
       rows.set(deviceId, {
-        ...rows.get(deviceId),
-        ...statusRow(exchange, this.#receipts.get(deviceId), incompleteReason),
+        ...device,
+        ...statusRow(exchange, this.#receipts.get(deviceId), incompleteReason, error),
       });
     }
     return { ...result, scope: scope === 'host_and_phone_probes' ? 'host_bindings_and_phone_probes' : 'bindings_and_phone_probes',
@@ -105,7 +106,10 @@ export class PhoneStatusBatch {
   }
 }
 
-function statusRow(exchange, receipt, incompleteReason) {
+function statusRow(exchange, receipt, incompleteReason, bindingError) {
+  if (!receipt && !exchange.claimed && isBindingReadError(bindingError)) {
+    return { ...exchangeFailure(exchange, Error(bindingError)), binding: 'invalid', responded: false };
+  }
   const reason = exchange.claimProofRejected ? 'PHONE_PROOF_REJECTED' : incompleteReason;
   return {
     ...(receipt ?? exchangeFailure(exchange, Error(reason))),
@@ -115,13 +119,13 @@ function statusRow(exchange, receipt, incompleteReason) {
 }
 
 function withoutStatus(row) {
-  const error = row.error ?? (row.binding === 'invalid' ? 'INVALID_BINDING' : 'PHONE_STATUS_REQUIRED');
+  const error = row.error ?? 'PHONE_STATUS_REQUIRED';
   return { ...row, state: 'not_dispatched', error };
 }
 
 function statusBinding(exchange, error) {
   if (exchange.claimed) return 'verified';
-  if (['INVALID_BINDING', 'INSECURE_BINDING', 'BINDING_UNAVAILABLE'].includes(error)) return 'invalid';
+  if (isBindingReadError(error)) return 'invalid';
   if (error === 'PHONE_REBIND_REQUIRED') return 'rebind_required';
   if (error === 'PHONE_REAUTHORIZATION_REQUIRED') return 'reauthorization_required';
   return 'saved';

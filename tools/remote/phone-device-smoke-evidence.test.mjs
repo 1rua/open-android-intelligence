@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import fs, { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -79,16 +79,60 @@ function scratch() {
   return mkdtempSync(join(tmpdir(), 'oai-phone-evidence-test-'));
 }
 
-function cli(...args) {
-  const home = scratch();
-  const env = { ...process.env, HOME: home, USERPROFILE: home };
-  const result = spawnSync(process.execPath, ['tools/remote/phone-device-smoke.mjs', ...args], {
+function isolatedCli(script, args, isolatedHome = scratch()) {
+  const env = { ...process.env, HOME: isolatedHome, USERPROFILE: isolatedHome };
+  const result = spawnSync(process.execPath, [script, ...args], {
     env, encoding: 'utf8', timeout: 4000,
   });
   assert.equal(result.stderr, '');
   assert.ifError(result.error);
   assert.equal(result.stdout.includes(marker), false);
   return result;
+}
+
+function cli(...args) {
+  return isolatedCli('tools/remote/phone-device-smoke.mjs', args);
+}
+
+function withTimeout(seconds) {
+  const timeout = `--timeout=${seconds}`;
+  const phone = isolatedCli('integrations/skills/oai-phone-control/scripts/phone.mjs', ['sms.send', timeout]);
+  const smoke = cli('--scenario', 'status', timeout);
+  return { phone: { code: phone.status, ...JSON.parse(phone.stdout) }, smoke: { code: smoke.status, ...JSON.parse(smoke.stdout) } };
+}
+
+test('手机指令和预检命令按同一毫秒范围校验超时', () => {
+  for (const seconds of ['0', '-1', '0.0001', '2147483.648', '无效']) {
+    const { phone, smoke } = withTimeout(seconds);
+    assert.deepEqual(phone, { code: 1, state: 'not_dispatched', error: 'INVALID_TIMEOUT' });
+    assert.deepEqual(smoke, { code: 1, verdict: 'FAILED', reason: 'INVALID_TIMEOUT' });
+  }
+  // 通过参数校验后，在没有绑定的临时目录里结束，避免启动监听。
+  for (const seconds of ['0.001', '2147483.647']) {
+    const { phone, smoke } = withTimeout(seconds);
+    assert.equal(phone.error, 'PHONE_STATUS_REQUIRED');
+    assert.equal(smoke.checks['phone.status'].reason, 'PHONE_STATUS_REQUIRED');
+  }
+});
+
+for (const [parent, context] of [[false, '无法列出绑定目录'], [true, '无法查看绑定目录']]) {
+  test(`${context}时两个批量命令都返回绑定不可读`, { skip: process.platform === 'win32' || process.getuid?.() === 0 }, () => {
+    const isolatedHome = scratch();
+    const directory = join(isolatedHome, '.oai-phone-control');
+    mkdirSync(directory, { mode: 0o700 });
+    const inaccessible = parent ? isolatedHome : directory;
+    chmodSync(inaccessible, parent ? 0o600 : 0o300);
+    try {
+      const phone = isolatedCli('integrations/skills/oai-phone-control/scripts/phone.mjs', ['phone.status', '--all'], isolatedHome);
+      const smoke = isolatedCli('tools/remote/phone-device-smoke.mjs', ['--scenario', 'status', '--all'], isolatedHome);
+      assert.deepEqual([phone.status, JSON.parse(phone.stdout), smoke.status, JSON.parse(smoke.stdout)], [
+        1, { state: 'not_dispatched', error: 'BINDING_UNAVAILABLE' },
+        1, { verdict: 'FAILED', reason: 'BINDING_UNAVAILABLE' },
+      ]);
+    } finally {
+      chmodSync(inaccessible, 0o700);
+    }
+  });
 }
 
 test('命令行提供中文帮助，状态预检不能被追加参数扩大范围', () => {

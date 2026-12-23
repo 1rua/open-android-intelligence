@@ -61,7 +61,9 @@ Agent 没有本机控制工具时，仅在用户已授权配置默认 DSH Web、
 `phone phone.status --all` 在一个默认 4 秒的监听窗口内，让所有本机已确认绑定的手机分别领取 `phone.status`。允许指定 `--timeout 25` 等更长窗口。也可将已授权的主机客户端快照经标准输入传给 `phone phone.status --all -`。没有主机快照时使用本机绑定目录及本轮手机回应，仍可检查已绑定手机。目录中的 `connected` 与实际回应分别报告。
 
 - `scope=host_bindings_and_phone_probes` 表示含主机快照，`scope=bindings_and_phone_probes` 表示仅本机绑定和本轮回应。结果按完整 `deviceId` 合并。每台已派发或等待领取的设备有独立 `requestId`，任何中断都保留已确认结果及未完成的原编号。
-- 每台手机以自身 `state`、`binding` 和 `result` 判定。已绑定但无回应返回 `PHONE_TIMEOUT`。收到与本轮挑战及设备标识匹配但验签失败的回应时，返回 `PHONE_PROOF_REJECTED`，保留 `binding=saved`、`responded=true` 和 `state=not_dispatched`。此时回应者身份及绑定是否有效均待核验。该设备仍可在本轮提交正确证明，其他手机独立完成。待确认或未授权的候选返回 `PHONE_STATUS_REQUIRED`，不会领取任务。绑定损坏、权限问题和主机目录失效以固定错误码呈现。
+- 每台手机以自身 `state`、`binding` 和 `result` 判定。已绑定但无回应返回 `PHONE_TIMEOUT`。收到与本轮挑战及设备标识匹配但验签失败的回应时，返回 `PHONE_PROOF_REJECTED`，保留 `binding=saved`、`responded=true` 和 `state=not_dispatched`。此时回应者身份及绑定是否有效均待核验。该设备仍可在本轮提交正确证明，其他手机独立完成。待确认或未授权的候选返回 `PHONE_STATUS_REQUIRED`，不会领取任务。
+- 已保存绑定的设备只声明手机缺少绑定时，批量查询继续等待本轮有效回应。窗口结束时仍只有未验签声明的设备按未回应处理。
+- 绑定损坏、文件权限不安全和无法读取绑定分别返回 `INVALID_BINDING`、`INSECURE_BINDING` 和 `BINDING_UNAVAILABLE`。主机目录失效通过 `hostError` 单独报告。
 - 批量 `state=completed` 表示本次收集窗口正常结束。只有设备自己的完整签名状态回执成功才能确认该机可响应。批量查询不建立、确认或更换绑定，不清理旧记录，也不扩大单机操作权限。`--all` 不适用于其他操作，不能与 `--device` 或 `--rebind` 合用。
 
 ## 数据与屏幕参数

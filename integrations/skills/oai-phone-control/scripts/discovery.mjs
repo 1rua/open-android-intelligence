@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { bindingReadError, readBindings } from './bindings.mjs';
+import { isBindingReadError, readBindings } from './bindings.mjs';
 import { isId, isObject, verified } from './exchange.mjs';
 
 const proofRanks = { unsigned: 0, pending: 1, active: 2 };
@@ -44,12 +44,14 @@ function validPlatform(value) {
   return value === undefined || (typeof value === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(value));
 }
 
-function mergePhone(client, phone) {
+function mergePhone(phone, client = {}) {
+  const { error, name: registeredName, ...clientInfo } = client;
   const { binding, name: reportedName } = phone;
-  const name = binding === 'verified' && reportedName ? reportedName : client?.name || reportedName;
-  const row = { ...phone, ...client, name, binding, responded: true };
+  const name = binding === 'verified' && reportedName ? reportedName : registeredName || reportedName;
+  // 绑定状态和错误原因取自同一次核验，主机目录补充设备信息。
+  const row = { ...phone, ...clientInfo, name, binding, responded: true };
   if (reportedName && reportedName !== name) row.reportedName = reportedName;
-  if (client?.name && client.name !== name) row.registeredName = client.name;
+  if (registeredName && registeredName !== name) row.registeredName = registeredName;
   return row;
 }
 
@@ -106,10 +108,11 @@ export class Discovery {
   #binding(deviceId) {
     try {
       return readBindings(this.#directory, deviceId).get(deviceId);
-    } catch (error) {
-      if (!bindingReadError(error)) throw error;
+    } catch (failure) {
+      const error = failure.message;
+      if (!isBindingReadError(error)) throw failure;
       // 发现可以列出记录异常的设备，但不能把损坏的绑定当成可重新配对的空记录。
-      return { invalid: true };
+      return { error };
     }
   }
 
@@ -117,12 +120,15 @@ export class Discovery {
     const rows = new Map();
     for (const row of this.#clients?.values() ?? []) {
       const record = this.#binding(row.deviceId);
-      if (record?.invalid) row.binding = 'invalid';
-      else if (record) row.binding = record.active ? 'saved' : 'pending';
-      rows.set(row.deviceId, row);
+      // 主机快照中的设备也保留本机读取绑定时的具体错误。
+      if (record?.error) {
+        rows.set(row.deviceId, { ...row, binding: 'invalid', error: record.error });
+        continue;
+      }
+      rows.set(row.deviceId, record ? { ...row, binding: record.active ? 'saved' : 'pending' } : row);
     }
     for (const [deviceId, { phone }] of this.#devices) {
-      rows.set(deviceId, mergePhone(rows.get(deviceId), phone));
+      rows.set(deviceId, mergePhone(phone, rows.get(deviceId)));
     }
     return [...rows.values()];
   }
@@ -155,12 +161,12 @@ export class Discovery {
   }
 
   #record(deviceId, deviceName, proof, message) {
-    const { binding, rank = proofRanks.unsigned } = this.#verify(deviceId, message, proof) ?? {};
+    const { binding, error, rank = proofRanks.unsigned } = this.#verify(deviceId, message, proof) ?? {};
     if (!binding) return { status: 403 };
     if (keepPrevious(this.#devices.get(deviceId), rank, deviceName)) return { status: 204 };
     if (!this.#admitDevice(deviceId, rank)) return this.#rejectOverflow();
     // 验签使用手机发来的原名，合并目录和响应时才统一为单行名称。
-    const phone = { deviceId, platform: 'android', name: displayName(deviceName), binding, responded: true };
+    const phone = { deviceId, platform: 'android', name: displayName(deviceName), binding, responded: true, ...(error && { error }) };
     this.#devices.set(deviceId, { phone, rank });
     return { status: 204 };
   }
@@ -185,7 +191,7 @@ export class Discovery {
 
   #verify(deviceId, message, proof) {
     const record = this.#binding(deviceId);
-    if (record?.invalid) return { binding: 'invalid' };
+    if (record?.error) return { binding: 'invalid', error: record.error };
     if (!record) return { binding: proof === undefined ? 'unbound' : 'reauthorization_required' };
     if (proof === undefined) return { binding: record.active ? 'rebind_required' : 'pending' };
     if (matches(record.active, message, proof)) return { binding: 'verified', rank: proofRanks.active };

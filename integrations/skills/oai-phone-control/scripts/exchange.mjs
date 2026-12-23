@@ -130,7 +130,10 @@ export class Exchange {
   #issue(deviceId, nonce, missing) {
     if (missing !== undefined && missing !== true) return { status: 400 };
     const candidates = this.#bindings.candidates(deviceId, missing);
-    if (!candidates.length) return this.#rejectBinding(deviceId, missing);
+    // 批量查询的首包没有验签。继续等待同轮的有效回应。
+    if (!candidates.length) {
+      return this.#options.ignoreUnverifiedBindingFailure ? { status: 204 } : this.#rejectBinding(deviceId, missing);
+    }
     // 尚未认证的并发请求不能挤掉已发给手机的挑战。限制单次调用的在途条目，避免无限占用内存。
     if (this.#challenges.size >= 128) return { status: 429 };
     const challenge = randomUUID();

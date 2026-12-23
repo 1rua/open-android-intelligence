@@ -5,7 +5,9 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { crc32, inflateSync } from 'node:zlib';
-import { phoneDiscoveryTimeoutMs, runPhone } from '../../integrations/skills/oai-phone-control/scripts/phone.mjs';
+import {
+  parsePhoneTimeout, phoneDiscoveryTimeoutMs, phoneRequestTimeoutMs, runPhone,
+} from '../../integrations/skills/oai-phone-control/scripts/phone.mjs';
 import {
   batchStatusReport, checkRecorder, completed, failureRecord, requireFact, requireMatchingDevice, statusFields, withEvidence,
 } from './phone-device-smoke-report.mjs';
@@ -406,7 +408,7 @@ async function runBatchStatus(options, call) {
   }
 }
 
-async function runChecks({ deviceId, timeoutMs = 90_000, plain = false, control, scenario, screen, evidence }, call) {
+async function runChecks({ deviceId, timeoutMs = phoneRequestTimeoutMs, plain = false, control, scenario, screen, evidence }, call) {
   const checks = {};
   const check = checkRecorder(checks, evidence);
   const snapshots = new Set();
@@ -453,8 +455,7 @@ function readHostSnapshot(positionals, all) {
 function smokeOptions(values, positionals) {
   // 状态预检不能被后加的场景选项扩大范围。
   requireFact(!values.scenario || values.scenario.length === 1, 'INVALID_SCENARIO');
-  const timeoutMs = values.timeout === undefined ? values.all ? phoneDiscoveryTimeoutMs : 90_000 : Number(values.timeout) * 1000;
-  requireFact(Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 2147483647, 'INVALID_TIMEOUT');
+  const timeoutMs = parsePhoneTimeout(values.timeout, 'phone.status', values.all);
   return {
     deviceId: values.device, timeoutMs, control: values.control, plain: values.plain,
     scenario: values.scenario?.[0], evidence: values.evidence, all: values.all, hostSnapshot: readHostSnapshot(positionals, values.all),

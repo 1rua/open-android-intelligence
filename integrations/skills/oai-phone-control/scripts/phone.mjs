@@ -12,6 +12,7 @@ import { configure, mergePorts } from './profile.mjs';
 import { PhoneStatusBatch } from './status-batch.mjs';
 
 export const phoneDiscoveryTimeoutMs = 4_000;
+export const phoneRequestTimeoutMs = 90_000;
 
 const actions = new Set([
   'devices', 'phone.status', 'notifications.query', 'sms.query', 'sms.send', 'call_log.query',
@@ -39,10 +40,10 @@ function checkTarget(op, args) {
 }
 
 function defaultTimeout(op, all) {
-  return op === 'devices' || all ? phoneDiscoveryTimeoutMs : 90_000;
+  return op === 'devices' || all ? phoneDiscoveryTimeoutMs : phoneRequestTimeoutMs;
 }
 
-function parseTimeout(value, op, all) {
+export function parsePhoneTimeout(value, op, all) {
   const timeoutMs = value === undefined ? defaultTimeout(op, all) : Number(value) * 1000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) throw Error('INVALID_TIMEOUT');
   return timeoutMs;
@@ -57,7 +58,7 @@ function parseCommand() {
   const [op, stdin, ...extra] = positionals;
   if (extra.length || (stdin && stdin !== '-')) throw Error('USE_STDIN');
   const args = stdin === '-' ? JSON.parse(readFileSync(0, 'utf8')) : {};
-  const timeoutMs = parseTimeout(values.timeout, op, values.all);
+  const timeoutMs = parsePhoneTimeout(values.timeout, op, values.all);
   return { op, args, timeoutMs, all: values.all, apply: values.apply, rebind: values.rebind, deviceId: values.device };
 }
 
