@@ -52,6 +52,38 @@ def test_ui_checks_are_required_for_android_prs():
     assert "android_ui_checks.py report" in device
 
 
+def test_screenshots_reuse_robolectric_cache_and_use_the_ci_mirror_on_miss():
+    import yaml
+
+    workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/remote-client.yml").read_text(encoding="utf-8"))
+    lane = yaml.safe_load((REPO_ROOT / ".github/actions/android-lane/action.yml").read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["android-ui"]["steps"]
+    screenshots = next(step for step in steps if "--tests=ConversationScreenshotTest" in step.get("run", ""))
+    for suite in ("ConversationScreenshotTest", "AssistantScreenshotTest", "AppScreenshotTest"):
+        assert f"--tests={suite} --rerun" in screenshots["run"]
+
+    # 界面任务共享已有通道的缓存内容，独立保存自己的快照。
+    def runtime_cache(candidates):
+        matches = [
+            step["with"] for step in candidates
+            if step.get("uses", "").startswith("actions/cache@")
+            and "org/robolectric" in step["with"]["path"]
+        ]
+        assert len(matches) == 1
+        return matches[0]
+
+    shared = runtime_cache(lane["runs"]["steps"])
+    cache = runtime_cache(steps[:steps.index(screenshots)])
+    assert cache["path"] == shared["path"]
+    assert cache["key"] == shared["key"].replace("${{ inputs.lane }}", "android-ui")
+    assert "robolectric-${{ runner.os }}-android-conversation-" in cache["restore-keys"].splitlines()
+    # 镜像必须传入实际执行截图的测试进程。
+    mirror = "https://maven-central.storage-download.googleapis.com/maven2"
+    settings = (REPO_ROOT / "apps/android/settings.gradle.kts").read_text(encoding="utf-8")
+    assert f'"{mirror}/"' in settings
+    assert f"-Drobolectric.dependency.repo.url={mirror}" in screenshots["env"]["JAVA_TOOL_OPTIONS"].split()
+
+
 def test_ui_exceptions_stay_empty(tmp_path):
     path = tmp_path / "apps/android/ci/material-token-baseline.txt"
     path.parent.mkdir(parents=True)

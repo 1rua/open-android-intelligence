@@ -362,6 +362,19 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
         with:
           cache-read-only: true
+      # 截图任务与模块测试使用相同的运行时目录，单独保存截图所需的 SDK 快照。
+      - name: 恢复 Robolectric 运行时依赖
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.m2/repository/org/robolectric
+            apps/android/.gradle/robolectric-home/.m2/repository/org/robolectric
+          key: robolectric-${{ runner.os }}-android-ui-${{ hashFiles('apps/android/**/build.gradle.kts', 'apps/android/gradle.properties', 'apps/android/gradle/**') }}
+          restore-keys: |
+            robolectric-${{ runner.os }}-android-ui-
+            robolectric-${{ runner.os }}-android-conversation-
+            robolectric-${{ runner.os }}-app-pr-
+            robolectric-${{ runner.os }}-
       - name: 检查源码与 Compose Lint 的豁免清单均为空
         run: python3 tools/ci/android_ui_checks.py baseline
       - name: 核对全部 Compose 模块的交互规则
@@ -375,6 +388,9 @@ jobs:
           python3 tools/ci/android_ui_checks.py report apps/android/app/build/test-results/testFullDebugUnitTest \
             com.openandroidintelligence.mobile.MaterialTokenGuardTest
       - name: 验证静息和按下画面
+        # Robolectric 在测试进程内自行下载，缓存缺失时也使用工程的 Central 镜像。
+        env:
+          JAVA_TOOL_OPTIONS: -Drobolectric.dependency.repo.url=https://maven-central.storage-download.googleapis.com/maven2
         run: |
           ./apps/android/gradlew -p apps/android :conversation-ui:testDebugUnitTest --tests=ConversationScreenshotTest --rerun
           python3 tools/ci/android_ui_checks.py report apps/android/conversation-ui/build/test-results/testDebugUnitTest \
