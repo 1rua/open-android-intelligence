@@ -1,6 +1,6 @@
 ---
 name: android-e2e-test
-description: 当需要运行 Android UI 端到端冒烟/回归验证（如 `chat_smoke`、`failure_drill`）、排查 `report.html` / `report.json` 视觉图文报告、扩展 `Page Object` 页面模型、补齐 Compose `testTag` 语义标签或新增端到端测试场景时使用本 Skill。强制通过单条 `python3 tools/e2e/run.py` 命令驱动测试，严禁在对话中逐步执行底层 `adb` 截图/点击命令。
+description: 当需要运行 Android UI 端到端冒烟和回归、流式回复模拟器验收或录屏、排查 `report.html` / `report.json` 视觉图文报告、扩展 `Page Object` 页面模型、补齐 Compose `testTag` 语义标签或新增端到端测试场景时使用本 Skill。强制通过单条 `python3 tools/e2e/run.py` 命令驱动测试，严禁在对话中逐步执行底层 `adb` 截图/点击命令。
 ---
 
 # Android UI 自动化端到端测试规范（`tools/e2e`）
@@ -26,7 +26,9 @@ description: 当需要运行 Android UI 端到端冒烟/回归验证（如 `chat
 
 ### 2.1 常用运行命令
 
-所有命令均在仓库根目录（或当前 Git Worktree 根目录）以相对路径执行：
+流式回复、光标、触觉或续读录屏走[专用模拟器验收](../../TEST_INFRA.md#23-流式回复模拟器验收)。该场景使用合成样本和独立安装包，跳过下方的登录准备。
+
+在当前工作树根目录用相对路径执行命令。
 
 ```bash
 # 1. 自动免密运行主链路冒烟（引导页 -> 隔离接入 -> 抽屉路由 -> 发送消息并校验回复）

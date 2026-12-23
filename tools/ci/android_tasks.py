@@ -49,6 +49,9 @@ MODULE_TASKS = {
 # distribution policy and the forbidden-surface gate that every variant shares.
 ALWAYS_TASKS = ["noVpnSurfaceCheck", ":app:compileFullDebugKotlin"]
 
+# 日常对话变更验证跨后端时间线和流式回复落库。
+CONVERSATION_REGRESSION_TESTS = ("CrossAgentTimelineContractTest", "MirrorStreamingPersistenceTest")
+
 # Tests that assert Play-variant policy and cross-variant UI behaviour.
 PLAY_TESTS = [
     ":app:testPlayDebugUnitTest",
@@ -248,8 +251,14 @@ def app_variant_tasks() -> list[str]:
 
 def app_compile_args(sections: list[str] | None = None, checks: list[str] | None = None) -> list[str]:
     """测试任务已编译主代码及测试源码，只有无定向用例时才单独编译。"""
+    sections = sections or []
     names = variant_names(checks, full=True)
-    if "phone" in (sections or ()):
+    if "conversations" in sections:
+        missing = set(CONVERSATION_REGRESSION_TESTS) - set(read_regression_manifest())
+        if missing:
+            raise SystemExit(f"对话回归测试未登记到回归清单 {sorted(missing)}")
+        names.extend(CONVERSATION_REGRESSION_TESTS)
+    if "phone" in sections:
         phone = read_regression_sections()["phone"]
         if not phone:
             raise SystemExit("缺少手机回归测试")

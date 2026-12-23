@@ -201,6 +201,9 @@ def _apply_app_regression_gate(
     if not allow_app_regressions:
         for lane in APP_REGRESSION_LANES:
             lanes[lane] = False
+        # 仅给日常选测补充分组，本地 PR 和发布以回归清单为准。
+        if impact_android.touches_conversation_regression(result["paths"]):
+            result["app_sections"].add("conversations")
     # 当日常 PR 跳过重型 android-app 回归但改动影响 :app 时，启用轻量编译兜底，
     # 防止带 Kotlin 语法/签名错误的改动绿灯合入 dev 并打断预览发布。
     result["android_app_compile"] = bool(app_impacted and not lanes["android-app"])

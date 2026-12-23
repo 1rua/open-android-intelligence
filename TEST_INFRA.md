@@ -27,7 +27,7 @@
 ### 2.1 影响分类器：`tools/ci/impact.py`
 `tools/ci/impact.py` 是本地 `smart-test.py` 与 GitHub Actions 工作流共享的唯一调度真相源，将新增、移除、重命名和未提交的文件映射到需要运行的测试组。组名与模块对应关系见 [Android 任务清单](tools/ci/android_tasks.py)。
 
-- 日常 PR 按模块依赖选测。`app_sections` 决定 Full 功能组，`app_checks` 单独标记权限与引导、待命、备份和分发。两者可同时命中，后者在 `android-app-compile` 中分两次运行 Full 和 Play 定向测试。只涉及手机组的路径仍跑原 Full 手机组。无匹配用例时该任务只编译。
+- 日常 PR 的 `android-app-compile` 按 `app_sections` 选测。命中 `conversations` 时检查跨助手发送回显、归档重开和流式存储，命中 `phone` 时跑整个手机组。`app_checks` 额外标记权限与引导、待命、备份和分发。Full 合并去重，变体检查另跑一次 Play。没有匹配用例时只编译。
 - 本地 PR、发布或全量检查保留各自的原有回归范围，同一变体按类去重。未知路径、缺少有效差异或构建契约改动会扩大范围。具体触发条件见[影响分析](tools/ci/impact.py)和[变体选测](tools/ci/impact_android.py)。
 
 ### 2.2 Android 定向回归
@@ -39,7 +39,23 @@ npm run test:android -- :app:testPlayDebugUnitTest --tests=SettingsBackupAuthori
 
 [本地入口](tools/run-smart-test.sh)优先使用显式配置的 JDK、SDK，缺省时复用 `.toolchains` 下的 JDK 21、Android SDK 及 Linux x64 的固定 Node。可用 `OAI_TOOLCHAINS_ROOT` 指定已有工具链目录。在有 `flock` 的环境中，以上命令和三级验证共用该目录的 Gradle 锁。直接运行 `./gradlew` 不经过这把锁。SDK 36 用例提示 `requires Java 21` 时检查 `JAVA_HOME`。强制重跑多个任务时，逐个任务添加 `--rerun`。
 
+共享锁被占用时，终端会先提示等待，再提示开始。每个实际运行的单元测试任务会输出本次成功、失败和跳过数。`UP-TO-DATE` 和 `FROM-CACHE` 表示复用结果，单独记录。定向重跑会替换同一任务的 XML，汇总时请使用当次日志。
+
 复现并发故障时，像 [RemoteRuntimePhoneTest](apps/android/app/src/test/kotlin/com/openandroidintelligence/mobile/phone/transport/RemoteRuntimePhoneTest.kt) 一样固定事件顺序。例如先让通道就绪，再延迟电脑选择通知，断言没有重复探测，并核实旧通道事件不会改变当前连接。
+
+### 2.3 流式回复模拟器验收
+
+在已启动、已解锁的专用 Android 模拟器上检查流式显示、滚动、光标和触觉请求。用实际模拟器编号替换示例中的 `emulator-5554`。需要 SDK 的 `platform-tools` 和 `cmdline-tools/latest`，录屏另需 `ffprobe`。
+
+```sh
+python3 tools/e2e/run.py --scenario streaming_reply --device emulator-5554
+python3 tools/e2e/run.py --scenario streaming_reply --device emulator-5554 \
+  --stream-test liveHapticPreferenceAndReducedMotionUseSimulatedHapticSink --record
+```
+
+入口构建并核验独立的 `.streamingacceptance` 应用、测试包和运行器，保留普通调试包与应用数据。默认运行当前源码的 `StreamingReplyInstrumentedTest` 和存在时的 `ReplyContinuityInstrumentedTest`，逐项核验结果。缺项、跳过和失败都会返回非零。用 `--stream-test` 指定单个方法可缩短复测时间。
+
+每轮在 `build/reports/e2e/streaming-*/` 单独生成报告和构建日志。用例上报的帧数、显示耗时和触觉请求次数会写入 `measurements.json`。仅显式加 `--record` 时录制模拟器整个屏幕，视频为同目录的 `screen.webm`。请使用不含私人内容的模拟器。样本来自本地，真实网络和马达手感需另行验证。
 
 ## 3. 核心专项质量门禁
 

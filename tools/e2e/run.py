@@ -30,6 +30,7 @@ from tools.e2e.core import (
 )
 from tools.e2e.scenario_failure import ScenarioCleanup, ScenarioFailure, print_failure_traceback, record_failure
 from tools.e2e.scenarios import SCENARIOS
+from tools.e2e.streaming import STREAMING, run_streaming
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,10 @@ class ScenarioResult:
         return all(error is None for error in (self.execution_error, self.cleanup_error, self.report_error))
 
 
+def _available_scenarios() -> list[str]:
+    return sorted([*SCENARIOS, STREAMING])
+
+
 def _parse_scenarios(raw_items: Sequence[str]) -> list[str]:
     """解析逗号分隔或多参数传入的场景名称并校验合法性。"""
     names: list[str] = []
@@ -61,9 +66,10 @@ def _parse_scenarios(raw_items: Sequence[str]) -> list[str]:
                 names.append(name)
     if not names:
         raise ValueError("必须至少指定一个 --scenario 场景名称。")
-    unknown = [name for name in names if name not in SCENARIOS]
+    choices = _available_scenarios()
+    unknown = [name for name in names if name not in choices]
     if unknown:
-        available = ", ".join(sorted(SCENARIOS))
+        available = ", ".join(choices)
         raise ValueError(f"未知 E2E 场景: {', '.join(unknown)}；可选场景: {available}")
     return names
 
@@ -76,7 +82,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--scenario",
         nargs="+",
         required=True,
-        help=f"要执行的场景名（可选: {', '.join(sorted(SCENARIOS))}）",
+        help=f"要执行的场景名（可选: {', '.join(_available_scenarios())}）",
     )
     parser.add_argument(
         "--device",
@@ -84,6 +90,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="目标 Android 设备序列号（默认自动选择唯一在线设备）",
     )
     _add_auth_arguments(parser)
+    parser.add_argument("--stream-test", help="仅执行指定的流式仪表测试方法")
+    parser.add_argument("--record", action="store_true", help="在专用模拟器上录制单项流式测试")
     parser.add_argument(
         "--report-dir",
         default="build/reports/e2e",
@@ -221,10 +229,14 @@ def _run_single_scenario(
     try:
         with cleanup:
             with execution:
-                driver = AdbAndroidDriver(serial=args.device, repo_root=repo_root)
-                auth = _start_auth_environment(args, driver, evidence, cleanup)
-                evidence.add_secret(auth.fixture_token)
-                _run_on_device(scenario_name, args, evidence, driver, auth, report_dir)
+                if scenario_name == STREAMING:
+                    # 合成样本不启动认证和自动失败截图。显式录屏会包含模拟器全屏。
+                    run_streaming(args, repo_root, report_dir, evidence)
+                else:
+                    driver = AdbAndroidDriver(serial=args.device, repo_root=repo_root)
+                    auth = _start_auth_environment(args, driver, evidence, cleanup)
+                    evidence.add_secret(auth.fixture_token)
+                    _run_on_device(scenario_name, args, evidence, driver, auth, report_dir)
             # 先记录执行失败和现场，再退出认证环境。
             record_failure(evidence, f"场景 {scenario_name} 执行失败", execution.error, args.verbose)
         passed = execution.error is None and cleanup.error is None
@@ -273,6 +285,16 @@ def run_scenarios(argv: Sequence[str] | None = None) -> Iterator[ScenarioResult]
 
     repo_root = resolve_repo_root()
     base_report_dir = repo_root / args.report_dir
+    # 隔离测试单独准备应用，避免混入其他场景的认证或清理步骤。
+    if STREAMING in scenario_names:
+        if len(scenario_names) != 1 or args.auth_mode != "auto" or args.avd or args.clear_app_state is not None:
+            parser.error("流式验收需单独运行，使用独立安装包，无需认证、快照或清理数据")
+        if args.record and not args.stream_test:
+            parser.error("录屏时请通过 --stream-test 指定单个方法")
+        args.auth_mode = "isolated"
+        base_report_dir /= f"streaming-{time.time_ns()}"
+    elif args.stream_test is not None or args.record:
+        parser.error("--stream-test 和 --record 仅适用于 streaming_reply")
     for scenario_name in scenario_names:
         target_dir = (
             base_report_dir if len(scenario_names) == 1 else base_report_dir / scenario_name

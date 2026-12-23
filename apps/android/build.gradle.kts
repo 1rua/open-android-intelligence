@@ -41,7 +41,26 @@ allprojects {
     version = "0.1.0-mvp"
 }
 
+// 只累计本次 Gradle 真正执行的测试。复用缓存时沿用 Gradle 自己的任务状态。
+class TestRunSummary(private val taskPath: String) : TestListener {
+    override fun beforeSuite(suite: TestDescriptor) = Unit
+    override fun beforeTest(testDescriptor: TestDescriptor) = Unit
+    override fun afterTest(testDescriptor: TestDescriptor, result: TestResult) = Unit
+
+    override fun afterSuite(suite: TestDescriptor, result: TestResult) {
+        if (suite.parent == null) {
+            println(
+                "$taskPath 本次执行 ${result.testCount} 项，成功 ${result.successfulTestCount} 项，" +
+                    "失败 ${result.failedTestCount} 项，跳过 ${result.skippedTestCount} 项",
+            )
+        }
+    }
+}
+
 subprojects {
+    tasks.withType<Test>().configureEach {
+        addTestListener(TestRunSummary(path))
+    }
     plugins.withId("com.android.application") {
         extensions.configure<com.android.build.api.dsl.ApplicationExtension> {
             // Native Android 16 Live Updates are guarded at runtime; targeting
