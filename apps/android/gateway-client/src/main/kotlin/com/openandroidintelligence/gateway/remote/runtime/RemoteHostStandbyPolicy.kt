@@ -36,15 +36,19 @@ internal class RemoteHostStandbyPolicy(
 
     fun hasStoredStandby(active: RemoteActiveAccount) = readOrDeny { readStoredStandby(active) != null }
 
+    /** 仅供已核验角色的前台恢复使用；临时 IO 失败交给恢复流程重试。 */
+    fun readStoredStandbyGrant(active: RemoteActiveAccount) =
+        vault.readActiveRecord(active, REMOTE_HOST_STANDBY_RECORD)?.decodeToString() == active.epoch.toString()
+
     /** 核验本次持久授权，保留读取失败的类型，并将已核验的凭据交给冷恢复。 */
     fun readStoredStandby(active: RemoteActiveAccount): RemoteRoleCredential? {
-        if (vault.readActiveRecord(active, REMOTE_HOST_STANDBY_RECORD)?.decodeToString() != active.epoch.toString()) return null
+        if (!readStoredStandbyGrant(active)) return null
         return readClient(active)
     }
 
     private fun readClient(active: RemoteActiveAccount): RemoteRoleCredential? {
-        val failures = vault.readRoleFailuresForRestore(active)
-        if (failures.clientStop != null || failures.clientRegistration != null) return null
+        val failures = vault.roleFailures(active)
+        if (failures.clientDenial != null) return null
         val credential = store.load(RemoteIdentityScope(active.origin, active.accountId, RemoteRole.CLIENT))
         vault.requireCurrent(active)
         return credential

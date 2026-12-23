@@ -32,7 +32,7 @@ internal class RemoteHistoryPrefetchCredentials(
             jobContext.ensureActive()
             requireLease()
             vault.requireCurrent(account)
-            vault.roleFailures(account).clientStop?.let { throw RemoteRpcException(it) }
+            vault.roleFailures(account).clientDenial?.let { throw RemoteRpcException(it) }
             jobContext.ensureActive()
         }
         requireCurrent()

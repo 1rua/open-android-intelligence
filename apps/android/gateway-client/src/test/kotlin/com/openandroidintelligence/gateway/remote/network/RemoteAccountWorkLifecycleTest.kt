@@ -9,8 +9,12 @@ import com.openandroidintelligence.gateway.remote.runtime.requiredText
 import java.io.IOException
 import java.nio.file.Files
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.runBlocking
@@ -166,6 +170,229 @@ class RemoteAccountWorkLifecycleTest {
             Files.move(storage.resolve("standby-test-read-block"), blocked)
             assertNull("明确关闭授权后无须读取终态或重试", cold.restoreForStandby())
             assertFalse(cold.standbyActive.value)
+        }
+    }
+
+    @Test
+    fun 前台恢复后的首次握手暂时读不到角色终态仍能重试() = runBlocking {
+        val storage = Files.createTempDirectory("role-terminal-before-handshake")
+        val clock = TestCoroutineScheduler()
+        Fixture(dispatcher = StandardTestDispatcher(clock), credentialsDirectory = storage).use { fixture ->
+            fixture.heartbeatIntervalMs = 60_000
+            fixture.login()
+            pumpUntil(clock) { fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED }
+            val active = requireNotNull(fixture.runtime.account.value)
+            assertTrue(fixture.runtime.setHostStandbyEnabled(active, true))
+            val restarting = async { fixture.restartAccountProcess(restore = false) }
+            pumpUntil(clock) { restarting.isCompleted }
+            restarting.await()
+            val cold = fixture.runtime
+            assertEquals(active, cold.restore())
+            assertEquals(RemoteAccountConnectionState.READY, cold.state.value)
+
+            // 账号准备已完成，控制循环尚未读取凭据。仅暂时阻断终态文件的 IO。
+            val blocked = Files.createDirectory(storage.resolve("remote-role-terminal.bin"))
+            pumpUntil(clock) { cold.state.value == RemoteAccountConnectionState.DISCONNECTED }
+            assertNull("暂时读失败不可持久化为角色撤权", cold.clientFailureSnapshot.value)
+            assertTrue(cold.hostStandbyEnabled.value)
+            assertEquals(1, fixture.hellosFor("client").size)
+            Files.move(blocked, storage.resolve("handshake-read-block"))
+            cold.refreshControlConnection()
+            pumpUntil(clock) { cold.state.value == RemoteAccountConnectionState.CONNECTED }
+            assertEquals(2, fixture.hellosFor("client").size)
+            assertEquals(active, cold.restoreForStandby())
+            assertTrue(cold.standbyActive.value)
+        }
+    }
+
+    @Test
+    fun 角色终态文件损坏时前台恢复发布拒绝并阻止待命() = runBlocking {
+        val storage = Files.createTempDirectory("damaged-role-terminal")
+        Fixture(credentialsDirectory = storage).use { fixture ->
+            fixture.heartbeatIntervalMs = 60_000
+            fixture.login()
+            await { fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED }
+            val active = requireNotNull(fixture.runtime.account.value)
+            assertTrue(fixture.runtime.setHostStandbyEnabled(active, true))
+            fixture.restartAccountProcess(restore = false)
+            val cold = fixture.runtime
+            val previousHellos = fixture.hellosFor("client").size
+            // 让终态文件可读但版本不受支持，模拟永久校验失败。
+            Files.writeString(storage.resolve("remote-role-terminal.bin"), "{\"v\":2}")
+
+            // 前台观察到账号的同一时点就能读取终态，不能先暴露一个貌似可连接的 Client。
+            val publication = async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                cold.account.first { it == active }
+                val failure = cold.clientFailureSnapshot.value?.code
+                val state = cold.state.value
+                cold.refreshControlConnection()
+                failure to state
+            }
+            try {
+                assertEquals(active, cold.restore())
+                assertTrue(publication.isCompleted)
+                assertEquals("REMOTE_CREDENTIAL_PERSISTENCE_FAILED" to RemoteAccountConnectionState.DISCONNECTED, publication.await())
+            } finally {
+                publication.cancel()
+            }
+            assertEquals(active, cold.clientFailureSnapshot.value?.account)
+            assertEquals("REMOTE_CREDENTIAL_PERSISTENCE_FAILED", cold.clientFailureSnapshot.value?.code)
+            assertEquals(RemoteAccountConnectionState.DISCONNECTED, cold.state.value)
+            assertFalse(cold.canRestoreHostStandby())
+            assertNull(cold.restoreForStandby())
+            cold.refreshControlConnection()
+            assertEquals(previousHellos, fixture.hellosFor("client").size)
+        }
+    }
+
+    @Test
+    fun 前台恢复发布账号后密钥暂时不可读仍保留完整待命许可() = runBlocking {
+        val clock = TestCoroutineScheduler()
+        Fixture(dispatcher = StandardTestDispatcher(clock)).use { fixture ->
+            fixture.heartbeatIntervalMs = 60_000
+            fixture.login()
+            pumpUntil(clock) { fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED }
+            val active = requireNotNull(fixture.runtime.account.value)
+            assertTrue(fixture.runtime.setHostStandbyEnabled(active, true))
+            val restarting = async { fixture.restartAccountProcess(restore = false) }
+            pumpUntil(clock) { restarting.isCompleted }
+            restarting.await()
+            val cold = fixture.runtime
+
+            // 已经暴露账号时，本次授权所需的读取应已全部完成。
+            val publication = async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                cold.account.first { it == active }
+                fixture.setKeyLookupUnavailable(true)
+                cold.state.value
+            }
+            try {
+                val restored = try { cold.restore() } finally { fixture.setKeyLookupUnavailable(false) }
+                assertTrue(publication.isCompleted)
+                assertEquals(RemoteAccountConnectionState.READY, publication.await())
+                assertEquals(active, restored)
+                assertTrue(cold.hostStandbyEnabled.value)
+                pumpUntil(clock) { cold.state.value == RemoteAccountConnectionState.CONNECTED }
+                assertEquals(active, cold.restoreForStandby())
+                assertTrue(cold.standbyActive.value)
+            } finally {
+                publication.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun 冷启动待命准备中取消后前台仍能恢复原待命授权() = runBlocking {
+        var cancelRestore: (() -> Unit)? = null
+        Fixture(apiFactory = { origin ->
+            cancelRestore?.invoke()
+            RemoteServerApi(origin)
+        }).use { fixture ->
+            fixture.heartbeatIntervalMs = 60_000
+            fixture.login()
+            await { fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED }
+            val active = requireNotNull(fixture.runtime.account.value)
+            assertTrue(fixture.runtime.setHostStandbyEnabled(active, true))
+            fixture.restartAccountProcess(restore = false)
+            val cold = fixture.runtime
+
+            // 在构造本次恢复的 API 时取消，覆盖服务退出恰好打断冷启动准备的时点。
+            val restoring = async(start = CoroutineStart.LAZY) { cold.restoreForStandby() }
+            cancelRestore = { restoring.cancel() }
+            restoring.join()
+            cancelRestore = null
+            assertTrue(restoring.isCancelled)
+            assertNull("取消的恢复不得先缓存活动账号", cold.account.value)
+            assertEquals(RemoteAccountConnectionState.SIGNED_OUT, cold.state.value)
+            assertFalse(cold.hostStandbyEnabled.value)
+            assertFalse(cold.standbyActive.value)
+
+            assertEquals(active, cold.restore())
+            assertTrue(cold.hostStandbyEnabled.value)
+            await { cold.state.value == RemoteAccountConnectionState.CONNECTED }
+            val foregroundConnection = fixture.hellosFor("client").last().socket
+            assertEquals(active, cold.restoreForStandby())
+            assertTrue(cold.standbyActive.value)
+            assertEquals(RemoteAccountConnectionState.CONNECTED, cold.state.value)
+            assertEquals(foregroundConnection, fixture.hellosFor("client").last().socket)
+        }
+    }
+
+    @Test
+    fun 冷启动待命发布账号时同步刷新不得回退连接阶段() = runBlocking {
+        val clock = TestCoroutineScheduler()
+        Fixture(dispatcher = StandardTestDispatcher(clock)).use { fixture ->
+            fixture.heartbeatIntervalMs = 60_000
+            fixture.login()
+            pumpUntil(clock) { fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED }
+            val active = requireNotNull(fixture.runtime.account.value)
+            assertTrue(fixture.runtime.setHostStandbyEnabled(active, true))
+            val restarting = async { fixture.restartAccountProcess(restore = false) }
+            pumpUntil(clock) { restarting.isCompleted }
+            restarting.await()
+            val cold = fixture.runtime
+            fixture.autoAcknowledgeClient = false
+
+            // 账号订阅同步重入前台刷新，握手暂不确认，保证待命返回前已经进入 CONNECTING。
+            val refreshing = async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                cold.account.first { it == active }
+                cold.refreshControlConnection()
+                runBlocking { pumpUntil(clock) { cold.state.value == RemoteAccountConnectionState.CONNECTING } }
+                cold.state.value
+            }
+            try {
+                assertEquals(active, cold.restoreForStandby())
+                assertTrue("同步刷新必须在待命恢复返回前已推进状态", refreshing.isCompleted)
+                assertEquals(RemoteAccountConnectionState.CONNECTING, refreshing.await())
+                assertEquals(RemoteAccountConnectionState.CONNECTING, cold.state.value)
+                pumpUntil(clock) { fixture.hellosFor("client").size == 2 }
+                fixture.acknowledge(fixture.hellosFor("client").last())
+                pumpUntil(clock) { cold.state.value == RemoteAccountConnectionState.CONNECTED }
+                assertEquals(active, cold.restore())
+                assertTrue(cold.standbyActive.value)
+                assertEquals(2, fixture.hellosFor("client").size)
+            } finally {
+                refreshing.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun 冷启动发布账号时前台收到撤权不得重新激活待命() = runBlocking {
+        val clock = TestCoroutineScheduler()
+        Fixture(dispatcher = StandardTestDispatcher(clock)).use { fixture ->
+            fixture.heartbeatIntervalMs = 60_000
+            fixture.login()
+            pumpUntil(clock) { fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED }
+            val active = requireNotNull(fixture.runtime.account.value)
+            assertTrue(fixture.runtime.setHostStandbyEnabled(active, true))
+            val restarting = async { fixture.restartAccountProcess(restore = false) }
+            pumpUntil(clock) { restarting.isCompleted }
+            restarting.await()
+            val cold = fixture.runtime
+            fixture.autoAcknowledgeClient = false
+
+            // 同步观察账号后发起前台刷新，真实服务端在待命发布尚未返回时拒绝该 Client。
+            val refreshing = async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                cold.account.first { it == active }
+                cold.refreshControlConnection()
+                runBlocking {
+                    pumpUntil(clock) { fixture.hellosFor("client").size == 2 }
+                    assertTrue(fixture.hellosFor("client").last().socket.close(4004, "revoked"))
+                    pumpUntil(clock) { cold.clientFailureSnapshot.value?.code == "DEVICE_REVOKED" }
+                }
+            }
+            try {
+                val restored = cold.restoreForStandby()
+                assertTrue("待命恢复返回前必须已经收到撤权", refreshing.isCompleted)
+                refreshing.await()
+                assertNull(restored)
+                assertFalse(cold.hostStandbyEnabled.value)
+                assertFalse(cold.standbyActive.value)
+                assertFalse(cold.canRestoreHostStandby())
+                assertEquals(RemoteAccountConnectionState.DISCONNECTED, cold.state.value)
+            } finally {
+                refreshing.cancel()
+            }
         }
     }
 

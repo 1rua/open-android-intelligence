@@ -41,8 +41,9 @@ class RemoteClientControlLifecycleTest {
         private val keys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         @Volatile var lockedScope: String? = null
         @Volatile var failingLookupScope: String? = null
+        @Volatile var lookupUnavailable = false
         override fun hasKey(scopeKey: String): Boolean {
-            if (scopeKey == failingLookupScope) throw IOException("模拟密钥暂时无法读取")
+            if (lookupUnavailable || scopeKey == failingLookupScope) throw IOException("模拟密钥暂时无法读取")
             return scopeKey in keys && scopeKey != lockedScope
         }
         override fun seal(scopeKey: String, plaintext: ByteArray, associatedData: ByteArray): ByteArray {
@@ -75,6 +76,7 @@ class RemoteClientControlLifecycleTest {
         private val reconnectRandom: () -> Double = { 0.5 },
         private val beforePresenceResponse: (Int) -> Unit = {},
         credentialsDirectory: Path = Files.createTempDirectory("remote-control-lifecycle"),
+        private val apiFactory: ((String) -> RemoteServerApi)? = null,
     ) : AutoCloseable {
         val server = MockWebServer()
         val parent = CoroutineScope(SupervisorJob() + dispatcher)
@@ -220,7 +222,7 @@ class RemoteClientControlLifecycleTest {
             return RemoteIdentityStore(vault, protector).load(scope)?.peers?.any { it.peerDeviceId.value == "host-0" } == true
         }
         private fun newRuntime() = RemoteAccountRuntime(RuntimeEnvironment.getApplication(), accountScope,
-            vault = vault, protector = protector, reconnectPolicy = reconnectPolicy,
+            vault = vault, protector = protector, apiFactory = apiFactory, reconnectPolicy = reconnectPolicy,
             reconnectRandom = reconnectRandom)
         suspend fun restartAccountProcess(restore: Boolean = true) {
             accountScope.coroutineContext.job.cancelAndJoin()
@@ -235,6 +237,9 @@ class RemoteClientControlLifecycleTest {
         fun failClientKeyLookup(failing: Boolean) {
             val active = requireNotNull(runtime.account.value)
             protector.failingLookupScope = if (failing) RemoteIdentityScope(active.origin, active.accountId, RemoteRole.CLIENT).storageKey else null
+        }
+        fun setKeyLookupUnavailable(unavailable: Boolean) {
+            protector.lookupUnavailable = unavailable
         }
         val accountJobs get() = accountScope.coroutineContext.job.children
         suspend fun login(): RemoteLoginResult = runtime.login(origin, "owner", "password")
