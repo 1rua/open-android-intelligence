@@ -49,13 +49,17 @@ MANIFEST = """
 import sys, os
 assert sys.argv[1:3] == ["manifest", "print"]
 package = "com.openandroidintelligence.mobile.streamingacceptance"
+debug = os.getenv("DEBUGGABLE", "true")
 if "androidTest" in sys.argv[-1]:
     target = os.getenv("TARGET", package)
     print(f'''<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{package}.test">
         <instrumentation android:name="androidx.test.runner.AndroidJUnitRunner" android:targetPackage="{target}"/>
+        <application android:debuggable="{debug}"/>
     </manifest>''')
 else:
-    print('<manifest package="' + os.getenv("APP", package) + '"/>')
+    print(f'''<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{os.getenv('APP', package)}">
+        <application android:debuggable="{debug}"/>
+    </manifest>''')
 """
 
 ADB = """
@@ -77,6 +81,9 @@ elif command == "shell am get-current-user":
 elif command.startswith("shell pm path android"):
     print("package:/system/framework/framework-res.apk")
 elif command.startswith("install "):
+    if os.getenv("INSTALL_ERROR"):
+        print("Failure [INSTALL_FAILED_VERSION_DOWNGRADE: private-message]", file=sys.stderr)
+        sys.exit(1)
     print("Success")
 elif command.startswith("shell am instrument "):
     print(open("events").read())
@@ -122,6 +129,7 @@ def test_isolated_streaming_runs_every_current_method(project, capsys):
 @pytest.mark.parametrize(("name", "value"), [
     ("APP", PACKAGE),
     ("TARGET", PACKAGE),
+    ("DEBUGGABLE", "false"),
     ("QEMU", "0"),
 ])
 def test_wrong_target_stops_before_first_install(project, monkeypatch, name, value):
@@ -234,3 +242,23 @@ def test_gradle_lock_messages_are_visible_without_dumping_build_logs(project, ca
     assert invoke(project, "--stream-test", "shortReply") == 0
     streams = capsys.readouterr()
     assert "等待释放" in streams.err and "private-args" not in streams.out + streams.err
+
+
+def test_switching_to_older_branch_replaces_only_isolated_apps_without_clearing(project):
+    (project / "events").write_text(event("shortReply") + "INSTRUMENTATION_CODE: -1\n")
+    assert invoke(project, "--stream-test", "shortReply") == 0
+    calls = (project / "calls").read_text().splitlines()
+    installs = [line.split() for line in calls if line.startswith("install ")]
+    assert len(installs) == 2
+    for command in installs:
+        assert {"-r", "-d", "-t"} <= set(command)
+        assert "streaming-acceptance" in command[-1]
+    assert not any("uninstall" in command or " clear " in command for command in calls)
+
+
+def test_install_error_retains_reason_without_raw_output(project, monkeypatch, capsys):
+    monkeypatch.setenv("INSTALL_ERROR", "1")
+    assert invoke(project) == 1
+    summary = capsys.readouterr().out
+    assert "INSTALL_FAILED_VERSION_DOWNGRADE" in summary and "private-message" not in summary
+    assert "instrument -w" not in (project / "calls").read_text()

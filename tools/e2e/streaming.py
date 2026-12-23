@@ -64,9 +64,12 @@ class StreamingDevice(AdbAndroidDriver):
 
     def install_pair(self, user: str) -> None:
         for apk in APKS:
-            result = self._run(["install", "--user", user, "-r", "-t", str(apk)], timeout=120)
-            if "Success" not in result.stdout.splitlines():
-                raise E2EDeviceError(f"未确认安装成功 {apk.name}")
+            # 从较新的分支退回基线时，允许覆盖已核验的独立调试包并保留数据。
+            result = self._run(["install", "--user", user, "-r", "-d", "-t", str(apk)], timeout=120, check=False)
+            if result.returncode or "Success" not in result.stdout.splitlines():
+                reason = re.search(r"\bINSTALL_[A-Z_]+\b", result.stdout + result.stderr)
+                detail = reason[0] if reason else f"退出码 {result.returncode}"
+                raise E2EDeviceError(f"未确认安装成功 {apk.name}，{detail}")
 
     def instrument(self, tests: list[str], user: str) -> str:
         selection = tests[0] if len(tests) == 1 else ",".join(dict.fromkeys(t.split("#")[0] for t in tests))
@@ -157,6 +160,8 @@ def verify_pair(device: StreamingDevice) -> None:
     if app.get("package") != PACKAGE or suite.get("package") != f"{PACKAGE}.test":
         raise ValueError("构建产物不是独立流式应用与对应测试包，已停止安装")
     android = "{http://schemas.android.com/apk/res/android}"
+    if not all(item.find(f"application[@{android}debuggable='true']") is not None for item in manifests):
+        raise ValueError("仅允许在专用模拟器覆盖独立调试包")
     runners = [(item.get(android + "name"), item.get(android + "targetPackage")) for item in suite.findall("instrumentation")]
     if runners != [(RUNNER, PACKAGE)]:
         raise ValueError("测试运行器或目标应用与独立流式安装身份不符")

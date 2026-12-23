@@ -53,7 +53,7 @@ python3 tools/e2e/run.py --scenario streaming_reply --device emulator-5554 \
   --stream-test liveHapticPreferenceAndReducedMotionUseSimulatedHapticSink --record
 ```
 
-入口构建并核验独立的 `.streamingacceptance` 应用、测试包和运行器，保留普通调试包与应用数据。默认运行当前源码的 `StreamingReplyInstrumentedTest` 和存在时的 `ReplyContinuityInstrumentedTest`，逐项核验结果。缺项、跳过和失败都会返回非零。用 `--stream-test` 指定单个方法可缩短复测时间。
+入口先核验独立的 `.streamingacceptance` 调试包、测试包和运行器。切回较早分支时允许覆盖安装这两个调试包，保留数据和普通应用。默认运行 `StreamingReplyInstrumentedTest`，当前工作树含 `ReplyContinuityInstrumentedTest` 时一并运行。缺项、跳过和失败都会返回非零。用 `--stream-test` 指定单个方法可缩短复测时间。
 
 每轮在 `build/reports/e2e/streaming-*/` 单独生成报告和构建日志。用例上报的帧数、显示耗时和触觉请求次数会写入 `measurements.json`。仅显式加 `--record` 时录制模拟器整个屏幕，视频为同目录的 `screen.webm`。请使用不含私人内容的模拟器。样本来自本地，真实网络和马达手感需另行验证。
 
