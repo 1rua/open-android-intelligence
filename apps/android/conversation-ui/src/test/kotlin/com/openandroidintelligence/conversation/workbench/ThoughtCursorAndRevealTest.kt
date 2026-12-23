@@ -268,6 +268,44 @@ class ThoughtCursorAndRevealTest : ThoughtStreamingUIFixture() {
         assertTrue(after in (before + 1)..(before + 65), "不能因实时分片跳过补文，实际从 $before 到 $after")
     }
 
+    @Test fun 仍展开的思考从后台返回只补先前看不到的部分() {
+        val key = "turn_r5:thought:0"
+        val entries = mutableStateOf(emptyList<TimelineEntry>())
+        val visible = mutableStateOf(true)
+        val reading = TimelineReadingPlayback(null) { _, _ -> }
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            val current = entries.value
+            val registry = rememberStreamingPresentations(current, "turn", enabled = visible.value)
+            registry.reading = reading
+            MaterialTheme {
+                current.firstOrNull()?.let { entry ->
+                    MarkdownThoughtBlockView(TimelineBlock.ThoughtBlock(entry.reasoning.first().text, false),
+                        isStreaming = true, thoughtKey = key, presentations = registry)
+                }
+            }
+        }
+        compose.mainClock.advanceTimeBy(32)
+        fun accept(count: Int) {
+            val row = streamingThought("推".repeat(count))
+            entries.value = reading.prepare(listOf(row))
+        }
+        compose.runOnIdle { accept(150) }
+        compose.waitUntil(3_000) {
+            compose.mainClock.advanceTimeByFrame()
+            visibleCharText('推').length in 10..149
+        }
+        val seen = visibleCharText('推').length
+        compose.runOnIdle { visible.value = false }
+        compose.mainClock.advanceTimeBy(64)
+        compose.runOnIdle { accept(500) }
+        compose.mainClock.advanceTimeBy(320)
+        compose.runOnIdle { visible.value = true }
+        repeat(15) { compose.mainClock.advanceTimeByFrame(); compose.waitForIdle() }
+        val after = visibleCharText('推').length
+        assertTrue(after in (seen + 1)..(seen + 65), "重新显示前后台进度 $seen 和 $after")
+    }
+
     private fun streamingThought(thoughtText: String): TimelineEntry {
         return TimelineEntry(
             key = "turn_r5",

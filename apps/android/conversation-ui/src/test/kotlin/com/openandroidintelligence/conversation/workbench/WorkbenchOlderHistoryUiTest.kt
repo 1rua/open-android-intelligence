@@ -230,6 +230,49 @@ class WorkbenchOlderHistoryUiTest {
         compose.onNodeWithText("再提问").assertExists()
     }
 
+    @Test fun `上次标记离开最近页且无归档序号时仍能带入本页新增的多轮`() {
+        repo.recent = TimelinePage(listOf(
+            row("old-user", 1, "旧问题"), row("old-answer", 2, "旧答案").copy(orderSequence = 5)), null)
+        showWorkbench(height = 860.dp)
+        compose.onNodeWithText("旧答案").assertIsDisplayed()
+        compose.runOnIdle { controller.openThread("other") }
+        compose.waitForIdle()
+        repo.recent = TimelinePage(listOf(row("p-user", 3, "新增提问").copy(orderSequence = 6),
+            row("p-answer", 4, "新一轮".repeat(95)).copy(orderSequence = 7),
+            row("q-user", 5, "再一轮").copy(orderSequence = 8),
+            row("q-answer", 6, "尾".repeat(500)).copy(orderSequence = 9)), "older",
+            recentTurnStartId = "q-user", earlierTurnStartIds = listOf("p-user"))
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { controller.openThread(thread.value) }
+        compose.mainClock.advanceTimeBy(160)
+        compose.onNodeWithText("新一轮", substring = true).assertExists()
+        compose.onNodeWithText("再一轮").assertDoesNotExist()
+        compose.mainClock.advanceTimeBy(900)
+        compose.onNodeWithText("尾", substring = true).assertExists()
+    }
+
+    @Test fun `新一轮正在生成时不挡实时回复也不把旧回答剩余内容一次显示`() {
+        val first = "已看"
+        val full = first + "还".repeat(160)
+        val question = row("q-user", 1, "第一问")
+        repo.recent = TimelinePage(listOf(question, row("a", 2, first).copy(contentRevision = 1)), null)
+        showWorkbench(height = 860.dp)
+        compose.onNodeWithText(first).assertIsDisplayed()
+        compose.runOnIdle { controller.openThread("other") }
+        compose.waitForIdle()
+        repo.recent = TimelinePage(listOf(question, row("a", 2, full).copy(contentRevision = 2),
+            row("b-user", 3, "又有新问题"), row("b-answer", 4, "实时进展").copy(state = "STREAMING", generationId = "g")), null)
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { controller.openThread(thread.value) }
+        compose.mainClock.advanceTimeBy(280)
+        compose.onNodeWithText("又有新问题").assertExists()
+        compose.onNodeWithText("实时进展").assertExists()
+        compose.onNodeWithText("已看还", substring = true).assertExists()
+        compose.onNodeWithText(full).assertDoesNotExist()
+        compose.mainClock.advanceTimeBy(1800)
+        compose.onNodeWithText(full).assertExists()
+    }
+
     @Test fun `到顶超过阈值松手才读取且前插保持同一条消息的位置`() {
         showWorkbench()
         scrollToTop()

@@ -114,7 +114,8 @@ internal fun StreamingReplyBody(
     displayKey: String = entry.key,
     content: @Composable (List<TimelineBlock>, Boolean) -> Unit,
 ) {
-    val frame = registry?.frameFor(entry)
+    val current = registry?.frameFor(entry)
+    val frame = current ?: rememberEarlierReply(entry, registry)
     // 列表回收或呈现容器切换会重建局部绘制状态；挂载时已有的批次只作为稳定基线。
     // 取原始进度而非可能仍等待后台解析的 renderFrame，避免解析完成后补播旧范围。
     val mountedBatch = remember(registry, displayKey) { frame?.batchId ?: 0L }
@@ -125,7 +126,7 @@ internal fun StreamingReplyBody(
     val (document, renderFrame) = rememberParsedPresentation(displayed, frame)
     // 已消费完源文仍需等待最后一次 Markdown 解析真正上屏，之后才结束光标。
     val active = hasLiveContent(frame, document.sourceText != displayed)
-    val haptic = if (renderFrame != null) {
+    val haptic = if (current != null && renderFrame != null) {
         rememberStreamingHapticAdvance(renderFrame, requireNotNull(registry))
     } else {
         null
@@ -142,6 +143,21 @@ internal fun StreamingReplyBody(
         },
         document = document,
     ) { content(document.blocks, active) }
+}
+
+/** 活跃回复和审批立即显示，旧轮有已读前缀时由它自己的显示进度补完。 */
+@Composable
+private fun rememberEarlierReply(entry: TimelineEntry, registry: StreamingPresentationRegistry?): StreamingPresentationFrame? {
+    if (registry == null || !registry.canRecord) return null
+    val reading = registry.reading ?: return null
+    val driver = remember(reading, entry.key, registry.foregroundEpoch) {
+        reading.earlierOffset(entry)?.let { LocalThoughtPresentationDriver(entry.text.take(it), false, recovering = true) }
+    } ?: return null
+    LaunchedEffect(driver, entry.text) { withFrameNanos { driver.sync(entry.text, false, it) } }
+    LaunchedEffect(driver, driver.hasPending) {
+        while (driver.hasPending) withFrameNanos { driver.advance(it) }
+    }
+    return driver.frame
 }
 
 internal fun LayoutCoordinates.showsReplyTail(): Boolean {

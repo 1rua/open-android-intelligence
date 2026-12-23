@@ -42,6 +42,7 @@ internal class TimelineReadingPlayback(
     private val marks = initial?.marks.orEmpty().associateByTo(linkedMapOf()) { it.key }
     private val thoughts = initial?.thoughtMarks.orEmpty().associateByTo(linkedMapOf()) { it.key }
     private var rows = emptyList<TimelineEntry>()
+    private var latestReplyKey: String? = null
     private var visited = initial != null
     private var dirty = false
     private var order = emptyMap<String, Int>()
@@ -108,6 +109,7 @@ internal class TimelineReadingPlayback(
         if (!visited) return entries
         val latest = entries.lastOrNull { it.isAnswerEligible() && it.text.isNotBlank() && !it.executionFact }
             ?: return entries
+        latestReplyKey = latest.key
         val offset = resumeOffset(latest, entries) ?: return entries
         val meta = latest.presentation ?: return entries
         if (offset == 0 && stagedTail == null) stageEarlierTurns(entries, latest)
@@ -146,14 +148,29 @@ internal class TimelineReadingPlayback(
 
     fun visibleOffset(entry: TimelineEntry): Int? = marks[entry.key]?.takeIf { matchesPrefix(it, entry) }?.offset
 
+    fun earlierOffset(entry: TimelineEntry): Int? {
+        if (entry.key == latestReplyKey || !entry.isAnswerEligible() || entry.executionFact) return null
+        return visibleOffset(entry)?.takeIf { it in 1 until entry.text.length }
+    }
+
+    fun resumeWhenVisible(entry: TimelineEntry, baseline: Int): Int {
+        visibleOffset(entry)?.let { return it }
+        // 未上屏的新增行没有阅读位置。原先完整显示的旧历史仍作为基线。
+        return if (entry.presentation?.resumeOffset != null || entry.presentation?.origin == StreamPresentationOrigin.LIVE) 0 else baseline
+    }
+
     private fun unseenStart(entry: TimelineEntry): Int? {
         val latest = marks.values.lastOrNull() ?: return 0
         val index = order[entry.key] ?: return null
         val boundary = order[latest.key]
         if (boundary != null) return 0.takeIf { index > boundary }
-        val history = latest.historySequence
-        if (history != null && entry.historySequence != null && entry.historySequence <= history) return null
-        return 0
+        return 0.takeIf { isAfter(entry, latest) }
+    }
+
+    private fun isAfter(entry: TimelineEntry, previous: ReplyReadingMark): Boolean = when {
+        previous.historySequence != null && entry.historySequence != null -> entry.historySequence > previous.historySequence
+        previous.orderSequence != null && entry.orderSequence != null -> entry.orderSequence > previous.orderSequence
+        else -> true
     }
 
     private fun upgradedMark(entry: TimelineEntry, entries: List<TimelineEntry>): ReplyReadingMark? =
@@ -260,7 +277,7 @@ internal fun rememberReadingEntries(
     }
     // 已经在看的提问即使尚无助手行，也要把之后抵达的首答当作新增内容。
     SideEffect {
-        if (enabled && state.historyHydrated) reading?.openedQuestions(received)
+        if (enabled && state.historyHydrated) reading?.openedQuestions((state.timeline as? Loadable.Ready)?.value.orEmpty())
     }
     val next = reading?.nextKey
     val reduced = LocalMotionPolicy.current.isReduced

@@ -214,13 +214,17 @@ fun MarkdownThoughtBlockView(
             ThoughtHeader(block, live, expanded, expandable, duration)
         },
         expandedContent = {
-            val reading = presentations?.reading
-            val current = rememberExpandedThought(block.thought, live, reduced, stream, thoughtKey, reading)
+            val reading = presentations?.reading?.takeIf { presentations.canRecord }
+            val current = rememberExpandedThought(block.thought, live, reduced, stream, thoughtKey, reading, presentations?.foregroundEpoch)
             ThoughtContent(block.thought, live, reduced, current) { displayed ->
-                if (expanded && thoughtKey != null) reading?.thoughtDrawn(thoughtKey, displayed)
+                if (expanded) presentations?.recordVisibleThought(thoughtKey, displayed)
             }
         },
     )
+}
+
+private fun StreamingPresentationRegistry.recordVisibleThought(key: String?, text: String) {
+    if (canRecord && key != null) reading?.thoughtDrawn(key, text)
 }
 
 @Composable
@@ -329,12 +333,12 @@ private fun ThoughtHeader(
 /** 只在重新展开时恢复看过的思考，初次查看的完整历史保持原样。 */
 @Composable
 private fun rememberExpandedThought(
-    text: String, live: Boolean, reduced: Boolean, shared: ThoughtStream, key: String?, reading: TimelineReadingPlayback?,
+    text: String, live: Boolean, reduced: Boolean, shared: ThoughtStream, key: String?, reading: TimelineReadingPlayback?, epoch: Int?,
 ): ThoughtStream {
     if (key == null || reading == null || reduced) return shared
     // 展开时选定一次进度来源，之后实时快照更新也不能跳回其他驱动器的进度。
-    val driver = remember(reading, key) {
-        if (shared.frame != null) null else reading.thoughtOffset(key, text)?.let {
+    val driver = remember(reading, key, epoch) {
+        if (shared.frame != null && epoch == 0) null else reading.thoughtOffset(key, text)?.let {
             LocalThoughtPresentationDriver(text.take(it), live, recovering = true)
         }
     } ?: return shared

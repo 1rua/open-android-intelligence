@@ -208,6 +208,7 @@ private fun TimelinePage.firstUnseenIndex(last: ReplyReadingMark?, seen: Int): I
     seen >= 0 -> seen + 1
     last == null -> 0
     last.historySequence != null -> messages.indexOfFirst { (it.historySequence ?: -1) > last.historySequence }
+    last.orderSequence != null -> messages.indexOfFirst { (it.orderSequence ?: -1) > last.orderSequence }
     else -> -1
 }
 

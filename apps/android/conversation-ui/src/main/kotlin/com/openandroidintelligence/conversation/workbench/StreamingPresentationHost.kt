@@ -59,6 +59,8 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     private var nextBatch = 0L
     private var consumedHapticBatch = 0L
     private var returning = false
+    internal var foregroundEpoch by mutableIntStateOf(0)
+    internal val canRecord get() = visible && surfaceVisible
     private var visible = true
     private var surfaceVisible = true
     private var prepared = false
@@ -75,7 +77,6 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         }
     }
 
-    /** 仅准备本次组合的投影，不写 Compose 状态或驱动动画。 */
     internal fun prepare(entries: List<TimelineEntry>, pageVisible: Boolean) {
         surfaceVisible = pageVisible
         if (pageVisible && !visible) {
@@ -226,6 +227,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
 
     internal fun hide() {
         if (!visible) return
+        foregroundEpoch++
         reading?.flush()
         // 退到后台后只承认已经显示的前缀，接收层仍可自由更新全文。
         currentIdentity?.key?.let { key ->
@@ -241,7 +243,6 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         refreshHasPending()
     }
 
-    /** 一个可见批次最多消费一次；关闭设置后再打开也不会补震旧文字。 */
     internal fun consumeHaptic(batchId: Long, drawn: StreamingPresentationFrame? = frame): Boolean {
         // 排版通常落后帧时钟一帧，以实际可见的批次为准。切换消息和更正正文时退役旧范围。
         if (drawn == null || frame == null) return false
@@ -260,7 +261,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     private fun returnOffset(entry: TimelineEntry): Int? {
         if (!returning || !entry.isAnswerEligible() || entry.executionFact || entry.text.isEmpty()) return null
         val old = observationFor(entry) ?: return entry.presentation?.resumeOffset ?: 0.takeIf { observed.isNotEmpty() }
-        val seen = reading?.visibleOffset(entry) ?: old.length
+        val seen = reading?.resumeWhenVisible(entry, old.length) ?: old.length
         return seen.takeIf { it < entry.text.length && entry.text.startsWith(old.text.take(it)) }
     }
 
@@ -282,7 +283,6 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         return if (prefix == previous.text) prefix else entry.text
     }
 
-    // 键被不同真实轮次复用时重新开始，同一条消息补齐身份时沿用进度。
     private fun observationFor(entry: TimelineEntry): Observation? = observed[entry.key]
         ?.takeIf { it.identity.matchesMessage(entry) }
 
