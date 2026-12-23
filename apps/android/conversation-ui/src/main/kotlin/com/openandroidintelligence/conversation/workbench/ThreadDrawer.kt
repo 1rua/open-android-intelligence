@@ -98,6 +98,7 @@ fun ThreadDrawer(
     hostMenu: DrawerHostMenuState? = null,
     agentMenu: DrawerAgentMenuState? = null,
     transportRoute: RemoteTransportRoute? = null,
+    showConnectionStatus: Boolean = true,
 ) {
     val reduceMotion = LocalMotionPolicy.current.isReduced
     val switcherState = rememberDrawerSwitcherState(hostMenu, agentMenu, online)
@@ -120,6 +121,7 @@ fun ThreadDrawer(
                 streamHealth, transportRoute, hostMenu, switcherState.hostExpanded, switcherState.canExpandHosts,
                 reduceMotion, switcherState.toggleHost,
                 onSelectHost = { hostId -> switcherState.selectHost(hostMenu, hostId) },
+                showConnectionStatus = showConnectionStatus,
             )
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             DrawerConversationBrowserSlot(
@@ -342,6 +344,7 @@ private fun DrawerHeader(
     reduceMotion: Boolean,
     onToggleHostMenu: () -> Unit,
     onSelectHost: (String) -> Unit,
+    showConnectionStatus: Boolean,
 ) {
     Column(
         modifier = Modifier
@@ -354,6 +357,7 @@ private fun DrawerHeader(
         DrawerAccountRow(
             username, gatewayLabel, online, agentName, avatar, onChangeAvatar,
             streamHealth, transportRoute, hostMenu, hostExpanded, canExpandHosts, reduceMotion, onToggleHostMenu,
+            showConnectionStatus = showConnectionStatus,
         )
         if (hostMenu != null) {
             ExpandableRegion(

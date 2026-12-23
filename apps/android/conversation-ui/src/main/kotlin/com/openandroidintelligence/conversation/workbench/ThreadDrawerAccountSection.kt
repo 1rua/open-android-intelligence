@@ -60,6 +60,7 @@ internal fun DrawerAccountRow(
     canExpandHosts: Boolean,
     reduceMotion: Boolean,
     onToggleHostMenu: () -> Unit,
+    showConnectionStatus: Boolean = true,
 ) {
     val activeHostLabel = hostMenu?.activeHostName?.trim()?.takeIf(String::isNotEmpty)
         ?: gatewayLabel.removePrefix("https://")
@@ -96,12 +97,13 @@ internal fun DrawerAccountRow(
                     modifier = Modifier.padding(top = Dimensions.SpaceTiny),
                 )
             }
-            DrawerConnectionStatusRow(
-                conciseAgentContext = conciseDrawerAgentContext(agentName, hostMenu?.activeHostName),
-                online = online,
-                streamHealth = streamHealth,
-                transportRoute = transportRoute,
-            )
+            val agentContext = conciseDrawerAgentContext(agentName, hostMenu?.activeHostName)
+            if (showConnectionStatus) {
+                DrawerConnectionStatusRow(agentContext, online, streamHealth, transportRoute)
+            } else if (agentContext != null) {
+                Text(agentContext, style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = Dimensions.SpaceTiny))
+            }
         }
     }
 }

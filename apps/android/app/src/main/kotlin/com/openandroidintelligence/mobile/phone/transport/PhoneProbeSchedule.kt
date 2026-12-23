@@ -8,9 +8,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
-/** 只在刚处理过任务时短暂加快后续指令的领取，空闲时恢复低频。 */
+/** 仅在已获准探测时运行，空闲时为五秒内的发现和回执各留出通信时间。 */
 internal class PhoneProbeSchedule(
-    private val visible: () -> Boolean,
     private val elapsed: () -> Long = SystemClock::elapsedRealtime,
 ) {
     private var activeUntil = 0L
@@ -27,11 +26,7 @@ internal class PhoneProbeSchedule(
         }
     }
 
-    private fun interval() = when {
-        elapsed() < activeUntil -> 1_000L
-        visible() -> 10_000L
-        else -> 20_000L
-    }
+    private fun interval() = if (elapsed() < activeUntil) 1_000L else 2_000L
 
     private fun probeFailed(failure: Throwable): Long {
         val code = (failure as? RemoteRpcException)?.code

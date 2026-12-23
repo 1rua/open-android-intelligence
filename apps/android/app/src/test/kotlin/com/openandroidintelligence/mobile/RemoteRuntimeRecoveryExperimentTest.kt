@@ -6,6 +6,7 @@ import com.openandroidintelligence.conversation.model.RemoteTransportRoute
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.network.RemoteHostDevice
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.CODEX_SESSION
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.PRIMARY
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.TEST_TIMEOUT
@@ -105,6 +106,106 @@ class RemoteRuntimeRecoveryExperimentTest : RemoteRuntimeRedesignTestSupport() {
             probe.connectTimes.awaitEntry(closed.connectIndex + 1)
             listOf(finishRecovery(probe, closed)).also { forced.finish() }
         }
+
+    @Test
+    fun `失效控制通道阻止建连时手动重试重开控制并恢复当前会话`(): Unit = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary(backend = "codex", session = CODEX_SESSION)
+        val workbench = requireNotNull(runtime.controller.value)
+        val old = connection.channel(PRIMARY)
+        old.close()
+        connection.emitClosure(old)
+        awaitAgent { it.phase == AgentConnectionPhase.OFFLINE }
+        connection.connectHook = {
+            if (forcedControlAttempts.get() == 0) throw RemoteRpcException("CLIENT_CLOSED")
+        }
+        try {
+            runtime.reconnectInPlace().finish()
+            assertEquals(1, forcedControlAttempts.get())
+            assertSame(workbench, runtime.controller.value)
+            assertTrue(workbench.state.value.isOnline)
+            val restored = connection.channel(PRIMARY)
+            assertNotEquals(old.scope, restored.scope)
+            restored.awaitSelectedCodexStream()
+        } finally {
+            connection.connectHook = {}
+        }
+    }
+
+    @Test
+    fun `仍显示在线但通道失效时刷新列表恢复原会话`(): Unit = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary(backend = "codex", session = CODEX_SESSION)
+        val workbench = requireNotNull(runtime.controller.value)
+        val old = connection.channel(PRIMARY).also { it.awaitSelectedCodexStream() }
+        workbench.editDraft("通道失效前的草稿")
+        // 模拟屏幕唤醒后尚未收到关闭通知，旧请求已经不能送达。
+        old.close()
+        assertActive(PRIMARY, "codex")
+
+        runtime.refreshActiveConversations().finish()
+
+        val restored = connection.channel(PRIMARY)
+        assertNotEquals(old.scope, restored.scope)
+        assertSame(workbench, runtime.controller.value)
+        assertTrue(workbench.state.value.isOnline)
+        assertEquals(local(CODEX_SESSION), workbench.state.value.activeThreadId)
+        assertEquals("通道失效前的草稿", workbench.state.value.draft)
+        restored.awaitSelectedCodexStream()
+    }
+
+    @Test
+    fun `手动重连关闭旧通道遇到可处理异常时继续恢复`(): Unit = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary(backend = "codex", session = CODEX_SESSION)
+        val workbench = requireNotNull(runtime.controller.value)
+        val old = connection.channel(PRIMARY).also { it.awaitSelectedCodexStream() }
+        connection.closeHook = { if (it === old) throw java.io.IOException("LOCAL_CLOSE_FAILED") }
+        try {
+            runtime.reconnectInPlace().finish()
+            assertActive(PRIMARY, "codex")
+            assertSame(workbench, runtime.controller.value)
+            assertTrue(workbench.state.value.isOnline)
+            val restored = connection.channel(PRIMARY)
+            assertNotEquals(old.scope, restored.scope)
+            restored.awaitSelectedCodexStream()
+        } finally {
+            connection.closeHook = {}
+        }
+    }
+
+    @Test
+    fun `重连挂载附件失败后释放候选连接并保留原工作台供下次重试`(): Unit = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary(backend = "codex", session = CODEX_SESSION)
+        val workbench = requireNotNull(runtime.controller.value)
+        val old = connection.channel(PRIMARY).also { it.awaitSelectedCodexStream() }
+        workbench.editDraft("待恢复的草稿")
+        old.close()
+        connection.emitClosure(old)
+        awaitAgent { it.phase == AgentConnectionPhase.OFFLINE }
+        keyCreationHook = {
+            if (connection.channel(PRIMARY) !== old) throw java.security.ProviderException("LOCAL_ATTACHMENT_KEY_FAILED")
+        }
+        try {
+            runtime.reconnectInPlace().finish()
+            val failed = connection.channel(PRIMARY)
+            assertNotEquals(old.scope, failed.scope)
+            assertTrue("挂载失败的候选数据通道必须退役", failed.closed)
+            assertEquals(AgentConnectionPhase.OFFLINE, runtime.agentConnection.value.phase)
+            assertEquals("LOCAL_ATTACHMENT_KEY_FAILED", runtime.agentConnection.value.errorCode)
+            assertTrue(!workbench.state.value.isOnline)
+            assertSame(workbench, runtime.controller.value)
+            assertEquals("待恢复的草稿", workbench.state.value.draft)
+        } finally {
+            keyCreationHook = {}
+        }
+        runtime.reconnectInPlace().finish()
+        assertActive(PRIMARY, "codex")
+        assertSame(workbench, runtime.controller.value)
+        assertEquals("待恢复的草稿", workbench.state.value.draft)
+        connection.channel(PRIMARY).awaitSelectedCodexStream()
+    }
 
     @Test
     fun `手动强刷清理通道取消时不重启控制面`() = runBlocking {

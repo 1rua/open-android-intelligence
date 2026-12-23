@@ -3,6 +3,8 @@ import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync } from 'nod
 import { join } from 'node:path';
 import { stagePrivateFile } from './private-file.mjs';
 
+const bindingReadErrors = new Set(['INVALID_BINDING', 'INSECURE_BINDING', 'BINDING_UNAVAILABLE']);
+
 export function isId(value) {
   return typeof value === 'string' && /^[a-zA-Z0-9_-]{16,128}$/.test(value);
 }
@@ -61,21 +63,46 @@ function loadDevice(directory, name) {
   }];
 }
 
+export function isBindingReadError(reason) {
+  return bindingReadErrors.has(reason);
+}
+
+function bindingReadError(error) {
+  if (isBindingReadError(error.message)) return error.message;
+  if (['ENOENT', 'EACCES', 'EPERM', 'EIO'].includes(error.code)) return 'BINDING_UNAVAILABLE';
+}
+
+// 在读取绑定时转换已知文件系统错误，调用方只收到固定原因。
+function readBinding(load, onInvalid) {
+  try {
+    return load();
+  } catch (failure) {
+    const reason = bindingReadError(failure);
+    if (!reason) throw failure;
+    if (onInvalid) {
+      onInvalid(reason);
+      return undefined;
+    }
+    if (reason === failure.message) throw failure;
+    throw Error(reason, { cause: failure });
+  }
+}
+
 // 发现只读，不创建绑定目录。旧文件按设备读入，独立记录优先，已确认的设备不受其他设备写入影响。
-export function readBindings(directory, target) {
+export function readBindings(directory, target, onInvalid) {
   const bindings = new Map();
-  if (!checkPrivate(directory, true)) return bindings;
+  if (!readBinding(() => checkPrivate(directory, true))) return bindings;
   // 点名查询只读目标的新记录。缺少独立记录时再查旧格式，其他设备的文件损坏不影响它。
   if (target !== undefined) {
-    const entry = loadDevice(directory, recordName(target));
+    const entry = readBinding(() => loadDevice(directory, recordName(target)));
     if (entry) return bindings.set(...entry);
   }
-  loadLegacy(directory, bindings, 'binding.json', 'active', target);
-  loadLegacy(directory, bindings, 'pending.json', 'pending', target);
+  readBinding(() => loadLegacy(directory, bindings, 'binding.json', 'active', target), onInvalid);
+  readBinding(() => loadLegacy(directory, bindings, 'pending.json', 'pending', target), onInvalid);
   if (target !== undefined) return bindings;
-  for (const name of readdirSync(directory)) {
+  for (const name of readBinding(() => readdirSync(directory))) {
     if (!/^device-[0-9a-f]{64}\.json$/.test(name)) continue;
-    const entry = loadDevice(directory, name);
+    const entry = readBinding(() => loadDevice(directory, name), onInvalid);
     if (entry) bindings.set(...entry);
   }
   return bindings;
@@ -144,7 +171,7 @@ export class BindingStore {
   confirm(deviceId, candidate) {
     const current = this.#current(deviceId);
     if (matches(current.active, candidate)) return;
-    if (!matches(current.pending, candidate)) throw Error('BINDING_CHANGED');
+    if (!this.mayBind || !matches(current.pending, candidate)) throw Error('BINDING_CHANGED');
     if (current.active && !this.rebind) throw Error('PHONE_REBIND_REQUIRED');
     writeRecord(this.directory, deviceId, current, { active: candidate });
   }

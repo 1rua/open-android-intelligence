@@ -7,12 +7,19 @@ import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
 import com.openandroidintelligence.mobile.conversations.nativeNotificationInput
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.PRIMARY
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.TEST_TIMEOUT
 import com.openandroidintelligence.mobile.assistant.AssistantBridgeService
 import com.openandroidintelligence.mobile.assistant.AssistantScreenImportBridgeFixture.Bridge
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -28,10 +35,21 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34], application = Application::class)
 class RemoteClientWorkEligibilityTest : RemoteRuntimeRedesignTestSupport() {
     private val enabled = MutableStateFlow(true)
+    private val standbyAllowed = MutableStateFlow(false)
+    private val standbyRunning = MutableStateFlow(false)
+    private var beforeConnect: suspend () -> Unit = {}
     override fun accountBoundary(): RemoteAccountConnection = object : RemoteAccountConnection by connection {
+        override val hostStandbyEnabled = standbyAllowed
+        override val standbyActive = standbyRunning
         override val clientWorkEnabled get() = enabled.value
         override fun setClientWorkEnabled(enabled: Boolean) {
             this@RemoteClientWorkEligibilityTest.enabled.value = enabled
+        }
+
+        override suspend fun connect(hostDeviceId: String) = run {
+            beforeConnect()
+            if (!clientWorkEnabled) throw RemoteRpcException("CLIENT_CLOSED", RemoteDeliveryOutcome.NOT_SENT)
+            connection.connect(hostDeviceId)
         }
     }
 
@@ -54,6 +72,64 @@ class RemoteClientWorkEligibilityTest : RemoteRuntimeRedesignTestSupport() {
         assertTrue(enabled.value)
         assertSame(workbench, runtime.controller.value)
         assertTrue(workbench.state.value.isOnline)
+    }
+
+    @Test
+    fun 在线手动刷新退出前台后保留连接直至目录完成(): Unit = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        connection.workspaceHook = { entered.complete(Unit); release.await() }
+        try {
+            val job = runtime.refreshActiveConversations()
+            withTimeout(TEST_TIMEOUT) { entered.await() }
+            runtime.onAppBackgrounded()
+            assertTrue("用户触发的刷新仍有读取在途", enabled.value)
+            release.complete(Unit)
+            job.finish()
+            withTimeout(TEST_TIMEOUT) { enabled.first { !it } }
+        } finally {
+            release.complete(Unit)
+            connection.workspaceHook = {}
+        }
+    }
+
+    @Test
+    fun 空闲客户端由两个手动入口合并唤醒并恢复原会话() = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary()
+        val workbench = requireNotNull(runtime.controller.value)
+        val threadId = workbench.state.value.activeThreadId
+        workbench.editDraft("留在原会话的草稿")
+        val old = connection.channel(PRIMARY)
+        runtime.onAppBackgrounded()
+        old.close()
+        connection.emitClosure(old)
+        awaitAgent { it.phase == AgentConnectionPhase.OFFLINE }
+        assertFalse(enabled.value)
+        val attempting = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        beforeConnect = { attempting.complete(Unit); release.await() }
+        try {
+            val refresh = runtime.refreshActiveConversations()
+            attempting.finish()
+            assertSame(refresh, runtime.reconnectInPlace())
+            release.complete(Unit)
+            refresh.finish()
+            assertEquals(AgentConnectionPhase.CONNECTED, runtime.agentConnection.value.phase)
+            val restored = connection.channel(PRIMARY)
+            assertFalse(restored === old)
+            restored.awaitStream("session/follow")
+            assertSame(workbench, runtime.controller.value)
+            assertTrue(workbench.state.value.isOnline)
+            assertEquals(threadId, workbench.state.value.activeThreadId)
+            assertEquals("留在原会话的草稿", workbench.state.value.draft)
+            assertFalse("手动重连结束后后台空闲仍可休眠", enabled.value)
+        } finally {
+            release.complete(Unit)
+            beforeConnect = {}
+        }
     }
 
     @Test
@@ -120,5 +196,57 @@ class RemoteClientWorkEligibilityTest : RemoteRuntimeRedesignTestSupport() {
         record(AgentMessageStatus.COMPLETED, 2)
         assertFalse(runtime.nativeConversationNotifications.sessions.value.single().isRunning)
         assertFalse(enabled.value)
+    }
+
+    @Test
+    fun 合法启动请求接管前短时保留在线连接且失败后释放() = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary()
+        standbyAllowed.value = true
+        val original = connection.channel(PRIMARY)
+        runtime.clientActivity.standbyRequested { true }
+        try {
+            runtime.onAppBackgrounded()
+            assertTrue("服务接管期间允许保留已有 Client", enabled.value)
+            assertSame(original, connection.channel(PRIMARY))
+            assertFalse(original.closed)
+        } finally {
+            runtime.clientActivity.standbyRequestFinished()
+        }
+        assertFalse("接管失败后空闲 Client 应释放", enabled.value)
+    }
+
+    @Test
+    fun 服务接管转交正常待命资格且撤销授权后立即允许休眠() = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary()
+        standbyAllowed.value = true
+        runtime.clientActivity.standbyRequested { true }
+        runtime.onAppBackgrounded()
+        standbyRunning.value = true
+        runtime.clientActivity.standbyRequestFinished()
+        assertTrue(enabled.value)
+        standbyAllowed.value = false
+        standbyRunning.value = false
+        withTimeout(TEST_TIMEOUT) { enabled.first { !it } }
+        assertFalse(enabled.value)
+    }
+
+    @Test
+    fun 系统豁免缺失或Client尚未上线时不能借接管窗口保持连接() = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary()
+        standbyAllowed.value = true
+        runtime.clientActivity.standbyRequested { false }
+        runtime.onAppBackgrounded()
+        assertFalse(enabled.value)
+        runtime.clientActivity.standbyRequestFinished()
+
+        runtime.onAppForegrounded()
+        connection.state.value = RemoteAccountConnectionState.READY
+        runtime.clientActivity.standbyRequested { true }
+        runtime.onAppBackgrounded()
+        assertFalse(enabled.value)
+        runtime.clientActivity.standbyRequestFinished()
     }
 }

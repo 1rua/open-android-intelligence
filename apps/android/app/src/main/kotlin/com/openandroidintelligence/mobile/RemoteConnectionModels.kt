@@ -110,6 +110,9 @@ data class AgentConnectionState(
     val activeTransport: RemoteTransportRoute? = null,
     /** 正在切换的目标 Host 身份；仅用于切换期间的界面反馈。 */
     val switchingHostId: String? = null,
+    /** 当前工作区首次确认数据通道失效的单调时刻，重试期间不延长。 */
+    val dataLossStartedAtMs: Long? = null,
+    val dataLossReason: String? = null,
 ) {
     internal val selectedHostId: String?
         get() = browsedHostId?.takeIf { id -> hosts.any { it.deviceId == id } }

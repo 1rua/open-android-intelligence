@@ -1,7 +1,11 @@
 package com.openandroidintelligence.gateway.remote.network
 
+import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityLockedException
 import com.openandroidintelligence.gateway.remote.auth.RemoteRoleRegistrationState
+import com.openandroidintelligence.gateway.remote.identity.RemoteIdentityScope
+import com.openandroidintelligence.gateway.remote.identity.RemoteRole
 import com.openandroidintelligence.gateway.remote.runtime.*
+import java.nio.file.Files
 import kotlinx.coroutines.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -31,9 +35,14 @@ class RemoteClientControlStandbyTest {
         Fixture().use { fixture ->
             fixture.login()
             await { fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED }
+            val active = requireNotNull(fixture.runtime.account.value)
+            assertTrue(fixture.runtime.setHostStandbyEnabled(active, true))
             fixture.lockClientKey(true)
             fixture.restartAccountProcess()
             assertEquals(1, fixture.hellosFor("client").size)
+            assertTrue("临时锁定密钥不能丢失原待命许可", fixture.runtime.hostStandbyEnabled.value)
+            assertFalse(fixture.runtime.standbyActive.value)
+            assertTrue(runCatching { fixture.runtime.restoreForStandby() }.exceptionOrNull() is RemoteIdentityLockedException)
             fixture.lockClientKey(false)
             fixture.runtime.refreshControlConnection()
             fixture.runtime.restore()
@@ -41,9 +50,49 @@ class RemoteClientControlStandbyTest {
                 fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED && fixture.hellosFor("client").size == 2
             }
             assertNull(fixture.runtime.clientFailureSnapshot.value)
+            assertTrue(fixture.runtime.hostStandbyEnabled.value)
+            assertEquals(active, fixture.runtime.restoreForStandby())
+            assertTrue(fixture.runtime.standbyActive.value)
+            assertEquals(2, fixture.hellosFor("client").size)
             assertTrue(fixture.hellosFor("host").isEmpty())
             assertEquals(1, fixture.registrations.size)
             assertTrue(fixture.refreshRequests.isEmpty())
+        }
+    }
+
+    @Test fun 旧版残留凭据伴随登记拒绝时不得绕过终态检查() = runBlocking {
+        val storage = Files.createTempDirectory("legacy-role-registration-failure")
+        Fixture(credentialsDirectory = storage).use { fixture ->
+            fixture.heartbeatIntervalMs = 60_000
+            fixture.login()
+            await { fixture.runtime.state.value == RemoteAccountConnectionState.CONNECTED }
+            val active = requireNotNull(fixture.runtime.account.value)
+            assertTrue(fixture.runtime.setHostStandbyEnabled(active, true))
+            val scope = RemoteIdentityScope(active.origin, active.accountId, RemoteRole.CLIENT)
+            val storedCredential = requireNotNull(fixture.vault.read(scope.storageKey))
+            fixture.restartAccountProcess(restore = false)
+            // 旧版激活时未清除登记被拒角色的旧票。通过真实持久化入口复现这类存量数据。
+            val rejected = fixture.vault.activate(active.origin, active.accountId, active.epoch,
+                clientRegistrationError = "DEVICE_REVOKED")
+            fixture.vault.writeAtomic(scope.storageKey, storedCredential)
+            val terminal = storage.resolve("remote-role-terminal.bin")
+            Files.writeString(terminal, "{\"v\":2}")
+
+            assertEquals(rejected, fixture.runtime.restore())
+            assertEquals("REMOTE_CREDENTIAL_PERSISTENCE_FAILED", fixture.runtime.clientFailureSnapshot.value?.code)
+            assertNull(fixture.runtime.restoreForStandby())
+            assertFalse(fixture.runtime.hostStandbyEnabled.value)
+            assertEquals(1, fixture.hellosFor("client").size)
+
+            // 临时无法读取终态时也须遵守加密主信封中已经存在的明确拒绝。
+            Files.move(terminal, storage.resolve("damaged-terminal"))
+            Files.createDirectory(terminal)
+            fixture.restartAccountProcess(restore = false)
+            assertEquals(rejected, fixture.runtime.restore())
+            assertEquals("DEVICE_REVOKED", fixture.runtime.clientFailureSnapshot.value?.code)
+            assertNull(fixture.runtime.restoreForStandby())
+            assertFalse(fixture.runtime.standbyActive.value)
+            assertEquals(1, fixture.hellosFor("client").size)
         }
     }
 

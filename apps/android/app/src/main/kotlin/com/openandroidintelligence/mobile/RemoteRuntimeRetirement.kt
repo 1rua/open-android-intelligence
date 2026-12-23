@@ -27,11 +27,14 @@ internal suspend fun RemoteRuntime.detachOnlineWorkspaceInPlace(nextHealth: Stre
 }
 
 internal suspend fun RemoteRuntime.retireOnlineHandlesOnly() {
+    val cleanup = RemoteWorkspaceCleanup()
     quickControl.clearQuickControlBinding()
     modelSequence.incrementAndGet()
-    reconcileObserver?.cancelAndJoin(); reconcileObserver = null
+    val oldObserver = reconcileObserver.also { reconcileObserver = null }
+    cleanup.close { oldObserver?.cancelAndJoin() }
     hotCatalog?.detach()
-    ownerMediaSource?.close(); ownerMediaSource = null
+    val oldMedia = ownerMediaSource.also { ownerMediaSource = null }
+    cleanup.close { oldMedia?.close() }
     val oldSurfaces = synchronized(assistantSurfaceLock) {
         surfaceRepository = null
         assistantControllers.values.forEach { it.setRemoteConversationOnline(false) }
@@ -44,8 +47,20 @@ internal suspend fun RemoteRuntime.retireOnlineHandlesOnly() {
     val oldRepository = repository
     repository = null
     mutableAssistantVersion.update { it + 1 }
-    oldSurfaces.forEach { it.close() }
-    oldRepository?.close()
+    oldSurfaces.forEach { surface -> cleanup.close { surface.close() } }
+    cleanup.close { oldRepository?.close() }
+    cleanup.throwIfFailed()
+}
+
+/** 退役连接时即使旧句柄关闭失败，也尝试完成剩余清理并保留取消信号。 */
+internal suspend fun RemoteRuntime.retireDataConnectionForRecovery(code: String, closeReason: CloseReason? = null) {
+    withContext(NonCancellable) {
+        val cleanup = RemoteWorkspaceCleanup()
+        cleanup.close { detachOnlineWorkspaceInPlace(StreamHealth.RECONNECTING) }
+        cleanup.close { closeChannelOnly(closeReason = closeReason) }
+        cleanup.logFailureOrThrowCancellation(code)
+    }
+    currentCoroutineContext().ensureActive()
 }
 
 internal fun RemoteRuntime.attachAssistantSurfaces(

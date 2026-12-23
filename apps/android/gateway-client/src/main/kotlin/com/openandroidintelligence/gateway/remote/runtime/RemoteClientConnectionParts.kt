@@ -34,10 +34,9 @@ import kotlinx.coroutines.withContext
 internal fun clientRoleError(
     failures: RemoteCredentialVault.RoleFailures,
     client: Pair<RemoteRoleCredential?, String?>,
-): String? = failures.clientStop ?: when {
-    client.first != null -> null
-    client.second == "REMOTE_IDENTITY_LOCKED" -> failures.clientRegistration
-    else -> client.second ?: failures.clientRegistration ?: "REMOTE_CREDENTIAL_MISSING"
+): String? = failures.clientDenial ?: when {
+    client.first != null || client.second == "REMOTE_IDENTITY_LOCKED" -> null
+    else -> client.second ?: "REMOTE_CREDENTIAL_MISSING"
 }
 internal fun RemoteIdentityStore.readStoredRole(active: RemoteActiveAccount, role: RemoteRole): Pair<RemoteRoleCredential?, String?> = try {
     load(RemoteIdentityScope(active.origin, active.accountId, role)) to null

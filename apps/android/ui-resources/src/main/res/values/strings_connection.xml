@@ -109,6 +109,8 @@
     <string name="conn_action_add_account">添加账号</string>
     <string name="conn_action_refresh_credentials">刷新登录凭据</string>
     <string name="conn_status_renewing_credentials">续期中…</string>
+    <!-- 离线等待重试，尚未开始重新验证登录凭据。 -->
+    <string name="conn_status_credentials_pending">需要重新验证登录凭据</string>
     <string name="conn_desc_refresh_credentials">提前更新当前登录凭据</string>
     <string name="conn_section_security">连接安全</string>
     <string name="conn_item_transport_encryption">传输加密</string>

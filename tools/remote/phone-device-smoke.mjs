@@ -5,9 +5,11 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { crc32, inflateSync } from 'node:zlib';
-import { runPhone } from '../../integrations/skills/oai-phone-control/scripts/phone.mjs';
 import {
-  checkRecorder, completed, failureRecord, requireFact, requireMatchingDevice, withEvidence,
+  parsePhoneTimeout, phoneDiscoveryTimeoutMs, phoneRequestTimeoutMs, runPhone,
+} from '../../integrations/skills/oai-phone-control/scripts/phone.mjs';
+import {
+  batchStatusReport, checkRecorder, completed, failureRecord, requireFact, requireMatchingDevice, statusFields, withEvidence,
 } from './phone-device-smoke-report.mjs';
 
 const settings = 'com.android.settings';
@@ -21,27 +23,6 @@ const queryTypes = [
   ['sms.query', 'sms', 'readSms'],
   ['call_log.query', 'call', 'readCallLog'],
 ];
-const modes = new Set(['manual', 'read_only', 'automatic']);
-
-function boolean(value) {
-  requireFact(typeof value === 'boolean', 'INVALID_STATUS');
-  return value;
-}
-
-function statusFields(result) {
-  const permissions = {};
-  for (const key of ['accessibility', 'notifications', 'readSms', 'sendSms', 'readPhoneState', 'readCallLog']) {
-    permissions[key] = boolean(result?.permissions?.[key]);
-  }
-  const policies = {};
-  for (const key of ['screen', 'notification', 'sms', 'call']) {
-    const entry = result?.policies?.[key];
-    requireFact(modes.has(entry?.mode), 'INVALID_STATUS');
-    policies[key] = { enabled: boolean(entry.enabled), mode: entry.mode };
-  }
-  return { locked: boolean(result.locked), emergencyStopped: boolean(result.emergencyStopped), permissions, policies };
-}
-
 function allowed(status, policy, permission) {
   requireFact(status, 'STATUS_UNAVAILABLE', 'BLOCKED');
   if (policy === 'screen') requireFact(!status.locked, 'SCREEN_DEVICE_LOCKED', 'BLOCKED');
@@ -410,12 +391,24 @@ async function checkScreen({ check, invoke, status, checks, temp, plain, control
 export async function runSmoke(options = {}, call = boundPhone) {
   const { scenario = 'all', control = false } = options;
   requireFact(['status', 'data', 'screen', 'all'].includes(scenario), 'INVALID_SCENARIO');
+  if (options.all) return runBatchStatus({ ...options, scenario, control }, call);
   const screen = scenario === 'all' || scenario === 'screen';
   requireFact(!control || screen, 'CONTROL_REQUIRES_SCREEN');
   return withEvidence(options.evidence, evidence => runChecks({ ...options, scenario, screen, evidence }, call));
 }
 
-async function runChecks({ deviceId, timeoutMs = 90_000, plain = false, control, scenario, screen, evidence }, call) {
+async function runBatchStatus(options, call) {
+  const { scenario, control, plain, deviceId, evidence, hostSnapshot = {}, hostControl, timeoutMs = phoneDiscoveryTimeoutMs } = options;
+  requireFact(scenario === 'status' && !control && !plain && deviceId === undefined && evidence === undefined, 'INVALID_STATUS_ALL');
+  try {
+    const result = await call({ op: 'phone.status', all: true, args: hostSnapshot, timeoutMs }, { hostControl });
+    return batchStatusReport(result);
+  } catch (error) {
+    return failureRecord(error);
+  }
+}
+
+async function runChecks({ deviceId, timeoutMs = phoneRequestTimeoutMs, plain = false, control, scenario, screen, evidence }, call) {
   const checks = {};
   const check = checkRecorder(checks, evidence);
   const snapshots = new Set();
@@ -444,7 +437,8 @@ const help = `用法：node tools/remote/phone-device-smoke.mjs [选项]
     status 只查状态。data 另查通知、短信、通话记录各最多一条。
     screen 另查界面树和截图。all 为默认值，包含全部只读检查。
   --device <完整设备 ID>  指定已绑定手机
-  --timeout <秒数>       每条请求的等待时间，默认 90 秒
+  --all [-]             只限 status，核对所有已绑定手机。加 - 从标准输入读主机目录
+  --timeout <秒数>       单机请求默认 90 秒，多机状态查询默认 4 秒
   --plain               截图不带编号
   --control             仅限 screen 或 all，另行打开设置、前后滚动并返回
   --evidence <新文件>    逐步保存脱敏 JSONL 回执，不覆盖已有文件
@@ -452,21 +446,30 @@ const help = `用法：node tools/remote/phone-device-smoke.mjs [选项]
 仅在用户授权范围内执行。结果不明时禁止重做动作。
 `;
 
+function readHostSnapshot(positionals, all) {
+  if (!positionals.length) return undefined;
+  requireFact(all && positionals.length === 1 && positionals[0] === '-', 'INVALID_STATUS_ALL');
+  return JSON.parse(readFileSync(0, 'utf8'));
+}
+
+function smokeOptions(values, positionals) {
+  // 状态预检不能被后加的场景选项扩大范围。
+  requireFact(!values.scenario || values.scenario.length === 1, 'INVALID_SCENARIO');
+  const timeoutMs = parsePhoneTimeout(values.timeout, 'phone.status', values.all);
+  return {
+    deviceId: values.device, timeoutMs, control: values.control, plain: values.plain,
+    scenario: values.scenario?.[0], evidence: values.evidence, all: values.all, hostSnapshot: readHostSnapshot(positionals, values.all),
+  };
+}
+
 async function main() {
   try {
-    const { values } = parseArgs({ options: {
+    const { values, positionals } = parseArgs({ allowPositionals: true, options: {
       device: { type: 'string' }, timeout: { type: 'string' }, control: { type: 'boolean' }, plain: { type: 'boolean' },
-      scenario: { type: 'string', multiple: true }, evidence: { type: 'string' }, help: { type: 'boolean' },
+      all: { type: 'boolean' }, scenario: { type: 'string', multiple: true }, evidence: { type: 'string' }, help: { type: 'boolean' },
     } });
     if (values.help) return process.stdout.write(help);
-    // 状态预检不能被后加的场景选项扩大范围。
-    requireFact(!values.scenario || values.scenario.length === 1, 'INVALID_SCENARIO');
-    const timeoutMs = Number(values.timeout ?? 90) * 1000;
-    requireFact(Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 2147483647, 'INVALID_TIMEOUT');
-    const report = await runSmoke({
-      deviceId: values.device, timeoutMs, control: values.control, plain: values.plain,
-      scenario: values.scenario?.[0], evidence: values.evidence,
-    });
+    const report = await runSmoke(smokeOptions(values, positionals));
     process.stdout.write(JSON.stringify(report) + '\n');
     process.exitCode = { VERIFIED: 0, BLOCKED: 2, FAILED: 1 }[report.verdict];
   } catch (error) {

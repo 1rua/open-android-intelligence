@@ -22,6 +22,7 @@ import java.io.File
 import com.openandroidintelligence.gateway.remote.rpc.remoteOperation
 import com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.security.KeyStore
 import java.security.MessageDigest
@@ -140,17 +141,28 @@ class RemoteCredentialVault internal constructor(
             !processFailClosed(it) && (it.loginAttemptId == null || loginFence.authorized(it.loginAttemptId))
         }
     }
-    internal data class RoleFailures(val clientRegistration: String? = null, val clientStop: String? = null)
+    internal data class RoleFailures(val clientRegistration: String? = null, val clientStop: String? = null) {
+        val clientDenial: String? get() = clientStop ?: clientRegistration
+    }
 
+    /** 已知拒绝和终态文件损坏均拒绝建连，暂时的读取失败交给调用方重试。 */
     internal fun roleFailures(account: RemoteActiveAccount): RoleFailures = locked {
         val state = load()
         check(state.active == account) { "REMOTE_AUTHORIZATION_SUPERSEDED" }
+        val failures = state.failures
+        if (failures.clientStop != null) return@locked failures
         val terminal = remoteOperation { loadRoleTerminal(account) }.getOrElse {
+            if (it is IOException) {
+                // 已明确拒绝登记时仍不能使用旧版遗留的角色票据。
+                if (failures.clientRegistration != null) return@locked failures
+                throw it
+            }
             recordRemoteFailure(ROLE_TERMINAL_UNAVAILABLE, it)
-            return@locked state.failures.copy(clientStop = state.failures.clientStop ?: ROLE_TERMINAL_UNAVAILABLE)
+            return@locked failures.copy(clientStop = ROLE_TERMINAL_UNAVAILABLE)
         }
-        state.failures.copy(clientStop = terminal?.client ?: state.failures.clientStop)
+        failures.copy(clientStop = terminal?.client)
     }
+
     internal fun stopClientUntilLogin(account: RemoteActiveAccount, code: String) = locked {
         val state = load()
         if (state.active != account) return@locked
@@ -210,8 +222,9 @@ class RemoteCredentialVault internal constructor(
     private data class RoleTerminal(val epoch: Long, val account: String,
         val client: String? = null)
     private fun loadRoleTerminal(account: RemoteActiveAccount): RoleTerminal? {
-        val bytes = roleTerminal.readCredential({
-            check(!roleTerminal.baseFile.exists()) { ROLE_TERMINAL_UNAVAILABLE }
+        val bytes = roleTerminal.readCredential({ failure ->
+            // 已有文件暂时不可读时保留 IO 类型，只有真正缺失才表示没有终态。
+            if (roleTerminal.baseFile.exists()) throw failure
             return null
         }) { it }
         val value = RemoteWireJson.decode(bytes).objectValue()

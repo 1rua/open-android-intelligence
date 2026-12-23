@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import fs, { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { runPhone } from '../../integrations/skills/oai-phone-control/scripts/phone.mjs';
-import { marker, remote, writeOps } from './phone-device-smoke-fixtures.mjs';
+import { marker, remote, status, writeOps } from './phone-device-smoke-fixtures.mjs';
 import { runSmoke } from './phone-device-smoke.mjs';
 
 test('状态、数据和屏幕场景只派发对应检查，省略场景仍完整只读', async () => {
@@ -22,6 +22,30 @@ test('状态、数据和屏幕场景只派发对应检查，省略场景仍完�
   }
 });
 
+test('全部手机预检只请求状态，保留设备和请求编号并分别报告未回应和未授权', async () => {
+  const ready = 'connected_phone_a1', silent = 'connected_phone_b2', guest = 'unbound_visitor_c3';
+  const readyId = '98471788-f7bc-4123-ada3-6a5ba679ef9f', silentId = 'a6be80f2-155e-4e0f-bd07-c768994cce7b';
+  const hostSnapshot = { connectedClients: [{ deviceId: guest, name: marker }] };
+  const report = await runSmoke({ scenario: 'status', all: true, hostSnapshot }, async command => {
+    assert.deepEqual(command, { op: 'phone.status', all: true, args: hostSnapshot, timeoutMs: 4000 });
+    return {
+      state: 'completed', scope: 'host_bindings_and_phone_probes', devices: [
+        { deviceId: ready, requestId: readyId, state: 'completed', responded: true, binding: 'verified', result: status() },
+        { deviceId: silent, requestId: silentId, state: 'not_dispatched', responded: false, binding: 'saved', error: 'PHONE_TIMEOUT' },
+        { deviceId: guest, state: 'not_dispatched', responded: false, binding: 'unbound', error: 'PHONE_STATUS_REQUIRED', name: marker },
+      ],
+    };
+  });
+  assert.equal(report.verdict, 'BLOCKED');
+  assert.equal(report.scope, 'host_bindings_and_phone_probes');
+  assert.deepEqual(report.devices.map(row => [row.deviceId, row.requestId, row.verdict, row.reason, row.locked]), [
+    [ready, readyId, 'VERIFIED', undefined, false],
+    [silent, silentId, 'BLOCKED', 'PHONE_TIMEOUT', undefined],
+    [guest, undefined, 'BLOCKED', 'PHONE_STATUS_REQUIRED', undefined],
+  ]);
+  assert.equal(JSON.stringify(report).includes(marker), false);
+});
+
 test('控制仅对屏幕或完整场景开放，场景错误时连状态也不查询', async () => {
   for (const scenario of ['status', 'data', marker]) {
     const { invoke, calls } = remote();
@@ -36,20 +60,79 @@ test('控制仅对屏幕或完整场景开放，场景错误时连状态也不�
   assert.equal(calls.some(c => c.op.endsWith('.query')), false);
 });
 
+test('全机预检不能扩大为数据、屏幕或重新绑定，也不能混合指定目标', async () => {
+  for (const options of [{ scenario: 'data' }, { scenario: 'screen' }, { scenario: 'all' },
+    { control: true }, { deviceId: marker }, { evidence: marker }]) {
+    const { invoke, calls } = remote();
+    await assert.rejects(runSmoke({ scenario: 'status', all: true, ...options }, invoke), /INVALID_STATUS_ALL/);
+    assert.deepEqual(calls, []);
+  }
+  const unused = isolatedBinding();
+  for (const command of [{ op: 'sms.send' }, { op: 'notifications.query' }, { op: 'configure' }, { op: 'ports' },
+    { op: 'phone.status', rebind: true }, { op: 'phone.status', deviceId: marker }]) {
+    await assert.rejects(runPhone({ args: {}, all: true, ...command }, unused), /INVALID_OPERATION/);
+  }
+  assert.equal(JSON.parse(cli('--scenario', 'status', '--all', '--control').stdout).reason, 'INVALID_STATUS_ALL');
+});
+
 function scratch() {
   return mkdtempSync(join(tmpdir(), 'oai-phone-evidence-test-'));
 }
 
-function cli(...args) {
-  const home = scratch();
-  const env = { ...process.env, HOME: home, USERPROFILE: home };
-  const result = spawnSync(process.execPath, ['tools/remote/phone-device-smoke.mjs', ...args], {
+function isolatedCli(script, args, isolatedHome = scratch()) {
+  const env = { ...process.env, HOME: isolatedHome, USERPROFILE: isolatedHome };
+  const result = spawnSync(process.execPath, [script, ...args], {
     env, encoding: 'utf8', timeout: 4000,
   });
   assert.equal(result.stderr, '');
   assert.ifError(result.error);
   assert.equal(result.stdout.includes(marker), false);
   return result;
+}
+
+function cli(...args) {
+  return isolatedCli('tools/remote/phone-device-smoke.mjs', args);
+}
+
+function withTimeout(seconds) {
+  const timeout = `--timeout=${seconds}`;
+  const phone = isolatedCli('integrations/skills/oai-phone-control/scripts/phone.mjs', ['sms.send', timeout]);
+  const smoke = cli('--scenario', 'status', timeout);
+  return { phone: { code: phone.status, ...JSON.parse(phone.stdout) }, smoke: { code: smoke.status, ...JSON.parse(smoke.stdout) } };
+}
+
+test('手机指令和预检命令按同一毫秒范围校验超时', () => {
+  for (const seconds of ['0', '-1', '0.0001', '2147483.648', '无效']) {
+    const { phone, smoke } = withTimeout(seconds);
+    assert.deepEqual(phone, { code: 1, state: 'not_dispatched', error: 'INVALID_TIMEOUT' });
+    assert.deepEqual(smoke, { code: 1, verdict: 'FAILED', reason: 'INVALID_TIMEOUT' });
+  }
+  // 通过参数校验后，在没有绑定的临时目录里结束，避免启动监听。
+  for (const seconds of ['0.001', '2147483.647']) {
+    const { phone, smoke } = withTimeout(seconds);
+    assert.equal(phone.error, 'PHONE_STATUS_REQUIRED');
+    assert.equal(smoke.checks['phone.status'].reason, 'PHONE_STATUS_REQUIRED');
+  }
+});
+
+for (const [parent, context] of [[false, '无法列出绑定目录'], [true, '无法查看绑定目录']]) {
+  test(`${context}时两个批量命令都返回绑定不可读`, { skip: process.platform === 'win32' || process.getuid?.() === 0 }, () => {
+    const isolatedHome = scratch();
+    const directory = join(isolatedHome, '.oai-phone-control');
+    mkdirSync(directory, { mode: 0o700 });
+    const inaccessible = parent ? isolatedHome : directory;
+    chmodSync(inaccessible, parent ? 0o600 : 0o300);
+    try {
+      const phone = isolatedCli('integrations/skills/oai-phone-control/scripts/phone.mjs', ['phone.status', '--all'], isolatedHome);
+      const smoke = isolatedCli('tools/remote/phone-device-smoke.mjs', ['--scenario', 'status', '--all'], isolatedHome);
+      assert.deepEqual([phone.status, JSON.parse(phone.stdout), smoke.status, JSON.parse(smoke.stdout)], [
+        1, { state: 'not_dispatched', error: 'BINDING_UNAVAILABLE' },
+        1, { verdict: 'FAILED', reason: 'BINDING_UNAVAILABLE' },
+      ]);
+    } finally {
+      chmodSync(inaccessible, 0o700);
+    }
+  });
 }
 
 test('命令行提供中文帮助，状态预检不能被追加参数扩大范围', () => {

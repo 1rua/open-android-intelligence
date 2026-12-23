@@ -12,8 +12,8 @@ import java.io.IOException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** 系统的默认网络与 RTC 选中的路径可以不同。只对当前在线的工作台或待命通道延迟确认。 */
 internal class RemoteNetworkContinuity(
@@ -21,14 +21,19 @@ internal class RemoteNetworkContinuity(
     private val wait: suspend (Long) -> Unit,
     private val channel: () -> RemoteRpcChannel?,
     private val controller: () -> WorkbenchController?,
-    private val lost: () -> Unit,
+    private val lost: (checked: RemoteRpcChannel?, defaultLost: Boolean) -> Unit,
     private val available: (Boolean) -> Unit,
+    private val elapsed: () -> Long,
 ) {
-    private class Pending(val connection: RemoteRpcChannel, val workbench: WorkbenchController?) {
+    private class Pending(val connection: RemoteRpcChannel, val workbench: WorkbenchController?, val since: Long) {
         var job: Job? = null
         var checking = false
     }
-    private var pending: Pending? = null
+    @Volatile private var pending: Pending? = null
+
+    /** 同一通道上的连续网络回调和实际关闭共用首次中断的时刻。 */
+    fun checkingSince(connection: RemoteRpcChannel?): Long? =
+        pending?.takeIf { it.connection === connection }?.since
 
     fun monitor(context: Context) = GatewayNetworkMonitor(
         context = context,
@@ -41,15 +46,18 @@ internal class RemoteNetworkContinuity(
     @Synchronized
     private fun onLoss() {
         pending?.job?.cancel()
-        pending = null
-        val current = channel() ?: return lost()
-        val target = Pending(current, controller())
+        val current = channel() ?: run {
+            pending = null
+            return lost(null, true)
+        }
+        val target = Pending(current, controller(), checkingSince(current) ?: elapsed())
         pending = target
         target.workbench?.setRemoteConversationOnline(false, SEND_RECOVERY_MS)
         trace(current, "LOST", "WAITING")
         schedule(target) {
             wait(LOSS_CONFIRM_MS)
-            finish(target, responding = false, online = false)
+            // 默认网络消失时，已在使用的局域网路径仍可能可以收发。
+            finish(target, responding = current.confirmReachable(), online = false)
         }
     }
 
@@ -64,13 +72,13 @@ internal class RemoteNetworkContinuity(
             return available(true)
         }
         previous?.job?.cancel()
-        val target = Pending(current, controller())
+        val target = Pending(current, controller(), checkingSince(current) ?: elapsed())
         pending = target
         target.checking = true
         if (previous?.connection !== current) target.workbench?.setRemoteConversationOnline(false, SEND_RECOVERY_MS)
         trace(current, "NETWORK_ROUTE_CHANGED", "PROBE")
         schedule(target) {
-            finish(target, responding = responds(current), online = true)
+            finish(target, responding = current.confirmReachable(), online = true)
         }
     }
 
@@ -83,35 +91,17 @@ internal class RemoteNetworkContinuity(
     @Synchronized
     private fun finish(target: Pending, responding: Boolean, online: Boolean) {
         if (pending !== target) return
-        pending = null
-        val current = channel()
-        if (target.connection === current && controller() === target.workbench) {
-            if (responding) {
-                trace(current, "NETWORK_ROUTE_CHANGED", "RESTORED")
-                target.workbench?.setRemoteConversationOnline(true)
-            } else {
-                trace(current, if (online) "NETWORK_ROUTE_CHANGED" else "LOST", "FAILED")
-                lost()
-            }
+        val reason = if (online) "NETWORK_ROUTE_CHANGED" else "LOST"
+        // 通道由新工作区接管后仍须处理真实失联，成功结果则只能恢复原控制器。
+        if (!responding) {
+            trace(target.connection, reason, "FAILED")
+            lost(target.connection, !online)
+        } else if (target.connection === channel() && controller() === target.workbench) {
+            trace(target.connection, reason, "RESTORED")
+            target.workbench?.setRemoteConversationOnline(true)
         }
+        if (pending === target) pending = null
         if (online) available(true)
-    }
-
-    private suspend fun responds(current: RemoteRpcChannel): Boolean = try {
-        current.invoke("harness.transport.describe", JsonValue.JObject(emptyList()), timeoutMs = PROBE_MS)
-        true
-    } catch (failure: RemoteRpcException) {
-        // 认证后的业务拒绝也说明链路可达。队列限流不能当成物理断线。
-        failure.origin == RemoteRpcFailureOrigin.REMOTE || failure.code == "RATE_LIMITED"
-    } catch (failure: TimeoutCancellationException) {
-        failedProbe(current, failure)
-    } catch (failure: IOException) {
-        failedProbe(current, failure)
-    }
-
-    private fun failedProbe(current: RemoteRpcChannel, failure: Exception): Boolean {
-        trace(current, "NETWORK_ROUTE_CHANGED", if (failure is TimeoutCancellationException) "TIMEOUT" else "FAILED")
-        return false
     }
 
     private fun trace(current: RemoteRpcChannel, reason: String, result: String) =
@@ -119,6 +109,32 @@ internal class RemoteNetworkContinuity(
 
     private companion object {
         const val LOSS_CONFIRM_MS = 1_000L
-        const val PROBE_MS = 500L
     }
 }
+
+/** 网络回调、主动刷新和手机待命共用已认证的只读请求。单次迟到允许再确认一次。 */
+internal suspend fun RemoteRpcChannel.confirmReachable(): Boolean {
+    repeat(2) {
+        val response = withTimeoutOrNull(PROBE_MS) { probeOnce() }
+        if (response != null) return response
+        GatewayLog.connectionEvent("NETWORK_CONFIRMATION", scope.generation, "PROBE", result = "TIMEOUT")
+    }
+    return false
+}
+
+// 业务拒绝已证明对端可达，本地限流也不构成拆线依据。只有超时需要二次确认。
+private suspend fun RemoteRpcChannel.probeOnce(): Boolean? = try {
+    invoke("harness.transport.describe", JsonValue.JObject(emptyList()), timeoutMs = PROBE_MS)
+    true
+} catch (failure: RemoteRpcException) {
+    when {
+        failure.origin == RemoteRpcFailureOrigin.REMOTE || failure.code == "RATE_LIMITED" -> true
+        failure.code == "RPC_TIMEOUT" -> null
+        else -> false
+    }
+} catch (failure: IOException) {
+    logRemoteRuntimeFailure("CHANNEL_PROBE_FAILED", failure)
+    false
+}
+
+private const val PROBE_MS = 750L

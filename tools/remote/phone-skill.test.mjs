@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { runPhone } from '../../integrations/skills/oai-phone-control/scripts/phone.mjs';
 import { bind, challenge, chunks, claim, finish, fixture, sign, start } from './phone-skill-fixtures.mjs';
 import './phone-skill-image-io-tests.mjs';
+import './phone-status-batch-tests.mjs';
 
 const script = 'integrations/skills/oai-phone-control/scripts/phone.mjs';
 
@@ -120,6 +121,85 @@ test('未领取超时、派发后超时和端口占用均退出，已派发返�
   const next = createServer();
   await new Promise(resolve => next.listen(session.port, '127.0.0.1', resolve));
   next.close();
+});
+
+test('多机状态通过同一监听分别验证手机和回执，不能交叉提交结果', async () => {
+  const runtime = fixture();
+  const first = runtime.deviceId;
+  const second = randomUUID();
+  const keys = [(await bind(runtime)).key, (await bind({ ...runtime, deviceId: second })).key];
+  const session = await start({ ...runtime, all: true, deviceId: undefined }, 'phone.status', {}, 800);
+  const devices = [first, second];
+  const jobs = await Promise.all(devices.map(async (deviceId, index) =>
+    claim(session, await challenge(session, deviceId, keys[index]))));
+  assert.notEqual(jobs[0].requestId, jobs[1].requestId);
+  for (const job of jobs) {
+    assert.equal(job.op, 'phone.status');
+    assert.deepEqual(job.args, {});
+  }
+  const receipts = jobs.map((job, index) => ({
+    requestId: job.requestId, state: 'completed', result: { locked: index === 0 },
+  }));
+  assert.equal((await session.post('result', chunks(receipts[0], keys[1])[0])).status, 403);
+  for (const index of [1, 0]) {
+    assert.equal((await session.post('result', chunks(receipts[index], keys[index])[0])).status, 200);
+  }
+  const result = await session.result;
+  assert.equal(result.state, 'completed');
+  assert.equal(result.scope, 'bindings_and_phone_probes');
+  assert.deepEqual(new Map(result.devices.map(row => [row.deviceId, [row.requestId, row.binding, row.result?.locked]])),
+    new Map(devices.map((id, index) => [id, [jobs[index].requestId, 'verified', index === 0]])));
+});
+
+test('多机状态合并主机目录，区分已绑定未回应、待确认和未经授权，绑定文件原样保留', async () => {
+  const runtime = fixture();
+  const ready = runtime.deviceId, silent = randomUUID(), pending = randomUUID(), unbound = randomUUID();
+  const { key } = await bind(runtime);
+  await bind({ ...runtime, deviceId: silent });
+  const pendingKey = randomBytes(32);
+  writeFileSync(join(runtime.directory, 'pending.json'),
+    JSON.stringify({ deviceId: pending, bindingKey: pendingKey.toString('base64') }), { mode: 0o600 });
+  const readFiles = () => readdirSync(runtime.directory).map(name => [name, readFileSync(join(runtime.directory, name))]);
+  const before = readFiles();
+  const connectedClients = [ready, silent, pending, unbound].map((deviceId, index) => ({
+    deviceId, name: `手机${index + 1}`, platform: 'android', mode: 'LAN',
+  }));
+  const session = await start({ ...runtime, all: true, deviceId: undefined }, 'phone.status', { connectedClients }, 800);
+  const job = await claim(session, await challenge(session, ready, key));
+  const receipt = { requestId: job.requestId, state: 'completed', result: { locked: true } };
+  assert.equal((await session.post('result', chunks(receipt, key)[0])).status, 200);
+  const nonce = randomUUID();
+  const hello = await session.post('claim', { deviceId: pending, nonce, discovery: true });
+  assert.deepEqual(hello.body, { discovery: true, challenge: hello.body.challenge });
+  const { challenge: id } = hello.body, deviceName = '待确认手机';
+  const proof = sign(pendingKey, `discovery:${pending}:${nonce}:${id}:${deviceName}`);
+  const identified = await session.post('claim', { deviceId: pending, nonce, discovery: true, challenge: id, deviceName, proof });
+  assert.equal(identified.status, 204);
+  const result = await session.result;
+  assert.equal(result.scope, 'host_bindings_and_phone_probes');
+  assert.deepEqual(result.devices.map(row => [row.deviceId, row.connected, row.responded, row.binding, row.error]), [
+    [ready, true, true, 'verified', undefined], [silent, true, false, 'saved', 'PHONE_TIMEOUT'],
+    [pending, true, true, 'pending', 'PHONE_STATUS_REQUIRED'], [unbound, true, false, 'unbound', 'PHONE_STATUS_REQUIRED'],
+  ]);
+  assert.equal(result.devices.find(row => row.deviceId === pending).requestId, undefined);
+  assert.deepEqual(readFiles(), before);
+});
+
+test('一份绑定损坏或主机目录不可用时，多机状态仍返回健康手机的签名回执', async () => {
+  const runtime = fixture();
+  const { key } = await bind(runtime);
+  const damaged = join(runtime.directory, 'device-' + 'a'.repeat(64) + '.json');
+  writeFileSync(damaged, '{', { mode: 0o600 });
+  const session = await start({ ...runtime, all: true, deviceId: undefined,
+    hostControl: async () => { throw Error('私有配置'); } }, 'phone.status', {}, 800);
+  const job = await claim(session, await challenge(session, runtime.deviceId, key));
+  const result = await finish(session, { requestId: job.requestId, state: 'completed', result: { locked: false } }, key);
+  assert.equal(result.scope, 'bindings_and_phone_probes');
+  assert.equal(result.hostError, 'HOST_STATUS_UNAVAILABLE');
+  assert.equal(result.bindingError, 'INVALID_BINDING');
+  assert.deepEqual(result.devices, [{ deviceId: runtime.deviceId, requestId: job.requestId, state: 'completed',
+    responded: true, binding: 'verified', result: { locked: false } }]);
+  assert.equal(readFileSync(damaged, 'utf8'), '{');
 });
 
 test('持久回执只剩完成状态时标明原结果不可用，目标不匹配则不采信', async () => {

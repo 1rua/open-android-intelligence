@@ -219,6 +219,9 @@ class WorkbenchController(
 
     fun refreshThreads() = session.refreshThreads()
 
+    /** 主动刷新时让持有连接的一方等待本次列表读取完成。 */
+    fun startThreadRefresh() = session.startThreadRefresh()
+
     fun loadCatalog(): Unit = session.loadCatalog()
 
     /** 宿主交接期间，旧界面已到达的导航和输入仍交给同一会话上下文的新控制器。 */

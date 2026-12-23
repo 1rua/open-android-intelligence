@@ -44,6 +44,7 @@ class RemoteRuntime(
     internal val delayFn: suspend (Long) -> Unit = { delay(it) },
     private val reconnectRandom: () -> Double = { Random.nextDouble() },
     internal val coldStartOnInit: Boolean = true,
+    internal val workbenchElapsedRealtime: () -> Long = SystemClock::elapsedRealtime,
 ) {
     internal val stateLock = Any()
     internal val diagnostics = RuntimeDiagnostics.from(context)
@@ -67,6 +68,7 @@ class RemoteRuntime(
     @Volatile internal var activeOperationJob: Job? = null
     internal var userSelectionJob: Job? = null
     internal var forcedReconnectJob: Job? = null
+    @Volatile internal var activeConversationRefresh: Pair<Long, Job>? = null
     @Volatile
     internal var startupRecoveryJob: Job? = null
     internal val reconnectWorker = RemoteRuntimeReconnectWorker(scope, recoveryPolicy, reconnectRandom, delayFn)
@@ -205,13 +207,14 @@ class RemoteRuntime(
     internal val backgroundOwnership = Any()
     internal var ownerActive = false
     @Volatile internal var networkConnected = true
+    internal var controlGenerationAtLoss = 0L
     internal val networkLossEpoch = AtomicLong(0L)
     internal val handledNetworkLossEpoch = AtomicLong(0L)
     internal var workObserver: Job? = null
     internal var reconcileObserver: Job? = null
     @Volatile internal var foreground = false
     internal val clientActivity: RemoteClientActivity by lazy { RemoteClientActivity(accountRuntime, ::hasForegroundConversationWork) {
-        listOfNotNull(activeOperationJob, startupRecoveryJob)
+        listOfNotNull(activeOperationJob, startupRecoveryJob, activeConversationRefresh?.second)
     } }
 
     private val publisher = AndroidReplyNotificationPublisher(context, replyNotifications) { target ->
@@ -365,7 +368,10 @@ class RemoteRuntime(
     /** 离线态点击「离线模式 / 重试」：全程停留在会话页就地重连，严禁销毁控制器或跳回登录页。 */
     fun reconnectInPlace(): Job = reconnectInPlaceInternal(ReconnectReason.MANUAL_RETRY, forceClientControl = false)
 
-    /** 会话列表手动刷新：先退役当前数据面，再完整重建 Client 控制面与当前会话通道。 */
+    /** 刷新当前会话和工作区目录。已失效的连接先在原工作台恢复。 */
+    fun refreshActiveConversations(): Job = refreshActiveConversationsInternal()
+
+    /** 显式重建 Client 控制连接与当前会话通道。 */
     fun forceRefreshActiveConnection(): Job = reconnectInPlaceInternal(ReconnectReason.MANUAL_REFRESH, forceClientControl = true)
 
     fun refreshModels(id: String? = repository?.let(::modelThreadId)): Job = runtimeRefreshModels(id)
@@ -433,19 +439,25 @@ class RemoteRuntime(
 
     fun reloadDebounceSettings() = runtimeReloadDebounceSettings()
 
-    internal fun monitorDefaultNetwork() = RemoteNetworkContinuity(
-        scope, delayFn, ::monitoredChannel,
-        { controller.value }, ::onNetworkLost, ::onNetworkAvailable,
-    ).monitor(context)
+    internal val networkContinuity by lazy {
+        RemoteNetworkContinuity(scope, delayFn, ::monitoredChannel, ::monitoredWorkbench,
+            ::runtimeOnNetworkLost, ::onNetworkAvailable, workbenchElapsedRealtime)
+    }
 
-    /** 没有工作区时，已认证的待命通道同样先确认是否仍可通信，避免一次路由切换打断正在交付的操作。 */
+    internal fun monitorDefaultNetwork() = networkContinuity.monitor(context)
+
+    /** 离线控制器只展示本地镜像，手机待命探测成功不能代替聊天重新挂载。 */
+    private fun monitoredWorkbench() = controller.value?.takeIf {
+        agentConnection.value.phase == AgentConnectionPhase.CONNECTED &&
+            hotRepository?.isOnline == true && repository?.carrier?.channel === channel
+    }
+
+    /** 已认证的待命通道同样先确认是否仍可通信，避免一次路由切换打断正在交付的操作。 */
     private fun monitoredChannel(): RemoteRpcChannel? {
         val current = channel ?: return null
         if (hasPendingNetworkLoss()) return null
-        if (agentConnection.value.phase == AgentConnectionPhase.CONNECTED) return current
-        if (controller.value != null) return null
-        val selected = remotePhone?.connected?.value ?: return null
-        return current.takeIf { selected.account == accountRuntime.account.value && selected.hostId == it.scope.hostDeviceId }
+        // 同一电脑切换工作区时仓储会短暂卸下，通道仍归当前连接持有。
+        return current.takeIf { agentConnection.value.phase == AgentConnectionPhase.CONNECTED || remotePhone?.usesChannel(it) == true }
     }
 
     fun onNetworkAvailable(routeChanged: Boolean = false) = runtimeOnNetworkAvailable(routeChanged)

@@ -6,9 +6,13 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readBindings } from './bindings.mjs';
-import { Exchange, isId, isObject, port } from './exchange.mjs';
+import { Exchange, exchangeFailure, isId, isObject, port, safeError } from './exchange.mjs';
 import { Discovery } from './discovery.mjs';
 import { configure, mergePorts } from './profile.mjs';
+import { PhoneStatusBatch } from './status-batch.mjs';
+
+export const phoneDiscoveryTimeoutMs = 4_000;
+export const phoneRequestTimeoutMs = 90_000;
 
 const actions = new Set([
   'devices', 'phone.status', 'notifications.query', 'sms.query', 'sms.send', 'call_log.query',
@@ -35,17 +39,27 @@ function checkTarget(op, args) {
   } else if ('targetRequestId' in args) throw Error('UNEXPECTED_TARGET');
 }
 
+function defaultTimeout(op, all) {
+  return op === 'devices' || all ? phoneDiscoveryTimeoutMs : phoneRequestTimeoutMs;
+}
+
+export function parsePhoneTimeout(value, op, all) {
+  const timeoutMs = value === undefined ? defaultTimeout(op, all) : Number(value) * 1000;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) throw Error('INVALID_TIMEOUT');
+  return timeoutMs;
+}
+
 function parseCommand() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
-    options: { apply: { type: 'boolean' }, device: { type: 'string' }, rebind: { type: 'boolean' }, timeout: { type: 'string' } },
+    options: { all: { type: 'boolean' }, apply: { type: 'boolean' }, device: { type: 'string' },
+      rebind: { type: 'boolean' }, timeout: { type: 'string' } },
   });
   const [op, stdin, ...extra] = positionals;
   if (extra.length || (stdin && stdin !== '-')) throw Error('USE_STDIN');
   const args = stdin === '-' ? JSON.parse(readFileSync(0, 'utf8')) : {};
-  const timeoutMs = Number(values.timeout ?? (op === 'devices' ? 25 : 90)) * 1000;
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) throw Error('INVALID_TIMEOUT');
-  return { op, args, timeoutMs, apply: values.apply, rebind: values.rebind, deviceId: values.device };
+  const timeoutMs = parsePhoneTimeout(values.timeout, op, values.all);
+  return { op, args, timeoutMs, all: values.all, apply: values.apply, rebind: values.rebind, deviceId: values.device };
 }
 
 function accepts(request, localPort) {
@@ -86,7 +100,7 @@ async function handle(request, response, exchange, done) {
   if (response.destroyed || Date.now() >= exchange.job.expiresAtMs) return reply(response, 408);
   const output = request.url === '/oai/claim' ? exchange.claim(input) : exchange.result(input);
   // 最后一片先写完确认，避免本机关闭连接打断 Remote 对回执的读取。
-  if (output.receipt || output.error) response.once('finish', () => done(output));
+  if (output.receipt || output.error) response.once('finish', output.acknowledge ?? (() => done(output)));
   reply(response, output.status, output.body);
 }
 
@@ -97,15 +111,15 @@ function serve(exchange, options) {
     });
     const stop = () => reject(Error('INTERRUPTED'));
     const timer = setTimeout(() => {
-      if (exchange instanceof Discovery) resolve();
-      else reject(Error('PHONE_TIMEOUT'));
+      if (exchange instanceof Exchange) reject(Error('PHONE_TIMEOUT'));
+      else resolve();
     }, options.timeoutMs);
     process.once('SIGTERM', stop);
     process.once('SIGINT', stop);
     server.on('error', reject);
     const abort = new AbortController();
     server.listen(options.port, '127.0.0.1', () => {
-      if (exchange instanceof Discovery) void exchange.readHost(options.hostControl, abort.signal);
+      void exchange.readHost?.(options.hostControl, abort.signal);
       options.onReady?.(server.address().port);
     });
     options.close = () => {
@@ -148,16 +162,34 @@ async function selectTarget(job, options) {
 }
 
 export async function runPhone(command, runtime = {}) {
-  const { op, args, timeoutMs } = command;
+  const { op, args, all } = command;
+  if (all) return runStatusBatch(command, runtime);
   if (op === 'configure') return configure(command.apply);
   if (command.apply) throw Error('INVALID_OPERATION');
   if (op === 'ports') return mergePorts(args);
   checkArgs(op, args, command);
+  return runSinglePhone(command, runtime);
+}
+
+function invocation(command, runtime) {
+  const { op, args, timeoutMs = defaultTimeout(command.op, command.all) } = command;
   const options = {
-    directory: join(homedir(), '.oai-phone-control'), temp: tmpdir(), port, ...runtime, ...command,
+    directory: join(homedir(), '.oai-phone-control'), temp: tmpdir(), port, ...runtime, ...command, timeoutMs,
   };
   const job = { op, args, requestId: randomUUID(), expiresAtMs: Date.now() + timeoutMs };
-  if (op === 'devices') {
+  return { job, options };
+}
+
+function runStatusBatch(command, runtime) {
+  const { op, args, apply, deviceId, rebind } = command;
+  if (op !== 'phone.status' || !isObject(args) || apply || deviceId !== undefined || rebind) throw Error('INVALID_OPERATION');
+  const { job, options } = invocation(command, runtime);
+  return execute(new PhoneStatusBatch(job, options), options);
+}
+
+async function runSinglePhone(command, runtime) {
+  const { job, options } = invocation(command, runtime);
+  if (job.op === 'devices') {
     if (options.deviceId) throw Error('INVALID_OPERATION');
     return execute(new Discovery(job, options), options);
   }
@@ -176,19 +208,10 @@ async function execute(exchange, options) {
     const acknowledged = await serve(exchange, options);
     return exchange.complete(acknowledged);
   } catch (error) {
-    const code = error.code === 'EADDRINUSE' ? 'PORT_BUSY' : error.message;
-    return {
-      requestId: exchange.job.requestId, deviceId: exchange.deviceId, targetRequestId: exchange.job.args.targetRequestId,
-      state: exchange.claimed ? 'outcome_unknown' : 'not_dispatched', error: safeError(code),
-    };
+    return exchange.fail?.(error) ?? exchangeFailure(exchange, error);
   } finally {
     options.close?.();
   }
-}
-
-// JSON 解析和文件系统异常可能携带内容片段，只公开固定错误码。
-function safeError(message) {
-  return /^[A-Z][A-Z_]+$/.test(message) ? message : 'INVALID_INPUT_OR_RESPONSE';
 }
 
 async function main() {

@@ -140,6 +140,7 @@ fun WorkbenchScreen(
     olderHistoryNotice: @Composable (String, () -> Unit) -> Unit = { text, dismiss ->
         WorkbenchHistoryNotice(text, dismiss)
     },
+    showConnectionStatus: Boolean = true,
 ) {
     LocalWorkbenchCompositionObserver.current?.invoke("workbench")
     val state by controller.state.collectAsState()
@@ -149,12 +150,13 @@ fun WorkbenchScreen(
     val snackbar = remember { SnackbarHostState() }
     val bottomDockHeightPx = remember { mutableIntStateOf(0) }
     val reduceMotion = LocalMotionPolicy.current.isReduced
-    ObserveWorkbenchTimelineEffects(controller, state, handles, snackbar, bottomDockHeightPx, reduceMotion)
+    ObserveWorkbenchTimelineEffects(controller, state, handles, snackbar, bottomDockHeightPx, reduceMotion, showConnectionStatus)
 
     val hostParams = WorkbenchHostParams(
         controller = controller, state = state, handles = handles, drawer = drawer, snackbar = snackbar,
         bubbleTitle = bubbleTitle, bottomDockHeightPx = bottomDockHeightPx, reduceMotion = reduceMotion, gatewayLabel = gatewayLabel,
         displayStreamHealth = workbenchDisplayStreamHealth(connectionHealth, state.streamHealth),
+        showConnectionStatus = showConnectionStatus,
         accountName = accountName, agentName = agentName, accountAvatar = accountAvatar, onChangeAvatar = onChangeAvatar,
         settingsOpen = settingsOpen, onSettingsOpenChange = onSettingsOpenChange, settingsPanel = settingsPanel,
         workspaceMenu = workspaceMenu, modelSelector = modelSelector, hostMenu = hostMenu, agentMenu = agentMenu,
@@ -178,6 +180,7 @@ internal data class WorkbenchHostParams(
     val reduceMotion: Boolean,
     val gatewayLabel: String,
     val displayStreamHealth: StreamHealth,
+    val showConnectionStatus: Boolean,
     val accountName: String,
     val agentName: String?,
     val accountAvatar: ImageBitmap?,
@@ -402,5 +405,6 @@ private fun WorkbenchThreadDrawerSlot(
         onLogout = remember(scope, drawer) { { scope.launch { drawer.close() }; currentOnLogout() } },
         workspaceMenu = params.workspaceMenu, hostMenu = params.hostMenu, agentMenu = params.agentMenu,
         transportRoute = params.transportRoute,
+        showConnectionStatus = params.showConnectionStatus,
     )
 }

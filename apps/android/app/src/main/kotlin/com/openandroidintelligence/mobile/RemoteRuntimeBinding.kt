@@ -10,6 +10,7 @@ import com.openandroidintelligence.encrypted.store.*
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.network.AuthenticatedRemotePeer
 import com.openandroidintelligence.gateway.remote.rpc.*
+import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.mobile.assistant.*
 import com.openandroidintelligence.mobile.conversations.*
@@ -106,59 +107,153 @@ internal suspend fun RemoteRuntime.connectAndUpgradeCurrentWorkspaceLocked(
     targetWorkspace: RemoteWorkspace,
     forceFreshChannel: Boolean = false,
     closeReason: CloseReason = CloseReason.WORKSPACE_SELECTION,
+    retryStaleClientControl: Boolean = false,
 ) {
+    val ticket = switchGeneration.get()
     val key = targetWorkspace.endpoint.key
-    val nextChannel = obtainOrConnectChannelLocked(key.hostId, forceFreshChannel, closeReason = closeReason)
+    retireReplacingDataConnection(forceFreshChannel, closeReason)
+    val nextChannel = obtainRecoveryChannel(key.hostId, forceFreshChannel, closeReason, retryStaleClientControl)
+    var installed = false
+    try {
+        val target = confirmRecoveryWorkspace(account, targetWorkspace, nextChannel)
+        val known = (workspaceContext.value.workspaces + target.workspace).distinctBy { it.endpoint.key }
+        val organizations = loadWorkspaceOrganizationsSnapshot(known)
+        currentCoroutineContext().ensureActive()
+        verifyRecoveryWorkspace(target, ticket)
+        val reattached = installRecoveredWorkspace(target, ticket)
+        currentCoroutineContext().ensureActive()
+        synchronized(selectionRequestLock) {
+            verifyRecoveryWorkspace(target, ticket)
+            if (reattached != null) finishWorkspaceReattachment(target, reattached)
+            publishConnectedWorkspace(target, organizations)
+            installed = true
+        }
+        if (reattached == null) refreshBackgroundWork() else {
+            observeBackgroundWork()
+            // 热升级后重开当前会话订阅以继续接收实时流。
+            reattached.retryTimeline()
+        }
+    } finally {
+        // 通道已建立但工作区仍未就绪时不得留下可发送的半挂载状态。
+        if (!installed && channel === nextChannel) {
+            withContext(NonCancellable) { rollbackWorkspaceRecovery(nextChannel) }
+        }
+    }
+}
+
+private suspend fun RemoteRuntime.rollbackWorkspaceRecovery(opened: RemoteRpcChannel) {
+    // 待命也可能在工作区挂载期间首次拿到新通道，回滚时以当前持有者为准。
+    if (!hasPendingNetworkLoss() && remotePhone?.retainForStandby(opened) == true) {
+        logWorkspaceCleanupFailure("WORKSPACE_RECOVERY_ROLLBACK_FAILED") {
+            detachOnlineWorkspaceInPlace(StreamHealth.RECONNECTING)
+        }
+        observeChannelTransport(opened)
+    } else {
+        retireDataConnectionForRecovery("WORKSPACE_RECOVERY_ROLLBACK_FAILED")
+    }
+}
+
+private suspend fun RemoteRuntime.retireReplacingDataConnection(forceFresh: Boolean, closeReason: CloseReason) {
+    if (!forceFresh || channel?.let { remotePhone?.ownsIdleChannel(it) } == true) return
+    retireDataConnectionForRecovery("WORKSPACE_RECOVERY_CLEANUP_FAILED", closeReason)
+}
+
+private suspend fun RemoteRuntime.confirmRecoveryWorkspace(
+    account: RemoteActiveAccount,
+    targetWorkspace: RemoteWorkspace,
+    nextChannel: RemoteRpcChannel,
+): WorkspaceConnection {
+    val key = targetWorkspace.endpoint.key
     val carrier = activeCarriers.firstOrNull { it.backend == key.backendId.value }
         ?: throw RemoteSessionException("REMOTE_BACKEND_UNAVAILABLE")
     val confirmed = confirmWorkspace(carrier, targetWorkspace)
-    val known = (workspaceContext.value.workspaces + confirmed).distinctBy { it.endpoint.key }
-    val organizations = loadWorkspaceOrganizationsSnapshot(known)
     val peer = accountRuntime.authenticatedPeer(nextChannel.scope.connectionId)
-    val target = WorkspaceConnection(account, nextChannel, carrier, confirmed, peer)
+    return WorkspaceConnection(account, nextChannel, carrier, confirmed, peer)
+}
+
+private fun RemoteRuntime.verifyRecoveryWorkspace(target: WorkspaceConnection, ticket: Long) {
+    if (switchGeneration.get() != ticket || workspaceContext.value.activeWorkspace != target.workspace.endpoint.key) {
+        throw CancellationException()
+    }
+    if (hasPendingNetworkLoss()) throw RemoteRpcException("NETWORK_LOST")
+    check(channel === target.channel && accountRuntime.account.value == target.account &&
+        accountRuntime.authenticatedPeer(target.channel.scope.connectionId) == target.peer) { "REMOTE_CONNECTION_REPLACED" }
+}
+
+private suspend fun RemoteRuntime.installRecoveredWorkspace(target: WorkspaceConnection, ticket: Long): WorkbenchController? {
     val current = mutableController.value
     val local = localWorkspace?.takeIf { it.owner.isActive }
     val swappable = swappableWorkspace
     val identity = assistantIdentity
     if (current == null || local == null || swappable == null || (identity != null && identity != target.assistantIdentity())) {
-        switchWorkspaceControllerLocked(account, nextChannel, carrier, confirmed, null)
-        publishConnectedWorkspace(target, organizations)
-        refreshBackgroundWork()
-        return
+        switchWorkspaceControllerLocked(target.account, target.channel, target.carrier, target.workspace, null, selectionTicket = ticket)
+        return null
     }
-    reattachWorkspaceOnline(target, current, local, swappable)
-    publishConnectedWorkspace(target, organizations)
-    observeBackgroundWork()
-    // 热升级后重开当前会话订阅以继续接收实时流。
-    current.retryTimeline()
+    reattachWorkspaceOnline(target, local, swappable, ticket)
+    return current
+}
+
+private suspend fun RemoteRuntime.obtainRecoveryChannel(
+    hostId: String,
+    forceFreshChannel: Boolean,
+    closeReason: CloseReason,
+    retryStaleClientControl: Boolean,
+): RemoteRpcChannel {
+    val ticket = switchGeneration.get()
+    return runWorkspaceOperation(onFailure = { failure ->
+        currentCoroutineContext().ensureActive()
+        if (!retryStaleClientControl || switchGeneration.get() != ticket || !canReopenClientControl(failure)) throw failure
+        // 仅明确失效的 Client 可以额外恢复一次控制面，普通 Host 请求失败仍走原重试策略。
+        accountRuntime.forceClientControlReconnect()
+        obtainOrConnectChannelLocked(hostId, forceFreshChannel, closeReason = closeReason)
+    }) {
+        obtainOrConnectChannelLocked(hostId, forceFreshChannel, closeReason = closeReason)
+    }
+}
+
+private fun RemoteRuntime.canReopenClientControl(failure: Throwable): Boolean {
+    if (workspaceAuthorizationFailure(errorCodeOf(failure)) != null) return false
+    return when (failure) {
+        is RemoteRpcException -> failure.origin != RemoteRpcFailureOrigin.REMOTE &&
+            failure.code in setOf("CLIENT_CLOSED", "CONNECTION_REPLACED")
+        is TimeoutCancellationException -> accountRuntime.state.value != RemoteAccountConnectionState.CONNECTED
+        else -> false
+    }
 }
 
 private suspend fun RemoteRuntime.reattachWorkspaceOnline(
     target: WorkspaceConnection,
-    controller: WorkbenchController,
     local: LocalWorkspaceHandles,
     swappable: SwappableWorkspaceHandles,
+    ticket: Long,
 ) {
     // 先释放旧在线子句柄，并保留控制器、本地镜像和媒体缓存。
     retireOnlineHandlesOnly()
+    currentCoroutineContext().ensureActive()
+    verifyRecoveryWorkspace(target, ticket)
     val ownedScope = CoroutineScope(scope.coroutineContext + local.owner)
     val binding = buildOnlineWorkspaceBinding(
         target, local, ownedScope,
         attachmentDraftState = ownerAttachmentDraftState ?: RemoteAttachmentCoordinator.DraftState(),
     )
-    swappable.mediaSource.attach(binding.mediaSource)
     ownerMediaSource = binding.mediaSource
-    ownerAttachmentDraftState = binding.attachmentDraftState
-    swappable.attachments.attach(binding.attachments)
     repository = binding.repo
+    ownerAttachmentDraftState = binding.attachmentDraftState
+    // 候选句柄先登记所有权，后续任何挂载失败都能由统一清理释放。
+    currentCoroutineContext().ensureActive()
+    verifyRecoveryWorkspace(target, ticket)
+    swappable.mediaSource.attach(binding.mediaSource)
+    swappable.attachments.attach(binding.attachments)
     swappable.catalog.attach(binding.repo.commandCatalog)
-
-    if (!hasPendingNetworkLoss()) networkConnected = true
     swappable.repository.attachOnline(MirroredConversationRepository(binding.repo, local.mirror, local.media))
     if (assistantWorkspace == null) assistantWorkspace = buildAssistantWorkspace(local.scope, target.workspace, ownedScope)
     assistantIdentity = target.assistantIdentity()
-    attachAssistantSurfaces(binding.repo, local.mirror, local.media)
     workspaceCatalogCache.saveSelection(target.workspace)
+}
+
+private fun RemoteRuntime.finishWorkspaceReattachment(target: WorkspaceConnection, controller: WorkbenchController) {
+    val local = requireNotNull(localWorkspace)
+    attachAssistantSurfaces(requireNotNull(repository), local.mirror, local.media)
     controller.applyOnlineCapabilities(target.carrier.capabilities)
 }
 
@@ -196,10 +291,5 @@ private fun RemoteRuntime.connectedAgentState(current: AgentConnectionState, acc
         activeAgent = agent,
         activeHostName = hostName,
         activeAgentName = agentName,
-        phase = AgentConnectionPhase.CONNECTED,
-        offlineConfirmed = false,
-        reconnectingInPlace = false,
-        busy = false,
-        errorCode = null,
-    )
+    ).withConnectedWorkspace(busy = false)
 }

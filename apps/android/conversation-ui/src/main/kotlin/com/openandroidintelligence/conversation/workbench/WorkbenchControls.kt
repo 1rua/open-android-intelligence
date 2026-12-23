@@ -77,6 +77,7 @@ internal fun WorkbenchTopBar(
     onOpenAttachments: () -> Unit,
     onOpenSettings: () -> Unit,
     onOverflowExpandedChange: (Boolean) -> Unit,
+    showConnectionStatus: Boolean = true,
 ) {
     TopAppBar(
         windowInsets = TopAppBarDefaults.windowInsets,
@@ -91,7 +92,7 @@ internal fun WorkbenchTopBar(
                         overflow = TextOverflow.Ellipsis,
                     )
                     if (subtitleInBar) {
-                        WorkbenchContextLine(gatewayLabel, streamHealth, transportRoute)
+                        WorkbenchContextLine(gatewayLabel, streamHealth, transportRoute, showConnectionStatus = showConnectionStatus)
                     }
                 }
             }
@@ -179,11 +180,12 @@ internal fun WorkbenchContextLine(
     streamHealth: StreamHealth,
     transportRoute: RemoteTransportRoute? = null,
     modifier: Modifier = Modifier,
+    showConnectionStatus: Boolean = true,
 ) {
     val host = gatewayLabel.removePrefix("https://").removePrefix("http://").trimEnd('/')
-    val statusLabel = connectionLabel(streamHealth, transportRoute)
-    val fullLabel = if (host.isNotEmpty()) "$host · $statusLabel" else statusLabel
-    val textColor = if (streamHealth == StreamHealth.FAILED) {
+    val statusLabel = connectionLabel(streamHealth, transportRoute).takeIf { showConnectionStatus }
+    val fullLabel = listOfNotNull(host.takeIf { it.isNotEmpty() }, statusLabel).joinToString(" · ")
+    val textColor = if (showConnectionStatus && streamHealth == StreamHealth.FAILED) {
         MaterialTheme.colorScheme.error
     } else {
         MaterialTheme.colorScheme.onSurfaceVariant
@@ -203,22 +205,20 @@ internal fun WorkbenchContextLine(
                     .weight(1f, fill = false)
                     .testTag("workbench-context-host"),
             )
+            if (statusLabel != null) {
+                Text(" · ", style = MaterialTheme.typography.labelSmall, color = textColor, maxLines = 1, softWrap = false)
+            }
+        }
+        statusLabel?.let {
             Text(
-                text = " · ",
+                text = it,
                 style = MaterialTheme.typography.labelSmall,
                 color = textColor,
                 maxLines = 1,
                 softWrap = false,
+                modifier = Modifier.testTag("workbench-context-status"),
             )
         }
-        Text(
-            text = statusLabel,
-            style = MaterialTheme.typography.labelSmall,
-            color = textColor,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.testTag("workbench-context-status"),
-        )
     }
 }
 

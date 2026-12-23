@@ -38,6 +38,7 @@ RemoteConnectionRetryTest
 RemoteConnectionMediaTest
 RemoteWorkspaceRecoveryTest
 RemoteWorkspaceUiDecouplingTest
+RemoteWorkbenchRecoveryUiTest
 RemoteHarnessCatalogTest
 RemoteNewSessionNavigationTest
 RemoteSessionDeliveryIntegrationTest

@@ -190,32 +190,74 @@ class RemoteAccountRuntime(
     }
 
     private suspend fun restoreLocked(active: RemoteActiveAccount): RemoteActiveAccount? {
+        // 终态文件暂不可读时交由冷启动重试，不能把一次读取失败缓存成永久撤权。
         val failures = vault.roleFailures(active)
         val client = store.readStoredRole(active, RemoteRole.CLIENT)
-        if (client.first == null && client.second == null && failures.clientRegistration == null) return null
+        if (client.first == null && client.second == null && failures.clientDenial == null) return null
+        val restoredServer = prepareRestoredServer(active, client)
+        val error = clientRoleError(failures, client)
+        // 临时锁定 Client 时继续保留用户许可，实际服务接管仍须读取真实角色凭据。
+        val standbyEnabled = error == null && hostStandbyPolicy.readStoredStandbyGrant(active)
+        val operation = currentCoroutineContext()
+        synchronized(selectionLock) {
+            operation.ensureActive()
+            vault.requireCurrent(active)
+            operation.ensureActive()
+            api = restoredServer
+            // 观察账号的前台可以立即刷新。先完成授权状态发布，避免旧状态触发错误连接或半恢复。
+            publishClientRole(active, error, standbyEnabled)
+            mutableAccount.value = active
+            if (error == null && mutableAccount.value == active) startClientWhenIdle(active, authorizationVerified = true)
+        }
+        return active
+    }
+
+    private fun prepareRestoredServer(active: RemoteActiveAccount, client: Pair<RemoteRoleCredential?, String?>): RemoteServerApi {
         if (installation.existingIdentities() == null) {
             client.second?.let { throw RemoteRpcException(it) }
             val legacyHost = store.readStoredRole(active, RemoteRole.HOST).first?.identity
             installation.loadOrCreate(client.first?.identity, legacyHost)
         }
-        currentCoroutineContext().ensureActive()
-        vault.requireCurrent(active)
-        api = server(active.origin)
-        mutableAccount.value = active
-        startClientRole(active, clientRoleError(failures, client))
-        return active
+        return server(active.origin)
     }
 
     /** 服务在提交前台通知后复用同一 Client。此处不创建工作台或恢复会话。 */
     suspend fun restoreForStandby(): RemoteActiveAccount? = lifecycle.withLock {
+        if (mutableClientFailure.value != null) return@withLock null
         val active = vault.activeAccount() ?: return@withLock null
-        if (!hostStandbyPolicy.hasStoredStandby(active)) return@withLock null
-        val current = mutableAccount.value ?: restoreLocked(active)
-        if (current != active || mutableClientFailure.value != null) return@withLock null
-        currentCoroutineContext().ensureActive()
-        hostStandbyPolicy.serviceRunning(true)
-        active.takeIf { standbyActive.value }
+        val current = mutableAccount.value
+        if (current != null && current != active) return@withLock null
+        val credential = hostStandbyPolicy.readStoredStandby(active) ?: return@withLock null
+        val restoredServer = if (current == null) prepareRestoredServer(active, credential to null) else null
+        val operation = currentCoroutineContext()
+        synchronized(selectionLock) {
+            operation.ensureActive()
+            // Client 收到撤权和服务接管按同一把锁发布，已撤权的 Client 不能恢复待命。
+            if (!canPublishStandby(current)) return@synchronized null
+            vault.requireCurrent(active)
+            operation.ensureActive()
+            if (restoredServer != null) {
+                api = restoredServer
+                // 前台看到新账号时可以立即请求刷新，先就绪可避免覆盖已推进的连接阶段。
+                mutableState.value = RemoteAccountConnectionState.READY
+                mutableAccount.value = active
+            }
+            publishRestoredStandby(active)
+        }
     }
+
+    /** 账号和待命订阅均可同步重入，激活服务前后都核对内存中的角色终态。调用方持有选择锁。 */
+    private fun publishRestoredStandby(active: RemoteActiveAccount): RemoteActiveAccount? {
+        if (!canPublishStandby(active)) return null
+        hostStandbyPolicy.publish(true)
+        hostStandbyPolicy.serviceRunning(true)
+        if (!canPublishStandby(active)) return null
+        startClientWhenIdle(active, authorizationVerified = true)
+        return active.takeIf(::canPublishStandby)
+    }
+
+    private fun canPublishStandby(expected: RemoteActiveAccount?) =
+        mutableClientFailure.value == null && mutableAccount.value == expected
 
     fun canRestoreHostStandby(): Boolean = hostStandbyPolicy.canRestore()
 

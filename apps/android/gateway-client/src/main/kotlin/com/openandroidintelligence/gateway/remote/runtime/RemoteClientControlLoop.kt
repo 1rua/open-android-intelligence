@@ -7,15 +7,19 @@ import com.openandroidintelligence.gateway.remote.network.*
 import com.openandroidintelligence.gateway.remote.rpc.*
 import kotlinx.coroutines.*
 
-internal fun RemoteAccountRuntime.startClientWhenIdle(active: RemoteActiveAccount) = synchronized(selectionLock) {
-    if (clientWorkEnabled && !hasHistoryPrefetchLease) startClient(active)
+internal fun RemoteAccountRuntime.startClientWhenIdle(
+    active: RemoteActiveAccount,
+    authorizationVerified: Boolean = false,
+) = synchronized(selectionLock) {
+    if (clientWorkEnabled && !hasHistoryPrefetchLease) startClient(active, authorizationVerified)
 }
 /** 账号控制面与 Host 业务隧道分别拥有生命周期；登录后不等待选工作区才上线。 */
-private fun RemoteAccountRuntime.startClient(active: RemoteActiveAccount): Unit = synchronized(selectionLock) {
+private fun RemoteAccountRuntime.startClient(active: RemoteActiveAccount, authorizationVerified: Boolean): Unit = synchronized(selectionLock) {
     if (clientJob?.isCompleted == false || mutableClientFailure.value != null) {
         return@synchronized
     }
-    requireActive(active)
+    // 冷恢复在同一把锁内已校验授权，避免账号发布后再读盘导致恢复只完成一半。
+    if (!authorizationVerified) requireActive(active)
     val worker = clientWorker?.takeIf { clientSupervisor?.isActive == true } ?: run {
         val supervisor = SupervisorJob(scope.coroutineContext[Job])
         clientSupervisor = supervisor

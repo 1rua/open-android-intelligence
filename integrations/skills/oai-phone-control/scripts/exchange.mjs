@@ -16,6 +16,19 @@ export function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+// JSON 解析和文件系统异常可能携带内容片段，只公开固定错误码。
+export function safeError(message) {
+  return /^[A-Z][A-Z_]+$/.test(message) ? message : 'INVALID_INPUT_OR_RESPONSE';
+}
+
+export function exchangeFailure(exchange, error) {
+  const code = error.code === 'EADDRINUSE' ? 'PORT_BUSY' : error.message;
+  return {
+    requestId: exchange.job.requestId, deviceId: exchange.deviceId, targetRequestId: exchange.job.args.targetRequestId,
+    state: exchange.claimed ? 'outcome_unknown' : 'not_dispatched', error: safeError(code),
+  };
+}
+
 function sign(key, message) {
   return createHmac('sha256', key).update(message).digest('hex');
 }
@@ -91,7 +104,10 @@ export class Exchange {
   #size = 0;
   #total;
   #final;
+  #claimProofRejected = false;
   claimed = false;
+
+  get claimProofRejected() { return this.#claimProofRejected; }
 
   constructor(job, options) {
     this.job = job;
@@ -114,7 +130,10 @@ export class Exchange {
   #issue(deviceId, nonce, missing) {
     if (missing !== undefined && missing !== true) return { status: 400 };
     const candidates = this.#bindings.candidates(deviceId, missing);
-    if (!candidates.length) return this.#rejectBinding(deviceId, missing);
+    // 批量查询的首包没有验签。继续等待同轮的有效回应。
+    if (!candidates.length) {
+      return this.#options.ignoreUnverifiedBindingFailure ? { status: 204 } : this.#rejectBinding(deviceId, missing);
+    }
     // 尚未认证的并发请求不能挤掉已发给手机的挑战。限制单次调用的在途条目，避免无限占用内存。
     if (this.#challenges.size >= 128) return { status: 429 };
     const challenge = randomUUID();
@@ -140,7 +159,12 @@ export class Exchange {
   #dispatch({ deviceId, nonce, challenge, candidates }, proof) {
     const message = `claim:${deviceId}:${nonce}:${challenge}`;
     const candidate = candidates.find(entry => verified(entry.key, message, proof));
-    if (!candidate) return { status: 403 };
+    // 只有本轮挑战和设备标识已匹配时才记录未核验的拒绝。之后仍允许正确证明继续领取。
+    if (!candidate) {
+      this.#claimProofRejected = true;
+      return { status: 403 };
+    }
+    this.#claimProofRejected = false;
     this.#challenges.delete(challenge);
     if (!this.#bindings.begin(deviceId, candidate)) return this.#rejectBinding(deviceId, true);
     this.#challenges.clear();

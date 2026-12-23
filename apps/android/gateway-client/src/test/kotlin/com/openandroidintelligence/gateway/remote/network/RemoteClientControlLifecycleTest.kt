@@ -13,7 +13,9 @@ import com.openandroidintelligence.gateway.remote.protocol.RemoteControlCodec
 import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
+import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -38,7 +40,12 @@ class RemoteClientControlLifecycleTest {
     private class Protector : RemoteIdentityProtector {
         private val keys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         @Volatile var lockedScope: String? = null
-        override fun hasKey(scopeKey: String) = scopeKey in keys && scopeKey != lockedScope
+        @Volatile var failingLookupScope: String? = null
+        @Volatile var lookupUnavailable = false
+        override fun hasKey(scopeKey: String): Boolean {
+            if (lookupUnavailable || scopeKey == failingLookupScope) throw IOException("模拟密钥暂时无法读取")
+            return scopeKey in keys && scopeKey != lockedScope
+        }
         override fun seal(scopeKey: String, plaintext: ByteArray, associatedData: ByteArray): ByteArray {
             return plaintext.copyOf().also { keys += scopeKey }
         }
@@ -68,6 +75,8 @@ class RemoteClientControlLifecycleTest {
         private val reconnectPolicy: RemoteReconnectPolicy = RemoteReconnectPolicy(),
         private val reconnectRandom: () -> Double = { 0.5 },
         private val beforePresenceResponse: (Int) -> Unit = {},
+        credentialsDirectory: Path = Files.createTempDirectory("remote-control-lifecycle"),
+        private val apiFactory: ((String) -> RemoteServerApi)? = null,
     ) : AutoCloseable {
         val server = MockWebServer()
         val parent = CoroutineScope(SupervisorJob() + dispatcher)
@@ -172,7 +181,7 @@ class RemoteClientControlLifecycleTest {
             server.start()
             origin = server.url("/").toString().removeSuffix("/")
             deviceName = RemoteInstallationIdentityStore.defaultDeviceName(RuntimeEnvironment.getApplication())
-            vault = RemoteCredentialVault(Files.createTempDirectory("remote-control-lifecycle").toFile(), protector)
+            vault = RemoteCredentialVault(credentialsDirectory.toFile(), protector)
             runtime = newRuntime()
         }
         private fun refresh(request: RecordedRequest): MockResponse {
@@ -213,7 +222,7 @@ class RemoteClientControlLifecycleTest {
             return RemoteIdentityStore(vault, protector).load(scope)?.peers?.any { it.peerDeviceId.value == "host-0" } == true
         }
         private fun newRuntime() = RemoteAccountRuntime(RuntimeEnvironment.getApplication(), accountScope,
-            vault = vault, protector = protector, reconnectPolicy = reconnectPolicy,
+            vault = vault, protector = protector, apiFactory = apiFactory, reconnectPolicy = reconnectPolicy,
             reconnectRandom = reconnectRandom)
         suspend fun restartAccountProcess(restore: Boolean = true) {
             accountScope.coroutineContext.job.cancelAndJoin()
@@ -224,6 +233,13 @@ class RemoteClientControlLifecycleTest {
         fun lockClientKey(locked: Boolean) {
             val active = requireNotNull(runtime.account.value)
             protector.lockedScope = if (locked) RemoteIdentityScope(active.origin, active.accountId, RemoteRole.CLIENT).storageKey else null
+        }
+        fun failClientKeyLookup(failing: Boolean) {
+            val active = requireNotNull(runtime.account.value)
+            protector.failingLookupScope = if (failing) RemoteIdentityScope(active.origin, active.accountId, RemoteRole.CLIENT).storageKey else null
+        }
+        fun setKeyLookupUnavailable(unavailable: Boolean) {
+            protector.lookupUnavailable = unavailable
         }
         val accountJobs get() = accountScope.coroutineContext.job.children
         suspend fun login(): RemoteLoginResult = runtime.login(origin, "owner", "password")

@@ -45,39 +45,52 @@ class WorkspaceConversationBrowserTest : WorkspaceConversationBrowserFixture() {
         supportsConversationArchive = true,
     )
 
+    private fun showBrowser(menu: WorkspaceMenuState, online: Boolean = true, onRefresh: () -> Unit) {
+        compose.setContent {
+            MaterialTheme { WorkspaceConversationBrowser(menu, null, {}, {}, onRefresh, online = online) }
+        }
+    }
+
     @Test
-    fun `刷新会话按钮存在强制恢复回调时只执行完整恢复`() {
-        var forceRefreshCount = 0
+    fun 离线时当前工作区行内重试走连接恢复而其他分组只刷新目录() {
+        val actions = mutableListOf<String>()
+        val menu = WorkspaceMenuState(
+            groups = sampleGroups().map { it.copy(threads = Loadable.Failed("AGENT_OFFLINE")) },
+            onRefreshCatalog = { actions += "catalog" },
+            onRefreshActiveConversations = { actions += "recover" },
+        )
+        showBrowser(menu, online = false) { actions += "list" }
+        val retry = InstrumentationRegistry.getInstrumentation().targetContext.getString(UiR.string.common_action_retry)
+        val buttons = compose.onAllNodesWithText(retry)
+        buttons.assertCountEquals(2)
+        buttons[0].performClick()
+        buttons[1].performClick()
+        assertEquals(listOf("recover", "catalog"), actions)
+    }
+
+    @Test
+    fun `刷新会话按钮存在统一回调时只请求一次刷新`() {
+        var refreshCount = 0
         var catalogRefreshCount = 0
         var currentListRefreshCount = 0
         val menu = WorkspaceMenuState(
             agentTitle = "主力电脑 · DSH",
             groups = sampleGroups(),
             onRefreshCatalog = { catalogRefreshCount++ },
-            onForceRefresh = { forceRefreshCount++ },
+            onRefreshActiveConversations = { refreshCount++ },
         )
 
-        compose.setContent {
-            MaterialTheme {
-                WorkspaceConversationBrowser(
-                    workspaceMenu = menu,
-                    activeThreadId = null,
-                    onOpenThread = {},
-                    onCreateThread = {},
-                    onRefresh = { currentListRefreshCount++ },
-                )
-            }
-        }
+        showBrowser(menu) { currentListRefreshCount++ }
 
         compose.onNodeWithContentDescription("刷新会话").performClick()
 
-        assertEquals(1, forceRefreshCount)
+        assertEquals(1, refreshCount)
         assertEquals(0, catalogRefreshCount)
         assertEquals(0, currentListRefreshCount)
     }
 
     @Test
-    fun `刷新会话按钮缺少强制恢复回调时保持目录与列表刷新语义`() {
+    fun `刷新会话按钮缺少统一回调时保持目录与列表刷新语义`() {
         var catalogRefreshCount = 0
         var currentListRefreshCount = 0
         val menu = WorkspaceMenuState(
@@ -86,17 +99,7 @@ class WorkspaceConversationBrowserTest : WorkspaceConversationBrowserFixture() {
             onRefreshCatalog = { catalogRefreshCount++ },
         )
 
-        compose.setContent {
-            MaterialTheme {
-                WorkspaceConversationBrowser(
-                    workspaceMenu = menu,
-                    activeThreadId = null,
-                    onOpenThread = {},
-                    onCreateThread = {},
-                    onRefresh = { currentListRefreshCount++ },
-                )
-            }
-        }
+        showBrowser(menu) { currentListRefreshCount++ }
 
         compose.onNodeWithContentDescription("刷新会话").performClick()
 
