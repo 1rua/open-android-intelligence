@@ -9,6 +9,7 @@ import com.openandroidintelligence.conversation.model.ApprovalRequest
 import com.openandroidintelligence.conversation.model.AttachmentLocalState
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.ReplyPhase
 import com.openandroidintelligence.conversation.model.TimelineAttachment
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
@@ -62,6 +63,9 @@ fun TimelineEntry.toDto(): AssistantTimelineEntryDto = AssistantTimelineEntryDto
         }
     },
     orderSequence = orderSequence,
+    historySequence = historySequence,
+    replyPhase = replyPhase.takeUnless { it == ReplyPhase.UNKNOWN }?.name,
+    failureDiagnostic = failureDiagnostic,
 )
 
 /** 把一条线上投影还原为界面条目。 */
@@ -92,6 +96,9 @@ fun AssistantTimelineEntryDto.toTimelineEntry(): TimelineEntry {
         reasoning = rebasedReasoning,
         timelineSteps = rebasedTimelineSteps,
         orderSequence = orderSequence,
+        historySequence = historySequence,
+        replyPhase = ReplyPhase.entries.firstOrNull { it.name == replyPhase } ?: ReplyPhase.UNKNOWN,
+        failureDiagnostic = failureDiagnostic,
     )
 }
 

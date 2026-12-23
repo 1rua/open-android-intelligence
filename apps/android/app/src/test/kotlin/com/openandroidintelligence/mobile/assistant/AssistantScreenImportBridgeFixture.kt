@@ -18,6 +18,10 @@ import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.ports.AttachmentDraftCoordinator
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.MAIN_SESSION
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.PRIMARY
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.child
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.text
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.assistantRecord
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.local
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestSupport
 import com.openandroidintelligence.mobile.SwappableWorkspaceHandles
@@ -79,7 +83,8 @@ internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSup
         val instance = AssistantBridgeService().also { it.runtimeForTest = runtime }
         val service = ServiceController.of(instance, intent).create()
         try {
-            val bridge = Bridge(Messenger(service.get().onBind(intent)), context.cacheDir, runtime::reattachAssistantSession)
+            val bridge = Bridge(Messenger(service.get().onBind(intent)), context.cacheDir, runtime::reattachAssistantSession,
+                requireNotNull(runtime.controller.value), ::emitReply)
             bridge.send("connect")
             bridge.await { bridge.state.sessionReady }
             if (conversationId != null) {
@@ -90,6 +95,15 @@ internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSup
         } finally {
             service.destroy()
         }
+    }
+
+    /** 经真实协议订阅注入宿主回复，同一会话的工作台与助理应收到同一正文。 */
+    private suspend fun emitReply(text: String) {
+        val channel = connection.channel(PRIMARY)
+        val stream = channel.awaitStream("session/follow") {
+            it.args.child("request")?.child("address").text("sessionId") == MAIN_SESSION
+        }
+        channel.emitFrame(stream, assistantRecord(1, text))
     }
 
     /** 通过工作区替换附件端口，保留真实桥接、工作台与原上传实现。 */
@@ -103,8 +117,12 @@ internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSup
         private val commands: Messenger,
         private val cacheDir: File,
         private val controllerFor: (String) -> WorkbenchController?,
+        private val primary: WorkbenchController? = null,
+        private val replyEmitter: (suspend (String) -> Unit)? = null,
     ) {
         val controller: WorkbenchController get() = requireNotNull(controllerFor(requireNotNull(state.sessionId)))
+        val mainController: WorkbenchController get() = requireNotNull(primary)
+        suspend fun emitReply(text: String) = requireNotNull(replyEmitter)(text)
 
         var state = AssistantStateDto(sessionReady = false)
             private set

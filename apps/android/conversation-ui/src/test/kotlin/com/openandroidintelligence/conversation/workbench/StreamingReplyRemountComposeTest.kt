@@ -152,6 +152,45 @@ class StreamingReplyRemountComposeTest {
         assertEquals(1, calls.get())
     }
 
+    @Test fun 默认设置下连续推进时能在结束前收到轻微触觉() {
+        compose.mainClock.autoAdvance = false
+        val stream = mutableStateOf(emptyList<TimelineEntry>())
+        compose.setContent {
+            MaterialTheme {
+                val actual = LocalView.current
+                val probe = remember(actual) { HapticProbeView(actual, calls) }
+                CompositionLocalProvider(LocalView provides probe) {
+                    MessageTimeline(stream.value, modifier = Modifier.width(320.dp))
+                }
+            }
+        }
+        pump()
+        compose.runOnIdle { stream.value = listOf(entry) }
+        repeat(25) { compose.mainClock.advanceTimeByFrame(); compose.waitForIdle() }
+        assertTrue("可见文字持续增加时应有按键触觉", calls.get() > 0)
+        assertTrue("每帧推进也不能每字都震", calls.get() < 10)
+    }
+
+    @Test fun 长文后台排版时持续有触觉且已读前缀静默() {
+        compose.mainClock.autoAdvance = false
+        val prior = entry.copy(text = "一".repeat(260))
+        val stream = mutableStateOf(prior)
+        compose.setContent {
+            MaterialTheme {
+                val actual = LocalView.current
+                val probe = remember(actual) { HapticProbeView(actual, calls) }
+                CompositionLocalProvider(LocalView provides probe) {
+                    MessageTimeline(listOf(stream.value), modifier = Modifier.width(380.dp))
+                }
+            }
+        }
+        pump()
+        assertEquals(0, calls.get())
+        compose.runOnIdle { stream.value = prior.copy(text = prior.text + "二".repeat(150)) }
+        repeat(24) { compose.mainClock.advanceTimeByFrame(); compose.waitForIdle() }
+        assertTrue("长文应在不断追加时就有可见触觉", calls.get() > 0)
+    }
+
     private fun awaitBatch(batch: Long) {
         compose.waitUntil(timeoutMillis = 5_000) {
             compose.mainClock.advanceTimeByFrame()
@@ -167,8 +206,9 @@ class StreamingReplyRemountComposeTest {
     }
 
     /** 只记录原生触觉请求；不触发硬件，真实可见性仍由布局裁剪判定。 */
-    private class HapticProbeView(actual: View, private val calls: AtomicInteger) : View(actual.context) {
+    private class HapticProbeView(private val actual: View, private val calls: AtomicInteger) : View(actual.context) {
         init { isHapticFeedbackEnabled = true }
+        override fun getWindowVisibility() = actual.windowVisibility
         override fun isShown() = true
         override fun hasWindowFocus() = true
         override fun performHapticFeedback(feedbackConstant: Int): Boolean {

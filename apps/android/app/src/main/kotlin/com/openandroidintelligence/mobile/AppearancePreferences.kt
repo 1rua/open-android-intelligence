@@ -40,7 +40,7 @@ data class AppearanceSettings(
     val dynamicIconColor: Boolean = false,
     val palette: ThemePalette = ThemePalette.EMBER,
     val reduceMotion: Boolean = false,
-    val streamingHapticFeedback: Boolean = false,
+    val streamingHapticFeedback: Boolean = true,
 )
 
 class AppearancePreferences(context: Context) {
@@ -110,7 +110,8 @@ class AppearancePreferences(context: Context) {
             ?.let { value -> runCatching { ThemePalette.valueOf(value) }.getOrNull() }
             ?: ThemePalette.EMBER,
         reduceMotion = preferences.getBoolean(KEY_REDUCE_MOTION, false),
-        streamingHapticFeedback = preferences.getBoolean(KEY_STREAMING_HAPTIC_FEEDBACK, false),
+        // 未保存过该设置时开启，已有的关闭选择照常读取。
+        streamingHapticFeedback = preferences.getBoolean(KEY_STREAMING_HAPTIC_FEEDBACK, true),
     )
 
     private fun persist(next: AppearanceSettings) {

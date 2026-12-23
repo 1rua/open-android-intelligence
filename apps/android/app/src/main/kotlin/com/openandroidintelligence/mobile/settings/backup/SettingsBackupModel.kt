@@ -47,7 +47,7 @@ data class AppearanceSection(
     val dynamicIconColor: Boolean,
     val palette: String,
     val reduceMotion: Boolean,
-    val streamingHapticFeedback: Boolean = false,
+    val streamingHapticFeedback: Boolean = true,
 ) {
     fun encode(): JsonValue.JObject = JsonValue.JObject(
         listOf(
@@ -87,7 +87,8 @@ data class AppearanceSection(
                 dynamicIconColor = BackupFields.boolean(section, "dynamicIconColor") ?: false,
                 palette = palette,
                 reduceMotion = BackupFields.boolean(section, "reduceMotion") ?: false,
-                streamingHapticFeedback = BackupFields.boolean(section, "streamingHapticFeedback") ?: false,
+                // 旧备份缺字段时沿用应用默认，文件中显式关闭仍然生效。
+                streamingHapticFeedback = BackupFields.boolean(section, "streamingHapticFeedback") ?: true,
             )
         }
     }

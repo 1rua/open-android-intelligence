@@ -107,11 +107,11 @@ class ThoughtStreamingPresentationTest {
 
         driver.sync(fullText, live = false, nowNanos = 1_000_000L)
         var now = 1_000_000L
-        while (driver.hasPending && now < 400_000_000L) {
+        while (driver.hasPending && now < 1_500_000_000L) {
             now += 34_000_000L
             driver.advance(now)
         }
-        assertEquals("250ms 排空窗结束后应完整呈现思考全文", fullText, driver.frame.text)
+        assertEquals("按积压量追上后应完整呈现思考全文", fullText, driver.frame.text)
         assertFalse("排空结束后 active 必须收起", driver.frame.active)
         assertFalse("排空结束后 hasPending 必须为 false", driver.hasPending)
     }
@@ -136,7 +136,7 @@ class ThoughtStreamingPresentationTest {
     }
 
     @Test
-    fun 活跃思考收到历史补拉后立即静默全显且后续实时思考继续推进() {
+    fun 活跃思考收到历史补拉后连续显示且后续实时思考继续推进() {
         val registry = StreamingPresentationRegistry(emptyList())
         val received = "推".repeat(80)
         val live = TimelineEntry("reply", "assistant", "", false, 1, false, null,
@@ -153,11 +153,10 @@ class ThoughtStreamingPresentationTest {
             presentation = StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, 2))
         registry.accept(listOf(snapshot), true, 36_000_000)
         val frame = requireNotNull(registry.thoughtFrameFor(key))
-        assertEquals(restored, frame.text)
-        assertEquals(restored.length, frame.start)
-        assertEquals(frame.start, frame.end)
+        assertTrue(frame.text.length in 2 until received.length)
         assertTrue(frame.active)
-        assertFalse(registry.hasPending)
+        assertEquals(before.text, frame.text)
+        assertTrue(registry.hasPending)
 
         val next = restored + "推".repeat(80)
         val continued = live.copy(reasoning = listOf(MessageReasoning("r1", next, 0, false)),
@@ -165,13 +164,13 @@ class ThoughtStreamingPresentationTest {
         registry.accept(listOf(continued), true, 37_000_000)
         registry.advance(71_000_000)
         val advanced = requireNotNull(registry.thoughtFrameFor(key))
-        assertEquals(restored.length, advanced.start)
-        assertTrue(advanced.text.length in (restored.length + 1) until next.length)
+        assertEquals(frame.text.length, advanced.start)
+        assertTrue(advanced.text.length in (frame.text.length + 1) until next.length)
         assertFalse(advanced.hapticEligible)
     }
 
     @Test
-    fun 同帧合并的原文思考只渐显历史前缀之后的新增字素() {
+    fun 同帧合并的原文思考从可见进度继续() {
         val registry = StreamingPresentationRegistry(emptyList())
         val received = "推".repeat(80)
         val live = TimelineEntry("reply", "assistant", "<think>$received", false, 1, false, null,
@@ -186,15 +185,13 @@ class ThoughtStreamingPresentationTest {
             StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 3, snapshotTextLength = "<think>$restored".length))
         registry.accept(listOf(merged), true, 36_000_000)
         val frame = requireNotNull(registry.thoughtFrameFor(key))
-        assertEquals(restored, frame.text)
-        assertEquals(restored.length, frame.start)
-        assertEquals(frame.start, frame.end)
+        assertTrue(frame.text.length in 2 until received.length)
         assertTrue(frame.active)
 
         registry.advance(70_000_000)
         val advanced = requireNotNull(registry.thoughtFrameFor(key))
-        assertEquals(restored.length, advanced.start)
-        assertTrue(advanced.text.startsWith(restored + "继"))
+        assertEquals(frame.text.length, advanced.start)
+        assertTrue(advanced.text.length in (frame.text.length + 1) until restored.length)
         assertFalse(advanced.hapticEligible)
         assertTrue(advanced.liveSourceRanges.isEmpty())
     }

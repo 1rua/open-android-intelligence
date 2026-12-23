@@ -11,11 +11,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
+import com.openandroidintelligence.conversation.assistant.AssistantReadingBinding
+import com.openandroidintelligence.conversation.assistant.AssistantReadingState
+import com.openandroidintelligence.conversation.assistant.AssistantReadingTarget
+import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.model.AgentQuestionAction
 import com.openandroidintelligence.conversation.model.AgentQuestionAnswer
 import com.openandroidintelligence.conversation.model.AgentQuestionCard
@@ -25,6 +30,9 @@ import com.openandroidintelligence.conversation.model.AgentQuestionItem
 import com.openandroidintelligence.conversation.model.AgentQuestionOption
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import com.openandroidintelligence.conversation.state.ConversationReadingProgress
+import com.openandroidintelligence.conversation.state.ReplyReadingMark
+import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.workbench.AgentQuestionActionHandler
 import com.openandroidintelligence.conversation.workbench.ApprovalCardTags
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
@@ -53,6 +61,60 @@ import kotlinx.coroutines.flow.MutableStateFlow
 @Config(sdk = [34], qualifiers = "w411dp-h891dp-420dpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class AssistantSessionRootTest : AssistantSessionRootCases() {
+    @Test fun `重新挂载助理从主界面已读位置继续展示并回传新进度`() =
+        verifyReplyRemount(StreamPresentationOrigin.SNAPSHOT)
+
+    @Test fun `紧凑态预取实时正文仍从共享进度继续展示`() =
+        verifyReplyRemount(StreamPresentationOrigin.LIVE)
+
+    private fun verifyReplyRemount(origin: StreamPresentationOrigin) {
+        val text = "字".repeat(500)
+        val target = AssistantReadingTarget("assistant-session", "same-thread", 4)
+        var saved = ConversationReadingProgress(listOf(
+            ReplyReadingMark("reply-a", "turn-a", null, 100, "ZAuR5sV0z7JRR7B37/Sf/vRovY9nlz2acuzaudTzd0g=", revision = 1),
+        ))
+        var mounted by mutableStateOf(true)
+        val controller = AssistantSessionUiController(AssistantUiState.Visible(surface = AssistantSurfaceState.EXPANDED_CONVERSATION))
+        val reply = userEntry("reply-a", text).copy(
+            sender = "assistant", isUser = false, generationId = "turn-a",
+            presentation = StreamPresentationMetadata(origin, 2),
+        )
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            MaterialTheme {
+                Box(Modifier.size(360.dp, 640.dp)) {
+                    if (mounted) AssistantSessionRoot(
+                        draft = "", onDraftChange = {}, enabled = true, isGenerating = false, isStopping = false,
+                        hasUnknownOutcome = false, onSend = { true }, onStop = {}, onExit = {}, controller = controller,
+                        timeline = listOf(reply), threadId = target.conversationId, sessionId = target.sessionId,
+                        resetOnEntry = false,
+                        reading = AssistantReadingBinding(target, AssistantReadingState(4, saved)) { progress, _ -> saved = progress },
+                    )
+                }
+            }
+        }
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+        compose.waitForIdle()
+        compose.onNodeWithText("字".repeat(100), substring = true, useUnmergedTree = true).assertExists()
+        compose.onNodeWithText(text, useUnmergedTree = true).assertDoesNotExist()
+        compose.mainClock.advanceTimeBy(850)
+        compose.waitForIdle()
+        val displayed = saved.marks.single().offset
+        assertTrue("助手必须把实际新位置回传，当前 $displayed", displayed in 101..499)
+        compose.runOnIdle { mounted = false }
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+        compose.onNodeWithTag(AssistantSessionRootTags.ROOT).assertDoesNotExist()
+        val resumed = saved.marks.single().offset
+        compose.runOnIdle { mounted = true }
+        // 文字排版可在后台完成，等待新组合真正显示已保存的前缀。
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.onAllNodesWithText("字".repeat(resumed), substring = true, useUnmergedTree = true)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText(text, useUnmergedTree = true).assertDoesNotExist()
+    }
+
     @Test fun `展开助理显示本会话问卷并回传结构化回答`() {
         val card = AgentQuestionCard(AgentQuestionId("question"), "thread_1", AgentQuestionForm(questions = listOf(
             AgentQuestionItem("q", "选择格式", options = listOf(AgentQuestionOption("simple", "简洁格式")), allowsCustom = false),

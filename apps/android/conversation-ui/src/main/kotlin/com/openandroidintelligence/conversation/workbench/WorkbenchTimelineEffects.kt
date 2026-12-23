@@ -16,6 +16,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import kotlin.math.exp
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -99,7 +103,8 @@ internal fun rememberWorkbenchTimelineHandles(
     val readingPosition = remember(controller.localConversationScope, state.activeThreadId) {
         readingPositions.getOrPut(state.activeThreadId) { TimelineReadingPosition() }
     }
-    val entries = (state.displayedTimeline as? Loadable.Ready)?.value.orEmpty()
+    val reading = rememberReadingPlayback(controller, state.activeThreadId, state.timeline is Loadable.Empty && state.historyHydrated, !settingsOpen)
+    val entries = rememberReadingEntries(state, reading, !settingsOpen)
     val groupedItems = rememberTimelineDisplayItems(
         entries, state.activeThreadId, state.generation, state.generationId,
         turnFileChangesByGeneration = state.turnFileChangesByGeneration,
@@ -109,20 +114,22 @@ internal fun rememberWorkbenchTimelineHandles(
     val presentations = rememberStreamingPresentations(
         entries, controller to state.activeThreadId, enabled = !settingsOpen, generation = state.generation,
     )
+    presentations.reading = reading
     // 历史读取失败时也保留已经能展示的独立 Diff 卡。
     val hasDiffOnlyHistory = state.displayedTimeline.canShowStandaloneHistoryDiff() && displayItems.any {
         it is TimelineDisplayItem.Single && it.turnFileChanges != null
     }
     val metrics = computeTimelineTailMetrics(state, entries, displayItems.size, hasDiffOnlyHistory)
+    val ready = metrics.timelineReady && (state.activeThreadId == null || reading != null)
     val displayKeyList = remember(displayItems) { displayItems.map { it.key } }
     val freshEntryKeys = rememberFreshTimelineKeys(
         threadId = state.activeThreadId,
-        keys = displayKeyList.takeIf { metrics.timelineReady || state.timeline is Loadable.Empty },
+        keys = displayKeyList.takeIf { ready || state.timeline is Loadable.Empty },
     )
     val toolCardRevealTracker = rememberToolCardRevealTracker(
         threadId = state.activeThreadId,
         displayItems = displayItems,
-        ready = metrics.timelineReady || state.timeline is Loadable.Empty,
+        ready = ready || state.timeline is Loadable.Empty,
     )
     val latestItemVisible = remember(readingPosition.listState, metrics.lastItemIndex) {
         derivedStateOf { readingPosition.listState.layoutInfo.visibleItemsInfo.any { it.index == metrics.lastItemIndex } }
@@ -135,7 +142,7 @@ internal fun rememberWorkbenchTimelineHandles(
         displayItems = displayItems, presentations = presentations,
         executionTiming = rememberExecutionTimingStore(state.activeThreadId), fileDiffSheetState = fileDiffSheetState,
         freshEntryKeys = freshEntryKeys, toolCardRevealTracker = toolCardRevealTracker,
-        timelineReady = metrics.timelineReady, isThinking = metrics.isThinking,
+        timelineReady = ready, isThinking = metrics.isThinking,
         creatingThreadInThisThread = metrics.creatingThreadInThisThread,
         itemCount = metrics.itemCount, lastItemIndex = metrics.lastItemIndex,
         latestItemVisible = latestItemVisible,
@@ -312,11 +319,12 @@ private fun ObserveTimelineFollowState(
             followLatest = false
         }
     }
-    LaunchedEffect(state.activeThreadId, listState) {
+    LaunchedEffect(state.activeThreadId, listState, handles.timelineReady) {
+        if (!handles.timelineReady) return@LaunchedEffect
         snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
             .distinctUntilChanged()
             .collect { (scrolling, below) ->
-                if (!scrolling && !below && !handles.readingPosition.keepHistoricalPosition) followLatest = true
+                if (!scrolling && !below && listState.layoutInfo.totalItemsCount > 1 && !handles.readingPosition.keepHistoricalPosition) followLatest = true
             }
     }
     ApplyInitialReadingPosition(state, handles)
@@ -371,6 +379,7 @@ private fun ObserveTailGrowthFollow(
         previousTailSignature = tailSignature
         if (!canFollowTailChange(handles, previous)) return@LaunchedEffect
         val liveTailChange = isLiveTailTransition(handles, previous?.second, tailKey)
+        // 已完成的历史按轮次淡入，不能让上一轮的滚动动画抢掉新一轮定位。
         if (reduceMotion || !liveTailChange) handles.listState.requestScrollToItem(handles.lastItemIndex)
         else handles.listState.animateScrollToItem(handles.lastItemIndex)
     }
@@ -419,5 +428,66 @@ private suspend fun scrollForDockGrowth(handles: WorkbenchTimelineHandles, delta
         handles.latestScrollTarget()?.takeIf { it > 0 }?.let { handles.listState.scrollToItem(it) }
     } else {
         handles.listState.scrollBy(delta.toFloat())
+    }
+}
+
+/** 同行换行时只追随还差的距离。复用一个帧循环，手动拖动随时打断跟随。 */
+@Composable
+internal fun rememberTailGrowthFollow(handles: WorkbenchTimelineHandles, reduced: Boolean): (String, Int) -> Unit {
+    val scope = rememberCoroutineScope()
+    val position = handles.readingPosition
+    val growth = remember(position) { TailGrowth() }
+    val dragged = handles.timelineDragged
+    return { key, height ->
+        val delta = growth.measure(key, height)
+        if (delta > 0 && position.followLatest.value && !dragged.value) {
+            growth.distance += delta
+            if (growth.job?.isActive != true) {
+                growth.job = scope.launch { growth.follow(position, reduced) }
+            }
+        }
+    }
+}
+
+private class TailGrowth {
+    var distance = 0f
+    var job: Job? = null
+    private var previousKey: String? = null
+    private var previousHeight = 0
+
+    fun measure(key: String, height: Int): Int {
+        val delta = if (key == previousKey) height - previousHeight else 0
+        if (key != previousKey) {
+            job?.cancel()
+            distance = 0f
+        }
+        previousKey = key
+        previousHeight = height
+        return delta
+    }
+
+    private fun nextStep(last: Long, now: Long, reduced: Boolean): Float {
+        if (reduced) return distance
+        val seconds = if (last == 0L) 0.016f else (now - last) / 1_000_000_000f
+        return minOf(distance, maxOf(1f, distance * (1f - exp(-seconds / 0.058f))))
+    }
+
+    suspend fun follow(position: TimelineReadingPosition, reduced: Boolean) {
+        var last = 0L
+        try {
+            // 新一轮入场的定位动画负责先让末项可见，不能被第一行文字的高度回调抢断。
+            while (position.listState.isScrollInProgress && position.followLatest.value) withFrameNanos { }
+            while (distance > 0 && position.followLatest.value) {
+                val now = withFrameNanos { it }
+                if (!position.followLatest.value) break
+                val step = nextStep(last, now, reduced)
+                distance -= step
+                val consumed = position.listState.scrollBy(step)
+                if (consumed < step - 0.5f) break
+                last = now
+            }
+        } finally {
+            distance = 0f
+        }
     }
 }

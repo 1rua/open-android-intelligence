@@ -9,7 +9,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.withContext
 import java.util.IdentityHashMap
 
@@ -199,20 +198,35 @@ class StreamingMarkdownCache {
 }
 
 @Composable
-fun rememberStreamingMarkdownDocument(sourceText: String, narrative: Boolean = false): StreamingMarkdownDocument {
+fun rememberStreamingMarkdownDocument(sourceText: String, narrative: Boolean = false): StreamingMarkdownDocument =
+    rememberParsedPresentation(sourceText, null, narrative).document
+
+/** 让渐显与触觉使用这次实际排版的原文范围，即使帧时钟已经算到了下一批。 */
+internal data class ParsedPresentation(val document: StreamingMarkdownDocument, val frame: StreamingPresentationFrame?)
+
+@Composable
+internal fun rememberParsedPresentation(
+    sourceText: String, frame: StreamingPresentationFrame?, narrative: Boolean = false,
+): ParsedPresentation {
     val cache = remember(narrative) { StreamingMarkdownCache() }
-    // 短正文和首字无需经过后台往返；有界同步解析保留既有即时布局，长尾仍由下方唯一任务消费。
-    if (sourceText.length <= 256) return remember(sourceText, cache) { cache.parse(sourceText, narrative) }
-    // 首个小片段立即解析，不给首字增加异步等待；后续可变尾段由唯一的可取消收集器处理。
-    var document by remember(cache) { mutableStateOf(cache.parse(sourceText, narrative)) }
-    val latestText by rememberUpdatedState(sourceText)
+    if (sourceText.length <= 256) {
+        return ParsedPresentation(remember(sourceText, cache) { cache.parse(sourceText, narrative) }, frame)
+    }
+    var parsed by remember(cache) { mutableStateOf(ParsedPresentation(cache.parse(sourceText, narrative), frame)) }
+    val latest by rememberUpdatedState(sourceText to frame)
     LaunchedEffect(cache) {
-        snapshotFlow { latestText }.collectLatest { text ->
-            if (document.sourceText != text) {
-                val next = withContext(Dispatchers.Default) { cache.parse(text, narrative) }
-                document = next
+        // 先用完正在解析的有效前缀，再读最新进度。持续追加不能反复取消已经完成的排版。
+        snapshotFlow { latest }.collect { (text, batch) ->
+            if (parsed.document.sourceText != text) {
+                val document = withContext(Dispatchers.Default) { cache.parse(text, narrative) }
+                if (latest.first.startsWith(text)) parsed = ParsedPresentation(document, batch)
             }
         }
     }
-    return document
+    return when {
+        parsed.document.sourceText == sourceText -> ParsedPresentation(parsed.document, frame)
+        sourceText.startsWith(parsed.document.sourceText) -> parsed
+        // 撤回或权威修订不能在后台排版期间短暂露出旧内容。
+        else -> ParsedPresentation(remember(sourceText, cache) { cache.parse(sourceText, narrative) }, frame)
+    }
 }

@@ -90,7 +90,7 @@ class SettingsViewModelTest {
     }
 
     @Test
-    fun streamingHapticFeedbackDefaultsOffAndPersistsWhenPreferencesAreRecreated() {
+    fun streamingHapticFeedbackDefaultsOnWhenMissingAndKeepsExplicitOptOutAfterRecreation() {
         val context = ApplicationProvider.getApplicationContext<Application>()
         val storage = context.getSharedPreferences("open_android_intelligence_appearance", 0)
         val key = "streaming_haptic_feedback"
@@ -100,10 +100,13 @@ class SettingsViewModelTest {
 
         try {
             val appearance = AppearancePreferences(context)
+            assertTrue(appearance.settings.value.streamingHapticFeedback)
+
+            appearance.setStreamingHapticFeedback(false)
             assertFalse(appearance.settings.value.streamingHapticFeedback)
+            assertFalse(AppearancePreferences(context).settings.value.streamingHapticFeedback)
 
             appearance.setStreamingHapticFeedback(true)
-            assertTrue(appearance.settings.value.streamingHapticFeedback)
             assertTrue(AppearancePreferences(context).settings.value.streamingHapticFeedback)
         } finally {
             val editor = storage.edit()

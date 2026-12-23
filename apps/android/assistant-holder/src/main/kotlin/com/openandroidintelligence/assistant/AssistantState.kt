@@ -4,6 +4,11 @@ import androidx.compose.runtime.Immutable
 import android.content.Context
 import androidx.annotation.StringRes
 import com.openandroidintelligence.conversation.assistant.AssistantAttachmentDto
+import com.openandroidintelligence.conversation.assistant.AssistantReadingState
+import com.openandroidintelligence.conversation.assistant.AssistantReadingTarget
+import com.openandroidintelligence.conversation.assistant.AssistantStateDto
+import com.openandroidintelligence.conversation.assistant.AssistantAccountDto
+import com.openandroidintelligence.conversation.assistant.TEXT_TRUNCATION_MARKER
 import com.openandroidintelligence.ui.resources.R as UiR
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffDto
 import com.openandroidintelligence.conversation.assistant.AssistantSendReceiptDto
@@ -75,6 +80,9 @@ internal data class AssistantState(
     val appearance: AssistantAppearance? = null,
     val turnFileChangesByGeneration: Map<String, TurnFileChangeSummary> = emptyMap(),
     val attachmentSlotAvailable: Boolean? = null,
+    val reading: AssistantReadingState? = null,
+    val readingIncompleteKeys: Set<String> = emptySet(),
+    val readingIncompleteThoughtKeys: Set<String> = emptySet(),
 ) {
     /** 优先使用主进程的剩余名额，旧帧沿用可见附件数判断。 */
     val canAddAttachment: Boolean get() = attachmentSlotAvailable ?: (attachments.size < MAX_COMPOSER_ATTACHMENTS)
@@ -131,20 +139,12 @@ internal object AssistantGeneration {
 internal fun parseAssistantState(payload: String): AssistantState? {
     // 解码只做一次：状态帧在流式输出期间很频繁，大帧重复解析会落在主线程上。
     val dto = decodeState(payload) ?: return null
-    val account = dto.account
-        ?.takeIf { it.profileId.isNotBlank() || it.accountId.isNotBlank() || it.agentName.isNotBlank() }
-        ?.let {
-            AssistantAccount(
-                profileId = it.profileId,
-                accountId = it.accountId,
-                agentName = it.agentName,
-            )
-        }
+    val timeline = decodeTimeline(dto)
     return AssistantState(
         connected = dto.connected,
         sessionReady = dto.sessionReady,
         sendReceipt = dto.sendReceipt,
-        account = account,
+        account = dto.account?.toAssistantAccount(),
         sessionId = dto.sessionId,
         revision = dto.revision,
         generation = dto.generation,
@@ -157,7 +157,12 @@ internal fun parseAssistantState(payload: String): AssistantState? {
         bridgeContentOmitted = dto.bridgeContentOmitted,
         bridgeComposerOmitted = dto.bridgeComposerOmitted,
         canRetryTimeline = dto.canRetryTimeline,
-        timeline = decodeTimeline(dto),
+        timeline = timeline,
+        reading = dto.reading?.let { reading -> reading.copy(
+            emptyConversation = reading.emptyConversation && !dto.timelineTruncated && !dto.bridgeContentOmitted,
+        ) },
+        readingIncompleteKeys = dto.incompleteReadingEntries(timeline),
+        readingIncompleteThoughtKeys = dto.incompleteReadingThoughtEntries(),
         timelineTruncated = dto.timelineTruncated,
         turnFileChangesByGeneration = decodeTurnFileChanges(dto),
         attachments = dto.attachments,
@@ -172,6 +177,31 @@ internal fun parseAssistantState(payload: String): AssistantState? {
             reduceMotion = dto.appearance.reduceMotion,
             streamingHapticFeedback = dto.appearance.streamingHapticFeedback,
         ),
+    )
+}
+
+private fun AssistantAccountDto.toAssistantAccount(): AssistantAccount? =
+    takeIf { profileId.isNotBlank() || accountId.isNotBlank() || agentName.isNotBlank() }
+        ?.let { AssistantAccount(it.profileId, it.accountId, it.agentName) }
+
+private fun AssistantStateDto.incompleteReadingEntries(entries: List<TimelineEntry>): Set<String> {
+    val byKey = entries.associateBy { it.key }
+    return timeline.filter { row -> row.textTruncated || row.text != byKey[row.id]?.text }
+        .mapTo(mutableSetOf()) { it.id }
+}
+
+/** 思考单独裁剪时，禁止回传该行的思考进度，完整正文仍可正常记录。 */
+private fun AssistantStateDto.incompleteReadingThoughtEntries(): Set<String> = timeline.filter { row ->
+    row.reasoning.any { TEXT_TRUNCATION_MARKER in it.text } ||
+        row.timelineSteps.any { it.kind == "thinking" && TEXT_TRUNCATION_MARKER in it.text }
+}.mapTo(mutableSetOf()) { it.id }
+
+internal fun AssistantState.readingTarget(): AssistantReadingTarget? {
+    if (!bridgeAvailable || !sessionReady) return null
+    return AssistantReadingTarget(
+        sessionId?.takeIf(String::isNotBlank) ?: return null,
+        activeThread?.takeIf(String::isNotBlank) ?: return null,
+        reading?.navigationEpoch ?: return null,
     )
 }
 

@@ -113,7 +113,7 @@ class SettingsBackupCoordinatorTest {
                 dynamicIconColor = true,
                 palette = com.openandroidintelligence.conversation.theme.ThemePalette.VIOLET,
                 reduceMotion = true,
-                streamingHapticFeedback = true,
+                streamingHapticFeedback = false,
             ),
         )
         notifications.setEnabled(false)
@@ -133,15 +133,15 @@ class SettingsBackupCoordinatorTest {
         assertTrue(appearance.settings.value.dynamicIconColor)
         assertEquals(com.openandroidintelligence.conversation.theme.ThemePalette.VIOLET, appearance.settings.value.palette)
         assertTrue(appearance.settings.value.reduceMotion)
-        assertTrue(appearance.settings.value.streamingHapticFeedback)
+        assertFalse(AppearancePreferences(context).settings.value.streamingHapticFeedback)
         assertFalse(notifications.enabled.value)
         assertEquals(AppUpdateChannel.STABLE, updates.readChannel())
         assertTrue(outcome.appliedSummaries.isNotEmpty())
         assertTrue(outcome.ignoredFields.isEmpty())
     }
     @Test
-    fun importingAnOlderAppearanceBackupDefaultsStreamingHapticsOff() {
-        appearance.setStreamingHapticFeedback(true)
+    fun importingAnOlderAppearanceBackupDefaultsStreamingHapticsOn() {
+        appearance.setStreamingHapticFeedback(false)
         val text = backupWith(
             "appearance" to mapOf(
                 "theme" to "SYSTEM",
@@ -152,7 +152,7 @@ class SettingsBackupCoordinatorTest {
 
         coordinator().import(text).getOrThrow()
 
-        assertFalse(appearance.settings.value.streamingHapticFeedback)
+        assertTrue(appearance.settings.value.streamingHapticFeedback)
         assertTrue(coordinator().exportSummary().none { it.contains("震动反馈") })
     }
     @Test

@@ -30,6 +30,7 @@ internal val LocalStreamingPresentationRegistry = staticCompositionLocalOf<Strea
 
 /** 列表外只保存当前活跃正文，列表项回收和执行容器切换不重新播放。 */
 class StreamingPresentationRegistry internal constructor(initial: List<TimelineEntry>) {
+    internal var reading: TimelineReadingPlayback? = null
     private class ThoughtSlot(
         val state: StreamingPresentationState,
         var revision: Long = 0L,
@@ -45,7 +46,6 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         val length: Int get() = text.length
         fun isPrefixOf(entry: TimelineEntry): Boolean = entry.text.length > length && entry.text.startsWith(text)
     }
-    // 挂载时的所有正文都是基线，包括仍标作 LIVE 的缓存；只观察之后发生的增长。
     private val observed = initial.associate { it.key to Observation(it) }.toMutableMap()
     private val initialThoughtBaselines = mutableMapOf<String, String>()
     private val thoughtSlots = linkedMapOf<String, ThoughtSlot>()
@@ -54,9 +54,11 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     private var engine: StreamingPresentationState? = null
     private val source = StreamingReplySource()
     private var sourceStart = 0
+    private var visibleBaseline = 0
     private var generationOwner: TimelineReplyIdentity? = null
     private var nextBatch = 0L
     private var consumedHapticBatch = 0L
+    private var returning = false
     private var visible = true
     private var surfaceVisible = true
     private var prepared = false
@@ -76,17 +78,19 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     /** 仅准备本次组合的投影，不写 Compose 状态或驱动动画。 */
     internal fun prepare(entries: List<TimelineEntry>, pageVisible: Boolean) {
         surfaceVisible = pageVisible
+        if (pageVisible && !visible) {
+            returning = true
+            visible = true
+        }
         prepared = true
         preparedEntries = entries
         preparedKey = entries.lastOrNull(::canStart)?.key
     }
 
-    /** 初次挂载和页面重开已有内容直接显示，不补播旧流或静态光标。 */
     internal fun isBaseline(entry: TimelineEntry): Boolean = frameFor(entry) == null
 
     internal fun frameFor(entry: TimelineEntry): StreamingPresentationFrame? {
-        // 临时首帧投影也必须订阅已提交进度；否则组合只读普通字段，首个 accept 后
-        // frame 的变化没有订阅者，正文会停在空投影而调度器仍在后台推进。
+        // 临时首帧也订阅进度，防止空投影一直停留。
         val committed = frame
         if (!visible || !surfaceVisible || prepared && preparedKey != null && preparedKey != entry.key) return null
         if (ownsFrame(entry)) {
@@ -113,28 +117,25 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
 
     internal fun accept(entries: List<TimelineEntry>, pageVisible: Boolean, now: Long, generation: GenerationState? = null) {
         acceptThoughts(entries, pageVisible && visible, now, generation)
-        if (!pageVisible || !visible) {
-            clearActive()
-            rememberAll(entries)
-            visible = pageVisible
-            refreshHasPending()
-            return
-        }
+        if (!pageVisible) return hide()
+        if (!visible) prepare(entries, true)
         val (incoming, upgraded) = selectIncomingReply(entries)
         val metadata = incoming?.let { metadataFor(it, upgraded) }
         if (incoming == null || metadata == null) {
+            returning = false
             clearActive()
             rememberAll(entries)
             return
         }
         syncReplyIdentity(incoming, metadata, upgraded)
+        returning = false
         val state = requireNotNull(engine)
         if (generation.isActiveExecution()) generationOwner = TimelineReplyIdentity(incoming)
         val streaming = incoming.isStreaming && !isReplyTerminal(incoming, entries, generation)
         sourceStart = source.start(incoming)
         val advance = state.update(incoming.text, metadata.revision, metadata.origin,
-            streaming, now,
-            revealFromOffset = sourceStart, snapshotTextLength = metadata.snapshotTextLength)
+            streaming, now, revealFromOffset = sourceStart, snapshotTextLength = metadata.snapshotTextLength,
+            resume = metadata.resumeOffset != null)
         publish(state, advance)
         refreshHasPending()
         rememberAll(entries)
@@ -156,7 +157,10 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
 
     private fun metadataFor(incoming: TimelineEntry, upgraded: Boolean): StreamPresentationMetadata? {
         if (!eligible(incoming) || incoming.replyPhase == ReplyPhase.PROGRESS) return null
-        if (incoming.presentation != null) return incoming.presentation
+        if (incoming.presentation != null) {
+            val offset = returnOffset(incoming) ?: return incoming.presentation
+            return incoming.presentation.copy(resumeOffset = offset)
+        }
         val revision = observationFor(incoming)?.revision ?: 0L.takeIf { upgraded } ?: return null
         return StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, revision.coerceAtLeast(0L))
     }
@@ -172,7 +176,10 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
             // 同一条临时回复接纳宿主修订号，并沿用已经显示的进度。
             engine?.adoptRevision(metadata.revision)
         } else {
-            engine = StreamingPresentationState(baselineText(incoming), observationFor(incoming)?.revision ?: -1L)
+            consumedHapticBatch = nextBatch
+            val prefix = baselineText(incoming)
+            visibleBaseline = prefix.length
+            engine = StreamingPresentationState(prefix, observationFor(incoming)?.revision ?: -1L)
             frame = null
         }
         currentIdentity = identity
@@ -201,6 +208,10 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         refreshHasPending()
     }
 
+    internal fun recordDrawn(entry: TimelineEntry, offset: Int) {
+        if (visible && surfaceVisible) reading?.drawn(entry, offset)
+    }
+
     internal fun close() {
         surfaceVisible = false
         visible = false
@@ -214,7 +225,14 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     }
 
     internal fun hide() {
-        // ON_STOP 时 Recomposer 可能已暂停，必须立即退役呈现，不等待下一次组合应用。
+        if (!visible) return
+        reading?.flush()
+        // 退到后台后只承认已经显示的前缀，接收层仍可自由更新全文。
+        currentIdentity?.key?.let { key ->
+            val prior = observed[key] ?: return@let
+            val length = if (reading == null) frame?.text?.length ?: prior.length else visibleBaseline
+            observed[key] = prior.copy(text = prior.text.take(length))
+        }
         surfaceVisible = false
         visible = false
         clearActive()
@@ -224,12 +242,13 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     }
 
     /** 一个可见批次最多消费一次；关闭设置后再打开也不会补震旧文字。 */
-    internal fun consumeHaptic(batchId: Long): Boolean {
-        val current = frame ?: return false
+    internal fun consumeHaptic(batchId: Long, drawn: StreamingPresentationFrame? = frame): Boolean {
+        // 排版通常落后帧时钟一帧，以实际可见的批次为准。切换消息和更正正文时退役旧范围。
+        if (drawn == null || frame == null) return false
         if (!visible || !surfaceVisible || prepared && preparedKey != null && preparedKey != currentIdentity?.key ||
-            current.batchId != batchId || batchId <= consumedHapticBatch) return false
+            drawn.batchId != batchId || batchId <= consumedHapticBatch) return false
         consumedHapticBatch = batchId
-        return current.hapticEligible
+        return drawn.hapticEligible
     }
 
     private fun eligible(entry: TimelineEntry): Boolean = !entry.isUser && entry.sender == "assistant" &&
@@ -238,7 +257,16 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     private fun upgradeFor(identity: TimelineReplyIdentity, entries: List<TimelineEntry>): TimelineEntry? =
         entries.singleOrNull { eligible(it) && it.replyPhase != ReplyPhase.PROGRESS && identity.isUpgrade(it) }
 
+    private fun returnOffset(entry: TimelineEntry): Int? {
+        if (!returning || !entry.isAnswerEligible() || entry.executionFact || entry.text.isEmpty()) return null
+        val old = observationFor(entry) ?: return entry.presentation?.resumeOffset ?: 0.takeIf { observed.isNotEmpty() }
+        val seen = reading?.visibleOffset(entry) ?: old.length
+        return seen.takeIf { it < entry.text.length && entry.text.startsWith(old.text.take(it)) }
+    }
+
     private fun canStart(entry: TimelineEntry): Boolean {
+        if (returning) return returnOffset(entry) != null
+        if (entry.presentation?.resumeOffset != null && !ownsFrame(entry)) return true
         if (!eligible(entry) || entry.replyPhase == ReplyPhase.PROGRESS || entry.presentation?.origin != StreamPresentationOrigin.LIVE) {
             return false
         }
@@ -247,6 +275,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     }
 
     private fun baselineText(entry: TimelineEntry): String {
+        (returnOffset(entry) ?: entry.presentation?.resumeOffset)?.let { return entry.text.take(it) }
         val previous = observationFor(entry) ?: return ""
         if (entry.text.length < previous.length) return entry.text
         val prefix = entry.text.substring(0, previous.length)
@@ -263,6 +292,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     }
 
     private fun clearActive() {
+        consumedHapticBatch = nextBatch
         currentIdentity = null
         engine = null
         frame = null
@@ -450,6 +480,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
 
     private fun publish(state: StreamingPresentationState, advance: StreamingRevealAdvance) {
         val previous = frame
+        if (advance.corrected) consumedHapticBatch = nextBatch
         if (advance.changed) {
             frame = StreamingPresentationFrame(
                 state.displayedText, state.isPresenting, ++nextBatch,

@@ -268,7 +268,7 @@ MD3 不再为每个组件手写悬停色或按压色，而是在组件容器之�
 | --- | --- |
 | **键盘与外设** | 完整支持 `Tab` / 方向键焦点遍历、`Enter` / `Space` 激活、`Esc` 关闭弹窗/浮层；物理键盘输入时 `Ctrl+Enter` 或按用户习惯支持快捷提交，焦点顺序遵循从上到下、从起始到结束的逻辑阅读流 |
 | **屏幕阅读器（TalkBack）** | 所有纯图标按钮必须提供准确 `contentDescription`（来自 `:ui-resources` 国际化资源）；装饰性图标/引导线显式设置 `contentDescription = null` 或 `clearAndSetSemantics`；状态切换通过 `stateDescription` 与 `Role`（`Button`、`Switch`、`Tab`、`Checkbox`、`RadioButton`）暴露；关键异步提示（如连接断开、错误横幅、授权结果）合理使用 `LiveRegionMode.Polite` |
-| **触觉反馈（Haptics）** | 仅使用 Android 标准 `HapticFeedbackConstants` / Compose `LocalHapticFeedback`（`Confirm`、`Reject`、`LongPress`、`TextHandleMove`、`GestureThresholdActivate`），严禁滥用高强度长震动；尊重系统触觉总开关，流式生成触觉反馈须额外服从应用内 `LocalStreamingHapticFeedbackEnabled`（默认关闭） |
+| **触觉反馈（Haptics）** | 仅使用 Android 标准 `HapticFeedbackConstants` / Compose `LocalHapticFeedback`（`Confirm`、`Reject`、`LongPress`、`TextHandleMove`、`GestureThresholdActivate`），严禁滥用高强度长震动；尊重系统触觉总开关，流式生成触觉反馈须额外服从应用内 `LocalStreamingHapticFeedbackEnabled`（默认开启） |
 
 ### 3.5 反馈、选择与临时浮层交互规范
 

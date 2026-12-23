@@ -24,4 +24,9 @@ class AssistantThemeDefaultTest {
             assertEquals(expected, requireNotNull(decodeState(json)).appearance.palette)
         }
     }
+
+    @Test fun missingHapticPreferenceFollowsEnabledDefault() {
+        assertTrue(requireNotNull(decodeState("""{"version":2,"appearance":{}}""")).appearance.streamingHapticFeedback)
+        assertTrue(requireNotNull(decodeState("""{"version":2}""")).appearance.streamingHapticFeedback)
+    }
 }

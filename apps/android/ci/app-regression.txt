@@ -42,6 +42,7 @@ RemoteWorkbenchRecoveryUiTest
 RemoteHarnessCatalogTest
 RemoteNewSessionNavigationTest
 RemoteSessionDeliveryIntegrationTest
+RemoteStreamingDeliveryIntegrationTest
 AccountAvatarTest
 AgentSessionForegroundServiceTest
 RemoteHostStandbyServiceTest
@@ -148,6 +149,7 @@ SettingsShortcutsTest
 
 [conversations]
 ProgressiveHistoryMirrorTest
+EncryptedReadingProgressTest
 NativeTimelineMirrorFactsTest
 CrossAgentTimelineContractTest
 RemoteHistoryPrefetchBatchTest

@@ -38,7 +38,7 @@ internal class BubbleAccessibilitySession : AutoCloseable {
     }
 }
 
-private class BubbleAccessibilityHistory : ConversationRepository, AgentCommandCatalogRepository {
+internal class BubbleAccessibilityHistory : ConversationRepository, AgentCommandCatalogRepository {
     override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("local"), emptyList())
     override suspend fun listConversations(scope: ConversationScope, page: PageRequest) = ConversationPage(emptyList(), null)
     override suspend fun timeline(conversationId: String, page: PageRequest) =

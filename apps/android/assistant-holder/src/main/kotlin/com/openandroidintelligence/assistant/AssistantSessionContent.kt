@@ -339,6 +339,7 @@ private fun BoxScope.AssistantStandardRootMount(
         timeline = state.timeline,
         sessionId = state.sessionId,
         threadId = state.activeThread,
+        reading = client.reading.binding(state),
         generation = state.generationState,
         generationId = state.generationId,
         turnFileChangesByGeneration = state.turnFileChangesByGeneration,

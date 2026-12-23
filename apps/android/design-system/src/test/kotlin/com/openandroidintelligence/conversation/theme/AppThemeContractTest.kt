@@ -11,6 +11,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.sp
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -52,6 +54,19 @@ class AppThemeContractTest {
                 assertEquals(ThemePalette.EMBER.lightScheme().primary, MaterialTheme.colorScheme.primary)
                 assertEquals(snap<Float>(), MaterialTheme.motionScheme.defaultSpatialSpec<Float>())
                 assertEquals(snap<Float>(), MaterialTheme.motionScheme.fastEffectsSpec<Float>())
+            }
+        }
+    }
+
+    @Test
+    fun streamingHapticsAreOnByDefaultAndThemeRespectsOptOut() {
+        compose.setContent {
+            assertTrue(LocalStreamingHapticFeedbackEnabled.current)
+            OpenAndroidIntelligenceTheme {
+                assertTrue(LocalStreamingHapticFeedbackEnabled.current)
+            }
+            OpenAndroidIntelligenceTheme(streamingHapticFeedback = false) {
+                assertFalse(LocalStreamingHapticFeedbackEnabled.current)
             }
         }
     }

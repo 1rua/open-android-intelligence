@@ -2,7 +2,6 @@ package com.openandroidintelligence.conversation.workbench
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,7 +30,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -60,7 +58,6 @@ import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 /** 主工作台主区域配置参数分组，避免顶层组合长参数串穿透。 */
@@ -315,7 +312,7 @@ private fun WorkbenchTimelineArea(config: WorkbenchMainPaneConfig, modifier: Mod
                 config.emptyTimelineMessage,
                 config.controller::retryTimeline,
                 modifier = Modifier.fillMaxSize(),
-                ready = { WorkbenchTimelineLazyList(config, scope) },
+                ready = { WorkbenchTimelineLazyList(config) },
             )
         }
         ScrollToLatestButton(
@@ -341,23 +338,11 @@ private fun visibleWorkbenchTimeline(state: WorkbenchUiState, handles: Workbench
 }
 
 @Composable
-private fun WorkbenchTimelineLazyList(config: WorkbenchMainPaneConfig, scope: CoroutineScope) {
+private fun WorkbenchTimelineLazyList(config: WorkbenchMainPaneConfig) {
     val controller = config.controller
     val handles = config.handles
     val downloadAction = if (controller.downloadsSupported) controller::downloadAttachment else null
-    var lastEntryHeightPx by remember(config.state.activeThreadId) { mutableIntStateOf(0) }
-    var lastEntryKey by remember(config.state.activeThreadId) { mutableStateOf<String?>(null) }
-    val onTailSizeChanged: (String, Int) -> Unit = { key, height ->
-        val previous = lastEntryHeightPx
-        val sameRow = lastEntryKey == key
-        lastEntryKey = key
-        lastEntryHeightPx = height
-        if (sameRow && handles.followLatestState.value && previous > 0 && height > previous) {
-            scope.launch {
-                if (handles.followLatestState.value) handles.listState.scrollBy((height - previous).toFloat())
-            }
-        }
-    }
+    val onTailSizeChanged = rememberTailGrowthFollow(handles, config.reduceMotion)
 
     AttachmentPreviewHost(
         attachments = config.allAttachments,
@@ -424,7 +409,7 @@ private fun LazyListScope.workbenchTimelineDisplayItems(
     val lastKey = handles.displayItems.lastOrNull()?.key
     val placement = MotionSpecs.morph<IntOffset>(config.reduceMotion).takeUnless { handles.isPrepending(config.state) }
     items(handles.displayItems, key = { it.key }, contentType = { it.contentType }) { item ->
-        val fresh = item.key in handles.freshEntryKeys && item.hasLiveEntrance()
+        val fresh = item.key in handles.freshEntryKeys && (item.hasLiveEntrance() || handles.presentations.reading?.entering(item) == true)
         val tailModifier = if (item.key == lastKey) {
             Modifier.onSizeChanged { onTailSizeChanged(item.key, it.height) }
         } else Modifier

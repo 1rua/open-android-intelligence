@@ -16,6 +16,7 @@ import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
@@ -24,6 +25,8 @@ import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.model.CatalogVersion
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.MessagePart
+import com.openandroidintelligence.conversation.model.NativeExecutionStep
+import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
 import com.openandroidintelligence.conversation.ports.ConversationRepository
@@ -57,6 +60,175 @@ class WorkbenchOlderHistoryUiTest {
         { ConversationScope("profile", "host", "account", "device") }, restoreLastThread = false)
 
     @After fun close() { controller.close(); scope.cancel() }
+
+    @Test fun `重开对话先保留已显示前缀再逐渐展示后台新增的同条回复`() {
+        val known = "先看到的回答"
+        val extra = "补".repeat(500)
+        fun current(text: String, revision: Long) = TimelinePage(
+            listOf(row("recent-user", 4, "提问"), row("recent-answer", 5, text).copy(contentRevision = revision)), null,
+        )
+        repo.recent = current(known, 1)
+        showWorkbench()
+        compose.onNodeWithText(known).assertIsDisplayed()
+        compose.runOnIdle { controller.openThread("other") }
+        compose.waitForIdle()
+        repo.recent = current(known + extra, 2)
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { controller.openThread(thread.value) }
+        compose.mainClock.advanceTimeBy(300)
+        compose.waitForIdle()
+        compose.onNodeWithText(known, substring = true).assertExists()
+        compose.onNodeWithText("补", substring = true).assertExists()
+        compose.onNodeWithText(known + extra).assertDoesNotExist()
+        compose.mainClock.advanceTimeBy(4_500)
+        compose.waitForIdle()
+        compose.onNodeWithText(known + extra).assertExists()
+    }
+
+    @Test fun `同轮补文尚未读完又有新轮时先续读再带入新轮`() {
+        val first = "首".repeat(100)
+        val full = first + "补".repeat(400)
+        val rows = listOf(row("a-user", 1, "旧问题"), row("a-answer", 2, first).copy(contentRevision = 1))
+        repo.recent = TimelinePage(rows, null)
+        showWorkbench(height = 860.dp)
+        compose.onNodeWithText(first).assertIsDisplayed()
+        compose.runOnIdle { controller.openThread("other") }
+        compose.waitForIdle()
+        repo.recent = TimelinePage(listOf(rows.first(), row("a-answer", 2, full).copy(contentRevision = 2),
+            row("b-user", 3, "后来问的"), row("b-answer", 4, "尾".repeat(500))), null,
+            recentTurnStartId = "b-user", earlierTurnStartIds = listOf("a-user"))
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { controller.openThread(thread.value) }
+        compose.mainClock.advanceTimeBy(320)
+        compose.onNodeWithText(first + "补", substring = true).assertExists()
+        compose.onNodeWithText(full).assertDoesNotExist()
+        compose.onNodeWithText("后来问的").assertDoesNotExist()
+        compose.mainClock.advanceTimeBy(3_300)
+        compose.waitUntil(3000) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.onNodeWithText("尾", substring = true).isDisplayed()
+        }
+        compose.onNodeWithText("后来问的").assertExists()
+        compose.onNodeWithText("尾", substring = true).assertExists()
+        compose.onNodeWithText("尾".repeat(500)).assertDoesNotExist()
+    }
+
+    @Test fun `上滑导致尾行离开屏幕时不再把后台排版算作已经阅读`() {
+        val first = "旧".repeat(280)
+        val full = first + "补".repeat(650)
+        fun answer(text: String, revision: Long) = TimelinePage(
+            listOf(row("p-user", 1, "问题"), row("reply", 2, text).copy(contentRevision = revision)), null)
+        repo.recent = answer(first, 1)
+        showWorkbench()
+        compose.onNodeWithText(first).assertExists()
+        compose.runOnIdle { controller.openThread("other") }
+        compose.waitForIdle()
+        repo.recent = answer(full, 2)
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { controller.openThread(thread.value) }
+        compose.mainClock.advanceTimeBy(500)
+        timeline().performTouchInput {
+            swipe(Offset(center.x, height * 0.20f), Offset(center.x, height * 0.85f), 300)
+        }
+        compose.mainClock.advanceTimeBy(5_000)
+        compose.waitForIdle()
+        val seen = kotlinx.coroutines.runBlocking { controller.loadReadingProgress(thread.value) }
+        val length = requireNotNull(seen).marks.single().offset
+        org.junit.Assert.assertTrue("滚到上方后不能把整条当作已读，实际为 $length", length in first.length until full.length)
+    }
+
+    @Test fun `重开后再次展开思考从已读前缀开始赶上`() {
+        val first = "思考开头"
+        val full = first + "新".repeat(500)
+        fun withThought(text: String, revision: Long) = TimelinePage(listOf(
+            row("a-user", 1, "问题"),
+            row("a-thought", 2, "<think>$text</think>").copy(contentRevision = revision, generationId = "g"),
+            row("a-answer", 3, "完成").copy(generationId = "g")), null)
+        repo.recent = withThought(first, 1)
+        showWorkbench(height = 860.dp)
+        compose.onNodeWithText("思考过程").performClick()
+        compose.onNodeWithText("已思考", substring = true).performClick()
+        compose.onNodeWithText(first).assertIsDisplayed()
+        compose.runOnIdle { controller.openThread("other") }
+        compose.waitForIdle()
+        repo.recent = withThought(full, 2)
+        compose.runOnIdle { controller.openThread(thread.value) }
+        compose.waitForIdle()
+        compose.onNodeWithText("思考过程").performClick()
+        compose.onNodeWithText("已思考", substring = true).assertIsDisplayed()
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithText("已思考", substring = true).performClick()
+        compose.mainClock.advanceTimeBy(400)
+        compose.onNodeWithText(full).assertDoesNotExist()
+        compose.waitUntil(3000) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.onNodeWithText(first + "新", substring = true).isDisplayed()
+        }
+        compose.onNodeWithText(full).assertDoesNotExist()
+        compose.mainClock.advanceTimeBy(4_500)
+        compose.waitUntil(3000) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.onNodeWithText(full).isDisplayed()
+        }
+    }
+
+    @Test fun `只看到提问后离开重开时首个答案也逐渐出现`() {
+        val question = row("ask-user", 1, "刚刚发的问题")
+        repo.recent = TimelinePage(listOf(question), null)
+        showWorkbench()
+        compose.onNodeWithText("刚刚发的问题").assertIsDisplayed()
+        compose.runOnIdle { controller.openThread("other") }
+        compose.waitForIdle()
+        val full = "答".repeat(200)
+        repo.recent = TimelinePage(listOf(question, row("answer", 2, full)), null)
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { controller.openThread(thread.value) }
+        compose.mainClock.advanceTimeBy(300)
+        compose.waitForIdle()
+        compose.onNodeWithText("答", substring = true).assertExists()
+        compose.onNodeWithText(full).assertDoesNotExist()
+        compose.mainClock.advanceTimeBy(2000)
+        compose.onNodeWithText(full).assertExists()
+    }
+
+    @Test fun `重开时带入多轮新增问答再推进最新回复且不展开更早历史`() {
+        val seen = listOf(row("seen-user", 1, "上次的问题"), row("seen-answer", 2, "上次的回答"))
+        repo.recent = TimelinePage(seen, null)
+        showWorkbench(height = 860.dp)
+        compose.onNodeWithText("上次的回答").assertIsDisplayed()
+        compose.runOnIdle { controller.openThread("other") }
+        compose.waitForIdle()
+        val waiting = seen + listOf(row("a-user", 3, "新增问题一"), row("a-answer", 4, "新增回答一"),
+            row("b-user", 5, "新增问题二"), row("b-answer", 6, "尾".repeat(150)))
+        repo.recent = TimelinePage(waiting, null, recentTurnStartId = "b-user", earlierTurnStartIds = listOf("seen-user", "a-user"))
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { controller.openThread(thread.value) }
+        compose.mainClock.advanceTimeBy(180)
+        compose.onNodeWithText("新增回答一").assertExists()
+        compose.onNodeWithText("尾", substring = true).assertDoesNotExist()
+        compose.mainClock.advanceTimeBy(420)
+        compose.onNodeWithText("尾", substring = true).assertExists()
+        compose.onNodeWithText("尾".repeat(150)).assertDoesNotExist()
+    }
+
+    @Test fun `新增轮次中已经结束的工具不能让所有回答整批跳出`() {
+        val known = listOf(row("old-user", 1, "问题"), row("old-answer", 2, "旧回复"))
+        repo.recent = TimelinePage(known, null)
+        showWorkbench(height = 860.dp)
+        compose.onNodeWithText("旧回复").assertIsDisplayed()
+        compose.runOnIdle { controller.openThread("other") }
+        compose.waitForIdle()
+        val tool = NativeExecutionStep("step", "event", "calendar", "{}", "已查询", NativeExecutionStatus.COMPLETED)
+        repo.recent = TimelinePage(known + listOf(row("a-user", 3, "先提问"), row("a-answer", 4, "第一轮"),
+            row("b-user", 5, "再提问"), row("b-answer", 6, "第二轮").copy(executionSteps = listOf(tool), generationId = "g")), null)
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { controller.openThread(thread.value) }
+        compose.mainClock.advanceTimeBy(160)
+        compose.onNodeWithText("第一轮").assertExists()
+        compose.onNodeWithText("再提问").assertDoesNotExist()
+        compose.mainClock.advanceTimeBy(750)
+        compose.onNodeWithText("再提问").assertExists()
+    }
 
     @Test fun `到顶超过阈值松手才读取且前插保持同一条消息的位置`() {
         showWorkbench()
@@ -182,7 +354,13 @@ class WorkbenchOlderHistoryUiTest {
         useUnmergedTree = true,
     )
 
-    private fun scrollToTop() = timeline().performScrollToIndex(0)
+    private fun scrollToTop() {
+        // 进度和本地页就绪前只有顶部状态行，不能把它误当作已滚到第一条消息。
+        if (repo.cursors.isEmpty()) {
+            compose.waitUntil(3_000) { message("recent-answer").isDisplayed() || message("recent-user").isDisplayed() }
+        }
+        timeline().performScrollToIndex(0)
+    }
 
     private fun pullWithoutReleasing() = timeline().performTouchInput {
         down(Offset(center.x, height * 0.15f))

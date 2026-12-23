@@ -76,6 +76,7 @@ private fun AssistantStateDto.isolateConversationContent(
         timelineTruncated = false,
         canRetryTimeline = false,
         questionNavigationEpoch = null,
+        reading = null,
         agentQuestions = emptyList(),
         agentQuestionsTruncated = false,
         turnFileChangesByGeneration = emptyMap(),

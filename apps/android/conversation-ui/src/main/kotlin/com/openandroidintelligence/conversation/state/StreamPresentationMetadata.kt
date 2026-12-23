@@ -12,6 +12,8 @@ data class StreamPresentationMetadata(
     val toolOrigins: Map<String, StreamPresentationOrigin> = emptyMap(),
     /** 仍与历史快照相同的正文前缀，以 UTF-16 单元计。合并实时帧时该部分直接显示。 */
     val snapshotTextLength: Int = 0,
+    /** 只在本机重新展示时使用，首帧直接保留上次已读的部分。 */
+    val resumeOffset: Int? = null,
 )
 
 internal class MessageStreamPresentation(

@@ -99,7 +99,9 @@ object AssistantStateFrames {
 
     private fun fitBase(state: AssistantStateDto, maxChars: Int): AssistantStateDto {
         if (reservedLength(state) <= maxChars) return state
-        val withoutLabels = state.copy(
+        val withoutReading = state.withoutReadingProgress()
+        if (reservedLength(withoutReading) <= maxChars) return withoutReading
+        val withoutLabels = withoutReading.copy(
             notice = null,
             account = state.account?.copy(agentName = ""),
             handoff = state.handoff?.copy(reason = ""),

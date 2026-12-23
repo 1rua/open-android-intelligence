@@ -10,9 +10,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.findViewTreeLifecycleOwner
@@ -54,10 +58,13 @@ fun rememberStreamingPresentations(
     DisposableEffect(registry) { onDispose { registry.close() } }
     val visible = enabled && foreground
     registry.prepare(entries, visible)
-    LaunchedEffect(registry, entries, visible, generation) {
-        // 接收与消费共用 Compose 帧时间基准，避免测试时钟或宿主时钟的起点不同导致永不推进。
-        if (visible) withFrameNanos { registry.accept(entries, true, it, generation) }
-        else registry.accept(entries, false, 0L, generation)
+    val incoming by rememberUpdatedState(entries to generation)
+    LaunchedEffect(registry, visible) {
+        // 收到多份快照时，在下一次屏幕刷新取最新进度，连续到达也不重启等待。
+        if (!visible) registry.accept(incoming.first, false, 0L, incoming.second)
+        else snapshotFlow { incoming }.collect {
+            withFrameNanos { now -> registry.accept(incoming.first, true, now, incoming.second) }
+        }
     }
     // 只在有待显内容时请求帧。网络空闲、后台和终态排空后不留下循环。
     val pending = registry.hasPending
@@ -82,7 +89,7 @@ internal fun rememberStreamingHapticAdvance(
     return remember(view, throttle, registry) {
         { batchId ->
             val value = current
-            val fresh = value.batchId == batchId && registry.consumeHaptic(batchId)
+            val fresh = value.batchId == batchId && registry.consumeHaptic(batchId, value)
             if (fresh && enabled && value.hapticEligible &&
                 view.isShown && view.hasWindowFocus() && view.isHapticFeedbackEnabled &&
                 view.findViewTreeLifecycleOwner()?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) != false &&
@@ -115,10 +122,7 @@ internal fun StreamingReplyBody(
     val sourceStart = if (finalOnly) frame?.sourceStart ?: receivedSource.start(entry) else 0
     val prefix = frame?.text ?: entry.text
     val displayed = prefix.drop(sourceStart)
-    val document = rememberStreamingMarkdownDocument(displayed)
-    var committedFrame by remember(displayKey, sourceStart) { mutableStateOf<StreamingPresentationFrame?>(null) }
-    val renderFrame = committedPresentation(document.sourceText == displayed, frame, committedFrame)
-    SideEffect { if (document.sourceText == displayed) committedFrame = frame }
+    val (document, renderFrame) = rememberParsedPresentation(displayed, frame)
     // 已消费完源文仍需等待最后一次 Markdown 解析真正上屏，之后才结束光标。
     val active = hasLiveContent(frame, document.sourceText != displayed)
     val haptic = if (renderFrame != null) {
@@ -131,14 +135,22 @@ internal fun StreamingReplyBody(
     StreamingMarkdownContainer(
         sourceText = displayed,
         presentation = presentation,
-        modifier = modifier,
+        modifier = modifier.onGloballyPositioned { layout ->
+            if (layout.showsReplyTail() && entry.text.startsWith(document.sourceText, sourceStart)) {
+                registry?.recordDrawn(entry, sourceStart + document.sourceText.length)
+            }
+        },
         document = document,
     ) { content(document.blocks, active) }
 }
 
-internal fun committedPresentation(
-    ready: Boolean, frame: StreamingPresentationFrame?, committed: StreamingPresentationFrame?,
-) = if (ready || frame?.start == frame?.end) frame else committed
+internal fun LayoutCoordinates.showsReplyTail(): Boolean {
+    if (!isAttached) return false
+    val viewport = boundsInWindow()
+    if (viewport.isEmpty) return false
+    val end = localToWindow(Offset(0f, size.height.toFloat())).y
+    return end <= viewport.bottom + 1f
+}
 
 internal fun hasLiveContent(frame: StreamingPresentationFrame?, waiting: Boolean) =
     frame?.active == true || (frame != null && waiting)
