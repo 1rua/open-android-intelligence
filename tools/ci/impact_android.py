@@ -3,7 +3,13 @@
 import re
 from pathlib import Path
 
-from android_tasks import FULL_EXTRA_TESTS, VARIANT_BASE, VARIANT_TESTS, read_regression_sections
+from android_tasks import (
+    CONVERSATION_REGRESSION_TESTS,
+    FULL_EXTRA_TESTS,
+    VARIANT_BASE,
+    VARIANT_TESTS,
+    read_regression_sections,
+)
 
 # 分组与 app-regression.txt 一致，core 总是运行。
 APP_SECTIONS = ("core", "settings", "conversations", "phone")
@@ -180,6 +186,14 @@ def app_test_sections(path: str, repository: Path) -> set[str]:
     if names - owners.keys():
         return set(ALL_APP_SECTIONS)
     return {owners[name] for name in names}
+
+
+def touches_conversation_regression(paths: list[str]) -> bool:
+    """日常 PR 单改核心组的流式用例时补跑对话检查，保留完整回归的清单归属。"""
+    return any(
+        path.startswith("apps/android/app/src/test/") and Path(path).stem in CONVERSATION_REGRESSION_TESTS
+        for path in paths
+    )
 
 
 # 从较窄的能力路径到较宽的目录依次匹配，采用第一个命中。

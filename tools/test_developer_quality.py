@@ -1,7 +1,10 @@
 import os
+import select
 import shutil
+import signal
 import subprocess
 import unittest
+from contextlib import suppress
 from pathlib import Path
 from tempfile import mkdtemp
 
@@ -79,6 +82,9 @@ class DeveloperToolsTest(unittest.TestCase):
         run = ["bash", "tools/run-smart-test.sh", "gradle", ":app:testFullDebugUnitTest", "--tests=My Test"]
         first = self.command(*run)
         self.assertEqual(first.returncode, 23, first.stderr)
+        if shutil.which("flock"):
+            self.assertIn("开始", first.stderr)
+        self.assertNotIn("等待", first.stderr)
         self.assertEqual(first.stdout.splitlines(), [
             str(self.repo / ".toolchains/jdk-21-extract/local"), str(self.repo / ".toolchains/android-sdk"), "", *run[-2:],
         ])
@@ -92,6 +98,81 @@ class DeveloperToolsTest(unittest.TestCase):
         self.env.pop("ANDROID_HOME")
         self.env["ANDROID_SDK_ROOT"] = "custom-sdk"
         self.assertEqual(self.command(*run).stdout.splitlines(), [java, "", sdk, *run[-2:]])
+        # 隔离 PATH，验证系统没有 flock 时仍可直接启动。
+        self.env["PATH"] = str(self.repo / "missing-bin")
+        fallback = self.command(shutil.which("bash"), *run[1:])
+        self.assertEqual(fallback.returncode, 23, fallback.stderr)
+        self.assertEqual(fallback.stdout.splitlines(), [java, "", sdk, *run[-2:]])
+        self.assertEqual(fallback.stderr, "")
+
+    @unittest.skipUnless(shutil.which("flock"), "本机没有 flock")
+    def test_gradle_reports_lock_contention_and_releases_lock_with_daemon_running(self):
+        import fcntl
+
+        self.env["OAI_TOOLCHAINS_ROOT"] = "shared toolchains"
+        lock_file = self.repo / "shared toolchains/android-gradle-validation.lock"
+        lock_file.parent.mkdir()
+        # 用一个仍在运行的子进程模拟 Gradle daemon。
+        self.install("apps/android/gradlew", 'sleep 30 </dev/null >/dev/null 2>&1 &\nprintf "%s\\n" "$!"\nexit 23')
+        private_argument = "-Pprivate=private-value"
+        run = ["bash", "tools/run-smart-test.sh", "gradle", private_argument]
+        with lock_file.open("a") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            with subprocess.Popen(
+                run, cwd=self.repo, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ) as process:
+                try:
+                    ready, _, _ = select.select([process.stderr], [], [], 3)
+                    waiting = os.read(process.stderr.fileno(), 4096).decode() if ready else ""
+                    fcntl.flock(holder, fcntl.LOCK_UN)
+                    output, started = process.communicate(timeout=10)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+        daemon_pid = int(output.strip())
+        try:
+            self.assertIn("等待", waiting)
+            self.assertNotIn("开始", waiting)
+            self.assertIn("开始", started)
+            self.assertNotIn("private-value", waiting + started)
+            self.assertNotIn(str(self.repo), waiting + started)
+            self.assertEqual(process.returncode, 23)
+            os.kill(daemon_pid, 0)
+            self.assertEqual(self.command("flock", "-n", str(lock_file), "true").returncode, 0)
+        finally:
+            with suppress(ProcessLookupError):
+                os.kill(daemon_pid, signal.SIGTERM)
+
+    def test_gradle_wrapper_preserves_arguments_and_jvm_options(self):
+        android = self.repo / "Android project's $data"
+        android.mkdir()
+        shutil.copy2(ROOT / "apps/android/gradlew", android / "gradlew")
+        # 只替换 Java，记录包装脚本实际传给 JVM 的每个参数。
+        self.install("custom java/bin/java", 'printf "%s\\0" "$@"\nexit 23')
+        self.env.update(
+            JAVA_HOME=str(self.repo / "custom java"),
+            JAVA_OPTS='-Djava.label="Local JVM" -Xmx384m',
+            GRADLE_OPTS='-Dgradle.label="Local Gradle"',
+        )
+        arguments = [
+            ":app:testFullDebugUnitTest",
+            "-Dorg.gradle.jvmargs=-Xmx5g -Dfile.encoding=UTF-8 -XX:+UseParallelGC",
+            "-p", "../Android project",
+            "--tests", "Example Test",
+            '-Pmessage=literal * $data "quotes"',
+            "",
+        ]
+        result = self.command(f"./{android.name}/gradlew", *arguments)
+        self.assertEqual(result.returncode, 23, result.stderr)
+        java_arguments = result.stdout.removesuffix("\0").split("\0")
+        main = java_arguments.index("org.gradle.wrapper.GradleWrapperMain")
+        self.assertEqual(java_arguments[main + 1:], arguments)
+        self.assertEqual(java_arguments[main - 3:main], [
+            "-Dorg.gradle.appname=gradlew", "-classpath", str(android / "gradle/wrapper/gradle-wrapper.jar"),
+        ])
+        self.assertEqual(java_arguments[:5], [
+            "-Xmx64m", "-Xms64m", "-Djava.label=Local JVM", "-Xmx384m", "-Dgradle.label=Local Gradle",
+        ])
 
     def test_smart_test_uses_shared_python_and_falls_back_when_dependencies_are_missing(self):
         # 仅替换 Python 可执行文件，检查真正的验证入口如何选择环境和传递参数。

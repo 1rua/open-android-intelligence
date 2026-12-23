@@ -10,7 +10,7 @@ inputs:
     required: true
   app-sections:
     description: >-
-      变更涉及的 App 分组。日常 PR 保留手机组，完整 App 通道始终包含 core。
+      变更涉及的 App 分组。日常 PR 按需运行手机组和关键对话回归，完整 App 通道始终包含 core。
     required: false
     default: ''
   app-checks:
@@ -103,7 +103,9 @@ runs:
     # user.home 重定向到 apps/android/.gradle/robolectric-home，两处路径一并缓存，
     # 并按 lane 隔离键名避免轻量通道先命中后锁死完整 SDK 缓存。
     - name: Cache Robolectric runtime jars
-      if: inputs.lane != 'app-compile' || contains(inputs.app-sections, 'phone') || inputs.app-checks != ''
+      if: >-
+        inputs.lane != 'app-compile' || contains(inputs.app-sections, 'phone') ||
+        contains(inputs.app-sections, 'conversations') || inputs.app-checks != ''
       uses: actions/cache@v4
       with:
         path: |

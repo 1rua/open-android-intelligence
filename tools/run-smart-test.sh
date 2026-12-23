@@ -84,7 +84,18 @@ if [[ $level = gradle ]]; then
   cd apps/android
   if command -v flock >/dev/null; then
     mkdir -p "$toolchains"
-    exec flock --close "$toolchains/android-gradle-validation.lock" ./gradlew "$@"
+    # 先尝试立即获取锁。仅在竞争时提示排队，其他加锁错误直接返回。
+    exec {gradle_lock_fd}>>"$toolchains/android-gradle-validation.lock"
+    flock -n "$gradle_lock_fd" || {
+      lock_status=$?
+      if (( lock_status != 1 )); then exit "$lock_status"; fi
+      printf '共享 Gradle 锁正被占用，等待释放。\n' >&2
+      flock "$gradle_lock_fd"
+    }
+    printf '已获得共享 Gradle 锁，开始运行 Android 任务。\n' >&2
+    # 锁留在当前脚本中，防止 Gradle 的后台进程继承。
+    ./gradlew "$@" {gradle_lock_fd}>&-
+    exit
   fi
   exec ./gradlew "$@"
 fi

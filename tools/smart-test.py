@@ -183,6 +183,7 @@ def _component_checks(level: str, impact: Impact):
             "tools/test_smart_test.py", "tools/test_ci_planning.py", "tools/test_ci_android_planning.py",
             "tools/test_ci_workflow_wiring.py", "tools/test_android_ui_checks.py", "tools/test_android_jvm_reuse.py",
             "tools/test_android_app_performance.py", "tools/test_download_latest_apk.py",
+            "tools/test_developer_quality.py", "tools/e2e/test_streaming_acceptance.py",
             "tools/test_check_hardcoded_chinese.py",
             "tools/test_check_hardcoded_chinese_assertions.py", "tools/test_check_hardcoded_chinese_syntax.py",
             "tools/test_test_string_resources_integrity.py", "tools/test_verify_pr_source.py",
