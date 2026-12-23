@@ -56,7 +56,6 @@ internal fun RemoteRuntime.buildOnlineWorkspaceBinding(
         realAttachments::promptContent,
         mediaSource = mediaSource,
         onEvent = { key, event ->
-            local.mirror.commitNativeEvents(listOf(event))
             nativeNotificationInput(local.scope.profileId, local.scope.accountId, endpointId(key), event)?.let {
                 nativeConversationNotifications.accept(it)
             }
@@ -66,8 +65,17 @@ internal fun RemoteRuntime.buildOnlineWorkspaceBinding(
         },
         allocateProjectionRevision = local.mirror.openRemoteProjectionSource(),
         deviceNameProvider = { remoteDeviceName(context) },
+        // 一个工作区只提交一次，落盘后再通知各界面。独立生成终态不改动消息游标。
+        commitEvent = local::commitWorkspaceEvent,
     ).apply { bindCodexArchiveEvidence(local.mirror::readCodexArchiveEvidence) }
     return OnlineWorkspaceBinding(mediaSource, realAttachments, repo, attachmentDraftState)
+}
+
+private suspend fun LocalWorkspaceHandles.commitWorkspaceEvent(event: VerifiedConversationEvent, checkpoint: Boolean) {
+    if (checkpoint) {
+        mirror.applyAndCommit(event)
+        mirror.applyPendingMediaTransitions(media)
+    } else withContext(mirror.ioDispatcher) { mirror.commitNativeEvents(listOf(event)) }
 }
 
 private fun RemoteRuntime.matchesWorkspacePeer(target: RemoteRpcChannel, peer: AuthenticatedRemotePeer): Boolean = try {
@@ -245,7 +253,7 @@ private suspend fun RemoteRuntime.reattachWorkspaceOnline(
     swappable.mediaSource.attach(binding.mediaSource)
     swappable.attachments.attach(binding.attachments)
     swappable.catalog.attach(binding.repo.commandCatalog)
-    swappable.repository.attachOnline(MirroredConversationRepository(binding.repo, local.mirror, local.media))
+    swappable.repository.attachOnline(MirroredConversationRepository(binding.repo, local.mirror, local.media, eventCommitsByDelegate = true))
     if (assistantWorkspace == null) assistantWorkspace = buildAssistantWorkspace(local.scope, target.workspace, ownedScope)
     assistantIdentity = target.assistantIdentity()
     workspaceCatalogCache.saveSelection(target.workspace)

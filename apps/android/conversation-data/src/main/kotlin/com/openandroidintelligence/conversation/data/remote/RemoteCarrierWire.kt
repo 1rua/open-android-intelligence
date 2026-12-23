@@ -27,10 +27,14 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 
 /** 固定上游的三个 transfer carrier 使用同一分块格式，但 RPC 名称保持各自领域。 */
 internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val prefix: String) {
+    // 复用固定协议每个载体的传输上限，限制读取中和待确认关闭的分片总数。
+    private val streamTransfers = Semaphore(MAX_ACTIVE_STREAM_TRANSFERS)
+
     suspend fun call(
         envelope: JsonValue.JObject,
         transfer: Boolean = false,
@@ -127,7 +131,7 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
         val listener = launch(start = CoroutineStart.UNDISPATCHED) {
             collectMatchingFrames(queued, streamId, acceptsSessionId?.let { "session:$it" })
         }
-        val delivery = launch { forwardFrames(queued, valueField, diagnostics, ready) }
+        val delivery = launch { forwardFrames(queued, valueField, diagnostics, ready, streamId) }
         try {
             rpc.invoke("$prefix.stream.open", open(streamId))
             send(obj("type" to "remote-stream-ready"))
@@ -165,7 +169,7 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
 
     private suspend fun ProducerScope<JsonValue>.forwardFrames(
         queued: ReceiveChannel<RemoteRpcEvent>, valueField: String, diagnostics: RemoteStreamDiagnostics,
-        ready: CompletableDeferred<Unit>,
+        ready: CompletableDeferred<Unit>, streamId: String,
     ) {
         val endEvent = "$prefix.stream.closed"
         while (true) {
@@ -181,22 +185,35 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
                 return
             }
             val data = event.data
-            val value = data.at(valueField) ?: data.at("transfer")?.let { readStreamTransfer(it, diagnostics) }
+            val value = data.at(valueField) ?: data.at("transfer")?.let { descriptor ->
+                val decoded = readStreamTransfer(descriptor, diagnostics)
+                if (prefix == "harness.remote") decoded.harnessStreamValue(streamId) else decoded
+            }
                 ?: throw RemoteSessionException("REMOTE_INVALID_STREAM_FRAME")
             diagnostics.observeWait(WaitStage.CARRIER_SEND) { send(value) }
         }
     }
 
-    private suspend fun readStreamTransfer(descriptor: JsonValue, diagnostics: RemoteStreamDiagnostics): JsonValue =
-        try {
+    private suspend fun ProducerScope<JsonValue>.readStreamTransfer(descriptor: JsonValue, diagnostics: RemoteStreamDiagnostics): JsonValue {
+        val transferId = descriptor.requiredText("transferId")
+        streamTransfers.acquire()
+        return try {
             diagnostics.readTransfer { readTransfer(descriptor) }
         } finally {
-            closeAfterUse("TRANSFER_CLOSE") {
-                diagnostics.observeWait(WaitStage.TRANSFER_CLOSE) {
-                    rpc.invoke("$prefix.transfer.close", obj("transferId" to descriptor.requiredText("transferId")), timeoutMs = 5_000)
+            // 校验完成的帧可以立即交付。清理仍归属于原流和原连接，并在取消时收尾。
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    closeAfterUse("TRANSFER_CLOSE") {
+                        diagnostics.observeWait(WaitStage.TRANSFER_CLOSE) {
+                            rpc.invoke("$prefix.transfer.close", obj("transferId" to transferId), timeoutMs = 5_000)
+                        }
+                    }
+                } finally {
+                    streamTransfers.release()
                 }
             }
         }
+    }
 
     /** 关闭失败单独留痕，不能把已读完的分片或已完成的提交改判为未送达。 */
     private suspend fun closeAfterUse(reason: String, release: suspend () -> Unit) = withContext(NonCancellable) {
@@ -224,11 +241,20 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
 
     companion object {
         private const val STREAM_QUEUE_CAPACITY = 16
+        private const val MAX_ACTIVE_STREAM_TRANSFERS = 2
         private const val DIRECT_BYTES = 2 * 1024 * 1024
         private const val CHUNK_BYTES = 512 * 1024
         internal const val MAX_BYTES = 288 * 1024 * 1024
         private fun chunks(bytes: Int) = (bytes + CHUNK_BYTES - 1) / CHUNK_BYTES
     }
+}
+
+/** Harness 大帧是完整封套。交付前核对流身份并取出与直传相同的字段。 */
+private fun JsonValue.harnessStreamValue(streamId: String): JsonValue {
+    if (text("streamId") != streamId || flag("hasValue") != true || at("transfer") != null) {
+        throw RemoteSessionException("REMOTE_INVALID_STREAM_FRAME")
+    }
+    return at("value") ?: JsonValue.JNull
 }
 
 /** 分片字段必须是可无损转为整数的 JSON 数值。 */

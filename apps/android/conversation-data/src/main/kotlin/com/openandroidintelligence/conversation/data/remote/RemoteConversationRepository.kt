@@ -28,6 +28,7 @@ class RemoteConversationRepository(
     internal val prepareTimelineSnapshot: ((EndpointKey, String) -> ((RemoteReconciliationSnapshot) -> Unit)?)? = null,
     private val allocateProjectionRevision: (() -> Long)? = null,
     internal val deviceNameProvider: (suspend () -> String)? = null,
+    internal val commitEvent: (suspend (VerifiedConversationEvent, Boolean) -> Unit)? = null,
 ) : ConversationRepository, GenerationTracker, EventCommitBarrier, StreamHealthSource, MessageOutcomeQuery {
     internal val connectionScope = carrier.channel.scope
     internal val lifetime = SupervisorJob(parentScope.coroutineContext[Job])

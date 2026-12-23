@@ -75,7 +75,7 @@ internal fun RemoteRuntime.attachAssistantSurfaces(
             val repo = repository.openSurface(surface.active::get)
             surface.online = repo
             surface.catalog.attach(repo.commandCatalog)
-            surface.repo.attachOnline(MirroredConversationRepository(repo, mirror, media))
+            surface.repo.attachOnline(MirroredConversationRepository(repo, mirror, media, eventCommitsByDelegate = true))
             controller.applyOnlineCapabilities(repo.capabilities)
             controller
         }
@@ -156,8 +156,9 @@ private suspend fun RemoteRuntime.retireWorkspaceAssistants(workspace: Assistant
 }
 
 private suspend fun RemoteRuntime.releaseWorkspaceHandles(main: WorkbenchController?, owner: Job?, cleanup: RemoteWorkspaceCleanup) {
-    cleanup.close { main?.closeAndAwait() }
+    // 先停远端事件，工作台随后关闭共用的本地镜像。
     cleanup.close { repository?.close() }
+    cleanup.close { main?.closeAndAwait() }
     repository = null
     owner?.cancelAndJoin()
     swappableWorkspace = null

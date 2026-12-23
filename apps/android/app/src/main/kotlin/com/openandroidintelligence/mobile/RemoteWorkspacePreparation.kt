@@ -89,7 +89,7 @@ internal class RemoteWorkspacePreparation(
         if (binding != null) {
             mediaSource.attach(binding.mediaSource)
             attachments.attach(binding.attachments)
-            repository.attachOnline(MirroredConversationRepository(binding.repo, local.mirror, local.media))
+            repository.attachOnline(MirroredConversationRepository(binding.repo, local.mirror, local.media, eventCommitsByDelegate = true))
             catalog.attach(binding.repo.commandCatalog)
         }
         return SwappableWorkspaceHandles(repository, attachments, mediaSource, catalog)
@@ -114,8 +114,8 @@ internal class RemoteWorkspacePreparation(
     suspend fun discardOnline() = withContext(NonCancellable) {
         val cleanup = RemoteWorkspaceCleanup()
         try {
-            cleanup.close { controller?.close() }
             cleanup.close { online?.repo?.close() }
+            cleanup.close { controller?.close() }
             cleanup.close { online?.mediaSource?.close() }
             discardLocalResources(cleanup)
         } finally {

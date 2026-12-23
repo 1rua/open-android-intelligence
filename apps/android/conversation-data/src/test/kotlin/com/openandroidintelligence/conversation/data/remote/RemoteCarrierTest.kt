@@ -8,6 +8,7 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
+import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.Base64
 import kotlin.test.assertFailsWith
@@ -23,9 +24,9 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class RemoteCarrierTest {
-    private class Channel : RemoteRpcChannel {
+    private class Channel(extraCapabilities: Set<String> = emptySet()) : RemoteRpcChannel {
         override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "connection", 1)
-        override val capabilities = setOf("harness.remote.v3", "codex.appserver.v1", "agent.acp.v1", "agent.acp.hermes.v1")
+        override val capabilities = setOf("harness.remote.v3", "codex.appserver.v1", "agent.acp.v1", "agent.acp.hermes.v1") + extraCapabilities
         override val events = MutableSharedFlow<RemoteRpcEvent>()
         val calls = mutableListOf<Pair<String, JsonValue.JObject>>()
         var result: suspend (String, JsonValue.JObject) -> JsonValue = { _, _ -> obj() }
@@ -287,6 +288,34 @@ class RemoteCarrierTest {
             AcpSessionCarrier(channel, "hermes").history("same", PageRequest())
             fail("应保留宿主错误")
         } catch (failure: RemoteSessionException) { assertEquals("HOST_BUSY", failure.code) }
+    }
+
+    @Test fun `Harness 公开订阅解开并交付同流的分片快照`() = runTest {
+        val channel = Channel(setOf("harness.remote.stream.transfer.v1"))
+        val snapshot = obj("type" to "snapshot", "cursor" to 42)
+        var payload = byteArrayOf()
+        channel.result = { method, request ->
+            when (method) {
+                "harness.remote.stream.open" -> {
+                    if (request.text("endpoint") == "session/follow") {
+                        assertTrue(request.flag("transferFrames") == true)
+                        val streamId = request.requiredText("streamId")
+                        payload = Json.canonical(obj("streamId" to streamId, "hasValue" to true, "value" to snapshot)).encodeToByteArray()
+                        channel.events.emit(RemoteRpcEvent("harness.remote.frame", obj(
+                            "streamId" to streamId, "hasValue" to true, "transfer" to obj(
+                                "kind" to "chunked", "transferId" to "t", "totalBytes" to payload.size, "totalChunks" to 1,
+                            ),
+                        )))
+                    }
+                    obj()
+                }
+                "harness.remote.transfer.read" -> obj("transferId" to "t", "index" to 0,
+                    "data" to Base64.getEncoder().encodeToString(payload))
+                else -> obj()
+            }
+        }
+        val frame = HarnessSessionCarrier(channel).follow("S").first { it.text("type") != "remote-stream-ready" }
+        assertEquals(Json.canonical(snapshot), Json.canonical(frame))
     }
 
     @Test fun `transfer校验块顺序与规范Base64并最终关闭`() = runTest {

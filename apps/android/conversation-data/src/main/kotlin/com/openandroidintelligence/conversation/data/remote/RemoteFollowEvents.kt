@@ -143,7 +143,7 @@ internal suspend fun RemoteConversationRepository.settleFollowTurnEnd(id: String
     current()
     val event = terminal.toRemoteTurnEvent(id) ?: return
     if (publishedTurnTerminals.add(id to terminal.generationId)) {
-        eventSubscribers.observeOnEvent { onEvent(workspace.endpoint.key, event) }
+        acceptRepositoryEvent(event, checkpoint = false)
     }
 }
 
@@ -197,7 +197,14 @@ internal suspend fun RemoteConversationRepository.publish(id: String, event: Ver
                 event.message.id, clientId.value, ConversationId(id)))
         }
     }
-    eventSubscribers.observeOnEvent { onEvent(workspace.endpoint.key, event) }
+    acceptRepositoryEvent(event, checkpoint = true)
     current()
     eventSubscribers.publish(event)
+}
+
+private suspend fun RemoteConversationRepository.acceptRepositoryEvent(event: VerifiedConversationEvent, checkpoint: Boolean) {
+    eventSubscribers.observeOnEvent {
+        commitEvent?.invoke(event, checkpoint)
+        onEvent(workspace.endpoint.key, event)
+    }
 }

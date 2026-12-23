@@ -110,20 +110,31 @@ internal fun EncryptedConversationMirror.projectUpsert(event: VerifiedConversati
     if (event.revision == known.revision && known.tombstoned) {
         return VerifiedConversationEvent.TimelineTombstoned(event.eventId,event.occurredAt,rawMessage.id,event.revision,rawMessage.conversationId)
     }
-    if (!acceptsBodyRevision(id, rawMessage, event.revision, known)) return null
+    if (!acceptsBodyRevision(id, rawMessage, event, known)) return null
     return displayUpsert(event, rawMessage, id)
 }
 
-private fun EncryptedConversationMirror.acceptsBodyRevision(id: String, rawMessage: TimelineMessage, revision: Long, known: ContentRevision): Boolean {
+private fun EncryptedConversationMirror.acceptsBodyRevision(
+    id: String, rawMessage: TimelineMessage, event: VerifiedConversationEvent.TimelineUpsert, known: ContentRevision,
+): Boolean {
+    val revision = event.revision
     val visible = rawMessage.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE
     if (known.tombstoned && visible) return false
     if (revision < known.revision) {
-        val verifiesOldBody = visible && timeline(id)?.messages?.any {
-            it.id == rawMessage.id && it.bodyOrigin == MessageBodyOrigin.UNVERIFIED
-        } == true
-        if (!verifiesOldBody) return false
+        if (!canDeliverOlderUpsert(id, rawMessage, event, known.revision, visible)) return false
     }
     return revision >= projectionRetraction(id, rawMessage.id) && !isLateFailedStreaming(id, rawMessage)
+}
+
+private fun EncryptedConversationMirror.canDeliverOlderUpsert(
+    id: String, row: TimelineMessage, event: VerifiedConversationEvent.TimelineUpsert, currentRevision: Long, visible: Boolean,
+): Boolean {
+    if (!visible) return false
+    val stored = documents.readTimelineRow(id, row.id) ?: return false
+    if (stored.bodyOrigin == MessageBodyOrigin.UNVERIFIED) return true
+    // 镜像可先于慢订阅者写入后续分片，仍允许同一回复的较早前缀依原顺序显示。
+    return event.presentationOrigin == StreamPresentationOrigin.LIVE && event.projectionRetractions.isEmpty() &&
+        row.contentRevision == event.revision && stored.contentRevision == currentRevision && row.isCumulativeTextPrefixOf(stored)
 }
 
 private fun EncryptedConversationMirror.displayUpsert(event: VerifiedConversationEvent.TimelineUpsert, rawMessage: TimelineMessage, id: String?): VerifiedConversationEvent? {
