@@ -4,6 +4,9 @@ import androidx.compose.runtime.snapshots.Snapshot
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin.LIVE
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin.SNAPSHOT
+import com.openandroidintelligence.conversation.model.MessageReasoning
+import com.openandroidintelligence.conversation.state.ConversationReadingProgress
+import com.openandroidintelligence.conversation.state.ReplyReadingMark
 import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import org.junit.Assert.*
@@ -160,6 +163,32 @@ class StreamingReviewPresentationRegistryTest {
         registry.accept(listOf(entry), true, 0, GenerationState.COMPLETED)
         assertNull(registry.frameFor(entry))
         assertFalse(registry.hasPending)
+    }
+
+    @Test fun 最近阅读记录不在历史页且没有可比较序号时仍直接展示历史() {
+        val previous = ReplyReadingMark("missing", null, null, 50, "previous-digest")
+        val reading = TimelineReadingPlayback(ConversationReadingProgress(listOf(previous))) { _, _ -> }
+        val historical = reply("历史正文".repeat(100)).copy(isStreaming = false,
+            presentation = StreamPresentationMetadata(SNAPSHOT, 1))
+        val prepared = reading.prepare(listOf(historical))
+        val registry = StreamingPresentationRegistry(prepared)
+        registry.reading = reading
+        registry.accept(prepared, true, 0)
+
+        assertNull(registry.frameFor(historical))
+        assertFalse(registry.hasPending)
+    }
+
+    @Test fun 延迟报告的旧思考前缀不能覆盖已经确认的较长阅读位置() {
+        val thought = "先思考再执行"
+        val entry = reply("").copy(reasoning = listOf(MessageReasoning("r", thought, 0, false)))
+        val reading = TimelineReadingPlayback(null) { _, _ -> }
+        reading.prepare(listOf(entry))
+        val key = "reply:thought:0"
+        reading.thoughtDrawn(key, thought, thought)
+        reading.thoughtDrawn(key, "先思考", thought)
+
+        assertEquals(thought.length, reading.thoughtOffset(key, thought))
     }
 
     private fun reply(text: String, key: String = "reply") = TimelineEntry(key, "assistant", text, false, 1, false, null,

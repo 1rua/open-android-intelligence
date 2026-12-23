@@ -77,7 +77,7 @@ private fun parseState(root: JSONObject): AssistantStateDto = AssistantStateDto(
     draft = root.stringOrEmpty("draft"),
     activeThread = root.stringOrNull("activeThread"),
     questionNavigationEpoch = (root.opt("questionNavigationEpoch") as? Number)?.toLong()?.takeIf { it >= 0L },
-    reading = root.optJSONObject("reading")?.toReadingState(),
+    reading = root.optJSONObject("reading")?.decodeReadingState(),
     agentQuestions = root.optJSONArray("agentQuestions").objects().mapNotNull { question ->
         runCatching { question.toQuestionCard() }.getOrNull()
     }.filter { it.conversationId == root.stringOrNull("activeThread") },

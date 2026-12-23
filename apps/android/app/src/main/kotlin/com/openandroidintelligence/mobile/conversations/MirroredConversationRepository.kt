@@ -137,12 +137,18 @@ class MirroredConversationRepository(private val delegate: ConversationRepositor
         return page
     }
     override fun observeEvents(scope: ConversationScope) = flow {
-        if (media != null) mirror.applyPendingMediaTransitions(media)
+        if (media != null) {
+            if (eventCommitsByDelegate) mirror.applyPendingStreamMedia(media) else mirror.applyPendingMediaTransitions(media)
+        }
         delegate.observeEvents(scope).collect { event ->
             inFlightEventCommits.update { it + 1 }
             try {
-                prepareEventForProjection(event)
-                mirror.projectEvent(event)?.let { emit(it) }
+                if (eventCommitsByDelegate) {
+                    mirror.projectQueuedEvent(event).forEach { emit(it) }
+                } else {
+                    prepareEventForProjection(event)
+                    mirror.projectEvent(event)?.let { emit(it) }
+                }
             } finally {
                 inFlightEventCommits.update { (it - 1).coerceAtLeast(0) }
             }
@@ -150,7 +156,6 @@ class MirroredConversationRepository(private val delegate: ConversationRepositor
     }
 
     private suspend fun prepareEventForProjection(event: VerifiedConversationEvent) {
-        if (eventCommitsByDelegate) return
         val streaming = isStreamingAssistantEvent(event)
         val now = clock()
         val intervalNanos = streamingPersistIntervalMillis * 1_000_000L

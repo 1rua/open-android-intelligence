@@ -333,7 +333,10 @@ private fun WorkbenchTimelineArea(config: WorkbenchMainPaneConfig, modifier: Mod
 
 private fun visibleWorkbenchTimeline(state: WorkbenchUiState, handles: WorkbenchTimelineHandles): Loadable<List<TimelineEntry>> {
     val displayed = state.displayedTimeline
-    if (displayed is Loadable.Ready) return displayed
+    if (displayed is Loadable.Ready) {
+        if (handles.readingLoading && state.openingSubmissionRows.isEmpty() && state.agentQuestions.isEmpty()) return Loadable.Loading
+        return displayed
+    }
     return if (handles.hasDiffOnlyHistory || state.agentQuestions.isNotEmpty()) Loadable.Ready(handles.entries) else displayed
 }
 
@@ -369,7 +372,8 @@ private fun WorkbenchHistoryRows(
     val handles = config.handles
     LazyColumn(
         state = handles.listState,
-        modifier = Modifier.fillMaxSize().then(handles.firstFrameModifier).testTag("chat-timeline"),
+        modifier = Modifier.fillMaxSize().then(if (handles.readingLoading) Modifier else handles.firstFrameModifier)
+            .testTag("chat-timeline"),
         contentPadding = PaddingValues(
             start = Dimensions.TimelineHorizontal,
             end = Dimensions.TimelineHorizontal,

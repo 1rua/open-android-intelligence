@@ -116,7 +116,9 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
     }
 
     private suspend fun emit(event: String, field: String, frame: JsonValue) {
-        events.emit(RemoteRpcEvent(event, obj("streamId" to stream.await(), field to frame)))
+        val data = if (field == "value") obj("streamId" to stream.await(), "hasValue" to true, "value" to frame)
+            else obj("streamId" to stream.await(), field to frame)
+        events.emit(RemoteRpcEvent(event, data))
     }
 
     private suspend fun acpUpdate(kind: String, vararg pairs: Pair<String, Any?>) {

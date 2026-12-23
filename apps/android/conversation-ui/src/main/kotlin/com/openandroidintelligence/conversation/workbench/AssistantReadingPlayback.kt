@@ -10,14 +10,12 @@ import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.state.ConversationReadingProgress
-import com.openandroidintelligence.ui.design.LocalMotionPolicy
-import com.openandroidintelligence.ui.design.isReduced
-import kotlinx.coroutines.delay
 
 /** 助手跨进程取得共享进度后才开始呈现正文，实际排版回调仍共用工作台逻辑。 */
 class AssistantReadingPlayback internal constructor(
     val entries: List<TimelineEntry>,
     val presentations: StreamingPresentationRegistry,
+    val ready: Boolean,
 )
 
 private class ReadingSender(var save: ((ConversationReadingProgress, Boolean) -> Unit)?)
@@ -32,6 +30,7 @@ fun rememberAssistantReadingPlayback(
 ): AssistantReadingPlayback {
     val active = binding?.takeIf { it.target.conversationId == threadId }
     val owner = active?.target ?: threadId
+    val waiting = active?.state?.loading == true
     val loaded = active?.state?.let { it.available && !it.loading } == true
     // 旧会话销毁时只能回传给原身份，即便同一组合已收到新会话。
     val sender = remember(owner) { ReadingSender(active?.save) }
@@ -44,14 +43,19 @@ fun rememberAssistantReadingPlayback(
     reading?.canRecord = { entry -> entry.key !in active?.incompleteKeys.orEmpty() }
     reading?.canRecordThought = { entry -> entry.key !in active?.incompleteThoughtKeys.orEmpty() }
     DisposableEffect(reading) { onDispose { reading?.flush() } }
-    SideEffect {
-        if (active?.state?.emptyConversation == true && entries.isEmpty()) reading?.openedEmpty()
-    }
     val restored = rememberAssistantPrefetch(entries, active?.incompleteKeys.orEmpty(), reading)
     val prepared = prepareAssistantReadingEntries(restored, active, reading, interactive)
-    val presentations = rememberStreamingPresentations(prepared, owner, generation = generation)
+    // 进度加载完成后的首帧是初始阅读基线，已收正文和思考不从头重播。
+    val presentations = rememberStreamingPresentations(prepared, owner to waiting, generation = generation)
     presentations.reading = reading
-    return remember(prepared, presentations) { AssistantReadingPlayback(prepared, presentations) }
+    val sharedProgress = active?.state?.progress
+    LaunchedEffect(presentations, sharedProgress) { presentations.mergeAvailableProgress(sharedProgress) }
+    SideEffect {
+        if (active?.state?.emptyConversation == true) {
+            if (entries.isEmpty()) reading?.openedEmpty() else reading?.openedQuestions(entries)
+        }
+    }
+    return remember(prepared, presentations, waiting) { AssistantReadingPlayback(prepared, presentations, ready = !waiting) }
 }
 
 /** 展开前已经收到的实时正文可以续读，只有展开后到达的后缀继续按实时来源呈现。 */
@@ -88,18 +92,10 @@ private fun prepareAssistantReadingEntries(
     interactive: Boolean,
 ): List<TimelineEntry> {
     val incomplete = binding?.incompleteKeys.orEmpty()
-    val prepared = remember(entries, reading, incomplete, binding?.state?.loading) {
+    val prepared = remember(entries, reading, reading?.sharedRevision, incomplete, binding?.state?.loading) {
         prepareAssistantSnapshot(entries, reading, incomplete, binding?.state?.loading == true)
     }
-    val next = reading?.nextKey
-    val reduced = LocalMotionPolicy.current.isReduced
-    LaunchedEffect(reading, next, reduced) {
-        if (reading != null && next != null) {
-            if (!reduced) delay(reading.turnDelayMillis)
-            reading.revealTurn(next)
-        }
-    }
-    return reading?.visible(prepared, interactive || reduced || incomplete.isNotEmpty()) ?: prepared
+    return rememberReadingTurns(reading, prepared, interactive || incomplete.isNotEmpty())
 }
 
 private fun prepareAssistantSnapshot(

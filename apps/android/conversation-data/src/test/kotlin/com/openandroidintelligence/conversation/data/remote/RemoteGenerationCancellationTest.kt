@@ -359,8 +359,10 @@ class RemoteGenerationCancellationTest {
                 "type" to "turn/end", "data" to obj("reason" to obj("kind" to "completed"))))
                 else obj("method" to "session/update", "params" to obj("sessionId" to nativeSession,
                     "update" to obj("sessionUpdate" to "prompt_completed", "stopReason" to "end_turn")))
-            channel.events.emit(RemoteRpcEvent("$prefix.frame", obj("streamId" to channel.streamIds.getValue(prefix),
-                (if (backend == "harness") "value" else "frame") to terminal)))
+            val stream = channel.streamIds.getValue(prefix)
+            val data = if (backend == "harness") obj("streamId" to stream, "hasValue" to true, "value" to terminal)
+                else obj("streamId" to stream, "frame" to terminal)
+            channel.events.emit(RemoteRpcEvent("$prefix.frame", data))
             runCurrent()
             val second = repo.submitMessage(local, OutgoingMessage(ClientMessageId("second"), "二")); runCurrent()
             stale { repo.cancelGeneration(local, first.generationId!!, "cancel-first") }

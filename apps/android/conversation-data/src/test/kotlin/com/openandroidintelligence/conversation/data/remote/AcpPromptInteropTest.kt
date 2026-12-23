@@ -11,6 +11,7 @@ import com.openandroidintelligence.conversation.ports.MessageBatch
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.PendingDeliveryState
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
@@ -39,7 +40,6 @@ import org.junit.Test
 class AcpPromptInteropTest {
     private val scope = ConversationScope("profile", "host", "account", "install")
     private val resumed = RemoteLocalIds.encode("history")
-
     @Test fun `合并后的 ACP 正文达到协议上限时仍完整提交且只有一个设备来源`() = runTest {
         val host = Host("opencode")
         val repository = repository(host, deviceNameProvider = { "手机" })
@@ -60,7 +60,6 @@ class AcpPromptInteropTest {
             repository.close()
         }
     }
-
     @Test fun `ACP 文本和块数都已达上限时优先完整派发用户内容`() = runTest {
         val host = Host("opencode")
         val paths = (1..15).map { "./附件-$it.md" }
@@ -79,7 +78,6 @@ class AcpPromptInteropTest {
             repository.close()
         }
     }
-
     @Test fun `ACP 手机来源拆成实时分片也不显示，回读历史仍只显示一条原稿`() = runTest {
         val host = Host("hermes")
         val updates = mutableListOf<List<MessagePart>>()
@@ -110,7 +108,6 @@ class AcpPromptInteropTest {
             repository.close()
         }
     }
-
     @Test fun `ACP 归档的两段正文接管同轮聚合流并保留独立的用户回显`() = runTest {
         val host = Host("hermes").apply {
             promptEchoes = listOf(
@@ -137,12 +134,46 @@ class AcpPromptInteropTest {
             repository.close()
         }
     }
-
+    @Test fun `更换连接后只撤下已由完整归档覆盖的同轮临时聚合行`() = runTest {
+        val host = Host("hermes").apply {
+            promptEchoes = listOf(messageChunk("user_message_chunk", "user", "先检查", "u"),
+                messageChunk("agent_message_chunk", "model", "正在检查。已检查。"))
+        }
+        val prior = linkedMapOf<String, TimelineMessage>()
+        val live = repository(host, onEvent = { event ->
+            if (event is VerifiedConversationEvent.TimelineUpsert) prior[event.message.id] = event.message
+        })
+        live.submitMessage(resumed, OutgoingMessage(ClientMessageId("acp-local"), "先检查"))
+        runCurrent()
+        live.close()
+        val aggregate = prior.values.single { it.localPlaceholder && it.sender == "assistant" }
+        val delivered = mutableListOf<VerifiedConversationEvent>()
+        val saved = prior.values.toList() + aggregate.copy(id = "other", localPlaceholder = false)
+        val reopened = repository(host, prior = saved, onEvent = { delivered.add(it) })
+        try {
+            host.historyRecords = listOf(archiveMessage(0, "user", "remote-acp-user:message:u", "先检查"),
+                archiveMessage(1, "assistant", "archive-progress", "正在检查。"))
+            assertTrue(reopened.timeline(resumed, PageRequest()).projectionRetractions.isEmpty())
+            host.historyRecords += archiveMessage(2, "assistant", "archive-final", "已检查。")
+            reopened.fetchReconciliationSnapshot(resumed)
+            assertTrue(delivered.none { it is VerifiedConversationEvent.TimelineTombstoned && it.messageId == aggregate.id })
+            repeat(2) { assertEquals(setOf(aggregate.id), reopened.timeline(resumed, PageRequest()).projectionRetractions.keys) }
+        } finally { reopened.close() }
+        val interrupted = saved.map { if (it.id == aggregate.id) it.copy(state = "STREAMING") else it }
+        val retry = repository(host, prior = interrupted)
+        try {
+            assertTrue(retry.timeline(resumed, PageRequest()).projectionRetractions.isEmpty())
+            host.running = false
+            assertEquals(setOf(aggregate.id), retry.timeline(resumed, PageRequest()).projectionRetractions.keys)
+        } finally { retry.close() }
+        val ambiguous = repository(host, prior = saved + aggregate.copy(id = "remote-acp-stream:other"))
+        try { assertTrue(ambiguous.timeline(resumed, PageRequest()).projectionRetractions.isEmpty()) }
+        finally { ambiguous.close() }
+    }
     private fun messageChunk(kind: String, source: String, text: String, id: String? = null) = obj(
         "sessionUpdate" to kind, "messageId" to id,
         "content" to obj("type" to "text", "text" to text, "source" to obj("kind" to source)),
     )
-
     private fun archiveMessage(seq: Int, role: String, id: String, text: String, turnId: String = "request:acp-local"): JsonValue {
         val source = if (role == "user") "user" else "model"
         return obj("type" to "event", "event" to obj("seq" to seq, "type" to "$role/message", "data" to obj(
@@ -151,7 +182,6 @@ class AcpPromptInteropTest {
                 "content" to listOf(obj("type" to "text", "text" to text, "source" to obj("kind" to source)))),
         )))
     }
-
     @Test fun `新建 ACP 会话通过严格 Host 校验且先到的终态只结算一次`() = runTest {
         for (backend in listOf("opencode", "hermes")) {
             val receiptReady = CompletableDeferred<Unit>()
@@ -175,7 +205,6 @@ class AcpPromptInteropTest {
             }
         }
     }
-
     @Test fun `冷历史 ACP 会话按能力在发送进程加载一次且附件仍走分块`() = runTest {
         for (backend in listOf("opencode", "hermes")) {
             val host = Host(backend)
@@ -200,7 +229,6 @@ class AcpPromptInteropTest {
             }
         }
     }
-
     @Test fun `Host 不声明加载能力时仍使用既有发送会话`() = runTest {
         val host = Host("hermes", supportsLoad = false)
         val repository = repository(host)
@@ -213,7 +241,6 @@ class AcpPromptInteropTest {
             repository.close()
         }
     }
-
     @Test fun `加载被拒绝保留未送达诊断且再次发送前重新准备`() = runTest {
         val host = Host("hermes").apply { rejectLoad = true }
         val observed = mutableListOf<VerifiedConversationEvent>()
@@ -252,7 +279,6 @@ class AcpPromptInteropTest {
             repository.close()
         }
     }
-
     @Test fun `加载期间停止当前轮次后只派发已排队的下一条`() = runTest {
         val loaded = CompletableDeferred<Unit>()
         val host = Host("opencode").apply { sessionLoadReady = loaded }
@@ -285,7 +311,6 @@ class AcpPromptInteropTest {
             repository.close()
         }
     }
-
     @Test fun `准备中的 ACP 发送不被历史回放或迟到的终态结算`() = runTest {
         val load = CompletableDeferred<Unit>()
         val host = Host("opencode").apply { sessionLoadReady = load }
@@ -308,7 +333,6 @@ class AcpPromptInteropTest {
             repository.close()
         }
     }
-
     @Test fun `分块结束前到达的旧 ACP 终态不能确认新消息`() = runTest {
         val chunkReady = CompletableDeferred<Unit>()
         val host = Host("opencode").apply { transferChunkReady = chunkReady }
@@ -331,7 +355,6 @@ class AcpPromptInteropTest {
             repository.close()
         }
     }
-
     @Test fun `ACP 模型达到限额或拒绝后正常结束本轮`() = runTest {
         for (reason in listOf("max_tokens", "max_turn_requests", "refusal")) {
             val host = Host("opencode").apply { stopReason = reason }
@@ -345,10 +368,10 @@ class AcpPromptInteropTest {
             }
         }
     }
-
     private suspend fun TestScope.repository(
         host: Host,
         active: () -> String = { resumed },
+        prior: List<TimelineMessage> = emptyList(),
         onEvent: (VerifiedConversationEvent) -> Unit = {},
         deviceNameProvider: (suspend () -> String)? = null,
         attachmentContent: suspend (String, String) -> List<JsonValue> = { _, _ ->
@@ -359,7 +382,7 @@ class AcpPromptInteropTest {
         val carrier = AcpSessionCarrier(host, host.backend)
         return RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, active,
             attachmentContent = attachmentContent,
-            onEvent = { _, event -> onEvent(event) }, deviceNameProvider = deviceNameProvider)
+            onEvent = { _, event -> onEvent(event) }, deviceNameProvider = deviceNameProvider, readPriorStreams = { prior })
     }
 
     /** 对照 Host 的严格允许字段、分块封装及独立历史读取进程。 */
@@ -378,6 +401,7 @@ class AcpPromptInteropTest {
         var transferChunkReady: CompletableDeferred<Unit>? = null
         var promptEchoes: List<JsonValue> = emptyList()
         var historyRecords: List<JsonValue> = emptyList()
+        var running: Boolean? = null
         var promptReceiptReady: CompletableDeferred<Unit>? = null
 
         override suspend fun close() = Unit
@@ -418,7 +442,7 @@ class AcpPromptInteropTest {
                 }
                 "dsh/sessionHistory" -> {
                     assertEquals(obj("sessionId" to "history", "backend" to backend).fields.toMap(), params.fields.toMap())
-                    obj("events" to historyRecords)
+                    obj("events" to historyRecords, "running" to running)
                 }
                 "session/load" -> {
                     assertEquals(obj("sessionId" to "history", "backend" to backend).fields.toMap(), params.fields.toMap())

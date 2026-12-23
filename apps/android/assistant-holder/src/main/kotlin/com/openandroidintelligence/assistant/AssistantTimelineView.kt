@@ -111,12 +111,12 @@ internal fun AssistantTimelineView(
     ready: Boolean = true,
     reading: AssistantReadingBinding? = null,
 ) {
-    val isThinking = generation.isGenerating() && entries.none { !it.isUser && it.isStreaming }
     val playback = rememberAssistantReadingPlayback(entries, threadId, reading, generation)
+    val isThinking = playback.ready && generation.isGenerating() && entries.none { !it.isUser && it.isStreaming }
     val content = rememberAssistantTimelineContent(playback.entries, previews, threadId, generation, generationId, turnFileChangesByGeneration)
     val timing = rememberExecutionTimingStore(threadId = threadId)
     val presentations = playback.presentations
-    val toolCardRevealTracker = rememberToolCardRevealTracker(threadId, content.displayItems, ready = ready)
+    val toolCardRevealTracker = rememberToolCardRevealTracker(threadId, content.displayItems, ready = ready && playback.ready)
     val state = listState ?: rememberLazyListState()
     val follow = rememberTimelineFollowController(state, threadId, content.displayItems, isThinking)
     val fileDiffSheetState = rememberFileDiffSheetState()
@@ -149,7 +149,7 @@ internal fun AssistantTimelineView(
                 onRequestOriginalAttachment = onRequestOriginalAttachment,
                 onOpenAttachmentPreview = openPreview,
                 onOpenFileDiff = onOpenFileDiff ?: openHostFileDiff,
-                emptyContent = emptyContent,
+                emptyContent = if (playback.ready) emptyContent else ({ AssistantTimelineLoading() }),
             )
         }
     }

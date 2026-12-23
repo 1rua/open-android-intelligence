@@ -306,6 +306,40 @@ class ThoughtCursorAndRevealTest : ThoughtStreamingUIFixture() {
         assertTrue(after in (seen + 1)..(seen + 65), "重新显示前后台进度 $seen 和 $after")
     }
 
+    @Test fun 收起期间收到的实时思考再展开时从已看位置继续() {
+        val key = "turn_r5:thought:0"
+        val entries = mutableStateOf(emptyList<TimelineEntry>())
+        val reading = TimelineReadingPlayback(null) { _, _ -> }
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            val current = entries.value
+            val registry = rememberStreamingPresentations(current, "thought-toggle")
+            registry.reading = reading
+            MaterialTheme {
+                current.firstOrNull()?.let { entry ->
+                    MarkdownThoughtBlockView(TimelineBlock.ThoughtBlock(entry.reasoning.first().text, false),
+                        isStreaming = true, thoughtKey = key, presentations = registry)
+                }
+            }
+        }
+        compose.mainClock.advanceTimeBy(32)
+        compose.runOnIdle { entries.value = reading.prepare(listOf(streamingThought("推".repeat(100)))) }
+        compose.waitUntil(3_000) {
+            compose.mainClock.advanceTimeByFrame()
+            visibleCharText('推').length == 100
+        }
+        compose.onNodeWithText("正在思考", substring = true).performClick()
+        compose.runOnIdle { entries.value = reading.prepare(listOf(streamingThought("推".repeat(420)))) }
+        compose.mainClock.advanceTimeBy(6_000)
+        compose.onNodeWithText("正在思考", substring = true).performClick()
+        compose.waitUntil(3_000) {
+            compose.mainClock.advanceTimeByFrame()
+            visibleCharText('推').isNotEmpty()
+        }
+        val reopened = visibleCharText('推').length
+        assertTrue(reopened in 100..150, "再次展开的首段只应包含此前看过的 100 字及少量续写，实际为 $reopened 字")
+    }
+
     private fun streamingThought(thoughtText: String): TimelineEntry {
         return TimelineEntry(
             key = "turn_r5",

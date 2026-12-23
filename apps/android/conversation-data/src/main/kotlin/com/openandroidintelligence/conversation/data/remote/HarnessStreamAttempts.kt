@@ -10,7 +10,7 @@ internal fun RemoteTimelineProjection.assistantSnapshot(entry: JsonValue, source
     val rowId = "remote-stream:$attempt"
     if (!allowsEnvelope || !visibleSnapshot(entry)) {
         hiddenAttempts += attempt
-        return harnessAttemptSegments.rowIds(attempt).flatMap { hideTimelineRow(it, source) }
+        return hideHarnessAttempt(attempt, source)
     }
     val content = AssistantContent()
     val snapGen = entry.nonBlankText("turnId") ?: entry.number("turn")?.toString() ?: generationId
@@ -42,7 +42,7 @@ internal fun RemoteTimelineProjection.assistantActiveAttempt(
     val content = AssistantContent()
     if (!allowsEnvelope || !RemoteBodyVisibility.allowsAssistantBody(activeAttempt)) {
         hiddenAttempts += attemptId
-        return harnessAttemptSegments.rowIds(attemptId).flatMap { hideTimelineRow(it, source) }
+        return hideHarnessAttempt(attemptId, source)
     }
     val ownerUpdates = mutableListOf<VerifiedConversationEvent>()
 
@@ -156,7 +156,7 @@ internal fun RemoteTimelineProjection.assistantStream(frame: JsonValue, source: 
     }
     if (attempt in hiddenAttempts) {
         if (frame.text("type") == "end") hiddenAttempts.remove(attempt)
-        return harnessAttemptSegments.rowIds(attempt).flatMap { hideTimelineRow(it, source) }
+        return hideHarnessAttempt(attempt, source)
     }
     when (frame.text("type")) {
         "start" -> startAttempt(attempt, frame, source)
@@ -204,6 +204,11 @@ private fun RemoteTimelineProjection.hiddenAttemptStart(frame: JsonValue, envelo
     frame.text("type") == "start" &&
         (!RemoteBodyVisibility.allowsAssistantBody(envelope) || !RemoteBodyVisibility.allowsAssistantBody(frame))
 
+private fun RemoteTimelineProjection.hideHarnessAttempt(attempt: String, source: Source): List<VerifiedConversationEvent> =
+    harnessAttemptSegments.rowIds(attempt).flatMap {
+        hideTimelineRow(it, source, mayBeArchived = harnessAttemptSegments.restoredRow(attempt, it) != null)
+    }
+
 private fun RemoteTimelineProjection.projectHarnessAttempt(
     attempt: String, content: AssistantContent, source: Source, turn: String?,
 ): List<VerifiedConversationEvent> {
@@ -215,9 +220,10 @@ private fun RemoteTimelineProjection.projectHarnessAttempt(
             toolOwnerMessageId[step.stepId] = id
         }
         val previous = rows[id]
-        if (previous == null && !section.hasBlocks()) return@flatMap emptyList()
+        if (previous == null && harnessAttemptSegments.restoredRow(attempt, id) == null && !section.hasBlocks()) return@flatMap emptyList()
         val phase = ReplyPhase.PROGRESS.takeIf { id != tail }
-        val events = upsertContent(id, section, source, explicitGeneration = turn, phase = phase)
+        val position = harnessReplyAttempts.position(attempt, section.blockKeys())
+        val events = upsertContent(id, section, source, explicitGeneration = turn, phase = phase, attemptPosition = position)
         if (sections.size == 1) events else events.withoutUnchangedHarnessSegment(previous)
     }
 }
@@ -245,7 +251,7 @@ internal fun RemoteTimelineProjection.replaceHarnessAttempt(
     attempt: String, archive: VerifiedConversationEvent.TimelineUpsert, source: Source,
 ): List<VerifiedConversationEvent> {
     val current = archive.currentHarnessArchive(rows) ?: return emptyList()
-    val preceding = harnessAttemptSegments.frozenRows(attempt).mapNotNull(rows::get)
+    val preceding = harnessAttemptSegments.preceding(attempt, rows)
     harnessAttemptSegments.rememberArchive(current.message.id, preceding)
     val tail = rows[harnessAttemptSegments.tail(attempt)]
     val suffix = harnessAttemptSegments.omitArchivedPrefix(current.message)

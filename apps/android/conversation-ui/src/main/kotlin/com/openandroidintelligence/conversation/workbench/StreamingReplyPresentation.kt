@@ -21,7 +21,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.findViewTreeLifecycleOwner
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.state.ConversationReadingProgress
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.conversation.state.WorkbenchUiState
 import com.openandroidintelligence.conversation.theme.LocalStreamingHapticFeedbackEnabled
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
@@ -33,6 +36,7 @@ fun rememberStreamingPresentations(
     owner: Any?,
     enabled: Boolean = true,
     generation: GenerationState? = null,
+    readSharedProgress: (() -> ConversationReadingProgress?)? = null,
 ): StreamingPresentationRegistry {
     val view = LocalView.current
     val registry = remember(owner) { StreamingPresentationRegistry(entries) }
@@ -57,7 +61,7 @@ fun rememberStreamingPresentations(
     }
     DisposableEffect(registry) { onDispose { registry.close() } }
     val visible = enabled && foreground
-    registry.prepare(entries, visible)
+    registry.prepare(entries, visible, readSharedProgress)
     val incoming by rememberUpdatedState(entries to generation)
     LaunchedEffect(registry, visible) {
         // 收到多份快照时，在下一次屏幕刷新取最新进度，连续到达也不重启等待。
@@ -74,6 +78,17 @@ fun rememberStreamingPresentations(
         }
     }
     return registry
+}
+
+@Composable
+internal fun rememberWorkbenchPresentations(
+    controller: WorkbenchController, state: WorkbenchUiState, entries: List<TimelineEntry>, reading: TimelineReadingPlayback?,
+    loading: Boolean, enabled: Boolean,
+): StreamingPresentationRegistry {
+    val presentations = rememberStreamingPresentations(entries, Triple(controller, state.activeThreadId, loading),
+        enabled = enabled, generation = state.generation, readSharedProgress = { state.activeThreadId?.let(controller::cachedReadingProgress) })
+    presentations.reading = reading
+    return presentations
 }
 
 /** 返回一次性、可丢弃的触觉回调；不排队、不创建每字任务。 */
@@ -115,12 +130,12 @@ internal fun StreamingReplyBody(
     content: @Composable (List<TimelineBlock>, Boolean) -> Unit,
 ) {
     val current = registry?.frameFor(entry)
-    val frame = current ?: rememberEarlierReply(entry, registry)
+    val receivedSource = remember(displayKey) { StreamingReplySource() }
+    val sourceStart = if (finalOnly) current?.sourceStart ?: receivedSource.start(entry) else 0
+    val frame = current ?: rememberEarlierReply(entry, registry, sourceStart)
     // 列表回收或呈现容器切换会重建局部绘制状态；挂载时已有的批次只作为稳定基线。
     // 取原始进度而非可能仍等待后台解析的 renderFrame，避免解析完成后补播旧范围。
     val mountedBatch = remember(registry, displayKey) { frame?.batchId ?: 0L }
-    val receivedSource = remember(displayKey) { StreamingReplySource() }
-    val sourceStart = if (finalOnly) frame?.sourceStart ?: receivedSource.start(entry) else 0
     val prefix = frame?.text ?: entry.text
     val displayed = prefix.drop(sourceStart)
     val (document, renderFrame) = rememberParsedPresentation(displayed, frame)
@@ -137,31 +152,37 @@ internal fun StreamingReplyBody(
         sourceText = displayed,
         presentation = presentation,
         modifier = modifier.onGloballyPositioned { layout ->
-            if (layout.showsReplyTail() && entry.text.startsWith(document.sourceText, sourceStart)) {
-                registry?.recordDrawn(entry, sourceStart + document.sourceText.length)
-            }
+            registry?.recordVisibleReply(entry, sourceStart, document.sourceText, layout)
         },
         document = document,
     ) { content(document.blocks, active) }
 }
 
+private fun StreamingPresentationRegistry.recordVisibleReply(
+    entry: TimelineEntry, sourceStart: Int, text: String, layout: LayoutCoordinates,
+) {
+    if (text.isNotBlank() && layout.showsReplyTail() && entry.text.startsWith(text, sourceStart)) {
+        recordDrawn(entry, sourceStart + text.length)
+    }
+}
+
 /** 活跃回复和审批立即显示，旧轮有已读前缀时由它自己的显示进度补完。 */
 @Composable
-private fun rememberEarlierReply(entry: TimelineEntry, registry: StreamingPresentationRegistry?): StreamingPresentationFrame? {
+private fun rememberEarlierReply(
+    entry: TimelineEntry, registry: StreamingPresentationRegistry?, sourceStart: Int,
+): StreamingPresentationFrame? {
     if (registry == null || !registry.canRecord) return null
     val reading = registry.reading ?: return null
-    val driver = remember(reading, entry.key, registry.foregroundEpoch) {
-        reading.earlierOffset(entry)?.let { LocalThoughtPresentationDriver(entry.text.take(it), false, recovering = true) }
+    val driver = remember(reading, entry.key, registry.foregroundEpoch, reading.sharedRevision, sourceStart) {
+        reading.earlierOffset(entry)?.let {
+            LocalStreamingPresentationDriver(entry.text.take(maxOf(it, sourceStart)), initialLive = false, recovering = true)
+        }
     } ?: return null
-    LaunchedEffect(driver, entry.text) { withFrameNanos { driver.sync(entry.text, false, it) } }
-    LaunchedEffect(driver, driver.hasPending) {
-        while (driver.hasPending) withFrameNanos { driver.advance(it) }
-    }
-    return driver.frame
+    return rememberLocalStreamingFrame(driver, entry.text, live = false, sourceStart = sourceStart)
 }
 
 internal fun LayoutCoordinates.showsReplyTail(): Boolean {
-    if (!isAttached) return false
+    if (!isAttached || size.width == 0 || size.height == 0) return false
     val viewport = boundsInWindow()
     if (viewport.isEmpty) return false
     val end = localToWindow(Offset(0f, size.height.toFloat())).y

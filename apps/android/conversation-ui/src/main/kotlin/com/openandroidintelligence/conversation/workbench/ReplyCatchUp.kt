@@ -3,11 +3,12 @@ package com.openandroidintelligence.conversation.workbench
 /** 对已经拿到的整段回复按累计进度取样。首尾柔和过渡，长文中段接近匀速。 */
 internal class ReplyCatchUp(private val size: Int, private val duration: Double = durationFor(size)) {
     private var elapsed = 0.0
-    private val slope = (72.0 * duration / size).coerceIn(0.08, 0.88)
+    private val slope = (72.0 * duration / size.coerceAtLeast(1)).coerceIn(0.08, 0.88)
     private val ramp = (0.34 / duration).coerceIn(0.05, 0.38)
     private var displayed = 0
 
     fun next(seconds: Double): Int {
+        if (finished) return 0
         elapsed += seconds
         val x = (elapsed / duration).coerceAtMost(1.0)
         val u = minOf(x, 1.0 - x)

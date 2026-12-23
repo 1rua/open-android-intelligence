@@ -17,6 +17,8 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import com.openandroidintelligence.conversation.state.Loadable
+import com.openandroidintelligence.conversation.state.READING_PROGRESS_READ_FAILED
+import com.openandroidintelligence.conversation.state.READING_PROGRESS_WRITE_FAILED
 import com.openandroidintelligence.conversation.state.WorkbenchHistoryFailure
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.resources.R as UiR
@@ -144,6 +146,8 @@ private fun initializationStage(stage: String): Int = when (stage) {
 private fun sessionFailure(value: String): Int? = when {
     value.contains("SESSION_REJECTED") -> UiR.string.conv_state_session_rejected
     value.contains("SESSION_REVOKED") -> UiR.string.conv_state_session_revoked
+    value == READING_PROGRESS_READ_FAILED -> UiR.string.conv_state_reading_progress_read_failed
+    value == READING_PROGRESS_WRITE_FAILED -> UiR.string.conv_state_reading_progress_write_failed
     value.contains("LOCAL_SAVE_FAILED") -> UiR.string.conv_state_local_save_failed
     value.contains("EVENT_APPLY_FAILED") -> UiR.string.conv_state_sync_data_unprocessed
     value.contains("DEVICE_KEY_REGISTRATION_UPGRADE_REQUIRED") -> UiR.string.conv_state_device_key_upgrade

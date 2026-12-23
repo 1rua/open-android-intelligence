@@ -36,6 +36,7 @@ import com.openandroidintelligence.conversation.state.ReplyReadingMark
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -57,6 +58,20 @@ import java.io.File
 @Config(sdk = [34])
 @LooperMode(LooperMode.Mode.PAUSED)
 class AssistantBridgeClientTest : AssistantBridgeClientFixture() {
+    @Test fun `阅读位置字段格式异常时仍显示最新会话正文和草稿`() {
+        val target = connect()
+        publish(ASSISTANT_BRIDGE_VERSION, """{
+            "version":2, "revision":2, "connected":true, "sessionId":"session-a", "activeThread":"thread",
+            "draft":"保留最新草稿",
+            "reading":{"navigationEpoch":1,"marks":[{"key":19}]},
+            "timeline":[{"id":"reply","sender":"assistant","text":"已收到的新回复"}]
+        }""")
+
+        assertEquals("保留最新草稿", target.state.value.draft)
+        assertEquals(listOf("已收到的新回复"), target.state.value.timeline.map { it.text })
+        assertNull(target.state.value.reading)
+    }
+
     @Test fun 助手合并排版回传且收起前提交当前会话进度() {
         val progress = ConversationReadingProgress(listOf(
             ReplyReadingMark("reply", "turn", null, 100, "ZAuR5sV0z7JRR7B37/Sf/vRovY9nlz2acuzaudTzd0g="),

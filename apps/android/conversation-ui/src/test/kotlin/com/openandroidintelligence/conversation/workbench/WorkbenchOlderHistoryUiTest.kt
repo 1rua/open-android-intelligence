@@ -52,15 +52,7 @@ import org.robolectric.annotation.GraphicsMode
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "zh-rCN-w411dp-h891dp-420dpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-class WorkbenchOlderHistoryUiTest {
-    @get:Rule val compose = createComposeRule()
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val repo = HistoryHost()
-    private val controller = WorkbenchController(scope, repo, catalog,
-        { ConversationScope("profile", "host", "account", "device") }, restoreLastThread = false)
-
-    @After fun close() { controller.close(); scope.cancel() }
-
+class WorkbenchOlderHistoryUiTest : WorkbenchHistoryUiFixture() {
     @Test fun `重开对话先保留已显示前缀再逐渐展示后台新增的同条回复`() {
         val known = "先看到的回答"
         val extra = "补".repeat(500)
@@ -377,18 +369,6 @@ class WorkbenchOlderHistoryUiTest {
         compose.runOnIdle { assertEquals(emptyList<String>(), repo.cursors) }
     }
 
-    private fun showWorkbench(height: Dp = 640.dp) {
-        compose.setContent {
-            MaterialTheme {
-                Box(Modifier.size(360.dp, height)) {
-                    WorkbenchScreen(controller, "Gateway", {}, {}, {}, {}, {}, onLogout = {})
-                }
-            }
-        }
-        compose.runOnIdle { controller.openThread(thread.value) }
-    }
-
-    private fun timeline() = compose.onNodeWithTag("chat-timeline")
     private fun message(id: String) = compose.onNodeWithTag("message-bubble:$id")
     private fun indicator() = compose.onNodeWithTag("older-history-indicator", useUnmergedTree = true)
     private fun spinner() = compose.onNode(
@@ -411,9 +391,39 @@ class WorkbenchOlderHistoryUiTest {
     }
 
     private fun releasePull() = timeline().performTouchInput { up() }
+}
 
-    private class HistoryHost : ConversationRepository by Host() {
-        var recent = recentPage(short = false, candidates = false)
+abstract class WorkbenchHistoryUiFixture {
+    protected val thread = ConversationId("thread")
+    protected val catalog = object : AgentCommandCatalogRepository {
+        override suspend fun get(gatewayId: String, languageCode: String) =
+            AgentCommandCatalog(CatalogVersion("v1"), emptyList())
+    }
+
+    @get:Rule val compose = createComposeRule()
+    protected val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    internal val repo = HistoryHost(recentPage(short = false, candidates = false))
+    protected val controller = WorkbenchController(scope, repo, catalog,
+        { ConversationScope("profile", "host", "account", "device") }, restoreLastThread = false)
+
+    @After fun close() { controller.close(); scope.cancel() }
+
+    protected fun showWorkbench(
+        height: Dp = 640.dp, workbench: WorkbenchController = controller, settingsOpen: () -> Boolean = { false },
+    ) {
+        compose.setContent {
+            MaterialTheme {
+                Box(Modifier.size(360.dp, height)) {
+                    WorkbenchScreen(workbench, "Gateway", {}, {}, {}, {}, {}, onLogout = {}, settingsOpen = settingsOpen())
+                }
+            }
+        }
+        compose.runOnIdle { workbench.openThread(thread.value) }
+    }
+
+    protected fun timeline() = compose.onNodeWithTag("chat-timeline")
+    internal class HistoryHost(var recent: TimelinePage, private val host: Host = Host()) : ConversationRepository by host {
+        val events get() = host.events
         var recentReads = 0
         var response = CompletableDeferred<TimelinePage>()
         val cursors = mutableListOf<String>()
@@ -429,25 +439,17 @@ class WorkbenchOlderHistoryUiTest {
         }
     }
 
-    private companion object {
-        val thread = ConversationId("thread")
-        val catalog = object : AgentCommandCatalogRepository {
-            override suspend fun get(gatewayId: String, languageCode: String) =
-                AgentCommandCatalog(CatalogVersion("v1"), emptyList())
-        }
-
-        fun recentPage(short: Boolean, candidates: Boolean): TimelinePage {
-            val answer = if (short) "最近回答" else "最近回答\n\n" + "长回复正文\n\n".repeat(40)
-            val earlier = if (candidates) listOf(row("candidate-user", 2, "上一轮提问"), row("candidate-answer", 3, "上一轮回答"))
-                else emptyList()
-            return TimelinePage(earlier + row("recent-user", 4, "最近提问") + row("recent-answer", 5, answer), "older",
-                hasCompleteHistory = false, hasRecentHistory = true, recentTurnStartId = "recent-user",
-                earlierTurnStartIds = if (candidates) listOf("candidate-user") else emptyList())
-        }
-
-        fun olderPage() = TimelinePage(listOf(row("older-user", 1, "从更早的历史开始")), null)
-
-        fun row(id: String, time: Long, text: String) = TimelineMessage(id, if (id.endsWith("user")) "user" else "assistant",
-            listOf(MessagePart.Text(text)), time, conversationId = thread)
+    protected fun recentPage(short: Boolean, candidates: Boolean): TimelinePage {
+        val answer = if (short) "最近回答" else "最近回答\n\n" + "长回复正文\n\n".repeat(40)
+        val earlier = if (candidates) listOf(row("candidate-user", 2, "上一轮提问"), row("candidate-answer", 3, "上一轮回答"))
+            else emptyList()
+        return TimelinePage(earlier + row("recent-user", 4, "最近提问") + row("recent-answer", 5, answer), "older",
+            hasCompleteHistory = false, hasRecentHistory = true, recentTurnStartId = "recent-user",
+            earlierTurnStartIds = if (candidates) listOf("candidate-user") else emptyList())
     }
+
+    protected fun olderPage() = TimelinePage(listOf(row("older-user", 1, "从更早的历史开始")), null)
+
+    protected fun row(id: String, time: Long, text: String) = TimelineMessage(id, if (id.endsWith("user")) "user" else "assistant",
+        listOf(MessagePart.Text(text)), time, conversationId = thread)
 }

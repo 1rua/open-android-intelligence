@@ -88,6 +88,7 @@ internal class RemoteTimelineProjection(internal val sessionId: String, internal
     internal val attemptTurns = mutableMapOf<String, String>()
     internal val hiddenAttempts = mutableSetOf<String>()
     internal val harnessReplyAttempts = HarnessReplyAttempts(enabled = backend == "harness")
+    internal val priorStreams = PriorStreamEvidence()
     internal val liveContent = mutableMapOf<String, AssistantContent>()
     internal val codexContent = mutableMapOf<String, AssistantContent>()
     internal val codexAgentMessages = mutableMapOf<String, StringBuilder>()
@@ -208,10 +209,9 @@ internal class RemoteTimelineProjection(internal val sessionId: String, internal
         return row.withArchiveTimelineFacts(record, generation)
     }
 
-    internal fun replaceAcpStreams(pageIds: Set<String>): List<VerifiedConversationEvent> {
-        val source = Source(historical = true, time = lastHistoricalTimestamp)
-        return rows.coveredAcpStreamRows(pageIds).flatMap { hideTimelineRow(it.id, source, retractLiveBody = true) }
-    }
+    /** 仅随历史页交付撤回，镜像在同一事务内替换。只读状态核对不改变本机可见消息。 */
+    internal fun acpHistoryRetractions(pageIds: Set<String>, idle: Boolean): Map<String, Long> =
+        priorStreams.coveredBy(rows, pageIds, idle).associate { it.id to nextRevision() }
 
     internal var historicalTurnId: String? = null
     internal var lastHistoricalNumberedTurn: Long? = null
@@ -221,7 +221,7 @@ internal class RemoteTimelineProjection(internal val sessionId: String, internal
     internal val userRequestsByItem = mutableMapOf<String, ClientMessageId>()
 
     internal fun acceptUserEcho(turn: PendingTurn, item: String?): List<VerifiedConversationEvent> {
-        val explicit = userEchoes.accept(turn.requestGeneration, turn.generation, item)
+        val explicit = userEchoes.accept(turn.requestGeneration, turn.generation, item, terminal(turn.generation) != null)
         return explicit?.let { bindUserRequest(it.first, it.second) } ?: matchCodexUserEcho()
     }
 

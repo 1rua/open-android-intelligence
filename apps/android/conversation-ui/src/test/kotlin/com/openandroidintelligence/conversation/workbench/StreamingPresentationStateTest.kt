@@ -144,6 +144,21 @@ class StreamingPresentationStateTest {
         assertEquals(history + "持续写下去", state.displayedText)
     }
 
+    @Test fun 续读历史时多批实时正文仍连续渐显并保留触觉范围() {
+        val history = "旧".repeat(80)
+        val state = StreamingPresentationState(history.take(10), 1)
+        state.update(history + "第一段", 2, LIVE, true, 0, snapshotTextLength = 80, resume = true)
+        val newText = history + "第一段第二段"
+        val append = state.update(newText, 3, LIVE, true, 5_000_000, snapshotTextLength = 80, resume = true)
+        val live = (16L..4_000 step 16).flatMap { time ->
+            state.advance(time * 1_000_000).liveSourceRanges.flatMap { it.toList() }
+        }
+
+        assertFalse("同一次续读的后续追加不能重置渐显批次", append.corrected)
+        assertEquals((80..85).toList(), live)
+        assertEquals(newText, state.displayedText)
+    }
+
     @Test fun 同文回执与旧修订不覆盖实时正文或清空积压() {
         val state = StreamingPresentationState()
         val live = "实时正文".repeat(30)

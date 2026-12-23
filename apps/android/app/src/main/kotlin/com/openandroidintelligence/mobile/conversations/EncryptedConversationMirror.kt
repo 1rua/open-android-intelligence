@@ -4,7 +4,6 @@ import android.content.Context
 import com.openandroidintelligence.mobile.storage.EncryptedDocuments
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
-import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.conversation.state.*
 import com.openandroidintelligence.gateway.schema.*
 import kotlinx.coroutines.CoroutineDispatcher
@@ -34,7 +33,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         EncryptedDocuments(context,documentScope,legacyKey))
     private val readingProgress = MirrorReadingProgress(this)
     internal val readingProgressStore = ConversationReadingProgressStore(
-        scope, { readingProgress.load(it) }, { id, progress -> readingProgress.save(id, progress) }, ioDispatcher,
+        scope, readingProgress::load, readingProgress::save, ioDispatcher,
     )
     internal val turnFileChanges = MirrorTurnFileChanges(documents)
     internal val executionEvents = MirrorExecutionEvents(documents)
@@ -42,6 +41,8 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     internal val progressiveHistory = MirrorProgressiveHistory(this, documents, historyWindows, turnFileChanges, ioDispatcher)
     internal var lastThreads: List<ConversationSummary> = emptyList()
     private val mediaTransitions = Mutex()
+    // 新句柄先恢复前次未完成的附件待办。纯文本流不逐段全表扫描。
+    @Volatile internal var mediaTransitionsPending = true
     private companion object {
         private const val REMOTE_PROJECTION_REVISION_RANGE = 1L shl 32
         private const val REMOTE_PROJECTION_REVISION_RESERVATION = "remote-projection-revision-reservation"
@@ -184,19 +185,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     @Synchronized fun deletedMediaIds(conversationId: String,messageId: String): List<String> =
         contentRevision(conversationId,messageId).let { if (it.tombstoned || it.snapshotDeleted) it.deletedAttachmentIds else emptyList() }
     /** 向界面投影明确的快照删除屏障，不让迟到正文事件重新进入显示缓存。 */
-    @Synchronized fun projectEvent(event: VerifiedConversationEvent): VerifiedConversationEvent? {
-        if (event !is VerifiedConversationEvent.ConversationsChanged && eventConversationId(event)?.let(::isConversationDeleted) == true) return null
-        return when(event) {
-            is VerifiedConversationEvent.TimelineUpsert -> projectUpsert(event)
-            is VerifiedConversationEvent.TitleUpdated -> {
-                val cleanTitle = ContextInjectionFilter.sanitizeTitleText(event.newTitle)
-                if (cleanTitle.isEmpty()) null else event.copy(newTitle = cleanTitle)
-            }
-            is VerifiedConversationEvent.TimelineTombstoned -> projectTombstone(event)
-            is VerifiedConversationEvent.MessageStatus -> projectStatus(event)
-            else -> event
-        }
-    }
+    @Synchronized fun projectEvent(event: VerifiedConversationEvent): VerifiedConversationEvent? = projectStoredEvent(event)
 
     /** 必须在恢复下载与本地已知附件之前等待完成；异常保留原记录供下次重试。 */
     suspend fun applyPendingMediaTransitions(media: HistoricalMediaPort) = withContext(ioDispatcher) {
@@ -235,7 +224,8 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         resolveQuery(conversationId, clientMessageId, identified)
     }
 
-    fun wipe() {
+    @Synchronized fun wipe() {
+        readingProgressStore.close()
         documents.wipe()
         if (legacyDirectory.exists()) {
             check(legacyDirectory.renameTo(File(legacyDirectory.parentFile,"$scopeHash-removed-${UUID.randomUUID()}"))) { "MIRROR_ERASE_FAILED" }
@@ -303,7 +293,10 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         withContext(ioDispatcher) { saveSendAtoms(conversationId,atoms) }
     override suspend fun flush() = withContext(ioDispatcher) { documents.flush() }
     override suspend fun closeStore() = withContext(ioDispatcher) { closeNativeStore() }
-    internal fun closeNativeStore() = documents.close()
+    @Synchronized internal fun closeNativeStore() {
+        readingProgressStore.close()
+        documents.close()
+    }
     suspend fun saveThreadsDurably(threads: List<ConversationSummary>,revision: Long? = null,expectedEpoch: Long? = null) = withContext(ioDispatcher) { saveThreads(threads,revision,expectedEpoch) }
     suspend fun saveOrganizationDurably(value: ConversationOrganization) = withContext(ioDispatcher) { saveOrganization(value) }
     suspend fun deleteConversationDurably(id: String) = withContext(ioDispatcher) { deleteConversation(id); documents.flush() }
@@ -450,40 +443,53 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     @Synchronized fun installBaseline(threads: List<ConversationSummary>, pages: Map<String,TimelinePage>, cursor: String,
         expectedHistoryEpoch: Long? = null, threadsSnapshotRevision: Long? = null): Boolean = documents.transaction {
         val epoch=expectedHistoryEpoch ?: beginHistoryRead()
-        if (historyEpoch() != epoch) return@transaction false
+        if (historyEpoch() != epoch) return@transaction null
         pages.forEach { (id,page) -> rememberSnapshotDeletions(id,page) }
         val cleanPages=pages.mapValues { (id,page) -> page.copy(messages=page.messages.filterNot { it.isDeleted || isTombstoned(id,it.id) },
             deletedMessageIds=page.deletedMessageIds + page.messages.filter { it.isDeleted }.map { it.id }) }
         check(saveThreads(threads,threadsSnapshotRevision,epoch)) { "SNAPSHOT_STALE" }
         // 所有线程、消息和基线游标同事务提交，进程中断不能产生半代快照。
         cleanPages.forEach { (id,page) -> saveTimeline(id,page) }
-        documents.keys("timeline").filter { it.removePrefix("timeline:") !in cleanPages }.forEach(documents::delete)
+        val retained = replaceBaselineTimelines(cleanPages.keys)
         // 删除屏障与状态修订属于发送事实，不能随空的历史快照丢弃。
         documents.keys("snapshot").forEach(documents::delete)
         documents.delete("baseline")
         saveCursor(scope.accountId,cursor)
-        true
-    }
+        retained
+    }?.also(readingProgressStore::retainConversations) != null
     suspend fun installBaselineAndCommit(threads: List<ConversationSummary>,pages: Map<String,TimelinePage>,cursor: String,
         expectedHistoryEpoch: Long? = null, threadsSnapshotRevision: Long? = null) = withContext(ioDispatcher) {
         installBaseline(threads,pages,cursor,expectedHistoryEpoch,threadsSnapshotRevision).also { installed ->
             if (installed) documents.flush()
         }
     }
-    @Synchronized fun finishBaselineRecovery(): Unit = documents.transaction {
-        val key = read("baseline")?.let { JsonFields.string(it,"generation") } ?: return@transaction
-        // 已提交的新读取优先，旧暂存快照不能覆盖目录、正文和游标。
-        if (read("threads")?.let { JsonFields.long(it,"acceptedReadEpoch") } != null) {
+    @Synchronized fun finishBaselineRecovery() {
+        val retained = documents.transaction {
+            val key = read("baseline")?.let { JsonFields.string(it,"generation") } ?: return@transaction null
+            // 已提交的新读取优先，旧暂存快照不能覆盖目录、正文和游标。
+            if (read("threads")?.let { JsonFields.long(it,"acceptedReadEpoch") } != null) {
+                documents.delete("baseline")
+                return@transaction null
+            }
+            val snap = read(key) ?: error("MIRROR_CORRUPTED")
+            saveThreads(JsonFields.objects(snap,"threads").map(::decodeThread))
+            val pages=JsonFields.objects(snap,"timelines")
+            pages.forEach { p -> saveTimeline(str(p,"id"), decodeTimeline(p)) }
+            val ids=pages.map { str(it,"id") }.toSet()
+            val progressIds = replaceBaselineTimelines(ids)
+            JsonFields.string(snap,"cursor")?.let { saveCursor(scope.accountId,it) }
             documents.delete("baseline")
-            return@transaction
+            progressIds
         }
-        val snap = read(key) ?: error("MIRROR_CORRUPTED")
-        saveThreads(JsonFields.objects(snap,"threads").map(::decodeThread))
-        val pages=JsonFields.objects(snap,"timelines")
-        pages.forEach { p -> saveTimeline(str(p,"id"), decodeTimeline(p)) }
-        val ids=pages.map { str(it,"id") }.toSet()
-        documents.keys("timeline").filter { it.removePrefix("timeline:") !in ids }.forEach(documents::delete)
-        JsonFields.string(snap,"cursor")?.let { saveCursor(scope.accountId,it) }
-        documents.delete("baseline")
+        retained?.let(readingProgressStore::retainConversations)
+    }
+
+    /** 保留新目录中尚无时间线的会话位置，同时清理已被替换的时间线和位置。 */
+    private fun replaceBaselineTimelines(pageIds: Set<String>): Set<String> {
+        val obsolete = documents.keys("timeline").map { it.removePrefix("timeline:") }.filterNot(pageIds::contains)
+        obsolete.forEach { documents.delete("timeline:$it") }
+        val retained = (lastThreads.mapTo(hashSetOf()) { it.id.value } + pageIds) - obsolete.toSet()
+        documents.retainReadingProgress(retained)
+        return retained
     }
 }

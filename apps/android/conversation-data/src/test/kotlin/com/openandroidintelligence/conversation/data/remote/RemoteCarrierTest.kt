@@ -87,7 +87,7 @@ class RemoteCarrierTest {
                 val workspace = obj("workspaceId" to "workspace", "path" to "/work", "sessionIds" to listOf("named"))
                 val baseline = obj("type" to "baseline", "value" to obj("items" to listOf(workspace)))
                 channel.events.emit(RemoteRpcEvent("harness.remote.frame", obj(
-                    "streamId" to request.requiredText("streamId"), "value" to baseline,
+                    "streamId" to request.requiredText("streamId"), "hasValue" to true, "value" to baseline,
                 )))
                 obj()
             }
@@ -288,6 +288,40 @@ class RemoteCarrierTest {
             AcpSessionCarrier(channel, "hermes").history("same", PageRequest())
             fail("应保留宿主错误")
         } catch (failure: RemoteSessionException) { assertEquals("HOST_BUSY", failure.code) }
+    }
+
+    @Test fun `未协商的分片不得读取或关闭宿主资源`() = runTest {
+        val channel = Channel()
+        assertInvalidFrame(channel, "hasValue" to true, "transfer" to obj("transferId" to "t"))
+        assertTrue(channel.calls.none { it.first.contains(".transfer.") })
+    }
+
+    @Test fun `已协商分片与空值共存时拒绝且只关闭一次`() = runTest {
+        val channel = Channel(setOf("harness.remote.stream.transfer.v1"))
+        assertInvalidFrame(channel, "hasValue" to true, "value" to JsonValue.JNull, "transfer" to obj("transferId" to "t"))
+        assertEquals(listOf("harness.remote.transfer.close"), channel.calls.map { it.first }.filter { it.contains(".transfer.") })
+    }
+
+    @Test fun `直传和分片都要标明存在值`() = runTest {
+        assertInvalidFrame(Channel(), "value" to obj("type" to "snapshot"))
+        val channel = Channel(setOf("harness.remote.stream.transfer.v1"))
+        assertInvalidFrame(channel, "hasValue" to false, "transfer" to obj("transferId" to "t"))
+        assertEquals(1, channel.calls.count { it.first == "harness.remote.transfer.close" })
+    }
+
+    private suspend fun assertInvalidFrame(channel: Channel, vararg fields: Pair<String, Any?>) {
+        channel.result = { method, request ->
+            if (method == "harness.remote.stream.open" && request.text("endpoint") == "session/follow") {
+                channel.events.emit(RemoteRpcEvent("harness.remote.frame", obj(
+                    "streamId" to request.requiredText("streamId"), *fields,
+                )))
+            }
+            obj()
+        }
+        val failure = assertFailsWith<RemoteSessionException> {
+            HarnessSessionCarrier(channel).follow("S").first { it.text("type") != "remote-stream-ready" }
+        }
+        assertEquals("REMOTE_INVALID_STREAM_FRAME", failure.code)
     }
 
     @Test fun `Harness 公开订阅解开并交付同流的分片快照`() = runTest {

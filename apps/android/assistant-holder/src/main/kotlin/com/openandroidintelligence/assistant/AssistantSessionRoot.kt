@@ -362,7 +362,7 @@ private fun ExpandedConversation(
     )
     val timing = rememberExecutionTimingStore(threadId = threadId)
     val presentations = playback.presentations
-    val timelineReady = enabled || content.displayItems.isNotEmpty()
+    val timelineReady = playback.ready && (enabled || content.displayItems.isNotEmpty())
     val toolCardRevealTracker = rememberToolCardRevealTracker(threadId, content.displayItems, timelineReady)
     val isThinking = isGenerating && content.entries.none { !it.isUser && it.isStreaming }
 
@@ -371,7 +371,11 @@ private fun ExpandedConversation(
         messages = content.displayItems,
         itemKey = { it.key },
         emptyContent = {
-            if (isThinking) ThinkingIndicator() else AssistantEmptyState(enabled = enabled, onOpenApp = onOpenApp)
+            when {
+                !playback.ready -> AssistantTimelineLoading()
+                isThinking -> ThinkingIndicator()
+                else -> AssistantEmptyState(enabled = enabled, onOpenApp = onOpenApp)
+            }
         },
         composer = composer,
         itemContent = { item ->
@@ -391,6 +395,11 @@ private fun ExpandedConversation(
         },
         availableHeightPx = availableHeightPx,
     )
+}
+
+@Composable
+internal fun AssistantTimelineLoading() {
+    Text(text = stringResource(UiR.string.common_status_loading_title), style = MaterialTheme.typography.bodyMedium)
 }
 
 /** 空态：没有消息时给出一句可执行的下一步。 */

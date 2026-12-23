@@ -84,7 +84,9 @@ private suspend fun WorkbenchSession.retireAndAwait() = persistenceLifecycleMute
         var failure = if (closed) checkpointFailure else runCatching { flushOpenPersistence() }
             .exceptionOrNull()?.let(::retirementStorageFailure)
         // 阅读位置独立保存，失败提示不改变发送和事件持久化的收尾结果。
-        timelineLoadResult { readingProgress.flush() }.onFailure(::reportReadingProgressFailure)
+        timelineLoadResult { readingProgress.flush() }.onFailure {
+            reportReadingProgressFailure(READING_PROGRESS_WRITE_FAILED, it)
+        }
         close()
         closingJobs.distinct().filter { it !== caller }.forEach { it.join() }
         failure = appendRetirementFailure(failure, cancelledSendPersistenceFailure)

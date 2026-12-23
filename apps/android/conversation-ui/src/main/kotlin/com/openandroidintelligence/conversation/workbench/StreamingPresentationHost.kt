@@ -4,43 +4,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.staticCompositionLocalOf
 import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.ReplyPhase
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
+import com.openandroidintelligence.conversation.state.ConversationReadingProgress
 import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.state.TimelineEntry
-
-/** 一次已经提交给正文的推进；不会把临时文本写回会话事实。 */
-internal data class StreamingPresentationFrame(
-    val text: String,
-    val active: Boolean = false,
-    val batchId: Long = 0L,
-    val start: Int = 0,
-    val end: Int = 0,
-    val hapticEligible: Boolean = false,
-    val advancedGraphemes: Int = 0,
-    val liveSourceRanges: List<IntRange> = emptyList(),
-    val sourceStart: Int = 0,
-)
-
-/** 宿主向时间线子组件透传共享流式呈现注册表，供思考卡接入同一帧时钟与生命周期。 */
-internal val LocalStreamingPresentationRegistry = staticCompositionLocalOf<StreamingPresentationRegistry?> { null }
 
 /** 列表外只保存当前活跃正文，列表项回收和执行容器切换不重新播放。 */
 class StreamingPresentationRegistry internal constructor(initial: List<TimelineEntry>) {
     internal var reading: TimelineReadingPlayback? = null
-    private class ThoughtSlot(
-        val state: StreamingPresentationState,
-        var revision: Long = 0L,
-        var nextBatch: Long = 0L,
-        var lastText: String = "",
-        var lastLive: Boolean = false,
-    ) {
-        var frame by mutableStateOf<StreamingPresentationFrame?>(null)
-    }
-
     private data class Observation(val identity: TimelineReplyIdentity, val revision: Long, val text: String) {
         constructor(entry: TimelineEntry) : this(TimelineReplyIdentity(entry), entry.presentation?.revision ?: -1L, entry.text)
         val length: Int get() = text.length
@@ -48,9 +22,10 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     }
     private val observed = initial.associate { it.key to Observation(it) }.toMutableMap()
     private val initialThoughtBaselines = mutableMapOf<String, String>()
-    private val thoughtSlots = linkedMapOf<String, ThoughtSlot>()
+    private val thoughtSlots = linkedMapOf<String, LocalStreamingPresentationDriver>()
     private var thoughtSlotRevision by mutableIntStateOf(0)
     private var currentIdentity: TimelineReplyIdentity? = null
+    private var acceptedReply: TimelineEntry? = null
     private var engine: StreamingPresentationState? = null
     private val source = StreamingReplySource()
     private var sourceStart = 0
@@ -77,9 +52,12 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         }
     }
 
-    internal fun prepare(entries: List<TimelineEntry>, pageVisible: Boolean) {
+    internal fun prepare(
+        entries: List<TimelineEntry>, pageVisible: Boolean, readSharedProgress: (() -> ConversationReadingProgress?)? = null,
+    ) {
         surfaceVisible = pageVisible
         if (pageVisible && !visible) {
+            readSharedProgress?.let { mergeAvailableProgress(it()) }
             returning = true
             visible = true
         }
@@ -117,9 +95,9 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     }
 
     internal fun accept(entries: List<TimelineEntry>, pageVisible: Boolean, now: Long, generation: GenerationState? = null) {
+        if (pageVisible && !visible) prepare(entries, true)
         acceptThoughts(entries, pageVisible && visible, now, generation)
         if (!pageVisible) return hide()
-        if (!visible) prepare(entries, true)
         val (incoming, upgraded) = selectIncomingReply(entries)
         val metadata = incoming?.let { metadataFor(it, upgraded) }
         if (incoming == null || metadata == null) {
@@ -128,7 +106,8 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
             rememberAll(entries)
             return
         }
-        syncReplyIdentity(incoming, metadata, upgraded)
+        syncReplyIdentity(incoming, upgraded)
+        acceptedReply = incoming
         returning = false
         val state = requireNotNull(engine)
         if (generation.isActiveExecution()) generationOwner = TimelineReplyIdentity(incoming)
@@ -153,20 +132,22 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     private fun ownsFrame(entry: TimelineEntry): Boolean {
         val identity = currentIdentity ?: return false
         if (identity.matchesMessage(entry)) return true
-        return if (prepared) upgradeFor(identity, preparedEntries)?.key == entry.key else identity.isUpgrade(entry)
+        if (!prepared) return identity.isUpgrade(entry)
+        // 替换提交前仍有临时气泡时，正式消息不能同时领取它的呈现帧。
+        return preparedEntries.none(identity::matchesMessage) && upgradeFor(identity, preparedEntries)?.key == entry.key
     }
 
     private fun metadataFor(incoming: TimelineEntry, upgraded: Boolean): StreamPresentationMetadata? {
         if (!eligible(incoming) || incoming.replyPhase == ReplyPhase.PROGRESS) return null
         if (incoming.presentation != null) {
             val offset = returnOffset(incoming) ?: return incoming.presentation
-            return incoming.presentation.copy(resumeOffset = offset)
+            return incoming.presentation.copy(resumeOffset = offset, snapshotTextLength = incoming.text.length)
         }
         val revision = observationFor(incoming)?.revision ?: 0L.takeIf { upgraded } ?: return null
         return StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, revision.coerceAtLeast(0L))
     }
 
-    private fun syncReplyIdentity(incoming: TimelineEntry, metadata: StreamPresentationMetadata, upgraded: Boolean) {
+    private fun syncReplyIdentity(incoming: TimelineEntry, upgraded: Boolean) {
         val identity = TimelineReplyIdentity(incoming)
         if (currentIdentity == identity) return
         if (currentIdentity?.matchesMessage(incoming) == true) {
@@ -175,7 +156,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         }
         if (upgraded && engine != null) {
             // 同一条临时回复接纳宿主修订号，并沿用已经显示的进度。
-            engine?.adoptRevision(metadata.revision)
+            engine?.beginHostRevision()
         } else {
             consumedHapticBatch = nextBatch
             val prefix = baselineText(incoming)
@@ -201,16 +182,30 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     internal fun advance(now: Long) {
         if (!visible || !surfaceVisible) return
         engine?.let { publish(it, it.advance(now)) }
-        thoughtSlots.values.forEach { slot ->
-            if (slot.state.needsFrame) {
-                publishThought(slot, slot.state.advance(now))
-            }
-        }
+        thoughtSlots.values.forEach { slot -> if (slot.hasPending) slot.advance(now) }
         refreshHasPending()
     }
 
     internal fun recordDrawn(entry: TimelineEntry, offset: Int) {
         if (visible && surfaceVisible) reading?.drawn(entry, offset)
+    }
+
+    internal fun mergeAvailableProgress(progress: ConversationReadingProgress?) {
+        val playback = reading ?: return
+        if (!playback.mergeAvailableProgress(progress)) return
+        for ((key, slot) in thoughtSlots) {
+            playback.thoughtOffset(key, slot.receivedText)?.let(slot::moveToReadOffset)
+        }
+        moveToReadOffset(playback)
+        refreshHasPending()
+    }
+
+    private fun moveToReadOffset(playback: TimelineReadingPlayback) {
+        val state = engine ?: return
+        val entry = acceptedReply ?: return
+        if (!entry.text.startsWith(state.receivedText)) return
+        val seen = playback.visibleOffset(entry) ?: return
+        publish(state, state.moveToReadOffset(seen))
     }
 
     internal fun close() {
@@ -232,7 +227,13 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         // 退到后台后只承认已经显示的前缀，接收层仍可自由更新全文。
         currentIdentity?.key?.let { key ->
             val prior = observed[key] ?: return@let
-            val length = if (reading == null) frame?.text?.length ?: prior.length else visibleBaseline
+            val entry = acceptedReply
+            val progress = reading
+            val length = if (progress == null || entry != null && !progress.canRecord(entry)) {
+                frame?.text?.length ?: prior.length
+            } else {
+                maxOf(visibleBaseline, entry?.let(progress::visibleOffset) ?: 0)
+            }
             observed[key] = prior.copy(text = prior.text.take(length))
         }
         surfaceVisible = false
@@ -260,8 +261,10 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
 
     private fun returnOffset(entry: TimelineEntry): Int? {
         if (!returning || !entry.isAnswerEligible() || entry.executionFact || entry.text.isEmpty()) return null
-        val old = observationFor(entry) ?: return entry.presentation?.resumeOffset ?: 0.takeIf { observed.isNotEmpty() }
-        val seen = reading?.resumeWhenVisible(entry, old.length) ?: old.length
+        val offset = reading?.visibleOffset(entry)
+        val old = observationFor(entry) ?: return (offset ?: entry.presentation?.resumeOffset ?: 0.takeIf { observed.isNotEmpty() })
+            ?.takeIf { it < entry.text.length }
+        val seen = maxOf(old.length, offset ?: 0)
         return seen.takeIf { it < entry.text.length && entry.text.startsWith(old.text.take(it)) }
     }
 
@@ -294,6 +297,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     private fun clearActive() {
         consumedHapticBatch = nextBatch
         currentIdentity = null
+        acceptedReply = null
         engine = null
         frame = null
         sourceStart = 0
@@ -301,7 +305,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     }
 
     private fun refreshHasPending() {
-        hasPending = (engine?.needsFrame == true) || thoughtSlots.values.any { it.state.needsFrame }
+        hasPending = (engine?.needsFrame == true) || thoughtSlots.values.any { it.hasPending }
     }
 
     private fun extractThoughts(entries: List<TimelineEntry>): List<Triple<String, String, Boolean>> {
@@ -404,7 +408,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         } else emptyList()
     }
 
-    private fun startThought(key: String, text: String, origin: StreamPresentationOrigin, live: Boolean): ThoughtSlot? {
+    private fun startThought(key: String, text: String, origin: StreamPresentationOrigin, live: Boolean): LocalStreamingPresentationDriver? {
         val baseline = initialThoughtBaselines[key]
         val canStart = baseline == null && origin != StreamPresentationOrigin.SNAPSHOT && live
         val canContinue = canContinueThought(baseline, origin, live, text)
@@ -412,7 +416,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
             initialThoughtBaselines[key] = text
             return null
         }
-        return ThoughtSlot(StreamingPresentationState(initialText = baseline ?: "", initialRevision = 0L))
+        return LocalStreamingPresentationDriver(initialText = baseline.orEmpty(), initialLive = false)
             .also { thoughtSlots[key] = it }
     }
 
@@ -427,55 +431,8 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     ): Boolean {
         val existing = thoughtSlots[key]
         val slot = existing ?: startThought(key, text, origin, live) ?: return false
-        updateThoughtSlot(slot, text, origin, live, now, restored)
+        slot.sync(text, live, now, origin, snapshotTextLength = restored)
         return existing == null
-    }
-
-    private fun updateThoughtSlot(
-        slot: ThoughtSlot,
-        text: String,
-        origin: StreamPresentationOrigin,
-        live: Boolean,
-        now: Long,
-        snapshotTextLength: Int,
-    ) {
-        if (text == slot.lastText && live == slot.lastLive && !slot.state.needsFrame) {
-            if (!live && !slot.state.isPresenting && slot.frame?.active == true) {
-                slot.frame = slot.frame?.copy(active = false)
-            }
-            return
-        }
-        if (text != slot.lastText) slot.revision++
-        slot.lastText = text
-        slot.lastLive = live
-        val advance = slot.state.update(
-            text = text,
-            revision = slot.revision,
-            origin = origin,
-            streaming = live,
-            nowNanos = now,
-            snapshotTextLength = snapshotTextLength,
-        )
-        publishThought(slot, advance)
-    }
-
-    private fun publishThought(slot: ThoughtSlot, advance: StreamingRevealAdvance) {
-        val previous = slot.frame
-        val active = slot.state.isPresenting || slot.lastLive
-        if (advance.changed) {
-            slot.frame = StreamingPresentationFrame(
-                text = slot.state.displayedText,
-                active = active,
-                batchId = ++slot.nextBatch,
-                start = if (advance.corrected) slot.state.revealOffset else advance.startOffset,
-                end = slot.state.revealOffset,
-            )
-        } else if (previous == null || previous.active != active || previous.text != slot.state.displayedText) {
-            slot.frame = (previous ?: StreamingPresentationFrame(slot.state.displayedText)).copy(
-                text = slot.state.displayedText,
-                active = active,
-            )
-        }
     }
 
     private fun publish(state: StreamingPresentationState, advance: StreamingRevealAdvance) {

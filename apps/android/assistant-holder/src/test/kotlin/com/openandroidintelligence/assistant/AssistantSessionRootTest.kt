@@ -4,13 +4,16 @@ import android.graphics.Bitmap
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -37,6 +40,7 @@ import com.openandroidintelligence.conversation.workbench.AgentQuestionActionHan
 import com.openandroidintelligence.conversation.workbench.ApprovalCardTags
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
+import com.openandroidintelligence.ui.resources.R as UiR
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -61,6 +65,96 @@ import kotlinx.coroutines.flow.MutableStateFlow
 @Config(sdk = [34], qualifiers = "w411dp-h891dp-420dpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class AssistantSessionRootTest : AssistantSessionRootCases() {
+    @Test fun `只看过提问时重新打开助理会继续显示后来收到的首个答复`() {
+        val target = AssistantReadingTarget("assistant-session", "same-thread", 4)
+        val question = userEntry("question", "请说明这个结果")
+        val body = "答".repeat(500)
+        val reply = userEntry("answer", body).copy(
+            sender = "assistant", isUser = false, generationId = "turn",
+            presentation = StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, 1),
+        )
+        var saved: ConversationReadingProgress? = null
+        var mounted by mutableStateOf(true)
+        var timeline by mutableStateOf(listOf(question))
+        val controller = AssistantSessionUiController(AssistantUiState.Visible(surface = AssistantSurfaceState.EXPANDED_CONVERSATION))
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            if (mounted) {
+                ReadingAssistant(controller, target, timeline, AssistantReadingState(4, saved, emptyConversation = timeline.size == 1)) {
+                    saved = it
+                }
+            }
+        }
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+        compose.onNodeWithText(question.text).assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(ConversationReadingProgress(emptyList()), saved)
+            mounted = false
+        }
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.onAllNodesWithTag(AssistantSessionRootTags.ROOT).fetchSemanticsNodes().isEmpty()
+        }
+        compose.runOnIdle {
+            timeline = listOf(question, reply)
+            mounted = true
+        }
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.onAllNodesWithText("答", substring = true, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText(body, useUnmergedTree = true).assertDoesNotExist()
+        compose.mainClock.advanceTimeBy(5_000)
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.onAllNodesWithText(body, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onAllNodesWithText(body, useUnmergedTree = true).assertCountEquals(1)
+    }
+
+    @Test fun `阅读位置加载完成时助理直接显示已收到的实时正文`() {
+        val target = AssistantReadingTarget("assistant-session", "same-thread", 4)
+        val firstWords = "已收到的实时文字"
+        val body = firstWords.repeat(60)
+        val reply = userEntry("answer", body).copy(
+            sender = "assistant", isUser = false, isStreaming = true, generationId = "turn",
+            presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 1),
+        )
+        var reading by mutableStateOf(AssistantReadingState(4, loading = true))
+        val controller = AssistantSessionUiController(AssistantUiState.Visible(surface = AssistantSurfaceState.EXPANDED_CONVERSATION))
+        compose.mainClock.autoAdvance = false
+        compose.setContent { ReadingAssistant(controller, target, listOf(reply), reading) {} }
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+        compose.onNodeWithText(RuntimeEnvironment.getApplication().getString(UiR.string.common_status_loading_title)).assertIsDisplayed()
+        compose.runOnIdle { reading = reading.copy(loading = false) }
+        // 等待实际排版。首次看到任何正文时就应该已经是完整基线。
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.onAllNodesWithText(firstWords, substring = true, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onAllNodesWithText(body, useUnmergedTree = true).assertCountEquals(1)
+    }
+
+    @Composable
+    private fun ReadingAssistant(
+        controller: AssistantSessionUiController,
+        target: AssistantReadingTarget,
+        timeline: List<TimelineEntry>,
+        reading: AssistantReadingState,
+        save: (ConversationReadingProgress) -> Unit,
+    ) {
+        MaterialTheme {
+            Box(Modifier.size(360.dp, 640.dp)) {
+                AssistantSessionRoot(
+                    draft = "", onDraftChange = {}, enabled = true, isGenerating = false, isStopping = false,
+                    hasUnknownOutcome = false, onSend = { true }, onStop = {}, onExit = {}, controller = controller,
+                    timeline = timeline, threadId = target.conversationId, sessionId = target.sessionId, resetOnEntry = false,
+                    reading = AssistantReadingBinding(target, reading) { progress, _ -> save(progress) },
+                )
+            }
+        }
+    }
+
     @Test fun `重新挂载助理从主界面已读位置继续展示并回传新进度`() =
         verifyReplyRemount(StreamPresentationOrigin.SNAPSHOT)
 
@@ -81,16 +175,8 @@ class AssistantSessionRootTest : AssistantSessionRootCases() {
         )
         compose.mainClock.autoAdvance = false
         compose.setContent {
-            MaterialTheme {
-                Box(Modifier.size(360.dp, 640.dp)) {
-                    if (mounted) AssistantSessionRoot(
-                        draft = "", onDraftChange = {}, enabled = true, isGenerating = false, isStopping = false,
-                        hasUnknownOutcome = false, onSend = { true }, onStop = {}, onExit = {}, controller = controller,
-                        timeline = listOf(reply), threadId = target.conversationId, sessionId = target.sessionId,
-                        resetOnEntry = false,
-                        reading = AssistantReadingBinding(target, AssistantReadingState(4, saved)) { progress, _ -> saved = progress },
-                    )
-                }
+            if (mounted) {
+                ReadingAssistant(controller, target, listOf(reply), AssistantReadingState(4, saved)) { saved = it }
             }
         }
         repeat(3) { compose.mainClock.advanceTimeByFrame() }

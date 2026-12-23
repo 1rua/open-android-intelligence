@@ -103,6 +103,8 @@ internal class RemoteWorkspacePreparation(
     fun discardOffline() {
         val cleanup = RemoteWorkspaceCleanup()
         try {
+            // 同步放弃尚未挂载的候选工作区，先停止位置写入再释放句柄。
+            mirror?.readingProgressStore?.close()
             cleanup.close { controller?.close() }
             discardLocalResources(cleanup)
         } finally {
@@ -115,7 +117,7 @@ internal class RemoteWorkspacePreparation(
         val cleanup = RemoteWorkspaceCleanup()
         try {
             cleanup.close { online?.repo?.close() }
-            cleanup.close { controller?.close() }
+            cleanup.close { controller?.closeAndAwait() }
             cleanup.close { online?.mediaSource?.close() }
             discardLocalResources(cleanup)
         } finally {

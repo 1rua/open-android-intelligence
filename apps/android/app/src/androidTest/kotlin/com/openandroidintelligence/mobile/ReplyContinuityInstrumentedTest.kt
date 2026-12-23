@@ -21,11 +21,22 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.openandroidintelligence.conversation.model.ConversationId
+import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.ports.ConversationRepository
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
+import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.conversation.state.Loadable
+import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
+import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
+import com.openandroidintelligence.mobile.conversations.MirroredConversationRepository
+import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.runBlocking
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.state.WorkbenchController
@@ -92,14 +103,7 @@ class ReplyContinuityInstrumentedTest {
         }
         val controller = WorkbenchController(scope, host, history, { ConversationScope("fixture", "local", "test", "isolated") },
             restoreLastThread = false, supportsApprovalCards = true)
-        StreamingReplyTestActivity.installContent = { activity ->
-            activity.setContent {
-                OpenAndroidIntelligenceTheme(dynamicColor = false, darkTheme = false) {
-                    WorkbenchScreen(controller, "本地演示", {}, {}, {}, {}, null, isDarkTheme = false,
-                        showConnectionStatus = false, onLogout = {})
-                }
-            }
-        }
+        installWorkbench(controller)
         try {
             ActivityScenario.launch(StreamingReplyTestActivity::class.java).use {
                 runner.runOnMainSync { controller.openThread("photo") }
@@ -121,6 +125,90 @@ class ReplyContinuityInstrumentedTest {
             StreamingReplyTestActivity.installContent = null
             runner.runOnMainSync { controller.close(); scope.cancel() }
         }
+    }
+
+    @Test fun delayedArchiveReplacesTheStreamingBubble() {
+        assumeTrue(runner.targetContext.packageName.endsWith(".streamingacceptance"))
+        val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
+        val identity = ConversationScope("fixture", "local", "test", "delayed-${SystemClock.elapsedRealtime()}")
+        val mirror = EncryptedConversationMirror(runner.targetContext, identity, object : AesGcmKeyProvider {
+            override fun getOrCreate() = SecretKeySpec(ByteArray(32) { 8 }, "AES")
+            override fun delete() = Unit
+        })
+        val history = BubbleAccessibilityHistory()
+        val queue = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 8)
+        val thread = ConversationId("photo")
+        val incoming = object : ConversationRepository by history {
+            override fun observeEvents(scope: ConversationScope) = queue
+        }
+        val shared = MirroredConversationRepository(incoming, mirror, eventCommitsByDelegate = true)
+        val host = object : ConversationRepository by history {
+            override fun observeEvents(scope: ConversationScope) = shared.observeEvents(scope)
+            override suspend fun readRecentHistory(conversationId: String): TimelinePage = timeline(conversationId, PageRequest())
+            override suspend fun timeline(conversationId: String, page: PageRequest) = TimelinePage(listOf(
+                TimelineMessage("question", "user", listOf(MessagePart.Text(prompt.text)), 1, conversationId = thread,
+                    clientMessageId = ClientMessageId("question"), generationId = "photo-turn"),
+            ), null)
+        }
+        val controller = WorkbenchController(scope, host, history, { identity }, authoritativeMessageIds = true,
+            supportsApprovalCards = true, restoreLastThread = false)
+        installWorkbench(controller)
+        try {
+            ActivityScenario.launch(StreamingReplyTestActivity::class.java).use {
+                verifyDelayedArchive(controller, thread, mirror, queue)
+            }
+        } finally {
+            StreamingReplyTestActivity.installContent = null
+            runner.runOnMainSync { controller.close(); scope.cancel() }
+            runBlocking { mirror.closeStore() }
+        }
+    }
+
+    private fun installWorkbench(controller: WorkbenchController) {
+        StreamingReplyTestActivity.installContent = { activity ->
+            activity.setContent {
+                OpenAndroidIntelligenceTheme(dynamicColor = false, darkTheme = false) {
+                    WorkbenchScreen(controller, "本地演示", {}, {}, {}, {}, null, isDarkTheme = false,
+                        showConnectionStatus = false, onLogout = {})
+                }
+            }
+        }
+    }
+
+    private fun verifyDelayedArchive(
+        controller: WorkbenchController, thread: ConversationId, mirror: EncryptedConversationMirror,
+        queue: MutableSharedFlow<VerifiedConversationEvent>,
+    ) {
+        fun reply(id: String, revision: Long, text: String, live: Boolean) = VerifiedConversationEvent.TimelineUpsert(
+            "event-$revision", revision, revision, TimelineMessage(id, "assistant", listOf(MessagePart.Text(text)), 2,
+                if (live) "STREAMING" else "CONFIRMED", thread, generationId = "photo-turn",
+                bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE, contentRevision = revision), StreamPresentationOrigin.LIVE,
+        )
+        runner.runOnMainSync { controller.openThread(thread.value) }
+        awaitText("雨刚停")
+        val draft = reply("remote-stream:attempt", 1, "先看一看街角的路灯，试试从低处取景。", true)
+        runBlocking { mirror.applyAndCommit(draft); queue.emit(draft) }
+        awaitText("从低处取景")
+        SystemClock.sleep(800)
+        val archive = reply("photo-reply", 2, "先找一处倒影。", false)
+            .copy(projectionRetractions = mapOf(draft.message.id to 2L))
+        val updated = reply("photo-reply", 3, "先找一处倒影。把手机放低，等一个撑伞的人走进画面，再按快门。", false)
+        // 已经保存两份归档修订后再让窗口消费，复现慢窗口的实际时序。
+        runBlocking {
+            mirror.applyAndCommit(archive)
+            mirror.applyAndCommit(updated)
+            queue.emit(archive)
+            queue.emit(updated)
+        }
+        awaitText("再按快门")
+        assertTrue("正式回答到达后仍有旧气泡", !visible("从低处取景"))
+        val completed = VerifiedConversationEvent.MessageStatus("completion", 4, thread, "question",
+            ClientMessageId("question"), AgentMessageStatus.COMPLETED, 4, null, "photo-turn")
+        runBlocking { mirror.applyAndCommit(completed); queue.emit(completed) }
+        SystemClock.sleep(400)
+        val rows = (controller.state.value.timeline as Loadable.Ready).value
+        assertTrue("时间线只能有一问一答", rows.map { row -> row.key } == listOf("question", "photo-reply"))
+        SystemClock.sleep(900)
     }
 
     private fun play() {

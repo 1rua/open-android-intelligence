@@ -149,14 +149,14 @@ class StreamingReplyInstrumentedTest {
         awaitTailVisible(fixture, "聚合最终回答结束")
         // 正式界面的过程卡默认收起。先验证最终回答可见，再从真实窗口展开并核对独立步骤。
         val resources = instrumentation.targetContext.resources
-        val label = resources.getQuantityString(UiR.plurals.conv_turn_process_tool_calls, 1, 1)
         await("无法定位过程卡的展开操作") {
             val root = instrumentation.uiAutomation.rootInActiveWindow ?: return@await false
-            val detail = processHeader(root, label) ?: return@await false
+            val detail = processHeader(root, resources.getQuantityString(UiR.plurals.conv_turn_process_tool_calls, 1, 1)) ?: return@await false
             val toggle = generateSequence(detail) { it.parent }.firstOrNull { it.isClickable } ?: return@await false
             toggle.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         }
-        val thoughtLabel = resources.getString(UiR.string.conv_thought_completed_with_content, 1, "", "").substringBefore('1').trim()
+        val action = resources.getString(UiR.string.conv_thought_action_click_expand)
+        val thoughtLabel = resources.getString(UiR.string.conv_thought_completed_with_content, "本地执行过程夹具".length, "", action)
         await("展开后应显示思考和工具，同时保留正文") {
             val current = nodes()
             current.any { it.text.contains(thoughtLabel) } && current.any { it.text.contains("local_fixture") } &&

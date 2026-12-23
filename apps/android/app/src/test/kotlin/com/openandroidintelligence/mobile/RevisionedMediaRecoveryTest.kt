@@ -21,8 +21,10 @@ import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.*
@@ -175,6 +177,31 @@ class RevisionedMediaRecoveryTest {
         assertEquals("evt_2",mirror.loadCursor(scope.accountId))
         assertTrue(mirror.timeline("conversation")!!.messages.isEmpty())
         mirror.closeStore()
+    }
+
+    @Test fun `共享提交遇到附件确认失败仍交付正文且下一次提交补做`() = runBlocking {
+        val mirror = mirror()
+        val cache = cache()
+        val owner = Job()
+        val workspace = LocalWorkspaceHandles(owner, scope, mirror, cache, AtomicReference("conversation"))
+        val database = File(context.noBackupFilesDir, "conversation-mirror/${sha("conversation-mirror-v1:" + scopeKey())}/mirror-v1.db")
+        try {
+            SQLiteDatabase.openDatabase(database.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+                db.execSQL("CREATE TRIGGER fail_ack BEFORE UPDATE ON records WHEN OLD.resource_type='media-transition' AND NEW.tombstone=1 BEGIN SELECT RAISE(ABORT,'MEDIA_ACK_TEST_FAILURE'); END")
+                workspace.commitWorkspaceEvent(upsert(1), checkpoint = true)
+                assertEquals(message.parts, mirror.timeline("conversation")!!.messages.single().parts)
+                assertEquals("MEDIA_TRANSITIONS_PENDING", runCatching { cache.localMetadata("conversation", "attachment") }.exceptionOrNull()?.message)
+                db.execSQL("DROP TRIGGER fail_ack")
+                val text = message.copy(id = "next", parts = listOf(MessagePart.Text("后续正文")), contentRevision = 2)
+                workspace.commitWorkspaceEvent(upsert(2).copy(message = text), checkpoint = true)
+                assertEquals(2, mirror.timeline("conversation")!!.messages.size)
+                cache.ensureLocal("conversation", "attachment")
+                assertArrayEquals(original, cache.openOriginal("conversation", "attachment").use { it.readBytes() })
+            }
+        } finally {
+            owner.cancel()
+            mirror.closeStore()
+        }
     }
 
     @Test fun aRestoreAppliedBeforeOutboxAcknowledgementIsIdempotentAfterColdRestart() = runBlocking {

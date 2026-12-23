@@ -53,6 +53,7 @@ internal class WorkbenchTimelineHandles(
     val freshEntryKeys: Set<String>,
     val toolCardRevealTracker: ToolCardRevealTracker,
     val timelineReady: Boolean,
+    val readingLoading: Boolean,
     val isThinking: Boolean,
     val creatingThreadInThisThread: Boolean,
     val itemCount: Int,
@@ -104,6 +105,7 @@ internal fun rememberWorkbenchTimelineHandles(
         readingPositions.getOrPut(state.activeThreadId) { TimelineReadingPosition() }
     }
     val reading = rememberReadingPlayback(controller, state.activeThreadId, state.timeline is Loadable.Empty && state.historyHydrated, !settingsOpen)
+    val readingLoading = state.activeThreadId != null && reading == null
     val entries = rememberReadingEntries(state, reading, !settingsOpen)
     val groupedItems = rememberTimelineDisplayItems(
         entries, state.activeThreadId, state.generation, state.generationId,
@@ -111,16 +113,13 @@ internal fun rememberWorkbenchTimelineHandles(
         agentQuestions = state.agentQuestions,
     )
     val displayItems = rememberTimelineRows(groupedItems, state.activeThreadId)
-    val presentations = rememberStreamingPresentations(
-        entries, controller to state.activeThreadId, enabled = !settingsOpen, generation = state.generation,
-    )
-    presentations.reading = reading
+    val presentations = rememberWorkbenchPresentations(controller, state, entries, reading, readingLoading, !settingsOpen)
     // 历史读取失败时也保留已经能展示的独立 Diff 卡。
     val hasDiffOnlyHistory = state.displayedTimeline.canShowStandaloneHistoryDiff() && displayItems.any {
         it is TimelineDisplayItem.Single && it.turnFileChanges != null
     }
     val metrics = computeTimelineTailMetrics(state, entries, displayItems.size, hasDiffOnlyHistory)
-    val ready = metrics.timelineReady && (state.activeThreadId == null || reading != null)
+    val ready = metrics.timelineReady && !readingLoading
     val displayKeyList = remember(displayItems) { displayItems.map { it.key } }
     val freshEntryKeys = rememberFreshTimelineKeys(
         threadId = state.activeThreadId,
@@ -142,7 +141,7 @@ internal fun rememberWorkbenchTimelineHandles(
         displayItems = displayItems, presentations = presentations,
         executionTiming = rememberExecutionTimingStore(state.activeThreadId), fileDiffSheetState = fileDiffSheetState,
         freshEntryKeys = freshEntryKeys, toolCardRevealTracker = toolCardRevealTracker,
-        timelineReady = ready, isThinking = metrics.isThinking,
+        timelineReady = ready, readingLoading = readingLoading, isThinking = metrics.isThinking,
         creatingThreadInThisThread = metrics.creatingThreadInThisThread,
         itemCount = metrics.itemCount, lastItemIndex = metrics.lastItemIndex,
         latestItemVisible = latestItemVisible,

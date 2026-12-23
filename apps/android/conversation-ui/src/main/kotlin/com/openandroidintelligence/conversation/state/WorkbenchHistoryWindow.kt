@@ -196,6 +196,7 @@ private fun TimelinePage.recentStartAfterReading(progress: ConversationReadingPr
     val recent = messages.indexOfFirst { it.id == recentTurnStartId }.coerceAtLeast(0)
     if (progress == null || recent == 0) return recent
     val last = progress.marks.lastOrNull()
+    if (last == null && !progress.openedWithoutReply) return recent
     val seen = seenReply(last)
     unfinishedTurnStart(last, seen, recent)?.let { return it }
     val firstUnseen = firstUnseenIndex(last, seen)

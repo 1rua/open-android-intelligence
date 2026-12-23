@@ -21,7 +21,7 @@ import org.robolectric.annotation.Config
 
 /**
  * R5 第一层非门面单测：
- * 验证思维链字素推进引擎 [LocalThoughtPresentationDriver] 与 [StreamingPresentationRegistry] 思考槽位
+ * 验证思维链字素推进引擎 [LocalStreamingPresentationDriver] 与 [StreamingPresentationRegistry] 思考槽位
  * 能够真实向 [StreamingDecorationState] 写入非空渐显批次（绝不被 clear），并守护正文 `frameFor` 契约。
  */
 @RunWith(RobolectricTestRunner::class)
@@ -44,7 +44,7 @@ class ThoughtStreamingPresentationTest {
 
     @Test
     fun t_Unit_01_incrementalThoughtAdvanceAddsNonEmptyFadeBatchesWithoutClearing() {
-        val driver = LocalThoughtPresentationDriver(initialText = "", initialLive = true)
+        val driver = LocalStreamingPresentationDriver(initialText = "", initialLive = true)
         val decoration = StreamingDecorationState()
         val cache = StreamingMarkdownCache()
 
@@ -99,7 +99,7 @@ class ThoughtStreamingPresentationTest {
     @Test
     fun t_Unit_02_burstThoughtRevealsProgressivelyAndDrainsOnCompletion() {
         val fullText = "推".repeat(120)
-        val driver = LocalThoughtPresentationDriver(initialText = "", initialLive = true)
+        val driver = LocalStreamingPresentationDriver(initialText = "", initialLive = true)
 
         driver.sync(fullText, live = true, nowNanos = 0L)
         assertTrue("突发大块思考首帧不能瞬间全显", driver.frame.text.length < fullText.length)

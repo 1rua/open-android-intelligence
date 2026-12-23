@@ -92,4 +92,6 @@
     <string name="assistant_bridge_composer_omitted">The draft or its attachments are not fully shown. Open the main app to continue editing or sending.</string>
     <string name="assistant_bridge_command_too_large">The assistant could not send this action. Open the main app to try again.</string>
     <string name="agent_question_bridge_payload_too_large">This answer is too large to send from the assistant. You can answer in the main app.</string>
+    <string name="conv_state_reading_progress_read_failed">Could not restore your last reading position. You can still read the conversation.</string>
+    <string name="conv_state_reading_progress_write_failed">Could not save your reading position. You may need to reread part of the conversation next time.</string>
 </resources>

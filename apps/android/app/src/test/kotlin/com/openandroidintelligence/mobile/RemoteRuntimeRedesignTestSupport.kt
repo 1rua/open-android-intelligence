@@ -187,6 +187,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
         @Volatile var workspaceEndsBeforeBaselineForHost: String? = null
         @Volatile var codexPresetHook: suspend () -> Unit = {}
         @Volatile var harnessProjectionReply: ((String) -> JsonValue)? = null
+        @Volatile var harnessPresetHook: suspend () -> Unit = {}
         @Volatile var harnessPermissionProjection: (String) -> JsonValue = ::permissions
         @Volatile var harnessPermissionCatalog: suspend () -> JsonValue = { error("未配置权限目录") }
         @Volatile var harnessControlBaseline: suspend () -> JsonValue? = { null }
@@ -263,8 +264,9 @@ abstract class RemoteRuntimeRedesignTestSupport {
         }
 
         suspend fun emitFrame(stream: OpenStream, frame: JsonValue) {
-            val valueField = if (stream.prefix == "harness.remote") "value" else "frame"
-            events.emit(RemoteRpcEvent("${stream.prefix}.frame", obj("streamId" to stream.id, valueField to frame)))
+            val data = if (stream.prefix == "harness.remote") obj("streamId" to stream.id, "hasValue" to true, "value" to frame)
+                else obj("streamId" to stream.id, "frame" to frame)
+            events.emit(RemoteRpcEvent("${stream.prefix}.frame", data))
         }
 
         suspend fun emitHarnessControl(frame: JsonValue) {
@@ -398,6 +400,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
                 obj()
             }
             "commands/execute" -> {
+                owner.harnessPresetHook()
                 currentPresets[requireNotNull(args.text("agentId"))] = requireNotNull(args.text("line")).removePrefix("/permission ")
                 obj("result" to obj("kind" to "success"))
             }

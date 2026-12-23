@@ -43,9 +43,11 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     private suspend fun invoke(endpoint: String, args: JsonValue.JObject = obj()): JsonValue =
         wire.call(obj("endpoint" to endpoint, "payload" to obj("args" to args))).unwrapResult().unwrapResult()
 
-    private fun stream(endpoint: String, args: JsonValue.JObject): Flow<JsonValue> =
-        wire.stream({ id -> obj("streamId" to id, "endpoint" to endpoint, "payload" to obj("args" to args),
-            "transferFrames" to ("harness.remote.stream.transfer.v1" in channel.capabilities)) }, "value")
+    private fun stream(endpoint: String, args: JsonValue.JObject): Flow<JsonValue> {
+        val negotiated = "harness.remote.stream.transfer.v1" in channel.capabilities
+        return wire.stream({ id -> obj("streamId" to id, "endpoint" to endpoint, "payload" to obj("args" to args),
+            "transferFrames" to negotiated) }, decoder = harnessFrameDecoder(negotiated))
+    }
 
     override suspend fun workspaces(): List<RemoteWorkspace> {
         val baseline = stream("workspace/follow", obj()).first { it.text("type") == "baseline" }
@@ -108,8 +110,9 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         val projection = invoke("session/projections", obj("request" to obj("sessionId" to sessionId)))
         val snapshot = parseHarnessQuickControl(projection.at("values"))
         val permission = snapshot.permission?.let { current ->
-            val options = current.options.ifEmpty { fetchPermissionOptions() }
-            retainPermissionOptions(sessionId, current.copy(options = options))
+            // 内嵌会话目录优先，补查期间到达的控制更新不能被全局目录覆盖。
+            if (!current.supported || current.options.isNotEmpty()) retainPermissionOptions(sessionId, current)
+            else current.copy(options = readPermissionOptions(sessionId))
         }
         val rows = readQuickControlSessionRows()
         return snapshot.copy(permission = permission, agentTeam = enrichTeam(sessionId, snapshot.agentTeam, rows))
@@ -436,4 +439,27 @@ internal fun parseModelCatalog(value: JsonValue): RemoteModelCatalog {
         }
     }
     return RemoteModelCatalog(models, efforts, (value.at("current") ?: value.at("default"))?.let(::parseSelection))
+}
+
+/** 直传与大帧使用相同的封套。显式空值也占用 value 字段，不能与分片同时出现。 */
+private fun harnessFrameDecoder(negotiated: Boolean) = RemoteStreamFrameDecoder { data, streamId, read, discard ->
+    val transfer = data.at("transfer")
+    if (transfer == null) {
+        data.harnessStreamValue(streamId)
+    } else {
+        val id = transfer.text("transferId")?.takeIf(String::isNotBlank)
+        if (!negotiated || id == null) throw RemoteSessionException("REMOTE_INVALID_STREAM_FRAME")
+        if (data.flag("hasValue") != true || data.at("value") != null) {
+            discard(id)
+            throw RemoteSessionException("REMOTE_INVALID_STREAM_FRAME")
+        }
+        read(transfer).harnessStreamValue(streamId)
+    }
+}
+
+private fun JsonValue.harnessStreamValue(streamId: String): JsonValue {
+    if (text("streamId") != streamId || flag("hasValue") != true || at("transfer") != null) {
+        throw RemoteSessionException("REMOTE_INVALID_STREAM_FRAME")
+    }
+    return at("value") ?: JsonValue.JNull
 }

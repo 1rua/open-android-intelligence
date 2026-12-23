@@ -50,8 +50,19 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
 
     init { rebuildBoundaries(0) }
 
-    /** 本地占位升级为宿主真实身份时，修订域可以重新从宿主值开始。 */
-    internal fun adoptRevision(revision: Long) { this.revision = revision }
+    /** 宿主首个正式版本尚未接收。先解除占位修订的限制，由下一次更新实际采用新版本。 */
+    internal fun beginHostRevision() { revision = -1L }
+
+    /** 其他窗口已经展示的前缀直接沿用，跳过的字素没有触觉资格。 */
+    internal fun moveToReadOffset(offset: Int): StreamingRevealAdvance {
+        val end = boundaries[boundaryFloor(offset.coerceIn(0, safeEnd()))]
+        val previous = revealOffset
+        if (end <= previous) return StreamingRevealAdvance(previous, previous)
+        revealOffset = end
+        discardConsumedSources()
+        catchUp = null
+        return StreamingRevealAdvance(previous, end, corrected = true)
+    }
 
     fun update(
         text: String,
@@ -81,18 +92,16 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         val oldCount = boundaries.size
         val restart = boundaries.getOrElse((boundaries.size - 2).coerceAtLeast(0)) { 0 }
         rebuildBoundaries(restart)
-        val boundary = restoredBoundary(origin, newerRevision, snapshotTextLength, oldText.length, revealFromOffset)
         // 合并帧中的实时后缀仍按原始来源判断触觉，已读部分只作为起点。
-        val restoredEnd = if (resume) recoveryEnd(boundary) else boundary
+        val startRecovery = resume && !enrolled
+        val restoredEnd = restoredBoundary(origin, newerRevision, snapshotTextLength, oldText.length, revealFromOffset, startRecovery)
         if (restoredEnd > 0) {
-            return receiveRestoredText(origin, restoredEnd, revealFromOffset, nowNanos, resume,
+            return receiveRestoredText(origin, restoredEnd, revealFromOffset, nowNanos, startRecovery,
                 isRetiredUpdate(streaming, oldText.length))
         }
         if (this.streaming) measureArrivals(nowNanos, boundaries.size - oldCount)
         return advanceAppend(origin, oldText.length, oldOffset, revealFromOffset, nowNanos)
     }
-
-    private fun recoveryEnd(boundary: Int) = if (boundary == 0) receivedText.length else boundary
 
     private fun isRetiredUpdate(live: Boolean, previousLength: Int) = terminal && live && previousLength == revealOffset
 
@@ -123,6 +132,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
 
     private fun restoredBoundary(
         origin: StreamPresentationOrigin, newerRevision: Boolean, snapshotTextLength: Int, previousLength: Int, revealFromOffset: Int,
+        startRecovery: Boolean,
     ): Int {
         val text = receivedText
         return when {
@@ -134,6 +144,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
                 // 续接历史尾字的组合符或连接符随完整字素静默上屏。
                 if (boundaries[index] == offset) offset else boundaries[index + 1]
             }
+            startRecovery -> text.length
             else -> 0
         }
     }

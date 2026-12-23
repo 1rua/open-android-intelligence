@@ -67,14 +67,15 @@ internal fun RemoteRuntime.buildOnlineWorkspaceBinding(
         deviceNameProvider = { remoteDeviceName(context) },
         // 一个工作区只提交一次，落盘后再通知各界面。独立生成终态不改动消息游标。
         commitEvent = local::commitWorkspaceEvent,
+        readPriorStreams = local.mirror::readPriorStreams,
     ).apply { bindCodexArchiveEvidence(local.mirror::readCodexArchiveEvidence) }
     return OnlineWorkspaceBinding(mediaSource, realAttachments, repo, attachmentDraftState)
 }
 
-private suspend fun LocalWorkspaceHandles.commitWorkspaceEvent(event: VerifiedConversationEvent, checkpoint: Boolean) {
+internal suspend fun LocalWorkspaceHandles.commitWorkspaceEvent(event: VerifiedConversationEvent, checkpoint: Boolean) {
     if (checkpoint) {
         mirror.applyAndCommit(event)
-        mirror.applyPendingMediaTransitions(media)
+        mirror.applyPendingStreamMedia(media)
     } else withContext(mirror.ioDispatcher) { mirror.commitNativeEvents(listOf(event)) }
 }
 

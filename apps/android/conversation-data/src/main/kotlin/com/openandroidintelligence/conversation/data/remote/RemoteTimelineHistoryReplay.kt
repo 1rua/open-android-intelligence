@@ -127,8 +127,9 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     harnessReplyAttempts.observeCursor(history.revision)
     retractions.putAll(harnessReplyAttempts.retractionsFor(pageIds))
     val matchedEchoes = matchCodexUserEcho()
-    val acpReplacements = if (history.origin == RemoteHistoryOrigin.ACP_SESSION_HISTORY) replaceAcpStreams(pageIds) else emptyList()
-    acpReplacements.forEach { recordPageVisibility(it, acceptedPageIds, retractions) }
+    if (history.origin == RemoteHistoryOrigin.ACP_SESSION_HISTORY) {
+        retractions.putAll(acpHistoryRetractions(pageIds, idle = history.windowActivity == false))
+    }
     val visibleRows = visibleHistoryRows(retractions)
     return ReplayedRemoteTimeline(
         TimelinePage(visibleRows.filter { it.id in pageIds }, history.nextCursor, history.revision,
@@ -139,7 +140,7 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
         visibleRows,
         recovered,
         history.explicitActiveGenerationId?.takeIf { reconcileActivity && acceptsQuestionTurn(it) },
-        (croppedReplacements + replacements).mapNotNull { it.currentHarnessArchive(rows) } + matchedEchoes + acpReplacements,
+        (croppedReplacements + replacements).mapNotNull { it.currentHarnessArchive(rows) } + matchedEchoes,
     )
 }
 

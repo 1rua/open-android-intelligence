@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
 import com.openandroidintelligence.conversation.ports.TimelineMessage
+import com.openandroidintelligence.conversation.ports.StreamAttemptPosition
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent.TimelineUpsert
 import com.openandroidintelligence.gateway.schema.JsonValue
@@ -21,6 +22,21 @@ internal class HarnessReplyAttempts(private val enabled: Boolean) {
     private val archives = linkedMapOf<Long, Archive>()
     private val replaced = linkedMapOf<String, Map<String, Long>>()
     private var newestCursor = -1L
+
+    fun position(id: String, blockKeys: Set<String>): StreamAttemptPosition? = active[id]?.let {
+        StreamAttemptPosition(it.turn, it.step, it.start, id, blockKeys.toSet())
+    }
+
+    /** 只恢复本机生成且携带明确开始证据的尝试，不把旧正文放回当前连接的消息表。 */
+    fun restore(row: TimelineMessage): String? {
+        val position = row.streamAttemptPosition ?: return null
+        val id = position.attemptId ?: row.id.takeIf { it.startsWith("remote-stream:") }?.removePrefix("remote-stream:")
+        if (!enabled || id.isNullOrBlank() || id in ended || !row.id.belongsToHarnessAttempt(id)) return null
+        val attempt = Attempt(position.startedAfterSequence, position.turn, position.step)
+        if (active[id]?.let { it != attempt } == true) return null
+        if (!row.endsExecutionSegment) active.putIfAbsent(id, attempt)
+        return id
+    }
 
     fun observeCursor(cursor: Long?) {
         if (enabled && cursor != null) newestCursor = maxOf(newestCursor, cursor)
@@ -56,6 +72,14 @@ internal class HarnessReplyAttempts(private val enabled: Boolean) {
         missing.forEach { recordEnd(it, null) }
         awaitingArchive.removeAll(committed.toSet())
         return missing + committed
+    }
+
+    /** 完整基线退役尝试后，仅唯一共享同轮同一步的候选可进一步核对已冻结前缀。 */
+    fun baselineArchive(attemptId: String, cursor: Long?): TimelineUpsert? {
+        val candidate = archives.entries.singleOrNull {
+            cursor != null && it.key <= cursor && attemptId in it.value.waitingFor
+        }?.value ?: return null
+        return candidate.event.takeIf { candidate.waitingFor == setOf(attemptId) }
     }
 
     fun end(frame: JsonValue, retire: (String) -> List<VerifiedConversationEvent>,

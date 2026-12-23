@@ -129,6 +129,9 @@ class WorkbenchController(
 
     val state: StateFlow<WorkbenchUiState> get() = session.state
 
+    /** 同步读取当前账号及工作区的内存阅读位置。 */
+    fun cachedReadingProgress(threadId: String): ConversationReadingProgress? = session.cachedReadingProgress(threadId)
+
     /** 恢复已展示的位置，读取不到记录时返回 null。 */
     suspend fun loadReadingProgress(threadId: String): ConversationReadingProgress? = session.loadReadingProgress(threadId)
 

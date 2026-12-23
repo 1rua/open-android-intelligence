@@ -236,7 +236,7 @@ class RemoteHarnessCatalogTest {
                         if (JsonFields.string(params, "endpoint") == "workspace/follow") {
                             harnessWorkspaceReads++
                             events.emit(RemoteRpcEvent("harness.remote.frame", value(mapOf(
-                                "streamId" to JsonFields.string(params, "streamId"), "value" to mapOf(
+                                "streamId" to JsonFields.string(params, "streamId"), "hasValue" to true, "value" to mapOf(
                                     "type" to "baseline", "value" to mapOf("items" to listOf(mapOf(
                                         "workspaceId" to "harness-workspace", "path" to "/harness-workspace",
                                         "sessionIds" to listOf("harness-session", "harness-other")))))))))

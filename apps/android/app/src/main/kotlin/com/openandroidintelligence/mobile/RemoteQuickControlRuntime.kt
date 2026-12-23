@@ -149,10 +149,11 @@ internal class RemoteQuickControlRuntime(
     }
 
     private suspend fun loadInitialSnapshot(active: Binding) {
-        var permissionReported = false
+        var permissionResolved = false
         readQuickControl {
             val initial = active.carrier.readQuickControlSnapshot(active.nativeSessionId)
-            permissionReported = initial.permission != null
+            // 只有明确不支持或拿到了目录，首次权限读取才算完成。
+            permissionResolved = initial.permission?.let { !it.supported || it.options.isNotEmpty() } == true
             update(active) { state ->
                 val seen = active.observedFields
                 val current = state.snapshot
@@ -164,7 +165,7 @@ internal class RemoteQuickControlRuntime(
                 ))
             }
         }
-        if (!permissionReported) loadLatePermissionOptions(active)
+        if (!permissionResolved) loadLatePermissionOptions(active)
     }
 
     private suspend fun loadLatePermissionOptions(active: Binding) = readQuickControl {
@@ -383,9 +384,13 @@ internal class RemoteQuickControlRuntime(
             }
         } finally {
             // 在同一次写入中发布结果并解除忙碌，避免清掉后续请求的忙碌标记。
-            val permission = error?.let { previous.copy(error = it) } ?: confirmed
             update(active) { state ->
-                state.copy(snapshot = state.snapshot.copy(permission = permission.copy(busy = false)), permissionError = error)
+                // 等待切换结果时，首次快照或补查可能刚好填入目录。
+                val permission = if (error != null) state.snapshot.permission ?: previous else confirmed
+                val options = permission.options.ifEmpty { state.snapshot.permission?.options.orEmpty() }
+                val result = permission.copy(busy = false, error = error ?: permission.error,
+                    options = if (permission.supported) options else emptyList())
+                state.copy(snapshot = state.snapshot.copy(permission = result), permissionError = error)
             }
         }
     }

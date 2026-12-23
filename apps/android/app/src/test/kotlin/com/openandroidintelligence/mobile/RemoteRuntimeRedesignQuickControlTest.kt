@@ -108,6 +108,60 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
     }
 
     @Test
+    fun `初始已知当前权限但首次读目录暂不可用时主动补查`(): Unit = runBlocking {
+        var attempts = 0
+        connection.harnessPermissionProjection = { obj("currentValue" to it) }
+        connection.harnessPermissionCatalog = {
+            if (++attempts == 1) throw RemoteRpcException("METHOD_NOT_ALLOWED")
+            RemoteRuntimeRedesignTestData.permissions("workspace-write")
+        }
+        openPrimary()
+        val loaded = awaitQuick { it.snapshot.permission?.options?.size == 2 }
+        assertEquals("workspace-write", loaded.snapshot.permission?.currentPreset)
+        assertEquals(2, attempts)
+        assertTrue(connection.channel(PRIMARY).calls.none { it.endpoint == "commands/execute" })
+    }
+
+    @Test
+    fun `切换失败保留等待期间补齐的目录与已确认模式`(): Unit = runBlocking {
+        val releaseCatalog = CompletableDeferred<Unit>()
+        val selecting = CompletableDeferred<Unit>()
+        val reject = CompletableDeferred<Unit>()
+        connection.harnessPermissionProjection = { obj("currentValue" to it) }
+        connection.harnessPermissionCatalog = {
+            releaseCatalog.await()
+            RemoteRuntimeRedesignTestData.permissions("workspace-write")
+        }
+        connection.harnessPresetHook = {
+            selecting.complete(Unit)
+            reject.await()
+            throw RemoteRpcException("COMMAND_FAILED")
+        }
+        openPrimary()
+        val channel = connection.channel(PRIMARY)
+        try {
+            channel.awaitStream("session/control")
+            channel.emitHarnessControl(obj("type" to "projection", "sessionId" to MAIN_SESSION,
+                "key" to "permissions", "value" to obj("currentValue" to "workspace-write")))
+            awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
+            val request = runtime.selectPermissionPreset("danger-full-access")
+            withTimeout(TEST_TIMEOUT) { selecting.await() }
+            releaseCatalog.complete(Unit)
+            awaitQuick { it.snapshot.permission?.options?.size == 2 }
+            reject.complete(Unit)
+            request.finish()
+            val permission = runtime.quickControlState.value.snapshot.permission
+            assertEquals(2, permission?.options?.size)
+            assertEquals("workspace-write", permission?.currentPreset)
+            assertEquals(false, permission?.busy)
+            assertEquals("COMMAND_FAILED", permission?.error)
+        } finally {
+            releaseCatalog.complete(Unit)
+            reject.complete(Unit)
+        }
+    }
+
+    @Test
     fun `迁移提示未报告权限时由后续控制流补齐目录且实时模式继续更新`(): Unit = runBlocking {
         val baselineReady = CompletableDeferred<Unit>()
         val catalogStarted = CompletableDeferred<Unit>()

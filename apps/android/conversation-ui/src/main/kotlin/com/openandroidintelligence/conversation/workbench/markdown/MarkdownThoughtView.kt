@@ -16,13 +16,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
@@ -32,87 +29,12 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import com.openandroidintelligence.conversation.components.DisclosureCard
-import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
 import com.openandroidintelligence.ui.resources.R as UiR
-
-/**
- * 独立调用时的思维链流式呈现驱动器：复用与正文完全一致的 [StreamingPresentationState]
- * 逐字素推进引擎与按剩余长度加速的收尾机制，放在 [ExpandableRegion] 外层以保留进度。
- */
-@Stable
-internal class LocalThoughtPresentationDriver(
-    initialText: String,
-    initialLive: Boolean,
-    private var recovering: Boolean = false,
-) {
-    private val engine = StreamingPresentationState(initialText = initialText, initialRevision = 0L)
-    private var revision = 0L
-    private var nextBatch = 0L
-    private var lastText = initialText
-    private var lastLive = initialLive
-
-    var frame by mutableStateOf(
-        StreamingPresentationFrame(
-            text = engine.displayedText,
-            active = initialLive,
-            batchId = 0L,
-            start = engine.revealOffset,
-            end = engine.revealOffset,
-        ),
-    )
-        private set
-
-    var hasPending by mutableStateOf(false)
-        private set
-
-    fun sync(text: String, live: Boolean, nowNanos: Long) {
-        if (text == lastText && live == lastLive && !engine.needsFrame) {
-            if (!live && !engine.isPresenting && frame.active) {
-                frame = frame.copy(active = false)
-            }
-            return
-        }
-        if (text != lastText) revision++
-        lastText = text
-        lastLive = live
-        val advance = engine.update(
-            text = text,
-            revision = revision,
-            origin = StreamPresentationOrigin.LIVE,
-            streaming = live,
-            nowNanos = nowNanos,
-            resume = recovering,
-        )
-        recovering = false
-        publish(advance, live)
-    }
-
-    fun advance(nowNanos: Long) {
-        publish(engine.advance(nowNanos), lastLive)
-    }
-
-    private fun publish(advance: StreamingRevealAdvance, live: Boolean) {
-        hasPending = engine.needsFrame
-        val active = live || engine.isPresenting
-        val previous = frame
-        if (advance.changed) {
-            frame = StreamingPresentationFrame(
-                text = engine.displayedText,
-                active = active,
-                batchId = ++nextBatch,
-                start = if (advance.corrected) engine.revealOffset else advance.startOffset,
-                end = engine.revealOffset,
-            )
-        } else if (previous.active != active || previous.text != engine.displayedText) {
-            frame = previous.copy(text = engine.displayedText, active = active)
-        }
-    }
-}
 
 /**
  * 思维链流式呈现容器：对齐 [StreamingReplyBody] 的 挂载基线、排版批次与
@@ -215,16 +137,17 @@ fun MarkdownThoughtBlockView(
         },
         expandedContent = {
             val reading = presentations?.reading?.takeIf { presentations.canRecord }
-            val current = rememberExpandedThought(block.thought, live, reduced, stream, thoughtKey, reading, presentations?.foregroundEpoch)
+            val current = rememberExpandedThought(block.thought, live, reduced, stream, thoughtKey, reading,
+                presentations?.foregroundEpoch, expanded)
             ThoughtContent(block.thought, live, reduced, current) { displayed ->
-                if (expanded) presentations?.recordVisibleThought(thoughtKey, displayed)
+                if (expanded) presentations?.recordVisibleThought(thoughtKey, displayed, block.thought)
             }
         },
     )
 }
 
-private fun StreamingPresentationRegistry.recordVisibleThought(key: String?, text: String) {
-    if (canRecord && key != null) reading?.thoughtDrawn(key, text)
+private fun StreamingPresentationRegistry.recordVisibleThought(key: String?, text: String, fullText: String) {
+    if (canRecord && key != null) reading?.thoughtDrawn(key, text, fullText)
 }
 
 @Composable
@@ -248,17 +171,9 @@ private fun rememberThoughtStream(
 ): ThoughtStream {
     if (presentations != null && key != null) return ThoughtStream(presentations.thoughtFrameFor(key, live), key)
     val driver = remember(key) {
-        LocalThoughtPresentationDriver(initialText = if (live && !reduced) "" else text, initialLive = live)
+        LocalStreamingPresentationDriver(initialText = if (live && !reduced) "" else text, initialLive = live)
     }
-    LaunchedEffect(driver, text, live, reduced) {
-        if (!reduced) withFrameNanos { driver.sync(text, live, it) }
-    }
-    LaunchedEffect(driver, driver.hasPending, reduced) {
-        if (!reduced) {
-            while (driver.hasPending) withFrameNanos { driver.advance(it) }
-        }
-    }
-    return ThoughtStream(driver.frame, key ?: driver)
+    return ThoughtStream(rememberLocalStreamingFrame(driver, text, live, enabled = !reduced), key ?: driver)
 }
 
 @Composable
@@ -334,19 +249,17 @@ private fun ThoughtHeader(
 @Composable
 private fun rememberExpandedThought(
     text: String, live: Boolean, reduced: Boolean, shared: ThoughtStream, key: String?, reading: TimelineReadingPlayback?, epoch: Int?,
+    expanded: Boolean,
 ): ThoughtStream {
     if (key == null || reading == null || reduced) return shared
     // 展开时选定一次进度来源，之后实时快照更新也不能跳回其他驱动器的进度。
-    val driver = remember(reading, key, epoch) {
-        if (shared.frame != null && epoch == 0) null else reading.thoughtOffset(key, text)?.let {
-            LocalThoughtPresentationDriver(text.take(it), live, recovering = true)
+    val driver = remember(reading, key, epoch, expanded, reading.sharedRevision) {
+        val sharedOffset = shared.frame?.text?.length ?: text.length
+        reading.thoughtOffset(key, text)?.takeIf { !expanded || it != sharedOffset }?.let {
+            LocalStreamingPresentationDriver(text.take(it), live, recovering = true)
         }
     } ?: return shared
-    LaunchedEffect(driver, text, live) { withFrameNanos { driver.sync(text, live, it) } }
-    LaunchedEffect(driver, driver.hasPending) {
-        while (driver.hasPending) withFrameNanos { driver.advance(it) }
-    }
-    return ThoughtStream(driver.frame, key)
+    return ThoughtStream(rememberLocalStreamingFrame(driver, text, live, enabled = expanded), key)
 }
 
 @Composable

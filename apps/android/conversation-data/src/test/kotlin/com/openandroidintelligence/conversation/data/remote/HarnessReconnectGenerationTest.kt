@@ -280,7 +280,7 @@ class HarnessReconnectGenerationTest {
 
         suspend fun emit(seq: Long, type: String, data: JsonValue) {
             val frame = obj("type" to "event", "event" to obj("seq" to seq, "type" to type, "time" to (1000 + seq), "data" to data))
-            events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to followId, "value" to frame)))
+            events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to followId, "hasValue" to true, "value" to frame)))
         }
 
         suspend fun endFollow() {
@@ -294,7 +294,7 @@ class HarnessReconnectGenerationTest {
         }
 
         private suspend fun emitQuestionEvent(frame: JsonValue) {
-            events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to eventsId, "value" to frame)))
+            events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to eventsId, "hasValue" to true, "value" to frame)))
         }
 
         override suspend fun close() = Unit

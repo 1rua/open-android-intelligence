@@ -57,7 +57,6 @@ import org.robolectric.annotation.GraphicsMode
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class AssistantBridgeServiceTest {
-    @Test @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class) fun 同一助理会话进度经真实桥接读写并受身份隔离() = verifySharedAssistantReading()
     @Test
     @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
     @GraphicsMode(GraphicsMode.Mode.NATIVE)

@@ -61,8 +61,9 @@ class RemoteAgentQuestionRepositoryTest {
 
         suspend fun frame(value: JsonValue, prefix: String = "harness.remote", endpoint: String? = "session/follow") {
             val stream = streamId(prefix, endpoint)
-            val field = if (prefix == "harness.remote") "value" else "frame"
-            events.emit(RemoteRpcEvent("$prefix.frame", obj("streamId" to stream, field to value)))
+            val data = if (prefix == "harness.remote") obj("streamId" to stream, "hasValue" to true, "value" to value)
+                else obj("streamId" to stream, "frame" to value)
+            events.emit(RemoteRpcEvent("$prefix.frame", data))
         }
 
         fun streamId(prefix: String, endpoint: String? = null) = calls.last { (method, params) ->
