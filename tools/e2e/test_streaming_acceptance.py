@@ -70,6 +70,15 @@ if args == ["devices"]:
     sys.exit(0)
 assert args[:2] == ["-s", "emulator-5554"], args
 command = " ".join(args[2:])
+if os.getenv("CHECK_DEVICE_LOCK") and command.startswith(("install ", "shell am instrument ", "emu screenrecord ")):
+    import fcntl
+    with open(os.environ["CHECK_DEVICE_LOCK"], "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            sys.exit(30)
 with open("calls", "a") as log:
     print(command, file=log)
 if command.startswith("shell getprop ro."):
@@ -242,6 +251,47 @@ def test_gradle_lock_messages_are_visible_without_dumping_build_logs(project, ca
     assert invoke(project, "--stream-test", "shortReply") == 0
     streams = capsys.readouterr()
     assert "等待释放" in streams.err and "private-args" not in streams.out + streams.err
+
+
+@pytest.mark.parametrize("status", [0, -2])
+def test_device_lock_spans_install_recording_and_test_and_releases_on_exit(project, monkeypatch, status):
+    fcntl = pytest.importorskip("fcntl")
+    lock = project / ".toolchains" / f"streaming-{DEVICE}.lock"
+    monkeypatch.setenv("CHECK_DEVICE_LOCK", str(lock))
+    executable(project / "bin/ffprobe", "print(30)")
+    monkeypatch.setenv("PATH", f"{project / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("VIDEO", "yes")
+    (project / "events").write_text(event("longReply", status) + "INSTRUMENTATION_CODE: -1\n")
+    assert invoke(project, "--stream-test", "longReply", "--record") == (0 if status == 0 else 1)
+    calls = (project / "calls").read_text()
+    assert calls.count("install ") == 2 and "instrument -w" in calls and "screenrecord stop" in calls
+    with lock.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_busy_emulator_waits_before_install_then_resumes(project):
+    import select
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import redirect_stderr
+
+    fcntl = pytest.importorskip("fcntl")
+    (project / "events").write_text(event("shortReply") + "INSTRUMENTATION_CODE: -1\n")
+    reader, writer = os.pipe()
+    # 先持锁，收到等待提示后才放行，避免依赖构建耗时。
+    with (
+        os.fdopen(reader) as messages, os.fdopen(writer, "w") as sink,
+        redirect_stderr(sink), ThreadPoolExecutor() as pool,
+    ):
+        with (project / ".toolchains" / f"streaming-{DEVICE}.lock").open("a") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            result = pool.submit(invoke, project, "--stream-test", "shortReply")
+            assert select.select([messages], [], [], 10)[0]
+            assert "等待释放" in messages.readline()
+            assert "install " not in (project / "calls").read_text()
+        assert result.result(timeout=10) == 0
+        assert select.select([messages], [], [], 1)[0]
+        assert "继续验收" in messages.readline()
+        assert (project / "calls").read_text().count("install ") == 2
 
 
 def test_switching_to_older_branch_replaces_only_isolated_apps_without_clearing(project):

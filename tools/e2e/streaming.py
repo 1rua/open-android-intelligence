@@ -62,6 +62,26 @@ class StreamingDevice(AdbAndroidDriver):
             raise E2EDeviceError("模拟器前台用户或包管理服务尚未就绪")
         return user
 
+    @contextmanager
+    def exclusive_session(self):
+        """共用工具链的工作树按模拟器编号排队，避免验收包被另一分支覆盖。"""
+        if os.name != "posix":
+            # 其他平台沿用专用模拟器约定。
+            yield
+            return
+        import fcntl
+
+        self.toolchains_root.mkdir(parents=True, exist_ok=True)
+        with (self.toolchains_root / f"streaming-{self.serial}.lock").open("a") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # 仅在实际竞争时提示，标准输出保留单行结果。
+                print(f"{self.serial} 正在验收，等待释放。", file=sys.stderr, flush=True)
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                print(f"{self.serial} 已就绪，继续验收。", file=sys.stderr, flush=True)
+            yield
+
     def install_pair(self, user: str) -> None:
         for apk in APKS:
             # 从较新的分支退回基线时，允许覆盖已核验的独立调试包并保留数据。
@@ -253,13 +273,15 @@ def run_streaming(args, root: Path, directory: Path, evidence: EvidenceRecorder)
     directory.mkdir(parents=True, exist_ok=False)
     build_isolated(device, directory)
     verify_pair(device)
-    if device.ready_user() != user:
-        raise E2EDeviceError("构建期间模拟器前台用户已切换")
-    device.install_pair(user)
     video = directory / "screen.webm" if args.record else None
-    with device.recording(video):
-        output = device.instrument(tests, user)
-        save_measurements(output, directory)
-        check_execution(output, tests, evidence)
+    with device.exclusive_session():
+        # 排队期间前台用户可能变化，安装前重新确认。
+        if device.ready_user() != user:
+            raise E2EDeviceError("构建或等待期间模拟器前台用户已切换")
+        device.install_pair(user)
+        with device.recording(video):
+            output = device.instrument(tests, user)
+            save_measurements(output, directory)
+            check_execution(output, tests, evidence)
     if video:
         verify_recording(video)
