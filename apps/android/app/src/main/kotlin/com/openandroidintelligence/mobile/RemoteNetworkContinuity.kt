@@ -21,7 +21,7 @@ internal class RemoteNetworkContinuity(
     private val wait: suspend (Long) -> Unit,
     private val channel: () -> RemoteRpcChannel?,
     private val controller: () -> WorkbenchController?,
-    private val lost: () -> Unit,
+    private val lost: (checked: RemoteRpcChannel?, defaultLost: Boolean) -> Unit,
     private val available: (Boolean) -> Unit,
     private val elapsed: () -> Long,
 ) {
@@ -33,7 +33,7 @@ internal class RemoteNetworkContinuity(
 
     /** 同一通道上的连续网络回调和实际关闭共用首次中断的时刻。 */
     fun checkingSince(connection: RemoteRpcChannel?): Long? =
-        pending?.takeIf { it.connection === connection && it.workbench === controller() }?.since
+        pending?.takeIf { it.connection === connection }?.since
 
     fun monitor(context: Context) = GatewayNetworkMonitor(
         context = context,
@@ -48,7 +48,7 @@ internal class RemoteNetworkContinuity(
         pending?.job?.cancel()
         val current = channel() ?: run {
             pending = null
-            return lost()
+            return lost(null, true)
         }
         val target = Pending(current, controller(), checkingSince(current) ?: elapsed())
         pending = target
@@ -91,15 +91,14 @@ internal class RemoteNetworkContinuity(
     @Synchronized
     private fun finish(target: Pending, responding: Boolean, online: Boolean) {
         if (pending !== target) return
-        val current = channel()
-        if (target.connection === current && controller() === target.workbench) {
-            if (responding) {
-                trace(current, if (online) "NETWORK_ROUTE_CHANGED" else "LOST", "RESTORED")
-                target.workbench?.setRemoteConversationOnline(true)
-            } else {
-                trace(current, if (online) "NETWORK_ROUTE_CHANGED" else "LOST", "FAILED")
-                lost()
-            }
+        val reason = if (online) "NETWORK_ROUTE_CHANGED" else "LOST"
+        // 通道由新工作区接管后仍须处理真实失联，成功结果则只能恢复原控制器。
+        if (!responding) {
+            trace(target.connection, reason, "FAILED")
+            lost(target.connection, !online)
+        } else if (target.connection === channel() && controller() === target.workbench) {
+            trace(target.connection, reason, "RESTORED")
+            target.workbench?.setRemoteConversationOnline(true)
         }
         if (pending === target) pending = null
         if (online) available(true)

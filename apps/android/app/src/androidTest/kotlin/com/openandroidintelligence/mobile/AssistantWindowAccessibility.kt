@@ -81,23 +81,32 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
 
     /** 事件流空闲不代表切换已完成。启动助理前和退出后都核对原宿主与当前可读的焦点窗口。 */
     private fun awaitHostWindow(closingAssistant: Boolean = false) {
-        val deadline = SystemClock.elapsedRealtime() + 5_000
+        var deadline = SystemClock.elapsedRealtime() + 5_000
         var focused: Boolean
         var canDismiss = closingAssistant
         do {
-            val window = applicationRoots().firstOrNull { it.window?.isFocused == true }
+            val windowId = focusedApplicationWindowId()
             focused = hostHasFocus()
-            val assistant = sampledWindowId ?: assistantWindowId
-            if (focused && window != null && window.windowId != assistant) return
+            val assistantFocused = isAssistantWindow(windowId)
+            if (focused && windowId != null && !assistantFocused) return
             // 系统临时窗口可能短暂抢焦点。仅对本轮已识别且当前聚焦的助理发送一次返回。
-            if (canDismiss && !focused && assistant != null && window?.windowId == assistant) {
+            if (canDismiss && !focused && assistantFocused) {
                 assertTrue("应能返回测试窗口", automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
                 canDismiss = false
+                // 临近截止才拿到助理焦点时，给这一次异步返回留出交接时间。
+                deadline = maxOf(deadline, SystemClock.elapsedRealtime() + 1_500)
             }
-            SystemClock.sleep(100)
-        } while (SystemClock.elapsedRealtime() < deadline)
+            // 截止时再采样一次，避免使用上一次等待前的窗口快照报错。
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0) break
+            SystemClock.sleep(minOf(100L, remaining))
+        } while (true)
         throw AssertionError("测试宿主未取得可读的前台应用窗口，宿主焦点=$focused，$windowSummary")
     }
+
+    private fun focusedApplicationWindowId() = applicationRoots().firstOrNull { it.window?.isFocused == true }?.windowId
+
+    private fun isAssistantWindow(windowId: Int?) = windowId != null && windowId == (sampledWindowId ?: assistantWindowId)
 
     private fun hostHasFocus(): Boolean {
         var focused = false

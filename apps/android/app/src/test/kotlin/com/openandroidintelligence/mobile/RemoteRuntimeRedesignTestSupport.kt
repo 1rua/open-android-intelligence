@@ -241,6 +241,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
         @Volatile var closed = false
             private set
         @Volatile var describeFailure: RemoteRpcException? = null
+        @Volatile var onDescribe: (Long) -> Unit = {}
         val calls = CopyOnWriteArrayList<RpcCall>()
         private val streams = MutableStateFlow<Map<String, OpenStream>>(emptyMap())
         private val transferBodies = ConcurrentHashMap<String, String>()
@@ -270,7 +271,10 @@ abstract class RemoteRuntimeRedesignTestSupport {
 
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
             if (closed) throw RemoteRpcException("TRANSPORT_CLOSED", RemoteDeliveryOutcome.NOT_SENT)
-            if (method == "harness.transport.describe") describeFailure?.let { throw it }
+            if (method == "harness.transport.describe") {
+                onDescribe(timeoutMs)
+                describeFailure?.let { throw it }
+            }
             if (method == "loopback.call") return owner.phoneProbe(scope, params)
             return invokeChat(method, params)
         }

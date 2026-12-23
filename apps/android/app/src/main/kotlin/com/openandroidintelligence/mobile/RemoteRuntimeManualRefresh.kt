@@ -45,6 +45,7 @@ private fun RemoteRuntime.ownsRefreshSelection(target: ConversationRefreshTarget
 
 private suspend fun RemoteRuntime.refreshConversationsFor(target: ConversationRefreshTarget) {
     clientActivity.refresh()
+    val probeStartedAtMs = workbenchElapsedRealtime()
     val reachable = target.channel.confirmReachable()
     val work = synchronized(selectionRequestLock) {
         // 探测期间的用户切换优先；迟到的探测结果只能操作原选择。
@@ -54,8 +55,8 @@ private suspend fun RemoteRuntime.refreshConversationsFor(target: ConversationRe
         }
         if (!reachable) {
             val reason = "CONNECTION_FAILED"
-            noteWorkbenchDataLoss(target.channel, reason)
-            target.controller.setRemoteConversationOnline(false, recoveryWindow(reason, foreground))
+            noteWorkbenchDataLoss(target.channel, reason, probeStartedAtMs)
+            target.controller.setRemoteConversationOnline(false, recoveryWindow(reason))
             return@synchronized listOf(recoverForConversationRefresh())
         }
         listOfNotNull(target.controller.startThreadRefresh(), hydrateWorkspaces(force = true))

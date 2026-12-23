@@ -52,18 +52,20 @@ internal fun RemoteRuntime.onClientControlReady(generation: Long) {
     requestImmediateDataReconnect(ReconnectReason.CLIENT_CONTROL_READY)
 }
 
-internal fun RemoteRuntime.runtimeOnNetworkLost() {
+internal fun RemoteRuntime.runtimeOnNetworkLost(checked: RemoteRpcChannel? = null, defaultLost: Boolean = true) {
     val reason = CloseReason.NETWORK_LOST
-    noteWorkbenchDataLoss(reason = reason.name)
-    connectionTrace.closeRequested(channel, reason)
-    controller.value?.setRemoteConversationOnline(false, recoveryWindow(reason.name, foreground))
     val lossEpoch = synchronized(stateLock) {
-        networkLossEpoch.incrementAndGet().also { publishNetworkAvailability(false, true) }
+        // 与发布新通道共用状态锁。老探测不得拆新通道；若原通道先关闭，仍须记住默认网络已丢失。
+        if (checked != null && channel !== checked && !(defaultLost && channel == null)) return
+        noteWorkbenchDataLoss(reason = reason.name)
+        connectionTrace.closeRequested(channel, reason)
+        val epoch = networkLossEpoch.incrementAndGet()
+        publishNetworkAvailability(false, true)
+        // 新连接发布前同步关闭发送资格和旧路由展示。订阅和通知由选择锁内的退役流程统一清理。
+        controller.value?.setRemoteConversationOnline(false, recoveryWindow(reason.name))
+        clearChannelTransport()
+        epoch
     }
-    clearChannelTransport()
-    quickControl.clearQuickControlBinding()
-    reconcileObserver?.cancel()
-    ownerConversationScope?.let { nativeConversationNotifications.disconnectEndpoint(it.profileId, it.accountId, it.gatewayId) }
     refreshBackgroundWork()
     // 首次建链仍可能处于 DISCONNECTED，也需要消费断网代际。
     if (agentConnection.value.phase == AgentConnectionPhase.AUTH_REVOKED) return
@@ -88,8 +90,10 @@ private suspend fun RemoteRuntime.handleNetworkLoss(lossEpoch: Long, ticket: Lon
 
 private suspend fun RemoteRuntime.consumeNetworkLossForRecoveryLocked(lossEpoch: Long, ticket: Long): NetworkLossResult {
     if (lossEpoch <= handledNetworkLossEpoch.get() || lossEpoch < networkLossEpoch.get()) return NetworkLossResult.Superseded
-    // 重连可能已在选择锁内回滚了旧会话，仍须处理本次断网，不能依赖已释放的句柄。
-    val wasOnline = hotRepository?.isOnline == true || agentConnection.value.dataLossStartedAtMs != null
+    // 已离线的工作区保留最后一次错误。恢复中即使句柄已回滚，也要消费本次断网。
+    val current = agentConnection.value
+    val wasOnline = current.phase != AgentConnectionPhase.OFFLINE &&
+        (hotRepository?.isOnline == true || current.dataLossStartedAtMs != null)
     consumePendingNetworkLossLocked(lossEpoch)
     if (!wasOnline) {
         controller.value?.setRemoteConversationOnline(false)

@@ -2,6 +2,7 @@ package com.openandroidintelligence.mobile.phone.transport
 
 import android.app.Application
 import android.net.ConnectivityManager
+import android.os.SystemClock
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityProtector
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteAccountRecords
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
@@ -46,6 +47,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowNetwork
+import org.robolectric.shadows.ShadowSystemClock
 
 /** 用真实工作台交接通道，把网络出口挂起以精确观察探测取消与连接复用。 */
 @RunWith(RobolectricTestRunner::class)
@@ -263,6 +265,21 @@ class RemoteRuntimePhoneTest : RemoteRuntimeRedesignTestSupport() {
         assertTrue(probes.tryReceive().isFailure)
     }
 
+    @Test fun 手机领取失败时只读确认耗时计入工作台静默期() = runBlocking {
+        val fail = CompletableDeferred<Unit>()
+        val timeout = RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN, RemoteRpcFailureOrigin.LOCAL_TRANSPORT)
+        connection.phoneProbe = { _, _ -> fail.await(); throw timeout }
+        runtime.onAppForegrounded()
+        openPrimary()
+        val original = connection.channel(PRIMARY)
+        original.describeFailure = timeout
+        original.onDescribe = { ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(it)) }
+        val start = SystemClock.elapsedRealtime()
+        fail.complete(Unit)
+        val offline = awaitAgent { it.dataLossStartedAtMs != null }
+        assertEquals(start, offline.dataLossStartedAtMs)
+    }
+
     @Test fun 锁屏时请求与独立探测都超时且未收到关闭事件也能恢复待命(): Unit = runBlocking {
         runtime.restoreSessionIfAvailable().finish()
         runtime.discover(connection.host(EMPTY_HOST)).finish()
@@ -325,6 +342,32 @@ class RemoteRuntimePhoneTest : RemoteRuntimeRedesignTestSupport() {
             val result = script.command(fields("op" to "finish"))
             assertEquals(if (BuildConfig.ALLOW_PHONE_CONTROL) "completed" else "denied", result.text("state"))
         }
+    }
+
+    @Test fun 手动重试时待命通道两次只读超时须换线恢复聊天() = runBlocking {
+        watchProbes()
+        runtime.onAppForegrounded()
+        openPrimary()
+        val old = connection.channel(PRIMARY)
+        assertEquals(old.scope, next())
+        standby.value = true
+        runtime.onAppBackgrounded()
+        connection.emitClosure(old)
+        assertEquals(old.scope, stopped())
+        val idle = next()
+        val halfOpen = connection.channel(PRIMARY)
+        assertEquals(idle, halfOpen.scope)
+        val budgets = mutableListOf<Long>()
+        halfOpen.onDescribe = { budgets += it }
+        // 请求已交给传输层，但未收到任何响应和关闭事件。
+        halfOpen.describeFailure = RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN, RemoteRpcFailureOrigin.LOCAL_TRANSPORT)
+        runtime.reconnectInPlace().finish()
+        assertTrue("两次超时的待命通道不能再用于恢复聊天", halfOpen.closed)
+        assertEquals(listOf(750L, 750L), budgets)
+        assertEquals(idle, stopped())
+        assertEquals(connection.channel(PRIMARY).scope, next())
+        assertNotEquals(idle, connection.channel(PRIMARY).scope)
+        assertTrue(requireNotNull(runtime.controller.value).state.value.isOnline)
     }
 
     @Test fun 聊天挂载失败不能拆掉已在领取请求的待命通道(): Unit = runBlocking {

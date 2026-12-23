@@ -48,7 +48,7 @@ internal fun RemoteRuntime.observeRuntimeState() {
         }
     }
     scope.launch {
-        accountRuntime.dataConnectionClosures.collect(::handleDataConnectionClosure)
+        accountRuntime.dataConnectionClosures.collect { handleDataConnectionClosure(it) }
     }
     scope.launch {
         combine(

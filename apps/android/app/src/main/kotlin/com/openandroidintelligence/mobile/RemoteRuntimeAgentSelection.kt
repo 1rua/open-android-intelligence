@@ -130,13 +130,8 @@ private fun RemoteRuntime.publishAgentSelection(request: AgentSelection, catalog
                 activeAgent = agent,
                 activeHostName = request.hostName ?: current.hosts.firstOrNull { it.deviceId == agent.hostId }?.name,
                 activeAgentName = request.displayName,
-                phase = AgentConnectionPhase.CONNECTED,
-                busy = request.preparedHost != null,
                 switchingAgent = null,
-                reconnectingInPlace = false,
-                offlineConfirmed = false,
-                errorCode = null,
-            )
+            ).withConnectedWorkspace(busy = request.preparedHost != null)
         },
         workspaceTransform = { current ->
             WorkspaceContextState(

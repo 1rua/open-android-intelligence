@@ -176,10 +176,10 @@ internal fun rememberWorkspaceMenu(
     workbenchOrganization: ConversationOrganization,
     runtime: RemoteRuntime,
 ): WorkspaceMenuState {
-    val workspacesByMenuKey = remember(workspaceCtx.workspaces) {
+    val workspacesByMenuKey = remember(runtime, workspaceCtx.workspaces) {
         workspaceCtx.workspaces.associateBy { runtime.endpointId(it.endpoint.key) }
     }
-    return remember(agentConn.activeAgentName, workspaceCtx, workbenchThreads, workbenchOrganization, workspacesByMenuKey) {
+    return remember(runtime, agentConn.activeAgentName, workspaceCtx, workbenchThreads, workbenchOrganization, workspacesByMenuKey) {
         WorkspaceMenuState(
             agentTitle = agentConn.activeAgentName,
             groups = workspaceCtx.workspaces.map { ws ->
@@ -189,7 +189,7 @@ internal fun rememberWorkspaceMenu(
             catalogError = workspaceCtx.catalogPhase == WorkspaceCatalogPhase.FAILED,
             onHydrate = { runtime.hydrateWorkspaces(force = false) },
             onRefreshCatalog = { runtime.hydrateWorkspaces(force = true) },
-            onForceRefresh = { runtime.refreshActiveConversations() },
+            onRefreshActiveConversations = { runtime.refreshActiveConversations() },
             onOpenWorkspaceThread = { wsKey, threadId ->
                 workspacesByMenuKey[wsKey]?.let { runtime.selectWorkspace(it, initialThreadId = threadId) }
             },
@@ -254,11 +254,13 @@ internal fun rememberWorkbenchBannerState(
         dismissedError = dismissedError || weak,
         sessionReady = sessionReady,
     )
+    // 已确认数据失联时，异步清理前仍可能保留旧的连接阶段。
     val health = if (offline && agentConn.phase == AgentConnectionPhase.CONNECTED) StreamHealth.FAILED else mapConnectionHealth(agentConn.phase)
     val reason = (agentConn.errorCode ?: agentConn.dataLossReason).takeIf { offlineBannerVisible }
     return WorkbenchBannerUiState(offlineBannerVisible, sessionReady, bannerError, health, !weak, reason)
 }
 
+// 明确撤权直接走登录引导，不与离线重试横幅一起展示。
 private fun AgentConnectionState.canShowOfflineBanner(): Boolean =
     phase != AgentConnectionPhase.AUTH_REVOKED && (dataLossStartedAtMs != null ||
         offlineConfirmed && phase in setOf(AgentConnectionPhase.OFFLINE, AgentConnectionPhase.RECONNECTING))

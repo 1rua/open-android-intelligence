@@ -111,6 +111,32 @@ class RemoteRuntimeRedesignTest : RemoteRuntimeRedesignTestSupport() {
     }
 
     @Test
+    fun 同一工作区抢先恢复后不再保留失联横幅() = runBlocking {
+        openPrimary()
+        val old = connection.channel(PRIMARY)
+        val sessionId = awaitQuick { it.conversationId != null }.conversationId
+        val destination = runtime.workspaceContext.value.activeWorkspace
+        // 在已收到断网通知、后台清理尚未执行时立即浏览另一台电脑，随后返回原工作区。
+        val discovery = launch(Dispatchers.Unconfined) {
+            runtime.agentConnection.first { it.dataLossStartedAtMs != null && it.activeTransport == null }
+            runtime.discover(connection.host(TARGET)).finish()
+        }
+        runtime.onNetworkLost()
+        discovery.finish()
+        assertTrue(old.closed)
+        assertActive(PRIMARY, "harness")
+        assertEquals(destination, runtime.workspaceContext.value.activeWorkspace)
+        assertTrue(requireNotNull(runtime.controller.value).state.value.isOnline)
+        val restored = runtime.agentConnection.value
+        assertNull("重挂原工作区后应清除失联时间", restored.dataLossStartedAtMs)
+        assertNull(restored.dataLossReason)
+        assertFalse(rememberWorkbenchBannerState(restored, runtime.workspaceContext.value, Loadable.Idle, false, false).offlineBannerVisible)
+        // 网络回调退场时不得再次清掉新连接已经挂回的会话控制。
+        assertEquals(RemoteTransportRoute.LAN, restored.activeTransport)
+        assertEquals(sessionId, runtime.quickControlState.value.conversationId)
+    }
+
+    @Test
     fun `切宿主优先匹配当前后端并保留目标宿主其他后端`(): Unit = runBlocking {
         openPrimary()
         runtime.switchHost(TARGET).finish()

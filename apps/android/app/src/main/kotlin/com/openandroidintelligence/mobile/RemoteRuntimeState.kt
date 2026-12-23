@@ -27,19 +27,22 @@ internal fun RemoteRuntime.clearCachedWorkspaces() {
     }
 }
 
-/** 在独立持久化锁下串行落盘工作区列表，并在 stateLock 内复检代际后更新内存缓存，避免磁盘 commit 阻塞状态锁。 */
+/** 目录落盘与内存发布分开。断网观察者可同步发起发现，持有持久化锁时不能反向等待状态锁。 */
 internal fun RemoteRuntime.persistAgentWorkspacesIfCurrent(
     agentKey: AgentKey,
     workspaces: List<RemoteWorkspace>,
     stillCurrent: () -> Boolean = { true },
-): Boolean = synchronized(workspaceCachePersistenceLock) {
-    if (!stillCurrent()) return@synchronized false
-    workspaceCatalogCache.saveAgentWorkspaces(agentKey, workspaces)
-    synchronized(stateLock) {
+): Boolean {
+    synchronized(workspaceCachePersistenceLock) {
+        if (!stillCurrent()) return false
+        workspaceCatalogCache.saveAgentWorkspaces(agentKey, workspaces)
+    }
+    // 选择和发现由选择锁串行化，后台目录刷新须再次确认当前请求代际。
+    return synchronized(stateLock) {
         if (!stillCurrent()) return@synchronized false
         cachedWorkspacesByAgent[agentKey] = workspaces
+        true
     }
-    true
 }
 
 /** 是否存在尚未在 selection 锁内完成拆线的断网代际。 */
@@ -91,20 +94,26 @@ internal fun RemoteRuntime.updateLayerStates(
     }
 }
 
+// 切换账号、工作区或结束会话时丢弃旧计时。相同工作区的成功发布由 withConnectedWorkspace 处理。
 private fun shouldClearWorkbenchDataLoss(previous: AgentConnectionState, next: AgentConnectionState,
     previousWorkspace: WorkspaceContextState, nextWorkspace: WorkspaceContextState): Boolean =
     next.account != previous.account || previousWorkspace.activeWorkspace != nextWorkspace.activeWorkspace ||
-        next.phase == AgentConnectionPhase.AUTH_REVOKED || next.phase == AgentConnectionPhase.DISCONNECTED ||
-        next.phase == AgentConnectionPhase.CONNECTED && previous.phase != AgentConnectionPhase.CONNECTED
+        next.phase == AgentConnectionPhase.AUTH_REVOKED || next.phase == AgentConnectionPhase.DISCONNECTED
 
 /** 只记录当前工作区首次真正失联，自动退避和手动重试不得重新计算宽限期。 */
-internal fun RemoteRuntime.noteWorkbenchDataLoss(expectedChannel: RemoteRpcChannel? = null, reason: String? = null) {
+internal fun RemoteRuntime.noteWorkbenchDataLoss(
+    expectedChannel: RemoteRpcChannel? = null,
+    reason: String? = null,
+    probeStartedAtMs: Long? = null,
+) {
     synchronized(stateLock) {
         if (expectedChannel != null && channel !== expectedChannel) return
         if (mutableWorkspaceContext.value.activeWorkspace == null || controller.value == null) return
         updateLayerStates(agentTransform = { current ->
             if (current.dataLossStartedAtMs == null && current.hasEstablishedWorkbenchConnection(hotRepository?.isOnline == true)) {
-                val started = networkContinuity.checkingSince(channel) ?: workbenchElapsedRealtime()
+                // 多个入口同时探测同一通道，取最早的异常时刻，避免确认耗时延长静默期。
+                val started = listOfNotNull(networkContinuity.checkingSince(channel), probeStartedAtMs).minOrNull()
+                    ?: workbenchElapsedRealtime()
                 current.copy(dataLossStartedAtMs = started, dataLossReason = reason)
             } else current
         })

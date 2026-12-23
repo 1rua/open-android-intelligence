@@ -125,11 +125,11 @@ private fun RemoteRuntime.canStartImmediateReconnect(state: AgentConnectionState
 }
 
 /** 只处理当前数据通道的终止；迟到旧连接或主动拆线不得覆盖新工作区。 */
-internal fun RemoteRuntime.handleDataConnectionClosure(closure: RemoteDataConnectionClosure) {
+internal fun RemoteRuntime.handleDataConnectionClosure(closure: RemoteDataConnectionClosure, probeStartedAtMs: Long? = null) {
     val closing = channel?.takeIf { it.scope == closure.scope } ?: return
-    noteWorkbenchDataLoss(closing, closure.code)
+    noteWorkbenchDataLoss(closing, closure.code, probeStartedAtMs)
     connectionTrace.closeObserved(closing, closure.code)
-    controller.value?.setRemoteConversationOnline(false, recoveryWindow(closure.code, foreground))
+    controller.value?.setRemoteConversationOnline(false, recoveryWindow(closure.code))
     clearChannelTransport(closing)
     reconnectWorker.scope().launch { selection.withLock { recoverClosedDataConnection(closure) } }
 }
@@ -249,7 +249,7 @@ internal fun RemoteRuntime.startBackgroundReconnectLoop(
 )
 
 private fun RemoteRuntime.isOfflineWorkspace(target: RemoteWorkspace) =
-    accountRuntime.clientWorkEnabled && agentConnection.value.phase == AgentConnectionPhase.OFFLINE &&
+    dataRecoveryAvailable() && agentConnection.value.phase == AgentConnectionPhase.OFFLINE &&
         workspaceContext.value.activeWorkspace == target.endpoint.key
 
 private suspend fun RemoteRuntime.attemptBackgroundReconnect(

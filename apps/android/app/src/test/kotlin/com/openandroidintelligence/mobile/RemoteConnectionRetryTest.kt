@@ -10,6 +10,7 @@ import com.openandroidintelligence.gateway.remote.network.*
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.*
+import java.io.ByteArrayInputStream
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -24,6 +25,45 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 internal class RemoteConnectionRetryTest : RemoteConnectionFixture() {
+    @Test
+    fun 离线列表刷新恢复原会话时保留选中的附件和草稿() = withConnectedRuntime { runtime, account ->
+        val original = requireNotNull(runtime.controller.value)
+        val sessionId = original.state.value.activeThreadId
+        original.editDraft("尚未提交的草稿")
+        original.addAttachment(LocalAttachmentSelection("recovery.txt", "text/plain", AttachmentContentSource {
+            ByteArrayInputStream("draft".encodeToByteArray())
+        }))
+        eventually { original.state.value.attachments.singleOrNull()?.state == AttachmentState.VERIFIED }
+        val attachment = original.state.value.attachments.single().id
+        account.closeDataConnection(account.channels.last().scope)
+        eventually { runtime.agentConnection.value.phase == AgentConnectionPhase.OFFLINE }
+        runtime.refreshActiveConversations().join()
+        assertSame(original, runtime.controller.value)
+        val restored = original.state.value
+        assertTrue(restored.isOnline)
+        assertEquals(sessionId, restored.activeThreadId)
+        assertEquals("尚未提交的草稿", restored.draft)
+        assertEquals(attachment, restored.attachments.single().id)
+        assertEquals(AttachmentState.VERIFIED, restored.attachments.single().state)
+    }
+
+    @Test
+    fun 失联宽限期内明确撤权直接提示并退出原工作台() = withConnectedRuntime { runtime, account ->
+        account.closeDataConnection(account.channels.last().scope)
+        eventually { runtime.agentConnection.value.phase == AgentConnectionPhase.OFFLINE }
+        assertNotNull(runtime.agentConnection.value.dataLossStartedAtMs)
+        account.failClient("DEVICE_REVOKED")
+        eventually { runtime.agentConnection.value.phase == AgentConnectionPhase.AUTH_REVOKED }
+        val state = runtime.agentConnection.value
+        assertNull(runtime.controller.value)
+        assertNull(state.dataLossStartedAtMs)
+        // 即使之前的静默任务尚未退出，撤权错误也必须立即可见。
+        val banner = rememberWorkbenchBannerState(state, runtime.workspaceContext.value, Loadable.Idle, false, true)
+        assertFalse(banner.offlineBannerVisible)
+        assertEquals("DEVICE_REVOKED", banner.bannerError)
+        assertTrue(banner.showConnectionStatus)
+    }
+
     @Test
     fun `离线态点击重试全程停留在会话页不踢回登录页且防重复触发`() = runBlocking {
         seedSavedWorkspaceWithCachedTimeline()

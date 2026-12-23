@@ -258,17 +258,22 @@ class RemoteWorkspaceUiDecouplingTest : RemoteWorkspaceUiFixture() {
                     onRetry = { retries++ },
                     onDismiss = {},
                     reconnecting = reconnecting,
+                    offlineReason = "TOKEN_EXPIRED",
                 )
             }
         }
 
         compose.onNodeWithText(context.getString(UiR.string.conn_status_reconnecting_in_place)).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(UiR.string.conn_status_renewing_credentials)).assertIsDisplayed()
         compose.onNodeWithText(context.getString(UiR.string.conn_action_reconnect)).assertIsNotEnabled()
         compose.onNodeWithText(context.getString(UiR.string.conn_action_reconnect)).performClick()
         compose.runOnIdle { assertEquals("重连进行中必须防重复点击", 0, retries) }
 
         compose.runOnIdle { reconnecting = false }
         compose.onNodeWithText(context.getString(UiR.string.conn_status_offline_mode_hint)).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(UiR.string.conn_status_renewing_credentials)).assertDoesNotExist()
+        compose.onNodeWithText(context.getString(UiR.string.conn_status_credentials_pending)).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(UiR.string.conn_toast_session_revoked)).assertDoesNotExist()
         compose.onNodeWithText(context.getString(UiR.string.conn_action_reconnect)).assertIsEnabled().performClick()
         compose.runOnIdle { assertEquals(1, retries); offline = false }
         compose.onNodeWithText(context.getString(UiR.string.conn_status_offline_mode_hint)).assertDoesNotExist()

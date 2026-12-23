@@ -291,10 +291,5 @@ private fun RemoteRuntime.connectedAgentState(current: AgentConnectionState, acc
         activeAgent = agent,
         activeHostName = hostName,
         activeAgentName = agentName,
-        phase = AgentConnectionPhase.CONNECTED,
-        offlineConfirmed = false,
-        reconnectingInPlace = false,
-        busy = false,
-        errorCode = null,
-    )
+    ).withConnectedWorkspace(busy = false)
 }

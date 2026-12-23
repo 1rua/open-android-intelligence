@@ -7,6 +7,9 @@ import android.os.SystemClock
 import com.openandroidintelligence.conversation.model.RemoteTransportRoute
 import com.openandroidintelligence.conversation.model.StreamHealth
 import com.openandroidintelligence.conversation.state.Loadable
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.CODEX_SESSION
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.PRIMARY
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -99,6 +102,80 @@ class RemoteNetworkContinuityTest : RemoteRuntimeRedesignTestSupport() {
     }
 
     @Test
+    fun 确认断网期间同一电脑更换工作区时仍须退役失效通道() = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary()
+        runtime.monitorDefaultNetwork().start()
+        val callback = shadowOf(context.getSystemService(ConnectivityManager::class.java)).networkCallbacks.single()
+        val wifi = ShadowNetwork.newInstance(345)
+        callback.onAvailable(wifi)
+        val shared = connection.channel(PRIMARY)
+        val destination = runtime.workspaceContext.value.workspaces.single { it.endpoint.key.workspaceId == "two" }
+        callback.onLost(wifi)
+        runtime.selectWorkspace(destination).finish()
+        assertSame(shared, connection.channel(PRIMARY))
+        assertEquals(destination.endpoint.key, runtime.workspaceContext.value.activeWorkspace)
+        shared.close()
+        now.value += 1_100
+        assertFalse("新工作区复用的已断通道不能保持在线", requireNotNull(runtime.controller.value).state.value.isOnline)
+        callback.onAvailable(ShadowNetwork.newInstance(346))
+        awaitAgent { it.phase == AgentConnectionPhase.CONNECTED }
+        assertNotSame(shared, connection.channel(PRIMARY))
+        assertEquals(destination.endpoint.key, runtime.workspaceContext.value.activeWorkspace)
+    }
+
+    @Test
+    fun 确认断网期间先收到通道关闭时不得继续按有网重试() = runBlocking {
+        val callback = connected()
+        val wifi = ShadowNetwork.newInstance(347)
+        callback.onAvailable(wifi)
+        val original = connection.channel(PRIMARY)
+        callback.onLost(wifi)
+        connection.emitClosure(original)
+        awaitAgent { it.phase == AgentConnectionPhase.OFFLINE }
+        assertTrue(original.closed)
+        now.value += 1_000
+        runtime.onAppForegrounded()
+        assertSame("默认网络仍丢失时，退回前台不能误唤起建连", original, connection.channel(PRIMARY))
+        callback.onAvailable(ShadowNetwork.newInstance(348))
+        awaitAgent { it.phase == AgentConnectionPhase.CONNECTED }
+        assertNotSame(original, connection.channel(PRIMARY))
+    }
+
+    @Test
+    fun 确认窗内已换成新通道时丢弃旧连接的探测失败() = runBlocking {
+        val callback = connected()
+        val wifi = ShadowNetwork.newInstance(349)
+        callback.onAvailable(wifi)
+        val old = connection.channel(PRIMARY)
+        callback.onLost(wifi)
+        runtime.reconnectInPlace().finish()
+        val fresh = connection.channel(PRIMARY)
+        assertNotSame(old, fresh)
+        now.value += 1_100
+        assertFalse(fresh.closed)
+        assertTrue(requireNotNull(runtime.controller.value).state.value.isOnline)
+        assertActive(PRIMARY, "codex")
+    }
+
+    @Test
+    fun 已确认离线后系统再次报断网时保留当前错误和失联起点() = runBlocking {
+        connected()
+        val old = connection.channel(PRIMARY)
+        connection.emitClosure(old)
+        val offline = awaitAgent { it.phase == AgentConnectionPhase.OFFLINE }
+        assertEquals("TRANSPORT_CLOSED", offline.errorCode)
+        runtime.onNetworkLost()
+        // 已排队的后台重试也要尊重断网状态。
+        now.value += 30_000
+        assertSame(old, connection.channel(PRIMARY))
+        val after = runtime.agentConnection.value
+        assertEquals(AgentConnectionPhase.OFFLINE, after.phase)
+        assertEquals(offline.errorCode, after.errorCode)
+        assertEquals(offline.dataLossStartedAtMs, after.dataLossStartedAtMs)
+    }
+
+    @Test
     fun 默认路由变更且原连接失效只需恢复一次() = runBlocking {
         val callback = connected()
         val first = ShadowNetwork.newInstance(100)
@@ -145,6 +222,22 @@ class RemoteNetworkContinuityTest : RemoteRuntimeRedesignTestSupport() {
         assertFalse(workbench.state.value.localSendRecoveryActive)
         assertSame(old, connection.channel(PRIMARY))
         assertActive(PRIMARY, "codex")
+    }
+
+    @Test
+    fun 手动刷新确认失效时五秒从首次只读探测开始() = runBlocking {
+        connected()
+        val channel = connection.channel(PRIMARY)
+        val start = SystemClock.elapsedRealtime()
+        channel.onDescribe = { ShadowSystemClock.advanceBy(Duration.ofMillis(it)) }
+        channel.describeFailure = RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN, RemoteRpcFailureOrigin.LOCAL_TRANSPORT)
+        connection.connectHook = { throw RemoteRpcException("HOST_OFFLINE") }
+        runtime.refreshActiveConversations().finish()
+        assertTrue(channel.closed)
+        val offline = runtime.agentConnection.value
+        assertEquals(AgentConnectionPhase.OFFLINE, offline.phase)
+        assertEquals(start, offline.dataLossStartedAtMs)
+        assertEquals("CONNECTION_FAILED", offline.dataLossReason)
     }
 
     @Test

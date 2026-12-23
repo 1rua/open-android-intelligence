@@ -59,7 +59,7 @@ data class WorkspaceMenuState(
     val catalogError: Boolean = false,
     val onHydrate: () -> Unit = {},
     val onRefreshCatalog: () -> Unit = {},
-    val onForceRefresh: (() -> Unit)? = null,
+    val onRefreshActiveConversations: (() -> Unit)? = null,
     val onOpenWorkspaceThread: (workspaceKey: String, threadId: String) -> Unit = { _, _ -> },
     val onCreateWorkspaceThread: (workspaceKey: String) -> Unit = {},
     val onSelectWorkspace: ((workspaceKey: String) -> Unit)? = null,
@@ -288,7 +288,7 @@ private fun WorkspaceBrowserList(
         item(key = "ws-browser-controls") {
             WorkspaceBrowserToolbar(
                 config.filter, config.organization.sortMode, cap.canManage, cap.online, cb.onFilterChange, cb.actions.sort,
-                { config.workspaceMenu.onForceRefresh?.invoke() ?: run { config.workspaceMenu.onRefreshCatalog(); cb.onRefresh() } },
+                config.workspaceMenu.onRefreshActiveConversations ?: { config.workspaceMenu.onRefreshCatalog(); cb.onRefresh() },
                 cb.onCreateThread,
             )
         }
@@ -386,7 +386,11 @@ private fun LazyListScope.workspaceGroupFailedItem(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(stringResource(UiR.string.conv_browser_load_failed), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.weight(1f))
-            TextButton(onClick = { if (group.isActive) config.callbacks.onRefresh() else config.workspaceMenu.onRefreshCatalog() }) {
+            // 当前分组与工具栏共用恢复入口，其他分组只请求目录，不切换当前工作区。
+            val retry = if (group.isActive) {
+                config.workspaceMenu.onRefreshActiveConversations ?: config.callbacks.onRefresh
+            } else config.workspaceMenu.onRefreshCatalog
+            TextButton(onClick = retry) {
                 Text(stringResource(UiR.string.common_action_retry))
             }
         }

@@ -11,6 +11,7 @@ import java.io.IOException
 import java.time.Duration
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
@@ -22,6 +23,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -30,31 +32,34 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [31, 35], application = RemoteHostStandbyServiceTest.Owner::class)
 class RemoteHostStandbyServiceTest {
     class Owner : Application(), RemoteStandbyOwner {
-        val standby = MutableStateFlow(true)
+        val standby = MutableStateFlow(false)
+        @Volatile var enabled = true
+            set(value) {
+                if (!value) standby.value = false
+                field = value
+            }
         @Volatile var restores = 0
         @Volatile var releases = 0
-        @Volatile var active = false
+        val active get() = standby.value
         var blockRestore: CompletableDeferred<Unit>? = null
-        var failFirstRestore = false
-        var denyRestore = false
+        var restoreFailure: (Int) -> Exception? = { null }
         val restored = CompletableDeferred<Unit>()
-        override fun canRestoreHostStandby() = standby.value
+        override fun canRestoreHostStandby() = enabled
         override suspend fun restoreHostStandby() = standby.also {
-            restores++
-            if (denyRestore) throw SecurityException("测试服务接管权限被拒")
-            if (failFirstRestore && restores == 1) throw IOException("测试凭据暂时无法读取")
+            restoreFailure(++restores)?.let { failure -> throw failure }
             // 模拟已进入凭据事务、直到返回前都无法被外部取消的本地恢复。
             blockRestore?.let { gate -> withContext(NonCancellable) { gate.await() } }
-            active = true
+            standby.value = enabled
             restored.complete(Unit)
         }
         override fun stopHostStandby() {
-            active = false
+            standby.value = false
             releases++
         }
     }
@@ -97,7 +102,7 @@ class RemoteHostStandbyServiceTest {
 
     @Test fun 未授权的系统服务重建完成检查后即退出() = runBlocking {
         val app = RuntimeEnvironment.getApplication() as Owner
-        app.standby.value = false
+        app.enabled = false
         val controller = Robolectric.buildService(RemoteHostStandbyService::class.java).create()
         try {
             val service = controller.get()
@@ -118,7 +123,7 @@ class RemoteHostStandbyServiceTest {
     private fun verifySystemRestore(intent: Intent?) = runBlocking {
         val app = RuntimeEnvironment.getApplication() as Owner
         val verified = CompletableDeferred<Unit>()
-        app.failFirstRestore = true
+        app.restoreFailure = { attempt -> if (attempt == 1) IOException("测试凭据暂时无法读取") else null }
         app.blockRestore = verified
         val controller = Robolectric.buildService(RemoteHostStandbyService::class.java).create()
         try {
@@ -143,7 +148,7 @@ class RemoteHostStandbyServiceTest {
             verified.complete(Unit)
             withTimeout(5_000) { app.restored.await() }
             assertTrue(app.active)
-            app.standby.value = false
+            app.enabled = false
             withTimeout(5_000) { while (!shadow.isStoppedBySelf) { main.idle(); delay(10) } }
             assertEquals(9, shadow.stopSelfResultId)
             assertEquals("明确撤权后不再进行凭据读取", 2, app.restores)
@@ -166,7 +171,7 @@ class RemoteHostStandbyServiceTest {
             assertTrue(service.startStandby(2))
             gate.complete(Unit)
             withTimeout(5_000) { app.restored.await() }
-            app.standby.value = false
+            app.enabled = false
             val shadow = shadowOf(service)
             withTimeout(5_000) { while (!shadow.isStoppedBySelf) { shadowOf(Looper.getMainLooper()).idle(); delay(10) } }
             assertEquals("重复启动不能重新读取或取消在途凭据恢复", 1, app.restores)
@@ -180,7 +185,7 @@ class RemoteHostStandbyServiceTest {
     @Test fun 服务异步接管权限被拒后向本次请求反馈拒绝() = runBlocking {
         if (!BuildConfig.ALLOW_PHONE_CONTROL) return@runBlocking
         val app = RuntimeEnvironment.getApplication() as Owner
-        app.denyRestore = true
+        app.restoreFailure = { SecurityException("测试服务接管权限被拒") }
         val pending = async(start = CoroutineStart.UNDISPATCHED) { RemoteHostStandbyService.requestStartAndAwaitFailure(app) }
         val intent: Intent = requireNotNull(shadowOf(app).nextStartedService)
         val controller = Robolectric.buildService(RemoteHostStandbyService::class.java).create()
@@ -193,6 +198,104 @@ class RemoteHostStandbyServiceTest {
         } finally {
             pending.cancel()
             controller.destroy()
+        }
+    }
+
+    @Test fun 待命快速关开后排队的停止不得销毁重新授权的启动() = verifyQuickToggle(observingStandby = true)
+
+    @Test fun 接管结果尚未交付时快速关开也能重新恢复待命() = verifyQuickToggle(observingStandby = false)
+
+    private fun verifyQuickToggle(observingStandby: Boolean) = runBlocking {
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) return@runBlocking
+        val app = RuntimeEnvironment.getApplication() as Owner
+        val controller = Robolectric.buildService(RemoteHostStandbyService::class.java).create()
+        val main = shadowOf(Looper.getMainLooper())
+        try {
+            val service = controller.get()
+            assertTrue(service.startStandby(1))
+            withTimeout(5_000) {
+                if (observingStandby) {
+                    while (app.standby.subscriptionCount.value == 0) { main.idle(); delay(10) }
+                } else {
+                    // 凭据已在后台发布，主线程仍停在收到恢复结果之前。
+                    app.restored.await()
+                }
+            }
+
+            // 从后台线程撤权，让原服务的退出留在主线程队列里，重新授权后先交付显式启动。
+            withContext(Dispatchers.IO) {
+                app.enabled = false
+                app.enabled = true
+            }
+            val pending = async(start = CoroutineStart.UNDISPATCHED) { RemoteHostStandbyService.requestStartAndAwaitFailure(app) }
+            try {
+                val intent = requireNotNull(shadowOf(app).nextStartedService)
+                assertEquals(Service.START_STICKY, service.onStartCommand(intent, 0, 2))
+                val shadow = shadowOf(service)
+                withTimeout(5_000) {
+                    while ((!app.active || app.standby.subscriptionCount.value == 0) && !shadow.isStoppedBySelf) {
+                        main.idle()
+                        delay(10)
+                    }
+                }
+                assertFalse("旧授权退出时不得停止本次启动", shadow.isStoppedBySelf)
+                app.enabled = false
+                withTimeout(5_000) { while (!shadow.isStoppedBySelf) { main.idle(); delay(10) } }
+                assertEquals(2, shadow.stopSelfResultId)
+            } finally { pending.cancel() }
+        } finally { controller.destroy() }
+    }
+
+    @Test fun 显式启动接管系统退避并立即收到凭据恢复失败() = runBlocking {
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) return@runBlocking
+        val app = RuntimeEnvironment.getApplication() as Owner
+        app.restoreFailure = { IOException("测试凭据暂时无法读取") }
+        val controller = Robolectric.buildService(RemoteHostStandbyService::class.java).create()
+        val main = shadowOf(Looper.getMainLooper())
+        try {
+            val service = controller.get()
+            assertTrue(service.startStandby(1))
+            withTimeout(5_000) {
+                while (ShadowLog.getLogsForTag(STANDBY_LOG).none { it.msg == "STANDBY_RESTRICTED IOException" }) {
+                    main.idle()
+                    delay(10)
+                }
+            }
+
+            val pending = async(start = CoroutineStart.UNDISPATCHED) { RemoteHostStandbyService.requestStartAndAwaitFailure(app) }
+            try {
+                val intent = requireNotNull(shadowOf(app).nextStartedService)
+                assertEquals(Service.START_STICKY, service.onStartCommand(intent, 0, 2))
+                // 保持系统时钟停在原退避期限之前，显式启动必须独立触发重新核验。
+                val failure = withTimeoutOrNull(5_000) {
+                    while (!pending.isCompleted) { main.idle(); delay(10) }
+                    pending.await()
+                }
+                assertEquals("显式启动应跳过系统退避并收到本次核验失败", StandbyStart.RESTRICTED, failure)
+                assertEquals(2, shadowOf(service).stopSelfResultId)
+            } finally { pending.cancel() }
+        } finally { controller.destroy() }
+    }
+
+    @Test fun 待命服务销毁时立即向仍在等待接管的请求反馈暂时失败() = runBlocking {
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) return@runBlocking
+        val app = RuntimeEnvironment.getApplication() as Owner
+        val gate = CompletableDeferred<Unit>()
+        app.blockRestore = gate
+        val pending = async(start = CoroutineStart.UNDISPATCHED) { RemoteHostStandbyService.requestStartAndAwaitFailure(app) }
+        val intent = requireNotNull(shadowOf(app).nextStartedService)
+        val controller = Robolectric.buildService(RemoteHostStandbyService::class.java).create()
+        try {
+            try {
+                assertEquals(Service.START_STICKY, controller.get().onStartCommand(intent, 0, 2))
+                val main = shadowOf(Looper.getMainLooper())
+                withTimeout(5_000) { while (app.restores == 0) { main.idle(); delay(10) } }
+            } finally { controller.destroy() }
+
+            assertEquals("销毁反馈不必等待凭据恢复结束", StandbyStart.RESTRICTED, withTimeoutOrNull(5_000) { pending.await() })
+        } finally {
+            pending.cancel()
+            gate.complete(Unit)
         }
     }
 
@@ -352,7 +455,7 @@ class RemoteHostStandbyServiceTest {
             if (Build.VERSION.SDK_INT >= 34) assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE, service.foregroundServiceType)
             withTimeout(5_000) { while (app.restores == 0) { shadowOf(Looper.getMainLooper()).idle(); delay(10) } }
             assertFalse(shadow.isStoppedBySelf)
-            app.standby.value = false
+            app.enabled = false
             withTimeout(5_000) { while (!shadow.isStoppedBySelf) { shadowOf(Looper.getMainLooper()).idle(); delay(10) } }
             assertEquals(7, shadow.stopSelfResultId)
         } finally { controller.destroy() }

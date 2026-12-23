@@ -441,7 +441,7 @@ class RemoteRuntime(
 
     internal val networkContinuity by lazy {
         RemoteNetworkContinuity(scope, delayFn, ::monitoredChannel, ::monitoredWorkbench,
-            ::onNetworkLost, ::onNetworkAvailable, workbenchElapsedRealtime)
+            ::runtimeOnNetworkLost, ::onNetworkAvailable, workbenchElapsedRealtime)
     }
 
     internal fun monitorDefaultNetwork() = networkContinuity.monitor(context)

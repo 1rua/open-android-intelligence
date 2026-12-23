@@ -15,6 +15,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityLockedException
 import com.openandroidintelligence.gateway.remote.runtime.RemoteReconnectPolicy
+import com.openandroidintelligence.gateway.remote.runtime.RemoteReconnectSignal
 import com.openandroidintelligence.ui.resources.R as UiR
 import java.io.IOException
 import kotlinx.coroutines.*
@@ -79,19 +80,57 @@ private suspend fun awaitStandbyTakeover(running: StateFlow<Boolean>, request: s
 /** 服务只在用户授权后维持普通 Client，所有动作仍受本机权限约束。 */
 class RemoteHostStandbyService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var observing: Job? = null
     private val ownership = Any()
-    private var latestStartId = 0
-    private var latestRequestId = 0L
+    private var observation: StandbyObservation? = null
+
+    private class StandbyObservation(var startId: Int, var requestId: Long) {
+        lateinit var job: Job
+        var standby: StateFlow<Boolean>? = null
+        val retry = RemoteReconnectSignal()
+
+        fun reuseFor(startId: Int, requestId: Long) {
+            this.startId = startId
+            // 系统重复启动只更新服务编号，已有显式请求继续接收本轮结果。
+            if (requestId == 0L) return
+            val systemRestore = this.requestId == 0L
+            this.requestId = requestId
+            if (systemRestore && standby == null) retry.wake()
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        latestStartId = startId
-        latestRequestId = intent?.getLongExtra(START_REQUEST, 0L) ?: 0L
-        if (!BuildConfig.ALLOW_PHONE_CONTROL) return startupFailed(latestRequestId, startId, StandbyStart.UNAVAILABLE)
-        // 启动确认超时后的重复请求复用同一服务的恢复任务，等待中的凭据读取继续完成。
-        if (observing?.isActive == true) return START_STICKY
+        val requestId = intent?.getLongExtra(START_REQUEST, 0L) ?: 0L
+        if (!BuildConfig.ALLOW_PHONE_CONTROL) return startupFailed(requestId, startId, StandbyStart.UNAVAILABLE)
+        val current = observation
+        if (current != null && current.job.isActive) {
+            // 重复启动可复用在途读取或有效待命。已撤权的观察任务不能接收本次启动编号。
+            if (current.standby?.value != false) {
+                current.reuseFor(startId, requestId)
+                return START_STICKY
+            }
+            current.job.cancel()
+        } else {
+            val notification = createStandbyNotification()
+            try {
+                if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                else startForeground(NOTIFICATION_ID, notification)
+            } catch (failure: IllegalStateException) {
+                return startupFailed(requestId, startId, StandbyStart.RESTRICTED, failure)
+            } catch (failure: SecurityException) {
+                return startupFailed(requestId, startId, StandbyStart.PERMISSION_DENIED, failure)
+            }
+            synchronized(ownershipLock) { activeOwner = ownership }
+        }
+        val next = StandbyObservation(startId, requestId)
+        next.job = scope.launch(start = CoroutineStart.LAZY) { observeStandby(next) }
+        observation = next
+        next.job.start()
+        return START_STICKY
+    }
+
+    private fun createStandbyNotification(): Notification {
         val title = getString(UiR.string.remote_host_role)
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel(CHANNEL, title, NotificationManager.IMPORTANCE_LOW).apply {
@@ -101,63 +140,63 @@ class RemoteHostStandbyService : Service() {
         })
         val open = PendingIntent.getActivity(this, NOTIFICATION_ID, Intent(this, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
-        val notification = Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_agent_reply)
+        return Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_agent_reply)
             .setContentTitle(title).setContentIntent(open).setCategory(Notification.CATEGORY_SERVICE)
             .setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false).build()
-        try {
-            if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-            else startForeground(NOTIFICATION_ID, notification)
-        } catch (failure: IllegalStateException) {
-            return startupFailed(latestRequestId, startId, StandbyStart.RESTRICTED, failure)
-        } catch (failure: SecurityException) {
-            return startupFailed(latestRequestId, startId, StandbyStart.PERMISSION_DENIED, failure)
-        }
-        // 系统重建、开机和覆盖安装没有应用内的启动请求方，由服务负责临时失败后的重新核验。
-        synchronized(ownershipLock) { activeOwner = ownership }
-        observing = scope.launch { observeStandby(restartedBySystem = latestRequestId == 0L) }
-        return START_STICKY
     }
 
-    private suspend fun observeStandby(restartedBySystem: Boolean) {
-        val standby = restoreStandby(restartedBySystem) ?: return
-        if (!standby.value) {
-            startupFailed(latestRequestId, latestStartId, StandbyStart.UNAVAILABLE)
-            return
-        }
+    private suspend fun observeStandby(current: StandbyObservation) {
+        val standby = restoreStandby(current) ?: return
+        current.standby = standby
         Log.i(STANDBY_LOG, "STANDBY_ACTIVE")
         standby.first { eligible -> !eligible }
-        stopSelfResult(latestStartId)
+        stopSelfResult(current.startId)
     }
 
-    private suspend fun restoreStandby(restartedBySystem: Boolean): StateFlow<Boolean>? {
+    private suspend fun restoreStandby(current: StandbyObservation): StateFlow<Boolean>? {
         val retries = RemoteReconnectPolicy(jitterRatio = 0.0)
         var attempt = 0
         while (true) {
+            val restoringRequestId = current.requestId
             val standby = runWorkspaceOperation<StateFlow<Boolean>?>(onFailure = { failure ->
-                val outcome = when (failure) {
-                    is SecurityException -> StandbyStart.PERMISSION_DENIED
-                    is IOException, is RemoteIdentityLockedException, is TimeoutCancellationException -> StandbyStart.RESTRICTED
-                    else -> StandbyStart.UNAVAILABLE
-                }
-                if (!restartedBySystem || outcome != StandbyStart.RESTRICTED) {
-                    startupFailed(latestRequestId, latestStartId, outcome, failure)
+                val outcome = restoreFailureOutcome(failure)
+                if (current.requestId != 0L || outcome != StandbyStart.RESTRICTED) {
+                    startupFailed(current.requestId, current.startId, outcome, failure)
                     return null
                 }
                 // 冷进程尚未发布授权，系统重建的服务持有通知时自行退避并重新核验。
                 logStartupFailure(outcome, failure)
                 null
             }) { withContext(Dispatchers.IO) { (application as RemoteStandbyOwner).restoreHostStandby() } }
-            if (standby != null) return standby
-            delay(retries.delayMs(attempt++))
+            if (standby == null) {
+                current.retry.await(retries.delayMs(attempt++))
+                continue
+            }
+            if (standby.value) return standby
+            // 后台读取返回前可能已交付新请求。失效的待命状态须用本次授权重新核验。
+            if (restoringRequestId == current.requestId) {
+                startupFailed(current.requestId, current.startId, StandbyStart.UNAVAILABLE)
+                return null
+            }
         }
+    }
+
+    private fun restoreFailureOutcome(failure: Throwable): StandbyStart = when (failure) {
+        is SecurityException -> StandbyStart.PERMISSION_DENIED
+        is IOException, is RemoteIdentityLockedException, is TimeoutCancellationException -> StandbyStart.RESTRICTED
+        else -> StandbyStart.UNAVAILABLE
     }
 
     private fun startupFailed(requestId: Long, startId: Int, outcome: StandbyStart, failure: Throwable? = null): Int {
         logStartupFailure(outcome, failure)
         stopSelfResult(startId)
+        completeStartFailure(requestId, outcome)
+        return START_NOT_STICKY
+    }
+
+    private fun completeStartFailure(requestId: Long, outcome: StandbyStart) {
         val receiver = synchronized(ownershipLock) { pendingStart?.takeIf { it.id == requestId }?.failure }
         receiver?.complete(outcome)
-        return START_NOT_STICKY
     }
 
     private fun logStartupFailure(outcome: StandbyStart, failure: Throwable?) {
@@ -178,6 +217,8 @@ class RemoteHostStandbyService : Service() {
             }
         }
         scope.cancel()
+        // 系统撤销服务时只通知已交付给本实例的请求，其他实例仍可接管各自的启动。
+        observation?.let { completeStartFailure(it.requestId, StandbyStart.RESTRICTED) }
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }

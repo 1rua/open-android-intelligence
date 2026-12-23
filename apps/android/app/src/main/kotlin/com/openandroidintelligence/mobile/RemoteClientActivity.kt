@@ -80,13 +80,19 @@ internal fun AgentConnectionState.shouldRecoverAfterNetworkChange(
     AgentConnectionPhase.AUTH_REVOKED, AgentConnectionPhase.DISCONNECTED -> false
 }
 
+/** 发布已挂载的工作区时清除旧失联记录，即使交接前后的阶段都为已连接。 */
 internal fun AgentConnectionState.withConnectedWorkspace(busy: Boolean = this.busy) = copy(
     phase = AgentConnectionPhase.CONNECTED, offlineConfirmed = false,
     reconnectingInPlace = false, busy = busy, errorCode = null,
+    dataLossStartedAtMs = null, dataLossReason = null,
 )
 
-internal fun recoveryWindow(code: String, enabled: Boolean): Long =
-    if (enabled && code in recoverableTransportFailures) SEND_RECOVERY_MS else 0L
+/** 本地暂存发送与横幅共用五秒预算，探测与重试消耗的时间不能重复计入。 */
+internal fun RemoteRuntime.recoveryWindow(code: String): Long {
+    if (!foreground || code !in recoverableTransportFailures) return 0L
+    val since = agentConnection.value.dataLossStartedAtMs ?: return SEND_RECOVERY_MS
+    return (SEND_RECOVERY_MS - (workbenchElapsedRealtime() - since)).coerceIn(0L, SEND_RECOVERY_MS)
+}
 
 private val recoverableTransportFailures = setOf(
     "NETWORK_LOST", "TRANSPORT_CLOSED", "HEARTBEAT_TIMEOUT", "CONNECTION_FAILED",

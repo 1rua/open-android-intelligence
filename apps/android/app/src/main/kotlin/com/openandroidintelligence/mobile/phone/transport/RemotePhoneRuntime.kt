@@ -258,9 +258,12 @@ internal class RemotePhoneRuntime(
     ): Boolean = try {
         receive()
     } catch (failure: RemoteRpcException) {
-        if (failure.origin == RemoteRpcFailureOrigin.LOCAL_TRANSPORT && !channel.confirmReachable()) {
-            requireCurrent()
-            runtime.handleDataConnectionClosure(RemoteDataConnectionClosure(channel.scope, "TRANSPORT_CLOSED"))
+        if (failure.origin == RemoteRpcFailureOrigin.LOCAL_TRANSPORT) {
+            val started = runtime.workbenchElapsedRealtime()
+            if (!channel.confirmReachable()) {
+                requireCurrent()
+                runtime.handleDataConnectionClosure(RemoteDataConnectionClosure(channel.scope, "TRANSPORT_CLOSED"), started)
+            }
         }
         throw failure
     }

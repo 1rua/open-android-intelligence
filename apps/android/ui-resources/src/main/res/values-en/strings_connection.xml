@@ -3,6 +3,8 @@
     <string name="conn_server_address_example">https://remote.example.local:8443 or http://10.0.2.2:8045</string>
     <string name="conn_server_address_validation_error">Enter a valid server address with a host name, such as http://10.0.2.2:8045 or https://remote.example.com.</string>
     <string name="conn_status_not_connected_gateway">Not connected to the server</string>
+    <!-- 离线等待重试，尚未开始重新验证登录凭据。 -->
+    <string name="conn_status_credentials_pending">Your sign-in credentials need to be verified again</string>
 
     <!-- 会话能力与任务通知 -->
     <string name="conn_cap_enabled">Enabled</string>

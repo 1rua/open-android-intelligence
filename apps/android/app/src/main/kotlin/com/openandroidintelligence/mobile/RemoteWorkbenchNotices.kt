@@ -110,7 +110,7 @@ private fun WorkbenchOfflineNotice(reconnecting: Boolean, reason: String?, onRet
                     text = stringResource(if (reconnecting) UiR.string.conn_status_reconnecting_in_place else UiR.string.conn_status_offline_mode_hint),
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                reason?.let { Text(remoteWorkbenchOfflineReason(it), style = MaterialTheme.typography.bodySmall) }
+                reason?.let { Text(remoteWorkbenchOfflineReason(it, reconnecting), style = MaterialTheme.typography.bodySmall) }
             }
             TextButton(onClick = onRetry, enabled = !reconnecting) {
                 Text(stringResource(UiR.string.conn_action_reconnect))
@@ -120,8 +120,12 @@ private fun WorkbenchOfflineNotice(reconnecting: Boolean, reason: String?, onRet
 }
 
 @Composable
-private fun remoteWorkbenchOfflineReason(code: String): String = when (code) {
-    "AUTH_INVALID", "TOKEN_EXPIRED" -> stringResource(UiR.string.conn_status_renewing_credentials)
+private fun remoteWorkbenchOfflineReason(code: String, reconnecting: Boolean): String = when (code) {
+    // 临时认证失败不等于撤权，只有重连进行中才显示续期进度。
+    "AUTH_INVALID", "TOKEN_EXPIRED" -> stringResource(
+        if (reconnecting) UiR.string.conn_status_renewing_credentials else UiR.string.conn_status_credentials_pending,
+    )
+    // 关闭或断线使用通用提示，不显示底层异常。
     "CLIENT_CLOSED" -> stringResource(UiR.string.conv_failure_local_transport)
     "TRANSPORT_CLOSED", "WS_CLOSED", "RTC_CLOSED", "SERVER_SHUTDOWN", "CONNECTION_REPLACED" ->
         stringResource(UiR.string.conv_state_stream_disconnected)
