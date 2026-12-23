@@ -4,6 +4,9 @@ import androidx.compose.runtime.snapshots.Snapshot
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin.LIVE
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin.SNAPSHOT
+import com.openandroidintelligence.conversation.model.MessageReasoning
+import com.openandroidintelligence.conversation.state.ConversationReadingProgress
+import com.openandroidintelligence.conversation.state.ReplyReadingMark
 import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import org.junit.Assert.*
@@ -74,7 +77,7 @@ class StreamingReviewPresentationRegistryTest {
         assertTrue(registry.frameFor(entry)!!.active)
         val terminalFact = entry.copy(key = "fact", executionFact = true, text = "", executionGenerationState = GenerationState.CANCELLED)
         registry.accept(listOf(old, entry, terminalFact), true, 1_000_000)
-        registry.advance(300_000_000)
+        for (tick in 1L..75L) registry.advance(tick * 20_000_000)
         assertEquals(entry.text, registry.frameFor(entry)?.text)
         assertFalse(registry.frameFor(entry)!!.active)
     }
@@ -87,13 +90,13 @@ class StreamingReviewPresentationRegistryTest {
         registry.advance(300_000_000)
         assertTrue(registry.frameFor(first)!!.active)
         registry.accept(listOf(first), true, 310_000_000, GenerationState.COMPLETED)
-        registry.advance(600_000_000)
+        for (tick in 16L..90L) registry.advance(tick * 20_000_000)
         assertFalse(registry.frameFor(first)!!.active)
         val next = reply("字".repeat(150), "next")
-        registry.accept(listOf(first, next), true, 610_000_000, GenerationState.COMPLETED)
-        registry.advance(900_000_000)
+        registry.accept(listOf(first, next), true, 1_810_000_000, GenerationState.COMPLETED)
+        registry.advance(2_100_000_000)
         assertTrue("保持的旧终态不能认领新回复", registry.frameFor(next)!!.active)
-        registry.accept(listOf(first, next), true, 910_000_000, GenerationState.OUTCOME_UNKNOWN)
+        registry.accept(listOf(first, next), true, 2_110_000_000, GenerationState.OUTCOME_UNKNOWN)
         assertTrue(registry.frameFor(next)!!.active)
     }
 
@@ -113,7 +116,7 @@ class StreamingReviewPresentationRegistryTest {
         val old = reply("旧".repeat(150)).copy(presentation = StreamPresentationMetadata(LIVE, 40))
         registry.accept(listOf(old), true, 0, GenerationState.RUNNING)
         registry.accept(listOf(old), true, 1_000_000, GenerationState.COMPLETED)
-        registry.advance(300_000_000)
+        for (tick in 1L..75L) registry.advance(tick * 20_000_000)
         assertEquals(old.text, registry.frameFor(old)?.text)
         assertFalse(registry.frameFor(old)!!.active)
 
@@ -122,9 +125,9 @@ class StreamingReviewPresentationRegistryTest {
         val first = requireNotNull(registry.frameFor(next))
         assertEquals("新身份的组合首帧不能投射旧回复全文", "", first.text)
         assertTrue(first.active)
-        registry.accept(listOf(next), true, 310_000_000, GenerationState.RUNNING)
+        registry.accept(listOf(next), true, 1_510_000_000, GenerationState.RUNNING)
         assertEquals("新", registry.frameFor(next)?.text)
-        registry.advance(610_000_000)
+        registry.advance(1_810_000_000)
         val progressed = requireNotNull(registry.frameFor(next))
         assertTrue("新生成不能继承旧排空截止时间", progressed.active)
         assertTrue(progressed.text.length in 2 until next.text.length)
@@ -149,7 +152,7 @@ class StreamingReviewPresentationRegistryTest {
         val registry = StreamingPresentationRegistry(emptyList())
         val entry = reply("字".repeat(150)).copy(executionGenerationState = GenerationState.COMPLETED)
         registry.accept(listOf(entry), true, 0, GenerationState.COMPLETED)
-        registry.advance(300_000_000)
+        for (tick in 1L..75L) registry.advance(tick * 20_000_000)
         assertEquals(entry.text, registry.frameFor(entry)?.text)
         assertFalse(registry.frameFor(entry)!!.active)
     }
@@ -160,6 +163,32 @@ class StreamingReviewPresentationRegistryTest {
         registry.accept(listOf(entry), true, 0, GenerationState.COMPLETED)
         assertNull(registry.frameFor(entry))
         assertFalse(registry.hasPending)
+    }
+
+    @Test fun 最近阅读记录不在历史页且没有可比较序号时仍直接展示历史() {
+        val previous = ReplyReadingMark("missing", null, null, 50, "previous-digest")
+        val reading = TimelineReadingPlayback(ConversationReadingProgress(listOf(previous))) { _, _ -> }
+        val historical = reply("历史正文".repeat(100)).copy(isStreaming = false,
+            presentation = StreamPresentationMetadata(SNAPSHOT, 1))
+        val prepared = reading.prepare(listOf(historical))
+        val registry = StreamingPresentationRegistry(prepared)
+        registry.reading = reading
+        registry.accept(prepared, true, 0)
+
+        assertNull(registry.frameFor(historical))
+        assertFalse(registry.hasPending)
+    }
+
+    @Test fun 延迟报告的旧思考前缀不能覆盖已经确认的较长阅读位置() {
+        val thought = "先思考再执行"
+        val entry = reply("").copy(reasoning = listOf(MessageReasoning("r", thought, 0, false)))
+        val reading = TimelineReadingPlayback(null) { _, _ -> }
+        reading.prepare(listOf(entry))
+        val key = "reply:thought:0"
+        reading.thoughtDrawn(key, thought, thought)
+        reading.thoughtDrawn(key, "先思考", thought)
+
+        assertEquals(thought.length, reading.thoughtOffset(key, thought))
     }
 
     private fun reply(text: String, key: String = "reply") = TimelineEntry(key, "assistant", text, false, 1, false, null,

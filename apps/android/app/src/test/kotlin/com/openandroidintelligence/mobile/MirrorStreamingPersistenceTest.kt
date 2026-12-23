@@ -5,9 +5,12 @@ import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
+import com.openandroidintelligence.conversation.state.Loadable
+import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
 import com.openandroidintelligence.mobile.conversations.MirroredConversationRepository
 import com.openandroidintelligence.mobile.conversations.OfflineMirrorRepository
+import com.openandroidintelligence.mobile.conversations.readPriorStreams
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -31,6 +34,133 @@ class MirrorStreamingPersistenceTest {
     private val context get()=ApplicationProvider.getApplicationContext<Application>()
     private val key=object:AesGcmKeyProvider {override fun getOrCreate()=SecretKeySpec(ByteArray(32){11},"AES");override fun delete(){}}
     private val scope=ConversationScope("profile_stream_persist","https://stream.example","acct_stream","install_stream")
+
+    @Test fun `慢窗口遇到比替换事件更晚的持久回复时只保留一个气泡`() = runTest {
+        val mirror = EncryptedConversationMirror(context, scope, key, StandardTestDispatcher(testScheduler))
+        val queued = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 8)
+        val release = CompletableDeferred<Unit>()
+        val fast = openWindow(mirror, queued)
+        val slow = openWindow(mirror, queued.onEach { if (it.eventId == "temporary-archive") release.await() })
+        fun visible(window: WorkbenchController) = (window.state.value.timeline as? Loadable.Ready)?.value.orEmpty().map { it.key }
+        try {
+            runCurrent()
+            val partial = upsert("temporary", "草稿内容", 1, "STREAMING")
+            mirror.applyAndCommit(partial)
+            queued.emit(partial)
+            runCurrent()
+            assertEquals(listOf("stream_reply"), visible(slow))
+
+            // 同一队列的快窗口立即接收归档，慢窗口等修订也保存后才消费归档。
+            val replacement = archivedReply(partial, "正式回答")
+            val newer = replacement.copy(eventId = "edited", revision = 4, projectionRetractions = emptyMap(),
+                message = replacement.message.copy(parts = listOf(MessagePart.Text("正式回答修订")), contentRevision = 4))
+            mirror.applyAndCommit(replacement)
+            queued.emit(replacement)
+            runCurrent()
+            assertEquals(listOf("host-reply"), visible(fast))
+            assertEquals(listOf("stream_reply"), visible(slow))
+            mirror.applyAndCommit(newer)
+            queued.emit(newer)
+            release.complete(Unit)
+            runCurrent()
+            for (window in listOf(fast, slow)) {
+                assertEquals("旧临时气泡必须随替换退休", listOf("host-reply"), visible(window))
+                assertEquals("正式回答修订", (window.state.value.timeline as Loadable.Ready).value.single().text)
+            }
+
+            // 同文的独立原生回复必须保留，不按文本相等去重。
+            val independent = newer.copy(eventId = "next", revision = 5, message = newer.message.copy(id = "different", contentRevision = 5))
+            mirror.applyAndCommit(independent)
+            queued.emit(independent)
+            runCurrent()
+            assertEquals(listOf("host-reply", "different"), visible(slow))
+            assertEquals(visible(slow), visible(fast))
+        } finally {
+            release.complete(Unit)
+            slow.closeAndAwait()
+            fast.closeAndAwait()
+            mirror.closeStore()
+        }
+    }
+
+    private fun TestScope.openWindow(mirror: EncryptedConversationMirror, events: Flow<VerifiedConversationEvent>): WorkbenchController {
+        val incoming = MirroredConversationRepository(Host(events), mirror, eventCommitsByDelegate = true)
+        val commands = object : AgentCommandCatalogRepository {
+            override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("v1"), emptyList())
+        }
+        return WorkbenchController(backgroundScope, Host(incoming.observeEvents(scope)), commands, { scope },
+            authoritativeMessageIds = true, restoreLastThread = false).also { it.openThread("conv_a") }
+    }
+
+    @Test fun `普通重放不能用较早的实时前缀覆盖已保存正文`() = runTest {
+        val mirror = EncryptedConversationMirror(context, scope, key, StandardTestDispatcher(testScheduler))
+        fun live(revision: Long, text: String) = upsert("e$revision", text, revision, "STREAMING").let {
+            it.copy(message = it.message.copy(contentRevision = revision), presentationOrigin = StreamPresentationOrigin.LIVE)
+        }
+        try {
+            val older = live(1, "甲")
+            val current = live(2, "甲乙")
+            mirror.applyAndCommit(older)
+            mirror.applyAndCommit(current)
+            assertNull(mirror.projectEvent(older))
+            assertEquals(current, mirror.projectEvent(current))
+        } finally {
+            mirror.closeStore()
+        }
+    }
+
+    @Test fun `新连接从加密镜像只读取当前会话尚未撤下的临时回复证据`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val writer = EncryptedConversationMirror(context, scope, key, dispatcher)
+        val partial = upsert("start", "临时回复", 1, "STREAMING").let { event ->
+            event.copy(presentationOrigin = StreamPresentationOrigin.LIVE, message = event.message.copy(
+                id = "remote-stream:attempt", localPlaceholder = true, contentRevision = 1,
+                streamAttemptPosition = StreamAttemptPosition(3, 1, 42),
+            ))
+        }
+        try {
+            writer.applyAndCommit(partial)
+        } finally { writer.closeStore() }
+        val mirror = EncryptedConversationMirror(context, scope, key, dispatcher)
+        try {
+            assertTrue(mirror.readPriorStreams("conv_b").isEmpty())
+            assertEquals(partial.message.streamAttemptPosition, mirror.readPriorStreams("conv_a").single().streamAttemptPosition)
+            mirror.applyAndCommit(archivedReply(partial, "正式回答"))
+            assertTrue(mirror.readPriorStreams("conv_a").isEmpty())
+        } finally { mirror.closeStore() }
+    }
+
+    @Test fun `归档和冻结段的关联在镜像重开后依然可用于恢复`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val writer = EncryptedConversationMirror(context, scope, key, dispatcher)
+        val prefix = upsert("prefix", "请确认", 1, "CONFIRMED").let { event ->
+            event.copy(presentationOrigin = StreamPresentationOrigin.LIVE, message = event.message.copy(
+                id = "remote-stream:attempt", localPlaceholder = true, contentRevision = 1, endsExecutionSegment = true,
+                streamAttemptPosition = StreamAttemptPosition(3, 1, 42, "attempt", setOf("text:0")),
+            ))
+        }
+        val tail = prefix.copy(eventId = "tail", revision = 2, message = prefix.message.copy(
+            id = "remote-stream-segment:7:attempt:1", contentRevision = 2, endsExecutionSegment = false,
+            parts = listOf(MessagePart.Text("未确认的答复")),
+        ))
+        val archive = archivedReply(tail, "正式答复").let { event ->
+            event.copy(message = event.message.copy(localPlaceholder = false, streamAttemptPosition = null,
+                executionPrefixIds = listOf(prefix.message.id), contentRevision = 3))
+        }
+        try {
+            writer.applyAndCommit(prefix)
+            writer.applyAndCommit(tail)
+            assertEquals(listOf(prefix.message.id, tail.message.id), writer.readPriorStreams("conv_a").map { it.id })
+            writer.applyAndCommit(archive)
+        } finally { writer.closeStore() }
+        val reader = EncryptedConversationMirror(context, scope, key, dispatcher)
+        try {
+            val rows = reader.readPriorStreams("conv_a")
+            assertEquals(listOf(prefix.message.id, archive.message.id), rows.map { it.id })
+            assertEquals(prefix.message.streamAttemptPosition, rows.first().streamAttemptPosition)
+            assertEquals(listOf(prefix.message.id), rows.last().executionPrefixIds)
+        } finally { reader.closeStore() }
+    }
 
     @Test fun intermediateStreamingSnapshotsAreCoalescedAndTerminalIsPersisted() = runTest {
         val dispatcher=StandardTestDispatcher(testScheduler)

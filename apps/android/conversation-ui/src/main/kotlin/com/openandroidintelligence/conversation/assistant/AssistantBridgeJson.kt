@@ -97,6 +97,9 @@ internal fun AssistantTimelineEntryDto.toJson(): JSONObject = JSONObject().apply
     } })
     if (timelineSteps.isNotEmpty()) put("timelineSteps", timelineSteps.toJsonArray { it.timelineStepJson() })
     orderSequence?.let { put("orderSequence", it) }
+    historySequence?.let { put("historySequence", it) }
+    replyPhase?.let { put("replyPhase", it) }
+    if (failureDiagnostic) put("failureDiagnostic", true)
 }
 
 internal fun JSONObject.writeTimelineStatus(entry: AssistantTimelineEntryDto) = with(entry) {
@@ -153,7 +156,7 @@ internal fun JSONObject.toAppearanceDto(): AssistantAppearanceDto = AssistantApp
     dynamicColor = optBoolean("dynamicColor", true),
     palette = stringOrEmpty("palette").ifBlank { DEFAULT_PALETTE },
     reduceMotion = optBoolean("reduceMotion", false),
-    streamingHapticFeedback = optBoolean("streamingHapticFeedback", false),
+    streamingHapticFeedback = optBoolean("streamingHapticFeedback", true),
 )
 
 internal fun JSONObject.toAttachmentDto(): AssistantAttachmentDto = AssistantAttachmentDto(
@@ -205,6 +208,9 @@ internal fun JSONObject.toTimelineEntryDto(): AssistantTimelineEntryDto = Assist
     reasoning = readReasoning(),
     timelineSteps = readTimelineSteps(),
     orderSequence = if (has("orderSequence") && !isNull("orderSequence")) optLong("orderSequence") else null,
+    historySequence = (opt("historySequence") as? Number)?.toLong(),
+    replyPhase = stringOrNull("replyPhase"),
+    failureDiagnostic = optBoolean("failureDiagnostic"),
 )
 
 internal fun JSONObject.readReasoning() = optJSONArray("reasoning").objects().mapNotNull { block ->

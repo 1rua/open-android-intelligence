@@ -305,6 +305,29 @@ class SessionQuickControlBarTest {
     }
 
     @Test
+    fun 权限目录晚到时已经打开的菜单立即显示宿主选项() {
+        val complete = samplePermissionState()
+        var permission by mutableStateOf(complete.copy(options = emptyList()))
+        val selectedPresets = mutableListOf<String>()
+        mountQuickControl(
+            stateProvider = { SessionQuickControlUiState(SessionQuickControlSnapshot(permission = permission)) },
+            callbacks = SessionQuickControlCallbacks(onSelectPermissionPreset = { selectedPresets += it }),
+        )
+
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).performClick()
+        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("workspace-write")).assertIsSelected()
+        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("danger-full-access")).assertDoesNotExist()
+
+        compose.runOnIdle { permission = complete }
+
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_SHEET).assertIsDisplayed()
+        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("read-only")).assertIsDisplayed()
+        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("danger-full-access")).assertIsDisplayed()
+        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("workspace-write")).assertIsSelected()
+        assertTrue(selectedPresets.isEmpty())
+    }
+
+    @Test
     fun clearingOnlyVisibleJobsListClosesJobLogSubscriptionAndSheet() {
         var closedLogCount = 0
         val clearedErrors = mutableListOf<String?>()

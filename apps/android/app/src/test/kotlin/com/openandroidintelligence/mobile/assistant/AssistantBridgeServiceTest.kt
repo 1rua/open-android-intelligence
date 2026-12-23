@@ -57,7 +57,6 @@ import org.robolectric.annotation.GraphicsMode
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class AssistantBridgeServiceTest {
-
     @Test
     @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
     @GraphicsMode(GraphicsMode.Mode.NATIVE)

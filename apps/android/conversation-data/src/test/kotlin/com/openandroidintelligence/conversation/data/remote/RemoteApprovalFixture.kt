@@ -41,8 +41,9 @@ abstract class RemoteApprovalFixture {
                 .elementAt(index).second.requiredText("streamId")
 
         suspend fun frame(streamId: String, value: JsonValue, prefix: String = "harness.remote") {
-            val field = if (prefix == "harness.remote") "value" else "frame"
-            events.emit(RemoteRpcEvent("$prefix.frame", obj("streamId" to streamId, field to value)))
+            val data = if (prefix == "harness.remote") obj("streamId" to streamId, "hasValue" to true, "value" to value)
+                else obj("streamId" to streamId, "frame" to value)
+            events.emit(RemoteRpcEvent("$prefix.frame", data))
         }
 
         suspend fun ready(streamId: String, clientId: String = "event-client") = frame(streamId, obj("type" to "ready", "clientId" to clientId))

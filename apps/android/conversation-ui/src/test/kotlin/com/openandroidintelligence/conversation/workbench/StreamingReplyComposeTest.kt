@@ -83,6 +83,23 @@ class StreamingReplyComposeTest {
         assertTrue("大块正文应经过真实排版并跨行显示", layouts.single().lineCount > 1)
     }
 
+    @Test fun 高频连续到达时无需暂停输入也能看到长文中段() {
+        val entries = mutableStateOf(emptyList<TimelineEntry>())
+        compose.mainClock.autoAdvance = false
+        compose.setContent { MaterialTheme { MessageTimeline(entries.value, modifier = Modifier.width(320.dp)) } }
+        compose.mainClock.advanceTimeByFrame()
+        val progress = mutableListOf<Int>()
+        repeat(170) { index ->
+            val live = reply("字".repeat(280 + index * 2)).copy(presentation = StreamPresentationMetadata(LIVE, index + 1L))
+            compose.runOnIdle { entries.value = listOf(live) }
+            compose.mainClock.advanceTimeByFrame()
+            if (index % 10 == 9) progress.add(visibleReplyText().length)
+        }
+        assertTrue("输入尚在继续时已有排版，记录为 $progress", progress.first() > 0)
+        assertTrue("长文要在输入结束前持续增长，记录为 $progress", progress.count { it > 256 } >= 3)
+        assertTrue(progress.zipWithNext().all { (a, b) -> a < b })
+    }
+
     @Test fun 首次挂载完整快照直接展示且不产生动态光标() {
         val received = "字".repeat(150)
         val cached = reply(received).copy(presentation = StreamPresentationMetadata(SNAPSHOT, 1))
@@ -103,7 +120,7 @@ class StreamingReplyComposeTest {
         assertEquals(0, cursorPixelCount())
     }
 
-    @Test fun 正在播放的气泡收到历史补拉后直接布局完整正文() {
+    @Test fun 正在播放的气泡收到历史补拉后持续显示且最终完整() {
         val entries = mutableStateOf(emptyList<TimelineEntry>())
         compose.mainClock.autoAdvance = false
         compose.setContent {
@@ -120,10 +137,11 @@ class StreamingReplyComposeTest {
         // 事实重组、帧驱动接收、正文布局分别使用一帧。
         repeat(3) { compose.mainClock.advanceTimeByFrame() }
         compose.waitForIdle()
-        assertEquals(snapshot.text, visibleReplyText())
+        assertTrue(visibleReplyText().length in 2 until live.text.length)
+        advanceUntilText { it == snapshot.text }
     }
 
-    @Test fun 同一帧内发布快照再发布实时更新时历史前缀直接布局() {
+    @Test fun 同帧发布快照和实时续写也要从原处连续推进() {
         val entries = MutableStateFlow(emptyList<TimelineEntry>())
         val composedRevisions = mutableListOf<Long>()
         compose.mainClock.autoAdvance = false
@@ -151,8 +169,8 @@ class StreamingReplyComposeTest {
         compose.waitForIdle()
         compose.runOnIdle { assertEquals(setOf(1L, 3L), composedRevisions.toSet()) }
         val first = visibleReplyText()
-        assertEquals(restored, first)
-        val progressed = advanceUntilText { it.length in (first.length + 1) until next.text.length }
+        assertTrue(first.length in 2 until restored.length)
+        val progressed = advanceUntilText { it.length in (restored.length + 1) until next.text.length }
         assertTrue(progressed.startsWith(restored))
     }
 

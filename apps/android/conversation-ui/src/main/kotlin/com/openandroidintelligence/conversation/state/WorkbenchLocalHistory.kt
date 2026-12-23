@@ -17,7 +17,9 @@ internal suspend fun WorkbenchSession.restoreLocalTimeline(threadId: String): Bo
             currentCoroutineContext().ensureActive()
             if (closed || activeThreadId != threadId || threadEpoch != expectedEpoch) return@withHistoryRead false
             cached?.let { page ->
-                val recent = historyWindow.selectRecent(page, mirrored.keys, snapshotBaseVersion, online = false)
+                val progress = recentReadingProgress(threadId, page)
+                if (closed || activeThreadId != threadId || threadEpoch != expectedEpoch) return@withHistoryRead false
+                val recent = historyWindow.selectRecent(page, mirrored.keys, snapshotBaseVersion, online = false, progress)
                 applyLocalHistory(threadId, recent, snapshotBaseVersion)
             }
             publishLocalHistory(threadId, expectedEpoch, cached)
@@ -27,6 +29,11 @@ internal suspend fun WorkbenchSession.restoreLocalTimeline(threadId: String): Bo
             false
         }
     }
+
+internal suspend fun WorkbenchSession.recentReadingProgress(thread: String, page: TimelinePage): ConversationReadingProgress? {
+    if (page.earlierTurnStartIds.isEmpty()) return null
+    return readingProgress.cached(thread) ?: timelineLoadResult { loadReadingProgress(thread) }.getOrNull()
+}
 
 private fun WorkbenchSession.reportLocalHistoryFailure(threadId: String, epoch: Long, failure: Throwable) {
     if (closed || activeThreadId != threadId || threadEpoch != epoch) return

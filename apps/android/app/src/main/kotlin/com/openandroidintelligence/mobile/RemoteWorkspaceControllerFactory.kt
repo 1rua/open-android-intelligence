@@ -57,6 +57,7 @@ internal class RemoteWorkspaceControllerFactory(
             streamHealthSource = repo,
             persistence = mirror.takeIf { primarySurface },
             sendAtomPersistence = mirror,
+            readingProgressStore = mirror.readingProgressStore,
             media = if (assistantPreviewBudget) AssistantHistoricalMediaPreviews(media) else media,
             downloads = AndroidAttachmentDownloads(context, media, local, localDocumentKeyProvider),
             allowSending = true,

@@ -36,6 +36,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.openandroidintelligence.conversation.assistant.AssistantReadingBinding
 import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.GenerationState
@@ -50,7 +51,7 @@ import com.openandroidintelligence.conversation.workbench.AgentQuestionActionHan
 import com.openandroidintelligence.conversation.workbench.TimelineDisplayRow
 import com.openandroidintelligence.conversation.workbench.rememberExecutionTimingStore
 import com.openandroidintelligence.conversation.workbench.rememberFileDiffSheetState
-import com.openandroidintelligence.conversation.workbench.rememberStreamingPresentations
+import com.openandroidintelligence.conversation.workbench.rememberAssistantReadingPlayback
 import com.openandroidintelligence.conversation.workbench.rememberToolCardRevealTracker
 import com.openandroidintelligence.conversation.workbench.warmUpMarkdownMathDiskCache
 import com.openandroidintelligence.ui.resources.R as UiR
@@ -153,6 +154,7 @@ internal fun AssistantSessionRoot(
     onContentHeightChanged: (Int) -> Unit = {},
     resetOnEntry: Boolean = true,
     sessionId: String? = null,
+    reading: AssistantReadingBinding? = null,
 ) {
     val context = LocalContext.current
     LaunchedEffect(context) { warmUpMarkdownMathDiskCache(context) }
@@ -193,6 +195,7 @@ internal fun AssistantSessionRoot(
             onCancelRecording, onFinishRecording, onStartScreenSelection, onAddAttachment, onOpenApp,
             onDecide, openFileDiff, onRequestHandoff, onDragWindowExpanded, onContentHeightChanged,
             agentQuestions, onQuestionAction, onRetryTimeline, handoffEnabled, controller.attachmentPreview::open,
+            reading?.takeIf { it.target.sessionId == sessionId },
         )
     }
 }
@@ -263,6 +266,7 @@ private fun AssistantSessionRootBody(
     onRetryTimeline: (() -> Unit)?,
     handoffEnabled: Boolean,
     onOpenAttachmentPreview: (String) -> Unit,
+    reading: AssistantReadingBinding?,
 ) {
     val density = LocalDensity.current
     val availableHeightPx = with(density) { LocalConfiguration.current.screenHeightDp.dp.toPx() }.roundToInt()
@@ -291,15 +295,7 @@ private fun AssistantSessionRootBody(
             .testTag(AssistantSessionRootTags.ROOT),
         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
     ) {
-        AssistantDragHandle(
-            onRequestHandoff = onRequestHandoff,
-            enabled = handoffEnabled,
-            stateDescription = stringResource(
-                if (expanded) UiR.string.assistant_handle_state_expanded else UiR.string.assistant_handle_state_compact,
-            ),
-            onDragProgress = { handoffProgress = it },
-            onDragWindowExpanded = onDragWindowExpanded,
-        )
+        AssistantRootDragHandle(expanded, handoffEnabled, onRequestHandoff, { handoffProgress = it }, onDragWindowExpanded)
         if (!notice.isNullOrBlank()) {
             AssistantNoticeBar(notice, onDismissNotice, Modifier.testTag(AssistantSessionRootTags.NOTICE), onRetryTimeline)
         }
@@ -308,12 +304,30 @@ private fun AssistantSessionRootBody(
                 timeline, previews, threadId, generation, generationId, turnFileChangesByGeneration,
                 isGenerating, availableHeightPx, enabled, onOpenApp, onDecide, onOpenFileDiff,
                 agentQuestions, onQuestionAction, onOpenAttachmentPreview,
+                reading,
             ) { composer(true) }
         } else {
             composer(false)
         }
     }
 }
+
+@Composable
+private fun AssistantRootDragHandle(
+    expanded: Boolean,
+    enabled: Boolean,
+    onRequestHandoff: () -> Unit,
+    onDragProgress: (Float) -> Unit,
+    onDragWindowExpanded: (Boolean) -> Unit,
+) = AssistantDragHandle(
+    onRequestHandoff = onRequestHandoff,
+    enabled = enabled,
+    stateDescription = stringResource(
+        if (expanded) UiR.string.assistant_handle_state_expanded else UiR.string.assistant_handle_state_compact,
+    ),
+    onDragProgress = onDragProgress,
+    onDragWindowExpanded = onDragWindowExpanded,
+)
 
 /** 展开态：会话框与输入栏共用一张卡片，高度上限由面板按屏幕高度计算。 */
 @Composable
@@ -333,10 +347,12 @@ private fun ExpandedConversation(
     agentQuestions: List<AgentQuestionCard>,
     onQuestionAction: AgentQuestionActionHandler?,
     onOpenAttachmentPreview: (String) -> Unit,
+    reading: AssistantReadingBinding?,
     composer: @Composable () -> Unit,
 ) {
+    val playback = rememberAssistantReadingPlayback(timeline, threadId, reading, generation, agentQuestions.isNotEmpty())
     val content = rememberAssistantTimelineContent(
-        entries = timeline,
+        entries = playback.entries,
         previews = previews,
         threadId = threadId,
         generation = generation,
@@ -345,8 +361,8 @@ private fun ExpandedConversation(
         agentQuestions = agentQuestions,
     )
     val timing = rememberExecutionTimingStore(threadId = threadId)
-    val presentations = rememberStreamingPresentations(content.entries, threadId, generation = generation)
-    val timelineReady = enabled || content.displayItems.isNotEmpty()
+    val presentations = playback.presentations
+    val timelineReady = playback.ready && (enabled || content.displayItems.isNotEmpty())
     val toolCardRevealTracker = rememberToolCardRevealTracker(threadId, content.displayItems, timelineReady)
     val isThinking = isGenerating && content.entries.none { !it.isUser && it.isStreaming }
 
@@ -355,7 +371,11 @@ private fun ExpandedConversation(
         messages = content.displayItems,
         itemKey = { it.key },
         emptyContent = {
-            if (isThinking) ThinkingIndicator() else AssistantEmptyState(enabled = enabled, onOpenApp = onOpenApp)
+            when {
+                !playback.ready -> AssistantTimelineLoading()
+                isThinking -> ThinkingIndicator()
+                else -> AssistantEmptyState(enabled = enabled, onOpenApp = onOpenApp)
+            }
         },
         composer = composer,
         itemContent = { item ->
@@ -375,6 +395,11 @@ private fun ExpandedConversation(
         },
         availableHeightPx = availableHeightPx,
     )
+}
+
+@Composable
+internal fun AssistantTimelineLoading() {
+    Text(text = stringResource(UiR.string.common_status_loading_title), style = MaterialTheme.typography.bodyMedium)
 }
 
 /** 空态：没有消息时给出一句可执行的下一步。 */

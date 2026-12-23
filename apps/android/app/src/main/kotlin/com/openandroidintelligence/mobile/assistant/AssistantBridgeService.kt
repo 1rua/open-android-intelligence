@@ -13,6 +13,9 @@ import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_COM
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_PAYLOAD_KEY
 import com.openandroidintelligence.conversation.assistant.AssistantQuestionCommand
 import com.openandroidintelligence.conversation.assistant.decodeQuestionCommand
+import com.openandroidintelligence.conversation.assistant.ASSISTANT_READING_PROGRESS_COMMAND
+import com.openandroidintelligence.conversation.assistant.ASSISTANT_READING_PROGRESS_PAYLOAD_KEY
+import com.openandroidintelligence.conversation.assistant.decodeReadingProgressCommand
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.state.WorkbenchUiState
@@ -75,9 +78,11 @@ class AssistantBridgeService : Service() {
                 publish(client, if (created == null) getString(UiR.string.assistant_bridge_create_failed) else null)
             }
             "presence" -> {
-                client.visible = b.getBoolean("visible")
+                val visible = b.getBoolean("visible")
+                val returning = visible && !client.visible
+                client.visible = visible
                 updatePresence(client)
-                publish(client)
+                publish(client, refreshReading = returning)
             }
             "handoff" -> runHandoff(client, b)
             "handoff.cancel" -> {
@@ -91,6 +96,7 @@ class AssistantBridgeService : Service() {
                 }
             }
             "send" -> send(client, b)
+            ASSISTANT_READING_PROGRESS_COMMAND -> recordReadingProgress(client, b)
             else -> {
                 val controller = controllerFor(client) ?: run {
                     publish(client, getString(UiR.string.assistant_bridge_not_connected_hint))
@@ -158,6 +164,13 @@ class AssistantBridgeService : Service() {
         ) {
             controller.submitQuestionAction(request.conversationId, request.navigationEpoch, request.questionId, request.action)
         }
+    }
+
+    private fun recordReadingProgress(client: Client, body: Bundle) {
+        if (!client.visible) return
+        val controller = controllerFor(client) ?: return
+        val request = body.getString(ASSISTANT_READING_PROGRESS_PAYLOAD_KEY)?.let(::decodeReadingProgressCommand) ?: return
+        client.reading.record(client.sessionToken, controller, request)
     }
 
     private fun decideApproval(controller: WorkbenchController, b: Bundle) {
@@ -317,6 +330,7 @@ class AssistantBridgeService : Service() {
 
     private fun observeController(client: Client, current: WorkbenchController?) {
         if (current === client.controller) return
+        client.reading.reset()
         client.observer?.cancel()
         client.controller = current
         client.observer = current?.let { controller ->
@@ -340,6 +354,7 @@ class AssistantBridgeService : Service() {
     }
 
     private fun releaseSession(client: Client) {
+        client.reading.reset()
         client.observer?.cancel()
         client.observer = null
         client.handoffJob?.cancel()
@@ -376,14 +391,16 @@ class AssistantBridgeService : Service() {
      * 只含当前活动会话的时间线和权威轮次补丁；时间线经过线上预算，条数被丢弃时
      * `timelineTruncated=true`，单条正文截断由该条自己的 `textTruncated` 标记。
      */
-    private fun publish(client: Client, error: String? = null) {
+    private fun publish(client: Client, error: String? = null, refreshReading: Boolean = false) {
         val access = runtime.assistantAccess()
         val controller = controllerFor(client, access)
         val state = controller?.state?.value
         val retired = client.identity?.let { it != access.identity } == true
         val entries = visibleTimeline(client, state)
         val appearance = (application as OpenAndroidIntelligenceApplication).appearancePreferences.settings.value
+        val reading = client.reading.project(client.sessionToken, controller, state, jobs, refreshReading, client.visible) { publish(client) }
         val dto = buildAssistantState(runtime, appearance, client, state, controller != null, retired, access.connected && !retired, error)
+            .copy(reading = reading)
         sendAssistantStateFrame(
             client.token, dto, entries, client.protectedReplyId, client.reply::send,
             workbenchState = state, attachmentSlotAvailable = controller?.let { it.availableAttachmentSlots > 0 },

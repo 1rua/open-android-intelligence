@@ -293,7 +293,7 @@ internal abstract class RemoteConnectionFixture {
         suspend fun emitAssistantMessage(sessionId: String, text: String) {
             val streamId = sessionFollowStreams.getValue(sessionId)
             events.emit(RemoteRpcEvent("harness.remote.frame", Json.of(mapOf(
-                "streamId" to streamId, "value" to assistantEvent(2, "live-msg-2", text),
+                "streamId" to streamId, "hasValue" to true, "value" to assistantEvent(2, "live-msg-2", text),
             ))))
         }
 
@@ -335,7 +335,7 @@ internal abstract class RemoteConnectionFixture {
                     mapOf("workspaceId" to "two", "title" to "工作区二", "path" to "/two", "sessionIds" to (listOf("s2") + extraIds)),
                 )
                 events.emit(RemoteRpcEvent("harness.remote.frame", Json.of(mapOf(
-                    "streamId" to streamId, "value" to mapOf("type" to "baseline", "value" to mapOf("items" to items)),
+                    "streamId" to streamId, "hasValue" to true, "value" to mapOf("type" to "baseline", "value" to mapOf("items" to items)),
                 ))))
             }
             return Json.of(emptyMap<String, Any>())

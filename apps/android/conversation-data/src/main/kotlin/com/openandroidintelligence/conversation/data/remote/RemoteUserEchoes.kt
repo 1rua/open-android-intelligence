@@ -55,7 +55,7 @@ internal class RemoteUserEchoes(private val backend: String) {
         request.acpUsers[id] = EchoContent.from(blocks)
     }
 
-    fun accept(request: String, nativeTurn: String, explicitItem: String?): Pair<String, ClientMessageId>? {
+    fun accept(request: String, nativeTurn: String, explicitItem: String?, ended: Boolean): Pair<String, ClientMessageId>? {
         val dispatch = dispatched[request] ?: return null
         dispatch.nativeTurn = nativeTurn
         if (explicitItem != null) {
@@ -64,9 +64,25 @@ internal class RemoteUserEchoes(private val backend: String) {
         }
         if (backend == "codex") return null
         // ACP 的分片编号用于聚合消息。收到本机请求回执后才能使用该窗口的完整正文。
-        val position = dispatch.acpUsers.entries.singleOrNull()
-        discard(request)
-        return position?.takeIf { dispatch.content != null && it.value == dispatch.content }?.key?.let { it to dispatch.clientId }
+        val matched = dispatch.matchAcp()
+        // 回执可能赶在最后一段用户回显之前，只将未匹配请求保留到本轮终态。
+        if (ended || matched != null) discard(request)
+        return matched
+    }
+
+    private fun Dispatch.matchAcp(): Pair<String, ClientMessageId>? {
+        val position = acpUsers.entries.singleOrNull() ?: return null
+        if (content == null || position.value != content) return null
+        return position.key to clientId
+    }
+
+    fun finishAcp(turn: String, previous: String?): Pair<String, ClientMessageId>? {
+        val candidates = dispatched.filter { (request, dispatch) ->
+            val native = dispatch.nativeTurn ?: return@filter false
+            request == turn || request == previous || native == turn || native == previous
+        }
+        candidates.keys.forEach(::discard)
+        return candidates.values.singleOrNull()?.matchAcp()
     }
 
     fun matchCodex(rows: Map<String, TimelineMessage>): List<Pair<String, ClientMessageId>> {

@@ -32,6 +32,8 @@ internal class AssistantBridgeClientState(
     /** 上述结果所属的请求代次；与客户端这一次上滑带来的 `handoffId` 对应。 */
     var handoffId: String? = null,
 ) {
+    val reading = AssistantBridgeReadingProgress()
+
     /** 最近一次交接尝试的结果；没有请求时不随帧发送。 */
     var handoff: AssistantHandoffResult? = null
 

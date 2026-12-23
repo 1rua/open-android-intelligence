@@ -17,6 +17,8 @@ import com.openandroidintelligence.ui.resources.R as UiR
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_COMMAND
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_PAYLOAD_KEY
+import com.openandroidintelligence.conversation.assistant.ASSISTANT_READING_PROGRESS_COMMAND
+import com.openandroidintelligence.conversation.assistant.ASSISTANT_READING_PROGRESS_PAYLOAD_KEY
 import com.openandroidintelligence.conversation.assistant.AssistantQuestionCommand
 import com.openandroidintelligence.conversation.assistant.AssistantStateFrames
 import com.openandroidintelligence.conversation.assistant.encodeQuestionCommand
@@ -50,6 +52,9 @@ internal class AssistantBridgeClient(
     private var disposed = false
 
     private var desiredPresence: Boolean? = null
+    val reading = AssistantReadingReporter(mainHandler, { desiredPresence != false }) { payload ->
+        desiredPresence != false && command(ASSISTANT_READING_PROGRESS_COMMAND) { putString(ASSISTANT_READING_PROGRESS_PAYLOAD_KEY, payload) }
+    }
 
     /** 草稿入队前通知宿主，避免桥接回显延迟导致误进全屏定格。 */
     var onDraftDispatched: ((String) -> Unit)? = null
@@ -85,6 +90,7 @@ internal class AssistantBridgeClient(
         val scopeChanged = tokenChanged || parsed.sessionId != session.lastKnownSessionId
         if (scopeChanged || !parsed.sessionReady) screenPreparation.clear()
         screenPreviews?.syncFrame(body, parsed, current.value.activeThread, scopeChanged, desiredPresence != false)
+        reading.published(parsed, scopeChanged)
         session.applySessionState(parsed, bridgeTokenChanged = tokenChanged)
     }
 
@@ -114,12 +120,11 @@ internal class AssistantBridgeClient(
                 markDisconnected(context.getString(UiR.string.assistant_service_unavailable_open_app))
                 return
             }
-            // 重新绑定会得到新的 token 与从 1 重新开始的服务端帧序号，
-            // 旧的序号门槛必须清掉，否则新会话的首帧会被当成"乱序"丢掉。
-            // 新连接在主进程侧是从 `visible=false` 开始的，可见性也要重发。
+            // 重新绑定后状态序号和可见性都需重新确认。
             lastRevision = 0L
             token = null
             clearPendingScreenImports()
+            reading.reset()
             receiver = createReceiver(++receiverGeneration)
             sentPresence = null
             command(COMMAND_CONNECT)
@@ -157,6 +162,8 @@ internal class AssistantBridgeClient(
     /** 解除绑定并通知主进程释放这个客户端；调用后实例不可再用。 */
     fun dispose() {
         if (disposed) return
+        reading.flush()
+        reading.reset()
         command(COMMAND_DISCONNECT)
         disposed = true
         clearScreenPreviews()
@@ -174,20 +181,20 @@ internal class AssistantBridgeClient(
 
     /** 请求主进程切换会话，新的会话身份由状态帧下发。 */
     fun sessionNew(): Boolean {
+        reading.flush()
         val delivered = command(COMMAND_SESSION_NEW)
-        if (delivered) session.clearSessionEdits()
+        if (delivered) { reading.reset(); session.clearSessionEdits() }
         return delivered
     }
 
     /** 声明窗口可见性。桥接未就绪时保存意图，供首帧后补发。 */
     fun setPresence(visible: Boolean): Boolean {
+        if (!visible) reading.flush()
         desiredPresence = visible
         if (!visible) clearScreenPreviews()
-        // 尚未绑定/还没拿到 token 时通道不存在，这不是"连接中断"：只记住意图，
-        // 由首帧状态补发。直接走 command() 会被当成发送失败并错误地显示断连提示。
+        // 还没拿到 token 时只记住意图，由首帧补发。
         if (bridge == null || token == null) return false
-        // 主进程已经确认同一状态就不再重复发：宿主可能先后在 onStart 与
-        // onResume 各声明一次，重复帧只会让主进程多做一次无意义的发布。
+        // 已确认同一可见状态，无需重复发。
         if (sentPresence == visible) return true
         return deliverPresence(visible)
     }
@@ -294,6 +301,7 @@ internal class AssistantBridgeClient(
     fun requestHandoff(handoffId: String, deadlineElapsedRealtimeMs: Long? = null): Boolean {
         val state = current.value
         if (handoffId.isBlank() || !state.canHandoff || state.sessionId == null || token == null) return false
+        reading.flush()
         return command(COMMAND_HANDOFF) {
             putString("handoffId", handoffId)
             deadlineElapsedRealtimeMs?.let { putLong("deadlineElapsedRealtimeMs", it) }
@@ -416,6 +424,7 @@ internal class AssistantBridgeClient(
 
     private fun markDisconnected(message: String) {
         receiverGeneration++
+        reading.reset()
         clearScreenPreviews()
         bridge = null
         token = null

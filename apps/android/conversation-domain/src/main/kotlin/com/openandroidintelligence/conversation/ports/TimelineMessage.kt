@@ -12,6 +12,15 @@ enum class MessageBodyOrigin {
     LEGACY_COMPAT,
 }
 
+/** 临时回复在宿主上的开始位置和本行所属内容块，跨连接只用于核对尝试与分段。 */
+data class StreamAttemptPosition(
+    val turn: Long,
+    val step: Long,
+    val startedAfterSequence: Long,
+    val attemptId: String? = null,
+    val blockKeys: Set<String> = emptySet(),
+)
+
 data class TimelineMessage(
     val id: String,
     val sender: String,
@@ -57,6 +66,9 @@ data class TimelineMessage(
     val endsExecutionSegment: Boolean = false,
     /** 当前快照明确隐藏了部分正文。后续合并只能展示该快照仍允许显示的块。 */
     val hasHiddenBodyBlocks: Boolean = false,
+    val streamAttemptPosition: StreamAttemptPosition? = null,
+    /** 正式归档已扣除的决策前分段，仅记录同一会话内已核验的行身份。 */
+    val executionPrefixIds: List<String> = emptyList(),
 ) {
     val bodyVisibilityRevision: Long get() = when {
         bodyOrigin == MessageBodyOrigin.UNVERIFIED -> 0L

@@ -181,9 +181,10 @@ private fun RemoteTimelineProjection.finishLiveAcpTurn(
     if (resolveGeneration(id) != generationId) return recordTerminal(id, state, source, failure)
     // 旧用户输入先于失败终态显示，不能把刚刚确认归属的原稿当作新一轮问题。
     val pending = projectBufferedUsers(acpDeviceFragments.finish(source))
+    val echo = userEchoes.finishAcp(id, previousGeneration)?.let { bindUserRequest(it.first, it.second) }.orEmpty()
     val diagnostic = recordTerminal(id, state, source, failure)
     unclaimedAcpResults.clear()
-    return pending + finalizeStreaming("turn-end:${++liveSequence}", source, previousGeneration) + diagnostic
+    return pending + echo + finalizeStreaming("turn-end:${++liveSequence}", source, previousGeneration) + diagnostic
 }
 
 private fun RemoteTimelineProjection.bindLiveAcpTurnRequest(explicitId: String?, update: JsonValue, previousGeneration: String?) {

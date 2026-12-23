@@ -186,6 +186,11 @@ abstract class RemoteRuntimeRedesignTestSupport {
         @Volatile var sessionsByRecentUpdate = listOf(MAIN_SESSION, NEXT_SESSION, "s2", "s3", "s4")
         @Volatile var workspaceEndsBeforeBaselineForHost: String? = null
         @Volatile var codexPresetHook: suspend () -> Unit = {}
+        @Volatile var harnessProjectionReply: ((String) -> JsonValue)? = null
+        @Volatile var harnessPresetHook: suspend () -> Unit = {}
+        @Volatile var harnessPermissionProjection: (String) -> JsonValue = ::permissions
+        @Volatile var harnessPermissionCatalog: suspend () -> JsonValue = { error("未配置权限目录") }
+        @Volatile var harnessControlBaseline: suspend () -> JsonValue? = { null }
         @Volatile var jobKillHook: suspend (String) -> Unit = {}
         @Volatile var acpHistoryHook: suspend () -> String? = { null }
         @Volatile var acpPresetHook: suspend () -> Unit = {}
@@ -259,8 +264,14 @@ abstract class RemoteRuntimeRedesignTestSupport {
         }
 
         suspend fun emitFrame(stream: OpenStream, frame: JsonValue) {
-            val valueField = if (stream.prefix == "harness.remote") "value" else "frame"
-            events.emit(RemoteRpcEvent("${stream.prefix}.frame", obj("streamId" to stream.id, valueField to frame)))
+            val data = if (stream.prefix == "harness.remote") obj("streamId" to stream.id, "hasValue" to true, "value" to frame)
+                else obj("streamId" to stream.id, "frame" to frame)
+            events.emit(RemoteRpcEvent("${stream.prefix}.frame", data))
+        }
+
+        suspend fun emitHarnessControl(frame: JsonValue) {
+            // Host 的同一控制更新会交付给所有已打开的控制订阅。
+            streams.value.values.filter { it.endpoint == "session/control" }.forEach { emitFrame(it, frame) }
         }
 
         suspend fun failStream(stream: OpenStream, code: String) {
@@ -311,6 +322,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
                     obj("workspaceId" to "two", "path" to "/two", "sessionIds" to owner.secondWorkspaceSessionIds),
                 ))))
             }
+            if (stream.endpoint == "session/control") owner.harnessControlBaseline()?.let { emitFrame(stream, it) }
             return obj()
         }
 
@@ -368,16 +380,17 @@ abstract class RemoteRuntimeRedesignTestSupport {
             "session/modelCatalog" -> obj("routableProviders" to emptyList<Any>(), "groups" to emptyList<Any>(), "failures" to emptyList<Any>())
             "session/projections" -> {
                 val id = requireNotNull(args.child("request").text("sessionId"))
-                obj("kind" to "sequenced", "asOfSeq" to 0, "values" to obj(
+                owner.harnessProjectionReply?.invoke(id) ?: obj("kind" to "sequenced", "asOfSeq" to 0, "values" to obj(
                     "todos" to todos(if (id == NEXT_SESSION) "新会话待办" else "初始待办"),
                     "agentTeam" to obj("id" to "team-$id", "enabled" to (teamEnabled[id] == true)),
-                    "permissions" to permissions(currentPresets[id] ?: "workspace-write"),
+                    "permissions" to owner.harnessPermissionProjection(currentPresets[id] ?: "workspace-write"),
                 ))
             }
             else -> obj()
         }
 
         private suspend fun runHarnessControl(endpoint: String, args: JsonValue.JObject): JsonValue = when (endpoint) {
+            "permissionPresets/catalog" -> owner.harnessPermissionCatalog()
             "agentTeams/setEnabled" -> {
                 teamEnabled[requireNotNull(args.text("agentId"))] = requireNotNull(JsonFields.bool(args, "enabled"))
                 obj()
@@ -387,6 +400,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
                 obj()
             }
             "commands/execute" -> {
+                owner.harnessPresetHook()
                 currentPresets[requireNotNull(args.text("agentId"))] = requireNotNull(args.text("line")).removePrefix("/permission ")
                 obj("result" to obj("kind" to "success"))
             }

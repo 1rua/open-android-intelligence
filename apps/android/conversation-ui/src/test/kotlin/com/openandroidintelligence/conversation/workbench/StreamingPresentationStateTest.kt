@@ -27,25 +27,54 @@ class StreamingPresentationStateTest {
         }.isEmpty())
         assertTrue(inline.annotated.text.startsWith("旧文恢"))
     }
+    @Test fun 连续输入有余量时逐帧平滑显示且不随网络波动逐批跳字() {
+        val state = StreamingPresentationState()
+        var last = 0
+        var previous = 0
+        val gaps = mutableListOf<Int>()
+        for (time in 0..3000 step 16) {
+            // 模拟每 160 毫秒到 9 字，持续有一小段可显示的缓冲。
+            if (time % 160 == 0) state.update("雨".repeat(12 + time / 160 * 9), time.toLong(), LIVE, true, time * 1_000_000L)
+            state.advance(time * 1_000_000L)
+            if (state.revealOffset > previous) {
+                gaps += time - last
+                last = time
+                previous = state.revealOffset
+            }
+        }
+        assertTrue("持续输入不应每三帧才跳一次", gaps.count { it == 16 } >= 100)
+        assertTrue("不能提前耗尽所有缓冲", gaps.max() <= 48)
+        assertTrue("只保留少量待显示正文", state.pendingBuffer.length in 1..18)
+    }
+
     @Test fun 首批立即显示一个字素且突发全文不会瞬间弹出() {
         val state = StreamingPresentationState()
         val advance = state.update("字".repeat(150), 1, LIVE, true, 0)
         assertEquals("字", state.displayedText)
         assertTrue(advance.hapticEligible)
         assertEquals(149, state.pendingBuffer.length)
-        assertFalse(state.advance(16_000_000).changed)
+        assertTrue(state.advance(16_000_000).changed)
         val next = state.advance(34_000_000)
         assertTrue(next.changed)
         assertTrue(state.displayedText.length in 2..20)
         assertEquals("字".repeat(150), state.receivedText)
     }
 
-    @Test fun 终态先到时在短窗口内排空并保留全文() {
+    @Test fun 长回答终态按行追赶且没有单帧跳完或尾段停顿() {
         val state = StreamingPresentationState()
         val text = "正文".repeat(2000)
         state.update(text, 1, LIVE, true, 0)
         state.update(text, 2, LIVE, false, 1_000_000)
-        for (time in 35L..280L step 35) state.advance(time * 1_000_000)
+        var completed = 0L
+        for (time in 17L..8_000L step 17) {
+            val step = state.advance(time * 1_000_000)
+            assertTrue("一次最多推进一行左右", step.advancedGraphemes <= 24)
+            if (!state.isPresenting) {
+                completed = time
+                break
+            }
+        }
+        assertTrue("四千字补回应连续推进六到八秒", completed in 6_000L..8_000L)
         assertEquals(text, state.displayedText)
         assertEquals("", state.pendingBuffer)
         assertFalse(state.isPresenting)
@@ -55,7 +84,7 @@ class StreamingPresentationStateTest {
         val state = StreamingPresentationState()
         state.update("保留已收内容".repeat(40), 1, LIVE, true, 0)
         state.update(state.receivedText, 1, LIVE, false, 1_000_000)
-        state.advance(300_000_000)
+        for (tick in 1L..130L) state.advance(tick * 20_000_000)
         assertEquals(state.receivedText, state.displayedText)
         assertFalse(state.isPresenting)
     }
@@ -72,31 +101,62 @@ class StreamingPresentationStateTest {
         assertTrue(live.hapticEligible)
     }
 
-    @Test fun 活跃回复收到更高修订快照立即静默全显且后续实时增量继续推进() {
+    @Test fun 断线补回五百字按原位置追赶且只有后续实时新增有触觉() {
         val state = StreamingPresentationState()
-        val live = "实时正文".repeat(35)
+        val live = "前"
         state.update(live, 1, LIVE, true, 0)
-        state.advance(34_000_000)
-        assertTrue(state.displayedText.length in 2 until live.length)
-
-        val snapshot = live + "历史补入的正文"
-        val restored = state.update(snapshot, 2, SNAPSHOT, true, 36_000_000)
-        assertEquals(snapshot, state.displayedText)
-        assertTrue(restored.corrected)
+        val snapshot = live + "补".repeat(500)
+        val restored = state.update(snapshot, 2, SNAPSHOT, true, 8_000_000_000)
+        assertEquals("前", state.displayedText)
         assertFalse(restored.hapticEligible)
-        assertTrue(restored.liveSourceRanges.isEmpty())
-        assertFalse(state.needsFrame)
-        assertTrue(state.isPresenting)
-        assertFalse(state.advance(70_000_000).changed)
-
-        val next = snapshot + "实时续写".repeat(30)
-        state.update(next, 3, LIVE, true, 71_000_000)
+        var completed = 0
+        for (time in 16..5_000 step 16) {
+            val step = state.advance((8_000L + time) * 1_000_000)
+            assertTrue("不能突然跳到末尾", step.advancedGraphemes <= 5)
+            assertFalse(step.hapticEligible)
+            if (!state.needsFrame) {
+                completed = time
+                break
+            }
+        }
+        assertTrue("补回时间 $completed", completed in 3000..5000)
         assertEquals(snapshot, state.displayedText)
-        assertTrue(state.needsFrame)
-        val advance = state.advance(105_000_000)
+        val next = snapshot + "实时续写".repeat(30)
+        state.update(next, 3, LIVE, true, 14_000_000_000)
+        val advance = state.advance(14_034_000_000)
         assertTrue(state.displayedText.length in (snapshot.length + 1) until next.length)
         assertTrue(advance.hapticEligible)
         assertEquals(listOf(snapshot.length until state.revealOffset), advance.liveSourceRanges)
+    }
+
+    @Test fun 已读一百字时合并的五百字历史和实时续写分开处理() {
+        val history = "文".repeat(500)
+        val state = StreamingPresentationState(history.take(100), 1)
+        state.update(history + "持续写下去", 2, LIVE, true, 0, snapshotTextLength = 500, resume = true)
+        assertEquals(100, state.revealOffset)
+        var live = false
+        for (time in 16L..3900 step 16) {
+            val step = state.advance(time * 1_000_000)
+            if (state.revealOffset <= 500) assertFalse(step.hapticEligible)
+            if (step.hapticEligible) live = true
+        }
+        assertTrue("合并的后续实时新增仍有触觉", live)
+        assertEquals(history + "持续写下去", state.displayedText)
+    }
+
+    @Test fun 续读历史时多批实时正文仍连续渐显并保留触觉范围() {
+        val history = "旧".repeat(80)
+        val state = StreamingPresentationState(history.take(10), 1)
+        state.update(history + "第一段", 2, LIVE, true, 0, snapshotTextLength = 80, resume = true)
+        val newText = history + "第一段第二段"
+        val append = state.update(newText, 3, LIVE, true, 5_000_000, snapshotTextLength = 80, resume = true)
+        val live = (16L..4_000 step 16).flatMap { time ->
+            state.advance(time * 1_000_000).liveSourceRanges.flatMap { it.toList() }
+        }
+
+        assertFalse("同一次续读的后续追加不能重置渐显批次", append.corrected)
+        assertEquals((80..85).toList(), live)
+        assertEquals(newText, state.displayedText)
     }
 
     @Test fun 同文回执与旧修订不覆盖实时正文或清空积压() {
@@ -186,13 +246,13 @@ class StreamingPresentationStateTest {
         state.update(state.receivedText, 1, SNAPSHOT, false, 1_000_000)
         state.update(state.receivedText, 1, LIVE, true, 2_000_000)
         assertTrue(state.needsFrame)
-        state.advance(300_000_000)
+        for (tick in 1L..130L) state.advance(tick * 20_000_000)
         assertEquals(state.receivedText, state.displayedText)
         assertFalse(state.isPresenting)
         assertFalse(state.needsFrame)
 
         val restored = state.receivedText + "迟到的历史补文"
-        val change = state.update(restored, 2, SNAPSHOT, true, 301_000_000)
+        val change = state.update(restored, 2, SNAPSHOT, true, 2_601_000_000)
         assertEquals(restored, state.displayedText)
         assertFalse(change.hapticEligible)
         assertFalse(state.isPresenting)

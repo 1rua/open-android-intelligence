@@ -99,6 +99,47 @@ class WorkbenchExecutionHistoryTest : WorkbenchNativeExecutionEventsFixture() {
         } finally { controller.close() }
     }
 
+    @Test fun `重开生成中的会话保留首屏和补拉基线及此后的实时后缀`() = runTest {
+        val first = historyAnswer("continued", 100).copy(
+            state = "STREAMING", generationId = "continuing", contentRevision = 1,
+            timelineSteps = listOf(ExecutionTimelineStep.ThinkingStep("thought", "思考", complete = false)),
+        )
+        val host = Host().apply {
+            readPage = { id, _ -> TimelinePage(listOf(first).filter { id == "a" }, null) }
+        }
+        val controller = controller(host)
+        fun result() = rows(controller).single { it.key == first.id }
+        suspend fun publish(message: TimelineMessage, origin: StreamPresentationOrigin) {
+            val revision = requireNotNull(message.contentRevision)
+            host.events.emit(VerifiedConversationEvent.TimelineUpsert("continued-$revision", 100, revision, message, origin))
+            runCurrent()
+        }
+        try {
+            runCurrent()
+            controller.openThread("a"); runCurrent()
+            controller.openThread("b"); runCurrent()
+            controller.openThread("a"); runCurrent()
+            val baseline = result().text
+            assertEquals(StreamPresentationOrigin.SNAPSHOT, result().presentation?.origin)
+            val appended = first.copy(parts = listOf(MessagePart.Text(baseline + "实时新增")), contentRevision = 2,
+                executionSteps = listOf(step("cached-tool", 1)))
+            publish(appended, StreamPresentationOrigin.LIVE)
+            assertEquals(StreamPresentationOrigin.LIVE, result().presentation?.origin)
+            assertEquals(baseline.length, result().presentation?.snapshotTextLength)
+            assertEquals(StreamPresentationOrigin.SNAPSHOT, result().presentation?.toolOrigins?.get("cached-tool"))
+
+            val recovered = appended.copy(parts = listOf(MessagePart.Text(baseline + "实时新增与断线补文")), contentRevision = 3)
+            publish(recovered, StreamPresentationOrigin.SNAPSHOT)
+            assertEquals(StreamPresentationOrigin.SNAPSHOT, result().presentation?.origin)
+            val continuation = recovered.copy(contentRevision = 4,
+                timelineSteps = listOf(ExecutionTimelineStep.ThinkingStep("thought", "思考后继续推理", complete = false)))
+            publish(continuation, StreamPresentationOrigin.LIVE)
+            assertEquals("思考后继续推理", result().timelineSteps.filterIsInstance<ExecutionTimelineStep.ThinkingStep>().single().text)
+            assertEquals(StreamPresentationOrigin.LIVE, result().presentation?.origin)
+            assertEquals(result().text.length, result().presentation?.snapshotTextLength)
+        } finally { controller.close() }
+    }
+
     @Test fun `本地只有部分记录时等待完整历史`() = runTest {
         val remote = CompletableDeferred<TimelinePage>()
         val host = Host().apply { readPage = { _, _ -> remote.await() } }

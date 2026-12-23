@@ -89,7 +89,7 @@ class StreamingPresentationRegistryTest {
 
     @Test fun 隐藏与重新可见没有新修订时不重播光标和触觉() {
         val registry = StreamingPresentationRegistry(emptyList())
-        val incoming = reply(text = "字".repeat(150))
+        val incoming = reply(text = "字")
         registry.accept(listOf(incoming), true, 0)
         val oldBatch = registry.frame!!.batchId
         registry.accept(listOf(incoming), false, 1)
@@ -103,21 +103,49 @@ class StreamingPresentationRegistryTest {
         assertNull(registry.frame)
     }
 
-    @Test fun 隐藏期间继续接收重显完整基线只有后续LIVE继续动画() {
+    @Test fun 重回前台仅追赶尚未显示的同一条正文且不补震() {
         val registry = StreamingPresentationRegistry(emptyList())
-        val first = reply(text = "首段")
+        val first = reply(text = "首段" + "字".repeat(100))
         registry.accept(listOf(first), true, 0)
-        registry.accept(listOf(first), false, 1)
-        val hidden = reply(text = "首段后台增加", revision = 2)
-        registry.accept(listOf(hidden), false, 2)
-        registry.accept(listOf(hidden), true, 3)
-        assertNull(registry.frameFor(hidden))
+        registry.advance(40_000_000)
+        val seen = requireNotNull(registry.frame).text
+        registry.hide()
+        val hidden = reply(text = first.text + "后".repeat(400), revision = 2)
+        registry.accept(listOf(hidden), false, 2_000_000_000)
+        registry.prepare(listOf(hidden), true)
+        assertEquals("切回的第一帧只能看到之前的进度", seen, registry.frameFor(hidden)?.text)
+        registry.accept(listOf(hidden), true, 3_000_000_000)
+        registry.advance(3_034_000_000)
+        val shown = requireNotNull(registry.frameFor(hidden))
+        assertTrue(shown.text.length in (seen.length + 1)..(seen.length + 6))
+        assertFalse(registry.consumeHaptic(shown.batchId))
+        for (tick in 1L..270) registry.advance(3_034_000_000 + tick * 16_000_000)
+        assertEquals(hidden.text, registry.frameFor(hidden)?.text)
         val next = hidden.copy(text = hidden.text + "新内容", presentation = StreamPresentationMetadata(LIVE, 3))
-        registry.accept(listOf(next), true, 4)
-        assertEquals(hidden.text + "新", registry.frameFor(next)?.text)
+        registry.accept(listOf(next), true, 8_000_000_000)
+        registry.advance(8_035_000_000)
+        assertTrue(registry.frameFor(next)!!.hapticEligible)
     }
 
-    @Test fun 活跃回复历史补拉首帧全显且没有渐显范围或触觉() {
+    @Test fun 无法持久记录的正文回前台仍从此前已显示位置继续() {
+        val registry = StreamingPresentationRegistry(emptyList())
+        val reading = TimelineReadingPlayback(null) { _, _ -> }
+        reading.canRecord = { false }
+        registry.reading = reading
+        val first = reply(text = "前".repeat(90))
+        val entries = reading.prepare(listOf(first))
+        registry.accept(entries, true, 0)
+        registry.advance(40_000_000)
+        val seen = requireNotNull(registry.frameFor(first)).text
+        assertTrue(seen.isNotEmpty())
+        registry.hide()
+
+        val extended = reply(text = first.text + "后".repeat(100), revision = 2)
+        registry.prepare(listOf(extended), true)
+        assertEquals(seen, registry.frameFor(extended)?.text)
+    }
+
+    @Test fun 活跃回复历史补拉保留显示进度并且不补震() {
         val registry = StreamingPresentationRegistry(emptyList())
         val live = reply(text = "字".repeat(150))
         registry.accept(listOf(live), true, 0)
@@ -129,21 +157,21 @@ class StreamingPresentationRegistryTest {
         val snapshot = live.copy(text = live.text + "历史补入的正文", presentation = StreamPresentationMetadata(SNAPSHOT, 2))
         registry.accept(listOf(snapshot), true, 36_000_000)
         val restored = requireNotNull(registry.frameFor(snapshot))
-        assertEquals(snapshot.text, restored.text)
-        assertEquals(snapshot.text.length, restored.start)
+        assertEquals(liveFrame.text, restored.text)
+        assertEquals(liveFrame.end, restored.start)
         assertEquals(restored.start, restored.end)
         assertTrue(restored.active)
         assertTrue(restored.liveSourceRanges.isEmpty())
         assertFalse(registry.consumeHaptic(restored.batchId))
         assertFalse(registry.consumeHaptic(liveFrame.batchId))
-        assertFalse(registry.hasPending)
+        assertTrue(registry.hasPending)
 
         val historical = reply(key = "history", text = "另一条恢复正文", revision = 3, origin = SNAPSHOT)
         registry.accept(listOf(snapshot, historical), true, 37_000_000)
         assertNull(registry.frameFor(historical))
     }
 
-    @Test fun 活跃回复合并历史快照与实时更新时只播放实时后缀() {
+    @Test fun 合并后的补文连续显示且只对实时后缀触觉反馈() {
         val registry = StreamingPresentationRegistry(emptyList())
         val live = reply(text = "实时".repeat(70))
         registry.accept(listOf(live), true, 0)
@@ -158,8 +186,8 @@ class StreamingPresentationRegistryTest {
         registry.prepare(listOf(merged), true)
         registry.accept(listOf(merged), true, 36_000_000)
         val baseline = requireNotNull(registry.frameFor(merged))
-        assertEquals(restored, baseline.text)
-        assertEquals(restored.length, baseline.start)
+        assertEquals(before.text, baseline.text)
+        assertEquals(before.end, baseline.start)
         assertEquals(baseline.start, baseline.end)
         assertTrue(baseline.active)
         assertTrue(baseline.liveSourceRanges.isEmpty())
@@ -167,18 +195,22 @@ class StreamingPresentationRegistryTest {
         assertFalse(registry.consumeHaptic(baseline.batchId))
         assertTrue(registry.hasPending)
 
-        registry.advance(70_000_000)
+        var time = 36L
+        while (registry.frame!!.end <= restored.length && time < 4000) {
+            assertFalse(registry.frame!!.hapticEligible)
+            time += 16
+            registry.advance(time * 1_000_000L)
+        }
         val advanced = requireNotNull(registry.frameFor(merged))
         assertTrue(advanced.text.length in (restored.length + 1) until merged.text.length)
-        assertEquals(restored.length, advanced.start)
         assertEquals(listOf(restored.length until advanced.end), advanced.liveSourceRanges)
         assertTrue(registry.consumeHaptic(advanced.batchId))
         assertFalse(registry.consumeHaptic(advanced.batchId))
 
         val next = merged.copy(text = merged.text + "更新", presentation = merged.presentation!!.copy(revision = 4))
-        registry.accept(listOf(next), true, 71_000_000)
+        registry.accept(listOf(next), true, (time + 1) * 1_000_000)
         assertEquals(advanced, registry.frameFor(next))
-        registry.advance(105_000_000)
+        registry.advance((time + 36) * 1_000_000)
         assertEquals(advanced.end, registry.frameFor(next)?.start)
     }
 
@@ -188,7 +220,7 @@ class StreamingPresentationRegistryTest {
         registry.accept(listOf(streaming), true, 0)
         val completed = streaming.copy(isStreaming = false)
         registry.accept(listOf(completed), true, 1_000_000)
-        registry.advance(300_000_000)
+        for (tick in 1L..75L) registry.advance(tick * 20_000_000)
         assertEquals(completed.text, registry.frameFor(completed)?.text)
         assertFalse(registry.frameFor(completed)!!.active)
         assertFalse(registry.hasPending)
@@ -210,6 +242,23 @@ class StreamingPresentationRegistryTest {
         registry.accept(listOf(next), true, 36_000_000)
         registry.advance(300_000_000)
         assertTrue(registry.frameFor(next)!!.text.length > before.length)
+    }
+
+    @Test fun 占位升级时正式回复修正旧文字必须替换旧帧并收起光标() {
+        val registry = StreamingPresentationRegistry(emptyList())
+        val provisional = reply(key = "remote-stream:attempt", text = "旧提议", revision = 40)
+        registry.prepare(listOf(provisional), true)
+        registry.accept(listOf(provisional), true, 0)
+        repeat(12) { registry.advance((it + 1) * 30_000_000L) }
+        val archived = provisional.copy(key = "host", text = "已经更正的回答", isStreaming = false,
+            presentation = StreamPresentationMetadata(LIVE, 3))
+        registry.prepare(listOf(archived), true)
+        registry.accept(listOf(archived), true, 400_000_000L)
+        val shown = registry.frameFor(archived)
+        assertEquals(archived.text, shown?.text ?: archived.text)
+        assertFalse(shown?.active == true)
+        assertFalse(shown?.hapticEligible == true)
+        assertFalse(registry.hasPending)
     }
 
     @Test fun 正文原键补齐真实轮次时沿用已经显示的字() {

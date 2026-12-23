@@ -136,6 +136,7 @@ private fun restorePrependAnchor(handles: WorkbenchTimelineHandles) {
 
 @Composable
 private fun ObserveSamePageHistory(controller: WorkbenchController, state: WorkbenchUiState, handles: WorkbenchTimelineHandles) {
+    if (!handles.timelineReady) return
     val start = state.historyWindow.samePageTurnStartId ?: return
     LaunchedEffect(controller, state.activeThreadId, state.timelineRequestEpoch, start, handles.itemCount) {
         val position = handles.readingPosition

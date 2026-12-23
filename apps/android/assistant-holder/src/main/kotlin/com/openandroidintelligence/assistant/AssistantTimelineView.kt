@@ -23,6 +23,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import com.openandroidintelligence.conversation.assistant.AssistantReadingBinding
 import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.AttachmentLocalState
@@ -41,7 +42,7 @@ import com.openandroidintelligence.conversation.workbench.TimelineDisplayRow
 import com.openandroidintelligence.conversation.workbench.ToolCardRevealTracker
 import com.openandroidintelligence.conversation.workbench.rememberExecutionTimingStore
 import com.openandroidintelligence.conversation.workbench.rememberFileDiffSheetState
-import com.openandroidintelligence.conversation.workbench.rememberStreamingPresentations
+import com.openandroidintelligence.conversation.workbench.rememberAssistantReadingPlayback
 import com.openandroidintelligence.conversation.workbench.rememberTimelineDisplayItems
 import com.openandroidintelligence.conversation.workbench.rememberToolCardRevealTracker
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
@@ -108,12 +109,14 @@ internal fun AssistantTimelineView(
     listState: LazyListState? = null,
     emptyContent: (@Composable () -> Unit)? = null,
     ready: Boolean = true,
+    reading: AssistantReadingBinding? = null,
 ) {
-    val isThinking = generation.isGenerating() && entries.none { !it.isUser && it.isStreaming }
-    val content = rememberAssistantTimelineContent(entries, previews, threadId, generation, generationId, turnFileChangesByGeneration)
+    val playback = rememberAssistantReadingPlayback(entries, threadId, reading, generation)
+    val isThinking = playback.ready && generation.isGenerating() && entries.none { !it.isUser && it.isStreaming }
+    val content = rememberAssistantTimelineContent(playback.entries, previews, threadId, generation, generationId, turnFileChangesByGeneration)
     val timing = rememberExecutionTimingStore(threadId = threadId)
-    val presentations = rememberStreamingPresentations(content.entries, threadId, generation = generation)
-    val toolCardRevealTracker = rememberToolCardRevealTracker(threadId, content.displayItems, ready = ready)
+    val presentations = playback.presentations
+    val toolCardRevealTracker = rememberToolCardRevealTracker(threadId, content.displayItems, ready = ready && playback.ready)
     val state = listState ?: rememberLazyListState()
     val follow = rememberTimelineFollowController(state, threadId, content.displayItems, isThinking)
     val fileDiffSheetState = rememberFileDiffSheetState()
@@ -146,7 +149,7 @@ internal fun AssistantTimelineView(
                 onRequestOriginalAttachment = onRequestOriginalAttachment,
                 onOpenAttachmentPreview = openPreview,
                 onOpenFileDiff = onOpenFileDiff ?: openHostFileDiff,
-                emptyContent = emptyContent,
+                emptyContent = if (playback.ready) emptyContent else ({ AssistantTimelineLoading() }),
             )
         }
     }

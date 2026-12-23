@@ -108,6 +108,8 @@ class HarnessQuickControlTest {
         }))
         val expected = SessionPermissionState("plan", listOf(PermissionPresetOption("plan", "Plan", "Read only")), supported = true)
         assertEquals(expected, carrier.readQuickControlSnapshot("s1").permission)
+        // 重读同一会话时即使投影仍只有当前模式，也应复用已取得的目录。
+        assertEquals(expected, carrier.readQuickControlSnapshot("s1").permission)
         inline = true
         assertEquals(expected, carrier.readQuickControlSnapshot("s1").permission)
         assertEquals(1, calls.count { it == "permissionPresets/catalog" })
@@ -363,7 +365,7 @@ class HarnessQuickControlTest {
                 "harness.remote.stream.open" -> {
                     val streamId = params.requiredText("streamId")
                     stream(params.requiredText("endpoint"), argsOf(params)).forEach { frame ->
-                        events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to streamId, "value" to frame)))
+                        events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to streamId, "hasValue" to true, "value" to frame)))
                     }
                     events.emit(RemoteRpcEvent("harness.remote.stream.closed", obj("streamId" to streamId, "reason" to "completed")))
                     obj()

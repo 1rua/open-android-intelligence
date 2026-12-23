@@ -74,7 +74,7 @@ abstract class HarnessSharedEventsFixture {
         }
 
         suspend fun frame(endpoint: String, value: JsonValue) {
-            events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to streamId(endpoint), "value" to value)))
+            events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to streamId(endpoint), "hasValue" to true, "value" to value)))
         }
 
         suspend fun asked(sessionId: String, id: String, callId: String? = null) {

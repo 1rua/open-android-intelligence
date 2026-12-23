@@ -5,6 +5,9 @@ import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.conversation.state.*
 import com.openandroidintelligence.gateway.schema.*
+import com.openandroidintelligence.mobile.logRemoteRuntimeFailure
+import com.openandroidintelligence.mobile.runWorkspaceOperation
+import kotlinx.coroutines.CancellationException
 
 /** 本机镜像身份沿用既有安全字符范围；该约束不依赖网络协议或登录。 */
 private val MIRROR_ID_ALPHABET = Regex("[A-Za-z0-9._~-]{1,128}")
@@ -37,6 +40,7 @@ internal fun EncryptedConversationMirror.saveLegacySent(conversationId: String,m
 /** 与正文、删除事实和游标共用事务；完成媒体提交后才退休这条保存意图。 */
 internal fun EncryptedConversationMirror.enqueueMediaTransition(conversationId: String, messageId: String, revision: Long?, attachmentIds: List<String>, deleted: Boolean) {
     if (attachmentIds.isEmpty()) return
+    mediaTransitionsPending = true
     val sequence = Math.addExact(read("media-transition-sequence")?.let { JsonFields.long(it, "value") } ?: 0L, 1L)
     documents.write("media-transition-sequence", encode(mapOf("value" to sequence)))
     documents.write("media-transition:" + sequence.toString().padStart(20, '0'), encode(mapOf("conversationId" to conversationId,
@@ -305,9 +309,21 @@ private fun EncryptedConversationMirror.updateStatusTimeline(id: String, message
     saveTimeline(id, page.copy(messages = messages))
 }
 
+/** 已提交的正文照常交付。失败的媒体待办保留并封锁访问，下次提交或恢复时补做。 */
+internal suspend fun EncryptedConversationMirror.applyPendingStreamMedia(media: HistoricalMediaPort) {
+    if (!mediaTransitionsPending) return
+    runWorkspaceOperation(onFailure = { failure ->
+        if (failure is CancellationException) throw failure
+        logRemoteRuntimeFailure("STREAM_MEDIA_TRANSITION_PENDING", failure)
+    }) { applyPendingMediaTransitions(media) }
+}
+
 internal suspend fun EncryptedConversationMirror.drainMediaTransitions(media: HistoricalMediaPort) {
     while (true) {
-        val keys = synchronized(this@drainMediaTransitions) { documents.keys("media-transition").sorted() }
+        val keys = synchronized(this@drainMediaTransitions) {
+            // 清空标记和检查队列使用写入待办的同一把锁，不覆盖随后提交的新待办。
+            documents.keys("media-transition").sorted().also { mediaTransitionsPending = it.isNotEmpty() }
+        }
         if (keys.isEmpty()) break
         // 一批只认证待办资源一次，批后再接续新提交的序号，避免逐条扫描变成平方成本。
         for (key in keys) {

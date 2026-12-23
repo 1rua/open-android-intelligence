@@ -9,6 +9,7 @@ import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcSession
+import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlinx.coroutines.CompletableDeferred
@@ -275,12 +276,16 @@ class RemoteStreamDiagnosticsTest {
         }
     }
 
-    @Test fun 分片读取完成后关闭应答迟到也能在队列满时观察() = runTest {
+    @Test fun 分片读取完成后关闭应答迟到仍按序交付后续帧() = runTest {
         val host = RemoteStreamTestHost(holdClose = true)
         val rpc = RemoteRpcSession(identity, emptySet(), host, backgroundScope)
         val value = obj("method" to "fixture-message")
+        val following = host.deltaFrame("fixture-reply", "后续正文")
+        val delivered = mutableListOf<JsonValue>()
         withConnectionLogs { logs ->
-            val received = backgroundScope.async { CodexSessionCarrier(rpc).follow("fixture-thread").first { it == value } }
+            val received = backgroundScope.launch {
+                CodexSessionCarrier(rpc).follow("fixture-thread").collect { delivered += it }
+            }
             try {
                 runCurrent()
                 host.offerTransfer(value)
@@ -288,14 +293,16 @@ class RemoteStreamDiagnosticsTest {
                 host.completeTransfer(value)
                 runCurrent()
                 assertEquals("COMPLETED", logs.events("STREAM_TRANSFER_READ").last().text("result"))
-                assertFalse(received.isCompleted)
-                repeat(300) {
-                    host.offerReply("fixture-reply-$it")
-                    runCurrent()
-                }
-                val full = logs.events("RPC_QUEUE").single { it.text("result") == "FULL" }
-                assertEquals("SUBSCRIBER", full.text("reason"))
-                assertEquals(1L, full.number("transferClose"))
+                assertTrue("关闭应答仍在等待时已读完的内容应可见", value in delivered)
+                host.offerFrame(following)
+                host.finishStream()
+                runCurrent()
+                val ended = obj("type" to "remote-stream-closed", "reason" to "completed")
+                assertEquals(listOf(value, following, ended).map(Json::canonical),
+                    delivered.filterNot { it.text("type") == "remote-stream-ready" }.map(Json::canonical))
+                advanceTimeBy(5_001)
+                runCurrent()
+                assertEquals("TRANSFER_CLOSE", logs.events("STREAM_CLEANUP").single().text("reason"))
                 assertEquals(1, CodexSessionCarrier(rpc).workspaces().size)
             } finally {
                 received.cancel()

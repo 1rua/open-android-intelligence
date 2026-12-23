@@ -14,6 +14,11 @@ import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_ALLOW
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_COMMAND
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_PAYLOAD_KEY
+import com.openandroidintelligence.conversation.assistant.ASSISTANT_READING_PROGRESS_COMMAND
+import com.openandroidintelligence.conversation.assistant.ASSISTANT_READING_PROGRESS_PAYLOAD_KEY
+import com.openandroidintelligence.conversation.assistant.AssistantReadingState
+import com.openandroidintelligence.conversation.assistant.AssistantReadingTarget
+import com.openandroidintelligence.conversation.assistant.decodeReadingProgressCommand
 import com.openandroidintelligence.conversation.assistant.AssistantQuestionCommand
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
 import com.openandroidintelligence.conversation.assistant.decodeQuestionCommand
@@ -26,9 +31,12 @@ import com.openandroidintelligence.conversation.model.AgentQuestionId
 import com.openandroidintelligence.conversation.model.AgentQuestionItem
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
+import com.openandroidintelligence.conversation.state.ConversationReadingProgress
+import com.openandroidintelligence.conversation.state.ReplyReadingMark
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -50,6 +58,49 @@ import java.io.File
 @Config(sdk = [34])
 @LooperMode(LooperMode.Mode.PAUSED)
 class AssistantBridgeClientTest : AssistantBridgeClientFixture() {
+    @Test fun `阅读位置字段格式异常时仍显示最新会话正文和草稿`() {
+        val target = connect()
+        publish(ASSISTANT_BRIDGE_VERSION, """{
+            "version":2, "revision":2, "connected":true, "sessionId":"session-a", "activeThread":"thread",
+            "draft":"保留最新草稿",
+            "reading":{"navigationEpoch":1,"marks":[{"key":19}]},
+            "timeline":[{"id":"reply","sender":"assistant","text":"已收到的新回复"}]
+        }""")
+
+        assertEquals("保留最新草稿", target.state.value.draft)
+        assertEquals(listOf("已收到的新回复"), target.state.value.timeline.map { it.text })
+        assertNull(target.state.value.reading)
+    }
+
+    @Test fun 助手合并排版回传且收起前提交当前会话进度() {
+        val progress = ConversationReadingProgress(listOf(
+            ReplyReadingMark("reply", "turn", null, 100, "ZAuR5sV0z7JRR7B37/Sf/vRovY9nlz2acuzaudTzd0g="),
+        ))
+        val state = AssistantStateDto(revision = 1, connected = true, sessionId = "session-a", activeThread = "thread",
+            reading = AssistantReadingState(3, progress))
+        val target = connect(encodeState(state))
+        val binding = requireNotNull(target.reading.binding(target.state.value))
+        assertEquals(progress, binding.state.progress)
+        repeat(20) { binding.save(progress, false) }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(sent.any { it.getString("command") == ASSISTANT_READING_PROGRESS_COMMAND })
+
+        target.setPresence(false)
+        shadowOf(Looper.getMainLooper()).idle()
+        val delivered = sent.single { it.getString("command") == ASSISTANT_READING_PROGRESS_COMMAND }
+        val command = requireNotNull(decodeReadingProgressCommand(delivered.getString(ASSISTANT_READING_PROGRESS_PAYLOAD_KEY)!!))
+        assertEquals(AssistantReadingTarget("session-a", "thread", 3), command.target)
+        assertTrue(command.flush)
+        assertEquals(progress, command.progress)
+        assertTrue(sent.indexOf(delivered) < sent.indexOfFirst { it.getString("command") == "presence" })
+
+        target.setPresence(true)
+        publish(ASSISTANT_BRIDGE_VERSION, encodeState(state.copy(revision = 2, sessionId = "session-b")), "new-token")
+        binding.save(progress, true)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, sent.count { it.getString("command") == ASSISTANT_READING_PROGRESS_COMMAND })
+    }
+
     @Test fun `通过 Messenger 投递问答动作且上一导航代次和助理会话失效`() {
         val id = AgentQuestionId("question")
         val card = AgentQuestionCard(id, "thread", AgentQuestionForm(questions = listOf(AgentQuestionItem("q", "填空"))),

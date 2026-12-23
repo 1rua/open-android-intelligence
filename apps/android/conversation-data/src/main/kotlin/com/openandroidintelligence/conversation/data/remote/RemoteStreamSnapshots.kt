@@ -41,10 +41,31 @@ private fun RemoteTimelineProjection.acceptSnapshot(value: JsonValue, receivedAt
 
 private fun RemoteTimelineProjection.projectFreshStreamSnapshot(stream: RemoteTimelineStreamSnapshot, activeTurn: String?, source: Source,
     history: List<VerifiedConversationEvent>): List<VerifiedConversationEvent> {
-    val removed = harnessReplyAttempts.retireMissing(stream).flatMap { retractAssistantAttempt(it, source) }
+    val retired = settleMissingHarnessSegments(stream, source)
     val archives = harnessReplyAttempts.releaseWaitingArchives().currentHarnessArchives(rows)
-    val settled = (history + archives).withHarnessBaselineRetractions(removed, harnessReplyAttempts::rememberReplacement)
-    return settled + projectStreamSnapshot(stream, activeTurn, source)
+    val settled = (history + archives).filterNot { it is VerifiedConversationEvent.TimelineUpsert && it.message.id in retired.replacedIds }
+        .withHarnessBaselineRetractions(retired.removed, harnessReplyAttempts::rememberReplacement)
+    return settled + retired.replacements + projectStreamSnapshot(stream, activeTurn, source)
+}
+
+private data class SettledHarnessSegments(
+    val removed: List<VerifiedConversationEvent.TimelineTombstoned>,
+    val replacements: List<VerifiedConversationEvent>,
+) {
+    val replacedIds = replacements.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().mapTo(hashSetOf()) { it.message.id }
+}
+
+private fun RemoteTimelineProjection.settleMissingHarnessSegments(stream: RemoteTimelineStreamSnapshot, source: Source): SettledHarnessSegments {
+    val removed = mutableListOf<VerifiedConversationEvent.TimelineTombstoned>()
+    val replacements = mutableListOf<VerifiedConversationEvent>()
+    for (attempt in harnessReplyAttempts.retireMissing(stream)) {
+        val archive = harnessReplyAttempts.baselineArchive(attempt, stream.cursor)?.currentHarnessArchive(rows)
+        val replacement = archive?.takeIf { harnessAttemptSegments.matchesArchivedPrefix(attempt, it.message, rows) }
+            ?.let { replaceHarnessAttempt(attempt, it, source) }.orEmpty()
+        if (replacement.isEmpty()) removed += retractAssistantAttempt(attempt, source, keepFrozen = true)
+        else replacements += replacement
+    }
+    return SettledHarnessSegments(removed, replacements)
 }
 
 private fun RemoteTimelineProjection.projectHarnessSnapshotControls(value: JsonValue, source: Source) {

@@ -80,6 +80,7 @@ internal fun WorkbenchSession.ingestMirroredMessage(
     streamPresentations[projected.id] = updatedMessageStreamPresentation(
         projected, targetRevision, origin, presentationOrigin,
         mirrored[projected.id], streamPresentations[projected.id],
+        canContinueOpeningStream = canPresentLiveUpdate(threadId),
     )
     recordMessageArrival(threadId, projected.id)
     mirrored[projected.id] = preserveOrderSequence(projected)

@@ -362,7 +362,7 @@ class HarnessQueuedDispatchTest {
         fun turnData(seq: Long, phase: String, id: String): JsonValue.JObject {
             val frame = obj("type" to "event", "event" to obj("seq" to seq, "type" to "turn/$phase", "time" to (1000 + seq),
                 "data" to obj("turnId" to id, "reason" to obj("kind" to "done"))))
-            return obj("streamId" to followId, "value" to frame)
+            return obj("streamId" to followId, "hasValue" to true, "value" to frame)
         }
 
         override suspend fun close() = Unit

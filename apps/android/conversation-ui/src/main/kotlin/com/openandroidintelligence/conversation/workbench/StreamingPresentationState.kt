@@ -5,7 +5,6 @@ import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import java.util.Locale
 import kotlin.math.exp
 import kotlin.math.floor
-import kotlin.math.max
 
 /** 一次实际可见的正文推进；触觉资格只来自实时新增字素。 */
 data class StreamingRevealAdvance(
@@ -37,8 +36,13 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
     private var enrolled = false
     private var streaming = false
     private var lastFrameNanos: Long? = null
-    private var drainDeadlineNanos: Long? = null
+    private var terminal = false
+    private var catchUp: ReplyCatchUp? = null
     private var speed = BaseSpeed
+    private var arrivalRate = BaseSpeed
+    private var lastArrival: Long? = null
+    private var sampleDuration = 0.0
+    private var sampleSize = 0
     private var credit = 0.0
     private val boundaries = mutableListOf(0)
     private val sources = ArrayDeque<SourceRange>()
@@ -46,8 +50,19 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
 
     init { rebuildBoundaries(0) }
 
-    /** 本地占位升级为宿主真实身份时，修订域可以重新从宿主值开始。 */
-    internal fun adoptRevision(revision: Long) { this.revision = revision }
+    /** 宿主首个正式版本尚未接收。先解除占位修订的限制，由下一次更新实际采用新版本。 */
+    internal fun beginHostRevision() { revision = -1L }
+
+    /** 其他窗口已经展示的前缀直接沿用，跳过的字素没有触觉资格。 */
+    internal fun moveToReadOffset(offset: Int): StreamingRevealAdvance {
+        val end = boundaries[boundaryFloor(offset.coerceIn(0, safeEnd()))]
+        val previous = revealOffset
+        if (end <= previous) return StreamingRevealAdvance(previous, previous)
+        revealOffset = end
+        discardConsumedSources()
+        catchUp = null
+        return StreamingRevealAdvance(previous, end, corrected = true)
+    }
 
     fun update(
         text: String,
@@ -57,6 +72,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         nowNanos: Long,
         revealFromOffset: Int = 0,
         snapshotTextLength: Int = 0,
+        resume: Boolean = false,
     ): StreamingRevealAdvance {
         val unchanged = StreamingRevealAdvance(revealOffset, revealOffset)
         // 旧事件可能没有内容修订号（统一为 0）；同修订的合法前缀追加仍须接收，
@@ -67,37 +83,56 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         val newerRevision = revision > this.revision
         this.revision = revision
         // 已确认终态之后迟到的 STREAMING 只能补正文，不能复活光标和无限排空时钟。
-        updateStreaming(streaming, nowNanos)
+        this.streaming = streaming && !terminal
+        if (!streaming && enrolled) terminal = true
         if (text == oldText) return unchanged
         val append = text.startsWith(oldText)
         receivedText = text
-        if (!append) {
-            revealOffset = text.length
-            enrolled = false
-            sources.clear()
-            credit = 0.0
-            rebuildBoundaries(0)
-            lastFrameNanos = nowNanos
-            return StreamingRevealAdvance(oldOffset, revealOffset, corrected = true)
-        }
+        if (!append) return correctText(oldOffset, nowNanos)
+        val oldCount = boundaries.size
         val restart = boundaries.getOrElse((boundaries.size - 2).coerceAtLeast(0)) { 0 }
         rebuildBoundaries(restart)
-        val restoredEnd = restoredBoundary(origin, newerRevision, snapshotTextLength, oldText.length, revealFromOffset)
-        if (restoredEnd > 0) return restorePrefix(origin, restoredEnd, oldOffset, nowNanos)
+        // 合并帧中的实时后缀仍按原始来源判断触觉，已读部分只作为起点。
+        val startRecovery = resume && !enrolled
+        val restoredEnd = restoredBoundary(origin, newerRevision, snapshotTextLength, oldText.length, revealFromOffset, startRecovery)
+        if (restoredEnd > 0) {
+            return receiveRestoredText(origin, restoredEnd, revealFromOffset, nowNanos, startRecovery,
+                isRetiredUpdate(streaming, oldText.length))
+        }
+        if (this.streaming) measureArrivals(nowNanos, boundaries.size - oldCount)
         return advanceAppend(origin, oldText.length, oldOffset, revealFromOffset, nowNanos)
+    }
+
+    private fun isRetiredUpdate(live: Boolean, previousLength: Int) = terminal && live && previousLength == revealOffset
+
+    private fun correctText(oldOffset: Int, now: Long): StreamingRevealAdvance {
+        catchUp = null
+        revealOffset = receivedText.length
+        enrolled = false
+        sources.clear()
+        credit = 0.0
+        rebuildBoundaries(0)
+        lastFrameNanos = now
+        return StreamingRevealAdvance(oldOffset, revealOffset, corrected = true)
+    }
+
+    private fun receiveRestoredText(
+        origin: StreamPresentationOrigin, end: Int, start: Int, now: Long, resume: Boolean, retired: Boolean,
+    ): StreamingRevealAdvance {
+        if (resume) {
+            enrolled = true
+            if (!streaming) terminal = true
+        }
+        if (!enrolled || retired && !resume) return restorePrefix(origin, end, revealOffset, now)
+        return bufferRecovery(end, revealOffset, start, now)
     }
 
     private fun acceptsRevision(text: String, revision: Long): Boolean =
         revision > this.revision || (revision == this.revision && text.startsWith(receivedText))
 
-    private fun updateStreaming(streaming: Boolean, nowNanos: Long) {
-        this.streaming = streaming && drainDeadlineNanos == null
-        if (!this.streaming && enrolled && drainDeadlineNanos == null) drainDeadlineNanos = nowNanos + DrainNanos
-        if (this.streaming) drainDeadlineNanos = null
-    }
-
     private fun restoredBoundary(
         origin: StreamPresentationOrigin, newerRevision: Boolean, snapshotTextLength: Int, previousLength: Int, revealFromOffset: Int,
+        startRecovery: Boolean,
     ): Int {
         val text = receivedText
         return when {
@@ -109,8 +144,26 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
                 // 续接历史尾字的组合符或连接符随完整字素静默上屏。
                 if (boundaries[index] == offset) offset else boundaries[index + 1]
             }
+            startRecovery -> text.length
             else -> 0
         }
+    }
+
+    /** 同条消息补回的是未读后缀，旧触觉资格不能随快照延后重播。 */
+    private fun bufferRecovery(
+        restoredEnd: Int, oldOffset: Int, revealFromOffset: Int, nowNanos: Long,
+    ): StreamingRevealAdvance {
+        val floor = revealFromOffset.coerceIn(0, safeEnd())
+        revealOffset = maxOf(oldOffset, floor)
+        sources.clear()
+        if (restoredEnd < receivedText.length) appendSource(restoredEnd, receivedText.length, live = true)
+        val remaining = boundaryFloor(safeEnd()) - boundaryFloor(revealOffset)
+        if (catchUp == null && remaining > 0) {
+            lastFrameNanos = nowNanos
+            catchUp = ReplyCatchUp(remaining)
+        }
+        credit = 0.0
+        return StreamingRevealAdvance(revealOffset, revealOffset, corrected = true)
     }
 
     private fun restorePrefix(
@@ -126,7 +179,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         if (restoredEnd < text.length) {
             enrolled = true
             appendSource(restoredEnd, text.length, live = true)
-            if (!this.streaming && drainDeadlineNanos == null) drainDeadlineNanos = nowNanos + DrainNanos
+            if (!streaming) terminal = true
         }
         return StreamingRevealAdvance(oldOffset, revealOffset, corrected = true)
     }
@@ -147,7 +200,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         val extensionEnd = extendGrapheme(oldOffset, skippedPrefix)
         if (firstLive || skippedPrefix) {
             lastFrameNanos = nowNanos
-            if (!this.streaming) drainDeadlineNanos = nowNanos + DrainNanos
+            if (!streaming) terminal = true
             val next = boundaries.firstOrNull { it > revealOffset && it <= safeEnd() }
             if (next != null) return revealTo(next, extensionEnd)
         }
@@ -158,7 +211,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
     private fun extendGrapheme(oldOffset: Int, skippedPrefix: Boolean): Int {
         // 新分块可能续接已经显示的末字素：原位补齐，不把组合符或 ZWJ 当成新打字。
         var extensionEnd = maxOf(oldOffset, revealOffset)
-        if (!skippedPrefix && oldOffset > 0 && oldOffset !in boundaries) {
+        if (!skippedPrefix && oldOffset > 0 && boundaries.binarySearch(oldOffset) < 0) {
             extensionEnd = boundaries.firstOrNull { it > oldOffset && it <= safeEnd() } ?: oldOffset
             revealOffset = extensionEnd
             discardConsumedSources()
@@ -171,7 +224,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         val previous = lastFrameNanos
         if (!enrolled || previous == null) return StreamingRevealAdvance(oldOffset, oldOffset)
         val elapsed = (nowNanos - previous).coerceAtLeast(0L)
-        if (elapsed < FrameNanos) return StreamingRevealAdvance(oldOffset, oldOffset)
+        if (elapsed == 0L) return StreamingRevealAdvance(oldOffset, oldOffset)
         lastFrameNanos = nowNanos
         val safeEnd = safeEnd()
         val startIndex = boundaryFloor(oldOffset)
@@ -180,18 +233,50 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
             credit = 0.0
             return StreamingRevealAdvance(oldOffset, oldOffset)
         }
-        val seconds = elapsed.coerceAtMost(100_000_000L) / 1_000_000_000.0
-        val desired = BaseSpeed + remaining / 0.35
-        speed += (desired - speed) * (1.0 - exp(-seconds / 0.12))
-        val deadline = drainDeadlineNanos
-        val effectiveSpeed = if (deadline == null) speed else max(speed,
-            remaining / ((deadline - nowNanos).coerceAtLeast(1L) / 1_000_000_000.0))
-        credit += effectiveSpeed * seconds
-        val count = if (deadline != null && nowNanos >= deadline) remaining else floor(credit).toInt().coerceAtMost(remaining)
+        val seconds = elapsed.coerceAtMost(50_000_000L) / 1_000_000_000.0
+        val count = if (terminal || catchUp != null) bufferedCount(remaining, seconds) else liveCount(remaining, seconds)
         if (count == 0) return StreamingRevealAdvance(oldOffset, oldOffset)
-        credit = (credit - count).coerceAtLeast(0.0)
         val end = boundaries[startIndex + count]
         return revealTo(end, oldOffset)
+    }
+
+    private fun bufferedCount(remaining: Int, seconds: Double): Int {
+        val plan = catchUp ?: ReplyCatchUp(remaining).also { catchUp = it }
+        val count = plan.next(seconds).coerceAtMost(remaining)
+        if (plan.finished || count == remaining) catchUp = null
+        return count
+    }
+
+    private fun measureArrivals(now: Long, count: Int) {
+        val previous = lastArrival
+        lastArrival = now
+        if (previous == null) return
+        val gap = (now - previous).coerceAtLeast(0L) / 1_000_000_000.0
+        if (gap > 0.6) {
+            sampleDuration = 0.0
+            sampleSize = 0
+            lastFrameNanos = now
+            credit = 0.0
+            return
+        }
+        sampleDuration += gap
+        sampleSize += count
+        if (sampleDuration < 0.19) return
+        val measured = (sampleSize / sampleDuration).coerceIn(18.0, 130.0)
+        arrivalRate += (measured - arrivalRate) * (1 - exp(-sampleDuration / 0.7))
+        sampleSize = 0
+        sampleDuration = 0.0
+    }
+
+    private fun liveCount(remaining: Int, seconds: Double): Int {
+        // 预留约七到十帧缓冲；输入短缺时仍继续消耗，耗尽后不积攒空闲时间。
+        val reserve = arrivalRate * 0.14
+        val desired = (arrivalRate + (remaining - reserve) / 0.34).coerceIn(22.0, maxOf(150.0, remaining / 1.2))
+        speed += (desired - speed) * (1 - exp(-seconds / 0.125))
+        credit += speed * seconds
+        val count = floor(credit).toInt().coerceAtMost(remaining)
+        credit = if (count == remaining) 0.0 else credit - count
+        return count
     }
 
     private fun revealTo(end: Int, start: Int): StreamingRevealAdvance {
@@ -245,9 +330,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
     }
 
     private companion object {
-        const val BaseSpeed = 40.0
-        const val FrameNanos = 33_333_333L
-        const val DrainNanos = 250_000_000L
+        const val BaseSpeed = 56.0
     }
 }
 

@@ -23,4 +23,14 @@ class AssistantFallbackTest {
         assertFalse(appearance.dynamicColor)
         assertEquals(ThemePalette.EMBER, appearance.resolvedPalette())
     }
+
+    @Test fun startupBeforeBridgeUsesStreamingHapticsUnlessExplicitlyDisabled() {
+        val context = RuntimeEnvironment.getApplication()
+        assertTrue(readFallbackAppearance(context).streamingHapticFeedback)
+
+        val preferences = context.getSharedPreferences("open_android_intelligence_appearance", Context.MODE_PRIVATE)
+        preferences.edit().putBoolean("streaming_haptic_feedback", false).apply()
+
+        assertFalse(readFallbackAppearance(context).streamingHapticFeedback)
+    }
 }

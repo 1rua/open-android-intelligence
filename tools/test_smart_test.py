@@ -5,6 +5,9 @@ from pathlib import Path
 
 import pytest
 import yaml
+from ci_planning_test_support import REPO_ROOT, run_app_lane
+from ci_planning_test_support import impact as impact
+from ci_planning_test_support import tasks as tasks
 
 
 def load_runner():
@@ -335,3 +338,69 @@ def test_pr_combines_full_and_targeted_play_but_keeps_fast_and_release_costs():
     assert runner.android_test_invocations("full", impact)[-1] == [":app:testFullDebugUnitTest", ":app:testPlayDebugUnitTest"]
     other = runner.analyze_impact([source + "settings/appearance/AppearanceSettingsScreen.kt"])
     assert not any(":app:testPlayDebugUnitTest" in command for command in runner.android_test_invocations("pr", other))
+
+
+@pytest.mark.parametrize("path", [
+    "conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/WorkbenchTimelinePane.kt",
+    "conversation-data/src/main/kotlin/com/openandroidintelligence/conversation/data/remote/RemoteTimelineProjection.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/conversations/MirrorEventProjection.kt",
+    "app/src/test/kotlin/com/openandroidintelligence/mobile/CrossAgentTimelineContractTest.kt",
+    "app/src/test/kotlin/com/openandroidintelligence/mobile/MirrorStreamingPersistenceTest.kt",
+])
+def test_conversation_changes_run_daily_full_app_regressions(impact, tmp_path, path):
+    """对话各层和关键用例的改动都要通过日常 App 任务验证。"""
+    source = f"apps/android/{path}"
+    assert (REPO_ROOT / source).is_file()
+    plan = impact.classify([("M", source)])
+    flags = dict(line.split("=", 1) for line in impact.to_github_output(plan).splitlines())
+    assert flags["runs_android_app_compile"] == "true"
+    assert flags["runs_android_app"] == flags["runs_android_play"] == "false"
+
+    command, = run_app_lane(tmp_path, flags)
+
+    assert [arg for arg in command if arg.startswith(":")] == [":app:testFullDebugUnitTest"]
+    assert [arg for arg in command if arg.startswith("--tests=")] == [
+        "--tests=CrossAgentTimelineContractTest",
+        "--tests=MirrorStreamingPersistenceTest",
+    ]
+
+
+def test_daily_conversation_regressions_share_full_run_with_phone_and_backup(impact, tasks, tmp_path):
+    """混合改动合并 Full 筛选，Play 仍只校验涉及的变体行为。"""
+    sources = [
+        "conversations/MirrorEventProjection.kt",
+        "phone/screen/ScreenTreeReader.kt",
+        "settings/backup/SettingsBackupAuthorizationWrites.kt",
+    ]
+    paths = [f"apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/{source}" for source in sources]
+    assert all((REPO_ROOT / path).is_file() for path in paths)
+    plan = impact.classify([("M", path) for path in paths])
+    flags = dict(line.split("=", 1) for line in impact.to_github_output(plan).splitlines())
+
+    full, play = run_app_lane(tmp_path, flags)
+
+    assert [full[0], play[0]] == [":app:testFullDebugUnitTest", ":app:testPlayDebugUnitTest"]
+    for name in tasks.read_regression_sections()["phone"] + [
+        "CrossAgentTimelineContractTest", "MirrorStreamingPersistenceTest", "SettingsBackupCoordinatorTest",
+    ]:
+        assert full.count(f"--tests={name}") == 1
+    assert [arg for arg in play if arg.startswith("--tests=")] == tasks.play_args(["backup"], targeted=True)[1:]
+
+
+def test_daily_conversation_planner_rejects_unregistered_regression(tasks, monkeypatch, tmp_path):
+    """关键类从回归清单移除时，任务规划应立即报错。"""
+    manifest = tmp_path / "app-regression.txt"
+    manifest.write_text("[core]\nCrossAgentTimelineContractTest\n", encoding="utf-8")
+    monkeypatch.setattr(tasks, "REGRESSION_MANIFEST", manifest)
+
+    with pytest.raises(SystemExit, match="MirrorStreamingPersistenceTest"):
+        tasks.app_compile_args(["conversations"])
+
+
+def test_daily_streaming_selection_preserves_full_regression_scope(impact, tasks):
+    path = "apps/android/app/src/test/kotlin/com/openandroidintelligence/mobile/MirrorStreamingPersistenceTest.kt"
+    full_plan = impact.classify([("M", path)], allow_app_regressions=True)
+    assert full_plan["app_sections"] == {"core"}
+    assert tasks.pr_args_for_sections(sorted(full_plan["app_sections"])) == tasks.pr_args_for_sections(["core"])
+    assert full_plan["app_checks"] == []
+    assert load_runner().android_app_sections([path]) == ["core"]

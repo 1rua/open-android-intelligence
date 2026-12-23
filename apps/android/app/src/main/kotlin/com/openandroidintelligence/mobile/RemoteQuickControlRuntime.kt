@@ -9,6 +9,7 @@ import com.openandroidintelligence.conversation.remote.AgentTeamSnapshot
 import com.openandroidintelligence.conversation.remote.BackgroundJobItem
 import com.openandroidintelligence.conversation.remote.BackgroundJobLogState
 import com.openandroidintelligence.conversation.remote.BackgroundJobStatus
+import com.openandroidintelligence.conversation.remote.PermissionPresetOption
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.conversation.remote.SessionCapability
 import com.openandroidintelligence.conversation.remote.SessionPermissionState
@@ -28,6 +29,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
@@ -146,18 +148,44 @@ internal class RemoteQuickControlRuntime(
         if (SessionCapability.BACKGROUND_JOBS in active.carrier.capabilities) launch { observeJobs(active) }
     }
 
-    private suspend fun loadInitialSnapshot(active: Binding) = readQuickControl {
-        val initial = active.carrier.readQuickControlSnapshot(active.nativeSessionId)
+    private suspend fun loadInitialSnapshot(active: Binding) {
+        var permissionResolved = false
+        readQuickControl {
+            val initial = active.carrier.readQuickControlSnapshot(active.nativeSessionId)
+            // 只有明确不支持或拿到了目录，首次权限读取才算完成。
+            permissionResolved = initial.permission?.let { !it.supported || it.options.isNotEmpty() } == true
+            update(active) { state ->
+                val seen = active.observedFields
+                val current = state.snapshot
+                val options = initial.permission?.takeIf { it.supported }?.options.orEmpty()
+                state.copy(snapshot = current.copy(
+                    tasks = if (Field.TASKS in seen) current.tasks else initial.tasks,
+                    agentTeam = if (Field.TEAM in seen) current.agentTeam else initial.agentTeam,
+                    permission = if (Field.PERMISSION !in seen) initial.permission else current.permission.withMissingOptions(options),
+                ))
+            }
+        }
+        if (!permissionResolved) loadLatePermissionOptions(active)
+    }
+
+    private suspend fun loadLatePermissionOptions(active: Binding) = readQuickControl {
+        if (SessionCapability.PERMISSION_PRESETS !in active.carrier.capabilities) return@readQuickControl
+        // 迁移提示或空投影没有声明权限服务，等到会话实际报告当前模式后再查目录。
+        quickControlState.first { state ->
+            state.conversationId == active.conversationId && state.snapshot.permission?.let {
+                it.supported && it.currentPreset != null && it.options.isEmpty()
+            } == true
+        }
+        if (!synchronized(lock) { ownsBindingLocked(active) }) return@readQuickControl
+        val options = active.carrier.readPermissionOptions(active.nativeSessionId)
         update(active) { state ->
-            val seen = active.observedFields
-            val current = state.snapshot
-            state.copy(snapshot = current.copy(
-                tasks = if (Field.TASKS in seen) current.tasks else initial.tasks,
-                agentTeam = if (Field.TEAM in seen) current.agentTeam else initial.agentTeam,
-                permission = if (Field.PERMISSION in seen) current.permission else initial.permission,
-            ))
+            state.copy(snapshot = state.snapshot.copy(permission = state.snapshot.permission.withMissingOptions(options)))
         }
     }
+
+    // 目录回包只能补齐已确认支持的权限状态，不能覆盖当前模式或恢复已撤销的入口。
+    private fun SessionPermissionState?.withMissingOptions(options: List<PermissionPresetOption>): SessionPermissionState? =
+        if (this?.supported == true && this.options.isEmpty() && options.isNotEmpty()) copy(options = options) else this
 
     private suspend fun observeProjection(active: Binding) {
         var previous = SessionQuickControlSnapshot()
@@ -356,9 +384,13 @@ internal class RemoteQuickControlRuntime(
             }
         } finally {
             // 在同一次写入中发布结果并解除忙碌，避免清掉后续请求的忙碌标记。
-            val permission = error?.let { previous.copy(error = it) } ?: confirmed
             update(active) { state ->
-                state.copy(snapshot = state.snapshot.copy(permission = permission.copy(busy = false)), permissionError = error)
+                // 等待切换结果时，首次快照或补查可能刚好填入目录。
+                val permission = if (error != null) state.snapshot.permission ?: previous else confirmed
+                val options = permission.options.ifEmpty { state.snapshot.permission?.options.orEmpty() }
+                val result = permission.copy(busy = false, error = error ?: permission.error,
+                    options = if (permission.supported) options else emptyList())
+                state.copy(snapshot = state.snapshot.copy(permission = result), permissionError = error)
             }
         }
     }

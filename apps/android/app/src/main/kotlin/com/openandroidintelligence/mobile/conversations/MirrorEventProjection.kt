@@ -1,9 +1,11 @@
 package com.openandroidintelligence.mobile.conversations
 
+import com.openandroidintelligence.conversation.data.remote.isCumulativeTextPrefixOf
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.gateway.schema.*
+import com.openandroidintelligence.mobile.logRemoteRuntimeFailure
 import kotlinx.coroutines.withContext
 
 internal fun EncryptedConversationMirror.contentRevision(id: String,messageId: String): ContentRevision = read("event-revision:$id:$messageId")?.let {
@@ -96,7 +98,41 @@ private fun legacyEcho(row: TimelineMessage, atom: LocalSendAtom): TimelineMessa
     return atom.messageId?.let { row.copy(id = it) }?.takeIf(atom::matchesTimelineIdentity)
 }
 
-internal fun EncryptedConversationMirror.projectUpsert(event: VerifiedConversationEvent.TimelineUpsert): VerifiedConversationEvent? {
+internal fun EncryptedConversationMirror.projectStoredEvent(event: VerifiedConversationEvent): VerifiedConversationEvent? {
+    if (event !is VerifiedConversationEvent.ConversationsChanged && eventConversationId(event)?.let(::isConversationDeleted) == true) return null
+    return when(event) {
+        is VerifiedConversationEvent.TimelineUpsert -> projectUpsert(event)
+        is VerifiedConversationEvent.TitleUpdated -> {
+            val cleanTitle = ContextInjectionFilter.sanitizeTitleText(event.newTitle)
+            if (cleanTitle.isEmpty()) null else event.copy(newTitle = cleanTitle)
+        }
+        is VerifiedConversationEvent.TimelineTombstoned -> projectTombstone(event)
+        is VerifiedConversationEvent.MessageStatus -> projectStatus(event)
+        else -> event
+    }
+}
+
+/** 共享提交按队列顺序交付。正文过时时，已生效的旧气泡撤回仍须单独送达窗口。 */
+internal fun EncryptedConversationMirror.projectQueuedEvent(event: VerifiedConversationEvent): List<VerifiedConversationEvent> = synchronized(this) {
+    if (event !is VerifiedConversationEvent.TimelineUpsert) return listOfNotNull(projectEvent(event))
+    val conversation = event.message.conversationId ?: return listOfNotNull(projectEvent(event))
+    val id = conversation.value
+    if (isConversationDeleted(id)) return emptyList()
+    val projected = projectUpsert(event, queued = true)
+    if (event.projectionRetractions.isEmpty()) return listOfNotNull(projected)
+    val stored = activeProjectionRetractions(id, event.projectionRetractions.keys) { documents.readTimelineRow(id, it) }
+    val active = event.projectionRetractions.filter { (key, revision) -> revision >= 0 && revision <= (stored[key] ?: -1L) }
+    if (projected is VerifiedConversationEvent.TimelineUpsert && !projected.message.isDeleted) {
+        return listOf(projected.copy(projectionRetractions = active))
+    }
+    listOfNotNull(projected) + active.map { (messageId, revision) ->
+        VerifiedConversationEvent.TimelineTombstoned(
+            "retraction:${event.eventId}:$messageId", event.occurredAt, messageId, revision, conversation, projectionOnly = true,
+        )
+    }
+}
+
+internal fun EncryptedConversationMirror.projectUpsert(event: VerifiedConversationEvent.TimelineUpsert, queued: Boolean = false): VerifiedConversationEvent? {
     val id = event.message.conversationId?.value
     val rawMessage = if (id != null && isUserSender(event.message.sender) && event.message.clientMessageId != null) {
         alignedUserUpsert(event.message,loadSendAtoms(id)) ?: return null
@@ -110,20 +146,31 @@ internal fun EncryptedConversationMirror.projectUpsert(event: VerifiedConversati
     if (event.revision == known.revision && known.tombstoned) {
         return VerifiedConversationEvent.TimelineTombstoned(event.eventId,event.occurredAt,rawMessage.id,event.revision,rawMessage.conversationId)
     }
-    if (!acceptsBodyRevision(id, rawMessage, event.revision, known)) return null
+    if (!acceptsBodyRevision(id, rawMessage, event, known, queued)) return null
     return displayUpsert(event, rawMessage, id)
 }
 
-private fun EncryptedConversationMirror.acceptsBodyRevision(id: String, rawMessage: TimelineMessage, revision: Long, known: ContentRevision): Boolean {
+private fun EncryptedConversationMirror.acceptsBodyRevision(
+    id: String, rawMessage: TimelineMessage, event: VerifiedConversationEvent.TimelineUpsert, known: ContentRevision, queued: Boolean,
+): Boolean {
+    val revision = event.revision
     val visible = rawMessage.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE
     if (known.tombstoned && visible) return false
     if (revision < known.revision) {
-        val verifiesOldBody = visible && timeline(id)?.messages?.any {
-            it.id == rawMessage.id && it.bodyOrigin == MessageBodyOrigin.UNVERIFIED
-        } == true
-        if (!verifiesOldBody) return false
+        if (!canDeliverOlderUpsert(id, rawMessage, event, known.revision, visible, queued)) return false
     }
     return revision >= projectionRetraction(id, rawMessage.id) && !isLateFailedStreaming(id, rawMessage)
+}
+
+private fun EncryptedConversationMirror.canDeliverOlderUpsert(
+    id: String, row: TimelineMessage, event: VerifiedConversationEvent.TimelineUpsert, currentRevision: Long, visible: Boolean, queued: Boolean,
+): Boolean {
+    if (!visible) return false
+    val stored = documents.readTimelineRow(id, row.id) ?: return false
+    if (stored.bodyOrigin == MessageBodyOrigin.UNVERIFIED) return true
+    // 镜像可先于慢订阅者写入后续分片，仍允许同一回复的较早前缀依原顺序显示。
+    return queued && event.presentationOrigin == StreamPresentationOrigin.LIVE && event.projectionRetractions.isEmpty() &&
+        row.contentRevision == event.revision && stored.contentRevision == currentRevision && row.isCumulativeTextPrefixOf(stored)
 }
 
 private fun EncryptedConversationMirror.displayUpsert(event: VerifiedConversationEvent.TimelineUpsert, rawMessage: TimelineMessage, id: String?): VerifiedConversationEvent? {
@@ -240,4 +287,36 @@ internal fun retainTimelineFailure(row: TimelineMessage, previous: TimelineMessa
         !previous.state.equals("FAILED", ignoreCase = true) || previous.generationId != row.generationId
     ) return row
     return row.copy(failure = preserveFailure(row.failure, previous.failure))
+}
+
+/** 重连只核对同一镜像的实时窗口。已撤回、已删除和未核实的正文都不能作为认领证据。 */
+internal suspend fun EncryptedConversationMirror.readPriorStreams(id: String): List<TimelineMessage> = withContext(ioDispatcher) {
+    synchronized(this@readPriorStreams) {
+        documents.transaction {
+            if (isConversationDeleted(id)) return@transaction emptyList()
+            val window = optionalStreamEvidence { historyWindows.load(id) } ?: return@transaction emptyList()
+            val candidates = window.liveIds.filter {
+                it.startsWith("remote-stream:") || it.startsWith("remote-stream-segment:") || it.startsWith("remote-acp-stream:")
+            }
+            if (candidates.isEmpty()) return@transaction emptyList()
+            val ids = (window.recentIds + window.liveIds).distinct()
+            val prior = (candidates + ids.filter { it.startsWith("remote-acp-user:") }).mapNotNull { priorRow(id, it) }
+            if (prior.none { it.endsExecutionSegment }) return@transaction prior
+            val boundaries = prior.mapTo(hashSetOf()) { it.id }
+            val archives = (ids - boundaries).mapNotNull { priorRow(id, it) }.filter { it.executionPrefixIds.isNotEmpty() }
+            prior + archives
+        }
+    }
+}
+
+private fun EncryptedConversationMirror.priorRow(id: String, key: String): TimelineMessage? = optionalStreamEvidence {
+    val row = documents.readTimelineRow(id, key) ?: return@optionalStreamEvidence null
+    if (isTombstoned(id, key) || isProjectionRetracted(id, row)) null else ContextInjectionFilter.projectMessage(row)
+}
+
+private inline fun <T> optionalStreamEvidence(read: () -> T?): T? = try {
+    read()
+} catch (failure: MirrorRecordCorruptionException) {
+    logRemoteRuntimeFailure("STREAM_EVIDENCE_UNAVAILABLE", failure)
+    null
 }

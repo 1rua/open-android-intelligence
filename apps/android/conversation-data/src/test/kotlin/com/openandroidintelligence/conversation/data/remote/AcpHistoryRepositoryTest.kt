@@ -32,6 +32,15 @@ class AcpHistoryRepositoryTest {
         assertArchiveReplay("opencode")
     }
 
+    @Test fun `读取上次临时回复证据失败时仍能打开 Hermes 会话`() = runTest {
+        val carrier = AcpSessionCarrier(HistoryChannel("hermes", hostHistory("hermes")), "hermes")
+        val repository = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { local },
+            readPriorStreams = { throw java.io.IOException("模拟读取证据失败") })
+        try {
+            assertEquals(fullTranscript, repository.timeline(local, PageRequest()).messages.transcript())
+        } finally { repository.close() }
+    }
+
     @Test fun `Hermes 归档加载显示两轮正文和配对的工具结果且重读不重复`() = runTest {
         assertArchiveReplay("hermes")
     }

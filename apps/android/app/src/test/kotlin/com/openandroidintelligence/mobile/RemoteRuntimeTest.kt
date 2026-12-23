@@ -1090,7 +1090,7 @@ class RemoteRuntimeTest {
             if (method == "harness.remote.stream.open") {
                 if (JsonFields.string(params, "endpoint") == "session/follow") beforeSessionFollow()
                 if (JsonFields.string(params, "endpoint") == "workspace/follow") events.emit(RemoteRpcEvent("harness.remote.frame", Json.of(mapOf(
-                    "streamId" to JsonFields.string(params, "streamId"), "value" to mapOf("type" to "baseline", "value" to mapOf("items" to listOf(
+                    "streamId" to JsonFields.string(params, "streamId"), "hasValue" to true, "value" to mapOf("type" to "baseline", "value" to mapOf("items" to listOf(
                         mapOf("workspaceId" to "one", "path" to "/one", "sessionIds" to listOf("same:原生/session")),
                         mapOf("workspaceId" to "two", "path" to "/two", "sessionIds" to listOf("same:原生/session")))))))))
                 return Json.of(emptyMap<String, Any>())

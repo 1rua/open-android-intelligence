@@ -36,6 +36,7 @@ internal fun stateToJson(state: AssistantStateDto): JSONObject = JSONObject().ap
 
 private fun JSONObject.writeInteractionState(state: AssistantStateDto) {
     state.questionNavigationEpoch?.let { put("questionNavigationEpoch", it) }
+    if (state.sessionReady && state.activeThread != null) state.reading?.let { put("reading", it.toReadingJson()) }
     if (state.agentQuestions.isNotEmpty()) put("agentQuestions", state.agentQuestions.toJsonArray { it.toQuestionJson() })
     if (state.agentQuestionsTruncated) put("agentQuestionsTruncated", true)
     if (state.bridgeContentOmitted) put("bridgeContentOmitted", true)
@@ -76,6 +77,7 @@ private fun parseState(root: JSONObject): AssistantStateDto = AssistantStateDto(
     draft = root.stringOrEmpty("draft"),
     activeThread = root.stringOrNull("activeThread"),
     questionNavigationEpoch = (root.opt("questionNavigationEpoch") as? Number)?.toLong()?.takeIf { it >= 0L },
+    reading = root.optJSONObject("reading")?.decodeReadingState(),
     agentQuestions = root.optJSONArray("agentQuestions").objects().mapNotNull { question ->
         runCatching { question.toQuestionCard() }.getOrNull()
     }.filter { it.conversationId == root.stringOrNull("activeThread") },

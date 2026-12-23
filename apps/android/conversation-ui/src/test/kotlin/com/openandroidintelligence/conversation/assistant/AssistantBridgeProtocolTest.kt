@@ -39,19 +39,34 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class AssistantBridgeProtocolTest : AssistantBridgeProtocolFixture() {
-    @Test fun 呈现来源和触觉偏好经现有桥接往返而旧帧默认关闭() {
+    @Test fun 助手显示进度独立于预取正文经状态帧往返() {
+        val payload = """{"version":2,"connected":true,"sessionId":"session","activeThread":"thread",
+            "reading":{"navigationEpoch":3,"marks":[{"key":"reply","generationId":"turn","offset":100,
+            "prefixDigest":"ZAuR5sV0z7JRR7B37/Sf/vRovY9nlz2acuzaudTzd0g=","revision":2}],
+            "thoughtMarks":[{"key":"reply:thought:0","generationId":"turn","offset":100,
+            "prefixDigest":"ZAuR5sV0z7JRR7B37/Sf/vRovY9nlz2acuzaudTzd0g=","revision":2}]},
+            "timeline":[{"id":"reply","sender":"assistant","text":"${"字".repeat(500)}","historySequence":8}]}"""
+        val encoded = org.json.JSONObject(encodeState(requireNotNull(decodeState(payload))))
+        val reading = encoded.getJSONObject("reading")
+        assertEquals(3L, reading.getLong("navigationEpoch"))
+        assertEquals(100, reading.getJSONArray("marks").getJSONObject(0).getInt("offset"))
+        assertEquals("reply:thought:0", reading.getJSONArray("thoughtMarks").getJSONObject(0).getString("key"))
+        assertEquals(500, encoded.getJSONArray("timeline").getJSONObject(0).getString("text").length)
+        assertEquals(8L, encoded.getJSONArray("timeline").getJSONObject(0).getLong("historySequence"))
+    }
+
+    @Test fun 呈现来源和显式关闭触觉的偏好经桥接往返() {
         val entry = assistantEntry("active", "实时文字", streaming = true).copy(
             presentation = com.openandroidintelligence.conversation.state.StreamPresentationMetadata(
                 com.openandroidintelligence.conversation.model.StreamPresentationOrigin.LIVE, 12L,
             ),
         )
         val restored = requireNotNull(decodeState(encodeState(AssistantStateDto(
-            appearance = AssistantAppearanceDto(streamingHapticFeedback = true), timeline = listOf(entry.toDto()),
+            appearance = AssistantAppearanceDto(streamingHapticFeedback = false), timeline = listOf(entry.toDto()),
         ))))
-        assertTrue(restored.appearance.streamingHapticFeedback)
+        assertFalse(restored.appearance.streamingHapticFeedback)
         assertEquals(entry.presentation, decodeTimeline(restored).single().presentation)
         val legacy = requireNotNull(decodeState("""{"version":2,"timeline":[{"id":"old","text":"缓存","sender":"assistant"}]}"""))
-        assertFalse(legacy.appearance.streamingHapticFeedback)
         assertNull(decodeTimeline(legacy).single().presentation)
     }
 

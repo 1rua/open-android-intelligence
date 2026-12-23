@@ -70,10 +70,12 @@ internal suspend fun WorkbenchSession.syncRecentHistory(request: CoroutineScope,
         if (!isCurrentTimelineRequest(request, threadId, remoteEpoch)) return@withHistoryRead
         result.fold(
             onSuccess = { page ->
+                val progress = recentReadingProgress(threadId, page)
+                if (!isCurrentTimelineRequest(request, threadId, remoteEpoch)) return@fold
                 val deletedIds = prepareReloadDeletions(threadId, page)
                 if (!isCurrentTimelineRequest(request, threadId, remoteEpoch)) return@fold
                 historyWindow.cancelOlder()
-                val window = historyWindow.selectRecent(page, mirrored.keys, snapshotBaseVersion, online = true)
+                val window = historyWindow.selectRecent(page, mirrored.keys, snapshotBaseVersion, online = true, progress)
                 val before = RecentHistoryRead(remoteEpoch, snapshotBaseVersion, turnRevision, firstOpen)
                 applyReloadedHistory(request, threadId, window, deletedIds, before)
             },

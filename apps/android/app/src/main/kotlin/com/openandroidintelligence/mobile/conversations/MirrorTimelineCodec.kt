@@ -8,6 +8,7 @@ import com.openandroidintelligence.conversation.ports.ConversationSummary
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
+import com.openandroidintelligence.conversation.ports.StreamAttemptPosition
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
@@ -69,12 +70,17 @@ internal fun message(m: TimelineMessage): Map<String,Any?> = mapOf("id" to m.id,
     "orderSequence" to m.orderSequence,"bodyOrigin" to m.bodyOrigin.name,"hasUnverifiedBody" to m.hasUnverifiedBody,
     "verifiedBodyRevision" to m.verifiedBodyRevision,"failure" to m.failure?.let(::encodeFailure),
     "hasHiddenBodyBlocks" to m.hasHiddenBodyBlocks,
+    "executionPrefixIds" to m.executionPrefixIds.takeIf { it.isNotEmpty() },
+    "streamAttempt" to m.streamAttemptPosition?.let { mapOf("turn" to it.turn, "step" to it.step,
+        "start" to it.startedAfterSequence, "attemptId" to it.attemptId, "blockKeys" to it.blockKeys.toList()) },
     "replyPhase" to m.replyPhase.name, "historySequence" to m.historySequence, "endsExecutionSegment" to m.endsExecutionSegment)
 internal fun decodeMessage(o: JsonValue.JObject) = TimelineMessage(str(o,"id"),str(o,"sender"),decodeParts(o),
     JsonFields.long(o,"timestamp") ?: 0L,str(o,"state"),JsonFields.string(o,"conversationId")?.let(::ConversationId),
     JsonFields.string(o,"errorCode"),JsonFields.string(o,"batchId"),JsonFields.string(o,"clientMessageId")?.let(::ClientMessageId),
     JsonFields.string(o,"localSubmissionFailure"),JsonFields.long(o,"contentRevision"),JsonFields.string(o,"generationId"),
     localPlaceholder=JsonFields.bool(o,"localPlaceholder") ?: false,
+    executionPrefixIds=JsonFields.strings(o, "executionPrefixIds"),
+    streamAttemptPosition=decodeStreamAttempt(JsonFields.obj(JsonFields.field(o, "streamAttempt"))),
     reasoning=JsonFields.objects(o,"reasoning").map(::decodeReasoning),
     isMeta=JsonFields.bool(o,"isMeta") ?: false,
     visibility=JsonFields.string(o,"visibility"),
@@ -153,3 +159,12 @@ internal fun TimelineMessage.addingOlderTimelineEvidence(previous: TimelineMessa
 
 private fun decodeTimelineRow(bytes: ByteArray): TimelineMessage =
     decodeMessage(JsonFields.obj(Json.parse(bytes.decodeToString())) ?: throw MirrorRecordCorruptionException())
+
+private fun decodeStreamAttempt(value: JsonValue.JObject?): StreamAttemptPosition? {
+    if (value == null) return null
+    val turn = JsonFields.long(value, "turn") ?: return null
+    val step = JsonFields.long(value, "step") ?: return null
+    val start = JsonFields.long(value, "start") ?: return null
+    return StreamAttemptPosition(turn, step, start, JsonFields.string(value, "attemptId"),
+        JsonFields.strings(value, "blockKeys").toSet()).takeIf { turn > 0 && step > 0 && start >= 0 }
+}

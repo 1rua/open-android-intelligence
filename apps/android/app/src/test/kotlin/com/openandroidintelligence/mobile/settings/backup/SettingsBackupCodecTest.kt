@@ -17,7 +17,7 @@ class SettingsBackupCodecTest {
         dynamicIconColor = false,
         palette = "INDIGO",
         reduceMotion = true,
-        streamingHapticFeedback = true,
+        streamingHapticFeedback = false,
     )
 
     @Test
@@ -133,7 +133,7 @@ class SettingsBackupCodecTest {
     }
 
     @Test
-    fun olderAppearanceSectionWithoutStreamingHapticFeedbackDefaultsOff() {
+    fun olderAppearanceSectionWithoutStreamingHapticFeedbackDefaultsOn() {
         val text = Json.canonical(
             Json.of(
                 mapOf(
@@ -153,7 +153,7 @@ class SettingsBackupCodecTest {
         )
 
         val restored = SettingsBackupSections.decode(decode(text), setOf("EMBER")).appearance
-        assertFalse(requireNotNull(restored).streamingHapticFeedback)
+        assertTrue(requireNotNull(restored).streamingHapticFeedback)
         assertEquals(1, decode(text).schemaVersion)
     }
 

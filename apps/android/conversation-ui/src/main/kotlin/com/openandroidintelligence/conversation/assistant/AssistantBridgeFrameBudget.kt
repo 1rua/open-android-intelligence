@@ -40,7 +40,9 @@ internal class AssistantBridgeFrameBudget(private val retry: Boolean, private va
 
     private fun fitCore(shell: AssistantStateDto): AssistantStateDto {
         if (encodeIfFits(shell) != null) return shell
-        val compact = shell.copy(notice = null, handoff = shell.handoff?.copy(reason = ""))
+        val withoutReading = shell.withoutReadingProgress()
+        if (encodeIfFits(withoutReading) != null) return withoutReading
+        val compact = withoutReading.copy(notice = null, handoff = shell.handoff?.copy(reason = ""))
         if (encodeIfFits(compact) != null) return compact
         // 草稿和会话身份必须保持原样。核心状态也超限时由发送方跳过整帧。
         throw JSONException("ASSISTANT_STATE_CORE_TOO_LARGE")

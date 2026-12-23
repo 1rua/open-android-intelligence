@@ -154,7 +154,7 @@ abstract class RemoteWorkspaceUiFixture {
                         "harness.remote.frame",
                         Json.of(
                             mapOf(
-                                "streamId" to streamId,
+                                "streamId" to streamId, "hasValue" to true,
                                 "value" to mapOf(
                                     "type" to "baseline",
                                     "value" to mapOf(

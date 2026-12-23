@@ -42,6 +42,7 @@ RemoteWorkbenchRecoveryUiTest
 RemoteHarnessCatalogTest
 RemoteNewSessionNavigationTest
 RemoteSessionDeliveryIntegrationTest
+RemoteStreamingDeliveryIntegrationTest
 AccountAvatarTest
 AgentSessionForegroundServiceTest
 RemoteHostStandbyServiceTest
@@ -56,6 +57,7 @@ AssistantAttachmentDraftCoordinatorHandoffTest
 AssistantAttachmentPreparationFailureBridgeTest
 AssistantAttachmentWrapperRegistrationTest
 AssistantBridgeServiceTest
+AssistantReadingBridgeTest
 AssistantBridgeHandoffDiagnosticsTest
 AssistantClientScopeTest
 AssistantConversationWorkspaceTest
@@ -148,6 +150,7 @@ SettingsShortcutsTest
 
 [conversations]
 ProgressiveHistoryMirrorTest
+EncryptedReadingProgressTest
 NativeTimelineMirrorFactsTest
 CrossAgentTimelineContractTest
 RemoteHistoryPrefetchBatchTest

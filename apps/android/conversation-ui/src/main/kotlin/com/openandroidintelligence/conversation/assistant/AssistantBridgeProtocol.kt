@@ -39,6 +39,7 @@ val ASSISTANT_BRIDGE_ALLOWED_KEYS: Set<String> = setOf(
     // 拍照来源需要区分，否则相册里会同时出现多张同名不同内容的图。
     "filename",
     ASSISTANT_QUESTION_PAYLOAD_KEY,
+    ASSISTANT_READING_PROGRESS_PAYLOAD_KEY,
 )
 
 /**
@@ -110,6 +111,9 @@ data class AssistantTimelineEntryDto(
     val orderSequence: Long? = null,
     val toolPresentationOrigins: Map<String, String> = emptyMap(),
     val snapshotTextLength: Int = 0,
+    val historySequence: Long? = null,
+    val replyPhase: String? = null,
+    val failureDiagnostic: Boolean = false,
 )
 
 data class AssistantReasoningDto(val id: String, val text: String, val bodyOffset: Int, val complete: Boolean)
@@ -213,7 +217,7 @@ data class AssistantAppearanceDto(
     val dynamicColor: Boolean = true,
     val palette: String = DEFAULT_PALETTE,
     val reduceMotion: Boolean = false,
-    val streamingHapticFeedback: Boolean = false,
+    val streamingHapticFeedback: Boolean = true,
 )
 
 /** 主进程按同一个会话令牌和请求代次暂存、消费和回执。 */
@@ -318,4 +322,6 @@ data class AssistantStateDto(
     val recentLiveTurnFileChangeGenerationIds: List<String> = emptyList(),
     /** 当前共享会话是否还有附件名额，旧帧缺省为 null。 */
     val attachmentSlotAvailable: Boolean? = null,
+    /** 当前活动会话的本机显示位置。旧桥接帧不包含此字段。 */
+    val reading: AssistantReadingState? = null,
 )

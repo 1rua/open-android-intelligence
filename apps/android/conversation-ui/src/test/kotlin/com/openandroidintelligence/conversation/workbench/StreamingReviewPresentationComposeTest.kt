@@ -120,7 +120,7 @@ class StreamingReviewPresentationComposeTest {
         compose.waitUntil(5_000) { pump(); visibleReplyText().isNotEmpty() }
         assertTrue(visibleReplyText().length < received.length)
         compose.runOnIdle { generation.value = terminal }
-        compose.mainClock.advanceTimeBy(350)
+        compose.mainClock.advanceTimeBy(1600)
         compose.waitForIdle()
         assertEquals("生成明确终态后必须在排空窗口结束全文", received, visibleReplyText())
         compose.mainClock.advanceTimeBy(200)

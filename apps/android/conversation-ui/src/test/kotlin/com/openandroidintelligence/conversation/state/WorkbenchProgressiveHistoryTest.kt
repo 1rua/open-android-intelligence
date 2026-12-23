@@ -34,6 +34,29 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchProgressiveHistoryTest {
+    @Test fun `只有思考进度时重开沿用正常历史窗口`() = runTest {
+        val repo = ProgressiveRepository().apply {
+            recentPage = {
+                TimelinePage(listOf(
+                    message("earlier-user", 1), message("earlier-reply", 2, "assistant"),
+                    message("latest-user", 3), message("latest-reply", 4, "assistant"),
+                ), "older", recentTurnStartId = "latest-user", earlierTurnStartIds = listOf("earlier-user"))
+            }
+        }
+        val workbench = controller(repo)
+        try {
+            // 旧历史只展开过思考卡，尚未读到对话正文的尾行。
+            workbench.recordReadingProgress(thread.value, ConversationReadingProgress(emptyList(), listOf(
+                ReplyReadingMark("latest-reply:thought:0", null, null, 4, "test-digest"),
+            )))
+            workbench.openThread(thread.value)
+            runCurrent()
+
+            assertEquals(listOf("latest-user", "latest-reply"), workbench.keys())
+            assertEquals("earlier-user", workbench.state.value.historyWindow.samePageTurnStartId)
+        } finally { workbench.close() }
+    }
+
     @Test fun `离线先展示部分镜像并从镜像边界继续向前读`() = runTest {
         val repo = ProgressiveRepository()
         val disk = object : AwaitableWorkbenchPersistence by MemoryStore(null) {

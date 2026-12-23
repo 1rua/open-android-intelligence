@@ -338,11 +338,28 @@ internal class SqliteConversationRecords(
         deleteRecord(key)
     }
 
-    private fun deleteRecord(key: String) {
+    private fun deleteRecord(key: String) = tombstoneRecord(digest(key))
+
+    private fun tombstoneRecord(lookup: String) {
         val values = ContentValues().apply { put("tombstone", 1); putNull("payload") }
-        val lookup=digest(key)
         helper.writableDatabase.update("records", values, "lookup_key=? AND tombstone=0", arrayOf(lookup))
         plaintext.remove(lookup)
+    }
+
+    /** 按索引清理已不属于基线的阅读位置，单条坏记录不影响基线替换。 */
+    fun retainReadingProgress(ids: Set<String>) = transaction {
+        val retained = ids.mapTo(hashSetOf()) { digest("$READING_PROGRESS_RECORD:$it") }
+        val obsolete = helper.readableDatabase.rawQuery(
+            "SELECT lookup_key FROM records WHERE tombstone=0 AND resource_type=?", arrayOf(READING_PROGRESS_RECORD),
+        ).use { rows ->
+            buildList {
+                while (rows.moveToNext()) {
+                    val lookup = rows.getString(0)
+                    if (lookup !in retained) add(lookup)
+                }
+            }
+        }
+        obsolete.forEach(::tombstoneRecord)
     }
 
     fun keys(resourceType: String? = null): Set<String> = transaction {

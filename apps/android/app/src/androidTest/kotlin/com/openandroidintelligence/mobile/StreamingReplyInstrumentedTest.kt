@@ -51,6 +51,7 @@ import com.openandroidintelligence.conversation.theme.LocalStreamingHapticFeedba
 import com.openandroidintelligence.conversation.workbench.MessageTimeline
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
+import com.openandroidintelligence.ui.resources.R as UiR
 import java.util.Collections
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
@@ -146,11 +147,20 @@ class StreamingReplyInstrumentedTest {
         val text = "聚合最终回答首段。" + shortReply() + "聚合最终回答结束"
         update(fixture, text, streaming = true)
         awaitTailVisible(fixture, "聚合最终回答结束")
-        await("执行步骤卡片没有直接呈现且无外层集中折叠框") {
-            val currentNodes = nodes()
-            currentNodes.none { it.description.contains("执行过程") || it.text.contains("执行过程") } &&
-                currentNodes.any { it.text.contains("已思考") } &&
-                currentNodes.any { it.text.contains("[local_fixture]") }
+        // 正式界面的过程卡默认收起。先验证最终回答可见，再从真实窗口展开并核对独立步骤。
+        val resources = instrumentation.targetContext.resources
+        await("无法定位过程卡的展开操作") {
+            val root = instrumentation.uiAutomation.rootInActiveWindow ?: return@await false
+            val detail = processHeader(root, resources.getQuantityString(UiR.plurals.conv_turn_process_tool_calls, 1, 1)) ?: return@await false
+            val toggle = generateSequence(detail) { it.parent }.firstOrNull { it.isClickable } ?: return@await false
+            toggle.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }
+        val action = resources.getString(UiR.string.conv_thought_action_click_expand)
+        val thoughtLabel = resources.getString(UiR.string.conv_thought_completed_with_content, "本地执行过程夹具".length, "", action)
+        await("展开后应显示思考和工具，同时保留正文") {
+            val current = nodes()
+            current.any { it.text.contains(thoughtLabel) } && current.any { it.text.contains("local_fixture") } &&
+                current.any { it.text.contains("聚合最终回答结束") }
         }
         SystemClock.sleep(220)
         assertCursorAtBodyEnd("聚合最终回答结束")
@@ -159,39 +169,23 @@ class StreamingReplyInstrumentedTest {
         await("聚合回答完成后不能留下光标") { hasNoCursorStripe("聚合最终回答结束") }
     }
 
+    private fun processHeader(node: AccessibilityNodeInfo, label: String): AccessibilityNodeInfo? {
+        if (node.isVisibleToUser && (node.text?.contains(label) == true || node.contentDescription?.contains(label) == true)) return node
+        for (index in 0 until node.childCount) {
+            node.getChild(index)?.let { processHeader(it, label) }?.let { return it }
+        }
+        return null
+    }
+
     @Test
     fun blockMathCursorFollowsActualCenteredGlyphBounds() {
         val fixture = openFixture()
         update(fixture, "\$\$x^2\$\$", streaming = true)
-        val measured = java.util.concurrent.atomic.AtomicReference<Rect?>()
-        await("公式没有提供实际 DOM 字形边界") {
-            requireNotNull(scenario).onActivity { activity ->
-                fun webView(view: View): android.webkit.WebView? {
-                    if (view is android.webkit.WebView) return view
-                    if (view is android.view.ViewGroup) repeat(view.childCount) { index ->
-                        webView(view.getChildAt(index))?.let { return it }
-                    }
-                    return null
-                }
-                webView(activity.window.decorView)?.let { web ->
-                    val origin = IntArray(2).also(web::getLocationOnScreen)
-                    val density = activity.resources.displayMetrics.density
-                    web.evaluateJavascript("(function(){var e=document.querySelector('.katex-html');if(!e)return '';var range=document.createRange();range.selectNodeContents(e);var r=range.getBoundingClientRect();return [r.left,r.top,r.right,r.bottom].join(',');})()") { raw ->
-                        val value = runCatching { org.json.JSONArray("[$raw]").getString(0) }.getOrNull()
-                        val coordinates = value?.split(',')?.mapNotNull { it.toFloatOrNull() }
-                        if (coordinates?.size == 4 && coordinates[2] > coordinates[0]) {
-                            measured.set(Rect((origin[0] + coordinates[0] * density).roundToInt(),
-                                (origin[1] + coordinates[1] * density).roundToInt(),
-                                (origin[0] + coordinates[2] * density).roundToInt(),
-                                (origin[1] + coordinates[3] * density).roundToInt()))
-                        }
-                    }
-                }
-            }
-            measured.get() != null
-        }
+        // 当前公式以居中位图显示，离屏排版用的 WebView 坐标不对应屏幕上的公式。
         await("块公式光标没有贴合实际居中字形右缘") {
-            val bounds = requireNotNull(measured.get())
+            val bounds = nodes().firstOrNull { it.description == "x^2" }?.bounds ?: return@await false
+            val width = instrumentation.targetContext.resources.displayMetrics.widthPixels
+            assertTrue("短公式应在实际屏幕居中", abs(bounds.centerX() - width / 2) <= 8)
             assertTrue("短公式测量必须是实际字形而非整行容器", bounds.width() < instrumentation.targetContext.resources.displayMetrics.widthPixels / 4)
             val screenshot = instrumentation.uiAutomation.takeScreenshot() ?: return@await false
             try {
@@ -212,13 +206,13 @@ class StreamingReplyInstrumentedTest {
         val first = "触觉关闭期间新增正文。".repeat(12) + "第一阶段结束"
         update(fixture, first, streaming = true)
         awaitTailVisible(fixture, "第一阶段结束")
-        assertEquals("默认关闭时不应请求触觉", 0, fixture.hapticCalls.get())
+        assertEquals("显式关闭时不应请求触觉", 0, fixture.hapticCalls.get())
 
         onMain { fixture.hapticEnabled = true }
         val enabled = first + "\n\n实时打开触觉后的新正文。".repeat(10) + "第二阶段结束"
         update(fixture, enabled, streaming = true)
         awaitTailVisible(fixture, "第二阶段结束")
-        await("开启偏好后新显示正文没有请求触觉") { fixture.hapticCalls.get() > 0 }
+        assertTrue("持续显示的多批正文应有间隔地触发轻微震动", fixture.hapticCalls.get() in 2..20)
 
         onMain { fixture.hapticEnabled = false; fixture.reduceMotion = true }
         SystemClock.sleep(220)
@@ -329,7 +323,8 @@ class StreamingReplyInstrumentedTest {
         }
         val firstObserved = SystemClock.elapsedRealtimeNanos()
         onMain { fixture.followTail = true }
-        awaitTailVisible(fixture, sample.endMarker)
+        // 五千字样本本身需要约八秒，另留系统排版与取证时间，实测耗时仍按原始时钟报告。
+        awaitTailVisible(fixture, sample.endMarker, timeout = if (text.length > 4_000) 14_000 else 8_000)
         val completeObserved = SystemClock.elapsedRealtimeNanos()
         await("没有收到本地终态") { terminal.get() > 0L }
         requireNotNull(scenario).onActivity { frames.detach(it.window) }
@@ -425,10 +420,10 @@ class StreamingReplyInstrumentedTest {
     private fun onMain(action: () -> Unit) = instrumentation.runOnMainSync(action)
 
     /** 最后一个字的语义存在还不够：滚动范围和位置必须在真实布局中连续稳定。 */
-    private fun awaitTailVisible(fixture: Fixture, marker: String) {
+    private fun awaitTailVisible(fixture: Fixture, marker: String, timeout: Long = 8_000) {
         var previous: Pair<Int, Int>? = null
         var stableSince = 0L
-        await("正文尾部没有稳定进入窗口：$marker") {
+        await("正文尾部没有稳定进入窗口：$marker", timeout) {
             val scroll = fixture.scroll
             val current = scroll?.let { it.value to it.maxValue }
             val now = SystemClock.elapsedRealtime()
@@ -439,13 +434,17 @@ class StreamingReplyInstrumentedTest {
             } else if (now - stableSince < TailStableMillis) {
                 false
             } else {
-                val visible = nodes()
-                val viewport = visible.firstOrNull { it.description == fixture.description }?.bounds
-                val tail = visible.lastOrNull { it.text.contains(marker) }?.bounds
-                viewport != null && tail != null && tail.bottom <= viewport.bottom + 2 &&
-                    tail.bottom > viewport.top && tail.right > viewport.left && tail.left < viewport.right
+                tailInWindow(fixture, marker)
             }
         }
+    }
+
+    private fun tailInWindow(fixture: Fixture, marker: String): Boolean {
+        val visible = nodes()
+        val viewport = visible.firstOrNull { it.description == fixture.description }?.bounds ?: return false
+        val tail = visible.lastOrNull { it.text.contains(marker) }?.bounds ?: return false
+        return tail.bottom <= viewport.bottom + 2 && tail.bottom > viewport.top &&
+            tail.right > viewport.left && tail.left < viewport.right
     }
 
     private fun await(message: String, timeout: Long = 8_000, condition: () -> Boolean) {

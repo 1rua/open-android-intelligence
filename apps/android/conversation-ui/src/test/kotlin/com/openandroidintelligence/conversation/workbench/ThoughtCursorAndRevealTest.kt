@@ -237,6 +237,109 @@ class ThoughtCursorAndRevealTest : ThoughtStreamingUIFixture() {
         assertThoughtToReply(entries, streamingThoughtEntry, thoughtText, replyText, contentView)
     }
 
+    @Test fun 思考恢复尚未追上时收到新分片仍从屏幕进度继续() {
+        val key = "turn_r5:thought:0"
+        val seen = "推".repeat(100)
+        val full = "推".repeat(500)
+        val previous = TimelineReadingPlayback(null) { _, _ -> }
+        previous.prepare(listOf(streamingThought(seen)))
+        previous.thoughtDrawn(key, seen)
+        val entry = mutableStateOf(streamingThought(full).copy(
+            presentation = StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, 2)))
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            MaterialTheme {
+                val current = entry.value
+                val registry = rememberStreamingPresentations(listOf(current), owner = "turn_r5")
+                registry.reading = previous
+                MarkdownThoughtBlockView(TimelineBlock.ThoughtBlock(current.reasoning.first().text, false),
+                    isStreaming = true, thoughtKey = key, presentations = registry)
+            }
+        }
+        compose.mainClock.advanceTimeBy(350)
+        val before = visibleCharText('推').length
+        assertTrue(before in 101..210, "先展示已读前缀和一部分补文，实际 $before")
+        compose.runOnIdle {
+            entry.value = streamingThought(full + "推".repeat(30)).copy(
+                presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 3))
+        }
+        compose.mainClock.advanceTimeBy(200)
+        val after = visibleCharText('推').length
+        assertTrue(after in (before + 1)..(before + 65), "不能因实时分片跳过补文，实际从 $before 到 $after")
+    }
+
+    @Test fun 仍展开的思考从后台返回只补先前看不到的部分() {
+        val key = "turn_r5:thought:0"
+        val entries = mutableStateOf(emptyList<TimelineEntry>())
+        val visible = mutableStateOf(true)
+        val reading = TimelineReadingPlayback(null) { _, _ -> }
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            val current = entries.value
+            val registry = rememberStreamingPresentations(current, "turn", enabled = visible.value)
+            registry.reading = reading
+            MaterialTheme {
+                current.firstOrNull()?.let { entry ->
+                    MarkdownThoughtBlockView(TimelineBlock.ThoughtBlock(entry.reasoning.first().text, false),
+                        isStreaming = true, thoughtKey = key, presentations = registry)
+                }
+            }
+        }
+        compose.mainClock.advanceTimeBy(32)
+        fun accept(count: Int) {
+            val row = streamingThought("推".repeat(count))
+            entries.value = reading.prepare(listOf(row))
+        }
+        compose.runOnIdle { accept(150) }
+        compose.waitUntil(3_000) {
+            compose.mainClock.advanceTimeByFrame()
+            visibleCharText('推').length in 10..149
+        }
+        val seen = visibleCharText('推').length
+        compose.runOnIdle { visible.value = false }
+        compose.mainClock.advanceTimeBy(64)
+        compose.runOnIdle { accept(500) }
+        compose.mainClock.advanceTimeBy(320)
+        compose.runOnIdle { visible.value = true }
+        repeat(15) { compose.mainClock.advanceTimeByFrame(); compose.waitForIdle() }
+        val after = visibleCharText('推').length
+        assertTrue(after in (seen + 1)..(seen + 65), "重新显示前后台进度 $seen 和 $after")
+    }
+
+    @Test fun 收起期间收到的实时思考再展开时从已看位置继续() {
+        val key = "turn_r5:thought:0"
+        val entries = mutableStateOf(emptyList<TimelineEntry>())
+        val reading = TimelineReadingPlayback(null) { _, _ -> }
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            val current = entries.value
+            val registry = rememberStreamingPresentations(current, "thought-toggle")
+            registry.reading = reading
+            MaterialTheme {
+                current.firstOrNull()?.let { entry ->
+                    MarkdownThoughtBlockView(TimelineBlock.ThoughtBlock(entry.reasoning.first().text, false),
+                        isStreaming = true, thoughtKey = key, presentations = registry)
+                }
+            }
+        }
+        compose.mainClock.advanceTimeBy(32)
+        compose.runOnIdle { entries.value = reading.prepare(listOf(streamingThought("推".repeat(100)))) }
+        compose.waitUntil(3_000) {
+            compose.mainClock.advanceTimeByFrame()
+            visibleCharText('推').length == 100
+        }
+        compose.onNodeWithText("正在思考", substring = true).performClick()
+        compose.runOnIdle { entries.value = reading.prepare(listOf(streamingThought("推".repeat(420)))) }
+        compose.mainClock.advanceTimeBy(6_000)
+        compose.onNodeWithText("正在思考", substring = true).performClick()
+        compose.waitUntil(3_000) {
+            compose.mainClock.advanceTimeByFrame()
+            visibleCharText('推').isNotEmpty()
+        }
+        val reopened = visibleCharText('推').length
+        assertTrue(reopened in 100..150, "再次展开的首段只应包含此前看过的 100 字及少量续写，实际为 $reopened 字")
+    }
+
     private fun streamingThought(thoughtText: String): TimelineEntry {
         return TimelineEntry(
             key = "turn_r5",
@@ -317,7 +420,10 @@ class ThoughtCursorAndRevealTest : ThoughtStreamingUIFixture() {
                 ),
             )
         }
-        compose.mainClock.advanceTimeBy(400)
+        compose.mainClock.advanceTimeBy(150)
+        compose.waitForIdle()
+        assertTrue(visibleCharText('回').length in 1 until replyText.length)
+        compose.mainClock.advanceTimeBy(420)
         compose.waitForIdle()
 
         assertEquals(replyText, visibleCharText('回'))

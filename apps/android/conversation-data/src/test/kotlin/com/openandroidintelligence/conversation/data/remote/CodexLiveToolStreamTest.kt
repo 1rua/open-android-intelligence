@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
@@ -15,7 +16,10 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.schema.JsonValue
+import java.io.IOException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
@@ -26,6 +30,90 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CodexLiveToolStreamTest {
+    @Test fun `存储短暂失败后仍按顺序发布并合并等待期间的连续分片`() = runTest {
+        val channel = Wire()
+        val local = RemoteLocalIds.encode(THREAD)
+        val endpoint = AgentEndpoint(
+            EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin), "account", "host", BackendId("codex"), "workspace"),
+            "工作区",
+        )
+        val saved = mutableListOf<String>()
+        val delivered = mutableListOf<String>()
+        val release = CompletableDeferred<Unit>()
+        var attempts = 0
+        fun reply(event: VerifiedConversationEvent): String? {
+            val message = (event as? VerifiedConversationEvent.TimelineUpsert)?.message ?: return null
+            return (message.parts.singleOrNull() as? MessagePart.Text)?.value?.takeIf { message.id == "live" }
+        }
+        val repository = RemoteConversationRepository(CodexSessionCarrier(channel), RemoteWorkspace(endpoint, "/workspace"),
+            backgroundScope, { local }, commitEvent = { event, checkpoint ->
+                reply(event)?.let { text ->
+                    assertTrue(checkpoint)
+                    if (++attempts == 1) throw IOException("模拟首次写入失败")
+                    release.await()
+                    saved.add(text)
+                }
+            }, onEvent = { _, event ->
+                reply(event)?.let {
+                    assertTrue("交付前必须已持久化到该位置", saved.last().startsWith(it))
+                    delivered.add(it)
+                }
+            })
+        try {
+            repository.submitMessage(local, OutgoingMessage(ClientMessageId("request"), "查询"))
+            runCurrent()
+            deliver(channel, "turn/started", "turn" to obj("id" to TURN))
+            val chunks = "甲乙丙丁戊己庚辛"
+            for (char in chunks) deliver(channel, "item/agentMessage/delta", "itemId" to "live", "delta" to char.toString())
+            assertTrue(delivered.isEmpty())
+            release.complete(Unit)
+            advanceTimeBy(5_000)
+            runCurrent()
+            assertEquals(chunks.indices.map { chunks.take(it + 1) }, delivered)
+            assertEquals(chunks, saved.last())
+            assertTrue("同一回复积压的分片应合并保存", saved.size < delivered.size)
+            deliver(channel, "item/completed", "item" to obj("id" to "live", "type" to "agentMessage", "text" to "最终正文"))
+            assertEquals("最终正文", saved.last())
+            assertEquals("最终正文", delivered.last())
+        } finally {
+            release.complete(Unit)
+            repository.close()
+        }
+    }
+
+    @Test fun `连续四次本地提交失败后可重新开流且不重发问题`() = runTest {
+        val channel = Wire()
+        val local = RemoteLocalIds.encode(THREAD)
+        val endpoint = AgentEndpoint(
+            EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin), "account", "host", BackendId("codex"), "workspace"),
+            "工作区",
+        )
+        var failures = 0
+        val delivered = mutableListOf<String>()
+        val repository = RemoteConversationRepository(CodexSessionCarrier(channel), RemoteWorkspace(endpoint, "/workspace"),
+            backgroundScope, { local }, commitEvent = { event, _ ->
+                if (event is VerifiedConversationEvent.TimelineUpsert && event.message.id == "blocked") {
+                    failures++
+                    throw IOException("模拟磁盘写入失败")
+                }
+            }, onEvent = { _, event -> if (event is VerifiedConversationEvent.TimelineUpsert) delivered += event.message.id })
+        try {
+            repository.submitMessage(local, OutgoingMessage(ClientMessageId("q"), "测试"))
+            runCurrent()
+            val first = channel.streamId
+            deliver(channel, "item/agentMessage/delta", "itemId" to "blocked", "delta" to "未保存")
+            advanceTimeBy(5_000)
+            runCurrent()
+            assertEquals(4, failures)
+            assertTrue("写入失败不能广播", "blocked" !in delivered)
+            repository.ensureFollow(local)
+            assertTrue("应建立新订阅", first != channel.streamId)
+            deliver(channel, "item/agentMessage/delta", "itemId" to "next", "delta" to "恢复")
+            assertTrue("恢复后能继续接收", "next" in delivered)
+            assertEquals(1, channel.promptCount)
+        } finally { repository.close() }
+    }
+
     @Test fun `原生工具完成帧通过事件去重后在回合结束前更新原步骤`() = runTest {
         val channel = Wire()
         val local = RemoteLocalIds.encode(THREAD)
@@ -286,9 +374,11 @@ class CodexLiveToolStreamTest {
         override val capabilities = setOf("codex.appserver.v1")
         override val events = MutableSharedFlow<RemoteRpcEvent>()
         lateinit var streamId: String
+        var promptCount = 0
 
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
             if (method == "codex.app.stream.open") streamId = params.requiredText("streamId")
+            if (params.text("method") == "turn/start") promptCount++
             return if (params.text("method") == "turn/start") obj("turn" to obj("id" to TURN)) else obj()
         }
 

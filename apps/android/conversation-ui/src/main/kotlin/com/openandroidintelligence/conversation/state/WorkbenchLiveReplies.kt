@@ -84,13 +84,24 @@ private fun WorkbenchSession.settleTerminalReceipt(
 
 internal suspend fun WorkbenchSession.applyTimelineUpsert(event: VerifiedConversationEvent.TimelineUpsert, route: ActiveConversationEvent): Boolean {
     val threadId = route.threadId
-    if (ignoreRetiredStream(threadId, event.message)) return false
-    val rawMessage = withLatestMessageStatus(event.message)
-    if (rawMessage.conversationId?.value?.let { it != threadId } == true) {
+    if (event.message.conversationId?.value?.let { it != threadId } == true) {
         refreshThreads()
         return false
     }
-    val message = projectLiveUpsert(event, route, rawMessage) ?: return false
+    // 快照可能先显示修订后的正文，仍须按各自修订号撤下被替换的临时气泡。
+    var retracted = false
+    event.projectionRetractions.forEach { (id, revision) ->
+        if (retractMirroredProjection(id, revision)) retracted = true
+    }
+    if (applyCurrentUpsert(event, route)) return true
+    if (retracted) republishFilteredTimeline(route)
+    return retracted
+}
+
+private suspend fun WorkbenchSession.applyCurrentUpsert(event: VerifiedConversationEvent.TimelineUpsert, route: ActiveConversationEvent): Boolean {
+    val threadId = route.threadId
+    if (ignoreRetiredStream(threadId, event.message)) return false
+    val message = projectLiveUpsert(event, route, withLatestMessageStatus(event.message)) ?: return false
     val reply = LiveTimelineMessage(message, message.isFailureDiagnostic())
     if (!reply.failureDiagnostic) maybeArmCreationGrace(message.conversationId?.value, message)
     if (reply.isUser && startsLegacyTurn(threadId, message)) beginLegacyTurn(threadId)
@@ -180,7 +191,6 @@ private fun WorkbenchSession.ingestLiveUpsert(event: VerifiedConversationEvent.T
     val message = reply.message
     if (reply.isUser) timelineEvents.removeLocalEchoes(message, authoritativeMessageIds)
     val ingested = ingestMirroredMessage(route.threadId, message, event.revision, event.presentationOrigin) ?: return
-    event.projectionRetractions.forEach { (id, revision) -> retractMirroredProjection(id, revision) }
     // 首屏动画会按快照处理，失败来源仍以原事件为准。
     val openingLive = openingHistoryEpoch == route.epoch && event.presentationOrigin == StreamPresentationOrigin.LIVE
     if (openingLive && ingested.isFailureDiagnostic()) openingLiveFailureMessageIds += ingested.id

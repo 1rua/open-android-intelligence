@@ -61,7 +61,7 @@ private fun RemoteRuntime.buildAssistantController(
     val online = surfaceRepository?.openSurface(active::get) ?: return null
     val ownedScope = CoroutineScope(scope.coroutineContext + owner)
     val repo = HotSwappableConversationRepository(OfflineMirrorRepository(mirror), ownedScope, StreamHealth.LIVE)
-        .apply { attachOnline(MirroredConversationRepository(online, mirror, media)) }
+        .apply { attachOnline(MirroredConversationRepository(online, mirror, media, eventCommitsByDelegate = true)) }
     val catalog = HotSwappableCommandCatalogRepository { RemoteSessionException("COMMANDS_UNAVAILABLE_OFFLINE") }
         .apply { attach(online.commandCatalog) }
     val surface = AssistantSurface(active, repo, catalog, online)

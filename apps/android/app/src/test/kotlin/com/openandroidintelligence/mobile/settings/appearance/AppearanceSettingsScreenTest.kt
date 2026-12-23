@@ -88,10 +88,11 @@ class AppearanceSettingsScreenTest {
             assertTrue(settings.dynamicIconColor)
             assertTrue(settings.reduceMotion)
         }
+        compose.onNodeWithText("震动反馈").performScrollTo().assertIsOn()
     }
 
     @Test
-    fun streamingHapticFeedbackHasExactCopyAndUpdatesImmediately() {
+    fun streamingHapticFeedbackIsOnByDefaultAndKeepsItsCopy() {
         var settings by mutableStateOf(AppearanceSettings())
         compose.setContent {
             MaterialTheme {
@@ -109,15 +110,13 @@ class AppearanceSettingsScreenTest {
             }
         }
 
-        compose.onNodeWithText("震动反馈").performScrollTo().assertExists()
+        val haptic = compose.onNodeWithText("震动反馈").performScrollTo().assertIsOn()
         compose.onNodeWithText("输出时伴随轻微震动触觉反馈").performScrollTo().assertExists()
         assertEquals(1, compose.onAllNodesWithText("震动反馈").fetchSemanticsNodes().size)
+        haptic.performClick().assertIsOff()
         compose.runOnIdle { assertFalse(settings.streamingHapticFeedback) }
-
-        compose.onNodeWithText("震动反馈").performScrollTo().performClick()
+        haptic.performClick().assertIsOn()
         compose.runOnIdle { assertTrue(settings.streamingHapticFeedback) }
-        compose.onNodeWithText("震动反馈").performScrollTo().performClick()
-        compose.runOnIdle { assertFalse(settings.streamingHapticFeedback) }
     }
 
     @Test
@@ -228,12 +227,12 @@ class AppearanceSettingsScreenTest {
         }
         val switch = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Switch)
         val reduce = compose.onNodeWithText("减少动画").performScrollTo().assert(switch).assertIsOff()
-        val haptic = compose.onNodeWithText("震动反馈").performScrollTo().assert(switch).assertIsOff()
+        val haptic = compose.onNodeWithText("震动反馈").performScrollTo().assert(switch).assertIsOn()
         val first = reduce.fetchSemanticsNode().touchBoundsInRoot
         val second = haptic.fetchSemanticsNode().touchBoundsInRoot
         assertEquals("两行开关需保留官方分组间隔", 2f, second.top - first.bottom, 0.5f)
         reduce.performClick().assertIsOn()
-        haptic.performClick().assertIsOn()
+        haptic.performClick().assertIsOff()
         compose.runOnIdle { assertEquals(2, calls) }
     }
 

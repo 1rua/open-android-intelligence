@@ -184,6 +184,82 @@ class NativeDecisionTimelineRepositoryTest {
         }
     }
 
+    @Test fun `Harness 分段回复在仓储重建后以新归档替换决策后的旧尾段`() = runTest {
+        val before = savedAttemptAcrossDecision()
+        val prefix = before.single { it.endsExecutionSegment }
+        val tail = before.single { !it.endsExecutionSegment }
+        withRepository("harness", before) { repository, host, events ->
+            host.harnessSnapshot(3, null, textArchive(3))
+            runCurrent()
+            val replacement = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
+                .single { it.message.id == "final-after-decision" }
+            assertEquals(setOf(tail.id), replacement.projectionRetractions.keys)
+            assertEquals(listOf(MessagePart.Text("新答复")), replacement.message.parts)
+            val retained = (before.map { savedRow(it) } + events).currentTimelineRows()
+            assertEquals(listOf(prefix.id, "final-after-decision"), retained.map { it.id })
+            assertEquals(prefix.parts, retained.first().parts)
+
+            host.history = listOf(textArchive(3))
+            val replayed = repository.timeline(localThread, PageRequest())
+            assertEquals(listOf(MessagePart.Text("新答复")), replayed.messages.single { it.id == "final-after-decision" }.parts)
+            assertEquals(setOf(tail.id), replayed.projectionRetractions.keys)
+
+            // 再次冷重开时，已替换的归档仍只显示提问后的内容。
+            val archived = replayed.messages.single { it.id == "final-after-decision" }
+            withRepository("harness", listOf(prefix, archived)) { next, restored, _ ->
+                restored.history = listOf(textArchive(3))
+                val rows = next.timeline(localThread, PageRequest()).messages
+                assertEquals(listOf(MessagePart.Text("新答复")), rows.single { it.id == archived.id }.parts)
+            }
+        }
+    }
+
+    @Test fun `Harness 重建后同一次活跃尝试继续从原尾段接受完整快照`() = runTest {
+        val before = savedAttemptAcrossDecision()
+        val prefix = before.single { it.endsExecutionSegment }
+        val tail = before.single { !it.endsExecutionSegment }
+        withRepository("harness", before) { _, host, events ->
+            host.harnessSnapshot(2, obj(
+                "attemptId" to "decision-attempt", "turn" to 1, "step" to 1,
+                "startedAfterSeq" to 1, "nextIndex" to 2,
+                "stream" to listOf(
+                    obj("type" to "text-chunks", "index" to 0, "texts" to listOf("请确认")),
+                    obj("type" to "text-chunks", "index" to 1, "texts" to listOf("新答复")),
+                ),
+            ))
+            runCurrent()
+            val retained = (before.map { savedRow(it) } + events).currentTimelineRows()
+            assertEquals(listOf(prefix.id, tail.id), retained.map { it.id })
+            assertEquals(prefix.parts, retained.first().parts)
+            assertTrue(retained.first().endsExecutionSegment)
+            assertEquals(listOf(MessagePart.Text("新答复")), retained.last().parts)
+        }
+    }
+
+    private suspend fun TestScope.savedAttemptAcrossDecision(): List<TimelineMessage> {
+        var saved = emptyList<TimelineMessage>()
+        withRepository("harness") { repository, host, events ->
+            host.harnessStart()
+            host.harnessAttemptStart()
+            host.harnessAttemptText(0, 0, "请确认")
+            runCurrent()
+            host.harnessQuestion()
+            runCurrent()
+            val question = repository.observeAgentQuestions(localThread).first().single()
+            val reply = AgentQuestionAction.Answer(listOf(AgentQuestionAnswer("continue", listOf("继续"))))
+            assertTrue(repository.submitQuestionAction(localThread, question.id, reply))
+            host.harnessAttemptText(1, 1, "旧答复")
+            runCurrent()
+            saved = events.currentTimelineRows()
+            assertEquals(listOf("请确认", "旧答复"), saved.flatMap { it.parts }.filterIsInstance<MessagePart.Text>().map { it.value })
+        }
+        return saved
+    }
+
+    private fun savedRow(message: TimelineMessage) = VerifiedConversationEvent.TimelineUpsert(
+        "saved:${message.id}", message.timestamp, requireNotNull(message.contentRevision), message,
+    )
+
     @Test fun `Harness 冷重开保留被后续独立调用隔开的原工具位置`() = runTest {
         withRepository("harness") { repository, host, events ->
             host.history = listOf(
@@ -264,6 +340,7 @@ class NativeDecisionTimelineRepositoryTest {
 
     private suspend fun TestScope.withRepository(
         backend: String,
+        prior: List<TimelineMessage> = emptyList(),
         test: suspend (RemoteConversationRepository, Host, List<VerifiedConversationEvent>) -> Unit,
     ) {
         val host = Host()
@@ -278,7 +355,7 @@ class NativeDecisionTimelineRepositoryTest {
             scope.hostDeviceId, BackendId(backend), "workspace")
         val events = mutableListOf<VerifiedConversationEvent>()
         val repository = RemoteConversationRepository(carrier, RemoteWorkspace(AgentEndpoint(key, "工作区"), "/fixture"),
-            backgroundScope, { localThread }, onEvent = { _, event -> events += event })
+            backgroundScope, { localThread }, onEvent = { _, event -> events += event }, readPriorStreams = { prior })
         try {
             repository.timeline(localThread, PageRequest())
             runCurrent()
@@ -315,7 +392,7 @@ class NativeDecisionTimelineRepositoryTest {
         }
 
         suspend fun harness(endpoint: String, frame: JsonValue) {
-            events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to streams.getValue(endpoint), "value" to frame)))
+            events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to streams.getValue(endpoint), "hasValue" to true, "value" to frame)))
         }
 
         suspend fun harnessStart() {
@@ -347,6 +424,11 @@ class NativeDecisionTimelineRepositoryTest {
         )
 
         suspend fun harnessAttemptArchive(sequence: Int) = harness("session/follow", attemptArchive(sequence))
+
+        suspend fun harnessSnapshot(cursor: Int, active: JsonValue?, vararg records: JsonValue) = harness("session/follow", obj(
+            "type" to "snapshot", "cursor" to cursor, "records" to records.toList(),
+            "assistantStream" to if (active == null) obj("revision" to 2) else obj("revision" to 2, "activeAttempt" to active),
+        ))
 
         suspend fun harnessAttemptEnd(sequence: Int, index: Int = 4) = harnessStream(
             "type" to "end", "index" to index,
@@ -380,6 +462,15 @@ class NativeDecisionTimelineRepositoryTest {
         const val nativeThread = "decision-thread"
         const val nativeTurn = "decision-turn"
         val localThread = RemoteLocalIds.encode(nativeThread)
+
+        fun textArchive(sequence: Int) = durableFrame(
+            sequence, "assistant/message", "turn" to 1, "step" to 1, "message" to obj(
+                "id" to "final-after-decision", "role" to "assistant", "content" to listOf(
+                    obj("type" to "text", "text" to "请确认"),
+                    obj("type" to "text", "text" to "新答复"),
+                ),
+            ),
+        )
 
         fun attemptArchive(sequence: Int) = durableFrame(
             sequence, "assistant/message", "turn" to 1, "step" to 1, "message" to obj(

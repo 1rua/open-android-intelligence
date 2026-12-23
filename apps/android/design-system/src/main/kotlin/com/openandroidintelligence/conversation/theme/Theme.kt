@@ -58,7 +58,7 @@ fun OpenAndroidIntelligenceTheme(
     dynamicColor: Boolean = true,
     palette: ThemePalette = ThemePalette.EMBER,
     reduceMotion: Boolean = false,
-    streamingHapticFeedback: Boolean = false,
+    streamingHapticFeedback: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     val target = resolveAppColorScheme(LocalContext.current, darkTheme, dynamicColor, palette)

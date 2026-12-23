@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.remote.AgentEndpoint
 import com.openandroidintelligence.conversation.remote.BackendId
@@ -193,6 +194,24 @@ class HarnessReplyIdentityTest {
         }
     }
 
+    @Test fun `断线重建仓储后以较新完整快照撤下旧连接已保存的临时回复`() = runTest {
+        val prior = mutableListOf<TimelineMessage>()
+        withRepository { _, host, events ->
+            host.startReply()
+            runCurrent()
+            prior += events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+        }
+        withRepository(prior) { _, host, events ->
+            host.emit(snapshot(2, null))
+            runCurrent()
+            assertTrue(events.none { it is VerifiedConversationEvent.TimelineTombstoned })
+            host.emit(snapshot(3, null, answer(3, "durable", turn = 1, step = 1)))
+            runCurrent()
+            val archive = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single { it.message.id == "durable" }
+            assertEquals(setOf("remote-stream:attempt-1"), archive.projectionRetractions.keys)
+        }
+    }
+
     @Test fun `读到同一步的新归档时先保留流式回复直到收到归档回执`() = runTest {
         withRepository { repository, host, events ->
             host.startReply()
@@ -270,6 +289,7 @@ class HarnessReplyIdentityTest {
     }
 
     private suspend fun TestScope.withRepository(
+        prior: List<TimelineMessage> = emptyList(),
         test: suspend (RemoteConversationRepository, Host, List<VerifiedConversationEvent>) -> Unit,
     ) {
         val host = Host()
@@ -278,7 +298,7 @@ class HarnessReplyIdentityTest {
         val workspace = RemoteWorkspace(AgentEndpoint(key, "工作区"), "/fixture", setOf(sessionId))
         val events = mutableListOf<VerifiedConversationEvent>()
         val repository = RemoteConversationRepository(HarnessSessionCarrier(host), workspace, backgroundScope,
-            { conversationId }, onEvent = { _, event -> events += event })
+            { conversationId }, onEvent = { _, event -> events += event }, readPriorStreams = { prior })
         try {
             repository.timeline(conversationId, PageRequest())
             test(repository, host, events)
@@ -312,7 +332,7 @@ class HarnessReplyIdentityTest {
             }
 
         suspend fun emit(frame: JsonValue) {
-            events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to followId, "value" to frame)))
+            events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to followId, "hasValue" to true, "value" to frame)))
         }
 
         suspend fun startReply() {

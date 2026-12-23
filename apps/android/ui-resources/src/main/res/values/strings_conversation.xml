@@ -386,6 +386,8 @@
     <string name="conv_state_stage_init_default">本机初始化</string>
     <string name="conv_state_init_failed">登录已成功，但 App 未能完成%1$s的初始化。账号资料和历史记录已保留，请更新 App 后重试；若持续发生，请查看手机上的连接诊断。</string>
     <string name="conv_state_local_save_failed">会话记录保存失败，同步已暂停。请检查存储空间后重新进入会话重试；暂勿重复发送原消息。</string>
+    <string name="conv_state_reading_progress_read_failed">无法恢复上次的阅读位置。会话内容仍可查看。</string>
+    <string name="conv_state_reading_progress_write_failed">未能保存当前阅读位置。下次打开会话时可能需要重新阅读部分内容。</string>
     <string name="conv_state_sync_data_unprocessed">会话同步数据未能处理，本机记录已保留。请重新进入会话重试；若持续失败，请检查 App 与 Core 的版本兼容性。</string>
     <string name="conv_state_device_key_upgrade">设备认证已修复，请重新登录一次以更新设备公钥。</string>
     <string name="conv_state_master_key_unavailable">主密钥不可用，暂时无法保存附件或发送消息。请重启服务。若仍未恢复，请联系管理员检查密钥文件的路径、所有者与权限。</string>

@@ -54,13 +54,14 @@ internal fun WorkbenchSession.displayOrigin(
     generationId: String? = null,
     clientId: String? = null,
 ): StreamPresentationOrigin {
-    val timeline = mutableState.value.timeline
-    if (origin == StreamPresentationOrigin.SNAPSHOT || threadId != activeThreadId ||
-        unverifiedRecentHistoryEpoch == threadEpoch || !timeline.isTimelinePublished() ||
+    if (origin == StreamPresentationOrigin.SNAPSHOT || !canPresentLiveUpdate(threadId) ||
         wasVisibleOnOpening(messageId, generationId, clientId)
     ) return StreamPresentationOrigin.SNAPSHOT
     return origin
 }
+
+internal fun WorkbenchSession.canPresentLiveUpdate(threadId: String): Boolean =
+    threadId == activeThreadId && unverifiedRecentHistoryEpoch != threadEpoch && mutableState.value.timeline.isTimelinePublished()
 
 private fun WorkbenchSession.wasVisibleOnOpening(messageId: String?, generationId: String?, clientId: String?): Boolean =
     messageId?.let { "message:$it" in openingPresentationIdentities } == true ||

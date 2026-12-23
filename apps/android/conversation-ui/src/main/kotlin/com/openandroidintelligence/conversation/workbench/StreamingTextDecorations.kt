@@ -36,7 +36,7 @@ internal val LocalStreamingDecoration = staticCompositionLocalOf<StreamingDecora
 internal val LocalMarkdownBlockSource = staticCompositionLocalOf<MarkdownSourceText?> { null }
 internal val LocalMarkdownLeafSource = staticCompositionLocalOf<MarkdownSourceText?> { null }
 
-private const val TextFadeMillis = 120L
+private const val TextFadeMillis = 165L
 private const val CursorTrailMillis = 160L
 private const val MaximumFadeBatches = 8
 
@@ -280,6 +280,8 @@ private fun androidx.compose.ui.graphics.drawscope.ContentDrawScope.drawStreamin
     state: StreamingDecorationState, primary: androidx.compose.ui.graphics.Color, lineWidth: Float,
 ) {
     drawContent()
+    // 连续推进时下一帧可能已换批次，直接用刚画完的布局判定可见性。离屏批次仍由帧回调丢弃。
+    state.consumeVisibleBatch(state.presentation.batchId)
     state.invalidation
     state.frameMillis
     if (!state.presentation.active) return
@@ -352,7 +354,13 @@ private fun atomicAlpha(state: StreamingDecorationState, start: Int): Float {
     val batch = state.batches.lastOrNull { start in it.sourceStart until it.sourceEnd }
     if (state.presentation.reduceMotion || batch == null) return 1f
     val age = ((state.currentClockMillis() - batch.enteredAt).toFloat() / TextFadeMillis).coerceIn(0f, 1f)
-    return 0.45f + 0.55f * age
+    return fadeOpacity(batch, age)
+}
+
+// 让首字立即可辨，后续文字沿已确认的预览曲线由浅到深，首尾都平缓。
+private fun fadeOpacity(batch: StreamingFadeBatch, age: Float): Float {
+    val initial = if (batch.sourceStart == 0) 0.5f else 0.085f
+    return initial + (1f - initial) * age * age * (3f - 2f * age)
 }
 
 /** 已排版 Text 的唯一范围绘制器：保留原 Text 的选择、链接和无障碍节点。 */
@@ -431,7 +439,7 @@ private fun fadeText(
                         }
                     }
                     paths.forEach { path ->
-                        drawPath(path, mask.copy(alpha = 0.55f * (1f - age)), blendMode = BlendMode.DstOut)
+                        drawPath(path, mask.copy(alpha = 1f - fadeOpacity(batch, age)), blendMode = BlendMode.DstOut)
                     }
                 }
             }

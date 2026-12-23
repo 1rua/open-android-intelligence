@@ -460,11 +460,11 @@ class HarnessGenerationHistoryTest {
         }
 
         suspend fun emit(frame: JsonValue) {
-            events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to followId, "value" to frame)))
+            events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to followId, "hasValue" to true, "value" to frame)))
         }
 
         suspend fun emitEvent(frame: JsonValue) {
-            events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to eventsId, "value" to frame)))
+            events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to eventsId, "hasValue" to true, "value" to frame)))
         }
 
         suspend fun ask(id: String) = emitEvent(obj(
