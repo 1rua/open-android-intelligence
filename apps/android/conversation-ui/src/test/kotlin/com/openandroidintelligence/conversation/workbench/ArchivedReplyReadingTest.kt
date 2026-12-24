@@ -54,6 +54,25 @@ class ArchivedReplyReadingTest {
         assertEquals(0, restored.last().presentation?.resumeOffset)
     }
 
+    @Test fun `过程和终答开头相同时只扣除已读的过程文字`() {
+        val previous = reply("remote-acp-stream:attempt", "好。好。完成", 4).copy(localPlaceholder = true)
+        val progress = reply("p", "好。", 4).copy(replyPhase = ReplyPhase.PROGRESS)
+        val answer = reply("a", "好。完成", 5).copy(replyPhase = ReplyPhase.FINAL)
+        val restored = reopen(previous, 2).prepare(listOf(progress, answer))
+        assertEquals(0, restored.last().presentation?.resumeOffset)
+    }
+
+    @Test fun `首段沿用原顺序号先完成排版也不影响终答续读`() {
+        val previous = reply("remote-acp-stream:attempt", "先查。已完成", 4).copy(localPlaceholder = true)
+        val progress = reply("p", "先查。", 4)
+        val answer = reply("a", "已完成", 5)
+        val reading = reopen(previous, 4)
+        reading.prepare(listOf(progress, answer))
+        assertEquals(1, reading.visibleOffset(answer))
+        reading.drawn(progress, progress.text.length)
+        assertEquals(1, reading.visibleOffset(answer))
+    }
+
     @Test fun `跨轮同文或前文被修订时不继承聚合回复的阅读进度`() {
         val previous = reply("remote-acp-stream:attempt", "progressanswer", 4).copy(localPlaceholder = true)
         val progress = reply("p", "progress", 9)

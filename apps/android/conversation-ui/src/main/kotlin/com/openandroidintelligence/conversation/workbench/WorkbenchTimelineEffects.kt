@@ -236,14 +236,14 @@ private fun ObserveReadingAnchor(
     readingPosition: TimelineReadingPosition,
     displayItems: List<TimelineDisplayItem>,
 ) {
-    val displayKeySet = remember(displayItems) { displayItems.mapTo(hashSetOf()) { it.key } }
-    val currentDisplayKeys by rememberUpdatedState(displayKeySet)
+    val currentRows by rememberUpdatedState(remember(displayItems) { displayItems.associateBy { it.key } })
     LaunchedEffect(readingPosition) {
         snapshotFlow {
-            readingPosition.listState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
-                val key = item.key as? String
-                key != null && key in currentDisplayKeys
-            }?.let { item -> TimelineReadingAnchor(item.key as String, -item.offset) }
+            readingPosition.listState.layoutInfo.visibleItemsInfo.firstNotNullOfOrNull { item ->
+                val row = currentRows[item.key as? String] ?: return@firstNotNullOfOrNull null
+                val reply = (row as? TimelineDisplayItem.Single)?.takeUnless { it.isProcessReply }
+                TimelineReadingAnchor(row.key, -item.offset, reply?.entry?.key)
+            }
         }.distinctUntilChanged().collect { anchor ->
             if (anchor != null) readingPosition.anchor = anchor
         }
@@ -347,18 +347,12 @@ private fun ApplyInitialReadingPosition(state: WorkbenchUiState, handles: Workbe
                 else firstHistoryTarget(handles.displayItems, openingKeys)
             if (target > 0) handles.scrollToReply(target, savedAnchor)
         } else if (savedAnchor != null) {
-            val index = handles.displayItems.indexOfFirst { it.key == savedAnchor.key }
+            val index = handles.displayItems.indexOfFirst { savedAnchor.matches(it, handles.presentations.reading) }
             if (index >= 0) handles.listState.requestScrollToItem(index + 1, savedAnchor.offset)
         }
         handles.readingPosition.opened = true
         applied = true
     }
-}
-
-// 一条长回复可占多屏。只在切回同一条时保留行内位置，避免跳回这一条的开头。
-private fun WorkbenchTimelineHandles.scrollToReply(target: Int, anchor: TimelineReadingAnchor?) {
-    val offset = anchor?.takeIf { it.key == displayItems.getOrNull(target - 1)?.key }?.offset
-    listState.requestScrollToItem(target, offset ?: 0)
 }
 
 private fun firstHistoryTarget(items: List<TimelineDisplayItem>, openingKeys: Set<String>): Int {
@@ -445,6 +439,7 @@ internal fun rememberTailGrowthFollow(handles: WorkbenchTimelineHandles, reduced
     val dragged = handles.timelineDragged
     return { key, height ->
         val delta = growth.measure(key, height)
+        position.restoreMeasuredTail(key, height, handles.lastItemIndex)
         if (delta > 0 && position.followLatest.value && !dragged.value) {
             growth.distance += delta
             if (growth.job?.isActive != true) {

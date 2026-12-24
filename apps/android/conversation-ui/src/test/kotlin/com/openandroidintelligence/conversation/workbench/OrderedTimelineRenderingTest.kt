@@ -19,6 +19,7 @@ import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.MessageReasoning
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
+import com.openandroidintelligence.conversation.model.ReplyPhase
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.state.TimelineEntry
@@ -364,7 +365,9 @@ class OrderedTimelineRenderingTest : UnifiedExecutionTimelineOrderFixture() {
             orderSequence = 2L,
         )
 
-        val items = TimelineDisplayModel().build(listOf(msgCompleted, trailingToolFact), GenerationState.COMPLETED)
+        assertUnlabelledToolOrder(msgCompleted, trailingToolFact)
+        val final = msgCompleted.copy(replyPhase = ReplyPhase.FINAL)
+        val items = TimelineDisplayModel().build(listOf(final, trailingToolFact), GenerationState.COMPLETED)
         assertEquals(1, items.size, "同回合后置工具事实必须归并入同一执行段而非拆到最终回答下方")
         val run = (items.single() as TimelineDisplayItem.Execution).run
         assertTrue(run.hasFinalAnswer)
@@ -378,6 +381,16 @@ class OrderedTimelineRenderingTest : UnifiedExecutionTimelineOrderFixture() {
                 }
             },
         )
+    }
+
+    private fun assertUnlabelledToolOrder(msgCompleted: TimelineEntry, trailingToolFact: TimelineEntry) {
+        // 先发的消息只有明确成为终答时才允许把随后到达的无来源工具归入前面的过程。
+        val rows = TimelineRowPresentation().separateAnswers(
+            TimelineDisplayModel().build(listOf(msgCompleted, trailingToolFact), GenerationState.COMPLETED),
+        )
+        assertEquals(3, rows.size)
+        assertTrue((rows[1] as TimelineDisplayItem.Single).isProcessReply)
+        assertEquals(1, (rows[2] as TimelineDisplayItem.Execution).run.toolCallCount)
     }
 
     @Test

@@ -3,6 +3,7 @@ package com.openandroidintelligence.conversation.workbench
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -36,6 +37,7 @@ import org.robolectric.annotation.GraphicsMode
 class WorkbenchScrollToLatestTest {
     @get:Rule val compose = createComposeRule()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mounted = mutableStateOf(true)
     private val events = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 4)
 
     @After fun close() { scope.cancel() }
@@ -71,17 +73,45 @@ class WorkbenchScrollToLatestTest {
         compose.onNodeWithText(retry).assertIsDisplayed()
     }
 
-    @Test fun 切回已滚到末尾的长回复时不应跳回第一段() {
+    @Test fun 工作台重建后沿用已读长文的尾部位置() {
         val controller = openConversation()
+        timeline().performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 100_000f) }
+        compose.onNodeWithText("最新回复结尾").assertIsDisplayed()
+        compose.runOnIdle { mounted.value = false }
+        compose.waitForIdle()
+        assertTrue(controller.cachedReadingProgress("thread")?.marks?.any { it.key == "latest" && it.offset > 0 } == true)
+        compose.runOnIdle { mounted.value = true }
+        compose.waitForIdle()
+        compose.onNodeWithText("最新回复结尾").assertIsDisplayed()
+        compose.onNodeWithText("最新回复开头").assertIsNotDisplayed()
+    }
+
+    @Test fun 切回已滚到末尾的长回复时不应跳回第一段() = assertReopenLongReply("latest")
+
+    @Test fun 长回复在后台从临时消息变成正式消息后仍保留行内位置() = assertReopenLongReply("remote-stream:attempt")
+
+    @Test fun 另一轮同文不继承已归档长回复的滚动位置() = assertReopenLongReply("remote-stream:attempt", true)
+
+    private fun assertReopenLongReply(initialKey: String, newTurn: Boolean = false) {
+        var key = initialKey
+        val controller = openConversation(latestKey = { key }, latestTurn = { if (newTurn && key == "latest") "other" else "turn" })
         compose.onNodeWithText("最新回复开头").assertIsDisplayed()
         timeline().performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 100_000f) }
         compose.onNodeWithText("最新回复结尾").assertIsDisplayed()
         compose.runOnIdle { controller.openThread("other") }
         compose.waitForIdle()
-        compose.runOnIdle { controller.openThread("thread") }
+        compose.runOnIdle {
+            key = "latest"
+            controller.openThread("thread")
+        }
         compose.waitForIdle()
-        compose.onNodeWithText("最新回复结尾").assertIsDisplayed()
-        compose.onNodeWithText("最新回复开头").assertIsNotDisplayed()
+        if (newTurn) {
+            compose.onNodeWithText("最新回复开头").assertIsDisplayed()
+            compose.onNodeWithText("最新回复结尾").assertIsNotDisplayed()
+        } else {
+            compose.onNodeWithText("最新回复结尾").assertIsDisplayed()
+            compose.onNodeWithText("最新回复开头").assertIsNotDisplayed()
+        }
     }
 
     @Test fun scrollingWithinALongLatestReplyKeepsTheButtonHidden() {
@@ -176,6 +206,8 @@ class WorkbenchScrollToLatestTest {
     private fun openConversation(
         releaseLastPage: CompletableDeferred<Unit>? = null,
         historyFailure: String? = null,
+        latestKey: () -> String = { "latest" },
+        latestTurn: () -> String? = { null },
     ): WorkbenchController {
         val history = (1..HistoryCount).map { index ->
             TimelineMessage(
@@ -185,8 +217,8 @@ class WorkbenchScrollToLatestTest {
                 timestamp = index.toLong(),
             )
         }
-        val latest = TimelineMessage(
-            id = "latest",
+        fun latest() = TimelineMessage(
+            id = latestKey(), generationId = latestTurn(),
             sender = "assistant",
             parts = listOf(MessagePart.Text(
                 "最新回复开头\n\n" + (1..60).joinToString("\n\n") { "最新回复第 $it 段" } + "\n\n最新回复结尾",
@@ -200,8 +232,8 @@ class WorkbenchScrollToLatestTest {
                 error("工作台应使用历史窗口入口")
             override suspend fun readRecentHistory(conversationId: String): TimelinePage {
                 historyFailure?.let { error(it) }
-                if (releaseLastPage == null) return TimelinePage(history + latest, null)
-                return TimelinePage(listOf(latest), "older", hasCompleteHistory = false, hasRecentHistory = true)
+                if (releaseLastPage == null) return TimelinePage(history + latest(), null)
+                return TimelinePage(listOf(latest()), "older", hasCompleteHistory = false, hasRecentHistory = true)
             }
             override suspend fun readOlderHistory(conversationId: String, cursor: String): TimelinePage {
                 requireNotNull(releaseLastPage).await()
@@ -228,7 +260,7 @@ class WorkbenchScrollToLatestTest {
         compose.setContent {
             MaterialTheme {
                 Box(Modifier.size(360.dp, 640.dp)) {
-                    WorkbenchScreen(controller, "gateway", {}, {}, {}, {}, {}, onLogout = {})
+                    if (mounted.value) WorkbenchScreen(controller, "gateway", {}, {}, {}, {}, {}, onLogout = {})
                 }
             }
         }

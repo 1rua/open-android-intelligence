@@ -97,12 +97,14 @@ private fun TimelineDisplayModel.findLegacyFinalItem(segment: List<TurnSegmentIt
 
 private fun TurnSegmentItem.hasIndependentToolAfter(previous: TurnSegmentItem): Boolean {
     if (!entry.executionFact) return false
-    // 有来源的工具按消息归属判断。没有来源时，保留旧版已完成结构化回答的补录语义。
+    // 有来源时按归属判断。无来源但先后顺序明确时，完成任务不能把后续工具移到正文前。
     val reply = previous.entry
     val archivedAnswer = reply.hasReasoningSteps && reply.executionGenerationState == GenerationState.COMPLETED
     return sourceSteps.any { step ->
         val source = step.sourceMessageId
-        if (source.isNullOrBlank()) !archivedAnswer else source != reply.key
+        val order = step.orderSequence ?: entry.orderSequence
+        val later = order != null && reply.orderSequence != null && order > reply.orderSequence
+        if (source.isNullOrBlank()) !archivedAnswer || later else source != reply.key
     }
 }
 

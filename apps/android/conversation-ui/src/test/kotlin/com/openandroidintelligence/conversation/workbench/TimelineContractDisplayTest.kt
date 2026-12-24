@@ -67,6 +67,22 @@ class TimelineContractDisplayTest {
         }
     }
 
+    @Test fun 思考与播报后才发出的无来源工具不会在完成时跳到播报上方() {
+        val early = assistantRow("early", "先查资料").copy(
+            reasoning = listOf(MessageReasoning("r", "检查", 0, true)), orderSequence = 1,
+        )
+        val tool = toolRow().executionSteps.single().copy(sourceMessageId = null, orderSequence = 2)
+        val later = toolRow().copy(executionFact = true, executionSteps = listOf(tool), orderSequence = 2)
+        val model = TimelineDisplayModel()
+        for (state in listOf(GenerationState.RUNNING, GenerationState.COMPLETED)) {
+            val rows = listOf(early.copy(executionGenerationState = state), later)
+            val shown = TimelineRowPresentation().separateAnswers(model.build(rows, state, "turn"))
+            assertEquals(3, shown.size, "任务状态为 $state")
+            assertTrue(assertIs<TimelineDisplayItem.Single>(shown[1]).isProcessReply)
+            assertEquals(1, assertIs<TimelineDisplayItem.Execution>(shown.last()).run.toolCallCount)
+        }
+    }
+
     @Test
     fun 后续工具没有独立终答时终态和重开仍保留原顺序() {
         val early = assistantRow("early", "<think>检查</think>先查资料").copy(orderSequence = 1)
