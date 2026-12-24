@@ -115,9 +115,14 @@ class TimelineContractComposeTest {
                 ExecutionTimelineStep.ToolCallStep(call, progress.length, 1),
             ),
         )
+        val current = mutableStateOf(answer)
         compose.setContent {
-            MaterialTheme { MessageTimeline(listOf(answer), generation = GenerationState.COMPLETED, generationId = "turn") }
+            MaterialTheme { MessageTimeline(listOf(current.value), generation = GenerationState.COMPLETED, generationId = "turn") }
         }
+        compose.onNodeWithText(progress).assertIsDisplayed()
+        compose.onNodeWithText(final).assertIsDisplayed()
+        // 归档只补齐终答标记，正文范围和工具顺序都没有改变。
+        compose.runOnIdle { current.value = answer.copy(replyPhase = ReplyPhase.FINAL) }
 
         val first = compose.onNodeWithTag(processRevealKey(answer.key)).assertIsDisplayed()
         val middle = compose.onNodeWithText(progress).assertIsDisplayed()

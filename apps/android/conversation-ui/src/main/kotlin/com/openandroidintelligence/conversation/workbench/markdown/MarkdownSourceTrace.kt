@@ -97,7 +97,10 @@ class StreamingMarkdownDocument internal constructor(
     val blocks: List<TimelineBlock>,
     internal val trace: MarkdownParseTrace,
     internal val closedThroughOffset: Int,
-)
+) {
+    // 每次排版只定位一次尾部空白，避免前面每一段都复制后面整篇文字。
+    internal val trailingSpaceStart = sourceText.indexOfLast { !it.isWhitespace() } + 1
+}
 
 /** 解析器可忽略尾部空行，但活跃光标仍需由真正包含显式换行的 Text 布局定位。 */
 internal fun streamingInlineSource(
@@ -106,9 +109,9 @@ internal fun streamingInlineSource(
     document: StreamingMarkdownDocument?,
     active: Boolean,
 ): MarkdownSourceText {
-    if (!active || document == null || source.text != text) return source
+    if (!active || document == null || source.text != text || source.end < document.trailingSpaceStart) return source
     val suffix = document.sourceText.substring(source.end.coerceIn(0, document.sourceText.length))
-    if (suffix.none { it == '\n' || it == '\r' } || suffix.any { !it.isWhitespace() }) return source
+    if (suffix.none { it == '\n' || it == '\r' }) return source
     return MarkdownSourceText(source.text + suffix,
         source.offsets + IntArray(suffix.length) { source.end + it }, source.start)
 }

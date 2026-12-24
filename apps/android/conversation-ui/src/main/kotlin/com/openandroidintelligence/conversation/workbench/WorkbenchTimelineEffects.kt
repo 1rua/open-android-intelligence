@@ -345,7 +345,7 @@ private fun ApplyInitialReadingPosition(state: WorkbenchUiState, handles: Workbe
         if (!handles.readingPosition.opened || handles.followLatestState.value) {
             val target = if (handles.readingPosition.opened) handles.lastItemIndex
                 else firstHistoryTarget(handles.displayItems, openingKeys)
-            if (target > 0) handles.listState.requestScrollToItem(target)
+            if (target > 0) handles.scrollToReply(target, savedAnchor)
         } else if (savedAnchor != null) {
             val index = handles.displayItems.indexOfFirst { it.key == savedAnchor.key }
             if (index >= 0) handles.listState.requestScrollToItem(index + 1, savedAnchor.offset)
@@ -353,6 +353,12 @@ private fun ApplyInitialReadingPosition(state: WorkbenchUiState, handles: Workbe
         handles.readingPosition.opened = true
         applied = true
     }
+}
+
+// 一条长回复可占多屏。只在切回同一条时保留行内位置，避免跳回这一条的开头。
+private fun WorkbenchTimelineHandles.scrollToReply(target: Int, anchor: TimelineReadingAnchor?) {
+    val offset = anchor?.takeIf { it.key == displayItems.getOrNull(target - 1)?.key }?.offset
+    listState.requestScrollToItem(target, offset ?: 0)
 }
 
 private fun firstHistoryTarget(items: List<TimelineDisplayItem>, openingKeys: Set<String>): Int {

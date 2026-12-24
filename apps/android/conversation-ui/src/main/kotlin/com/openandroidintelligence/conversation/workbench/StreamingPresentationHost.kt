@@ -46,6 +46,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     private var prepared = false
     private var preparedKey: String? = null
     private var preparedEntries = initial
+    private var splitArchive: Pair<String, Int>? = null
     internal var frame by mutableStateOf<StreamingPresentationFrame?>(null)
         private set
     internal var hasPending by mutableStateOf(false)
@@ -68,6 +69,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         }
         prepared = true
         preparedEntries = entries
+        splitArchive = splitArchivePosition(entries)
         preparedKey = entries.lastOrNull(::canStart)?.key
     }
 
@@ -264,22 +266,42 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     private fun upgradeFor(identity: TimelineReplyIdentity, entries: List<TimelineEntry>): TimelineEntry? =
         // 同轮先前已独立出现的气泡有自己的身份，只有新到的正式消息才可能接替临时回复。
         entries.singleOrNull {
-            it.key !in observed && eligible(it) && it.replyPhase != ReplyPhase.PROGRESS &&
+            observed[it.key]?.text.isNullOrBlank() && eligible(it) && it.replyPhase != ReplyPhase.PROGRESS &&
                 it.text.isNotBlank() && identity.isUpgrade(it)
+        }?.takeUnless { it.key == splitArchive?.first }
+
+    // 聚合气泡被多行归档替换时，先换算终答的局部位置，避免把过程文字也挂到终答上。
+    private fun splitArchivePosition(entries: List<TimelineEntry>): Pair<String, Int>? {
+        val tail = entries.lastOrNull { it.isAnswerEligible() && !it.executionFact && it.text.isNotBlank() } ?: return null
+        if (!observed[tail.key]?.text.isNullOrBlank()) return null
+        val offsets = observed.values.asSequence().filter { it.answer && it.identity.isUpgrade(tail) }.mapNotNull { old ->
+            val shown = if (old.identity == currentIdentity) frame?.text.orEmpty() else old.text
+            val known = observed.filterValues { it.text.isNotBlank() }.keys
+            old.identity.archivedReplyOffset(tail, entries, shown.length, known) { it == shown }
         }
+        val offset = offsets.singleOrNull() ?: return null
+        return tail.key to maxOf(offset, reading?.visibleOffset(tail) ?: 0)
+    }
 
     // 重开时首屏的临时消息只建立了静态基线，没有正在播放的帧可交接。
     private fun previousReply(entry: TimelineEntry): Observation? {
-        observationFor(entry)?.let { return it }
-        if (!entry.isAnswerEligible() || entry.executionFact || entry.key in observed) return null
+        val existing = observationFor(entry)
+        // 只有思考、还没有正文的正式行，可以接替同一轮已显示的临时回答。
+        if (!existing?.text.isNullOrBlank() || !entry.isAnswerEligible() || entry.executionFact) return existing
         return observed.values.singleOrNull { old ->
             old.answer && old.identity.isUpgrade(entry) && preparedEntries.none(old.identity::matchesMessage) &&
                 upgradeFor(old.identity, preparedEntries)?.key == entry.key
-        }
+        } ?: existing
     }
 
     private fun returnOffset(entry: TimelineEntry): Int? {
+        val split = splitArchive
+        if (split?.first == entry.key) return split.second.takeIf { it < entry.text.length }
         if (!returning || !entry.isAnswerEligible() || entry.executionFact || entry.text.isEmpty()) return null
+        return unseenSuffixStart(entry)
+    }
+
+    private fun unseenSuffixStart(entry: TimelineEntry): Int? {
         val offset = reading?.visibleOffset(entry)
         val old = previousReply(entry) ?: return (offset ?: entry.presentation?.resumeOffset ?: 0.takeIf { observed.isNotEmpty() })
             ?.takeIf { it < entry.text.length }
@@ -288,7 +310,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     }
 
     private fun canStart(entry: TimelineEntry): Boolean {
-        if (returning) return returnOffset(entry) != null
+        if (returning || splitArchive?.first == entry.key) return returnOffset(entry) != null
         if (entry.presentation?.resumeOffset != null && !ownsFrame(entry)) return true
         if (!eligible(entry) || entry.replyPhase == ReplyPhase.PROGRESS || entry.presentation?.origin != StreamPresentationOrigin.LIVE) {
             return false
@@ -310,6 +332,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         ?.takeIf { it.identity.matchesMessage(entry) }
 
     private fun rememberAll(entries: List<TimelineEntry>) {
+        splitArchive = null
         observed.clear()
         entries.forEach { observed[it.key] = Observation(it) }
     }

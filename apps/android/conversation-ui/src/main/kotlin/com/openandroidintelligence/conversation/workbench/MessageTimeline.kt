@@ -302,7 +302,9 @@ private fun AssistantMessageRow(
         TimelineTurnFileChangesSlot(turnFileChanges, onOpenFileDiff)
         if (showMetadata) MessageMetadata(entry = entry, failed = failed)
         val replySource = remember(displayKey) { StreamingReplySource() }
-        val copyText = if (finalOnly) entry.text.drop(replySource.start(entry)) else entry.text
+        val copyText = remember(entry, finalOnly) {
+            if (finalOnly) entry.text.drop(replySource.start(entry)) else entry.text
+        }
         if (copyText.isNotBlank()) MessageCopyAction(messageKey = displayKey, text = copyText)
     }
 }

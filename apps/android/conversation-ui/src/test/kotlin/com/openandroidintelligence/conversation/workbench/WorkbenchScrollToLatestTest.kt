@@ -71,6 +71,19 @@ class WorkbenchScrollToLatestTest {
         compose.onNodeWithText(retry).assertIsDisplayed()
     }
 
+    @Test fun 切回已滚到末尾的长回复时不应跳回第一段() {
+        val controller = openConversation()
+        compose.onNodeWithText("最新回复开头").assertIsDisplayed()
+        timeline().performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 100_000f) }
+        compose.onNodeWithText("最新回复结尾").assertIsDisplayed()
+        compose.runOnIdle { controller.openThread("other") }
+        compose.waitForIdle()
+        compose.runOnIdle { controller.openThread("thread") }
+        compose.waitForIdle()
+        compose.onNodeWithText("最新回复结尾").assertIsDisplayed()
+        compose.onNodeWithText("最新回复开头").assertIsNotDisplayed()
+    }
+
     @Test fun scrollingWithinALongLatestReplyKeepsTheButtonHidden() {
         openConversation()
         timeline().performTouchInput { swipeUp(durationMillis = 500) }

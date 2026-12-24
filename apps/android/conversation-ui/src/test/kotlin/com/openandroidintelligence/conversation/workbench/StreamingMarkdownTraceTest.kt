@@ -9,6 +9,19 @@ import org.junit.Test
 class StreamingMarkdownTraceTest {
     private val colors = MarkdownColors(Color.Black, Color.Black, Color.Black, Color.Black, Color.White, Color.Blue)
 
+    @Test fun 长文中的早期段落不吸收结尾换行且末段保留原文偏移() {
+        val text = "甲\n\n".repeat(500) + "乙\r\n  "
+        val document = StreamingMarkdownCache().parse(text)
+        val sources = document.blocks.map { requireNotNull(document.trace.blocks[it]).leaves.single() }
+        for (source in sources.dropLast(1)) {
+            assertTrue(source === streamingInlineSource("甲", source, document, true))
+        }
+        val tail = streamingInlineSource("乙", sources.last(), document, true)
+        assertEquals("乙\r\n  ", tail.text)
+        assertEquals(text.indexOf('乙'), tail.start)
+        assertEquals(text.length, tail.end)
+    }
+
     @Test fun 末尾显式换行只进入活跃文字布局而不改最终Markdown语义() {
         val document = StreamingMarkdownCache().parse("甲\n\n")
         val block = document.blocks.single()

@@ -25,6 +25,19 @@ class StreamingDrawingStateTest {
             }
         }
     }
+    @Test fun 大段补文不遮暗整屏且随后小批次仍正常渐入() {
+        val state = StreamingDecorationState()
+        val cache = StreamingMarkdownCache()
+        val text = "字".repeat(4096)
+        state.update(cache.parse(text), StreamingTextPresentation(1, 0, text.length, true, false))
+        assertTrue(state.batches.isEmpty())
+        assertEquals(1L, state.pendingHapticBatch)
+        assertEquals(text.length, state.presentation.sourceRevealEnd)
+        state.update(cache.parse(text + "新"), StreamingTextPresentation(2, text.length, text.length + 1, true, false))
+        assertEquals(text.length, state.batches.single().sourceStart)
+        assertEquals(2L, state.pendingHapticBatch)
+    }
+
     @Test fun 权威改写清除旧范围和光标轨迹而最终排空保留末批渐入() {
         val state = StreamingDecorationState()
         val document = StreamingMarkdownCache().parse("已有文字新增")

@@ -99,16 +99,14 @@ class StreamingReplyInstrumentedTest {
         }
     }
 
-    @Before
-    fun requireIsolatedInstallation() {
+    @Before fun requireIsolatedInstallation() {
         // Application 的进程前台通知会初始化连接运行时，因此必须使用独立安装身份。
         // 普通仪表测试批次明确跳过此验收，避免打开用户已有账号的应用进程。
         assumeTrue("流式验收要求独立 applicationId 后缀 .streamingacceptance",
             instrumentation.targetContext.packageName.endsWith(".streamingacceptance"))
     }
 
-    @After
-    fun releaseFixture() {
+    @After fun releaseFixture() {
         main.removeCallbacksAndMessages(null)
         if (scenario != null) runCatching { saveWindow("test-end") }
         scenario?.close()
@@ -389,8 +387,10 @@ class StreamingReplyInstrumentedTest {
                         setViewTreeLifecycleOwner(activity)
                     } }
                     fixture.scroll = scroll
-                    LaunchedEffect(scroll.maxValue, fixture.followTail) {
-                        if (fixture.followTail) scroll.scrollTo(scroll.maxValue)
+                    // 重建后先等当前窗口量出滚动范围，避免把未测量时的占位上限传给滚动操作。
+                    val end = scroll.maxValue
+                    LaunchedEffect(scroll, end, fixture.followTail) {
+                        if (fixture.followTail && end != Int.MAX_VALUE) scroll.scrollTo(end)
                     }
                     Box(Modifier.fillMaxSize().background(Color.White).padding(16.dp)
                         .semantics { contentDescription = fixture.description }

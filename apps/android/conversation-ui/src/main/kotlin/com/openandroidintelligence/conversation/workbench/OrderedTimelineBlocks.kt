@@ -82,8 +82,11 @@ internal fun TimelineBlock.ThoughtBlock.visibleThought(): TimelineBlock.ThoughtB
     return if (cleaned == thought.trim()) this else copy(thought = cleaned)
 }
 
+/** 终答标记不能抹掉已确认的正文内步骤。只有首尾附带步骤时才把整段作为终答。 */
 internal fun TimelineEntry.explicitWholeBodyAnswer(): Boolean =
-    replyPhase == ReplyPhase.FINAL && !mayContainExecutionMarkup(text)
+    replyPhase == ReplyPhase.FINAL && !mayContainExecutionMarkup(text) &&
+        timelineSteps.none { it.bodyOffset in 1 until text.length } &&
+        reasoning.none { it.bodyOffset in 1 until text.length }
 
 internal fun processAnchors(item: TimelineDisplayItem.Execution): Set<String> = buildSet {
     add("row:${item.key}")

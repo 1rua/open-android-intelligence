@@ -91,7 +91,7 @@ class StreamingPresentationStateTest {
                 break
             }
         }
-        assertTrue("四千字收尾实际用时 ${completed} 毫秒", completed in 34L..160L)
+        assertTrue("四千字突发只安排少量过渡帧，实际用时 ${completed} 毫秒", completed in 34L..64L)
         assertEquals(text, state.displayedText)
         assertEquals("", state.pendingBuffer)
         assertFalse(state.isPresenting)

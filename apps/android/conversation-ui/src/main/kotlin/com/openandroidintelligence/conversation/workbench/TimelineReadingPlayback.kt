@@ -193,10 +193,27 @@ internal class TimelineReadingPlayback(
     }
 
     private fun upgradedMark(entry: TimelineEntry, entries: List<TimelineEntry>): ReplyReadingMark? =
-        marks.values.singleOrNull { mark ->
-            mark.placeholder && mark.key !in order && mark.identity().isUpgrade(entry) &&
-                uniqueSuccessor(mark, entries)?.key == entry.key
+        marks.values.asSequence().filter { it.placeholder && it.key !in order && it.identity().isUpgrade(entry) }
+            .mapNotNull { mark ->
+                val single = mark.takeIf { uniqueSuccessor(mark, entries)?.key == entry.key }
+                if (single != null && matchesPrefix(single, entry)) return@mapNotNull single
+                val offset = mark.splitOffset(entry, entries) ?: return@mapNotNull single
+                mark.copy(offset = offset, prefixDigest = readingPrefixDigest(entry.text, offset))
+            }.singleOrNull()
+
+    private fun ReplyReadingMark.splitOffset(entry: TimelineEntry, entries: List<TimelineEntry>): Int? {
+        val matches = { text: String -> readingPrefixDigest(text, offset) == prefixDigest }
+        val source = identity()
+        source.archivedReplyOffset(entry, entries, offset, marks.keys, matches)?.let { return it }
+        // 前一段归档可能先完成排版。只有后到且已核验全文的行才可再次参与原合并前缀校验。
+        val earlier = marks.keys.filterNotTo(mutableSetOf()) { key ->
+            val row = order[key]?.let(entries::getOrNull) ?: return@filterNotTo false
+            val part = marks.getValue(key)
+            isAfter(row, this) && part.offset == row.text.length && matchesPrefix(part, row)
         }
+        if (earlier.size == marks.size) return null
+        return source.archivedReplyOffset(entry, entries, offset, earlier, matches)
+    }
 
     private fun uniqueSuccessor(mark: ReplyReadingMark, entries: List<TimelineEntry>): TimelineEntry? {
         // 已独立阅读的同轮播报和空工具行都不能接手占位回复。多条新正文只认唯一匹配的已读前缀。
