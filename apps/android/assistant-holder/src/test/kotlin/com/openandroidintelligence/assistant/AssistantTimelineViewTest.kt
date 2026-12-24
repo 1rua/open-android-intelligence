@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isPopup
@@ -407,12 +408,13 @@ class AssistantTimelineViewTest {
 
     @Test
     fun assistantFloatingSheetPreservesInterleavedThinkingAndToolOrder() {
+        val progress = "网络检查完成，继续检查磁盘。"
         val toolA = NativeExecutionStep("ta", "ea", "check_net", "{}", "net ok", NativeExecutionStatus.COMPLETED)
         val toolB = NativeExecutionStep("tb", "eb", "check_disk", "{}", "disk ok", NativeExecutionStatus.COMPLETED)
         val turn = TimelineEntry(
             key = "assistant-interleaved",
             sender = "assistant",
-            text = "浮窗最终回复。",
+            text = progress + "浮窗最终回复。",
             isUser = false,
             timestamp = 2L,
             pendingAcceptance = false,
@@ -422,35 +424,39 @@ class AssistantTimelineViewTest {
             executionSteps = listOf(toolA, toolB),
             reasoning = listOf(
                 MessageReasoning("r1", "浮窗思考一", 0, true),
-                MessageReasoning("r2", "浮窗思考二", 0, true),
+                MessageReasoning("r2", "浮窗思考二", progress.length, true),
             ),
             timelineSteps = listOf(
                 ExecutionTimelineStep.ThinkingStep("r1", "浮窗思考一", 0, true, 0),
                 ExecutionTimelineStep.ToolCallStep(toolA, 0, 1),
-                ExecutionTimelineStep.ThinkingStep("r2", "浮窗思考二", 0, true, 2),
-                ExecutionTimelineStep.ToolCallStep(toolB, 0, 3),
+                ExecutionTimelineStep.ThinkingStep("r2", "浮窗思考二", progress.length, true, 2),
+                ExecutionTimelineStep.ToolCallStep(toolB, progress.length, 3),
             ),
         )
 
         setTimeline(entries = listOf(userEntry("u1", "查一下状态"), turn), generation = GenerationState.COMPLETED)
 
-        val summaryTop = compose.onNodeWithText("2 次工具调用").assertIsDisplayed()
-            .fetchSemanticsNode().positionInRoot.y
-        val finalTopCollapsed = compose.onNodeWithText("浮窗最终回复。").fetchSemanticsNode().positionInRoot.y
-        assertTrue("浮窗折叠大卡($summaryTop) < 最终回复($finalTopCollapsed)", summaryTop < finalTopCollapsed)
-
-        compose.onNodeWithText("2 次工具调用").performClick()
-        val thoughts = compose.onAllNodesWithText("已思考", substring = true).fetchSemanticsNodes()
+        val summaries = compose.onAllNodesWithText("1 次工具调用").assertCountEquals(2)
+        val message = compose.onNodeWithText(progress).assertIsDisplayed()
+        val final = compose.onNodeWithText("浮窗最终回复。").assertIsDisplayed()
+        val collapsed = summaries.fetchSemanticsNodes().map { it.positionInRoot.y }.sorted()
+        assertTrue(collapsed[0] < message.fetchSemanticsNode().positionInRoot.y &&
+            message.fetchSemanticsNode().positionInRoot.y < collapsed[1] && collapsed[1] < final.fetchSemanticsNode().positionInRoot.y)
+        val firstIndex = summaries.fetchSemanticsNodes().indexOfFirst { it.positionInRoot.y == collapsed[0] }
+        summaries[firstIndex].performClick()
+        compose.onNodeWithText("[check_net]").assertIsDisplayed()
+        compose.onNodeWithText("[check_disk]").assertDoesNotExist()
+        summaries[1 - firstIndex].performClick()
+        val thoughts = compose.onAllNodesWithText("已思考", substring = true).fetchSemanticsNodes().sortedBy { it.positionInRoot.y }
         assertEquals(2, thoughts.size)
-        val t1Top = thoughts[0].positionInRoot.y
         val toolATop = compose.onNodeWithText("[check_net]").fetchSemanticsNode().positionInRoot.y
-        val t2Top = thoughts[1].positionInRoot.y
         val toolBTop = compose.onNodeWithText("[check_disk]").fetchSemanticsNode().positionInRoot.y
-        val finalTop = compose.onNodeWithText("浮窗最终回复。").fetchSemanticsNode().positionInRoot.y
-        assertTrue("浮窗思考1($t1Top) < 工具A($toolATop) < 思考2($t2Top) < 工具B($toolBTop) < 最终回复($finalTop)",
-            t1Top < toolATop && toolATop < t2Top && t2Top < toolBTop && toolBTop < finalTop)
+        val middleTop = message.fetchSemanticsNode().positionInRoot.y
+        assertTrue(thoughts[0].positionInRoot.y < toolATop && toolATop < middleTop &&
+            middleTop < thoughts[1].positionInRoot.y && thoughts[1].positionInRoot.y < toolBTop &&
+            toolBTop < final.fetchSemanticsNode().positionInRoot.y)
+        listOf(progress, "浮窗最终回复。").forEach { compose.onAllNodesWithText(it).assertCountEquals(1) }
     }
-
     @Test
     fun assistantTimelineRespectsDurationScaleZeroReduceMotionAndToolCardCollapse() {
         val tool = NativeExecutionStep("t-rm", "e-rm", "bash", "echo hi", null, NativeExecutionStatus.RUNNING, 1L)

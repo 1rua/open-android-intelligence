@@ -97,7 +97,7 @@ class ExecutionFinalAnswerTest : ExecutionProcessComposeFixture() {
         )
 
     @Test
-    fun zeroToolMultiThoughtTurnCollapsesIntoThoughtProcessCardWithoutZeroToolLabel() {
+    fun `仅思考的两段过程卡由中间回答分隔且没有零工具提示`() {
         val entry = assistantEntry(
             key = "multi-thought",
             text = "<think>第一段分析</think>\n中间过程说明\n<think>第二段分析</think>\n最终结论。",
@@ -113,13 +113,17 @@ class ExecutionFinalAnswerTest : ExecutionProcessComposeFixture() {
         }
 
         compose.onNodeWithText("0 次工具调用").assertDoesNotExist()
-        compose.onNodeWithText("思考过程").assertIsDisplayed()
-        compose.onNodeWithText("最终结论。").assertIsDisplayed()
-        compose.onNodeWithText("中间过程说明").assertDoesNotExist()
+        val summaries = compose.onAllNodesWithText("思考过程").assertCountEquals(2)
+        val middle = compose.onNodeWithText("中间过程说明").assertIsDisplayed()
+        val final = compose.onNodeWithText("最终结论。").assertIsDisplayed()
+        val positions = listOf(summaries[0], middle, summaries[1], final).map { it.fetchSemanticsNode().boundsInRoot.top }
+        assertTrue(positions.zipWithNext().all { (a, b) -> a < b })
 
-        compose.onNodeWithText("思考过程").performClick()
+        summaries[0].performClick()
+        compose.onAllNodesWithText("已思考", substring = true).assertCountEquals(1)
+        summaries[1].performClick()
         compose.onAllNodesWithText("已思考", substring = true).assertCountEquals(2)
-        compose.onNodeWithText("中间过程说明").assertIsDisplayed()
+        middle.assertIsDisplayed()
     }
 
     @Test
@@ -177,20 +181,26 @@ class ExecutionFinalAnswerTest : ExecutionProcessComposeFixture() {
             }
         }
 
-        // 过程卡默认收起，最终附件在过程卡外直接可见，而中间正文与思考/工具都收在过程卡内
-        compose.onNodeWithText("2 次工具调用").assertIsDisplayed()
+        // 两张工具卡各自收起，过程回答和最终附件直接可见。
+        val summaries = compose.onAllNodesWithText("1 次工具调用").assertCountEquals(2)
         compose.onNodeWithText("report.pdf").assertIsDisplayed()
         compose.onNodeWithContentDescription("查看大图：result.png").assertIsDisplayed()
-        compose.onNodeWithText("中间进度说明：正在导出附件。").assertDoesNotExist()
+        val progress = compose.onNodeWithText("中间进度说明：正在导出附件。").assertIsDisplayed()
+        val firstTop = summaries[0].fetchSemanticsNode().boundsInRoot.top
+        val progressTop = progress.fetchSemanticsNode().boundsInRoot.top
+        val secondTop = summaries[1].fetchSemanticsNode().boundsInRoot.top
+        assertTrue(firstTop < progressTop && progressTop < secondTop)
         compose.onNodeWithText("[read_file]").assertDoesNotExist()
         compose.onNodeWithText("[bash]").assertDoesNotExist()
         compose.onNodeWithText("已思考", substring = true).assertDoesNotExist()
 
-        // 展开过程卡后可按原顺序查看思考、第一次工具、中间正文与第二次工具
-        compose.onNodeWithText("2 次工具调用").performClick()
+        // 先展开前组，再展开后组，每组保留自己的步骤。
+        summaries[0].performClick()
         compose.onNodeWithText("已思考", substring = true).assertIsDisplayed()
         compose.onNodeWithText("[read_file]").assertIsDisplayed()
-        compose.onNodeWithText("中间进度说明：正在导出附件。").assertIsDisplayed()
+        progress.assertIsDisplayed()
+        compose.onNodeWithText("[bash]").assertDoesNotExist()
+        summaries[1].performClick()
         compose.onNodeWithText("[bash]").assertIsDisplayed()
         compose.onNodeWithText("report.pdf").assertIsDisplayed()
     }

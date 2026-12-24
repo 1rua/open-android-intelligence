@@ -44,6 +44,7 @@ import com.openandroidintelligence.conversation.workbench.rememberExecutionTimin
 import com.openandroidintelligence.conversation.workbench.rememberFileDiffSheetState
 import com.openandroidintelligence.conversation.workbench.rememberAssistantReadingPlayback
 import com.openandroidintelligence.conversation.workbench.rememberTimelineDisplayItems
+import com.openandroidintelligence.conversation.workbench.rememberTimelineRows
 import com.openandroidintelligence.conversation.workbench.rememberToolCardRevealTracker
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
@@ -75,7 +76,7 @@ internal fun rememberAssistantTimelineContent(
     agentQuestions: List<AgentQuestionCard> = emptyList(),
 ): AssistantTimelineContent {
     val resolvedEntries = rememberAssistantTimelineEntries(entries, previews)
-    val displayItems = rememberTimelineDisplayItems(
+    val groupedItems = rememberTimelineDisplayItems(
         entries = resolvedEntries,
         threadId = threadId,
         generation = generation,
@@ -83,6 +84,7 @@ internal fun rememberAssistantTimelineContent(
         turnFileChangesByGeneration = turnFileChangesByGeneration,
         agentQuestions = agentQuestions,
     )
+    val displayItems = rememberTimelineRows(groupedItems, threadId)
     return remember(resolvedEntries, displayItems) { AssistantTimelineContent(resolvedEntries, displayItems) }
 }
 

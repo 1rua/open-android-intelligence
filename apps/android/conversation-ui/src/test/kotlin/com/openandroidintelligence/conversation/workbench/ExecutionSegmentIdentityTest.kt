@@ -200,8 +200,8 @@ class ExecutionSegmentIdentityTest : StructuredExecutionDisplayFixture() {
     }
 
     @Test
-    fun sameGenerationInterleavedNarrativeAndMultipleToolsAggregateIntoOneRun() {
-        val items = TimelineDisplayModel().build(
+    fun `没有阶段字段的同轮过程回答仍隔开两段工具`() {
+        val groups = TimelineDisplayModel().build(
             listOf(
                 entry("fact-1", "g-multi", steps = listOf(step("s1"))).copy(executionFact = true),
                 entry("mid-note", "g-multi", "先读取配置，继续执行第二项检查。"),
@@ -210,15 +210,16 @@ class ExecutionSegmentIdentityTest : StructuredExecutionDisplayFixture() {
             ),
             generation = GenerationState.COMPLETED,
         )
-        assertEquals(1, items.size, "同一回合穿插中间正文与多次工具调用必须聚合为唯一执行段")
-        val run = (items.single() as TimelineDisplayItem.Execution).run
-        assertTrue(run.hasFinalAnswer)
-        assertTrue(run.hasCompletedFinalAnswer)
-        assertEquals(
-            listOf("s1", "s2"),
-            run.steps.filterIsInstance<ExecutionStep.ToolCall>().map { it.nativeStepId },
-        )
-        assertTrue(run.steps.any { it is ExecutionStep.Narrative })
+        val items = TimelineRowPresentation().separateAnswers(groups)
+        assertEquals(4, items.size)
+        val before = (items[0] as TimelineDisplayItem.Execution).run
+        val after = (items[2] as TimelineDisplayItem.Execution).run
+        assertEquals(listOf("s1"), before.steps.filterIsInstance<ExecutionStep.ToolCall>().map { it.nativeStepId })
+        assertEquals("先读取配置，继续执行第二项检查。", (items[1] as TimelineDisplayItem.Single).entry.text)
+        assertEquals(listOf("s2"), after.steps.filterIsInstance<ExecutionStep.ToolCall>().map { it.nativeStepId })
+        assertEquals("全部检查完毕。", (items[3] as TimelineDisplayItem.Single).entry.text)
+        assertFalse(before.hasCompletedFinalAnswer)
+        assertTrue(after.hasCompletedFinalAnswer)
     }
 
     @Test
@@ -339,7 +340,7 @@ class ExecutionSegmentIdentityTest : StructuredExecutionDisplayFixture() {
     }
 
     @Test
-    fun thinkingToolsIntermediateNarrativeSecondToolThenAttachmentOnlyFinalAnswerSelectsAttachmentAsFinal() {
+    fun `过程回答隔开工具且最后的纯附件回复保持独立`() {
         val finalAttachment = TimelineAttachment(draftId = "att-final", filename = "result.png", mediaType = "image/png")
         val items = TimelineDisplayModel().build(
             listOf(
@@ -353,28 +354,20 @@ class ExecutionSegmentIdentityTest : StructuredExecutionDisplayFixture() {
             generation = GenerationState.COMPLETED,
         )
 
-        assertEquals(1, items.size, "含思考、中间正文、二次工具与纯附件终答的同一回合必须聚合为唯一执行段")
-        val run = (items.single() as TimelineDisplayItem.Execution).run
-        assertEquals("final-att", run.finalEntry.key, "段内最终回答必须指向末尾纯附件消息，而非前序中间正文")
-        assertEquals(listOf(finalAttachment), run.finalEntry.attachments)
-        assertTrue(run.hasFinalAnswer)
-        assertTrue(run.hasCompletedFinalAnswer)
-        assertTrue(run.finalBlocks.isEmpty())
-        assertTrue(
-            run.steps.filterIsInstance<ExecutionStep.Attachments>().isEmpty(),
-            "最终附件不得进入 ExecutionStep.Attachments 被过程折叠卡隐藏",
-        )
-        assertEquals(
-            listOf("tool-1", "tool-2"),
-            run.steps.filterIsInstance<ExecutionStep.ToolCall>().map { it.nativeStepId },
-        )
-        assertTrue(run.steps.any { it is ExecutionStep.Thought })
-        assertTrue(
-            run.steps.filterIsInstance<ExecutionStep.Narrative>().any {
-                (it.block as? TimelineBlock.Paragraph)?.text?.contains("第一阶段排查") == true
-            },
-            "前序中间正文必须收进过程步骤内，而非被误选为最终回答",
-        )
+        val rows = TimelineRowPresentation().separateAnswers(items)
+        assertEquals(4, rows.size)
+        val before = (rows[0] as TimelineDisplayItem.Execution).run
+        val progress = (rows[1] as TimelineDisplayItem.Single).entry
+        val after = (rows[2] as TimelineDisplayItem.Execution).run
+        val reply = (rows[3] as TimelineDisplayItem.Single).entry
+        assertTrue(before.steps.any { it is ExecutionStep.Thought })
+        assertEquals(listOf("tool-1"), before.steps.filterIsInstance<ExecutionStep.ToolCall>().map { it.nativeStepId })
+        assertEquals("已完成第一阶段排查，继续生成结果图。", progress.text)
+        assertEquals(listOf("tool-2"), after.steps.filterIsInstance<ExecutionStep.ToolCall>().map { it.nativeStepId })
+        assertFalse(before.hasCompletedFinalAnswer)
+        assertTrue(after.hasCompletedFinalAnswer)
+        assertEquals("final-att", reply.key)
+        assertEquals(listOf(finalAttachment), reply.attachments)
     }
 
     @Test

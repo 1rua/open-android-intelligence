@@ -186,7 +186,9 @@ internal fun TimelineDisplayModel.markCompletedFinalAnswers(
 }
 
 private fun TimelineDisplayModel.followedByAnswer(run: AssistantExecutionRun, next: TimelineDisplayItem?, active: Set<String>): Boolean {
-    val entry = (next as? TimelineDisplayItem.Single)?.entry ?: return false
+    val message = next as? TimelineDisplayItem.Single ?: return false
+    if (message.isProcessReply) return false
+    val entry = message.entry
     if (!entry.isAnswerEligible() || !sameAnswerTurn(run.generationId, entry.generationId)) return false
     if (entry.isStreaming || (entry.text.isBlank() && entry.attachments.isEmpty())) return false
     val generation = entry.executionGenerationState

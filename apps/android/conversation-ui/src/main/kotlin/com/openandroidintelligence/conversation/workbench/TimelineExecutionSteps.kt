@@ -70,14 +70,17 @@ internal class TimelineExecutionSteps(
         appendOrderedBlocks(entry, processBlocks, suppressNarrative)
     }
 
-    private fun appendOrderedBlocks(entry: TimelineEntry, blocks: List<OrderedTimelineBlock>, suppressNarrative: Boolean) {
+    private fun appendOrderedBlocks(
+        entry: TimelineEntry, blocks: List<OrderedTimelineBlock>, suppressNarrative: Boolean,
+    ) {
         var thoughtOrdinal = 0
         blocks.forEachIndexed { index, block ->
             when (block) {
                 is OrderedTimelineBlock.Thought -> appendThought(entry, block, index, thoughtOrdinal++)
                 is OrderedTimelineBlock.ToolCall -> appendTool(entry, block.block, block.nativeStepId, index, entry.executionOrigin(block))
                 is OrderedTimelineBlock.Other -> if (!suppressNarrative && !block.isBlankParagraph()) {
-                    steps += ExecutionStep.Narrative(block.block, entry.key)
+                    val range = block.bodyRange
+                    steps += ExecutionStep.Narrative(block.block, entry.key, entry.takeIf { range != null }, range)
                 }
             }
         }
@@ -98,8 +101,9 @@ internal class TimelineExecutionSteps(
             entryIsStreaming = entry.isStreaming && streaming,
             thoughtKey = "${entry.key}:thought:$ordinal",
             stepId = block.stepId,
+            presentationOrigin = entry.executionOrigin(block),
         )
-        appendCountedStep(thought, entry.executionOrigin(block))
+        appendCountedStep(thought, thought.presentationOrigin)
     }
 
     private fun appendNativeStep(entry: TimelineEntry, step: NativeExecutionStep) {
@@ -139,7 +143,7 @@ internal class TimelineExecutionSteps(
 private fun OrderedTimelineBlock.Other.isBlankParagraph(): Boolean =
     (block as? TimelineBlock.Paragraph)?.text?.isBlank() == true
 
-private fun ExecutionStep.hasFailure(): Boolean = when (this) {
+internal fun ExecutionStep.hasFailure(): Boolean = when (this) {
     is ExecutionStep.ToolCall -> !block.isSuccess || isInterruptedStep()
     is ExecutionStep.Thought -> isInterruptedStep()
     else -> false

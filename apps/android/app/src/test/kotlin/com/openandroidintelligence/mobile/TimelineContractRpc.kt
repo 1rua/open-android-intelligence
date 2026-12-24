@@ -140,8 +140,8 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
         acpUpdate("agent_thought_chunk", "content" to text(" "))
         if (!plain) {
             acpUpdate("agent_thought_chunk", "content" to text("inspect"))
-            acpUpdate("agent_message_chunk", "content" to text("progress"))
             for (id in listOf("one", "two")) {
+                if (id == "two") acpUpdate("agent_message_chunk", "content" to text("progress"))
                 acpUpdate("tool_call", "toolCallId" to id, "title" to "read", "status" to "in_progress")
                 acpUpdate("tool_call_update", "toolCallId" to id, "status" to "completed")
             }
@@ -162,9 +162,9 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
         notice("item/completed", "item" to obj("type" to "reasoning", "id" to "empty", "summary" to listOf("")))
         if (!plain) {
             notice("item/completed", "item" to obj("type" to "reasoning", "id" to "r", "summary" to listOf("inspect")))
-            notice("item/completed", "item" to obj("type" to "agentMessage", "id" to "p",
-                "text" to "progress", "phase" to "commentary"))
             for (id in listOf("one", "two")) {
+                if (id == "two") notice("item/completed", "item" to obj("type" to "agentMessage", "id" to "p",
+                    "text" to "progress", "phase" to "commentary"))
                 notice("item/completed", "item" to obj("type" to "commandExecution", "id" to id,
                     "command" to "read", "status" to "completed", "exitCode" to 0))
             }
@@ -212,8 +212,8 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
             obj("kind" to "user", "rpcId" to requestId), "content" to listOf(text("question", "user"))))
         if (!plain) {
             assistant("r", obj("type" to "reasoning", "text" to "inspect"))
-            assistant("p", text("progress"))
             for (id in listOf("one", "two")) {
+                if (id == "two") assistant("p", text("progress"))
                 record("tool/call", obj("turn" to 1, "step" to 1, "name" to "read", "callId" to id, "arguments" to "{}"))
                 record("tool/result", obj("turn" to 1, "step" to 1, "callId" to id, "output" to "$id-result"))
             }

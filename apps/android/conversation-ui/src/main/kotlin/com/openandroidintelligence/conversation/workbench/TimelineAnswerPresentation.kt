@@ -48,8 +48,9 @@ internal class TimelineAnswerKeys {
 
     fun retain(items: List<TimelineDisplayItem>): List<TimelineDisplayItem> {
         val answers = collectAnswers(items)
-        val upgrades = answers.groupBy { it.boundary }
         val previousByMessage = previous.associateBy { it.boundary to it.identity.key }
+        // 同轮已显示的独立正文沿用自己的键，只有新出现的消息参与占位接替。
+        val upgrades = answers.filterNot { (it.boundary to it.identity.key) in previousByMessage }.groupBy { it.boundary }
         val answerByMessage = answers.associateBy { it.identity.key }
         val usedKeys = items.filterIsInstance<TimelineDisplayItem.Single>().mapTo(hashSetOf()) { it.key }
         val retained = answers.map { answer ->
@@ -73,7 +74,8 @@ internal class TimelineAnswerKeys {
                 is TimelineDisplayItem.Question -> boundary = item.key
                 is TimelineDisplayItem.Single -> when {
                     !isExecutionEligible(item.entry) -> boundary = item.key
-                    item.entry.replyPhase != ReplyPhase.PROGRESS -> add(Answer(boundary, TimelineReplyIdentity(item.entry), item.key))
+                    !item.isProcessReply && item.entry.replyPhase != ReplyPhase.PROGRESS ->
+                        add(Answer(boundary, TimelineReplyIdentity(item.entry), item.key))
                 }
                 is TimelineDisplayItem.Execution -> if (item.run.hasFinalAnswer) {
                     val reply = item.run.finalEntry
@@ -84,7 +86,7 @@ internal class TimelineAnswerKeys {
     }
 
     private fun TimelineDisplayItem.withAnswerKey(keys: Map<String, String>): TimelineDisplayItem = when (this) {
-        is TimelineDisplayItem.Single -> keys[entry.key]?.let { copy(key = it) } ?: this
+        is TimelineDisplayItem.Single -> keys[entry.key]?.takeUnless { isProcessReply }?.let { copy(key = it) } ?: this
         is TimelineDisplayItem.Execution -> keys[run.finalEntry.key]?.takeIf { run.hasFinalAnswer }
             ?.let { copy(run = run.copy(finalAnswerKey = it)) } ?: this
         is TimelineDisplayItem.Question -> this
@@ -96,13 +98,19 @@ internal class TimelineRowPresentation {
     private var previousProcessKeys = emptyMap<String, String>()
 
     fun separateAnswers(items: List<TimelineDisplayItem>): List<TimelineDisplayItem> {
-        val processes = items.filterIsInstance<TimelineDisplayItem.Execution>()
+        // 先保留宿主、终答和原过程段的键，再为聚合消息拆出来的各行分配空闲键。
+        val used = items.mapTo(hashSetOf()) { it.key }
+        items.forEach { if (it is TimelineDisplayItem.Execution && it.run.hasFinalAnswer) used.add(it.run.finalAnswerKey) }
+        val rows = items.flatMap { item ->
+            if (item is TimelineDisplayItem.Execution) item.separateInlineReplies(used) else listOf(item)
+        }
+        val processes = rows.filterIsInstance<TimelineDisplayItem.Execution>()
         if (processes.isEmpty()) {
             previousProcessKeys = emptyMap()
-            return items
+            return rows
         }
-        val processKeys = assignProcessRowKeys(items, processes)
-        return items.flatMap { item ->
+        val processKeys = assignProcessRowKeys(rows, processes)
+        return rows.flatMap { item ->
             if (item is TimelineDisplayItem.Execution) {
                 separateProcessAndAnswer(item, processKeys.getValue(item.key))
             } else listOf(item)
@@ -157,7 +165,7 @@ internal class TimelineRowPresentation {
 }
 
 @Composable
-internal fun rememberTimelineRows(
+fun rememberTimelineRows(
     groupedItems: List<TimelineDisplayItem>,
     threadId: String? = null,
 ): List<TimelineDisplayItem> {

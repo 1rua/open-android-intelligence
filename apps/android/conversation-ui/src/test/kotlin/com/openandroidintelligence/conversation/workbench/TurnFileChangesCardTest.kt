@@ -27,9 +27,11 @@ import com.openandroidintelligence.conversation.assistant.decodeTimeline
 import com.openandroidintelligence.conversation.assistant.decodeTurnFileChanges
 import com.openandroidintelligence.conversation.assistant.encodeState
 import com.openandroidintelligence.conversation.assistant.toAssistantDto
+import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
 import com.openandroidintelligence.conversation.model.FileChangeEntry
 import com.openandroidintelligence.conversation.model.FileChangeKind
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.ReplyPhase
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
@@ -89,6 +91,28 @@ class TurnFileChangesCardTest {
         totalAddedLines = 8,
         totalRemovedLines = 3,
     )
+
+    @Test
+    fun 末条是聚合过程正文时保留文件改动卡及详情入口() {
+        val progress = TimelineEntry(
+            "mixed", "assistant", "暂存完成", false, 1L, false, null,
+            generationId = "turn", replyPhase = ReplyPhase.PROGRESS,
+            timelineSteps = listOf(ExecutionTimelineStep.ThinkingStep("t", "检查", 0, true, 0)),
+        )
+        val summary = sampleFiveFilesSummary().copy(authoritativeTurnDiff = true)
+        compose.setContent {
+            MaterialTheme {
+                MessageTimeline(
+                    entries = listOf(progress), generation = GenerationState.COMPLETED, generationId = "turn",
+                    turnFileChangesByGeneration = mapOf("turn" to summary),
+                )
+            }
+        }
+        compose.onNodeWithText("暂存完成").assertIsDisplayed()
+        compose.onNodeWithTag(TurnFileChangesCardTags.CARD).assertIsDisplayed()
+        compose.onNodeWithTag(TurnFileChangesCardTags.fileRow(0)).performClick()
+        compose.onNodeWithTag(FileDiffSheetTags.SELECTED_PATH).assertTextContains("apps/android/Main.kt")
+    }
 
     @Test
     fun emptySummaryRendersNothing() {

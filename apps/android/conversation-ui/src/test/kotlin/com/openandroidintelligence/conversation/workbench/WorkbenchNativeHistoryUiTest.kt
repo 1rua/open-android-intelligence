@@ -83,16 +83,16 @@ class WorkbenchNativeHistoryUiTest {
     @Test
     fun `过程行与宿主消息编号撞名时工作台仍可展开过程卡`() {
         val (prompt, answer) = historyPage().messages
-        val progress = answer.copy(id = "prepare", parts = listOf(MessagePart.Text("正在核对历史")),
-            generationId = "turn", replyPhase = ReplyPhase.PROGRESS)
+        val process = answer.copy(id = "prepare", generationId = "turn",
+            parts = listOf(MessagePart.Text("<tool_call name=\"read_file\"><command>read</command></tool_call>")))
         val final = answer.copy(id = "turn-process-row:prepare", timestamp = 3L,
             generationId = "turn", replyPhase = ReplyPhase.FINAL)
-        repository.replies[HISTORY] = Result.success(TimelinePage(listOf(prompt, progress, final), null))
+        repository.replies[HISTORY] = Result.success(TimelinePage(listOf(prompt, process, final), null))
         showWorkbench()
         open(HISTORY)
 
         compose.onNodeWithTag(processRevealKey("prepare")).performClick()
-        compose.onNodeWithText("正在核对历史").assertIsDisplayed()
+        compose.onNodeWithText("[read_file]").assertIsDisplayed()
         compose.onNodeWithText(ANSWER).assertIsDisplayed()
     }
 

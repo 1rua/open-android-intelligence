@@ -146,9 +146,11 @@ internal fun isExecutionEligible(entry: TimelineEntry): Boolean =
 internal fun mayContainExecutionMarkup(text: String): Boolean =
     text.contains("<think", ignoreCase = true) ||
         text.contains("<tool_call", ignoreCase = true) ||
-        text.contains("```tool_call", ignoreCase = true) ||
-        text.contains("```tool:", ignoreCase = true) ||
+        ((text.contains("```") || text.contains("~~~")) && toolFenceMarker.containsMatchIn(text)) ||
         text.contains("\$ adb", ignoreCase = true)
+
+// 围栏可使用反引号或波浪线，语言标记前允许留空格。连续更长的围栏从最后三个字符匹配。
+private val toolFenceMarker = Regex("""(?:```|~~~)[\p{Z}\t\f]*tool(?:_call|:)""", RegexOption.IGNORE_CASE)
 
 /** 执行块：思考与工具调用。步骤计数与执行段判定都以它为准。 */
 internal fun isExecutionBlock(block: TimelineBlock): Boolean =

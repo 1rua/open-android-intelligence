@@ -24,7 +24,6 @@ import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.state.WorkbenchUiState
 import com.openandroidintelligence.conversation.workbench.ExecutionStep
-import com.openandroidintelligence.conversation.workbench.TimelineBlock
 import com.openandroidintelligence.conversation.workbench.TimelineDisplayItem
 import com.openandroidintelligence.conversation.workbench.TimelineDisplayModel
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
@@ -215,12 +214,11 @@ class NativeTimelineMirrorFactsTest {
                 assertTrue(state.agentQuestions.isEmpty())
                 val items = state.displayItems()
                 assertEquals(2, items.size)
-                val before = (items.first() as TimelineDisplayItem.Execution).run
+                val before = (items.first() as TimelineDisplayItem.Single).entry
                 val after = (items.last() as TimelineDisplayItem.Execution).run
-                val progress = before.steps.single() as ExecutionStep.Narrative
-                assertEquals("progress", (progress.block as TimelineBlock.Paragraph).text)
+                assertEquals("progress", before.text)
                 assertEquals("after", (after.steps.single() as ExecutionStep.ToolCall).nativeStepId)
-                assertFalse(before.hasFinalAnswer || after.hasFinalAnswer)
+                assertFalse(after.hasFinalAnswer)
             }
         } finally {
             reader.closeStore()

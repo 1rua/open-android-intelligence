@@ -81,8 +81,9 @@ internal data class TimelineReadingAnchor(val key: String, val offset: Int)
 
 internal fun TimelineDisplayItem.hasLiveEntrance(): Boolean = when (this) {
     is TimelineDisplayItem.Question -> false
-    is TimelineDisplayItem.Single -> entry.presentation?.origin == StreamPresentationOrigin.LIVE ||
-        entry.pendingAcceptance || entry.approval != null || entry.systemThreadId != null
+    // 同一条已显示的正文被后续步骤分段时直接留在原处，避免新分段重复淡入。
+    is TimelineDisplayItem.Single -> bodyRange == null && (entry.presentation?.origin == StreamPresentationOrigin.LIVE ||
+        entry.pendingAcceptance || entry.approval != null || entry.systemThreadId != null)
     is TimelineDisplayItem.Execution -> run.processOrigin == StreamPresentationOrigin.LIVE ||
         run.finalEntry.presentation?.origin == StreamPresentationOrigin.LIVE
 }

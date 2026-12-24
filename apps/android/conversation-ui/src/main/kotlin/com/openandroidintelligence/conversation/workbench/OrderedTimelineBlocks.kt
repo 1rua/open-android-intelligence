@@ -13,18 +13,49 @@ internal fun parseTimelineBody(
     start: Int,
     end: Int,
     parse: (String) -> List<TimelineBlock>,
+    splitReplies: Boolean,
 ): List<OrderedTimelineBlock> {
-    val blocks = parse(entry.text.substring(start, end))
+    val text = entry.text.substring(start, end)
+    // 仅在拆分混合正文时记录原文位置。流式观察思考、计时等调用方无需收集或重新解析。
+    val trace = if (splitReplies && mayContainExecutionMarkup(text)) MarkdownParseTrace() else null
+    val blocks = if (trace == null) parse(text) else MarkdownParser.parseTraced(text, trace, offset = start)
     val restoredTools = restoredToolBlocks(entry, start, end, blocks, parse)
+    val bodyRanges = trace?.let { narrativeBodyRanges(it, start, end, blocks) }
+    val whole = (start until end).takeIf { splitReplies && trace == null && blocks.none(::isExecutionBlock) }
+    return blocks.inTimelineOrder(restoredTools) { index -> bodyRanges?.get(index) ?: whole }
+}
+
+private inline fun List<TimelineBlock>.inTimelineOrder(
+    restoredTools: Int, range: (Int) -> IntRange?,
+): List<OrderedTimelineBlock> {
     var toolIndex = 0
-    return blocks.mapNotNull { block ->
+    return mapIndexedNotNull { index, block ->
         when (block) {
-            is TimelineBlock.Paragraph -> if (block.text.isBlank()) null else OrderedTimelineBlock.Other(block)
+            is TimelineBlock.Paragraph -> if (block.text.isBlank()) null else OrderedTimelineBlock.Other(block, range(index))
             is TimelineBlock.ThoughtBlock -> block.visibleThought()?.let { OrderedTimelineBlock.Thought(it) }
             is TimelineBlock.ToolCallBlock -> OrderedTimelineBlock.ToolCall(block, fromSnapshotText = toolIndex++ < restoredTools)
-            else -> OrderedTimelineBlock.Other(block)
+            else -> OrderedTimelineBlock.Other(block, range(index))
         }
     }
+}
+
+private fun narrativeBodyRanges(
+    trace: MarkdownParseTrace, start: Int, end: Int, blocks: List<TimelineBlock>,
+): Map<Int, IntRange> {
+    // 分隔线等块可能共用实例。只按执行块的原文位置划分相邻正文，过滤后的思考也要隔开两段。
+    val ranges = mutableMapOf<Int, IntRange>()
+    var first = 0
+    var offset = start
+    blocks.forEachIndexed { index, block ->
+        if (isExecutionBlock(block)) {
+            val source = trace.blocks[block]?.source ?: return emptyMap()
+            for (part in first until index) ranges[part] = offset until source.start
+            first = index + 1
+            offset = source.end
+        }
+    }
+    for (part in first until blocks.size) ranges[part] = offset until end
+    return ranges
 }
 
 private fun restoredToolBlocks(
@@ -71,23 +102,24 @@ internal fun buildOrderedEntryBlocks(
     nativeSteps: List<NativeExecutionStep> = entry.executionSteps,
     terminalGeneration: Boolean = entry.executionGenerationState?.isTerminal() == true,
     streamActive: Boolean = entry.isStreaming && !terminalGeneration,
+    splitReplies: Boolean = false,
     parse: (String) -> List<TimelineBlock> = MarkdownParser::parse,
 ): List<OrderedTimelineBlock> {
     val nativeById = nativeSteps.associateBy { normalizeNativeStepId(it.stepId) }
     val steps = entry.unifiedTimelineSteps(nativeSteps)
-    if (steps.isEmpty()) return parseTimelineBody(entry, 0, entry.text.length, parse)
+    if (steps.isEmpty()) return parseTimelineBody(entry, 0, entry.text.length, parse, splitReplies)
     val emittedToolIds = hashSetOf<String>()
     var offset = 0
     return buildList {
         for (step in steps) {
             val block = renderOrderedStep(step, emittedToolIds, nativeById, terminalGeneration, streamActive) ?: continue
             val next = step.bodyOffset.coerceIn(offset, entry.text.length)
-            if (entry.text.hasNonWhitespace(offset, next)) addAll(parseTimelineBody(entry, offset, next, parse))
+            if (entry.text.hasNonWhitespace(offset, next)) addAll(parseTimelineBody(entry, offset, next, parse, splitReplies))
             add(block)
             offset = next
         }
         if (entry.text.hasNonWhitespace(offset, entry.text.length)) {
-            addAll(parseTimelineBody(entry, offset, entry.text.length, parse))
+            addAll(parseTimelineBody(entry, offset, entry.text.length, parse, splitReplies))
         }
     }
 }

@@ -101,7 +101,7 @@ class CrossAgentTimelineContractTest(private val backend: String) {
         snapshots.forEach { snapshot ->
             compose.runOnIdle { current.value = snapshot }
             try {
-                assertBubbles(snapshot.stage.includesOlderTurn)
+                assertBubbles(snapshot.stage.includesOlderTurn, plain)
                 if (plain) {
                     compose.onNode(tagPrefix("turn-process-summary:")).assertDoesNotExist()
                 } else {
@@ -113,8 +113,9 @@ class CrossAgentTimelineContractTest(private val backend: String) {
         }
     }
 
-    private fun assertBubbles(includesOlderTurn: Boolean) {
-        val expected = if (includesOlderTurn) listOf("old", "before", "question", "answer") else listOf("question", "answer")
+    private fun assertBubbles(includesOlderTurn: Boolean, plain: Boolean) {
+        val latest = if (plain) listOf("question", "answer") else listOf("question", "progress", "answer")
+        val expected = if (includesOlderTurn) listOf("old", "before") + latest else latest
         val bubble = tagPrefix("message-bubble:")
         compose.onAllNodes(bubble, useUnmergedTree = true).assertCountEquals(expected.size)
         val nodes = expected.map { text ->
@@ -125,21 +126,21 @@ class CrossAgentTimelineContractTest(private val backend: String) {
 
     private fun assertProcessCard(hasArchivedResults: Boolean) {
         val process = tagPrefix("turn-process-summary:")
-        compose.onAllNodes(process).assertCountEquals(1)
+        val cards = compose.onAllNodes(process).assertCountEquals(2)
         val resources = ApplicationProvider.getApplicationContext<Application>().resources
-        val caption = resources.getQuantityString(UiR.plurals.conv_turn_process_tool_calls, 2, 2)
-        val summary = compose.onNode(clickLabel(UiR.string.conv_turn_process_expand_label) and hasText(caption))
+        val caption = resources.getQuantityString(UiR.plurals.conv_turn_process_tool_calls, 1, 1)
+        val summaries = compose.onAllNodes(clickLabel(UiR.string.conv_turn_process_expand_label) and hasText(caption))
+        summaries.assertCountEquals(2)
         val question = compose.onNodeWithText("question")
         val answer = compose.onNode(hasText("answer") and !hasAnyAncestor(process))
-        val progress = compose.onNode(hasText("progress") and hasAnyAncestor(process))
-        assertTopToBottom(question, summary, answer)
-        compose.onNodeWithText("progress").assertDoesNotExist()
-        summary.performClick()
+        val progress = compose.onNode(hasText("progress") and !hasAnyAncestor(process))
+        assertTopToBottom(question, cards[0], progress, cards[1], answer)
 
+        summaries[0].performClick()
         val thought = compose.onNode(clickLabel(UiR.string.conv_thought_action_expand_label) and hasAnyAncestor(process))
         val tools = clickLabel(UiR.string.conv_tool_action_expand_label) and hasAnyAncestor(process)
-        val collapsedTools = compose.onAllNodes(tools).assertCountEquals(2)
-        assertTopToBottom(thought, progress, collapsedTools[0], collapsedTools[1], answer)
+        val first = compose.onAllNodes(tools).assertCountEquals(1)[0]
+        assertTopToBottom(thought, first, progress, cards[1], answer)
         thought.performClick()
         // ACP 思考先收到空白分片，展开后按去掉首尾空白的可读正文核对。
         val reasoning = SemanticsMatcher("思考正文为 inspect") { node ->
@@ -147,27 +148,27 @@ class CrossAgentTimelineContractTest(private val backend: String) {
         }
         compose.onNode(reasoning and hasAnyAncestor(process)).assertIsDisplayed()
         compose.onNode(clickLabel(UiR.string.conv_thought_action_collapse_label)).performClick()
-        assertToolDetails(tools, hasArchivedResults)
+        assertToolDetails(tools, "one-result", "two-result", hasArchivedResults)
 
         compose.onNode(clickLabel(UiR.string.conv_turn_process_collapse_label)).performClick()
-        compose.onNodeWithText("progress").assertDoesNotExist()
-        answer.assertIsDisplayed()
+        summaries[1].performClick()
+        val second = compose.onAllNodes(tools).assertCountEquals(1)[0]
+        assertTopToBottom(cards[0], progress, second, answer)
+        assertToolDetails(tools, "two-result", "one-result", hasArchivedResults)
+        compose.onNode(clickLabel(UiR.string.conv_turn_process_collapse_label)).performClick()
+        assertTopToBottom(question, cards[0], progress, cards[1], answer)
     }
 
-    private fun assertToolDetails(collapsedTool: SemanticsMatcher, hasArchivedResults: Boolean) {
+    private fun assertToolDetails(collapsedTool: SemanticsMatcher, resultText: String, otherResult: String, archived: Boolean) {
         val expandedTool = compose.onNode(clickLabel(UiR.string.conv_tool_action_collapse_label))
-        val collapsedTools = compose.onAllNodes(collapsedTool)
-        val results = listOf("one-result", "two-result").map { compose.onNodeWithText(it) }
-        for ((index, result) in results.withIndex()) {
-            collapsedTools[index].performClick()
-            expandedTool.assertIsDisplayed()
-            collapsedTools.assertCountEquals(1)
-            if (hasArchivedResults) result.assertIsDisplayed()
-            results[1 - index].assertDoesNotExist()
-            expandedTool.performClick()
-            collapsedTools.assertCountEquals(2)
-            result.assertDoesNotExist()
-        }
+        val result = compose.onNodeWithText(resultText)
+        compose.onNode(collapsedTool).performClick()
+        expandedTool.assertIsDisplayed()
+        if (archived) result.assertIsDisplayed()
+        compose.onNodeWithText(otherResult).assertDoesNotExist()
+        expandedTool.performClick()
+        compose.onNode(collapsedTool).assertIsDisplayed()
+        result.assertDoesNotExist()
     }
 
     private fun assertTopToBottom(vararg nodes: SemanticsNodeInteraction) {
@@ -187,7 +188,7 @@ class CrossAgentTimelineContractTest(private val backend: String) {
     private suspend fun verifyRound(plain: Boolean): List<TimelineSnapshot> {
         val rpc = TimelineContractRpc(backend, archived = false, older = true, plain = plain)
         val latest = if (plain) listOf("user:question", "final:answer") else listOf(
-            "user:question", "card:2", "thought:inspect", "text:progress", "call:one", "call:two", "final:answer",
+            "user:question", "thought:inspect", "call:one", "text:progress", "call:two", "final:answer",
         )
         val complete = listOf("user:old", "final:before") + latest
         val live = open(rpc) { controller, repository ->
@@ -274,15 +275,20 @@ class CrossAgentTimelineContractTest(private val backend: String) {
         val items = TimelineDisplayModel().build(rows(), generation, generationId, turnFileChangesByGeneration)
         return items.flatMap { item ->
             when (item) {
-                is TimelineDisplayItem.Single -> listOf(if (item.entry.isUser) "user:${item.entry.text}" else "final:${item.entry.text}")
+                is TimelineDisplayItem.Single -> listOf("${item.role()}:${item.entry.text}")
                 is TimelineDisplayItem.Execution -> execution(item.run)
                 is TimelineDisplayItem.Question -> error("样本没有问答")
             }
         }
     }
 
+    private fun TimelineDisplayItem.Single.role(): String = when {
+        entry.isUser -> "user"
+        isProcessReply -> "text"
+        else -> "final"
+    }
+
     private fun execution(run: AssistantExecutionRun) = buildList {
-        add("card:${run.toolCallCount}")
         run.steps.forEach {
             add(when (it) {
                 is ExecutionStep.Thought -> "thought:${it.block.thought.trim()}"
