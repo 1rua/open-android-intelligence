@@ -18,6 +18,7 @@ import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class TimelineContractDisplayTest {
@@ -103,6 +104,23 @@ class TimelineContractDisplayTest {
     }
 
     @Test
+    fun 同轮播报分隔的原生工具在整轮结束后不再显示运行中() {
+        val running = toolRow().executionSteps.single().copy(status = NativeExecutionStatus.RUNNING)
+        val tool = toolRow().copy(executionSteps = listOf(running))
+        val progress = assistantRow("progress", "正在核对").copy(replyPhase = ReplyPhase.PROGRESS)
+        val model = TimelineDisplayModel()
+        for (state in listOf(GenerationState.CANCELLED, GenerationState.FAILED, GenerationState.COMPLETED)) {
+            val rows = model.build(listOf(tool, progress), state, "turn")
+            val run = assertIs<TimelineDisplayItem.Execution>(rows.first()).run
+            val step = assertIs<ExecutionStep.ToolCall>(run.steps.single())
+            assertFalse(run.isStreaming, "任务状态为 $state")
+            assertFalse(step.entryIsStreaming)
+            assertEquals(NativeExecutionStatus.UNKNOWN, step.block.executionStatus)
+            assertEquals(progress, assertIs<TimelineDisplayItem.Single>(rows.last()).entry)
+        }
+    }
+
+    @Test
     fun 进行中的混合播报遇到后续独立工具事实时不跳到工具下方() {
         val early = assistantRow("early", "<think>检查</think>先查资料").copy(orderSequence = 1)
         val later = toolRow().copy(executionFact = true, orderSequence = 2)
@@ -133,6 +151,27 @@ class TimelineContractDisplayTest {
             assertEquals(listOf(draft), attachments + bubble.entry.attachments.filter { bubble.bodyRange == null })
             assertTrue(steps.none { it is ExecutionStep.Narrative })
         }
+    }
+
+    @Test
+    fun 未标注阶段的过程附件有正文时随气泡展示且不单独成卡() {
+        val pdf = TimelineAttachment("report", "报告.pdf", "application/pdf")
+        val file = assistantRow("report", "").copy(attachments = listOf(pdf), replyPhase = ReplyPhase.UNKNOWN)
+        val model = TimelineDisplayModel()
+        val presentation = TimelineRowPresentation()
+        val before = presentation.separateAnswers(model.build(listOf(file, toolRow())))
+        val steps = assertIs<TimelineDisplayItem.Execution>(before.single()).run.steps
+        assertEquals(listOf(pdf), assertIs<ExecutionStep.Attachments>(steps.first()).entry.attachments)
+        assertIs<ExecutionStep.ToolCall>(steps.last())
+
+        val progress = file.copy(text = "先看这份报告")
+        val after = presentation.separateAnswers(model.build(listOf(progress, toolRow())))
+        assertEquals(2, after.size)
+        val bubble = assertIs<TimelineDisplayItem.Single>(after.first())
+        assertTrue(bubble.isProcessReply)
+        assertEquals(progress, bubble.entry)
+        assertNull(bubble.bodyRange)
+        assertIs<ExecutionStep.ToolCall>(assertIs<TimelineDisplayItem.Execution>(after.last()).run.steps.single())
     }
 
     @Test
