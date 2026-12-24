@@ -56,8 +56,7 @@ internal class TimelineReadingPlayback(
     private var continuationOffset = 0
     val waitingForReply get() = nextTurn == 0 && continuation != null
     val turnDelayMillis get() = if (waitingForReply) {
-        val remaining = requireNotNull(continuation).text.length - continuationOffset
-        (ReplyCatchUp.durationFor(remaining) * 1000).toLong() + 115
+        ReplyCatchUp.ResumeMillis + 115
     } else 280L
     private var insertedKeys = emptySet<String>()
     private var nextTurn by mutableStateOf(0)
@@ -196,8 +195,17 @@ internal class TimelineReadingPlayback(
     private fun upgradedMark(entry: TimelineEntry, entries: List<TimelineEntry>): ReplyReadingMark? =
         marks.values.singleOrNull { mark ->
             mark.placeholder && mark.key !in order && mark.identity().isUpgrade(entry) &&
-                entries.count { it.isAnswerEligible() && mark.identity().isUpgrade(it) } == 1
+                uniqueSuccessor(mark, entries)?.key == entry.key
         }
+
+    private fun uniqueSuccessor(mark: ReplyReadingMark, entries: List<TimelineEntry>): TimelineEntry? {
+        // 已独立阅读的同轮播报和空工具行都不能接手占位回复。多条新正文只认唯一匹配的已读前缀。
+        val identity = mark.identity()
+        val candidates = entries.filter {
+            it.key !in marks && it.isAnswerEligible() && !it.executionFact && it.text.isNotBlank() && identity.isUpgrade(it)
+        }
+        return candidates.singleOrNull() ?: candidates.singleOrNull { matchesPrefix(mark, it) }
+    }
 
     private fun ReplyReadingMark.identity() = TimelineReplyIdentity(key, generationId, clientId, placeholder)
 

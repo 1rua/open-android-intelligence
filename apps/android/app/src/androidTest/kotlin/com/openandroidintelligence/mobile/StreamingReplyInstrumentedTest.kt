@@ -117,8 +117,7 @@ class StreamingReplyInstrumentedTest {
         StreamingReplyTestActivity.installContent = null
     }
 
-    @Test
-    fun threeRoundsMeasureShortLongAndBurstStreamsWithRealWindowFrames() {
+    @Test fun threeRoundsMeasureShortLongAndBurstStreamsWithRealWindowFrames() {
         val samples = listOf(
             StreamSample("150字", shortReply(), listOf(1, 11, 37, 101), listOf(0, 48, 96, 144)),
             StreamSample("长Markdown", longReply(), listOf(3, 450, 1200, 3000, Int.MAX_VALUE), listOf(0, 40, 88, 136, 184)),
@@ -141,8 +140,7 @@ class StreamingReplyInstrumentedTest {
         }
     }
 
-    @Test
-    fun aggregatedExecutionFinalAnswerUsesSharedStreamingBody() {
+    @Test fun aggregatedExecutionFinalAnswerUsesSharedStreamingBody() {
         val fixture = openFixture(execution = true)
         val text = "聚合最终回答首段。" + shortReply() + "聚合最终回答结束"
         update(fixture, text, streaming = true)
@@ -177,8 +175,7 @@ class StreamingReplyInstrumentedTest {
         return null
     }
 
-    @Test
-    fun blockMathCursorFollowsActualCenteredGlyphBounds() {
+    @Test fun blockMathCursorFollowsActualCenteredGlyphBounds() {
         val fixture = openFixture()
         update(fixture, "\$\$x^2\$\$", streaming = true)
         // 当前公式以居中位图显示，离屏排版用的 WebView 坐标不对应屏幕上的公式。
@@ -200,8 +197,7 @@ class StreamingReplyInstrumentedTest {
         await("公式终态后仍保留光标") { cursorStatus() == false }
     }
 
-    @Test
-    fun liveHapticPreferenceAndReducedMotionUseSimulatedHapticSink() {
+    @Test fun liveHapticPreferenceAndReducedMotionUseSimulatedHapticSink() {
         val fixture = openFixture(hapticProbe = true)
         val first = "触觉关闭期间新增正文。".repeat(12) + "第一阶段结束"
         update(fixture, first, streaming = true)
@@ -209,9 +205,14 @@ class StreamingReplyInstrumentedTest {
         assertEquals("显式关闭时不应请求触觉", 0, fixture.hapticCalls.get())
 
         onMain { fixture.hapticEnabled = true }
-        val enabled = first + "\n\n实时打开触觉后的新正文。".repeat(10) + "第二阶段结束"
-        update(fixture, enabled, streaming = true)
-        awaitTailVisible(fixture, "第二阶段结束")
+        // 间隔接收两批正文，触觉采样不依赖刻意拖长单批播放时间。
+        var enabled = first
+        for (marker in listOf("第二阶段中段", "第二阶段结束")) {
+            enabled += "\n\n实时打开触觉后的新正文。".repeat(5) + marker
+            update(fixture, enabled, streaming = true)
+            awaitTailVisible(fixture, marker)
+            SystemClock.sleep(180)
+        }
         assertTrue("持续显示的多批正文应有间隔地触发轻微震动", fixture.hapticCalls.get() in 2..20)
 
         onMain { fixture.hapticEnabled = false; fixture.reduceMotion = true }
@@ -232,8 +233,7 @@ class StreamingReplyInstrumentedTest {
         await("减少动态终态后不能保留光标") { hasNoCursorStripe("第三阶段结束") }
     }
 
-    @Test
-    fun cursorFollowsActualWrappedTextAfterScrollingAndRotation() {
+    @Test fun cursorFollowsActualWrappedTextAfterScrollingAndRotation() {
         val fixture = openFixture()
         val text = ("真实排版光标应贴在文字末尾，滚动时跟随正文，旋转后重新测量。".repeat(28)) + "排版验收终点"
         update(fixture, text, streaming = true)
@@ -262,8 +262,7 @@ class StreamingReplyInstrumentedTest {
         await("终态排空后光标没有消失") { hasNoCursorStripe("旋转后的实时追加终点") }
     }
 
-    @Test
-    fun stoppedAndRecreatedHostRestoresFactsWithoutReplayingOldTyping() {
+    @Test fun stoppedAndRecreatedHostRestoresFactsWithoutReplayingOldTyping() {
         val fixture = openFixture()
         update(fixture, shortReply(), streaming = true)
         awaitTailVisible(fixture, "本地短回复结束")
@@ -323,7 +322,7 @@ class StreamingReplyInstrumentedTest {
         }
         val firstObserved = SystemClock.elapsedRealtimeNanos()
         onMain { fixture.followTail = true }
-        // 五千字样本本身需要约八秒，另留系统排版与取证时间，实测耗时仍按原始时钟报告。
+        // 为系统排版与无障碍取样保留超时余量，实测耗时仍按原始时钟报告。
         awaitTailVisible(fixture, sample.endMarker, timeout = if (text.length > 4_000) 14_000 else 8_000)
         val completeObserved = SystemClock.elapsedRealtimeNanos()
         await("没有收到本地终态") { terminal.get() > 0L }

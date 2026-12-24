@@ -127,7 +127,7 @@ class StreamingReviewPresentationRegistryTest {
         assertTrue(first.active)
         registry.accept(listOf(next), true, 1_510_000_000, GenerationState.RUNNING)
         assertEquals("新", registry.frameFor(next)?.text)
-        registry.advance(1_810_000_000)
+        registry.advance(1_544_000_000)
         val progressed = requireNotNull(registry.frameFor(next))
         assertTrue("新生成不能继承旧排空截止时间", progressed.active)
         assertTrue(progressed.text.length in 2 until next.text.length)

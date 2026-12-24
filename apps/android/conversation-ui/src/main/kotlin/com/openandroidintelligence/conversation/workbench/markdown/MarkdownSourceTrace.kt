@@ -12,7 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.IdentityHashMap
 
-private val ClosedBlockSeparatorRegex = Regex("^[ \\t]*(?:\\r?\\n)[ \\t]*(?:\\r?\\n)")
+private val ClosedBlockSeparatorRegex = Regex("[ \\t]*(?:\\r?\\n)[ \\t]*(?:\\r?\\n)")
 
 /** 只属于本次排版的来源信息，不进入消息模型、协议或持久化。 */
 internal class MarkdownSourceText(
@@ -130,7 +130,8 @@ class StreamingMarkdownCache {
         val prefix = collectReusablePrefix(old, prefixEnd, trace)
         val tail = parseStreamingTail(text, prefixEnd, prefix, narrative, trace)
         val blocks = prefix + tail
-        val closedThrough = computeClosedThroughOffset(text, blocks, trace, prefixEnd)
+        // 已复用的块已经确认过分隔符，只需检查这次实际解析的尾部。
+        val closedThrough = computeClosedThroughOffset(text, tail, trace, prefixEnd)
         return StreamingMarkdownDocument(text, blocks, trace, closedThrough).also {
             previous = it
             previousNarrative = narrative
@@ -139,7 +140,7 @@ class StreamingMarkdownCache {
 
     private fun reusablePrefixEnd(old: StreamingMarkdownDocument?, text: String, narrative: Boolean): Int =
         old?.closedThroughOffset?.takeIf {
-            previousNarrative == narrative && it > 0 && text.startsWith(old.sourceText.substring(0, it))
+            previousNarrative == narrative && it > 0 && text.regionMatches(0, old.sourceText, 0, it)
         } ?: 0
 
     private fun collectReusablePrefix(
@@ -180,9 +181,9 @@ class StreamingMarkdownCache {
             if (block is TimelineBlock.ThematicBreak) break
             val source = trace.blocks[block] ?: break
             if (!source.closed) break
-            val following = text.substring(source.source.end.coerceAtMost(text.length))
-            val separator = ClosedBlockSeparatorRegex.find(following)
-            if (separator != null) closedThrough = source.source.end + separator.value.length
+            // 在原文中匹配，避免长文的每个段落都复制后续全部正文。
+            val separator = ClosedBlockSeparatorRegex.matchAt(text, source.source.end.coerceAtMost(text.length))
+            if (separator != null) closedThrough = separator.range.last + 1
         }
         return closedThrough
     }

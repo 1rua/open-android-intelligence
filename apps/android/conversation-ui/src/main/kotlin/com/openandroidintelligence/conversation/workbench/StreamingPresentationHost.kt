@@ -15,8 +15,13 @@ import com.openandroidintelligence.conversation.state.TimelineEntry
 /** 列表外只保存当前活跃正文，列表项回收和执行容器切换不重新播放。 */
 class StreamingPresentationRegistry internal constructor(initial: List<TimelineEntry>) {
     internal var reading: TimelineReadingPlayback? = null
-    private data class Observation(val identity: TimelineReplyIdentity, val revision: Long, val text: String) {
-        constructor(entry: TimelineEntry) : this(TimelineReplyIdentity(entry), entry.presentation?.revision ?: -1L, entry.text)
+    private data class Observation(
+        val identity: TimelineReplyIdentity, val revision: Long, val text: String, val answer: Boolean,
+    ) {
+        constructor(entry: TimelineEntry) : this(
+            TimelineReplyIdentity(entry), entry.presentation?.revision ?: -1L, entry.text,
+            entry.isAnswerEligible() && !entry.executionFact,
+        )
         val length: Int get() = text.length
         fun isPrefixOf(entry: TimelineEntry): Boolean = entry.text.length > length && entry.text.startsWith(text)
     }
@@ -257,12 +262,26 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         !entry.executionFact && entry.approval == null && entry.systemThreadId == null
 
     private fun upgradeFor(identity: TimelineReplyIdentity, entries: List<TimelineEntry>): TimelineEntry? =
-        entries.singleOrNull { eligible(it) && it.replyPhase != ReplyPhase.PROGRESS && identity.isUpgrade(it) }
+        // 同轮先前已独立出现的气泡有自己的身份，只有新到的正式消息才可能接替临时回复。
+        entries.singleOrNull {
+            it.key !in observed && eligible(it) && it.replyPhase != ReplyPhase.PROGRESS &&
+                it.text.isNotBlank() && identity.isUpgrade(it)
+        }
+
+    // 重开时首屏的临时消息只建立了静态基线，没有正在播放的帧可交接。
+    private fun previousReply(entry: TimelineEntry): Observation? {
+        observationFor(entry)?.let { return it }
+        if (!entry.isAnswerEligible() || entry.executionFact || entry.key in observed) return null
+        return observed.values.singleOrNull { old ->
+            old.answer && old.identity.isUpgrade(entry) && preparedEntries.none(old.identity::matchesMessage) &&
+                upgradeFor(old.identity, preparedEntries)?.key == entry.key
+        }
+    }
 
     private fun returnOffset(entry: TimelineEntry): Int? {
         if (!returning || !entry.isAnswerEligible() || entry.executionFact || entry.text.isEmpty()) return null
         val offset = reading?.visibleOffset(entry)
-        val old = observationFor(entry) ?: return (offset ?: entry.presentation?.resumeOffset ?: 0.takeIf { observed.isNotEmpty() })
+        val old = previousReply(entry) ?: return (offset ?: entry.presentation?.resumeOffset ?: 0.takeIf { observed.isNotEmpty() })
             ?.takeIf { it < entry.text.length }
         val seen = maxOf(old.length, offset ?: 0)
         return seen.takeIf { it < entry.text.length && entry.text.startsWith(old.text.take(it)) }
@@ -280,10 +299,11 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
 
     private fun baselineText(entry: TimelineEntry): String {
         (returnOffset(entry) ?: entry.presentation?.resumeOffset)?.let { return entry.text.take(it) }
-        val previous = observationFor(entry) ?: return ""
-        if (entry.text.length < previous.length) return entry.text
-        val prefix = entry.text.substring(0, previous.length)
-        return if (prefix == previous.text) prefix else entry.text
+        val previous = previousReply(entry)
+        if (previous != null && !entry.text.startsWith(previous.text)) return entry.text
+        // 实时事件可能先于本地快照到达。只复用身份和正文前缀都通过校验的已读位置。
+        val seen = reading?.visibleOffset(entry) ?: 0
+        return entry.text.take(maxOf(previous?.length ?: 0, seen))
     }
 
     private fun observationFor(entry: TimelineEntry): Observation? = observed[entry.key]

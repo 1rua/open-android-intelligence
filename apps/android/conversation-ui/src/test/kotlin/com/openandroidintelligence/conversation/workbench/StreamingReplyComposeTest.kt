@@ -18,6 +18,7 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.width
+import com.openandroidintelligence.conversation.model.ReplyPhase
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin.LIVE
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin.SNAPSHOT
 import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
@@ -39,6 +40,28 @@ import org.robolectric.annotation.GraphicsMode
 class StreamingReplyComposeTest {
     @get:Rule val compose = createComposeRule()
     private lateinit var contentView: View
+
+    @Test fun 切回时已显示的临时回答转正式消息后每一帧都保留原文() {
+        val seen = "字".repeat(120)
+        val local = reply(seen).copy(key = "remote-stream:draft", presentation = StreamPresentationMetadata(SNAPSHOT, 40))
+        val entries = mutableStateOf(listOf(local))
+        compose.mainClock.autoAdvance = false
+        compose.setContent { MaterialTheme { MessageTimeline(entries.value, modifier = Modifier.width(320.dp)) } }
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+        assertEquals(seen, visibleReplyText())
+
+        // 重开时先收到本地未结束的快照，随后正式事件采用新的消息 ID 和修订号。
+        val confirmed = reply(seen + "字".repeat(80)).copy(key = "confirmed", isStreaming = false, replyPhase = ReplyPhase.FINAL)
+        compose.runOnIdle { entries.value = listOf(confirmed) }
+        var previous = seen
+        repeat(15) {
+            compose.mainClock.advanceTimeByFrame()
+            val current = visibleReplyText()
+            assertTrue("归档第 ${it + 1} 帧从 ${previous.length} 字退到 ${current.length} 字", current.startsWith(previous))
+            previous = current
+        }
+        assertEquals(confirmed.text, previous)
+    }
 
     @Test fun 空时间线收到实时大块后正文持续订阅推进并在终态排空光标() {
         val received = "字".repeat(150)

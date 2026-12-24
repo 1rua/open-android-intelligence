@@ -4,7 +4,6 @@ import android.icu.text.BreakIterator
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import java.util.Locale
 import kotlin.math.exp
-import kotlin.math.floor
 
 /** 一次实际可见的正文推进；触觉资格只来自实时新增字素。 */
 data class StreamingRevealAdvance(
@@ -37,13 +36,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
     private var streaming = false
     private var lastFrameNanos: Long? = null
     private var terminal = false
-    private var catchUp: ReplyCatchUp? = null
-    private var speed = BaseSpeed
-    private var arrivalRate = BaseSpeed
-    private var lastArrival: Long? = null
-    private var sampleDuration = 0.0
-    private var sampleSize = 0
-    private var credit = 0.0
+    private val catchUp = ReplyCatchUp()
     private val boundaries = mutableListOf(0)
     private val sources = ArrayDeque<SourceRange>()
     private data class SourceRange(val start: Int, var end: Int, val live: Boolean)
@@ -60,7 +53,6 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         if (end <= previous) return StreamingRevealAdvance(previous, previous)
         revealOffset = end
         discardConsumedSources()
-        catchUp = null
         return StreamingRevealAdvance(previous, end, corrected = true)
     }
 
@@ -89,28 +81,31 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         val append = text.startsWith(oldText)
         receivedText = text
         if (!append) return correctText(oldOffset, nowNanos)
-        val oldCount = boundaries.size
         val restart = boundaries.getOrElse((boundaries.size - 2).coerceAtLeast(0)) { 0 }
         rebuildBoundaries(restart)
         // 合并帧中的实时后缀仍按原始来源判断触觉，已读部分只作为起点。
         val startRecovery = resume && !enrolled
         val restoredEnd = restoredBoundary(origin, newerRevision, snapshotTextLength, oldText.length, revealFromOffset, startRecovery)
+        recordArrival(nowNanos, oldText.length, restoredEnd)
         if (restoredEnd > 0) {
             return receiveRestoredText(origin, restoredEnd, revealFromOffset, nowNanos, startRecovery,
                 isRetiredUpdate(streaming, oldText.length))
         }
-        if (this.streaming) measureArrivals(nowNanos, boundaries.size - oldCount)
         return advanceAppend(origin, oldText.length, oldOffset, revealFromOffset, nowNanos)
+    }
+
+    private fun recordArrival(now: Long, previousLength: Int, restoredEnd: Int) {
+        // 已追上时，新一批从到达时间开始，避免把等待网络的时间算进播放。
+        if (revealOffset == previousLength) lastFrameNanos = now
+        catchUp.received(now, streaming && restoredEnd == 0)
     }
 
     private fun isRetiredUpdate(live: Boolean, previousLength: Int) = terminal && live && previousLength == revealOffset
 
     private fun correctText(oldOffset: Int, now: Long): StreamingRevealAdvance {
-        catchUp = null
         revealOffset = receivedText.length
         enrolled = false
         sources.clear()
-        credit = 0.0
         rebuildBoundaries(0)
         lastFrameNanos = now
         return StreamingRevealAdvance(oldOffset, revealOffset, corrected = true)
@@ -124,7 +119,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
             if (!streaming) terminal = true
         }
         if (!enrolled || retired && !resume) return restorePrefix(origin, end, revealOffset, now)
-        return bufferRecovery(end, revealOffset, start, now)
+        return bufferRecovery(end, revealOffset, start)
     }
 
     private fun acceptsRevision(text: String, revision: Long): Boolean =
@@ -151,18 +146,12 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
 
     /** 同条消息补回的是未读后缀，旧触觉资格不能随快照延后重播。 */
     private fun bufferRecovery(
-        restoredEnd: Int, oldOffset: Int, revealFromOffset: Int, nowNanos: Long,
+        restoredEnd: Int, oldOffset: Int, revealFromOffset: Int,
     ): StreamingRevealAdvance {
         val floor = revealFromOffset.coerceIn(0, safeEnd())
         revealOffset = maxOf(oldOffset, floor)
         sources.clear()
         if (restoredEnd < receivedText.length) appendSource(restoredEnd, receivedText.length, live = true)
-        val remaining = boundaryFloor(safeEnd()) - boundaryFloor(revealOffset)
-        if (catchUp == null && remaining > 0) {
-            lastFrameNanos = nowNanos
-            catchUp = ReplyCatchUp(remaining)
-        }
-        credit = 0.0
         return StreamingRevealAdvance(revealOffset, revealOffset, corrected = true)
     }
 
@@ -173,8 +162,6 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         revealOffset = if (origin == StreamPresentationOrigin.SNAPSHOT) restoredEnd
             else minOf(restoredEnd, safeEnd()).coerceAtLeast(oldOffset)
         sources.clear()
-        credit = 0.0
-        speed = BaseSpeed
         lastFrameNanos = nowNanos
         if (restoredEnd < text.length) {
             enrolled = true
@@ -223,60 +210,14 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         val oldOffset = revealOffset
         val previous = lastFrameNanos
         if (!enrolled || previous == null) return StreamingRevealAdvance(oldOffset, oldOffset)
-        val elapsed = (nowNanos - previous).coerceAtLeast(0L)
-        if (elapsed == 0L) return StreamingRevealAdvance(oldOffset, oldOffset)
+        if (nowNanos <= previous) return StreamingRevealAdvance(oldOffset, oldOffset)
         lastFrameNanos = nowNanos
         val safeEnd = safeEnd()
         val startIndex = boundaryFloor(oldOffset)
         val remaining = boundaryFloor(safeEnd) - startIndex
-        if (remaining == 0) {
-            credit = 0.0
-            return StreamingRevealAdvance(oldOffset, oldOffset)
-        }
-        val seconds = elapsed.coerceAtMost(50_000_000L) / 1_000_000_000.0
-        val count = if (terminal || catchUp != null) bufferedCount(remaining, seconds) else liveCount(remaining, seconds)
-        if (count == 0) return StreamingRevealAdvance(oldOffset, oldOffset)
-        val end = boundaries[startIndex + count]
-        return revealTo(end, oldOffset)
-    }
-
-    private fun bufferedCount(remaining: Int, seconds: Double): Int {
-        val plan = catchUp ?: ReplyCatchUp(remaining).also { catchUp = it }
-        val count = plan.next(seconds).coerceAtMost(remaining)
-        if (plan.finished || count == remaining) catchUp = null
-        return count
-    }
-
-    private fun measureArrivals(now: Long, count: Int) {
-        val previous = lastArrival
-        lastArrival = now
-        if (previous == null) return
-        val gap = (now - previous).coerceAtLeast(0L) / 1_000_000_000.0
-        if (gap > 0.6) {
-            sampleDuration = 0.0
-            sampleSize = 0
-            lastFrameNanos = now
-            credit = 0.0
-            return
-        }
-        sampleDuration += gap
-        sampleSize += count
-        if (sampleDuration < 0.19) return
-        val measured = (sampleSize / sampleDuration).coerceIn(18.0, 130.0)
-        arrivalRate += (measured - arrivalRate) * (1 - exp(-sampleDuration / 0.7))
-        sampleSize = 0
-        sampleDuration = 0.0
-    }
-
-    private fun liveCount(remaining: Int, seconds: Double): Int {
-        // 预留约七到十帧缓冲；输入短缺时仍继续消耗，耗尽后不积攒空闲时间。
-        val reserve = arrivalRate * 0.14
-        val desired = (arrivalRate + (remaining - reserve) / 0.34).coerceIn(22.0, maxOf(150.0, remaining / 1.2))
-        speed += (desired - speed) * (1 - exp(-seconds / 0.125))
-        credit += speed * seconds
-        val count = floor(credit).toInt().coerceAtMost(remaining)
-        credit = if (count == remaining) 0.0 else credit - count
-        return count
+        if (remaining <= 0) return StreamingRevealAdvance(oldOffset, oldOffset)
+        val count = catchUp.next(remaining, previous, nowNanos)
+        return revealTo(boundaries[startIndex + count], oldOffset)
     }
 
     private fun revealTo(end: Int, start: Int): StreamingRevealAdvance {
@@ -327,10 +268,6 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
             boundaries += start + boundary
             boundary = iterator.next()
         }
-    }
-
-    private companion object {
-        const val BaseSpeed = 56.0
     }
 }
 

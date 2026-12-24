@@ -256,16 +256,19 @@ class ThoughtCursorAndRevealTest : ThoughtStreamingUIFixture() {
                     isStreaming = true, thoughtKey = key, presentations = registry)
             }
         }
-        compose.mainClock.advanceTimeBy(350)
+        compose.waitUntil(3_000) {
+            compose.mainClock.advanceTimeByFrame()
+            visibleCharText('推').length > seen.length
+        }
         val before = visibleCharText('推').length
-        assertTrue(before in 101..210, "先展示已读前缀和一部分补文，实际 $before")
+        assertTrue(before in 101 until full.length, "先展示已读前缀和一部分补文，实际 $before")
         compose.runOnIdle {
             entry.value = streamingThought(full + "推".repeat(30)).copy(
                 presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 3))
         }
-        compose.mainClock.advanceTimeBy(200)
+        compose.mainClock.advanceTimeBy(48)
         val after = visibleCharText('推').length
-        assertTrue(after in (before + 1)..(before + 65), "不能因实时分片跳过补文，实际从 $before 到 $after")
+        assertTrue(after in (before + 1) until full.length, "不能因实时分片跳过补文，实际从 $before 到 $after")
     }
 
     @Test fun 仍展开的思考从后台返回只补先前看不到的部分() {
@@ -301,9 +304,12 @@ class ThoughtCursorAndRevealTest : ThoughtStreamingUIFixture() {
         compose.runOnIdle { accept(500) }
         compose.mainClock.advanceTimeBy(320)
         compose.runOnIdle { visible.value = true }
-        repeat(15) { compose.mainClock.advanceTimeByFrame(); compose.waitForIdle() }
-        val after = visibleCharText('推').length
-        assertTrue(after in (seen + 1)..(seen + 65), "重新显示前后台进度 $seen 和 $after")
+        val lengths = List(14) {
+            compose.mainClock.advanceTimeByFrame()
+            visibleCharText('推').length
+        }
+        assertTrue(lengths.first() >= seen && lengths.zipWithNext().all { (a, b) -> a <= b } &&
+            lengths.any { it in (seen + 1) until 500 }, "恢复前 $seen 字，返回后逐帧为 $lengths")
     }
 
     @Test fun 收起期间收到的实时思考再展开时从已看位置继续() {
@@ -420,9 +426,9 @@ class ThoughtCursorAndRevealTest : ThoughtStreamingUIFixture() {
                 ),
             )
         }
-        compose.mainClock.advanceTimeBy(150)
+        compose.mainClock.advanceTimeByFrame()
         compose.waitForIdle()
-        assertTrue(visibleCharText('回').length in 1 until replyText.length)
+        assertTrue(visibleCharText('回').length in firstReplyVisible.length until replyText.length)
         compose.mainClock.advanceTimeBy(420)
         compose.waitForIdle()
 

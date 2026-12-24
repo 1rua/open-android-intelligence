@@ -115,9 +115,9 @@ class ReplyContinuityInstrumentedTest {
                 val start = SystemClock.elapsedRealtime()
                 runner.runOnMainSync { prefetched = true; controller.openThread("photo") }
                 awaitText("一路慢慢走到河边")
-                awaitText("先把镜头擦干净")
-                assertTrue("新后缀不能一帧出现", !visible("雨后摄影结束"))
+                // 无障碍取样可能错过很短的过渡，逐帧前缀由工作台的受控时钟测试检查。
                 awaitText("雨后摄影结束")
+                assertTrue("重开后补文不应播放数秒", SystemClock.elapsedRealtime() - start < 2_500L)
                 Log.i(TAG, "工作台重开，新增 ${body.length - initial.length} 字，耗时 ${SystemClock.elapsedRealtime() - start} 毫秒")
                 SystemClock.sleep(900)
             }
@@ -228,13 +228,10 @@ class ReplyContinuityInstrumentedTest {
         SystemClock.sleep(1_200)
         val resume = SystemClock.elapsedRealtime()
         update(ANSWER, false)
-        awaitText("人行道上的倒影")
-        val halfway = SystemClock.elapsedRealtime()
-        assertTrue("不能把中段和末尾一次性提交", !visible("那种声音就很好"))
         awaitText("那种声音就很好")
         val end = SystemClock.elapsedRealtime()
-        Log.i(TAG, "补回结束，中段 ${halfway - resume} 毫秒，全文 ${end - resume} 毫秒")
-        assertTrue("补文应连续推进", halfway - resume > 400L && end - halfway > 500L)
+        Log.i(TAG, "补回结束，全文 ${end - resume} 毫秒")
+        assertTrue("五百字补文不应排队播放数秒", end - resume < 2_000L)
         SystemClock.sleep(900)
     }
 
