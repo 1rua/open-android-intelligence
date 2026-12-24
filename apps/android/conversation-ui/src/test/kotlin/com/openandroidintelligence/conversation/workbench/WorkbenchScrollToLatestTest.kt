@@ -92,7 +92,10 @@ class WorkbenchScrollToLatestTest {
 
     @Test fun 另一轮同文不继承已归档长回复的滚动位置() = assertReopenLongReply("remote-stream:attempt", true)
 
-    private fun assertReopenLongReply(initialKey: String, newTurn: Boolean = false) {
+    @Test fun 另一窗口已经阅读正式正文后主窗口仍保留长回复位置() =
+        assertReopenLongReply("remote-stream:attempt", readByOther = true)
+
+    private fun assertReopenLongReply(initialKey: String, newTurn: Boolean = false, readByOther: Boolean = false) {
         var key = initialKey
         val controller = openConversation(latestKey = { key }, latestTurn = { if (newTurn && key == "latest") "other" else "turn" })
         compose.onNodeWithText("最新回复开头").assertIsDisplayed()
@@ -102,6 +105,13 @@ class WorkbenchScrollToLatestTest {
         compose.waitForIdle()
         compose.runOnIdle {
             key = "latest"
+            if (readByOther) {
+                // 另一个窗口已看到同轮正式回复，进度库同时持有临时和正式消息的已读位置。
+                val progress = requireNotNull(controller.cachedReadingProgress("thread"))
+                val draft = progress.marks.single { it.key == initialKey }
+                val archived = draft.copy(key = key, placeholder = false)
+                controller.recordReadingProgress("thread", progress.copy(marks = progress.marks + archived), true)
+            }
             controller.openThread("thread")
         }
         compose.waitForIdle()

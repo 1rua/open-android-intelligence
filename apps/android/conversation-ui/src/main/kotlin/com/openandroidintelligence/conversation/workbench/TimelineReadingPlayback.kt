@@ -134,9 +134,16 @@ internal class TimelineReadingPlayback(
         val latest = entries.lastOrNull { it.isAnswerEligible() && it.text.isNotBlank() && !it.executionFact }
         latestReplyKey = latest?.key
         if (!visited || latest == null) return entries
-        val offset = resumeOffset(latest, entries) ?: return entries
+        return resumeLatest(entries, latest)
+    }
+
+    private fun resumeLatest(entries: List<TimelineEntry>, latest: TimelineEntry): List<TimelineEntry> {
         val meta = latest.presentation ?: return entries
-        if (offset == 0 && stagedTail == null) stageEarlierTurns(entries, latest)
+        if (meta.origin != StreamPresentationOrigin.SNAPSHOT && meta.snapshotTextLength == 0) return entries
+        val mark = marks[latest.key] ?: upgradedMark(latest, entries)
+        val offset = (if (mark == null) unseenStart(latest) else resumeOffset(latest, mark)) ?: return entries
+        // 终答的局部位置为零，也可能刚读到同一回复的分段处。只有全新回复才分轮带入。
+        if (mark == null && stagedTail == null) stageEarlierTurns(entries, latest)
         return entries.map { if (it === latest) it.copy(presentation = meta.copy(resumeOffset = offset)) else it }
     }
 
@@ -144,7 +151,7 @@ internal class TimelineReadingPlayback(
         val seen = marks.values.lastOrNull()?.key?.let(order::get) ?: -1
         val previous = entries.getOrNull(seen)
         if (previous != null && previous.key != latest.key) {
-            val priorOffset = resumeOffset(previous, entries)
+            val priorOffset = marks[previous.key]?.let { resumeOffset(previous, it) }
             if (priorOffset != null && priorOffset > 0) {
                 continuation = previous
                 continuationOffset = maxOf(priorOffset, StreamingReplySource().start(previous))
@@ -156,11 +163,8 @@ internal class TimelineReadingPlayback(
         stagedTail = entries.lastOrNull()?.key
     }
 
-    private fun resumeOffset(entry: TimelineEntry, entries: List<TimelineEntry>): Int? {
+    private fun resumeOffset(entry: TimelineEntry, mark: ReplyReadingMark): Int? {
         val meta = entry.presentation ?: return null
-        if (meta.origin != StreamPresentationOrigin.SNAPSHOT && meta.snapshotTextLength == 0) return null
-        val mark = marks[entry.key] ?: upgradedMark(entry, entries)
-        if (mark == null) return unseenStart(entry)
         if (!matchesPrefix(mark, entry)) return null
         if (mark.offset !in 0 until entry.text.length || meta.origin == StreamPresentationOrigin.LIVE && mark.offset >= meta.snapshotTextLength) return null
         return mark.offset

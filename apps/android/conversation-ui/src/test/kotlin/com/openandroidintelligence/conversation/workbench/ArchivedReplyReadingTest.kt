@@ -58,8 +58,13 @@ class ArchivedReplyReadingTest {
         val previous = reply("remote-acp-stream:attempt", "好。好。完成", 4).copy(localPlaceholder = true)
         val progress = reply("p", "好。", 4).copy(replyPhase = ReplyPhase.PROGRESS)
         val answer = reply("a", "好。完成", 5).copy(replyPhase = ReplyPhase.FINAL)
-        val restored = reopen(previous, 2).prepare(listOf(progress, answer))
+        val old = reply("old", "旧回答", 1).copy(generationId = "old")
+        val question = reply("question", "本轮提问", 3).copy(isUser = true, sender = "user")
+        val rows = listOf(question.copy(key = "old-question", generationId = "old"), old, question, progress, answer)
+        val reading = reopen(previous, 2)
+        val restored = reading.prepare(rows)
         assertEquals(0, restored.last().presentation?.resumeOffset)
+        assertEquals(rows.map { it.key }, reading.visible(restored, false).map { it.key })
     }
 
     @Test fun `首段沿用原顺序号先完成排版也不影响终答续读`() {

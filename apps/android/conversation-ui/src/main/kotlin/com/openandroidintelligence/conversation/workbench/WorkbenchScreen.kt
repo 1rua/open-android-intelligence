@@ -117,7 +117,8 @@ internal fun WorkbenchTimelineHandles.scrollToReply(target: Int, anchor: Timelin
     val item = displayItems.getOrNull(target - 1)
     val reading = presentations.reading
     val offset = anchor?.takeIf { it.matches(item, reading) }?.offset
-    readingPosition.pendingTail = if (anchor == null && target == lastItemIndex &&
+    // 其他窗口可能已读完正式消息，本窗口的临时列表键此时已失效。
+    readingPosition.pendingTail = if (offset == null && target == lastItemIndex &&
         item is TimelineDisplayItem.Single && !item.isProcessReply && (reading?.visibleOffset(item.entry) ?: 0) > 0
     ) item.key else null
     listState.requestScrollToItem(target, offset ?: 0)
