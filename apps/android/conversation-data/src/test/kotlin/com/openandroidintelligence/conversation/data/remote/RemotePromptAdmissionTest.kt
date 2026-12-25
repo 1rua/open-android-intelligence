@@ -7,7 +7,11 @@ import com.openandroidintelligence.conversation.ports.PendingDeliveryState
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.remote.AgentEndpoint
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
+import java.io.IOException
+import kotlin.test.assertFailsWith
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runCurrent
@@ -20,6 +24,52 @@ class RemotePromptAdmissionTest : RemoteRepositoryFixture() {
     private val workspace = RemoteWorkspace(AgentEndpoint(key("workspace"), "工作区"), "/workspace")
     private val first = OutgoingMessage(ClientMessageId("first"), "first")
     private val next = OutgoingMessage(ClientMessageId("next"), "next")
+
+    @Test fun `排队回执落盘失败或调用被取消后不得偷偷派发`() = runTest {
+        for (cancel in listOf(false, true)) {
+            val host = RepositoryTestCarrier(workspace).apply { promptResult = { obj("generationId" to "turn") } }
+            val committing = CompletableDeferred<Unit>()
+            val repo = RemoteConversationRepository(host, workspace, backgroundScope, { local }, commitEvent = { event, _ ->
+                if (event is VerifiedConversationEvent.PendingDeliveryUpdated) {
+                    committing.complete(Unit)
+                    if (cancel) awaitCancellation()
+                    throw IOException("写入失败")
+                }
+            })
+            try {
+                repo.submitMessage(first)
+                runCurrent()
+                if (cancel) {
+                    val queued = async { repo.submitMessage(next) }
+                    committing.await()
+                    queued.cancelAndJoin()
+                } else assertFailsWith<IOException> { repo.submitMessage(next) }
+                host.end("turn")
+                runCurrent()
+                assertEquals(emptyList<Any>(), repo.pendingDeliveries(local))
+                assertEquals(listOf("first"), host.texts())
+            } finally {
+                repo.close()
+            }
+        }
+    }
+
+    @Test fun `同一请求在轮次进行中再次提交不能被自动排队重发`() = runTest {
+        val host = RepositoryTestCarrier(workspace).apply { promptResult = { obj("generationId" to "turn") } }
+        val repo = RemoteConversationRepository(host, workspace, backgroundScope, { local })
+        try {
+            val original = repo.submitMessage(first)
+            runCurrent()
+            val duplicate = repo.submitMessage(first)
+            assertEquals(original, duplicate)
+            assertEquals(emptyList<Any>(), repo.pendingDeliveries(local))
+            host.end("turn")
+            runCurrent()
+            assertEquals(listOf("first"), host.texts())
+        } finally {
+            repo.close()
+        }
+    }
 
     @Test fun `同一会话的普通发送在首条读附件时排队且等到终态才派发`() = runTest {
         val reading = CompletableDeferred<Unit>()

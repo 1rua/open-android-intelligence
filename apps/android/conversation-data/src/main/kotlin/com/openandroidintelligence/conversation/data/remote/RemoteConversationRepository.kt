@@ -197,6 +197,7 @@ class RemoteConversationRepository(
             when {
                 shared == StreamHealth.FAILED || shared == StreamHealth.RECONNECTING -> shared
                 session != null -> session
+                id != null && streamFailures[id]?.sessionNotice == false -> StreamHealth.FAILED
                 else -> shared
             }
         }.distinctUntilChanged()
@@ -380,7 +381,8 @@ class RemoteConversationRepository(
     override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance =
         submitMessage(activeConversationId() ?: throw RemoteSessionException("CONVERSATION_REQUIRED"), message)
 
-    override suspend fun submitMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance = submitMessageInternal(conversationId, message)
+    override suspend fun submitMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance =
+        submitMessageInternal(conversationId, RemoteSubmission(message))
 
     override suspend fun submitBatch(batch: MessageBatch): BatchAcceptance =
         submitBatch(batch.clientConversationId ?: activeConversationId() ?: throw RemoteSessionException("CONVERSATION_REQUIRED"), batch)
@@ -391,7 +393,7 @@ class RemoteConversationRepository(
         val first = batch.messages.first()
         val combined = first.copy(text = batch.messages.joinToString("\n") { it.text },
             attachmentIds = batch.messages.flatMap { it.attachmentIds })
-        val result = submitMessageInternal(conversationId, combined, batch.messages.map { it.clientMessageId })
+        val result = submitMessageInternal(conversationId, RemoteSubmission(combined, batch.messages.toList()))
         return BatchAcceptance(batch.batchId, batch.messages.associate { it.clientMessageId.value to result.messageId }, result.generationId, result.authoritative)
     }
 
@@ -407,7 +409,7 @@ class RemoteConversationRepository(
     override suspend fun retryAllPendingDeliveries() { held.keys.toList().forEach { retryPendingDeliveries(it) } }
 
     override suspend fun steerMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance =
-        steerMessageInternal(conversationId, message, listOf(message.clientMessageId))
+        steerMessageInternal(conversationId, RemoteSubmission(message))
 
     override suspend fun cancelGeneration(generationId: String, requestId: String): CancelGenerationResult {
         val id = activeConversationId() ?: return CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)

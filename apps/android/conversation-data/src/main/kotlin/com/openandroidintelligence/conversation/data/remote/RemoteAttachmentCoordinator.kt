@@ -180,8 +180,18 @@ class RemoteAttachmentCoordinator(
             }
             try {
                 currentCoroutineContext().ensureActive()
-                listOf(carrier.imagePayload(image.first, image.second, draft.filename))
-            } finally { image.first.fill(0) }
+                val original = image.original
+                val sources = when (carrier) {
+                    is AcpSessionCarrier, is HarnessSessionCarrier, is CodexSessionCarrier -> currentCoroutineContext()[RemotePromptImages]
+                    else -> null
+                }
+                val data = sources?.register(image.bytes, limits) {
+                    current()
+                    if (original) staging.openStream(staged.id)
+                    else prepareRemoteImage(limits) { staging.openStream(staged.id) }.bytes.inputStream()
+                } ?: Base64.getEncoder().encodeToString(image.bytes)
+                listOf(carrier.imagePayload(data, image.mediaType, draft.filename))
+            } finally { image.bytes.fill(0) }
         }
     }
 

@@ -52,7 +52,7 @@ private fun DataInputStream.expect(text: String) {
 
 private fun DataInputStream.pngHeader(): RemoteImageHeader {
     expect("PNG\r\n\u001a\n")
-    if (readInt() != 13) invalidDimensions()
+    if (readInt() != 13) throw IOException("IMAGE_FORMAT_UNSUPPORTED")
     expect("IHDR")
     val header = RemoteImageHeader("image/png", readInt(), readInt())
     skipSegment(9)
@@ -124,4 +124,99 @@ private fun DataInputStream.frameMarker(): Int {
     while (marker == 0xff) marker = readUnsignedByte()
     if (marker == 0xda || marker == 0xd9) invalidDimensions()
     return marker
+}
+
+/** 仅有尺寸头不能证明文件包含图像。检查数据段边界，无需完整解码高清原图。 */
+internal fun RemoteImageHeader.requireImageData(bytes: ByteArray) {
+    val data = java.nio.ByteBuffer.wrap(bytes)
+    val valid = when (mediaType) {
+        "image/png" -> data.hasPngFrame()
+        "image/webp" -> data.order(java.nio.ByteOrder.LITTLE_ENDIAN).hasWebpFrame()
+        "image/gif" -> data.hasGifFrame()
+        "image/jpeg" -> bytes.hasJpegScan()
+        else -> false
+    }
+    if (!valid) throw IOException("IMAGE_FORMAT_UNSUPPORTED")
+}
+
+private fun java.nio.ByteBuffer.hasPngFrame(): Boolean {
+    position(33)
+    var image = false
+    while (remaining() >= 12) {
+        val length = int
+        val tag = int
+        if (length !in 0..remaining() - 4) return false
+        // IDAT 包含像素数据，IEND 标记最后一个块。
+        if (tag == 0x49444154 && length > 0) image = true
+        if (tag == 0x49454e44) return length == 0 && image
+        position(position() + length + 4)
+    }
+    return false
+}
+
+private fun java.nio.ByteBuffer.hasWebpFrame(): Boolean {
+    if (limit() < 30 || getInt(4) !in 22..limit() - 8) return false
+    limit(getInt(4) + 8)
+    position(12)
+    while (remaining() >= 8) {
+        val tag = int
+        val length = int
+        if (length !in 0..remaining()) return false
+        // VP8、VP8L 和 ANMF 分别承载有损、无损和动画数据。
+        if (tag == 0x20385056) return length > 10
+        if (tag == 0x4c385056) return length > 5
+        if (tag == 0x464d4e41) return length > 16
+        if (!advance(length + length % 2)) return false
+    }
+    return false
+}
+
+private fun java.nio.ByteBuffer.hasGifFrame(): Boolean {
+    position(10)
+    if (!skipGifTable(screen = true)) return false
+    while (hasRemaining()) {
+        when (get().toInt()) {
+            0x21 -> if (!advance(1) || !skipGifBlocks()) return false
+            0x2c -> return readGifImage()
+            else -> return false
+        }
+    }
+    return false
+}
+
+private fun java.nio.ByteBuffer.readGifImage(): Boolean =
+    advance(8) && skipGifTable() && advance(1) && skipGifBlocks()
+
+private fun java.nio.ByteBuffer.skipGifTable(screen: Boolean = false): Boolean {
+    if (!hasRemaining()) return false
+    val flags = get().toInt()
+    val tableSize = if (flags and 0x80 != 0) 6 shl (flags and 7) else 0
+    return advance(tableSize + if (screen) 2 else 0)
+}
+
+private fun java.nio.ByteBuffer.skipGifBlocks(): Boolean {
+    var data = false
+    while (hasRemaining()) {
+        val size = get().toInt() and 255
+        if (size == 0) return data
+        if (!advance(size)) return false
+        data = true
+    }
+    return false
+}
+
+private fun java.nio.ByteBuffer.advance(count: Int): Boolean {
+    if (count > remaining()) return false
+    position(position() + count)
+    return true
+}
+
+private fun ByteArray.hasJpegScan(): Boolean {
+    var scan = false
+    for (index in 1 until size) {
+        if (this[index - 1] != 0xff.toByte()) continue
+        if (this[index] == 0xda.toByte()) scan = true
+        if (scan && this[index] == 0xd9.toByte()) return true
+    }
+    return false
 }

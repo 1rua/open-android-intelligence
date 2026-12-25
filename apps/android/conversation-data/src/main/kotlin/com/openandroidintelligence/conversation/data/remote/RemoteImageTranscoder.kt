@@ -10,18 +10,21 @@ import kotlin.math.sqrt
 
 /** 选图和恢复历史附件共用同一份校验。返回实际文件字节和对应的媒体类型。 */
 fun prepareSelectedImage(open: () -> InputStream): Pair<ByteArray, String> =
-    prepareRemoteImage(RemoteImageLimits(), open)
+    prepareRemoteImage(RemoteImageLimits(), open).let { it.bytes to it.mediaType }
+
+internal class PreparedImage(val bytes: ByteArray, val mediaType: String, val original: Boolean)
 
 internal fun prepareRemoteImage(
     limits: RemoteImageLimits, open: () -> InputStream,
-): Pair<ByteArray, String> {
+): PreparedImage {
     if (!limits.supportsImages) throw IOException("IMAGE_ATTACHMENT_UNSUPPORTED")
     if (limits.maxImageDimension == 0 || limits.maxImagePixels == 0) throw IOException("IMAGE_DIMENSIONS_INVALID")
     val maxBytes = minOf(limits.maxImageBytes.toLong(), limits.maxMessageImageBytes).toInt()
     if (maxBytes <= 0) throw IOException("IMAGE_TOO_LARGE")
     val header = imageHeader(open)
-    limits.readOriginal(open, header, maxBytes)?.let { return it to header.mediaType }
-    return limits.transcode(open, header, maxBytes)
+    limits.readOriginal(open, header, maxBytes)?.let { return PreparedImage(it, header.mediaType, original = true) }
+    val (bytes, type) = limits.transcode(open, header, maxBytes)
+    return PreparedImage(bytes, type, original = false)
 }
 
 private fun RemoteImageLimits.readOriginal(
@@ -30,6 +33,7 @@ private fun RemoteImageLimits.readOriginal(
     if (header.mediaType !in mediaTypes || !fits(header.width, header.height)) return null
     val bytes = open().use { it.readWithin(maxBytes) } ?: return null
     if (imageHeader { bytes.inputStream() } != header) throw IOException("IMAGE_FORMAT_UNSUPPORTED")
+    header.requireImageData(bytes)
     return bytes
 }
 

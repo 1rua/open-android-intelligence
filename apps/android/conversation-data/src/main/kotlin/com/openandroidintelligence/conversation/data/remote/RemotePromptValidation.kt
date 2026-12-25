@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.ports.MessageBatch
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
+import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.schema.JsonValue
 
@@ -26,13 +27,15 @@ private fun validateAcpSize(length: Long, attachments: Long) {
 }
 
 /** 暂存里有原始类型时先限制图片数量，避免一次读入过多原图。 */
-internal fun RemoteConversationRepository.validateSubmission(message: OutgoingMessage) {
-    if (carrier !is AcpSessionCarrier) return
-    validateAcpSize(message.text.length.toLong(), message.attachmentIds.size.toLong())
+internal suspend fun RemoteConversationRepository.validateSubmission(id: String, message: OutgoingMessage) {
+    if (carrier is AcpSessionCarrier) validateAcpSize(message.text.length.toLong(), message.attachmentIds.size.toLong())
     val images = message.attachmentIds.count(isImageAttachment)
-    if (images > 0 && images > carrier.imageLimits().maxImagesPerMessage) {
-        throw unsentPromptError("ATTACHMENT_COUNT_EXCEEDED")
-    }
+    if (images == 0) return
+    val limits = if (carrier is HarnessSessionCarrier) {
+        prepareAttachment { carrier.loadImageLimits(RemoteLocalIds.decode(id)) }
+    } else carrier.imageLimits()
+    if (!limits.supportsImages) throw unsentPromptError("IMAGE_ATTACHMENT_UNSUPPORTED")
+    if (images > limits.maxImagesPerMessage) throw unsentPromptError("ATTACHMENT_COUNT_EXCEEDED")
 }
 
 /** 按最终传输的块检查，含设备来源和工作区文件生成的文本。 */

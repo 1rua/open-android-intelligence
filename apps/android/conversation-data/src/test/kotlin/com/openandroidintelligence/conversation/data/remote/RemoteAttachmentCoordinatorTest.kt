@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
+import com.openandroidintelligence.conversation.remote.AgentEndpoint
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.remote.rpc.*
@@ -13,6 +14,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.test.assertFailsWith
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,6 +22,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.MutableSharedFlow
+
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
@@ -28,7 +32,7 @@ import org.junit.Test
  * 验证 RemoteAttachmentCoordinator 图片多模态内容块传输、后端白名单移除以及非图片附件回退上传。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
-class RemoteAttachmentCoordinatorTest {
+class RemoteAttachmentCoordinatorTest : RemoteRepositoryFixture() {
     private val png = Base64.getDecoder().decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
     )
@@ -86,6 +90,7 @@ class RemoteAttachmentCoordinatorTest {
 
     private class Staging(val files: MutableMap<String, ByteArray> = mutableMapOf()) : LocalAttachmentStagingStore {
         val deleted = mutableListOf<String>()
+        val opens = mutableListOf<String>()
         fun put(stagedId: String, bytes: ByteArray) { files[stagedId] = bytes }
         override fun stage(selection: LocalAttachmentSelection, onBytesStaged: (Long) -> Unit, isCancelled: () -> Boolean): StagedAttachmentContent {
             val bytes = selection.contentSource.openStream().use { it.readBytes() }
@@ -93,8 +98,10 @@ class RemoteAttachmentCoordinatorTest {
             files[id] = bytes
             return StagedAttachmentContent(id, bytes.size.toLong(), "hash_${files.size}")
         }
-        override fun openStream(stagedId: String): ByteArrayInputStream =
-            ByteArrayInputStream(files[stagedId] ?: error("FILE_NOT_FOUND: $stagedId"))
+        override fun openStream(stagedId: String): ByteArrayInputStream {
+            opens.add(stagedId)
+            return ByteArrayInputStream(files[stagedId] ?: error("FILE_NOT_FOUND: $stagedId"))
+        }
         override fun delete(stagedId: String) { deleted += stagedId }
         override fun cleanupExpired(nowMillis: Long, maxAgeMillis: Long) = Unit
         override fun cleanup() = Unit
@@ -150,21 +157,31 @@ class RemoteAttachmentCoordinatorTest {
     private class ImageChannel(val limits: JsonValue? = null) : RemoteRpcChannel {
         override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "connection", 1)
         override val capabilities = setOf("harness.remote.v3", "codex.appserver.v1", "agent.acp.v1", "agent.acp.hermes.v1")
-        override val events = emptyFlow<RemoteRpcEvent>()
+        override val events = MutableSharedFlow<RemoteRpcEvent>()
         val calls = mutableListOf<String>()
         private val bytes = ByteArrayOutputStream()
         lateinit var sent: JsonValue
         val projections = ArrayDeque<JsonValue>()
+        var beforeTransfer = {}
+        val uploaded = CompletableDeferred<Unit>()
+        var expectedBytes = 0L
 
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
             calls += method
             when {
                 method == "harness.remote.call" -> return harnessResponse(params)
                 method == "codex.app.call" -> assertEquals("thread/resume", params.text("method"))
-                method.endsWith(".transfer.open") -> bytes.reset()
+                method.endsWith(".stream.open") || method.endsWith(".stream.close") -> Unit
+                method.endsWith(".transfer.open") -> {
+                    expectedBytes = requireNotNull(params.number("totalBytes"))
+                    beforeTransfer()
+                    bytes.reset()
+                }
                 method.endsWith(".transfer.chunk") -> bytes.write(Base64.getDecoder().decode(params.requiredText("data")))
                 method.endsWith(".transfer.commit") -> {
+                    assertEquals(expectedBytes, bytes.size().toLong())
                     sent = RemoteWireJson.decode(bytes.toByteArray())
+                    uploaded.complete(Unit)
                     return obj("kind" to "inline", "response" to obj())
                 }
                 method.endsWith(".transfer.close") -> Unit
@@ -241,6 +258,83 @@ class RemoteAttachmentCoordinatorTest {
     )
 
     @Test
+    fun `多张高清原图只在分片传输时逐张重读且保留真实字节`() = runTest {
+        val channel = ImageChannel()
+        val staging = Staging()
+        val carrier = CodexSessionCarrier(channel)
+        val workspace = RemoteWorkspace(AgentEndpoint(key("workspace", "codex"), "工作区"), "workspace")
+        val coordinator = RemoteAttachmentCoordinator(carrier, backgroundScope, staging, Recovery())
+        val repo = RemoteConversationRepository(carrier, workspace, backgroundScope, { local },
+            attachmentContent = coordinator::promptContent, isImageAttachment = coordinator::isImage)
+        val originals = listOf(png.copyOf(1_052_739), png.copyOf(1_052_740))
+        try {
+            val ids = originals.map { original ->
+                val draft = coordinator.prepare(LocalAttachmentSelection("one.png", "image/png",
+                    AttachmentContentSource { original.inputStream() }))
+                coordinator.observe(draft.id.value).first { it.state == AttachmentState.VERIFIED }
+                draft.id.value
+            }
+            channel.beforeTransfer = { staging.opens.clear() }
+            repo.submitMessage(OutgoingMessage(ClientMessageId("large"), "原图", ids))
+            channel.uploaded.await()
+            val images = channel.sent.at("params")!!.requiredArray("input").drop(1)
+            assertEquals(2, images.size)
+            originals.zip(images).forEach { (original, image) ->
+                assertArrayEquals(original, Base64.getDecoder().decode(image.requiredText("data")))
+                assertEquals(setOf("type", "mediaType", "data"), image.objectValue().fields.map { it.first }.toSet())
+            }
+            assertEquals(listOf("staged_1", "staged_2"), staging.opens)
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `分片开始后暂存内容损坏不可提交且明确未送达`() = runTest {
+        val channel = ImageChannel()
+        val staging = Staging()
+        val carrier = CodexSessionCarrier(channel)
+        val workspace = RemoteWorkspace(AgentEndpoint(key("workspace", "codex"), "工作区"), "workspace")
+        val coordinator = RemoteAttachmentCoordinator(carrier, backgroundScope, staging, Recovery())
+        val failed = CompletableDeferred<PendingDelivery>()
+        val repo = RemoteConversationRepository(carrier, workspace, backgroundScope, { local },
+            attachmentContent = coordinator::promptContent, isImageAttachment = coordinator::isImage,
+            onEvent = { _, event -> if (event is VerifiedConversationEvent.PendingDeliveryUpdated) failed.complete(event.delivery) })
+        try {
+            val draft = coordinator.prepare(LocalAttachmentSelection("image.png", "image/png",
+                AttachmentContentSource { png.copyOf(512 * 1024).inputStream() }))
+            coordinator.observe(draft.id.value).first { it.state == AttachmentState.VERIFIED }
+            channel.beforeTransfer = { staging.files.getValue("staged_1")[300] = 1 }
+            repo.submitMessage(OutgoingMessage(ClientMessageId("changed"), "upload", listOf(draft.id.value)))
+            val delivery = failed.await()
+            assertEquals(PendingDeliveryState.FAILED, delivery.state)
+            assertEquals("ENCRYPTED_ATTACHMENT_CORRUPTED", delivery.failure?.code)
+            assertEquals("REMOTE_SUBMISSION_NOT_SENT", delivery.errorCode)
+            assertFalse(channel.uploaded.isCompleted)
+            assertTrue(channel.calls.contains("codex.app.transfer.close"))
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `DSH超出宿主图片数量时不读取附件也不开订阅`() = runTest {
+        val channel = ImageChannel(limits(maxCount = 1))
+        val workspace = RemoteWorkspace(AgentEndpoint(key("workspace", "harness"), "工作区"), "workspace")
+        val repo = RemoteConversationRepository(HarnessSessionCarrier(channel), workspace, backgroundScope, { local },
+            attachmentContent = { _, _ -> error("不应读取已超限的附件") }, isImageAttachment = { true })
+        try {
+            val failure = assertFailsWith<RemoteSessionException> {
+                repo.submitMessage(OutgoingMessage(ClientMessageId("id"), "text", listOf("1", "2")))
+            }
+            assertEquals("ATTACHMENT_COUNT_EXCEEDED", failure.code)
+            assertEquals(listOf("harness.remote.call"), channel.calls)
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test
     fun `DSH按当前连接的会话限额精确计算补位字节和数量`() = runTest {
         val channel = ImageChannel(limits())
         val carrier = HarnessSessionCarrier(channel)
@@ -306,6 +400,9 @@ class RemoteAttachmentCoordinatorTest {
             "伪装的图片".toByteArray() to "IMAGE_FORMAT_UNSUPPORTED",
             invalid to "IMAGE_DIMENSIONS_INVALID",
             png.copyOf(12) to "IMAGE_FORMAT_UNSUPPORTED",
+            png.copyOf(33) to "IMAGE_FORMAT_UNSUPPORTED",
+            "GIF89a\u0001\u0000\u0001\u0000".toByteArray() to "IMAGE_FORMAT_UNSUPPORTED",
+            "RIFF\u0011\u0000\u0000\u0000WEBPVP8L\u0005\u0000\u0000\u0000/".toByteArray().copyOf(25) to "IMAGE_FORMAT_UNSUPPORTED",
         )
         for ((bytes, code) in failures) {
             assertEquals(code, assertFailsWith<RemoteSessionException> {

@@ -137,6 +137,50 @@ class RemoteFollowHealthTest : RemoteRepositoryFixture() {
         }
     }
 
+    @Test fun 反复就绪后马上断流的订阅也会单独退避() = runTest {
+        val channel = Channel()
+        val repository = RemoteConversationRepository(CodexSessionCarrier(channel), workspace, backgroundScope, { a })
+        try {
+            repeat(2) {
+                repository.timeline(c, PageRequest())
+                channel.events.emit(RemoteRpcEvent("codex.app.stream.closed", obj("streamId" to channel.streams.last(),
+                    "reason" to "failed", "failure" to obj("code" to "INVALID_MESSAGE"))))
+                runCurrent()
+            }
+            val retry = async { repository.timeline(c, PageRequest()) }
+            runCurrent()
+            assertFalse(retry.isCompleted)
+            assertEquals(2, channel.streams.size)
+            repository.timeline(a, PageRequest())
+            assertEquals(StreamHealth.LIVE, repository.streamHealth.first())
+            advanceTimeBy(251)
+            retry.await()
+            assertEquals(4, channel.streams.size)
+        } finally {
+            repository.close()
+        }
+    }
+
+    @Test fun 会话业务提示可重试且该会话恢复时清除() = runTest {
+        val channel = Channel()
+        val repository = RemoteConversationRepository(CodexSessionCarrier(channel), workspace, backgroundScope, { a })
+        try {
+            repository.timeline(a, PageRequest())
+            val frame = obj("type" to "emit", "event" to "api-session/error", "args" to listOf("A", obj("code" to "INVALID_MESSAGE")))
+            val id = channel.streams.last()
+            channel.events.emit(RemoteRpcEvent("codex.app.frame", obj("streamId" to id, "frame" to frame)))
+            runCurrent()
+            val notice = requireNotNull(repository.streamFailureDetail.first())
+            assertTrue(notice.canRetry && notice.sessionNotice)
+            channel.events.emit(RemoteRpcEvent("codex.app.stream.closed", obj("streamId" to id, "reason" to "completed")))
+            runCurrent()
+            repository.timeline(a, PageRequest())
+            assertNull(repository.streamFailureDetail.first())
+        } finally {
+            repository.close()
+        }
+    }
+
     @Test fun 切回会话后立即结束该会话的后台退避() = runTest {
         val channel = Channel()
         var selected = a

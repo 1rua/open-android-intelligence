@@ -23,6 +23,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.channelFlow
@@ -53,21 +54,24 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
         timeoutMs: Long = 30_000,
         beforeDispatch: (suspend () -> Unit)? = null,
     ): JsonValue {
-        val bytes = Json.canonical(envelope).toByteArray(Charsets.UTF_8)
-        if (!transfer && bytes.size <= DIRECT_BYTES) {
+        val json = Json.canonical(envelope)
+        val images = if (transfer && beforeDispatch != null) currentCoroutineContext()[RemotePromptImages] else null
+        val body = images?.plan(json) ?: RemoteTransferBody().apply { append(json) }
+        if (!transfer && body.size <= DIRECT_BYTES) {
+            body.clear()
             return dispatchCarrierWrite(beforeDispatch) {
                 rpc.invoke("$prefix.call", envelope, timeoutMs = timeoutMs)
             }.unwrapJsonRpc()
         }
-        if (bytes.isEmpty() || bytes.size > MAX_BYTES) throw unsentPromptError("REMOTE_TRANSFER_TOO_LARGE")
+        if (body.size == 0) throw unsentPromptError("REMOTE_TRANSFER_TOO_LARGE")
         val id = UUID.randomUUID().toString()
         try {
-            stageTransfer(id, bytes)
+            stageTransfer(id, body)
             val result = dispatchCarrierWrite(beforeDispatch) { commitTransfer(id, envelope, timeoutMs) }
             if (result.text("kind") == "inline") return result.at("response")?.unwrapJsonRpc() ?: JsonValue.JNull
             return transferResponse(result, id)
         } finally {
-            bytes.fill(0)
+            body.clear()
             closeAfterUse("TRANSFER_CLOSE") {
                 rpc.invoke("$prefix.transfer.close", obj("transferId" to id), timeoutMs = 5_000)
             }
@@ -75,14 +79,13 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
     }
 
     /** 宿主只有收到 commit 才派发内部调用。分片暂存失败可以确认尚未送达。 */
-    private suspend fun stageTransfer(id: String, bytes: ByteArray) {
+    private suspend fun stageTransfer(id: String, body: RemoteTransferBody) {
         try {
-            rpc.invoke("$prefix.transfer.open", obj("transferId" to id, "totalBytes" to bytes.size,
-                "totalChunks" to chunks(bytes.size)))
-            repeat(chunks(bytes.size)) { index ->
-                val from = index * CHUNK_BYTES
+            rpc.invoke("$prefix.transfer.open", obj("transferId" to id, "totalBytes" to body.size,
+                "totalChunks" to chunks(body.size)))
+            body.sendChunks(CHUNK_BYTES) { index, data ->
                 rpc.invoke("$prefix.transfer.chunk", obj("transferId" to id, "index" to index,
-                    "data" to Base64.getEncoder().encodeToString(bytes.copyOfRange(from, minOf(from + CHUNK_BYTES, bytes.size)))))
+                    "data" to Base64.getEncoder().encodeToString(data)))
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
