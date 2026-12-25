@@ -113,7 +113,7 @@ class RemoteTurnQuickControlProjectionTest {
         assertEquals("workspace-write", projection.projectedQuickControl.value.permission?.currentPreset)
     }
 
-    @Test fun `Codex设置投影忽略不完整权限证据并保留明确的只读沙箱`() {
+    @Test fun `Codex设置投影忽略不完整权限证据并保留只读和混合策略`() {
         val projection = projection("codex")
         projection.accept(codex("thread/settings/updated", "approvalPolicy" to "never"))
         assertNull(projection.projectedQuickControl.value.permission)
@@ -124,7 +124,7 @@ class RemoteTurnQuickControlProjectionTest {
         projection.accept(codex("thread/settings/updated", "threadSettings" to obj(
             "approvalPolicy" to "on-request", "sandboxPolicy" to obj("type" to "dangerFullAccess"),
         )))
-        assertEquals("read-only", projection.projectedQuickControl.value.permission?.currentPreset)
+        assertEquals("custom", projection.projectedQuickControl.value.permission?.currentPreset)
     }
 
     @Test fun `ACP 输出与文件内容独立更新且稀疏 finish 保留已确认补丁`() {

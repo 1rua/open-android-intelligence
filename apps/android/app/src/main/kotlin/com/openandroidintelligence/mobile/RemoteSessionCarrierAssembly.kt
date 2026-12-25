@@ -11,6 +11,16 @@ import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAcc
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.schema.JsonFields
 
+// 对齐 Host 的 method-policy.ts，另排除名字形似后端的传输和工作区能力。
+private val acpBackendCapability = Regex("""agent\.acp\.([A-Za-z0-9][A-Za-z0-9_-]{0,31})\.v1""")
+private val reservedAcpNames = setOf(
+    "codex", "harness", "acp", "constructor", "tostring", "valueof", "hasownproperty", "__proto__", "prototype",
+    "transfer", "workspace-files", "terminal",
+)
+
+private fun acpBackendId(capability: String): String? =
+    acpBackendCapability.matchEntire(capability)?.groupValues?.get(1)?.takeUnless { it.lowercase() in reservedAcpNames }
+
 internal fun prefetchCarriers(channel: RemoteRpcChannel) = remoteSessionCarriers(channel, ::AcpSessionCarrier)
 
 internal fun remoteSessionCarriers(
@@ -20,14 +30,14 @@ internal fun remoteSessionCarriers(
         if (capability !in channel.capabilities) return false
         if (channel.workspaceTypes.isEmpty()) return true
         return channel.workspaceTypes.firstOrNull { JsonFields.string(it, "id") == backend }?.let {
-            JsonFields.bool(it, "available") == true && JsonFields.string(it, "capability") in channel.capabilities
+            JsonFields.bool(it, "available") == true && JsonFields.string(it, "capability") == capability
         } == true
     }
     // 官方类型清单只细化 Codex/ACP，Harness 由独立的 Session V3 能力声明。
     if ("harness.remote.v3" in channel.capabilities) add(HarnessSessionCarrier(channel))
     if (ready("codex", "codex.appserver.v1")) add(CodexSessionCarrier(channel))
     if ("agent.acp.v1" in channel.capabilities) {
-        setOf("cursor", "antigravity", "pi", "opencode", "claude", "hermes")
+        channel.capabilities.mapNotNull(::acpBackendId)
             .filter { ready(it, "agent.acp.$it.v1") }
             .forEach { add(acp(channel, it)) }
     }

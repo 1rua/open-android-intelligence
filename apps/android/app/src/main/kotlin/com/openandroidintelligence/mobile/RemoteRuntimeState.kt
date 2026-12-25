@@ -194,6 +194,14 @@ internal fun RemoteRuntime.errorCodeOf(failure: Throwable): String = when (failu
     else -> failure.message?.takeIf { Regex("[A-Z0-9_]{3,128}").matches(it) } ?: "REMOTE_CONNECTION_FAILED"
 }
 
+/** 诊断正文仅供权限面板展示，日志和连接状态仍使用分类码。 */
+internal fun permissionFailureText(failure: Throwable, fallback: String): String {
+    val detail = failure.permissionFailureDetails()
+    val code = detail?.code?.takeIf(String::isNotBlank) ?: fallback
+    return listOfNotNull(detail?.message, detail?.reason, detail?.rawText, code)
+        .filter(String::isNotBlank).distinct().joinToString("\n")
+}
+
 internal fun RemoteRuntime.fail(failure: Throwable) {
     val code = errorCodeOf(failure)
     updateLayerStates(agentTransform = { it.copy(errorCode = code) })

@@ -57,7 +57,7 @@ internal class RemoteQuickControlProjection(private val nativeSessionId: String)
     fun codexPermission(preset: String, historical: Boolean) {
         if (historical && hasLivePermission) return
         if (!historical) hasLivePermission = true
-        mutableSnapshot.value = mutableSnapshot.value.copy(permission = standardPermissionState(preset))
+        mutableSnapshot.value = mutableSnapshot.value.copy(permission = codexPermissionState(preset))
     }
 
     fun codexTeam(item: JsonValue, historical: Boolean) {
