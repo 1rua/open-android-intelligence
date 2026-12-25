@@ -393,10 +393,11 @@ private fun WorkbenchThreadDrawerSlot(
         onOpenThread = remember(controller, scope, drawer) { { id -> controller.openThread(id); scope.launch { drawer.close() }; Unit } },
         onCreateThread = remember(controller, scope, drawer) { { controller.createThread(); scope.launch { drawer.close() }; Unit } },
         onRefresh = controller::refreshThreads,
-        onOpenSettings = remember(hasSettingsPanel, expanded, scope, drawer) {
+        onOpenSettings = remember(hasSettingsPanel, scope, drawer) {
             {
                 onSettingsFromConversationsChange(hasSettingsPanel)
-                if (!hasSettingsPanel || !expanded) scope.launch { drawer.close() }
+                // 内置设置面板由 ObservePhoneSettingsDrawerClose 统一执行 snapTo(Closed)，避免与 close() 动画产生双协程竞态。
+                if (!hasSettingsPanel) scope.launch { drawer.close() }
                 currentOnOpenSettings()
             }
         },
