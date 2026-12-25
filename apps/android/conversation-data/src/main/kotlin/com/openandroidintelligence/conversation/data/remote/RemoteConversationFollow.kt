@@ -11,7 +11,6 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import com.openandroidintelligence.gateway.schema.JsonValue
-import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -20,6 +19,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** 宿主为这两个后端的存档读取提供独立授权。 */
 internal val RemoteSessionCarrier.canReadHistoryAfterOwnershipDenied: Boolean
@@ -27,25 +27,35 @@ internal val RemoteSessionCarrier.canReadHistoryAfterOwnershipDenied: Boolean
 
 /** 同一会话共享一次开流，释放时只移除对应的绑定。 */
 internal class RemoteFollowBindings(private val scope: CoroutineScope) {
-    class Binding {
+    class Binding(val retryDelay: Long) {
         val ready = CompletableDeferred<Unit>()
+        val retryNow = CompletableDeferred<Unit>()
         lateinit var job: Job
+
+        suspend fun awaitRetry() {
+            if (retryDelay > 0) withTimeoutOrNull(retryDelay) { retryNow.await() }
+        }
     }
 
-    private val sessions = ConcurrentHashMap<String, Binding>()
+    private val monitor = Any()
+    private val sessions = mutableMapOf<String, Binding>()
+    private val failures = mutableMapOf<String, Int>()
+    private val immediateRecovery = mutableSetOf<String>()
 
     suspend fun awaitOpen(id: String, allowHistoryWithoutFollow: Boolean, follow: suspend (Binding) -> Unit) {
-        val binding = sessions.computeIfAbsent(id) {
-            val next = Binding()
-            next.job = scope.launch(start = CoroutineStart.LAZY) { follow(next) }
-            next.job.invokeOnCompletion { cause -> if (cause != null) next.ready.completeExceptionally(cause) }
-            next
+        val binding = synchronized(monitor) {
+            sessions[id] ?: Binding(retryDelay(id)).also { next ->
+                sessions[id] = next
+                next.job = scope.launch(start = CoroutineStart.LAZY) { follow(next) }
+                next.job.invokeOnCompletion { cause ->
+                    if (cause != null) {
+                        release(id, next)
+                        next.ready.completeExceptionally(cause)
+                    }
+                }
+            }
         }
         binding.job.start()
-        if (binding.job.isCancelled && !binding.ready.isCompleted) {
-            binding.ready.cancel()
-            release(id, binding)
-        }
         try {
             binding.ready.await()
         } catch (failure: ConversationFailureException) {
@@ -54,8 +64,32 @@ internal class RemoteFollowBindings(private val scope: CoroutineScope) {
         }
     }
 
-    fun release(id: String, binding: Binding) {
-        sessions.remove(id, binding)
+    private fun retryDelay(id: String): Long = failures[id]?.let { 250L shl (it - 1).coerceAtMost(3) } ?: 0L
+
+    fun selected(id: String) {
+        // 切回会话时中断等待，唤醒订阅的动作放在锁外。
+        val binding = synchronized(monitor) {
+            failures.remove(id)
+            sessions[id]
+        }
+        binding?.retryNow?.complete(Unit)
+    }
+
+    fun ready(id: String, binding: Binding) = synchronized(monitor) {
+        if (sessions[id] !== binding) return@synchronized
+        failures.remove(id)
+        // 曾经正常收流的会话可立即重开，允许一次开流失败后继续当场恢复。
+        immediateRecovery.add(id)
+    }
+
+    fun release(id: String, binding: Binding, failedBeforeReady: Boolean = false) = synchronized(monitor) {
+        if (sessions[id] !== binding) return@synchronized
+        sessions.remove(id)
+        if (failedBeforeReady && !immediateRecovery.remove(id)) {
+            failures[id] = ((failures[id] ?: 0) + 1).coerceAtMost(4)
+        } else {
+            failures.remove(id)
+        }
     }
 }
 
@@ -65,10 +99,14 @@ internal class FollowOwnershipDenied(
 
 internal class LocalCommitExhausted(cause: java.io.IOException) : java.io.IOException("REMOTE_LOCAL_COMMIT_FAILED", cause)
 
-/** 本地存储重试耗尽、订阅超量或被宿主拒绝时，下次历史请求可重新开流。 */
-internal fun Exception?.canReopenFollow(): Boolean =
-    this is LocalCommitExhausted || this is FollowOwnershipDenied || this is RemoteRpcException && origin == RemoteRpcFailureOrigin.LOCAL &&
-        code == "EVENT_DELIVERY_FAILED" && deliveryOutcome == RemoteDeliveryOutcome.UNKNOWN
+/** 只有已确认的传输中断才报告连接失败。 */
+internal fun Throwable.isFollowTransportFailure(): Boolean = when (this) {
+    is RemoteRpcException -> origin == RemoteRpcFailureOrigin.LOCAL_TRANSPORT ||
+        origin == RemoteRpcFailureOrigin.LOCAL && code == "EVENT_DELIVERY_FAILED" && deliveryOutcome == RemoteDeliveryOutcome.UNKNOWN
+    is RemoteSessionException -> failure?.origin == ConversationFailureOrigin.LOCAL_TRANSPORT ||
+        failure == null && code == "REMOTE_CHANNEL_CLOSED"
+    else -> false
+}
 
 /** 仅接收认证 RPC 在开流阶段返回的拒绝，投影或实时帧中的同名错误不参与历史降级。 */
 internal fun Flow<RemoteFollowFrame>.withOpeningOwnershipFailure(
@@ -166,11 +204,9 @@ internal fun JsonValue.sessionErrorArgs(sessionId: String): List<JsonValue>? {
     return array("args")?.takeIf { it.firstOrNull()?.stringValue() == sessionId }
 }
 
-internal fun Exception.followFailure(): ConversationFailure {
+internal fun Throwable.followFailure(): ConversationFailure {
     if (this is FollowOwnershipDenied) return rejection.followFailure().copy(code = rejection.code)
-    if (this is RemoteRpcException && origin == RemoteRpcFailureOrigin.LOCAL_TRANSPORT && code == "RPC_TIMEOUT") {
-        return ConversationFailure(ConversationFailureOrigin.UNKNOWN, code)
-    }
+    if (this is LocalCommitExhausted) return ConversationFailure(ConversationFailureOrigin.LOCAL, "LOCAL_SAVE_FAILED")
     return conversationFailure() ?: ConversationFailure(ConversationFailureOrigin.UNKNOWN)
 }
 

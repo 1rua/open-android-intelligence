@@ -38,7 +38,7 @@ internal suspend fun RemoteConversationRepository.cancelUndispatchedTurn(id: Str
             turns.values.firstOrNull { it.awaitingDispatch && it.generation == active }
         } ?: return@withSessionLock false
         preparing.cancelledBeforeDispatch = true
-        preparing.consumeQueueHead(batchMembers)
+        preparing.consumeQueueHead()
         preparing.identityReady.complete(IdentityResolution.TURN_ENDED)
         synchronized(target) { target.finishSubmission(active, GenerationState.CANCELLED, null, clock()) }
             .forEach { publish(id, it) }

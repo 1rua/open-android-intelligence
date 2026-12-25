@@ -58,8 +58,22 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
 
     private val wire = RemoteCarrierWire(channel, "agent.acp")
     private var antigravityHistory = if (backend == "antigravity") AcpAntigravityHistory() else null
-    private class SessionPreparation(var loaded: Boolean = false) {
+    private class SessionPreparation {
         val mutex = Mutex()
+        private val revision = AtomicLong()
+        @Volatile private var loadedRevision = -1L
+
+        fun invalidate() { revision.incrementAndGet() }
+        fun created() { loadedRevision = revision.get() }
+
+        suspend fun ensureLoaded(load: suspend () -> Unit) = mutex.withLock {
+            val requested = revision.get()
+            if (loadedRevision != requested) {
+                load()
+                // 加载期间若订阅结束，旧响应不能替代新订阅的首次加载。
+                loadedRevision = requested
+            }
+        }
     }
     private data class NegotiatedMethods(val loadSession: Boolean, val selectPermission: Boolean)
     private data class PermissionPreset(val value: String, val order: Long)
@@ -156,8 +170,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         requireWorkspaceConnection(workspace)
         val result = call("session/new", obj("cwd" to workspace.path, "backend" to backend, "mcpServers" to emptyList<Any>()))
         val sessionId = result.requiredText("sessionId")
-        sessionPreparations[sessionId] = SessionPreparation(loaded = true)
-        antigravityHistory?.recordCreation(sessionId)
+        sessionPreparations.computeIfAbsent(sessionId) { SessionPreparation() }.created()
         return RemoteSessionRow(sessionId, "", 0, 0)
     }
 
@@ -171,13 +184,12 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override suspend fun history(sessionId: String, page: PageRequest): RemoteHistoryPage {
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
         val readOrder = permissionOrder.incrementAndGet()
-        val receipt = antigravityHistory?.creationReceipt(sessionId)
         val result = call("dsh/sessionHistory", obj("sessionId" to sessionId, "backend" to backend), transfer = true)
         val records = result.requiredArray("events")
         if (antigravityHistory != null || backend == "pi") {
             GatewayLog.protocolEvidence("acp.history.received", mapOf("backend" to backend, "eventCount" to records.size))
         }
-        val history = antigravityHistory?.page(sessionId, receipt, records) ?: RemoteHistoryPage(
+        val history = antigravityHistory?.page(sessionId, records) ?: RemoteHistoryPage(
             if (backend == "pi") records.withPiHistorySources(sessionId) else records,
             activityKnown = false,
             origin = RemoteHistoryOrigin.ACP_SESSION_HISTORY,
@@ -234,7 +246,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
 
     override fun follow(sessionId: String): Flow<JsonValue> = wire.stream(
         { id -> obj("streamId" to id, "sessionId" to sessionId) }, acceptsSessionId = sessionId)
-        .onCompletion { sessionPreparations.remove(sessionId) }
+        .onCompletion { sessionPreparations[sessionId]?.invalidate() }
 
     override val supportsAgentQuestions: Boolean get() = backend == "cursor" &&
         "agent.acp.v1" in channel.capabilities && "agent.acp.cursor.v1" in channel.capabilities
@@ -308,14 +320,13 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     /** 历史由独立读取器提供，发送前要确认当前 ACP 进程也加载过此会话。 */
     private suspend fun preparePrompt(sessionId: String) {
         val preparation = sessionPreparations.computeIfAbsent(sessionId) { SessionPreparation() }
-        preparation.mutex.withLock {
-            if (preparation.loaded || !negotiateMethods().loadSession) return
+        preparation.ensureLoaded {
+            if (!negotiateMethods().loadSession) return@ensureLoaded
             val result = call("session/load", obj("sessionId" to sessionId, "backend" to backend)).objectValue()
             val returnedId = result.at("sessionId")
-            if (returnedId != null && returnedId != JsonValue.JString(sessionId)) {
+            if (returnedId != null && returnedId != JsonValue.JNull && returnedId != JsonValue.JString(sessionId)) {
                 throw RemoteSessionException("ACP_INVALID_SESSION")
             }
-            preparation.loaded = true
         }
     }
 
@@ -382,20 +393,28 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     }
 
     override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue =
-        sendPrompt(sessionId, content)
+        sendPrompt(sessionId, requestId, content)
 
     override suspend fun dispatchPrompt(
         sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?,
         beforeDispatch: suspend () -> Unit,
-    ): JsonValue = sendPrompt(sessionId, content, beforeDispatch)
+    ): JsonValue = sendPrompt(sessionId, requestId, content, beforeDispatch)
 
-    private suspend fun sendPrompt(sessionId: String, content: List<JsonValue>, beforeDispatch: (suspend () -> Unit)? = null): JsonValue {
-        val params = obj("sessionId" to sessionId, "backend" to backend, "prompt" to content)
-        val transfer = content.any { it.text("type") == "image" }
-        val history = antigravityHistory ?: return call("session/prompt", params, transfer, beforeDispatch)
-        return history.trackPromptDispatch(sessionId, beforeDispatch) { onDispatch ->
-            call("session/prompt", params, transfer, onDispatch)
+    private suspend fun sendPrompt(
+        sessionId: String, requestId: String, content: List<JsonValue>, beforeDispatch: (suspend () -> Unit)? = null,
+    ): JsonValue {
+        validateAcpPrompt(content)
+        if (requestId.isBlank() || requestId.length > 128 || requestId.any { it in "\r\n\u0000" }) {
+            throw unsentPromptError("INVALID_MESSAGE")
         }
+        val meta = obj("openandroidintelligence/clientRequestId" to requestId)
+        val params = obj("sessionId" to sessionId, "backend" to backend, "prompt" to content, "_meta" to meta)
+        val transfer = content.any { it.text("type") == "image" }
+        val result = call("session/prompt", params, transfer, beforeDispatch)
+        if (result.flag("accepted") == true || result.flag("accepted") == null && result.nonBlankText("stopReason") != null) {
+            antigravityHistory?.recordAcceptedPrompt(sessionId)
+        }
+        return result
     }
 
     // 宿主按会话绑定选择后端，固定协议的停止参数只接收原生会话 ID。

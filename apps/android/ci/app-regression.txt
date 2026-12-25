@@ -68,6 +68,7 @@ BubbleAttachmentDraftCoordinatorTest
 BubbleConversationTest
 BubbleTimelineRetryTest
 ContentResolverAttachmentSourceTest
+ContentResolverExtensionsTest
 ConversationAttachmentPickersTest
 ConversationUiCapabilitiesTest
 DistributionVariantTest

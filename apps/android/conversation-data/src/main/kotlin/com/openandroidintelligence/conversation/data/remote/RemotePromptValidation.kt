@@ -1,0 +1,46 @@
+package com.openandroidintelligence.conversation.data.remote
+
+import com.openandroidintelligence.conversation.ports.MessageBatch
+import com.openandroidintelligence.conversation.ports.OutgoingMessage
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
+import com.openandroidintelligence.gateway.schema.JsonValue
+
+// 固定 ACP 宿主限制每个文本块最多 262144 个字符，每次最多 16 个块。
+internal const val ACP_PROMPT_TEXT_LIMIT = 256 * 1024
+internal const val ACP_PROMPT_BLOCK_LIMIT = 16
+
+internal fun unsentPromptError(code: String) = RemoteSessionException(code, deliveryOutcome = RemoteDeliveryOutcome.NOT_SENT)
+
+/** 先算上合并时插入的换行，避免构造过长字符串或提前上传文件。 */
+internal fun RemoteConversationRepository.validateBatch(batch: MessageBatch) {
+    if (carrier !is AcpSessionCarrier) return
+    val length = batch.messages.sumOf { it.text.length.toLong() } + batch.messages.size - 1
+    val attachments = batch.messages.sumOf { it.attachmentIds.size.toLong() }
+    validateAcpSize(length, attachments)
+}
+
+private fun validateAcpSize(length: Long, attachments: Long) {
+    if (length > ACP_PROMPT_TEXT_LIMIT) throw unsentPromptError("MESSAGE_TEXT_TOO_LONG")
+    val blocks = attachments + if (length > 0) 1 else 0
+    if (blocks > ACP_PROMPT_BLOCK_LIMIT) throw unsentPromptError("ATTACHMENT_COUNT_EXCEEDED")
+}
+
+/** 暂存里有原始类型时先限制图片数量，避免一次读入过多原图。 */
+internal fun RemoteConversationRepository.validateSubmission(message: OutgoingMessage) {
+    if (carrier !is AcpSessionCarrier) return
+    validateAcpSize(message.text.length.toLong(), message.attachmentIds.size.toLong())
+    val images = message.attachmentIds.count(isImageAttachment)
+    if (images > 0 && images > carrier.imageLimits().maxImagesPerMessage) {
+        throw unsentPromptError("ATTACHMENT_COUNT_EXCEEDED")
+    }
+}
+
+/** 按最终传输的块检查，含设备来源和工作区文件生成的文本。 */
+internal fun validateAcpPrompt(content: List<JsonValue>) {
+    if (content.size > ACP_PROMPT_BLOCK_LIMIT || content.count { it.text("type") == "image" } > ACP_IMAGE_LIMIT) {
+        throw unsentPromptError("ATTACHMENT_COUNT_EXCEEDED")
+    }
+    if (content.any { it.text("type") == "text" && it.text("text").orEmpty().length > ACP_PROMPT_TEXT_LIMIT }) {
+        throw unsentPromptError("MESSAGE_TEXT_TOO_LONG")
+    }
+}

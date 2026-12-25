@@ -47,10 +47,11 @@ class RemoteSessionDeliveryIntegrationTest : RemoteSessionDeliveryTestSupport() 
 
         val draft = "请回复一条测试消息"
         controller.editDraft(draft)
-        controller.sendDraft()
+        val submittedId = requireNotNull(controller.enqueueDraft())
         val prompt = withTimeout(5_000) { account.prompt.await() }
         assertEquals(1, account.calls.count { it.method == "session/prompt" })
-        assertNull(JsonFields.field(prompt.params, "_meta"))
+        val meta = requireNotNull(JsonFields.obj(JsonFields.field(prompt.params, "_meta")))
+        assertEquals(submittedId, JsonFields.string(meta, "openandroidintelligence/clientRequestId"))
         assertEquals("hermes", JsonFields.string(prompt.params, "backend"))
         assertEquals(HERMES_SESSION_ID, JsonFields.string(prompt.params, "sessionId"))
         assertMobileSource(JsonFields.field(prompt.params, "prompt"), "acp-client", draft)
@@ -91,7 +92,7 @@ class RemoteSessionDeliveryIntegrationTest : RemoteSessionDeliveryTestSupport() 
         runtime.releaseAssistantSession("archived-assistant")
     }
 
-    @Test fun `助手订阅断流只向所属会话回传提示和详情`() = runBlocking {
+    @Test fun `助手订阅被宿主拒绝只向所属会话回传可重试提示和详情`() = runBlocking {
         val main = ready()
         val token = "assistant-stream-failure"
         val assistant = requireNotNull(runtime.createAssistantSessionController(token))
@@ -107,12 +108,17 @@ class RemoteSessionDeliveryIntegrationTest : RemoteSessionDeliveryTestSupport() 
             assertEquals(StreamHealth.LIVE, assistant.state.value.streamHealth)
             assertEquals(local, main.state.value.activeThreadId)
 
-            connection.rpc.failStream(thread, "Host 提前关闭了订阅")
+            val rejection = "The CodeX call parameters are invalid."
+            connection.rpc.failStream(thread, rejection)
             val failed = withTimeout(5_000) { assistant.state.first {
-                it.notice == "EVENTS_FAILED:EVENT_STREAM_FAILED" && it.streamFailureDetail?.conversationId == threadId
+                it.streamFailureDetail?.conversationId == threadId
             } }
-            assertEquals(StreamHealth.FAILED, failed.streamHealth)
-            assertEquals("Host 提前关闭了订阅", failed.streamFailureDetail?.failure?.message)
+            assertEquals(StreamHealth.LIVE, failed.streamHealth)
+            assertFalse(failed.notice?.startsWith("EVENTS_FAILED:") == true)
+            val detail = requireNotNull(failed.streamFailureDetail)
+            assertTrue(detail.canRetry && detail.sessionNotice)
+            assertEquals("INVALID_MESSAGE", detail.failure.code)
+            assertEquals(rejection, detail.failure.message)
 
             connection.rpc.frame("item/completed", obj("turnId" to "main-turn", "item" to obj(
                 "id" to "main-reply", "type" to "agentMessage", "text" to "工作台仍可接收回答",

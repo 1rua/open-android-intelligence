@@ -68,6 +68,8 @@ internal fun RemoteRuntime.buildOnlineWorkspaceBinding(
         // 一个工作区只提交一次，落盘后再通知各界面。独立生成终态不改动消息游标。
         commitEvent = local::commitWorkspaceEvent,
         readPriorStreams = local.mirror::readPriorStreams,
+        hasMirroredHistory = local.mirror.progressiveHistory::hasSavedHistory,
+        isImageAttachment = realAttachments::isImage,
     ).apply { bindCodexArchiveEvidence(local.mirror::readCodexArchiveEvidence) }
     return OnlineWorkspaceBinding(mediaSource, realAttachments, repo, attachmentDraftState)
 }

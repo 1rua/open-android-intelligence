@@ -30,6 +30,8 @@ class RemoteConversationRepository(
     internal val deviceNameProvider: (suspend () -> String)? = null,
     internal val commitEvent: (suspend (VerifiedConversationEvent, Boolean) -> Unit)? = null,
     internal val readPriorStreams: (suspend (String) -> List<TimelineMessage>)? = null,
+    internal val hasMirroredHistory: suspend (String) -> Boolean = { false },
+    internal val isImageAttachment: (String) -> Boolean = { false },
 ) : ConversationRepository, GenerationTracker, EventCommitBarrier, StreamHealthSource, MessageOutcomeQuery {
     internal val connectionScope = carrier.channel.scope
     internal val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
@@ -45,7 +47,6 @@ class RemoteConversationRepository(
     internal fun nextStatusRevision(): Long =
         allocateProjectionRevision?.invoke()?.plus(2L) ?: fallbackStatusRevision.incrementAndGet()
 
-    internal val batchMembers = ConcurrentHashMap<String, List<ClientMessageId>>()
     internal val models = ConcurrentHashMap<String, RemoteModelSelection>()
 
     internal class CodexCatalogSnapshot(val request: Long, val catalog: RemoteModelCatalog)
@@ -103,14 +104,17 @@ class RemoteConversationRepository(
     internal val inFlightEventBarriers = MutableStateFlow(0)
     internal val eventSubscribers = RemoteConversationEventSubscribers(scope, connectionScope.generation, inFlightEventBarriers)
     internal val sharedStreamHealth = MutableStateFlow(StreamHealth.IDLE)
+    internal val sessionFollowHealth = MutableStateFlow<Map<String, StreamHealth>>(emptyMap())
     internal val streamFailures = ConcurrentHashMap<String, ConversationStreamFailure>()
+    internal val sessionNotices = ConcurrentHashMap<String, ConversationStreamFailure>()
     internal val sharedEventFailures = ConcurrentHashMap<String, ConversationStreamFailure>()
     internal val questionControlFailures = ConcurrentHashMap<String, ConversationStreamFailure>()
     private val activeStreamFailure = MutableStateFlow<ConversationStreamFailure?>(null)
+    private val activeHealthSession = MutableStateFlow<String?>(null)
 
     override val streamFailureDetail: Flow<ConversationStreamFailure?> = activeStreamFailure
 
-    override val streamHealth: Flow<StreamHealth> = streamHealthFor(activeStreamFailure)
+    override val streamHealth: Flow<StreamHealth> = streamHealthFor(activeHealthSession)
 
     internal val generation = RemoteGenerationState()
     private val surfaces = CopyOnWriteArrayList<Surface>()
@@ -186,10 +190,15 @@ class RemoteConversationRepository(
     fun authoritativeTurnFileChanges(conversationId: String): Map<String, TurnFileChangeSummary> =
         projections[conversationId]?.let { target -> synchronized(target) { target.authoritativeTurnFileChanges() } }.orEmpty()
 
-    /** 断流失败按当前会话发布，业务提示走原有诊断流。 */
-    private fun streamHealthFor(failure: Flow<ConversationStreamFailure?>): Flow<StreamHealth> =
-        combine(sharedStreamHealth, failure) { shared, detail ->
-            if (detail != null && !detail.sessionNotice) StreamHealth.FAILED else shared
+    /** 当前界面只合并所选会话的订阅状态。 */
+    private fun streamHealthFor(selected: Flow<String?>): Flow<StreamHealth> =
+        combine(sharedStreamHealth, sessionFollowHealth, selected) { shared, sessions, id ->
+            val session = id?.let(sessions::get)
+            when {
+                shared == StreamHealth.FAILED || shared == StreamHealth.RECONNECTING -> shared
+                session != null -> session
+                else -> shared
+            }
         }.distinctUntilChanged()
 
     private fun snapshotFor(id: String?): GenerationSnapshot {
@@ -198,8 +207,7 @@ class RemoteConversationRepository(
     }
 
     private fun streamFailureFor(id: String): ConversationStreamFailure? {
-        val failure = streamFailures[id]
-        return failure?.takeUnless { it.sessionNotice } ?: sharedEventFailures[id] ?: questionControlFailures[id] ?: failure
+        return streamFailures[id] ?: sharedEventFailures[id] ?: questionControlFailures[id] ?: sessionNotices[id]
     }
 
     internal fun updateSharedFailure(
@@ -216,11 +224,17 @@ class RemoteConversationRepository(
     }
 
     fun activeConversationChanged() {
+        var selected: String? = null
         generation.publish {
             val id = activeConversationId()
+            if (activeHealthSession.value != id) {
+                activeHealthSession.value = id
+                selected = id
+            }
             activeStreamFailure.value = id?.let(::streamFailureFor)
             snapshotFor(id)
         }
+        selected?.let(follows::selected)
         surfaces.forEach(Surface::activeConversationChanged)
     }
 
@@ -245,8 +259,9 @@ class RemoteConversationRepository(
         @Volatile private var closed = false
         private val generation = RemoteGenerationState()
         private val activeStreamFailure = MutableStateFlow<ConversationStreamFailure?>(null)
+        private val activeHealthSession = MutableStateFlow<String?>(null)
         override val streamFailureDetail: Flow<ConversationStreamFailure?> = activeStreamFailure.asStateFlow()
-        override val streamHealth: Flow<StreamHealth> = repository.streamHealthFor(activeStreamFailure)
+        override val streamHealth: Flow<StreamHealth> = repository.streamHealthFor(activeHealthSession)
         override val generationSnapshot = generation.snapshot
         override val generationId = generation.generationId
         override val generationState = generation.generationState
@@ -257,10 +272,18 @@ class RemoteConversationRepository(
                 repository.commandCatalog.get(gatewayId, languageCode, activeThread())
         }
 
-        fun activeConversationChanged() = generation.publish {
-            val id = activeThread()
-            activeStreamFailure.value = id?.let(repository::streamFailureFor)
-            repository.snapshotFor(id)
+        fun activeConversationChanged() {
+            var selected: String? = null
+            generation.publish {
+                val id = activeThread()
+                if (activeHealthSession.value != id) {
+                    activeHealthSession.value = id
+                    selected = id
+                }
+                activeStreamFailure.value = id?.let(repository::streamFailureFor)
+                repository.snapshotFor(id)
+            }
+            selected?.let(repository.follows::selected)
         }
 
         override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance =
@@ -364,11 +387,11 @@ class RemoteConversationRepository(
 
     override suspend fun submitBatch(conversationId: String, batch: MessageBatch): BatchAcceptance {
         if (batch.messages.isEmpty()) throw RemoteSessionException("INVALID_MESSAGE")
+        validateBatch(batch)
         val first = batch.messages.first()
         val combined = first.copy(text = batch.messages.joinToString("\n") { it.text },
             attachmentIds = batch.messages.flatMap { it.attachmentIds })
-        batchMembers[first.clientMessageId.value] = batch.messages.map { it.clientMessageId }
-        val result = submitMessage(conversationId, combined)
+        val result = submitMessageInternal(conversationId, combined, batch.messages.map { it.clientMessageId })
         return BatchAcceptance(batch.batchId, batch.messages.associate { it.clientMessageId.value to result.messageId }, result.generationId, result.authoritative)
     }
 
@@ -383,26 +406,8 @@ class RemoteConversationRepository(
 
     override suspend fun retryAllPendingDeliveries() { held.keys.toList().forEach { retryPendingDeliveries(it) } }
 
-    override suspend fun steerMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance {
-        current()
-        if (SessionCapability.STEER !in carrier.capabilities || message.attachmentIds.isNotEmpty()) throw RemoteSessionException("STEERING_UNSUPPORTED")
-        val target = projection(conversationId)
-        val generation = target.steerGeneration() ?: throw RemoteSessionException("NO_RUNNING_GENERATION")
-        val text = deviceContextFor(message)?.let { "$it\n\n${message.text}" } ?: message.text
-        current()
-        // 读取设备名、等待切换模型和上传分块都不持锁。直到实际发送时仍要核对原轮次。
-        val dispatch = RemoteSteerDispatch(target) { isCurrent() && target.steerGeneration() == generation }
-        dispatch.requireCurrent()
-        withContext(dispatch) {
-            carrier.steer(RemoteLocalIds.decode(conversationId), generation, message.clientMessageId.value, text)
-        }
-        current()
-        return MessageAcceptance(message.clientMessageId.value, message.clientMessageId.value, generation, MessageDeliveryMode.STEER, false)
-    }
-
-    private fun RemoteTimelineProjection.steerGeneration(): String? = synchronized(this) {
-        generationId?.takeIf { terminal(it) == null && generationState.holdsRemoteQueue }
-    }
+    override suspend fun steerMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance =
+        steerMessageInternal(conversationId, message, listOf(message.clientMessageId))
 
     override suspend fun cancelGeneration(generationId: String, requestId: String): CancelGenerationResult {
         val id = activeConversationId() ?: return CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
@@ -454,6 +459,8 @@ class RemoteConversationRepository(
         eventSubscribers.close()
         lifetime.cancelAndJoin()
         streamFailures.clear()
+        sessionNotices.clear()
+        sessionFollowHealth.value = emptyMap()
         sharedEventFailures.clear()
         questionControlFailures.clear()
         synchronized(commandLock) {

@@ -84,7 +84,7 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     }
 
     override suspend fun history(sessionId: String, page: PageRequest): RemoteHistoryPage {
-        val params = mutableListOf<Pair<String, Any?>>("threadId" to sessionId, "maxMessages" to page.limit)
+        val params = mutableListOf<Pair<String, Any?>>("threadId" to nativeThread(sessionId), "maxMessages" to page.limit.coerceIn(1, 200))
         page.cursor?.let { cursor ->
             val parsed = com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson.parse(cursor)
             params += "throughSeq" to (parsed.number("throughSeq") ?: throw RemoteSessionException("CURSOR_EXPIRED"))
@@ -97,8 +97,13 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
         return history
     }
 
-    override fun follow(sessionId: String): Flow<JsonValue> =
-        wire.stream({ id -> obj("streamId" to id, "threadId" to sessionId) })
+    override fun follow(sessionId: String): Flow<JsonValue> {
+        val thread = nativeThread(sessionId)
+        return wire.stream({ id -> obj("streamId" to id, "threadId" to thread) })
+    }
+
+    private fun nativeThread(id: String): String =
+        id.takeIf { it.isNotBlank() } ?: throw RemoteSessionException("REMOTE_INVALID_SESSION")
 
     override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue =
         sendPrompt(sessionId, content, model)

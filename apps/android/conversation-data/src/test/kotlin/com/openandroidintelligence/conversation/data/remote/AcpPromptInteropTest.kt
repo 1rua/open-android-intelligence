@@ -206,7 +206,7 @@ class AcpPromptInteropTest {
         }
     }
     @Test fun `冷历史 ACP 会话按能力在发送进程加载一次且附件仍走分块`() = runTest {
-        for (backend in listOf("opencode", "hermes")) {
+        for (backend in listOf("kimi", "hermes")) {
             val host = Host(backend)
             val repository = repository(host)
             try {
@@ -216,6 +216,7 @@ class AcpPromptInteropTest {
                 repository.submitMessage(resumed, OutgoingMessage(ClientMessageId("image"), "带图", listOf("draft")))
                 runCurrent()
                 assertEquals(GenerationState.COMPLETED, repository.generationState.value)
+                assertEquals("image", host.prompts.single().at("_meta")?.text("openandroidintelligence/clientRequestId"))
                 assertEquals(listOf("image"), host.prompts.single().array("prompt").orEmpty().drop(1).map { it.text("type") })
                 assertEquals(listOf("session/prompt"), host.transferredRequests.filter { it == "session/prompt" })
 
@@ -281,7 +282,7 @@ class AcpPromptInteropTest {
     }
     @Test fun `加载期间停止当前轮次后只派发已排队的下一条`() = runTest {
         val loaded = CompletableDeferred<Unit>()
-        val host = Host("opencode").apply { sessionLoadReady = loaded }
+        val host = Host("hermes").apply { sessionLoadReady = loaded }
         val events = mutableListOf<VerifiedConversationEvent>()
         val repository = repository(host, onEvent = { events += it })
         val clientId = ClientMessageId("cancel-me")
@@ -335,7 +336,7 @@ class AcpPromptInteropTest {
     }
     @Test fun `分块结束前到达的旧 ACP 终态不能确认新消息`() = runTest {
         val chunkReady = CompletableDeferred<Unit>()
-        val host = Host("opencode").apply { transferChunkReady = chunkReady }
+        val host = Host("hermes").apply { transferChunkReady = chunkReady }
         val observed = mutableListOf<VerifiedConversationEvent>()
         val repository = repository(host, onEvent = { observed += it })
         try {
@@ -459,7 +460,7 @@ class AcpPromptInteropTest {
         }
 
         private suspend fun handlePrompt(params: JsonValue.JObject): JsonValue {
-            if (params.fields.map { it.first }.toSet() != setOf("sessionId", "backend", "prompt")) {
+            if (params.fields.map { it.first }.toSet() != setOf("sessionId", "backend", "prompt", "_meta")) {
                 throw reject("INVALID_MESSAGE", "The ACP parameters are invalid.")
             }
             assertEquals(backend, params.text("backend"))

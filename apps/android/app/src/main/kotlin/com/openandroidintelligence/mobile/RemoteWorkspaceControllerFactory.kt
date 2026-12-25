@@ -70,7 +70,11 @@ internal class RemoteWorkspaceControllerFactory(
             supportsConversationArchive = SessionCapability.ARCHIVE in supported,
             supportsConversationUnarchive = SessionCapability.UNARCHIVE in supported,
             authoritativeMessageIds = true,
-        ).apply { conversationNoticeText = context::getString }
+        ).apply {
+            conversationNoticeText = context::getString
+            // 首次打开和重连共用载体能力，主窗口与助手按同一规则更新。
+            if (initialOnline) applyOnlineCapabilities(supported)
+        }
     }
 
     private fun workspaceHistoryRepository(repo: HotSwappableConversationRepository, local: ConversationScope): ConversationRepository {
@@ -84,6 +88,7 @@ internal class RemoteWorkspaceControllerFactory(
 }
 
 internal fun WorkbenchController.applyOnlineCapabilities(supported: Set<SessionCapability>) {
+    // 引导只由载体的 SessionCapability.STEER 声明决定。
     updateRemoteCapabilities(
         online = true,
         send = SessionCapability.SEND in supported,
