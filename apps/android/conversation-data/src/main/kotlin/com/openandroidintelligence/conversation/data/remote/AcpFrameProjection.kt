@@ -162,8 +162,8 @@ internal fun RemoteTimelineProjection.projectAcpTitle(title: String, source: Sou
 
 internal fun RemoteTimelineProjection.projectAcpTerminal(params: JsonValue, update: JsonValue, source: Source): List<VerifiedConversationEvent> {
     val explicitId = update.nonBlankText("turnId") ?: params.nonBlankText("turnId")
-    // 已结算的 Cursor 终态重放时，补帧仍属于旧轮正文，不能交给当前投影。
-    if (backend == "cursor" && !source.historical && explicitId?.let(::terminal) != null) return emptyList()
+    // 接管期间重放的旧终态及其补帧不能归给新问卷。保留 Cursor 原有的重放保护。
+    if (!source.historical && isSettledAcpReplay(explicitId)) return emptyList()
     val recovered = recoverAcpCatchUp(update.array("catchUp").orEmpty(), source)
     val state = acpTimelineTerminalState(update)
     val failure = if (state == GenerationState.FAILED) remoteConversationFailure(update) else null
@@ -200,15 +200,20 @@ private fun RemoteTimelineProjection.bindLiveAcpTurnRequest(explicitId: String?,
     if (explicitId == null || previousGeneration == null) return
     val request = update.nonBlankText("clientRequestId")?.let { "request:$it" }
     val matchesRequest = request == previousGeneration && request == submittedGenerationId
-    // 接管后的正文没有轮次 ID，首个对应终态才携带 Host 的轮次 ID。
-    if (matchesRequest || canAdoptCursorTurn(previousGeneration, explicitId)) {
+    // ACP 接管后的首帧可能只有问卷，首个未结算的终态才携带 Host 的轮次 ID。
+    if (matchesRequest || canAdoptAcpTurn(previousGeneration, explicitId)) {
         bindSubmittedGeneration(previousGeneration, explicitId)
     }
 }
 
-private fun RemoteTimelineProjection.canAdoptCursorTurn(previous: String, explicit: String): Boolean =
-    backend == "cursor" && previous.startsWith("acp-turn:$acpProjectionId:") &&
-        terminal(previous) == null && terminal(explicit) == null
+private fun RemoteTimelineProjection.isSettledAcpReplay(explicit: String?): Boolean =
+    explicit?.let(::terminal) != null && (backend == "cursor" || isLocalAcpTurn(generationId))
+
+private fun RemoteTimelineProjection.canAdoptAcpTurn(previous: String, explicit: String): Boolean =
+    isLocalAcpTurn(previous) && terminal(previous) == null && terminal(explicit) == null
+
+private fun RemoteTimelineProjection.isLocalAcpTurn(id: String?): Boolean =
+    id?.startsWith("acp-turn:$acpProjectionId:") == true
 
 private fun RemoteTimelineProjection.isAcpToolCatchUpFrame(frame: JsonValue): Boolean {
     val (_, update) = frame.acpSessionUpdate(nativeSessionId) ?: return false

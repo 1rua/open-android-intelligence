@@ -290,6 +290,31 @@ class RemoteCommandCatalogTest {
         }
     }
 
+    @Test fun `镜像先恢复选中会话时工作台和助理都能接收列表返回前的唯一公告`() = runTest {
+        val host = Channel()
+        val workbench = RemoteLocalIds.encode("workbench")
+        val assistant = RemoteLocalIds.encode("assistant")
+        val repo = RemoteConversationRepository(AcpSessionCarrier(host, "hermes"), workspace("work"), backgroundScope, { workbench })
+        val surface = repo.openSurface { assistant }
+        try {
+            // 此时尚未读取任何会话列表，旧宿主也不支持主动查询。
+            host.announce("workbench", "workbench", "help")
+            host.announce("assistant", "assistant", "\$review")
+            host.announce("outside", "outside", "hidden")
+            runCurrent()
+            assertEquals(listOf("/help"), repo.commandCatalog.get("work", "zh-CN").commands.map { it.command })
+            assertEquals(listOf("\$review"), surface.commandCatalog.get("work", "zh-CN").commands.map { it.command })
+            host.sessionsByPath["/work"] = listOf("workbench", "assistant", "outside")
+            repo.listConversations(conversationScope, PageRequest())
+            assertEquals("/help", repo.commandCatalog.observe("work", workbench).first().commands.single().command)
+            assertEquals("\$review", surface.commandCatalog.observe("work", assistant).first().commands.single().command)
+            assertEquals(RemoteCommandCatalog.empty, repo.commandCatalog.get("work", "zh-CN", RemoteLocalIds.encode("outside")))
+        } finally {
+            surface.close()
+            repo.close()
+        }
+    }
+
     @Test fun `同一工作区恢复工作台与助理时保留两个当前会话的目录入口`() = runTest {
         val host = Channel()
         val workbench = RemoteLocalIds.encode("workbench")

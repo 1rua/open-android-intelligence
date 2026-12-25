@@ -69,11 +69,12 @@ class RemoteConversationRepository(
 
     private val commandCreations = mutableSetOf<CommandCreation>()
     private val commandAnnouncements: Flow<RemoteCommandAnnouncement>?
-    private val commands = RemoteRepositoryCommands(this, activeConversationId, announcedCommands) { id ->
-        // 已列出或创建的会话属于当前工作区，镜像恢复时还要覆盖工作台和助理当前正在打开的会话。
-        rows.containsKey(id) || id == activeConversationId() || surfaces.any { it.isSelected(id) }
-    }
+    private val commands = RemoteRepositoryCommands(this, activeConversationId, announcedCommands, ::ownsCommandSession)
     val commandCatalog: AgentCommandCatalogRepository get() = commands
+
+    /** 镜像恢复可能早于列表返回。查询、观察和实时公告均接受当前工作台或助理已选中的会话。 */
+    private fun ownsCommandSession(id: String) =
+        rows.containsKey(id) || id == activeConversationId() || surfaces.any { it.isSelected(id) }
 
     private fun acceptCommandAnnouncement(announcement: RemoteCommandAnnouncement) = synchronized(commandLock) {
         if (!isCurrent() || announcement.catalog.commands.isEmpty()) return@synchronized
@@ -81,7 +82,7 @@ class RemoteConversationRepository(
             if (failure !is IllegalArgumentException) throw failure
             return@synchronized
         }
-        if (rows.containsKey(id)) {
+        if (ownsCommandSession(id)) {
             announcedCommands.value += id to announcement.catalog
         } else {
             // 尚未确认的会话只能进入正在创建的请求，不能被目录读取或观察到。
