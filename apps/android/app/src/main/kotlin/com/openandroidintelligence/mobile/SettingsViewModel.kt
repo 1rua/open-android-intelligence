@@ -3,9 +3,13 @@ package com.openandroidintelligence.mobile
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.openandroidintelligence.mobile.diagnostics.AuditSummarySnapshot
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
 
 /** 仅呈现真实本机设置；Remote 账号与连接由独立连接页面持有。 */
 data class SettingsUiState(
@@ -25,9 +29,11 @@ class SettingsViewModel(
     private val environment: PlatformSettingsEnvironment,
     internal val localSettingsRuntime: LocalSettingsRuntime? = null,
     externalScope: CoroutineScope? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ViewModel() {
     internal val settingsEnvironment get() = environment
     private val scope = externalScope ?: viewModelScope
+    private var permissionRefreshJob: Job? = null
     private val _localError = MutableStateFlow<String?>(null)
     /** 独立暴露本地保存错误流，供设置宿主轻量订阅 Snackbar 而不触发全量 uiState 重组。 */
     val localError: StateFlow<String?> = _localError.asStateFlow()
@@ -92,9 +98,15 @@ class SettingsViewModel(
 
     fun dismissLocalError() { _localError.value = null }
 
+    /** 切到后台 IO 线程执行通知权限检查与活跃通知刷新，避免点击设置或回到前台时阻塞主线程。 */
     fun refreshReplyNotificationPermission() {
-        localSettingsRuntime?.replyNotifications?.refreshPermission()
-        localSettingsRuntime?.refreshNotifications?.invoke()
+        val runtime = localSettingsRuntime ?: return
+        permissionRefreshJob?.cancel()
+        permissionRefreshJob = scope.launch(ioDispatcher) {
+            runtime.replyNotifications.refreshPermission()
+            ensureActive()
+            runtime.refreshNotifications()
+        }
     }
     fun shouldRequestReplyNotificationPermission(): Boolean = localSettingsRuntime?.replyNotifications?.shouldRequestPermission() == true
     fun markReplyNotificationPermissionRequested() { localSettingsRuntime?.replyNotifications?.markPermissionRequested() }

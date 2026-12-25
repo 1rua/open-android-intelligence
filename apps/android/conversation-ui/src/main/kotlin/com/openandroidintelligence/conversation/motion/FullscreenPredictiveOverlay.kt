@@ -79,12 +79,13 @@ private fun backgroundTransform(controller: PredictiveOverlayBackController, red
 private fun foregroundTransform(controller: PredictiveOverlayBackController, reduced: Boolean) =
     remember(controller, reduced) {
         { scope: GraphicsLayerScope ->
-            val p = controller.openProgress.value.coerceIn(0f, 1f)
+            val raw = controller.openProgress.value
             if (reduced) {
                 scope.translationX = 0f
-                scope.alpha = p
+                scope.alpha = raw.coerceIn(0f, 1f)
             } else {
-                scope.translationX = scope.size.width * (1f - p) * controller.exitDirection
+                // 位移直接使用未截断进度，允许 MD3 Expressive 弹簧自然过冲后柔和回弹至 1.0f。
+                scope.translationX = scope.size.width * (1f - raw) * controller.exitDirection
                 scope.alpha = 1f
             }
         }
@@ -118,7 +119,11 @@ private fun OverlayBackground(
         derivedStateOf { !reduced && controller.openProgress.value > 0f }
     }
     val bgOccluded = remember(controller) {
-        derivedStateOf { controller.overlayMounted && controller.openProgress.value >= 0.999f }
+        derivedStateOf {
+            controller.overlayMounted &&
+                !controller.openProgress.isRunning &&
+                controller.openProgress.value >= 0.999f
+        }
     }
     val bgHasFocus = rememberBackgroundFocus(controller, bgOccluded)
     val bgLayerBlock = backgroundTransform(controller, reduced)
@@ -140,10 +145,10 @@ private fun OverlayBackground(
             }
             .focusGroup()
             .drawWithContent {
-                val p = controller.openProgress.value.coerceIn(0f, 1f)
-                if (controller.overlayMounted && p >= 0.999f) {
+                if (bgOccluded.value) {
                     return@drawWithContent
                 }
+                val p = controller.openProgress.value.coerceIn(0f, 1f)
                 drawContent()
                 if (!reduced) {
                     val scrimAlpha = AppTransitions.BackgroundScrimMaxAlpha * p
@@ -167,7 +172,9 @@ private fun OverlayForeground(
     val scrimColor = MaterialTheme.colorScheme.scrim
     val surfaceColor = MaterialTheme.colorScheme.surface
     val fgNeedsLayer = remember(controller) {
-        derivedStateOf { controller.openProgress.value < 0.999f }
+        derivedStateOf {
+            controller.openProgress.isRunning || controller.openProgress.value < 0.999f
+        }
     }
     val fgLayerBlock = foregroundTransform(controller, reduced)
     if (controller.overlayMounted) {

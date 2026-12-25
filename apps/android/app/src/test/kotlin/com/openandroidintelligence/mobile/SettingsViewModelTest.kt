@@ -163,6 +163,12 @@ class SettingsViewModelTest {
 
         org.robolectric.Shadows.shadowOf(context).denyPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
         viewModel.refreshReplyNotificationPermission()
+        // refreshReplyNotificationPermission 已切到后台 IO 线程执行，这里在有界超时内等待异步状态落盘。
+        val deadline = System.currentTimeMillis() + 3000L
+        while (viewModel.uiState.value.isNotificationsGranted && System.currentTimeMillis() < deadline) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            Thread.sleep(10)
+        }
         assertFalse(viewModel.uiState.value.isNotificationsGranted)
         assertTrue("系统拒绝权限不会丢失用户的开关偏好", notifications.enabled.value)
     }
