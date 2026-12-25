@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.composer
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -96,12 +97,15 @@ private fun BusyQueueOnlyNotice(
     onSelectQueue: () -> Unit,
     steerBlockedByAttachments: Boolean,
 ) {
-    DeliveryModeChip(
-        mode = MessageDeliveryMode.QUEUE,
-        active = true,
-        onClick = onSelectQueue,
-        modifier = Modifier,
-    )
+    // 单项排队仍保留 RadioButton 语义，包一层 selectableGroup 供 TalkBack 正确播报单选组。
+    Box(modifier = Modifier.selectableGroup()) {
+        DeliveryModeChip(
+            mode = MessageDeliveryMode.QUEUE,
+            active = true,
+            onClick = onSelectQueue,
+            modifier = Modifier,
+        )
+    }
     Text(
         text = stringResource(
             if (steerBlockedByAttachments) UiR.string.conv_composer_queue_only_attachments_hint

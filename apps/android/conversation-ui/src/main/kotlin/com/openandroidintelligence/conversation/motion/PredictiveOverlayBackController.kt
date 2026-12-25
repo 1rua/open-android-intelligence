@@ -156,7 +156,10 @@ class PredictiveOverlayBackController internal constructor(
             resetExitDirection()
         }
         if (openProgress.value < 1f) {
-            if (!awaitColdMountFrameIfNeeded(coldMount, reduced)) return
+            if (!awaitColdMountFrameIfNeeded(coldMount, reduced)) {
+                resetEmptyColdMountIfClosed()
+                return
+            }
             val spec = if (reduced) {
                 MotionSpecs.reducedFade<Float>()
             } else {
@@ -192,8 +195,20 @@ class PredictiveOverlayBackController internal constructor(
         if (!coldMount || reduced) return true
         val syncToken = gestureToken
         // 冷挂载设置树时先等待一帧完成建树测量，防止首帧耗时吃掉弹簧前半程。
-        withFrameNanos { }
+        try {
+            withFrameNanos { }
+        } catch (cancelled: CancellationException) {
+            resetEmptyColdMountIfClosed()
+            throw cancelled
+        }
         return gestureToken == syncToken && latestOpenState
+    }
+
+    // 首帧期间状态已回退且进度仍为 0 时卸载空覆盖层，避免残留不可见挂载节点。
+    private fun resetEmptyColdMountIfClosed() {
+        if (!latestOpenState && openProgress.value == 0f) {
+            overlayMounted = false
+        }
     }
 
     internal fun dispose() {

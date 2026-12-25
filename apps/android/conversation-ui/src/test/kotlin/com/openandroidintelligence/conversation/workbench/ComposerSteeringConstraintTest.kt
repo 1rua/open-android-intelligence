@@ -4,11 +4,19 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.AttachmentState
@@ -83,7 +91,12 @@ class ComposerSteeringConstraintTest {
             }
         }
         compose.onNodeWithContentDescription("引导当前任务").assertDoesNotExist()
-        compose.onNodeWithContentDescription("排队等待当前任务完成").assertIsDisplayed()
+        compose.onNodeWithContentDescription("排队等待当前任务完成")
+            .assertIsDisplayed()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton))
+            .assert(hasAnyAncestor(SemanticsMatcher.keyIsDefined(SemanticsProperties.SelectableGroup)))
+            .assertIsSelected()
+            .assertHeightIsAtLeast(48.dp)
         compose.onNodeWithText("当前会话仅支持排队，将在本轮结束后发送。").assertIsDisplayed()
         compose.onNodeWithContentDescription("发送").performClick()
         assertEquals(listOf(MessageDeliveryMode.QUEUE), sentModes)
