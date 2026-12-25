@@ -71,7 +71,14 @@ class RemoteAttachmentMessageRecoveryTest {
     }
 
     @Test fun `连续两次附件回执丢失仍保留消息未发送事实且第三次原commit恢复后只发一次prompt`() = runTest {
-        val context = ApplicationProvider.getApplicationContext<Application>()
+        val recovery = Recovery(this)
+        recovery.loseBothReceipts()
+        recovery.recoverFirstPrompt()
+        recovery.retryOnceAcrossRestart()
+    }
+
+    private inner class Recovery(private val test: TestScope) {
+        private val context = ApplicationProvider.getApplicationContext<Application>()
         val key = object : AesGcmKeyProvider {
             override fun getOrCreate() = SecretKeySpec(ByteArray(32) { 74 }, "AES")
             override fun delete() = Unit
@@ -84,17 +91,18 @@ class RemoteAttachmentMessageRecoveryTest {
         var prompts = 0
         val firstPrompt = CompletableDeferred<Unit>()
         val safePrompt = CompletableDeferred<Unit>()
-        val carrier = object : RemoteSessionCarrier {
-            override val channel = channel
+        val frames = MutableSharedFlow<JsonValue>()
+        val carrier: RemoteSessionCarrier = object : RemoteSessionCarrier {
+            override val channel = this@Recovery.channel
             override val backend = "hermes"
             override val capabilities = setOf(SessionCapability.SEND, SessionCapability.HISTORY, SessionCapability.LIST)
             override suspend fun workspaces() = listOf(workspace)
             override suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest) = RemoteSessionPage(listOf(RemoteSessionRow("session", "会话", 0, 0)))
             override suspend fun create(workspace: RemoteWorkspace) = RemoteSessionRow("session", "会话", 0, 0)
             override suspend fun history(sessionId: String, page: PageRequest) = RemoteHistoryPage(emptyList())
-            override fun follow(sessionId: String): Flow<JsonValue> = flow { emit(obj("type" to "remote-stream-ready")); awaitCancellation() }
+            override fun follow(sessionId: String): Flow<JsonValue> = flow { emit(obj("type" to "remote-stream-ready")); emitAll(frames) }
             override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue {
-                val disk = EncryptedConversationMirror(context, localScope, key, UnconfinedTestDispatcher(testScheduler))
+                val disk = EncryptedConversationMirror(context, localScope, key, UnconfinedTestDispatcher(test.testScheduler))
                 val durable = disk.loadSendAtoms(local).single { it.clientMessageId.value == requestId }
                 disk.closeStore()
                 assertEquals(LocalSubmissionState.OUTCOME_UNKNOWN, durable.submissionState)
@@ -116,70 +124,86 @@ class RemoteAttachmentMessageRecoveryTest {
         val staged = staging.stage(LocalAttachmentSelection("file.txt", "text/plain", AttachmentContentSource { ByteArrayInputStream(byteArrayOf(1, 2, 3)) }))
         val draft = AttachmentDraft(AttachmentDraftId("draft"), "file.txt", "text/plain", staged.sizeBytes, "sha256:${staged.sha256Hex}", AttachmentState.VERIFIED)
         val recovery = EncryptedAttachmentRecovery(context, localScope, key)
-        recovery.save(listOf(RecoveredAttachmentDraft(draft, staged, null)))
-        val coordinator = RemoteAttachmentCoordinator(carrier, backgroundScope, staging, recovery)
-        val repository = RemoteConversationRepository(carrier, workspace, backgroundScope, { local }, coordinator::promptContent)
+        init { recovery.save(listOf(RecoveredAttachmentDraft(draft, staged, null))) }
+        val coordinator = RemoteAttachmentCoordinator(carrier, test.backgroundScope, staging, recovery)
+        val repository = RemoteConversationRepository(carrier, workspace, test.backgroundScope, { local }, coordinator::promptContent)
         val message = OutgoingMessage(ClientMessageId("original-message"), "附件只传一次", listOf("draft"))
-        val firstError = assertUnsentUpload(repository, local, message)
-        assertEquals(0, prompts)
-        fun openMirror() = EncryptedConversationMirror(context, localScope, key, UnconfinedTestDispatcher(testScheduler))
+        fun openMirror() = EncryptedConversationMirror(context, localScope, key, UnconfinedTestDispatcher(test.testScheduler))
         var mirror = openMirror()
-        mirror.saveSendAtoms(local, listOf(LocalSendAtom(ConversationId(local), message.clientMessageId,
-            listOf(MessagePart.Text(message.text), MessagePart.Attachment(draft.id, draft.filename, draft.mediaType,
-                sizeBytes = draft.sizeBytes, sha256 = draft.sha256)), 1,
-            submissionState = LocalSubmissionState.FAILED, submissionErrorCode = firstError)))
         var media = EncryptedHistoryMediaCache(context, localScope, keyProvider = key)
-        coordinator.archiveSubmitted(local, "draft", media)
-        fun controller(source: ConversationRepository = repository) = WorkbenchController(this, source, object : AgentCommandCatalogRepository {
+        fun controller(source: ConversationRepository = repository) = WorkbenchController(test, source, object : AgentCommandCatalogRepository {
             override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("test"), emptyList())
         }, { localScope }, attachmentCoordinator = coordinator, persistence = mirror,
-            persistenceDispatcher = UnconfinedTestDispatcher(testScheduler), media = media,
+            persistenceDispatcher = UnconfinedTestDispatcher(test.testScheduler), media = media,
             replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false))
-        val first = controller()
-        runCurrent(); first.openThread(local); runCurrent()
-        val beforeRetry = "online=${first.state.value.isOnline},hydrated=${first.state.value.historyHydrated},active=${first.state.value.activeThreadId},recoverable=${first.state.value.hasRecoverableSubmissions},notice=${first.state.value.notice},atoms=${mirror.loadSendAtoms(local)},drafts=${coordinator.restoredDrafts()},upload=${recovery.load().map { it.remoteUpload }}"
-        first.retryPendingSubmissions(); runCurrent()
-        // 历史原件查询会进入真实 IO；等待真实载体检查点，不用虚拟调度次数代替完成事实。
-        withContext(Dispatchers.Default) { withTimeout(5_000) { channel.secondCommit.await() } }
-        runCurrent()
-        assertEquals("before={$beforeRetry}; after={online=${first.state.value.isOnline},hydrated=${first.state.value.historyHydrated},notice=${first.state.value.notice},atoms=${mirror.loadSendAtoms(local)},drafts=${coordinator.restoredDrafts()},upload=${recovery.load().map { it.remoteUpload }}}", 2, channel.commits)
-        assertEquals(0, prompts)
-        assertTrue(mirror.loadSendAtoms(local).single().submissionErrorCode!!.startsWith("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:"))
-        first.closeAndAwait(); runCurrent()
-        // 正常关闭会退休镜像存储；界面重建须从相同加密目录重新打开，原上传连接仍在。
-        mirror = openMirror()
-        media = EncryptedHistoryMediaCache(context, localScope, keyProvider = key)
-        val restored = controller()
-        runCurrent(); restored.openThread(local); runCurrent()
-        restored.retryPendingSubmissions(); runCurrent()
-        withContext(Dispatchers.Default) { withTimeout(5_000) { firstPrompt.await() } }
-        runCurrent()
-        assertEquals(3, channel.commits)
-        assertEquals(1, channel.opens)
-        assertEquals(1, channel.publications)
-        assertEquals(1, channel.ids.size)
-        assertEquals(1, prompts)
-        restored.closeAndAwait()
-        mirror = openMirror()
-        media = EncryptedHistoryMediaCache(context, localScope, keyProvider = key)
-        // 直接从加密发送原子发起安全重试；真实 prompt 入口重开存储验证许可已消费。
-        mirror.saveSendAtoms(local, listOf(LocalSendAtom(ConversationId(local), ClientMessageId("safe-retry"),
-            listOf(MessagePart.Text("安全许可只用一次")), 2, submissionState = LocalSubmissionState.FAILED,
-            submissionErrorCode = "REMOTE_SUBMISSION_NOT_SENT")))
-        val safe = controller()
-        runCurrent(); safe.openThread(local); runCurrent()
-        safe.retryPendingSubmissions(); runCurrent()
-        withContext(Dispatchers.Default) { withTimeout(5_000) { safePrompt.await() } }
-        runCurrent()
-        assertEquals(2, prompts)
-        safe.closeAndAwait(); repository.close()
-        mirror = openMirror()
-        media = EncryptedHistoryMediaCache(context, localScope, keyProvider = key)
-        val restartedRepository = RemoteConversationRepository(carrier, workspace, backgroundScope, { local }, coordinator::promptContent)
-        val restarted = controller(restartedRepository)
-        runCurrent(); restarted.openThread(local); runCurrent()
-        restarted.retryPendingSubmissions(); runCurrent()
-        assertEquals("执行后重建不能再次消费旧的未发送许可", 2, prompts)
-        restarted.closeAndAwait(); restartedRepository.close(); mirror.closeStore()
+
+        private fun runCurrent() = test.runCurrent()
+
+        suspend fun loseBothReceipts() {
+            val firstError = assertUnsentUpload(repository, local, message)
+            assertEquals(0, prompts)
+            mirror.saveSendAtoms(local, listOf(LocalSendAtom(ConversationId(local), message.clientMessageId,
+                listOf(MessagePart.Text(message.text), MessagePart.Attachment(draft.id, draft.filename, draft.mediaType,
+                    sizeBytes = draft.sizeBytes, sha256 = draft.sha256)), 1,
+                submissionState = LocalSubmissionState.FAILED, submissionErrorCode = firstError)))
+            coordinator.archiveSubmitted(local, "draft", media)
+            val first = controller()
+            runCurrent(); first.openThread(local); runCurrent()
+            first.retryPendingSubmissions(); runCurrent()
+            // 历史原件查询会进入真实 IO；等待真实载体检查点，不用虚拟调度次数代替完成事实。
+            withContext(Dispatchers.Default) { withTimeout(5_000) { channel.secondCommit.await() } }
+            runCurrent()
+            assertEquals(2, channel.commits)
+            assertEquals(0, prompts)
+            assertTrue(mirror.loadSendAtoms(local).single().submissionErrorCode!!.startsWith("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:"))
+            first.closeAndAwait(); runCurrent()
+        }
+
+        suspend fun recoverFirstPrompt() {
+            // 正常关闭会退休镜像存储；界面重建须从相同加密目录重新打开，原上传连接仍在。
+            mirror = openMirror()
+            media = EncryptedHistoryMediaCache(context, localScope, keyProvider = key)
+            val restored = controller()
+            runCurrent(); restored.openThread(local); runCurrent()
+            restored.retryPendingSubmissions(); runCurrent()
+            withContext(Dispatchers.Default) { withTimeout(5_000) { firstPrompt.await() } }
+            runCurrent()
+            assertEquals(3, channel.commits)
+            assertEquals(1, channel.opens)
+            assertEquals(1, channel.publications)
+            assertEquals(1, channel.ids.size)
+            assertEquals(1, prompts)
+            // ACP 受理回执只表示开始。复用仓储的下一次普通发送必须等同一轮真实结束。
+            assertEquals(GenerationState.RUNNING, repository.generationState.value)
+            frames.emit(obj("method" to "session/update", "params" to obj("sessionId" to "session",
+                "update" to obj("sessionUpdate" to "prompt_completed", "stopReason" to "end_turn"))))
+            runCurrent()
+            assertEquals(GenerationState.COMPLETED, repository.generationState.value)
+            restored.closeAndAwait()
+        }
+
+        suspend fun retryOnceAcrossRestart() {
+            mirror = openMirror()
+            media = EncryptedHistoryMediaCache(context, localScope, keyProvider = key)
+            // 直接从加密发送原子发起安全重试；真实 prompt 入口重开存储验证许可已消费。
+            mirror.saveSendAtoms(local, listOf(LocalSendAtom(ConversationId(local), ClientMessageId("safe-retry"),
+                listOf(MessagePart.Text("安全许可只用一次")), 2, submissionState = LocalSubmissionState.FAILED,
+                submissionErrorCode = "REMOTE_SUBMISSION_NOT_SENT")))
+            val safe = controller()
+            runCurrent(); safe.openThread(local); runCurrent()
+            safe.retryPendingSubmissions(); runCurrent()
+            withContext(Dispatchers.Default) { withTimeout(5_000) { safePrompt.await() } }
+            runCurrent()
+            assertEquals(2, prompts)
+            safe.closeAndAwait(); repository.close()
+            mirror = openMirror()
+            media = EncryptedHistoryMediaCache(context, localScope, keyProvider = key)
+            val restartedRepository = RemoteConversationRepository(carrier, workspace, test.backgroundScope, { local }, coordinator::promptContent)
+            val restarted = controller(restartedRepository)
+            runCurrent(); restarted.openThread(local); runCurrent()
+            restarted.retryPendingSubmissions(); runCurrent()
+            assertEquals("执行后重建不能再次消费旧的未发送许可", 2, prompts)
+            restarted.closeAndAwait(); restartedRepository.close(); mirror.closeStore()
+        }
     }
 }
