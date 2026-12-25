@@ -11,6 +11,7 @@ import com.openandroidintelligence.conversation.ports.AgentCommandCatalogReposit
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.ConversationSummary
 import com.openandroidintelligence.conversation.ports.TimelinePage
+import com.openandroidintelligence.conversation.remote.SessionCapability
 import com.openandroidintelligence.conversation.state.ConversationReadingProgress
 import com.openandroidintelligence.conversation.state.ReplyReadingMark
 import com.openandroidintelligence.conversation.state.WorkbenchController
@@ -32,6 +33,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -308,6 +310,37 @@ internal class EncryptedReadingProgressTest : EncryptedSendAtomFixture() {
         } finally {
             restarted.closeAndAwait()
             restartedOwner.cancel()
+        }
+    }
+
+    @Test
+    fun workspaceFactoryPropagatesAndUpdatesSteeringCapability() = runTest {
+        val owner = CoroutineScope(coroutineContext + SupervisorJob())
+        val mirror = EncryptedConversationMirror(context, accountScope, key)
+        val offline = OfflineMirrorRepository(mirror)
+        val repo = HotSwappableConversationRepository(offline, owner)
+        val media = EncryptedHistoryMediaCache(context, accountScope, keyProvider = key)
+        val factory = RemoteWorkspaceControllerFactory(context, key, { emptySet() }, { _, _, _, _ -> })
+        val noSteer = factory.create(
+            owner, repo, HostCatalog, mirror, media, null, accountScope, AtomicReference(),
+            primarySurface = false, initialOnline = false, capabilitiesOverride = setOf(SessionCapability.SEND),
+        )
+        val withSteer = factory.create(
+            owner, repo, HostCatalog, mirror, media, null, accountScope, AtomicReference(),
+            primarySurface = false, initialOnline = true,
+            capabilitiesOverride = setOf(SessionCapability.SEND, SessionCapability.STEER),
+        )
+        try {
+            assertFalse("不含 STEER（如 Antigravity/ACP）时必须禁用引导", noSteer.state.value.steeringSupported)
+            assertTrue("含 STEER（如 Codex/DSH）时应允许引导", withSteer.state.value.steeringSupported)
+            noSteer.applyOnlineCapabilities(setOf(SessionCapability.SEND, SessionCapability.STEER))
+            assertTrue(noSteer.state.value.steeringSupported)
+            noSteer.applyOnlineCapabilities(setOf(SessionCapability.SEND))
+            assertFalse(noSteer.state.value.steeringSupported)
+        } finally {
+            noSteer.closeAndAwait()
+            withSteer.closeAndAwait()
+            owner.cancel()
         }
     }
 

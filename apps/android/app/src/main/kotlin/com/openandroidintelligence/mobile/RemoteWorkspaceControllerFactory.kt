@@ -69,6 +69,7 @@ internal class RemoteWorkspaceControllerFactory(
             supportsConversationRename = SessionCapability.RENAME in supported,
             supportsConversationArchive = SessionCapability.ARCHIVE in supported,
             supportsConversationUnarchive = SessionCapability.UNARCHIVE in supported,
+            supportsSteering = SessionCapability.STEER in supported,
             authoritativeMessageIds = true,
         ).apply {
             conversationNoticeText = context::getString
@@ -97,5 +98,6 @@ internal fun WorkbenchController.applyOnlineCapabilities(supported: Set<SessionC
         rename = SessionCapability.RENAME in supported,
         approvals = SessionCapability.APPROVAL in supported,
         unarchive = SessionCapability.UNARCHIVE in supported,
+        steer = SessionCapability.STEER in supported,
     )
 }
