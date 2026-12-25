@@ -60,6 +60,40 @@ class WorkbenchEventCommitRecoveryTest {
             assertEquals("非 LOCAL_SAVE_FAILED 提示不得被误清", "EVENTS_FAILED:UPSTREAM_BUSY", controller.state.value.notice)
         } finally { controller.close() }
     }
+    @Test fun transientFlushFailureHonorsColdIdleAndUnknownStreamHealthWithoutFabricatingLive() = runTest {
+        verifyColdHealthRecovery(StreamHealth.IDLE, expectedHealth = StreamHealth.IDLE)
+        verifyColdHealthRecovery(StreamHealth.CONNECTING, expectedHealth = StreamHealth.CONNECTING)
+        verifyColdHealthRecovery(StreamHealth.FAILED, expectedHealth = StreamHealth.FAILED)
+        verifyColdHealthRecovery(emitted = null, expectedHealth = StreamHealth.RECONNECTING)
+    }
+    private suspend fun TestScope.verifyColdHealthRecovery(emitted: StreamHealth?, expectedHealth: StreamHealth) {
+        val host = Host()
+        // 使用冷 Flow（非 StateFlow），模拟 RemoteConversationRepository 的真实健康态流。
+        val coldHealth = flow<StreamHealth> {
+            if (emitted != null) emit(emitted)
+            awaitCancellation()
+        }
+        val source = object : StreamHealthSource {
+            override val streamHealth = coldHealth
+        }
+        val storage = Storage()
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val controller = WorkbenchController(backgroundScope, host, object : AgentCommandCatalogRepository {
+            override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("synthetic"), emptyList())
+        }, { ConversationScope("profile", "gateway", "account", "install") }, supportsConversationManagement = true,
+            streamHealthSource = source, persistence = storage, mediaDispatcher = dispatcher, persistenceDispatcher = dispatcher,
+            replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false))
+        try {
+            runCurrent(); controller.openThread("chat"); runCurrent()
+            storage.failNextFlush = true
+            host.events.emit(event("retry-cold-${emitted?.name ?: "null"}", 1)); runCurrent()
+            assertEquals(StreamHealth.RECONNECTING, controller.state.value.streamHealth)
+            advanceTimeBy(251); runCurrent()
+            assertEquals("emitted=$emitted 不得被伪造为 LIVE", expectedHealth, controller.state.value.streamHealth)
+            assertNotEquals("未知或非 LIVE 健康态恢复后不得冒充 LIVE", if (emitted == StreamHealth.LIVE) null else StreamHealth.LIVE, controller.state.value.streamHealth)
+            assertNull("瞬时落盘重试成功后仍须清除 LOCAL_SAVE_FAILED 提示", controller.state.value.notice)
+        } finally { controller.close() }
+    }
     private suspend fun TestScope.scenario(injectFailure:Boolean) {
         val host=Host()
         val storage=Storage()

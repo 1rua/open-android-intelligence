@@ -71,16 +71,13 @@ private suspend fun WorkbenchSession.applyWithCommitRetry(event: VerifiedConvers
     }
 }
 
+// 仅恢复到真实收集到的流健康态；未知来源不得伪造为 LIVE，无外部来源且已收到事件时保留旧兼容行为。
 private fun WorkbenchSession.recoverAfterCommitRetry() {
-    val observed = (streamHealthSource?.streamHealth as? kotlinx.coroutines.flow.StateFlow<*>)
-        ?.value as? com.openandroidintelligence.conversation.model.StreamHealth
-        ?: observedStreamHealth
-    val authoritativeHealth = observed
-        ?.takeUnless { it == com.openandroidintelligence.conversation.model.StreamHealth.IDLE }
-        ?: com.openandroidintelligence.conversation.model.StreamHealth.LIVE
+    val authoritativeHealth = observedStreamHealth
+        ?: com.openandroidintelligence.conversation.model.StreamHealth.LIVE.takeIf { streamHealthSource == null }
     mutableState.update { state ->
         state.copy(
-            streamHealth = authoritativeHealth,
+            streamHealth = authoritativeHealth ?: state.streamHealth,
             notice = state.notice?.takeUnless { it.startsWith("LOCAL_SAVE_FAILED:") },
         )
     }

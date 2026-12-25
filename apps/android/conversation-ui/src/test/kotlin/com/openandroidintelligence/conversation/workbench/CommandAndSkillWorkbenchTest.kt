@@ -42,6 +42,7 @@ import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.state.resolveSubmittedCommand
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.advanceTimeBy
@@ -262,6 +263,61 @@ class CommandAndSkillWorkbenchTest {
         assertEquals(1, gateway.batches.size)
         assertNull(gateway.batches.single().messages.single().command)
         controller.close()
+    }
+
+    @Test
+    fun `草稿页首发斜杠与技能命令在目录重置加载中时仍保留原始版本`() = runTest {
+        verifyDraftCommandVersionPreserved("/plan 拆分模块")
+        verifyDraftCommandVersionPreserved("\$tdd 修复草稿")
+    }
+
+    private suspend fun kotlinx.coroutines.test.TestScope.verifyDraftCommandVersionPreserved(rawText: String) {
+        val gateway = RecordingGateway()
+        val version = CatalogVersion("draft-v7")
+        val boundCatalogGate = CompletableDeferred<AgentCommandCatalog>()
+        val controller = WorkbenchController(
+            scope = backgroundScope,
+            repository = gateway,
+            catalogRepository = object : AgentCommandCatalogRepository {
+                override suspend fun get(gatewayId: String, languageCode: String) =
+                    AgentCommandCatalog(version, defaultCommands)
+
+                override suspend fun get(
+                    gatewayId: String,
+                    languageCode: String,
+                    conversationId: String?,
+                ): AgentCommandCatalog = if (conversationId == null) {
+                    AgentCommandCatalog(version, defaultCommands)
+                } else {
+                    // 模拟绑定新建会话后目录刷新尚在途，防止测试侥幸提前返回 Ready。
+                    boundCatalogGate.await()
+                }
+            },
+            scopeFactory = { ConversationScope("p", "g", "a", "i") },
+            lazyDraftCreation = true,
+            restoreLastThread = false,
+            replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false),
+        )
+        try {
+            runCurrent()
+            controller.startDraftThread()
+            runCurrent()
+            assertEquals(Loadable.Ready(AgentCommandCatalog(version, defaultCommands)), controller.state.value.catalog)
+
+            controller.editDraft(rawText)
+            controller.sendDraft()
+            runCurrent()
+
+            assertEquals(1, gateway.sent.size)
+            assertEquals(
+                "0ms 草稿首发命令不得因 bindFirstMessage 重置目录而丢失 catalogVersion",
+                MessagePart.Command(rawText = rawText, catalogVersion = version),
+                gateway.sent.single().command,
+            )
+        } finally {
+            boundCatalogGate.cancel()
+            controller.close()
+        }
     }
 
     @Test

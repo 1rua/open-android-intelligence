@@ -24,6 +24,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
+/** 优先沿用首发前捕获的命令目录版本；未就绪时在绑定会话后补读一次。 */
+private fun WorkbenchSession.resolveCommandWithFallback(
+    text: String,
+    initialCommand: MessagePart.Command?,
+): MessagePart.Command? = initialCommand?.takeIf { it.catalogVersion != null }
+    ?: resolveSubmittedCommand(text, mutableState.value.catalog)
+
 /** 当提交文本（忽略前导空白）以 `/` 或 `$` 开头时，构造命令元数据供后端与上下文识别。 */
 internal fun resolveSubmittedCommand(
     text: String,
@@ -72,6 +79,8 @@ private class SubmissionAttempt(
     private val recoveryRevision: Long?,
 ) {
     private val sourceEpoch = session.threadEpoch
+    // 在派发协程与首发建会话协程排队前先捕获当前目录版本，防止 bindFirstMessage 重置目录为 Loading。
+    private val initialCommand = resolveSubmittedCommand(submission.text, session.mutableState.value.catalog)
     // 在派发协程排队前固定本次首发，连续点击新建也不能复用下一份草稿的创建任务。
     private val creation = if (session.lazyDraftCreation && submission.conversationId == null &&
         submission.isolatedThreadEpoch == null && session.activeThreadId == null
@@ -101,7 +110,7 @@ private class SubmissionAttempt(
         if (!prepareTarget(target)) return@with
         val attachments = submissionDisplayAttachments(submission, drafts)
         val entry = localEntry(target, attachments)
-        val command = resolveSubmittedCommand(submission.text, mutableState.value.catalog)
+        val command = resolveCommandWithFallback(submission.text, initialCommand)
         val message = OutgoingMessage(
             ClientMessageId(entry.key.removePrefix("local_")),
             submission.text,
