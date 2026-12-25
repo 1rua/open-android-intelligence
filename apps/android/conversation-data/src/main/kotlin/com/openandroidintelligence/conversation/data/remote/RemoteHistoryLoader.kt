@@ -23,7 +23,7 @@ internal suspend fun RemoteConversationRepository.loadTimeline(
     val nativeId = RemoteLocalIds.decode(conversationId)
     val history = if (read == null) carrier.readTimelineHistory(nativeId, page) else read(nativeId)
     current()
-    if (!history.historyAvailable) throw RemoteSessionException("REMOTE_HISTORY_NOT_RETURNED")
+    requireHistory(conversationId, page, history)
     val candidates = history.codexArchiveFallbackRecords.keys.mapNotNull(history::codexArchiveFallbackMessageId).toSet()
     val replay = withSessionLock(conversationId) {
         val evidence = codexArchiveEvidence?.takeIf { candidates.isNotEmpty() }?.invoke(conversationId, candidates)?.also { current() }
@@ -42,6 +42,13 @@ internal suspend fun RemoteConversationRepository.loadTimeline(
         else onTimelineSnapshot(workspace.endpoint.key, conversationId, snapshot)
     }
     return replay.page to snapshot
+}
+
+private suspend fun RemoteConversationRepository.requireHistory(id: String, page: PageRequest, history: RemoteHistoryPage) {
+    if (!history.historyAvailable) throw RemoteSessionException("REMOTE_HISTORY_NOT_RETURNED")
+    if (carrier.backend != "antigravity" || page.cursor != null || history.records.isNotEmpty()) return
+    if (hasMirroredHistory(id)) throw RemoteSessionException("REMOTE_HISTORY_NOT_RETURNED")
+    current()
 }
 
 private suspend fun RemoteConversationRepository.reconcileHistoryTurn(id: String, target: RemoteTimelineProjection, replay: ReplayedRemoteTimeline) {

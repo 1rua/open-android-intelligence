@@ -22,31 +22,47 @@ internal suspend fun RemoteConversationRepository.ensureFollow(id: String, allow
 }
 
 private suspend fun RemoteConversationRepository.followConversation(id: String, follow: RemoteFollowBindings.Binding) {
-    sharedStreamHealth.value = StreamHealth.CONNECTING
     var failure: Exception? = null
     try {
-        // 先接上连接的移除通知，再让 Host 重发待答请求。
-        questionRemovalsReady.await()
-        val sessionId = RemoteLocalIds.decode(id)
-        restorePriorStreams(id)
-        val frames = sessionFollows.open(sessionId)
-        val source = if (carrier.canReadHistoryAfterOwnershipDenied) frames.withOpeningOwnershipFailure(follow.ready) else frames
-        collectFollowFrames(id, sessionId, follow, source)
-        if (carrier.supportsAgentQuestions) throw RemoteSessionException("REMOTE_STREAM_CLOSED")
-    } catch (cancelled: CancellationException) {
-        failure = cancelled
-        throw cancelled
-    } catch (cause: IllegalStateException) {
-        failure = cause
-    } catch (cause: IllegalArgumentException) {
-        failure = cause
-    } catch (cause: IOException) {
-        failure = cause
-    } catch (cause: ArithmeticException) {
-        failure = cause
+        sessionFollowHealth.update { it + (id to StreamHealth.CONNECTING) }
+        activeConversationChanged()
+        failure = receiveFollow(id, follow)
     } finally {
-        finishFollow(id, follow, failure)
+        try {
+            finishFollow(id, failure)
+        } finally {
+            // 清理也可能失败。释放后才唤醒等待方，避免重入时复用已结束的订阅。
+            follows.release(id, follow, failedBeforeReady = failure != null && !follow.ready.isCompleted)
+        }
+        activeConversationChanged()
     }
+    if (follow.ready.isCompleted) return
+    val outcome = if (failure == null) RemoteSessionException("REMOTE_STREAM_CLOSED")
+    else ConversationFailureException(failure.followFailure()).apply { initCause(failure) }
+    follow.ready.completeExceptionally(outcome)
+}
+
+private suspend fun RemoteConversationRepository.receiveFollow(id: String, follow: RemoteFollowBindings.Binding): Exception? = try {
+    follow.awaitRetry()
+    // 先接上连接的移除通知，再让 Host 重发待答请求。
+    questionRemovalsReady.await()
+    val sessionId = RemoteLocalIds.decode(id)
+    restorePriorStreams(id)
+    val frames = sessionFollows.open(sessionId)
+    val source = if (carrier.canReadHistoryAfterOwnershipDenied) frames.withOpeningOwnershipFailure(follow.ready) else frames
+    collectFollowFrames(id, sessionId, follow, source)
+    // 问答在订阅关闭后需要明确的重试入口。
+    if (carrier.supportsAgentQuestions) RemoteSessionException("REMOTE_STREAM_CLOSED") else null
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (failure: IllegalStateException) {
+    failure
+} catch (failure: IllegalArgumentException) {
+    failure
+} catch (failure: IOException) {
+    failure
+} catch (failure: ArithmeticException) {
+    failure
 }
 
 private suspend fun RemoteConversationRepository.restorePriorStreams(id: String) {
@@ -64,24 +80,18 @@ private suspend fun RemoteConversationRepository.restorePriorStreams(id: String)
     synchronized(target) { target.priorStreams.remember(target, saved) }
 }
 
-private fun RemoteConversationRepository.finishFollow(id: String, follow: RemoteFollowBindings.Binding, failure: Exception?) {
+private fun RemoteConversationRepository.finishFollow(id: String, failure: Exception?) {
+    val detail = failure?.followFailure()
+    val transportFailed = failure?.isFollowTransportFailure() == true
+    // 宿主的明确应答也能证明通道在线，首次开流被拒时还没有收到就绪帧。
+    if (detail?.origin == ConversationFailureOrigin.REMOTE) {
+        sharedStreamHealth.compareAndSet(StreamHealth.IDLE, StreamHealth.LIVE)
+    }
+    if (detail == null) streamFailures.remove(id)
+    else streamFailures[id] = ConversationStreamFailure(id, detail, sessionNotice = !transportFailed, canRetry = true)
+    sessionFollowHealth.update { if (transportFailed) it + (id to StreamHealth.FAILED) else it - id }
     if (carrier.backend == "harness") projections[id]?.disconnectQuestionTurn()
     questions.disconnect(id)
-    // 先释放旧绑定，再唤醒等待开流的调用方；重试可接收 Host 重发的待答请求。
-    if (carrier.supportsAgentQuestions) follows.release(id, follow)
-    val canReopen = failure.canReopenFollow()
-    val outcome = when (failure) {
-        null -> RemoteSessionException("REMOTE_STREAM_CLOSED")
-        is CancellationException -> failure
-        else -> {
-            val detail = failure.followFailure()
-            streamFailures[id] = ConversationStreamFailure(id, detail, canRetry = carrier.supportsAgentQuestions || canReopen)
-            if (canReopen) follows.release(id, follow)
-            activeConversationChanged()
-            ConversationFailureException(detail).apply { initCause(failure) }
-        }
-    }
-    follow.ready.completeExceptionally(outcome)
 }
 
 /** 写盘期间只预取有限帧，按原顺序消化已经排队的内容，不为凑批等待下一个字。 */
@@ -109,6 +119,8 @@ private suspend fun RemoteConversationRepository.acceptFollowFrame(
     if (acceptFollowControl(id, frame)) return null
     if (frame.value.text("type") == "remote-stream-ready") {
         streamFailures.remove(id)
+        follows.ready(id, follow)
+        sessionFollowHealth.update { it + (id to StreamHealth.LIVE) }
         activeConversationChanged()
         sharedStreamHealth.value = StreamHealth.LIVE
         if (follow.ready.complete(Unit)) scheduleDeliveryRetry(id)
@@ -161,7 +173,7 @@ private fun RemoteConversationRepository.acceptSessionNotice(id: String, args: L
     val target = projection(id)
     val terminal = synchronized(target) { target.generationId?.let(target::terminal) }
     if (terminal?.failure?.containsNotice(detail) == true) return
-    streamFailures[id] = ConversationStreamFailure(id, detail, sessionNotice = true)
+    sessionNotices[id] = ConversationStreamFailure(id, detail, sessionNotice = true)
     activeConversationChanged()
 }
 
@@ -245,13 +257,14 @@ private fun RemoteConversationRepository.isStalePreloadFrame(id: String, target:
 }
 
 internal fun RemoteConversationRepository.recordTurnEnd(id: String, target: RemoteTimelineProjection, ended: RemoteFollowTurnEnd, recovered: Boolean = false) {
-    val notice = streamFailures[id]
+    if (ended.newTerminal) held[id]?.resumeBusy()
+    val notice = sessionNotices[id]
     val terminal = synchronized(target) { target.terminal(ended.generationId) }
     if (carrier.supportsAgentQuestions && ended.newTerminal) {
         questions.settleTurn(id, target, terminal, ended.submittedGenerationId, recovered)
     }
     if (notice?.sessionNotice == true && terminal?.failure?.containsNotice(notice.failure) == true) {
-        streamFailures.remove(id, notice)
+        sessionNotices.remove(id, notice)
     }
     val turns = pending[id] ?: return
     synchronized(turns) {
@@ -264,7 +277,7 @@ private fun RemoteConversationRepository.updatePendingGeneration(id: String, tar
     val request = target.clientRequestId ?: return
     val turns = pending[id] ?: return
     synchronized(turns) {
-        val turn = turns[request]?.takeUnless { it.awaitingTerminalEvidence || it.waitingForQueueDispatch } ?: return
+        val turn = turns[request]?.takeUnless { it.awaitingTerminalEvidence || it.awaitingDispatch } ?: return
         target.generationId?.let { turn.generation = it }
     }
 }

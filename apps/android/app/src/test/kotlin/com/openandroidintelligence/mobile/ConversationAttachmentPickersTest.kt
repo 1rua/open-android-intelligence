@@ -223,7 +223,12 @@ class ConversationAttachmentPickersTest {
         val prepared = CopyOnWriteArrayList<String>()
         val reads = java.util.concurrent.atomic.AtomicInteger()
         val uris = (1..MAX_COMPOSER_ATTACHMENTS * 4).map { Uri.parse("content://picker/large/$it") }
+        // 使用可读取的真实图片，批次上限应独立于损坏文件的拒绝策略。
+        val png = java.util.Base64.getDecoder().decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        )
         uris.forEachIndexed { index, uri ->
+            shadowOf(context.contentResolver).registerInputStreamSupplier(uri) { ByteArrayInputStream(png) }
             shadowOf(context.contentResolver).setCursor(uri, object : BaseCursor() {
                 override fun moveToFirst(): Boolean { reads.incrementAndGet(); return true }
                 override fun getColumnIndex(columnName: String) = if (columnName == OpenableColumns.DISPLAY_NAME) 0 else -1

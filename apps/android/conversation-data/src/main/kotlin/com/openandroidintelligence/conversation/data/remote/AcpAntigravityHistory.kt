@@ -1,20 +1,12 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
-import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
 
-/** 保存本机收到的会话创建回执，区分新会话和未返回历史的会话。 */
+/** 仅已受理的提示或已读到的历史能证明会话非空，证据按认证端点隔离。 */
 internal class AcpAntigravityHistory {
-    class CreationReceipt {
-        val promptsInFlight = AtomicInteger()
-    }
-
     class Registry {
         private data class Owner(val origin: String, val accountId: String, val hostId: String, val clientId: String)
 
@@ -26,54 +18,17 @@ internal class AcpAntigravityHistory {
         }
     }
 
-    private val creations = ConcurrentHashMap<String, CreationReceipt>()
+    private val populated = ConcurrentHashMap.newKeySet<String>()
 
-    fun recordCreation(sessionId: String) {
-        creations[historyKey(sessionId)] = CreationReceipt()
+    fun recordAcceptedPrompt(sessionId: String) {
+        populated.add(historyKey(sessionId))
     }
 
-    fun creationReceipt(sessionId: String): CreationReceipt? = creations[historyKey(sessionId)]
-
-    private fun consumeCreation(sessionId: String, receipt: CreationReceipt?) {
-        if (receipt != null) creations.remove(historyKey(sessionId), receipt)
-    }
-
-    /** 发出提示词时暂停确认空历史，只有明确未发出或未受理才恢复回执。 */
-    suspend fun trackPromptDispatch(
-        sessionId: String,
-        beforeDispatch: (suspend () -> Unit)?,
-        send: suspend ((suspend () -> Unit)?) -> JsonValue,
-    ): JsonValue {
-        val receipt = creationReceipt(sessionId) ?: return send(beforeDispatch)
-        var dispatched = false
-        var keepReceipt = false
-        try {
-            val result = send {
-                beforeDispatch?.invoke()
-                receipt.promptsInFlight.incrementAndGet()
-                dispatched = true
-            }
-            keepReceipt = result.flag("accepted") == false
-            return result
-        } catch (failure: RemoteRpcException) {
-            keepReceipt = failure.deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT || failure.isPromptRejectedBeforeAcceptance()
-            throw failure
-        } catch (failure: RemoteSessionException) {
-            keepReceipt = failure.deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT
-            throw failure
-        } finally {
-            if (dispatched) {
-                if (!keepReceipt) consumeCreation(sessionId, receipt)
-                receipt.promptsInFlight.decrementAndGet()
-            }
-        }
-    }
-
-    fun page(sessionId: String, receipt: CreationReceipt?, records: List<JsonValue>): RemoteHistoryPage {
-        if (records.isNotEmpty()) consumeCreation(sessionId, receipt)
-        // 空包返回时核对在途提示词和回执，防止迟到响应覆盖更新的状态。
-        val available = records.isNotEmpty() ||
-            (receipt != null && receipt.promptsInFlight.get() == 0 && creationReceipt(sessionId) === receipt)
+    fun page(sessionId: String, records: List<JsonValue>): RemoteHistoryPage {
+        val key = historyKey(sessionId)
+        if (records.isNotEmpty()) populated.add(key)
+        // 按响应抵达时的证据判断，防止迟到空页覆盖其他读取或提示词回执。
+        val available = records.isNotEmpty() || key !in populated
         if (!available) {
             GatewayLog.w("RemoteAcpHistory", "backend=antigravity stage=history.read eventCount=0 code=REMOTE_HISTORY_NOT_RETURNED")
         }
@@ -85,18 +40,9 @@ internal class AcpAntigravityHistory {
         )
     }
 
-    // Host 把带与不带 acp: 的请求路由到同一份转录，回执以这份转录的身份记录。
+    // Host 把带与不带 acp: 的请求路由到同一份转录，证据以这份转录的身份记录。
     private fun historyKey(sessionId: String): String = sessionId.removePrefix("acp:")
 }
-
-// 固定 Host eef232d2 在派发前返回这些校验或路由错误。CURSOR_UNAVAILABLE 也可能出现在派发后的检查中。
-private val promptRejectedBeforeAcceptance = setOf(
-    "INVALID_MESSAGE", "METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND", "FEATURE_NOT_SUPPORTED",
-)
-
-private fun RemoteRpcException.isPromptRejectedBeforeAcceptance(): Boolean =
-    deliveryOutcome == RemoteDeliveryOutcome.REJECTED && origin == RemoteRpcFailureOrigin.REMOTE &&
-        code in promptRejectedBeforeAcceptance
 
 private val userHistorySource = obj("kind" to "user")
 private val assistantHistorySource = obj("kind" to "model", "provider" to "antigravity")

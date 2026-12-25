@@ -101,7 +101,7 @@ internal class RemoteHistoryPrefetch(
         override suspend fun cache(workspaceId: String, summary: ConversationSummary) {
             val workspace = workspaces.getValue(workspaceId)
             val page = carrier.readRecentHistoryForCache(summary.id.value, workspace)
-            if (stillCurrent()) inMirror(workspaceId) { it.commitPrefetchedRecent(summary, page, stillCurrent) }
+            if (stillCurrent()) inMirror(workspaceId) { it.commitPrefetchedRecent(summary, page, carrier.backend, stillCurrent) }
         }
 
         private suspend fun <T> inMirror(workspaceId: String, operation: suspend (EncryptedConversationMirror) -> T): T {

@@ -27,7 +27,6 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-
 @OptIn(ExperimentalCoroutinesApi::class)
 class AcpAntigravityHistoryRepositoryTest {
     @Test fun `冷打开无工具的Antigravity历史能读到用户与助手正文`() = runTest {
@@ -38,7 +37,6 @@ class AcpAntigravityHistoryRepositoryTest {
             assertTrue(page.hasCompleteHistory)
         }
     }
-
     @Test fun `带acp前缀的历史按原始请求ID匹配且重读不重复`() = runTest {
         val session = "acp:$SESSION"
         val channel = HistoryChannel(session) { historyFixture(session) }
@@ -50,7 +48,6 @@ class AcpAntigravityHistoryRepositoryTest {
             assertEquals(listOf("user:11", "$session:15"), again.messages.map { it.id })
         }
     }
-
     @Test fun `历史只补合法归档形态的正文来源`() = runTest {
         val session = "acp:$SESSION"
         val channel = HistoryChannel(session) { historyWithMismatchedRecords(session) }
@@ -58,7 +55,6 @@ class AcpAntigravityHistoryRepositoryTest {
             assertEquals(expectedTranscript, repository.timeline(id, PageRequest()).transcript())
         }
     }
-
     @Test fun `历史保留正文清洗可见性和推理工具的独立展示`() = runTest {
         val channel = HistoryChannel(SESSION) { annotatedHistory() }
         withRepository(channel) { repository, id ->
@@ -72,14 +68,24 @@ class AcpAntigravityHistoryRepositoryTest {
             assertTrue(page.messages.flatMap { it.parts }.all { it is MessagePart.Text })
         }
     }
-
-    @Test fun `已列出的历史空包保留重试语义且同载体新建会话可以为空`() = runTest {
+    @Test fun `重启后已有镜像正文时空页不能覆盖本地时间线`() = runTest {
+        val carrier = AcpSessionCarrier(HistoryChannel(SESSION) { emptyHistory }, BACKEND)
+        val repository = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { null },
+            hasMirroredHistory = { it == com.openandroidintelligence.conversation.remote.RemoteLocalIds.encode(SESSION) })
+        try {
+            val id = repository.listConversations(conversationScope, PageRequest()).conversations.single().id.value
+            assertHistoryNotReturned(repository, id)
+        } finally {
+            repository.close()
+        }
+    }
+    @Test fun `目录空会话无需本机创建回执且读过非空历史后拒绝空包`() = runTest {
         var listedHistory = emptyHistory
         val channel = HistoryChannel(SESSION, createdSession = NEW_SESSION) { session ->
             if (session == SESSION) listedHistory else emptyHistory
         }
         withRepository(channel) { repository, listed ->
-            assertHistoryNotReturned(repository, listed)
+            assertCompleteEmptyHistory(repository, listed)
             listedHistory = historyFixture()
             val loaded = repository.timeline(listed, PageRequest())
             assertEquals(expectedTranscript, loaded.transcript())
@@ -95,7 +101,6 @@ class AcpAntigravityHistoryRepositoryTest {
             assertEquals(loaded.messages.map { it.id }, recovered.messages.map { it.id })
         }
     }
-
     @Test fun `相同认证身份重建连接后仍能读取新建会话的完整空历史`() = runTest {
         val factory = AcpSessionCarrier.Factory()
         val original = HistoryChannel(SESSION, createdSession = NEW_SESSION) { emptyHistory }
@@ -106,12 +111,12 @@ class AcpAntigravityHistoryRepositoryTest {
             assertCompleteEmptyHistory(repository, listed)
         }
     }
-
-    @Test fun `不同认证端点账号或设备的同名会话不能共享新建回执`() = runTest {
+    @Test fun `不同认证端点账号或设备的同名会话不能共享非空历史证据`() = runTest {
         val factory = AcpSessionCarrier.Factory()
         val original = HistoryChannel(SESSION, createdSession = NEW_SESSION) { emptyHistory }
         val created = createNewSession(original, factory)
         val owner = original.scope.reconnected()
+        factory.create(HistoryChannel(NEW_SESSION) { historyFixture(it) }, BACKEND).history(NEW_SESSION, PageRequest())
         val otherOwners = listOf(
             owner.copy(origin = "https://other.example"),
             owner.copy(accountId = "other-account"),
@@ -121,15 +126,14 @@ class AcpAntigravityHistoryRepositoryTest {
         for (other in otherOwners) {
             withRepository(HistoryChannel(NEW_SESSION, scope = other) { emptyHistory }, factory) { repository, listed ->
                 assertEquals(created, listed)
-                assertHistoryNotReturned(repository, listed)
+                assertCompleteEmptyHistory(repository, listed)
             }
         }
         val rebuilt = HistoryChannel(NEW_SESSION, scope = owner) { emptyHistory }
-        withRepository(rebuilt, AcpSessionCarrier.Factory(), ::assertHistoryNotReturned)
-        withRepository(rebuilt, factory, ::assertCompleteEmptyHistory)
+        withRepository(rebuilt, AcpSessionCarrier.Factory(), ::assertCompleteEmptyHistory)
+        withRepository(rebuilt, factory, ::assertHistoryNotReturned)
     }
-
-    @Test fun `重建后读到非空历史会消耗回执且后续代次的空包仍可重试`() = runTest {
+    @Test fun `重建后读到非空历史则后续代次的空包仍可重试`() = runTest {
         val factory = AcpSessionCarrier.Factory()
         val original = HistoryChannel(SESSION, createdSession = NEW_SESSION) { emptyHistory }
         val created = createNewSession(original, factory)
@@ -142,11 +146,11 @@ class AcpAntigravityHistoryRepositoryTest {
         withRepository(later, factory, ::assertHistoryNotReturned)
     }
 
-    @Test fun `提示词受理会消耗回执且重建连接后空包仍可重试`() = runTest {
-        assertPromptConsumesReceipt { obj("stopReason" to "end_turn") }
+    @Test fun `提示词受理后重建连接仍拒绝空包`() = runTest {
+        assertPromptHistory(expectHistory = true) { obj("stopReason" to "end_turn") }
     }
 
-    @Test fun `缺少未受理证据的RPC错误使空包可重试`() = runTest {
+    @Test fun `未确认受理的RPC错误不构成已有历史的证据`() = runTest {
         val failures = listOf(
             rpcFailure("CURSOR_UNAVAILABLE", "The requested ACP backend is disabled or unavailable on this Host."),
             rpcFailure("INVALID_MESSAGE", origin = RemoteRpcFailureOrigin.LOCAL),
@@ -154,10 +158,10 @@ class AcpAntigravityHistoryRepositoryTest {
             rpcFailure("PROMPT_IN_PROGRESS"),
             rpcFailure("RPC_TIMEOUT"),
         )
-        for (failure in failures) assertPromptConsumesReceipt { throw failure }
+        for (failure in failures) assertPromptHistory(expectHistory = false) { throw failure }
     }
 
-    @Test fun `分片提示词提交后读回执失败使空包可重试`() = runTest {
+    @Test fun `提交后读取回执失败仍为未知且不假定已有历史`() = runTest {
         val channel = HistoryChannel(SESSION, createdSession = NEW_SESSION,
             promptReceiptReadError = rpcFailure("INVALID_MESSAGE")) { emptyHistory }
         val carrier = AcpSessionCarrier(channel, BACKEND)
@@ -168,23 +172,24 @@ class AcpAntigravityHistoryRepositoryTest {
         }
         assertEquals(RemoteDeliveryOutcome.UNKNOWN, failure.deliveryOutcome)
         assertEquals("INVALID_MESSAGE", failure.failure?.code)
-        assertEquals(false, carrier.history(created, PageRequest()).historyAvailable)
+        assertTrue(carrier.history(created, PageRequest()).historyAvailable)
     }
 
-    private suspend fun TestScope.assertPromptConsumesReceipt(prompt: suspend () -> JsonValue) {
+    private suspend fun TestScope.assertPromptHistory(expectHistory: Boolean, prompt: suspend () -> JsonValue) {
+        val verify = if (expectHistory) ::assertHistoryNotReturned else ::assertCompleteEmptyHistory
         val factory = AcpSessionCarrier.Factory()
         val original = HistoryChannel(SESSION, createdSession = NEW_SESSION, promptResult = prompt) { emptyHistory }
         withRepository(original, factory) { repository, _ ->
             val created = repository.createConversation(conversationScope, "local-new").id.value
             repository.submitMessage(created, OutgoingMessage(ClientMessageId("accepted"), "发送提示。"))
             runCurrent()
-            assertHistoryNotReturned(repository, created)
+            verify(repository, created)
         }
         val rebuilt = HistoryChannel(NEW_SESSION, scope = original.scope.reconnected()) { emptyHistory }
-        withRepository(rebuilt, factory, ::assertHistoryNotReturned)
+        withRepository(rebuilt, factory, verify)
     }
 
-    @Test fun `提示词发出后结果未定时重建连接仍把空包视为可重试`() = runTest {
+    @Test fun `提示词发送中或断连后未确认受理时仍可重建空会话`() = runTest {
         val factory = AcpSessionCarrier.Factory()
         val promptSent = CompletableDeferred<Unit>()
         val loseConnection = CompletableDeferred<Unit>()
@@ -200,34 +205,34 @@ class AcpAntigravityHistoryRepositoryTest {
             val rebuilt = HistoryChannel(NEW_SESSION, scope = original.scope.reconnected()) { emptyHistory }
             withRepository(rebuilt, factory) { repository, listed ->
                 try {
-                    assertHistoryNotReturned(repository, listed)
+                    assertCompleteEmptyHistory(repository, listed)
                 } finally {
                     loseConnection.complete(Unit)
                     runCurrent()
                 }
-                assertHistoryNotReturned(repository, listed)
+                assertCompleteEmptyHistory(repository, listed)
             }
         }
     }
 
-    @Test fun `清空工厂后新载体不会读取旧载体迟到的创建回执`() = runTest {
+    @Test fun `清空工厂后新载体不会读取旧载体迟到的非空历史`() = runTest {
         val factory = AcpSessionCarrier.Factory()
-        val creationStarted = CompletableDeferred<Unit>()
-        val releaseReceipt = CompletableDeferred<Unit>()
-        val original = HistoryChannel(SESSION, createdSession = NEW_SESSION, beforeCreate = {
-            creationStarted.complete(Unit)
-            releaseReceipt.await()
-        }) { emptyHistory }
-        withRepository(original, factory) { oldRepository, _ ->
-            val creation = async { oldRepository.createConversation(conversationScope, "local-new").id.value }
-            creationStarted.await()
+        val readStarted = CompletableDeferred<Unit>()
+        val releaseHistory = CompletableDeferred<Unit>()
+        val original = HistoryChannel(NEW_SESSION) {
+            readStarted.complete(Unit)
+            releaseHistory.await()
+            historyFixture(it)
+        }
+        withRepository(original, factory) { oldRepository, id ->
+            val read = async { oldRepository.timeline(id, PageRequest()) }
+            readStarted.await()
             factory.clear()
             val rebuilt = HistoryChannel(NEW_SESSION, scope = original.scope.reconnected()) { emptyHistory }
             withRepository(rebuilt, factory) { repository, listed ->
-                releaseReceipt.complete(Unit)
-                assertEquals(listed, creation.await())
-                assertCompleteEmptyHistory(oldRepository, listed)
-                assertHistoryNotReturned(repository, listed)
+                releaseHistory.complete(Unit)
+                assertEquals(expectedTranscript, read.await().transcript())
+                assertCompleteEmptyHistory(repository, listed)
             }
         }
     }
@@ -258,17 +263,17 @@ class AcpAntigravityHistoryRepositoryTest {
         }
     }
 
-    @Test fun `拒绝提示词保留新建凭据且受理后迟到的空历史可重试`() = runTest {
-        assertRejectionKeepsReceipt { obj("accepted" to false) }
+    @Test fun `提示词被拒可读空页且受理后迟到的空历史可重试`() = runTest {
+        assertEmptyUntilAccepted { obj("accepted" to false) }
     }
 
-    @Test fun `宿主在受理前明确拒绝时保留新建凭据`() = runTest {
+    @Test fun `宿主在受理前明确拒绝时可读空页`() = runTest {
         val codes = listOf("INVALID_MESSAGE", "METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND", "FEATURE_NOT_SUPPORTED")
-        for (code in codes) assertRejectionKeepsReceipt { throw rpcFailure(code) }
-        assertRejectionKeepsReceipt { throw RemoteRpcException("RPC_NOT_SENT", RemoteDeliveryOutcome.NOT_SENT) }
+        for (code in codes) assertEmptyUntilAccepted { throw rpcFailure(code) }
+        assertEmptyUntilAccepted { throw RemoteRpcException("RPC_NOT_SENT", RemoteDeliveryOutcome.NOT_SENT) }
     }
 
-    private suspend fun TestScope.assertRejectionKeepsReceipt(reject: () -> JsonValue) {
+    private suspend fun TestScope.assertEmptyUntilAccepted(reject: () -> JsonValue) {
         val emptyRequest = CompletableDeferred<Unit>()
         val releaseEmpty = CompletableDeferred<Unit>()
         var historyCalls = 0
@@ -425,7 +430,6 @@ class AcpAntigravityHistoryRepositoryTest {
         private val session: String,
         private val createdSession: String? = null,
         private val promptResult: suspend () -> JsonValue = { error("未预期的测试提示词") },
-        private val beforeCreate: (suspend () -> Unit)? = null,
         private val promptCommitError: RemoteRpcException? = null,
         private val promptReceiptReadError: RemoteRpcException? = null,
         override val scope: RemoteRpcConnectionScope = RemoteRpcConnectionScope(
@@ -472,10 +476,7 @@ class AcpAntigravityHistoryRepositoryTest {
         private suspend fun call(request: JsonValue): JsonValue = when (request.text("method")) {
             "dsh/workspaceList" -> JsonValue.JArray(listOf(obj("path" to "/workspace")))
             "dsh/sessionList" -> obj("items" to listOf(obj("conversationId" to session)))
-            "session/new" -> {
-                beforeCreate?.invoke()
-                obj("sessionId" to requireNotNull(createdSession))
-            }
+            "session/new" -> obj("sessionId" to requireNotNull(createdSession))
             "session/prompt" -> {
                 assertEquals(createdSession, request.at("params")?.text("sessionId"))
                 promptResult()

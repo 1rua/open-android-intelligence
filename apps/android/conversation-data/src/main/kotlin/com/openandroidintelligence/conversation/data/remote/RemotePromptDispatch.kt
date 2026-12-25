@@ -7,24 +7,54 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
-internal suspend fun RemoteConversationRepository.submitMessageInternal(conversationId: String, message: OutgoingMessage): MessageAcceptance {
+internal suspend fun RemoteConversationRepository.submitMessageInternal(
+    conversationId: String, message: OutgoingMessage, members: List<ClientMessageId> = listOf(message.clientMessageId),
+): MessageAcceptance {
     current()
+    validateSubmission(message)
     val recovery = currentCoroutineContext()[RecoveryDispatch]?.let(::RemoteRecoveryDispatch)
     recovery.beforeDeadline { message.ensureSubmissionFollow { ensureFollow(conversationId) } }
-    if (message.delivery == MessageDeliveryMode.STEER) return steerMessage(conversationId, message)
+    if (message.delivery == MessageDeliveryMode.STEER) return steerMessageInternal(conversationId, message, members)
     val head = currentCoroutineContext()[QueuedSubmission]
-    head?.requireIdle(queueBlocked(conversationId))
-    queueIfBusy(conversationId, message)?.let { return it }
-    head?.beginPreparation()
+    if (head != null) {
+        head.requireIdle(queueBlocked(conversationId))
+        head.beginPreparation()
+        return prepareAndSubmit(conversationId, message, recovery, head, head.members)
+    }
+    val queue = held.computeIfAbsent(conversationId) { RemoteDeliveryQueue() }
+    val queued = withSessionLock(conversationId) {
+        if (!queueBlocked(conversationId) && queue.beginDirect()) null
+        else enqueueMessage(conversationId, message, members)
+    }
+    if (queued != null) {
+        scheduleDeliveryRetry(conversationId)
+        return queued
+    }
+    try {
+        return prepareAndSubmit(conversationId, message, recovery, null, members)
+    } finally {
+        queue.endDirect()
+        scheduleDeliveryRetry(conversationId)
+    }
+}
+
+private suspend fun RemoteConversationRepository.prepareAndSubmit(
+    conversationId: String, message: OutgoingMessage, recovery: RemoteRecoveryDispatch?, head: QueuedSubmission?, members: List<ClientMessageId>,
+): MessageAcceptance {
     val content = recovery.beforeDeadline {
         val prepared = message.prepareRemoteContent { attachmentContent(conversationId, it) }
-        withDeviceContext(message, prepared)
+        withDeviceContext(message, prepared).also {
+            if (carrier is AcpSessionCarrier) validateAcpPrompt(it)
+            carrier.validateImagePayloads(it)
+        }
     }
     val nativeSessionId = RemoteLocalIds.decode(conversationId)
-    val preparing = carrier.promptPreparation != null || recovery != null
+    val preparing = carrier.promptPreparation != null || recovery != null ||
+        carrier is HarnessSessionCarrier || carrier is CodexSessionCarrier
     val turns = pending.computeIfAbsent(conversationId) { linkedMapOf() }
     val target = projection(conversationId)
-    val turn = stageSubmission(conversationId, message, target, turns, preparing, head)
+    val turn = stageSubmission(conversationId, message, target, turns, preparing, head, members)
+        ?: return withSessionLock(conversationId) { enqueueMessage(conversationId, message, members, first = true) }
     val preparation = scope.launch(recovery ?: kotlin.coroutines.EmptyCoroutineContext) {
         turn.runPrompt(recovery, { settlePromptFailure(conversationId, turn, it) }) {
             if (preparing && !isCurrentTurn(conversationId, turn)) return@runPrompt
@@ -46,35 +76,63 @@ internal suspend fun RemoteConversationRepository.submitMessageInternal(conversa
     return turn.provisionalAcceptance()
 }
 
-private suspend fun RemoteConversationRepository.queueIfBusy(id: String, message: OutgoingMessage): MessageAcceptance? {
-    if (message.delivery != MessageDeliveryMode.QUEUE) return null
-    val queued = withSessionLock(id) {
-        val target = projection(id)
-        val state = synchronized(target) { target.generationState }
-        if (state != GenerationState.RUNNING && state != GenerationState.QUEUED && held[id]?.hasMessages() != true) {
-            return@withSessionLock null
-        }
-        val result = held.computeIfAbsent(id) { RemoteDeliveryQueue() }.enqueue(message)
-        publish(id, message.queueAdmission(id, clock()))
-        result
+internal suspend fun RemoteConversationRepository.steerMessageInternal(
+    conversationId: String, message: OutgoingMessage, members: List<ClientMessageId>,
+): MessageAcceptance {
+    current()
+    if (SessionCapability.STEER !in carrier.capabilities || message.attachmentIds.isNotEmpty()) {
+        return queueUnsupportedSteer(conversationId, message, members)
     }
-    if (queued != null) scheduleDeliveryRetry(id)
+    val target = projection(conversationId)
+    val generation = target.steerGeneration() ?: throw RemoteSessionException("NO_RUNNING_GENERATION")
+    val text = deviceContextFor(message)?.let { "$it\n\n${message.text}" } ?: message.text
+    current()
+    // 读取设备名、等待切换模型和上传分块都不持锁。直到实际发送时仍要核对原轮次。
+    val dispatch = RemoteSteerDispatch(target) { isCurrent() && target.steerGeneration() == generation }
+    dispatch.requireCurrent()
+    withContext(dispatch) {
+        carrier.steer(RemoteLocalIds.decode(conversationId), generation, message.clientMessageId.value, text)
+    }
+    current()
+    return MessageAcceptance(message.clientMessageId.value, message.clientMessageId.value, generation, MessageDeliveryMode.STEER, false)
+}
+
+private fun RemoteTimelineProjection.steerGeneration(): String? = synchronized(this) {
+    generationId?.takeIf { terminal(it) == null && generationState.holdsRemoteQueue }
+}
+
+/** 旧窗口仍可能发出引导请求。仅当轮次仍在进行中时，将其安全转入本机队列。 */
+private suspend fun RemoteConversationRepository.queueUnsupportedSteer(
+    id: String, message: OutgoingMessage, members: List<ClientMessageId>,
+): MessageAcceptance {
+    validateSubmission(message)
+    return withSessionLock(id) {
+        current()
+        if (!queueBlocked(id)) throw unsentPromptError("STEERING_UNSUPPORTED")
+        enqueueMessage(id, message.copy(delivery = MessageDeliveryMode.QUEUE), members)
+    }
+}
+
+private suspend fun RemoteConversationRepository.enqueueMessage(
+    id: String, message: OutgoingMessage, members: List<ClientMessageId>, first: Boolean = false,
+): MessageAcceptance {
+    val queued = held.computeIfAbsent(id) { RemoteDeliveryQueue() }.enqueue(message, members, first)
+    members.forEach { publish(id, message.copy(clientMessageId = it).queueAdmission(id, clock())) }
     return queued
 }
 
 private suspend fun RemoteConversationRepository.stageSubmission(
     id: String, message: OutgoingMessage, target: RemoteTimelineProjection, turns: MutableMap<String, PendingTurn>,
-    preparing: Boolean, head: QueuedSubmission?,
-): PendingTurn = withSessionLock(id) {
+    preparing: Boolean, head: QueuedSubmission?, members: List<ClientMessageId>,
+): PendingTurn? = withSessionLock(id) {
     current()
     val busy = synchronized(target) { target.generationState.holdsRemoteQueue }
     head?.requireIdle(busy)
+    if (busy) return@withSessionLock null
     val client = message.clientMessageId.value
-    val members = batchMembers[client] ?: listOf(message.clientMessageId)
     val turn = synchronized(target) { target.stageRemoteTurn(message, members, lifetime, preparing, head) }
     synchronized(turns) { check(turns.putIfAbsent(client, turn) == null) { "REMOTE_SUBMISSION_ALREADY_PENDING" } }
-    if (head == null) batchMembers.remove(client)
-    if (!busy) synchronized(target) { target.beginTurn(turn.requestGeneration) }
+    synchronized(target) { target.beginTurn(turn.requestGeneration) }
     activeConversationChanged()
     turn
 }
@@ -123,12 +181,15 @@ private suspend fun RemoteConversationRepository.settlePromptFailure(id: String,
     val settled = withSessionLock(id) {
         if (!isCurrentTurn(id, turn)) return@withSessionLock false
         if (turn.shouldDefer(target, cause)) {
-            pending[id]?.let { turns -> synchronized(turns) { turns.remove(turn.message.clientMessageId.value) } }
-            turn.queuedHead?.release()
+            deferUntilIdle(id, turn)
             return@withSessionLock true
         }
-        turn.consumeQueueHead(batchMembers)
+        turn.consumeQueueHead()
         val failure = cause.promptFailure()
+        if (carrier is AcpSessionCarrier && failure.isBusyRejection()) {
+            parkBusyPrompt(id, target, turn)
+            return@withSessionLock false
+        }
         if (failure.rejected) publishPromptRejection(id, target, turn, failure)
         else {
             synchronized(target) { if (target.generationId == turn.requestGeneration) target.markUnknown() }
@@ -139,6 +200,13 @@ private suspend fun RemoteConversationRepository.settlePromptFailure(id: String,
         failure.rejected
     }
     if (settled) scheduleDeliveryRetry(id)
+}
+
+/** 派发前有其他轮次开始，队首原地保留，普通消息恢复到后来提交的消息之前。 */
+private suspend fun RemoteConversationRepository.deferUntilIdle(id: String, turn: PendingTurn) {
+    pending[id]?.let { turns -> synchronized(turns) { turns.remove(turn.message.clientMessageId.value, turn) } }
+    if (turn.queuedHead == null) enqueueMessage(id, turn.message, turn.members, first = true)
+    else turn.queuedHead.release()
 }
 
 private suspend fun RemoteConversationRepository.publishPromptRejection(id: String, target: RemoteTimelineProjection, turn: PendingTurn, failure: RemotePromptFailure) {
@@ -153,6 +221,36 @@ private suspend fun RemoteConversationRepository.publishPromptRejection(id: Stri
     events.forEach { publish(id, it) }
 }
 
+/** 只有宿主明确拒绝的正忙响应可排队；丢失回执不能授权重发。 */
+private fun RemotePromptFailure.isBusyRejection(): Boolean {
+    if (!rejected || detail.origin != ConversationFailureOrigin.REMOTE) return false
+    if (detail.code == "ACP_SESSION_BUSY") return true
+    return listOf(detail.message, detail.reason, detail.rawText).any {
+        it?.trim()?.trimEnd('.')?.equals("An ACP reply is already in progress", ignoreCase = true) == true
+    }
+}
+
+private suspend fun RemoteConversationRepository.parkBusyPrompt(id: String, target: RemoteTimelineProjection, turn: PendingTurn) {
+    pending[id]?.let { turns -> synchronized(turns) { turns.remove(turn.message.clientMessageId.value, turn) } }
+    synchronized(target) {
+        target.userEchoes.discard(turn.requestGeneration)
+        // 明确未受理时只撤销本机占位，不创建错误行或终结另一台设备的真实轮次。
+        if (turn.ownsQueuedDispatch(target)) {
+            target.generationId = null
+            target.submittedGenerationId = null
+            target.generationState = GenerationState.IDLE
+        }
+    }
+    val queue = held.getValue(id)
+    val (token, retryAfter) = queue.pauseBusy()
+    scope.launch {
+        delay(retryAfter)
+        if (queue.resumeBusy(token)) scheduleDeliveryRetry(id)
+    }
+    enqueueMessage(id, turn.message, turn.members, first = true)
+    activeConversationChanged()
+}
+
 private fun RemoteConversationRepository.isCurrentTurn(id: String, turn: PendingTurn): Boolean = pending[id]?.let { turns ->
     synchronized(turns) { turns[turn.message.clientMessageId.value] === turn }
 } == true
@@ -163,9 +261,11 @@ private suspend fun RemoteConversationRepository.beginPromptDispatch(
     current()
     if (!isCurrentTurn(id, turn)) throw CancellationException("REMOTE_SUBMISSION_CANCELLED")
     val target = projection(id)
-    turn.queuedHead?.requireIdle(!synchronized(target) { turn.ownsQueuedDispatch(target) })
+    if (turn.awaitingDispatch && !synchronized(target) { turn.ownsQueuedDispatch(target) }) {
+        throw unsentPromptError(QUEUE_DISPATCH_DEFERRED)
+    }
     recovery?.begin(carrier.channel.guardsTransportSend) { isCurrent() && isCurrentTurn(id, turn) }
-    turn.consumeQueueHead(batchMembers)
+    turn.consumeQueueHead()
     synchronized(target) { target.userEchoes.dispatch(turn, content) }
     turn.awaitingDispatch = false
 }

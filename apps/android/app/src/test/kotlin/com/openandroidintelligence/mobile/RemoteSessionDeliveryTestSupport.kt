@@ -222,18 +222,24 @@ abstract class RemoteSessionDeliveryTestSupport {
                 val params = requireNotNull(JsonFields.obj(JsonFields.field(envelope, "params")))
                 calls += AcpCall(method, params)
                 return when (method) {
-                    "dsh/workspaceList" -> workspaces(params.required("backend"))
-                    "dsh/directoryList" -> obj("path" to HERMES_CWD, "entries" to emptyList<JsonValue>(), "truncated" to false)
-                    "dsh/sessionList" -> sessions(params.required("backend"))
+                    "initialize" -> obj("capabilities" to obj("loadSession" to true, "methods" to listOf("session/load")))
+                    "session/load" -> obj("sessionId" to params.required("sessionId"))
                     "session/new" -> {
                         check(created.compareAndSet(false, true)) { "重复创建测试会话" }
                         obj("sessionId" to HERMES_SESSION_ID)
                     }
-                    "dsh/sessionHistory" -> obj("events" to emptyList<JsonValue>())
-                    "dsh/sessionModels" -> obj("groups" to emptyList<JsonValue>())
                     "session/prompt" -> acceptPrompt(params)
-                    else -> error("未预期的 ACP 请求：$method")
+                    else -> readDirectoryOrSession(method, params)
                 }
+            }
+
+            private fun readDirectoryOrSession(method: String, params: JsonValue.JObject): JsonValue = when (method) {
+                "dsh/workspaceList" -> workspaces(params.required("backend"))
+                "dsh/directoryList" -> obj("path" to HERMES_CWD, "entries" to emptyList<JsonValue>(), "truncated" to false)
+                "dsh/sessionList" -> sessions(params.required("backend"))
+                "dsh/sessionHistory" -> obj("events" to emptyList<JsonValue>())
+                "dsh/sessionModels" -> obj("groups" to emptyList<JsonValue>())
+                else -> error("未预期的 ACP 请求：$method")
             }
 
             private fun workspaces(backend: String): JsonValue = when (backend) {
@@ -248,7 +254,9 @@ abstract class RemoteSessionDeliveryTestSupport {
 
             private fun acceptPrompt(params: JsonValue.JObject): JsonValue {
                 // 固定 Host 在派发前严格校验提示字段。
-                if (JsonFields.field(params, "_meta") != null) {
+                val meta = JsonFields.obj(JsonFields.field(params, "_meta"))
+                val id = JsonFields.string(meta, "openandroidintelligence/clientRequestId")
+                if (meta?.fields?.size != 1 || id.isNullOrBlank() || id.length > 128 || id.any { it in "\r\n\u0000" }) {
                     throw RemoteRpcException("INVALID_MESSAGE", origin = RemoteRpcFailureOrigin.REMOTE,
                         diagnostic = RemoteRpcDiagnostic("INVALID_MESSAGE", obj(
                             "code" to "INVALID_MESSAGE", "message" to "The ACP parameters are invalid.",
@@ -311,7 +319,7 @@ abstract class RemoteSessionDeliveryTestSupport {
         suspend fun failStream(thread: String, message: String) {
             val stream = streamIds.entries.single { it.value == thread }.key
             events.emit(RemoteRpcEvent("codex.app.stream.closed", obj(
-                "streamId" to stream, "reason" to "failed", "failure" to obj("message" to message),
+                "streamId" to stream, "reason" to "failed", "failure" to obj("code" to "INVALID_MESSAGE", "message" to message),
             )))
         }
         suspend fun frame(method: String, params: JsonValue.JObject, thread: String = native) {

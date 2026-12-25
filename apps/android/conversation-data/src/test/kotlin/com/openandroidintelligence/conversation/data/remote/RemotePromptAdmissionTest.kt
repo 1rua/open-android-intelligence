@@ -1,0 +1,90 @@
+package com.openandroidintelligence.conversation.data.remote
+
+import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
+import com.openandroidintelligence.conversation.ports.OutgoingMessage
+import com.openandroidintelligence.conversation.ports.PendingDeliveryState
+import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.conversation.remote.AgentEndpoint
+import com.openandroidintelligence.conversation.remote.RemoteLocalIds
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class RemotePromptAdmissionTest : RemoteRepositoryFixture() {
+    private val workspace = RemoteWorkspace(AgentEndpoint(key("workspace"), "工作区"), "/workspace")
+    private val first = OutgoingMessage(ClientMessageId("first"), "first")
+    private val next = OutgoingMessage(ClientMessageId("next"), "next")
+
+    @Test fun `同一会话的普通发送在首条读附件时排队且等到终态才派发`() = runTest {
+        val reading = CompletableDeferred<Unit>()
+        val ready = CompletableDeferred<Unit>()
+        val host = RepositoryTestCarrier(workspace).apply {
+            promptResult = { obj("generationId" to "turn-${prompts.size}") }
+        }
+        val repo = RemoteConversationRepository(host, workspace, backgroundScope, { local }, attachmentContent = { _, _ ->
+            reading.complete(Unit)
+            ready.await()
+            listOf(obj("type" to "text", "text" to "./document"))
+        })
+        try {
+            val sending = async { repo.submitMessage(first.copy(attachmentIds = listOf("file"))) }
+            reading.await()
+            val admission = repo.submitMessage(next)
+            ready.complete(Unit)
+            sending.await()
+            assertEquals(MessageDeliveryMode.QUEUE, admission.delivery)
+            val last = OutgoingMessage(ClientMessageId("last"), "last")
+            assertEquals(MessageDeliveryMode.QUEUE, repo.submitMessage(last).delivery)
+            runCurrent()
+            assertEquals(listOf("first"), host.texts())
+            assertEquals(listOf(next.clientMessageId, last.clientMessageId), repo.pendingDeliveries(local).map { it.clientMessageId })
+            host.end("turn-1")
+            runCurrent()
+            assertEquals(listOf("first", "next"), host.texts())
+            host.end("turn-2")
+            runCurrent()
+            assertEquals(listOf("first", "next", "last"), host.texts())
+        } finally {
+            ready.complete(Unit)
+            repo.close()
+        }
+    }
+
+    @Test fun `附件损坏和工作区切换只结算对应的未发消息并继续排空队列`() = runTest {
+        val events = mutableListOf<VerifiedConversationEvent.PendingDeliveryUpdated>()
+        val host = RepositoryTestCarrier(workspace).apply { promptResult = { obj("generationId" to "turn") } }
+        val repo = RemoteConversationRepository(host, workspace, backgroundScope, { local },
+            attachmentContent = { _, draft -> throw IllegalStateException(draft) },
+            onEvent = { _, event -> if (event is VerifiedConversationEvent.PendingDeliveryUpdated) events += event })
+        try {
+            repo.submitMessage(first)
+            runCurrent()
+            val failures = listOf("ENCRYPTED_ATTACHMENT_CORRUPTED", "REMOTE_ATTACHMENT_SCOPE_CHANGED")
+            failures.forEach { code -> repo.submitMessage(OutgoingMessage(ClientMessageId(code), "file", listOf(code),
+                delivery = MessageDeliveryMode.QUEUE)) }
+            repo.submitMessage(next.copy(delivery = MessageDeliveryMode.QUEUE))
+            host.end("turn")
+            runCurrent()
+            val rejected = events.map { it.delivery }.filter { it.state == PendingDeliveryState.FAILED }
+            assertEquals(failures, rejected.map { it.failure?.code })
+            assertEquals(listOf("first", "next"), host.texts())
+            assertEquals(emptyList<Any>(), repo.pendingDeliveries(local))
+        } finally {
+            repo.close()
+        }
+    }
+
+    private suspend fun RepositoryTestCarrier.end(id: String) {
+        frames.emit(obj("method" to "turn/completed", "params" to obj(
+            "threadId" to RemoteLocalIds.decode(local), "turn" to obj("id" to id, "status" to "completed"),
+        )))
+    }
+
+    private fun RepositoryTestCarrier.texts() = prompts.map { it.second.first().text("text") }
+}

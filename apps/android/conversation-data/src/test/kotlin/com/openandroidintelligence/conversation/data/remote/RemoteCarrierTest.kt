@@ -185,7 +185,8 @@ class RemoteCarrierTest {
         channel.result = { method, request ->
             assertEquals("agent.acp.call", method)
             assertEquals("session/prompt", request.text("method"))
-            assertEquals(obj("sessionId" to "native", "backend" to "hermes", "prompt" to content), request.at("params"))
+            val meta = obj("openandroidintelligence/clientRequestId" to "request")
+            assertEquals(obj("sessionId" to "native", "backend" to "hermes", "prompt" to content, "_meta" to meta), request.at("params"))
             obj("accepted" to true)
         }
         assertEquals(true, carrier.prompt("native", "request", content).flag("accepted"))

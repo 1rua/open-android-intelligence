@@ -106,8 +106,33 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     private fun followAt(address: JsonValue.JObject): Flow<JsonValue> =
         stream("session/follow", obj("request" to obj("address" to address, "assistantStream" to true)))
 
-    override suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot {
+    @Volatile private var hostImageLimits: RemoteImageLimits? = null
+    private val imageLimitsLock = Mutex()
+
+    /** 图片限额是宿主启动常量，在新连接的载体上重新读取。 */
+    internal suspend fun loadImageLimits(sessionId: String): RemoteImageLimits {
+        hostImageLimits?.let { return it }
+        return imageLimitsLock.withLock {
+            hostImageLimits?.let { return@withLock it }
+            requestProjections(sessionId)
+            cachedImageLimits()
+        }
+    }
+
+    internal fun cachedImageLimits(): RemoteImageLimits =
+        hostImageLimits ?: RemoteImageLimits()
+
+    private suspend fun requestProjections(sessionId: String): JsonValue {
         val projection = invoke("session/projections", obj("request" to obj("sessionId" to sessionId)))
+        val values = projection.at("values") as? JsonValue.JObject ?: return projection
+        val limits = values.at("imageLimits")
+        // 迁移期间的缓存投影可能省略宿主限额，等待下一次完整投影。
+        if (limits != null || projection.text("kind") != "cached") hostImageLimits = parseImageLimits(limits)
+        return projection
+    }
+
+    override suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot {
+        val projection = requestProjections(sessionId)
         val snapshot = parseHarnessQuickControl(projection.at("values"))
         val permission = snapshot.permission?.let { current ->
             // 内嵌会话目录优先，补查期间到达的控制更新不能被全局目录覆盖。
@@ -135,6 +160,7 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
                 "baseline" -> {
                     val values = frame.at("value")?.at("projections")?.at(sessionId)?.at("values") as? JsonValue.JObject
                         ?: return@collect
+                    values.at("imageLimits")?.let { hostImageLimits = parseImageLimits(it) }
                     val snapshot = parseHarnessQuickControl(values)
                     emit(RemoteQuickControlUpdate.SnapshotUpdated(snapshot.copy(
                         agentTeam = enrichTeam(sessionId, snapshot.agentTeam, cachedSessionRows),
@@ -159,6 +185,10 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     private fun quickControlUpdate(sessionId: String, key: String?, value: JsonValue?): RemoteQuickControlUpdate? {
         if (value == null) return null
         return when (key) {
+            "imageLimits" -> {
+                hostImageLimits = parseImageLimits(value)
+                null
+            }
             "todos" -> RemoteQuickControlUpdate.TasksUpdated(parseHarnessTaskItems(value))
             "agentTeam" -> RemoteQuickControlUpdate.AgentTeamUpdated(enrichTeam(sessionId, parseHarnessAgentTeam(value), cachedSessionRows))
             "permissions" -> RemoteQuickControlUpdate.PermissionUpdated(retainPermissionOptions(sessionId, parseHarnessPermission(value)))
@@ -345,7 +375,7 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
             ?: throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
         val catalog = parseModelCatalog(directory)
         modelWrites[sessionId]?.join()
-        val projection = invoke("session/projections", obj("request" to obj("sessionId" to sessionId)))
+        val projection = requestProjections(sessionId)
         val selection = projection.takeUnless { it == JsonValue.JNull }?.let {
             val values = it.at("values")?.objectValue() ?: throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
             values.at("modelSelection")
