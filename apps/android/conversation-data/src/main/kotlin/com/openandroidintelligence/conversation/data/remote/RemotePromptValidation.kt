@@ -14,10 +14,17 @@ internal fun unsentPromptError(code: String) = RemoteSessionException(code, deli
 
 /** 先算上合并时插入的换行，避免构造过长字符串或提前上传文件。 */
 internal fun RemoteConversationRepository.validateBatch(batch: MessageBatch) {
-    if (carrier !is AcpSessionCarrier) return
-    val length = batch.messages.sumOf { it.text.length.toLong() } + batch.messages.size - 1
-    val attachments = batch.messages.sumOf { it.attachmentIds.size.toLong() }
-    validateAcpSize(length, attachments)
+    if (carrier is AcpSessionCarrier) {
+        val length = batch.messages.sumOf { it.text.length.toLong() } + batch.messages.size - 1
+        val attachments = batch.messages.sumOf { it.attachmentIds.size.toLong() }
+        validateAcpSize(length, attachments)
+    }
+    if (carrier !is AcpSessionCarrier && carrier !is HarnessSessionCarrier) return
+    val images = batch.messages.sumOf { it.attachmentIds.count(isImageAttachment).toLong() }
+    if (images == 0L) return
+    // 合并前先用当前连接已知的限制。首次 DSH 提交仍在派发前按目标会话补查。
+    val limits = if (carrier is HarnessSessionCarrier) carrier.cachedImageLimits() else carrier.imageLimits()
+    limits.validateImageCount(images)
 }
 
 private fun validateAcpSize(length: Long, attachments: Long) {
@@ -34,8 +41,12 @@ internal suspend fun RemoteConversationRepository.validateSubmission(id: String,
     val limits = if (carrier is HarnessSessionCarrier) {
         prepareAttachment { carrier.loadImageLimits(RemoteLocalIds.decode(id)) }
     } else carrier.imageLimits()
-    if (!limits.supportsImages) throw unsentPromptError("IMAGE_ATTACHMENT_UNSUPPORTED")
-    if (images > limits.maxImagesPerMessage) throw unsentPromptError("ATTACHMENT_COUNT_EXCEEDED")
+    limits.validateImageCount(images.toLong())
+}
+
+private fun RemoteImageLimits.validateImageCount(images: Long) {
+    if (!supportsImages) throw unsentPromptError("IMAGE_ATTACHMENT_UNSUPPORTED")
+    if (images > maxImagesPerMessage) throw unsentPromptError("ATTACHMENT_COUNT_EXCEEDED")
 }
 
 /** 按最终传输的块检查，含设备来源和工作区文件生成的文本。 */

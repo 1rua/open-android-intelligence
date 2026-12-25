@@ -29,8 +29,7 @@ internal suspend fun RemoteRuntime.detachOnlineWorkspaceInPlace(nextHealth: Stre
 internal suspend fun RemoteRuntime.retireOnlineHandlesOnly() {
     val cleanup = RemoteWorkspaceCleanup()
     quickControl.clearQuickControlBinding()
-    draftModelWarm?.cancel()
-    modelSequence.incrementAndGet()
+    retireModelRequests()
     val oldObserver = reconcileObserver.also { reconcileObserver = null }
     cleanup.close { oldObserver?.cancelAndJoin() }
     hotCatalog?.detach()
@@ -92,8 +91,7 @@ internal suspend fun RemoteRuntime.retireWorkspaceContextKeepingChannel(onDetach
     withContext(NonCancellable) {
         quickControl.clearQuickControlBinding()
         val cleanup = RemoteWorkspaceCleanup()
-        draftModelWarm?.cancel()
-        modelSequence.incrementAndGet()
+        retireModelRequests()
         val main = controller.value
         val retiringLocal = localWorkspace
         localWorkspace = null
@@ -182,12 +180,20 @@ private suspend fun RemoteRuntime.releaseWorkspaceHandles(
 internal suspend fun RemoteRuntime.closeChannelOnly(reason: String? = null, closeReason: CloseReason? = null) {
     workspaceMetadata.clear()
     quickControl.clearQuickControlBinding()
-    modelSequence.incrementAndGet()
     activeCarriers = emptyList()
     workspaceHydration.clearFreshness()
     val oldChannel = synchronized(stateLock) {
         remotePhone?.channelChanged(null)
         channel.also { channel = null }
+    }
+    retireModelRequests()
+    // 仅为同一登录、宿主和双端指纹的重连保留内存记录，其他身份由各自的加密记录恢复。
+    val owner = assistantIdentity?.takeIf {
+        it.account == accountRuntime.account.value && it.endpoint.hostId == oldChannel?.scope?.hostDeviceId
+    }
+    pendingDrafts.keys.removeIf { entry ->
+        owner == null || entry.account != owner.account || entry.endpoint.hostId != owner.endpoint.hostId ||
+            entry.clientFingerprint != owner.clientFingerprint || entry.hostFingerprint != owner.hostFingerprint
     }
     if (closeReason != null) connectionTrace.closeRequested(oldChannel, closeReason)
     clearChannelTransport()

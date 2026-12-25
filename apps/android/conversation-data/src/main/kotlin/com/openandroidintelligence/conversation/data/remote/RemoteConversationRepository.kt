@@ -333,7 +333,7 @@ class RemoteConversationRepository(
     override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation =
         reserveDraftCreation().createConversation(scope, clientConversationId) {}
 
-    internal suspend fun createNativeConversation(selection: DraftSelection?): Conversation {
+    internal suspend fun createNativeConversation(selection: DraftSelection?, onCreated: () -> Unit = {}): Conversation {
         current()
         val creation = commandAnnouncements?.let {
             synchronized(commandLock) {
@@ -343,6 +343,7 @@ class RemoteConversationRepository(
         }
         try {
             val created = carrier.create(workspace)
+            onCreated()
             val localId = RemoteLocalIds.encode(created.id)
             current()
             draftSettings.bind(localId, selection)

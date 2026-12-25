@@ -29,6 +29,21 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class RemoteCommandCatalogTest {
+    @Test fun `查询和历史均合并并列的命令与技能且保留触发符和首项`() {
+        val skills = listOf(obj("name" to "run"), obj("name" to "\$RUN"), obj("name" to "check"))
+        for (field in listOf("commands", "items", "availableCommands")) {
+            val catalog = obj(field to listOf(obj("name" to "run"), obj("name" to "\$Run")), "skills" to skills)
+            val history = AcpCommandCatalog()
+            history.recordHistory(history.beginRead(), catalog)
+            val expected = listOf("/run", "\$Run", "\$check")
+            assertEquals(expected, RemoteCommandCatalog.decode(catalog).commands.map { it.command })
+            assertEquals(expected, history.snapshots.value.commands.map { it.command })
+        }
+        val history = AcpCommandCatalog()
+        history.recordHistory(history.beginRead(), obj("skills" to skills))
+        assertEquals(listOf("\$run", "\$check"), history.snapshots.value.commands.map { it.command })
+    }
+
     @Test fun `斜杠命令和同名技能保持独立，大小写重复项仅保留首次出现`() {
         val catalog = RemoteCommandCatalog.decode(obj("availableCommands" to listOf(
             obj("name" to "review", "description" to "命令"), obj("name" to "\$review", "description" to "技能"),

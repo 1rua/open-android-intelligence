@@ -12,16 +12,23 @@ fun List<TimelineMessage>.inTimelineOrder(): List<TimelineMessage> {
     val live = pending.inLiveTurnOrder()
     if (history.isEmpty()) return live
 
-    // 每轮仅在最后一个归档位置接上实时增量，临时锚点不写回消息或发送边界。
-    val last = mutableMapOf<String, Int>()
-    history.forEachIndexed { index, row -> row.generationId?.let { last[it] = index } }
-    val (anchored, fresh) = live.partition { it.generationId in last }
-    val tails = anchored.groupBy { it.generationId }
+    // 只用同轮的真实归档行比较到达序号。没有可比证据时仍接在本轮最后一行之后。
+    val turns = history.indices.filter { history[it].generationId != null }.groupBy { history[it].generationId }
+    val (anchored, fresh) = live.partition { it.generationId in turns }
+    val positions = anchored.groupBy { row ->
+        val turn = turns.getValue(row.generationId)
+        val order = row.orderSequence
+        if (order == null) turn.last() + 1 else turn.firstOrNull { index ->
+            val saved = history[index]
+            !saved.localPlaceholder && (saved.orderSequence ?: Long.MIN_VALUE) > order
+        } ?: (turn.last() + 1)
+    }
     return buildList(snapshot.size) {
         history.forEachIndexed { index, row ->
+            addAll(positions[index].orEmpty())
             add(row)
-            if (last[row.generationId] == index) addAll(tails[row.generationId].orEmpty())
         }
+        addAll(positions[history.size].orEmpty())
         addAll(fresh)
     }
 }

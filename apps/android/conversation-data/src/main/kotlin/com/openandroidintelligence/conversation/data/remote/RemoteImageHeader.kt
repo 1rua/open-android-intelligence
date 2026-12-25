@@ -140,6 +140,7 @@ internal fun RemoteImageHeader.requireImageData(bytes: ByteArray) {
 }
 
 private fun java.nio.ByteBuffer.hasPngFrame(): Boolean {
+    if (limit() < 33) return false
     position(33)
     var image = false
     while (remaining() >= 12) {
@@ -172,6 +173,7 @@ private fun java.nio.ByteBuffer.hasWebpFrame(): Boolean {
 }
 
 private fun java.nio.ByteBuffer.hasGifFrame(): Boolean {
+    if (limit() < 10) return false
     position(10)
     if (!skipGifTable(screen = true)) return false
     while (hasRemaining()) {
@@ -213,6 +215,7 @@ private fun java.nio.ByteBuffer.advance(count: Int): Boolean {
 
 /** 跳过元数据中的缩略图，验证扫描头长度和首段压缩像素，不能仅靠两个标记认定为有效。 */
 private fun ByteArray.hasJpegScan(): Boolean {
+    if (size < 2) return false
     val input = java.nio.ByteBuffer.wrap(this)
     input.position(2)
     while (input.remaining() >= 4) {

@@ -1,10 +1,12 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.ports.Conversation
 import com.openandroidintelligence.conversation.ports.ConversationCreationDispatch
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.conversation.remote.SessionPermissionState
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -182,10 +184,24 @@ fun RemoteConversationRepository.reserveDraftCreation(stillOwnsDraft: () -> Bool
     return object : ConversationCreationDispatch {
         override suspend fun createConversation(
             scope: ConversationScope, clientConversationId: String, beforeDispatch: suspend () -> Unit,
-        ) = runCatching {
-            current()
-            beforeDispatch()
-            createNativeConversation(selection)
-        }.onFailure { if (stillOwnsDraft()) metadata.restore(selection) }.getOrThrow()
+        ): Conversation {
+            var dispatched = false
+            var created = false
+            return runCatching {
+                current()
+                beforeDispatch()
+                dispatched = true
+                createNativeConversation(selection) { created = true }
+            }.onFailure { failure ->
+                // 已拿到会话或派发结果未知时，后续取消和落盘失败均不得回填预选。
+                if (!created && (!dispatched || failure.creationRejected()) && stillOwnsDraft()) metadata.restore(selection)
+            }.getOrThrow()
+        }
     }
+}
+
+private fun Throwable.creationRejected(): Boolean = when (this) {
+    is RemoteRpcException -> deliveryOutcome != RemoteDeliveryOutcome.UNKNOWN
+    is RemoteSessionException -> deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT || deliveryOutcome == RemoteDeliveryOutcome.REJECTED
+    else -> false
 }

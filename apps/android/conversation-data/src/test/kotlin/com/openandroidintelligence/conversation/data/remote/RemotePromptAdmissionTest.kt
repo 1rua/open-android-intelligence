@@ -8,6 +8,9 @@ import com.openandroidintelligence.conversation.ports.PendingDeliveryState
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.remote.AgentEndpoint
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.IOException
 import kotlin.test.assertFailsWith
 import kotlinx.coroutines.CompletableDeferred
@@ -25,6 +28,36 @@ class RemotePromptAdmissionTest : RemoteRepositoryFixture() {
     private val workspace = RemoteWorkspace(AgentEndpoint(key("workspace"), "工作区"), "/workspace")
     private val first = OutgoingMessage(ClientMessageId("first"), "first")
     private val next = OutgoingMessage(ClientMessageId("next"), "next")
+
+    @Test fun `合并正文前按批次图片总数检查 ACP 和已声明的 DSH 上限且文件不占图片名额`() = runTest {
+        val channel = object : RemoteRpcChannel by RepositoryTestCarrier(workspace).channel {
+            override val capabilities = setOf("harness.remote.v3", "agent.acp.v1", "agent.acp.hermes.v1")
+            override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
+                assertEquals("session/projections", params.text("endpoint"))
+                return obj("values" to obj("imageLimits" to obj(
+                    "maxImageBytes" to 1024, "maxImagesPerMessage" to 2, "maxMessageImageBytes" to 2048,
+                    "maxImagePixels" to 100, "maxImageDimension" to 10, "mediaTypes" to listOf("image/png"),
+                )))
+            }
+        }
+        val harness = HarnessSessionCarrier(channel)
+        harness.loadImageLimits("session")
+        for ((carrier, limit) in listOf(AcpSessionCarrier(channel, "hermes") to 4, harness to 2)) {
+            val target = RemoteWorkspace(AgentEndpoint(key("workspace", carrier.backend), "workspace"), "/workspace")
+            val repo = RemoteConversationRepository(carrier, target, backgroundScope, { local },
+                isImageAttachment = { it != "file" })
+            try {
+                val head = first.copy(attachmentIds = listOf("file", "image"))
+                fun batch(images: Int) = MessageBatch("batch", listOf(head, next.copy(attachmentIds = List(images) { "pic-$it" })))
+                repo.validateBatch(batch(limit - 1))
+                val failure = assertFailsWith<RemoteSessionException> { repo.validateBatch(batch(limit)) }
+                assertEquals("ATTACHMENT_COUNT_EXCEEDED", failure.code)
+                assertEquals(RemoteDeliveryOutcome.NOT_SENT, failure.deliveryOutcome)
+            } finally {
+                repo.close()
+            }
+        }
+    }
 
     @Test fun `同一请求在首条读取附件时重入也要等到真实失败`() = runTest {
         val host = RepositoryTestCarrier(workspace)

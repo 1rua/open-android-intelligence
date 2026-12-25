@@ -54,10 +54,20 @@ private fun RemoteRuntime.updateModelWorkspace(
 private fun RemoteRuntime.showingDraft(repo: RemoteConversationRepository) =
     repository === repo && activeThreadRef?.get() == null && controller.value?.state?.value?.isDraftSession == true
 
+/** 先让旧请求失去发布权，再在锁外取消，防止旧任务重入覆盖新请求。 */
+internal fun RemoteRuntime.retireModelRequests() {
+    val previous = synchronized(stateLock) {
+        modelSequence.incrementAndGet()
+        draftModelWarm.also { draftModelWarm = null }
+    }
+    previous?.cancel()
+}
+
 private fun RemoteRuntime.refreshDraftModels(repo: RemoteConversationRepository, sequence: Long): Job {
     val cached = repo.metadata.draftModels
     updateModelWorkspace(repo, null, sequence) { it.copy(models = cached, modelBusy = false) }
-    if (cached == null) draftModelWarm = scope.launch(Dispatchers.IO) {
+    if (cached != null) return CompletableDeferred(Unit)
+    val warm = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
         runWorkspaceOperation(onFailure = { failure -> logRemoteRuntimeFailure("DRAFT_MODEL_PREWARM_FAILED", failure) }) {
             repo.prewarmDraftModels()
             if (showingDraft(repo)) updateModelWorkspace(repo, null, sequence) {
@@ -65,6 +75,12 @@ private fun RemoteRuntime.refreshDraftModels(repo: RemoteConversationRepository,
             }
         }
     }
+    synchronized(stateLock) {
+        // 关闭与预热可能交错，已过期的请求不得重新登记。
+        if (ownsModelRequest(repo, null, sequence) && channel === repo.carrier.channel) draftModelWarm = warm
+        else warm.cancel()
+    }
+    warm.start()
     return CompletableDeferred(Unit)
 }
 
@@ -81,7 +97,11 @@ internal fun RemoteRuntime.confirmDraftModel(active: AtomicReference<String?>, i
 internal fun RemoteRuntime.runtimeRefreshModels(id: String?): Job {
     val repo = repository ?: return CompletableDeferred(Unit)
     val sequence = beginModelRequest(repo, id) ?: return CompletableDeferred(Unit)
-    draftModelWarm?.cancel()
+    val previous = synchronized(stateLock) {
+        if (!ownsModelRequest(repo, id, sequence)) return CompletableDeferred(Unit)
+        draftModelWarm.also { draftModelWarm = null }
+    }
+    previous?.cancel()
     if (id == null && showingDraft(repo)) return refreshDraftModels(repo, sequence)
     return scope.launch {
         if (!ownsModelRequest(repo, id, sequence)) return@launch
