@@ -18,6 +18,7 @@ import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
+import com.openandroidintelligence.mobile.conversations.readPriorStreams
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CompletableDeferred
@@ -28,6 +29,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 internal class TimelineContractRpc(val backend: String, val archived: Boolean, private val older: Boolean = false,
     private val plain: Boolean = false,
 ) : RemoteRpcChannel {
+    val folded = backend == "antigravity" || backend == "pi"
     val session = "history"
     val localId = RemoteLocalIds.encode(session)
     override val scope = RemoteRpcConnectionScope("https://timeline.example", "account", "host", "client", "c", 1)
@@ -52,6 +54,7 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
         return RemoteConversationRepository(
             carrier, RemoteWorkspace(endpoint, "/fixture", setOf(session)), lifetime, { localId },
             allocateProjectionRevision = mirror.openRemoteProjectionSource(),
+            readPriorStreams = mirror::readPriorStreams,
             onEvent = { _, event -> mirror.commitNativeEvents(listOf(event)) },
         ).apply { bindCodexArchiveEvidence(mirror::readCodexArchiveEvidence) }
     }
@@ -100,6 +103,8 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
         val args = payload?.let { JsonFields.obj(JsonFields.field(it, "args")) }
         val request = args?.let { JsonFields.obj(JsonFields.field(it, "request")) }
         requestId = request?.let { JsonFields.string(it, "requestId") }
+            ?: JsonFields.obj(JsonFields.field(params, "params"))?.let { JsonFields.obj(JsonFields.field(it, "_meta")) }
+                ?.let { JsonFields.string(it, "openandroidintelligence/clientRequestId") }
         sent.complete(Unit)
         return receipt.await()
     }
@@ -136,6 +141,7 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
     }
 
     private suspend fun acpTurn() {
+        if (folded) acpUpdate("session_info_update", "title" to "Agent Architecture And Bug Fixes")
         acpUpdate("user_message_chunk", "messageId" to "u", "content" to text("question", "user"))
         acpUpdate("agent_thought_chunk", "content" to text(" "))
         if (!plain) {
@@ -183,9 +189,20 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
             "nextTurn" to 1)
     }
 
+    // 原生折叠归档没有墙钟、请求编号和原生轮次号。
+    private fun turn(number: Int, native: String, end: Boolean = false): JsonValue {
+        val fields = mutableMapOf<String, Any>("turn" to number)
+        if (!folded) fields["nativeTurnId"] = native
+        if (end) fields["reason"] = obj("kind" to "completed")
+        return Json.of(fields)
+    }
+
+    private val eventTime get() = if (folded) 0 else 1000
+    private val userSource get() = if (folded) obj("kind" to "user") else obj("kind" to "user", "rpcId" to requestId)
+
     private fun records(): List<JsonValue> = buildList {
         fun record(kind: String, data: JsonValue) {
-            add(obj("type" to "event", "event" to obj("type" to kind, "seq" to size, "time" to 1000,
+            add(obj("type" to "event", "event" to obj("type" to kind, "seq" to size, "time" to eventTime,
                 "surfaceOp" to "append", "data" to data)))
         }
         fun identity(id: String) = when (backend) {
@@ -199,17 +216,17 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
             record("assistant/message", obj("turn" to 1, "step" to 1, "message" to message))
         }
         if (older) {
-            record("turn/start", obj("turn" to 0, "nativeTurnId" to "prior"))
+            record("turn/start", turn(0, "prior"))
             record("user/message", obj("id" to identity("first"), "role" to "user",
                 "source" to obj("kind" to "user"), "content" to listOf(text("old", "user"))))
             record("assistant/message", obj("turn" to 0, "step" to 1, "message" to obj(
                 "id" to identity("before"), "role" to "assistant", "content" to listOf(text("before")),
                 "source" to obj("kind" to "model", "provider" to backend))))
-            record("turn/end", obj("turn" to 0, "nativeTurnId" to "prior", "reason" to obj("kind" to "completed")))
+            record("turn/end", turn(0, "prior", end = true))
         }
-        record("turn/start", obj("turn" to 1, "nativeTurnId" to "native"))
-        record("user/message", obj("id" to identity("u"), "role" to "user", "source" to
-            obj("kind" to "user", "rpcId" to requestId), "content" to listOf(text("question", "user"))))
+        record("turn/start", turn(1, "native"))
+        record("user/message", obj("id" to identity("u"), "role" to "user", "source" to userSource,
+            "content" to listOf(text("question", "user"))))
         if (!plain) {
             assistant("r", obj("type" to "reasoning", "text" to "inspect"))
             for (id in listOf("one", "two")) {
@@ -219,7 +236,7 @@ internal class TimelineContractRpc(val backend: String, val archived: Boolean, p
             }
         }
         assistant("a", text("answer"))
-        record("turn/end", obj("turn" to 1, "nativeTurnId" to "native", "reason" to obj("kind" to "completed")))
+        record("turn/end", turn(1, "native", end = true))
     }
 
     private fun text(value: String, source: String = "model") =

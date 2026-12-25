@@ -152,7 +152,8 @@ private fun RemoteTimelineProjection.recordHistoryToolOrder(
     if (!source.historical || event.text("type") !in DURABLE_TOOL_CALL_TYPES) return projected
     val upsert = projected as? VerifiedConversationEvent.TimelineUpsert ?: return projected
     val row = upsert.message
-    if (row.historySequence != null || !row.id.startsWith("history-tool:")) return projected
+    if (row.historySequence != null) return projected
+    if (!row.id.startsWith("history-tool:") && !row.isAcpToolOwner()) return projected
     val ordered = row.copy(historySequence = source.historySequence)
     rows[row.id] = ordered
     return upsert.copy(message = ordered)

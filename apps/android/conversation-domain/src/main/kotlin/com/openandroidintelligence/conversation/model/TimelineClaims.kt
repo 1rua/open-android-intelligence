@@ -5,32 +5,102 @@ import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
+import com.openandroidintelligence.conversation.sanitizer.OaiDeviceContext
+
+/** 只在核对回显时兼容两种设备头。沿用发送方的三字段校验，不能吞掉用户讨论标签的原文。 */
+fun String.userEchoText(): String {
+    val text = trim()
+    val open = "<oai-device-context>"
+    val close = "</oai-device-context>"
+    val normalized = if (text.startsWith(open) && close in text) {
+        text.replaceFirst(open, OaiDeviceContext.OPEN).replaceFirst(close, OaiDeviceContext.CLOSE)
+    } else text
+    if (!ContextInjectionFilter.hasLeadingOaiDeviceContext(normalized)) return text
+    return ContextInjectionFilter.sanitizeText(normalized, ContextInjectionFilter.SenderRole.USER)
+}
+
+/** 文本分片数量由载体决定，非文本分段仍需逐项一致。 */
+fun List<MessagePart>.matchesUserEcho(other: List<MessagePart>): Boolean {
+    if (isEmpty() || other.isEmpty()) return false
+    if (this == other) return true
+    val left = takeWhile { it is MessagePart.Text }
+    val right = other.takeWhile { it is MessagePart.Text }
+    if (drop(left.size) != other.drop(right.size)) return false
+    val text = left.echoPrefix()
+    return text.isNotEmpty() && text == right.echoPrefix()
+}
+
+private fun List<MessagePart>.echoPrefix() = joinToString("") { (it as MessagePart.Text).value }.userEchoText()
+
+internal fun TimelineMessage.isAcpUserEcho() =
+    sender == "user" && historySequence == null && id.startsWith("remote-acp-user:")
+
+private fun TimelineMessage.isAcpArchive() =
+    historySequence != null && id.substringBefore(':').endsWith("-history") && id.substringAfterLast(':').toLongOrNull() != null
 
 /** 只有唯一已派发的输入能使用同轮证据。明确身份匹配优先于内容核对。 */
 fun List<TimelineMessage>.claimUserEchoes(atoms: List<LocalSendAtom>): List<TimelineMessage> {
     if (isEmpty() || atoms.isEmpty()) return this
-    val users = filter { it.sender == "user" && !it.localPlaceholder }
-    val candidates = atoms.filter { it.mayClaim() }.groupBy { it.generationId }
-    if (candidates.isEmpty()) return this
-    val known = users.mapNotNullTo(hashSetOf()) { it.clientMessageId }
-    val byTurn = users.groupBy { it.generationId }
-    val claims = candidates.mapNotNull { (turn, group) ->
-        val atom = group.singleOrNull()?.takeUnless { it.clientMessageId in known } ?: return@mapNotNull null
-        val user = byTurn[turn]?.singleOrNull()?.takeIf { it.canRepresent(atom) } ?: return@mapNotNull null
-        user.id to atom.clientMessageId
-    }.toMap()
-    return if (claims.isEmpty()) this else map { row -> claims[row.id]?.let { row.copy(clientMessageId = it) } ?: row }
+    val users = filter { it.sender == "user" && !it.localPlaceholder && !it.isAcpUserEcho() }
+    val live = filter { it.localPlaceholder && it.sender == "assistant" }.mapTo(hashSetOf()) { it.generationId }
+    val claims = users.echoClaims(atoms, live)
+    val claimed = if (claims.isEmpty()) this else map { row -> claims[row.id]?.let { row.copy(clientMessageId = it) } ?: row }
+    return claimed.withoutArchivedEchoes(atoms)
 }
+
+private fun List<TimelineMessage>.echoClaims(atoms: List<LocalSendAtom>, live: Set<String?>): Map<String, ClientMessageId?> {
+    val candidates = atoms.filter { it.mayClaim() }.groupBy { it.generationId }
+    val known = mapNotNullTo(hashSetOf()) { it.clientMessageId }
+    val byTurn = groupBy { it.generationId }
+    return candidates.mapNotNull { (turn, group) ->
+        val atom = group.singleOrNull()?.takeUnless { it.clientMessageId in known } ?: return@mapNotNull null
+        val user = when {
+            turn in byTurn -> byTurn[turn]?.singleOrNull()?.takeIf { it.canRepresent(atom) }
+            turn in live -> null
+            else -> uniqueArchivedEcho(atom)
+        }
+        user?.id?.let { it to atom.clientMessageId }
+    }.groupBy({ it.first }, { it.second }).mapValues { it.value.singleOrNull() }
+}
+
+private fun List<TimelineMessage>.uniqueArchivedEcho(atom: LocalSendAtom): TimelineMessage? {
+    val start = atom.sentAfterSequence ?: return null
+    if (!atom.hasAcpEcho && atom.generationId?.startsWith("request:") != true) return null
+    return singleOrNull { it.isAcpArchive() && requireNotNull(it.historySequence) > start && it.canRepresent(atom) }
+}
+
+private fun List<TimelineMessage>.withoutArchivedEchoes(atoms: List<LocalSendAtom>): List<TimelineMessage> {
+    if (none { it.isAcpUserEcho() }) return this
+    val known = filter { it.sender == "user" && it.historySequence != null && it.clientMessageId != null }
+        .groupBy { it.clientMessageId }
+    if (known.isEmpty()) return this
+    val echoes = filter { it.isAcpUserEcho() }.groupBy { it.generationId }
+    val dispatched = atoms.filter { it.mayClaim() }
+    val requests = dispatched.groupBy { it.generationId }
+    val byEcho = dispatched.filter { it.hasAcpEcho }.associateBy { it.messageId }
+    return filterNot { row ->
+        if (!row.isAcpUserEcho()) return@filterNot false
+        val atom = byEcho[row.id] ?: requests[row.generationId]?.singleOrNull()
+        val client = row.clientMessageId ?: atom?.takeIf {
+            echoes[row.generationId]?.size == 1 && row.canRepresent(it)
+        }?.clientMessageId
+        known[client]?.singleOrNull()?.replacesEcho(row) == true
+    }
+}
+
+private fun TimelineMessage.replacesEcho(row: TimelineMessage) =
+    !isDeleted && !hasUnverifiedBody && !hasHiddenBodyBlocks && !row.isDeleted &&
+        conversationId == row.conversationId && parts.matchesUserEcho(row.parts)
 
 private fun LocalSendAtom.mayClaim(): Boolean =
     !isDeleted && !generationId.isNullOrBlank() && delivery != MessageDeliveryMode.STEER &&
-        (messageId == null || messageId == clientMessageId.value) && batchId == null &&
+        (messageId == null || messageId == clientMessageId.value || hasAcpEcho) && batchId == null &&
         (status == AgentMessageStatus.DELIVERED || status == AgentMessageStatus.COMPLETED)
 
 private fun TimelineMessage.canRepresent(atom: LocalSendAtom): Boolean =
     conversationId == atom.conversationId && clientMessageId == null && !isDeleted &&
-        bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE && !hasUnverifiedBody && parts.isNotEmpty() &&
-        ContextInjectionFilter.projectMessage(this)?.parts == atom.parts
+        bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE && !hasUnverifiedBody && !hasHiddenBodyBlocks &&
+        ContextInjectionFilter.projectMessage(this)?.parts?.matchesUserEcho(atom.parts) == true
 
 /** 归档重新编号时，用本次请求、调用序列和整轮正文核验投影等价性。 */
 fun List<TimelineMessage>.reconcileArchivedTurns(atoms: List<LocalSendAtom>): List<TimelineMessage> {
@@ -40,9 +110,13 @@ fun List<TimelineMessage>.reconcileArchivedTurns(atoms: List<LocalSendAtom>): Li
     val (liveRows, records) = partition { it.isProjectionOf(projectedTurns) }
     val archived = records.filter { it.historySequence != null }.groupBy { it.generationId }
         .values.map { it.sortedBy(TimelineMessage::historySequence) }
-    val live = liveRows.groupBy { it.generationId }
     val byClient = atoms.associateBy { it.clientMessageId }
-    val turns = live.values.mapNotNull { it.completedTurn(byClient) }.associateBy { it.atom.clientMessageId }
+    // 镜像可能已经认领了归档提问，原始回复仍按发送时的临时轮次保存。
+    val linked = records.filter { it.sender == "user" && it.isAcpArchive() && it.clientMessageId != null }
+        .groupBy { byClient[it.clientMessageId]?.generationId }
+    val turns = liveRows.groupBy { it.generationId }.mapNotNull { (id, rows) ->
+        rows.completedTurn(byClient, linked[id]?.singleOrNull())
+    }.associateBy { it.atom.clientMessageId }
     val ordered = atoms.mapNotNull { turns[it.clientMessageId] }
     val window = SubmissionWindow(archived)
     val matches = ordered.groupBy { it.atom.sentAfterSequence }.values.flatMap(window::match)
@@ -61,21 +135,26 @@ private class SubmissionWindow(archives: List<List<TimelineMessage>>) {
         val start = turns.first().atom.sentAfterSequence
         val known = start != null && (start < 0 || start in visible)
         val candidates = turns.map { turn -> turn.candidates(prompts, known) }
-        val earliest = align(candidates, prompts.indices)
-        val latest = align(candidates.asReversed(), prompts.indices.reversed()).asReversed()
+        val positions = uniqueArchivePositions(candidates, prompts.indices)
         return turns.mapIndexedNotNull { index, turn ->
-            val position = earliest[index]?.takeIf { it == latest[index] } ?: return@mapIndexedNotNull null
-            turn to prompts[position]
+            positions[index]?.let { turn to prompts[it] }
         }
     }
+}
 
-    private fun align(options: List<Set<Int>>, order: IntProgression): List<Int?> {
-        var next = order.first
-        return options.map { indices ->
-            val available = if (order.step > 0) indices.firstOrNull { it >= next } else indices.lastOrNull { it <= next }
-            if (available != null) next = available + order.step
-            available
-        }
+/** 按派发顺序逐个匹配升序的归档候选。正反两次核对位置相同，才足以区分连续同文输入。 */
+fun uniqueArchivePositions(candidates: List<Set<Int>>, positions: IntRange): List<Int?> {
+    val earliest = align(candidates, positions)
+    val latest = align(candidates.asReversed(), positions.reversed()).asReversed()
+    return earliest.mapIndexed { index, position -> position?.takeIf { it == latest[index] } }
+}
+
+private fun align(options: List<Set<Int>>, order: IntProgression): List<Int?> {
+    var next = order.first
+    return options.map { indices ->
+        val available = if (order.step > 0) indices.firstOrNull { it >= next } else indices.lastOrNull { it <= next }
+        if (available != null) next = available + order.step
+        available
     }
 }
 
@@ -86,13 +165,14 @@ private fun List<TimelineMessage>.mergeReplays(
     val consumed = mutableSetOf<String>()
     for ((turn, archive) in matches) {
         turn.merge(archive).forEach { merged[it.id] = it }
+        consumed += turn.user.id
         archive.mapTo(consumed) { it.id }
     }
     return if (merged.isEmpty()) this else mapNotNull { merged[it.id] ?: it.takeUnless { row -> row.id in consumed } }
 }
 
 private class CompletedTurn(
-    private val user: TimelineMessage,
+    val user: TimelineMessage,
     private val replies: List<TimelineMessage>,
     val atom: LocalSendAtom,
 ) {
@@ -103,13 +183,15 @@ private class CompletedTurn(
             identified.isNotEmpty() -> identified
             user.historySequence != null -> same.filter { archives[it].first().historySequence == user.historySequence }
             known -> same.filter { requireNotNull(archives[it].first().historySequence) > requireNotNull(atom.sentAfterSequence) }
+            // 旧镜像缺少发送边界时还要核验临时回执、完整回复及归档唯一位置。
+            atom.sentAfterSequence == null && atom.hasAcpEcho -> same.filter { archives[it].first().isAcpArchive() }
             else -> emptyList()
         }
         return positions.filterTo(linkedSetOf()) { covers(archives[it]) }
     }
 
-    private fun samePrompt(first: TimelineMessage) = first.sender == "user" && first.parts == user.parts &&
-        first.conversationId == user.conversationId && !first.isDeleted && !first.hasUnverifiedBody &&
+    private fun samePrompt(first: TimelineMessage) = first.sender == "user" && first.parts.matchesUserEcho(user.parts) &&
+        first.conversationId == user.conversationId && !first.isDeleted && !first.hasUnverifiedBody && !first.hasHiddenBodyBlocks &&
         (first.clientMessageId == null || first.clientMessageId == user.clientMessageId)
 
     private fun hasIdentity(first: TimelineMessage) =
@@ -137,11 +219,16 @@ private class CompletedTurn(
     fun merge(archive: List<TimelineMessage>): List<TimelineMessage> {
         val results = archive.flatMap { it.executionSteps }.associateBy { it.stepId }
         val first = archive.first()
-        val prompt = user.copy(historySequence = first.historySequence, timestamp = first.timestamp.takeIf { it > 0 } ?: user.timestamp)
+        val adopt = first.isAcpArchive() && atom.hasAcpEcho
+        val prompt = user.copy(
+            id = if (adopt) first.id else user.id, localPlaceholder = !adopt && user.localPlaceholder,
+            generationId = if (adopt) first.generationId else user.generationId,
+            historySequence = first.historySequence, timestamp = first.timestamp.takeIf { it > 0 } ?: user.timestamp,
+        )
         val body = archive.drop(1)
         val positions = ReplayPositions(body)
         return listOf(prompt) + replies.map { reply ->
-            val updated = reply.mergeResults(results).copy(historySequence = positions.next(reply))
+            val updated = reply.mergeResults(results).copy(historySequence = positions.next(reply), generationId = prompt.generationId)
             if (reply === replies.last()) updated.withFinalEvidence(body.last()) else updated
         }
     }
@@ -217,8 +304,10 @@ private fun TimelineMessage.isReplayBody() =
 
 private fun TimelineMessage.bodyText(): String = parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value }
 
-private fun List<TimelineMessage>.completedTurn(atoms: Map<ClientMessageId, LocalSendAtom>): CompletedTurn? {
-    val user = singleOrNull { it.sender == "user" && it.clientMessageId != null } ?: return null
+private fun List<TimelineMessage>.completedTurn(
+    atoms: Map<ClientMessageId, LocalSendAtom>, linked: TimelineMessage?,
+): CompletedTurn? {
+    val user = singleOrNull { it.sender == "user" && it.clientMessageId != null } ?: linked ?: return null
     val replies = filterNot { it === user }.sortedBy { it.orderSequence }
     if (replies.isEmpty() || replies.any { !it.isCompleteProjection() }) return null
     val atom = atoms[user.clientMessageId]?.takeIf { it.confirms(user) } ?: return null
@@ -229,4 +318,5 @@ private fun TimelineMessage.isCompleteProjection() =
     localPlaceholder && state == "CONFIRMED" && isReplayBody()
 
 private fun LocalSendAtom.confirms(user: TimelineMessage) =
-    !isDeleted && messageId == user.id && status == AgentMessageStatus.COMPLETED
+    !isDeleted && status == AgentMessageStatus.COMPLETED &&
+        (messageId == user.id || user.isAcpArchive() && matchesTimelineIdentity(user))

@@ -360,5 +360,24 @@ class NativeTimelineMirrorFactsTest {
         }
     }
 
+    @Test fun `零时间历史尾有实时增量时首次发送仍保存最后一个归档序号`() = runTest {
+        val first = oldPrompt().copy(timestamp = 0, historySequence = 2, clientMessageId = null)
+        val last = first.copy(id = "answer", sender = "assistant", historySequence = 8)
+        val live = last.copy(id = "live", timestamp = 10, historySequence = null, orderSequence = 1)
+        val mirror = openMirror()
+        try {
+            val page = TimelinePage(listOf(live, last, first), null)
+            val read = mirror.progressiveHistory.beginRecentWindow(conversation.value) { true }
+            mirror.progressiveHistory.commitRecentWindow(conversation.value, read, page, allowCodexRecovery = false) { true }
+            val saved = requireNotNull(mirror.loadRecentTimeline(conversation.value))
+            assertEquals(listOf(first.id, last.id, live.id), saved.messages.map { it.id })
+            val atom = LocalSendAtom(conversation, client, listOf(MessagePart.Text("Next")), 12)
+            mirror.saveSendAtomsDurably(conversation.value, listOf(atom))
+            assertEquals(8L, mirror.loadSendAtoms(conversation.value).single().sentAfterSequence)
+        } finally {
+            mirror.closeStore()
+        }
+    }
+
     private fun openMirror() = EncryptedConversationMirror(context, scope, key)
 }
