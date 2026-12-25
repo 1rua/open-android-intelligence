@@ -250,7 +250,7 @@ private fun WorkbenchMainBodyBox(
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
         contentAlignment = Alignment.TopCenter,
     ) {
-        val isCommandPopupVisible = !commandPopupDismissed && config.state.draft.startsWith("/")
+        val isCommandPopupVisible = !commandPopupDismissed && hasActiveCommandQuery(config.state.draft)
         if (isCommandPopupVisible && !config.drawer.isOpen && config.sidebarPanel != SidebarPanel.SETTINGS) {
             BackHandler { onCommandPopupDismissedChange(true) }
         }

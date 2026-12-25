@@ -13,6 +13,7 @@ import com.openandroidintelligence.conversation.model.LocalSubmissionState
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.model.TimelineAttachment
+import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.MessageAcceptance
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
@@ -22,6 +23,17 @@ import com.openandroidintelligence.conversation.workbench.ConversationTitleResol
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+
+/** 当提交文本（忽略前导空白）以 `/` 或 `$` 开头时，构造命令元数据供后端与上下文识别。 */
+internal fun resolveSubmittedCommand(
+    text: String,
+    catalog: Loadable<AgentCommandCatalog>,
+): MessagePart.Command? {
+    val trimmed = text.trimStart()
+    if (!trimmed.startsWith("/") && !trimmed.startsWith("$")) return null
+    val catalogVersion = (catalog as? Loadable.Ready)?.value?.version
+    return MessagePart.Command(rawText = trimmed, catalogVersion = catalogVersion)
+}
 
 internal fun WorkbenchSession.submitVerifiedSubmission(submission: DraftSubmission, drafts: Map<String, AttachmentDraft>): Job? {
     val remoteIds = verifiedIds(submission, drafts) ?: return null
@@ -84,8 +96,13 @@ private class SubmissionAttempt(
         if (!prepareTarget(target)) return@with
         val attachments = submissionDisplayAttachments(submission, drafts)
         val entry = localEntry(target, attachments)
+        val command = resolveSubmittedCommand(submission.text, mutableState.value.catalog)
         val message = OutgoingMessage(
-            ClientMessageId(entry.key.removePrefix("local_")), submission.text, remoteIds, delivery = submission.delivery,
+            ClientMessageId(entry.key.removePrefix("local_")),
+            submission.text,
+            remoteIds,
+            command = command,
+            delivery = submission.delivery,
         )
         val previous = atomsFor(target)[message.clientMessageId.value]
         localEntryKey = entry.key
@@ -93,7 +110,7 @@ private class SubmissionAttempt(
         if (moved(target)) return@with
         publishEntry(target, entry)
         suggestTitle(target, message, attachments)
-        if (shouldBatch()) {
+        if (shouldBatch(command)) {
             collectingUnits[message.clientMessageId.value] = target to message
             persistCheckpoint()
             batcher.offer(scopeFactory(), target, message)
@@ -225,9 +242,11 @@ private class SubmissionAttempt(
         }
     }
 
-    private fun shouldBatch() = with(session) {
+    private fun shouldBatch(command: MessagePart.Command?) = with(session) {
+        val trimmed = submission.text.trimStart()
         supportsMessageBatches && batcher.merges && submission.delivery == MessageDeliveryMode.NORMAL &&
-            !submission.text.trimStart().startsWith("/") && canBatchVerifiedSubmission(submission, remoteIds)
+            command == null && !trimmed.startsWith("/") && !trimmed.startsWith("$") &&
+            canBatchVerifiedSubmission(submission, remoteIds)
     }
 
     private suspend fun submit(

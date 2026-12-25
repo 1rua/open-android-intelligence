@@ -117,8 +117,7 @@ private fun handleWorkbenchDraftEdit(
 ) {
     val current = controller.state.value
     if (expectedEpoch != current.draftEpoch) return
-    val reopen = (commandPopupDismissed && (newDraft.isEmpty() || !newDraft.startsWith(current.draft))) ||
-        (newDraft != current.draft && !newDraft.startsWith("/"))
+    val reopen = commandPopupDismissed && shouldResetCommandDismissal(current.draft, newDraft)
     if (reopen) onCommandPopupDismissedChange(false)
     controller.editDraft(newDraft, expectedEpoch)
 }
