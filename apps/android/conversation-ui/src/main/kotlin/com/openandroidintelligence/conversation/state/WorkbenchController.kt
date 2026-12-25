@@ -72,6 +72,8 @@ class WorkbenchController(
     sendAtomPersistence: WorkbenchPersistence? = persistence,
     readingProgressStore: ConversationReadingProgressStore? = null,
     supportsSteering: Boolean = true,
+    /** 启用后新建会话先秒开本地空白草稿页，首条消息发送时再原子创建远端会话。 */
+    lazyDraftCreation: Boolean = false,
 ) : AutoCloseable {
     data class ReplyTimeouts(
         // 首段回复超时先重读时间线，仍没有终态则结束等待。
@@ -127,6 +129,7 @@ class WorkbenchController(
         sendAtomPersistence = sendAtomPersistence,
         readingProgress = readingProgressStore ?: ConversationReadingProgressStore(scopeFactory(), dispatcher = persistenceDispatcher),
         supportsSteering = supportsSteering,
+        lazyDraftCreation = lazyDraftCreation,
     )
 
     val state: StateFlow<WorkbenchUiState> get() = session.state
@@ -253,6 +256,9 @@ class WorkbenchController(
     fun openThread(threadId: String) = session.openThread(threadId)
 
     fun createThread() = session.createThread()
+
+    /** 秒开零延迟本地空白草稿页，首条消息发送前不请求服务端创建会话。 */
+    fun startDraftThread(folderId: String? = null) = session.startDraftThread(folderId)
 
     fun cancelThreadCreation() = session.cancelThreadCreation()
 

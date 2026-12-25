@@ -66,6 +66,7 @@ internal class WorkbenchSession(
     val sendAtomPersistence: WorkbenchPersistence?,
     val readingProgress: ConversationReadingProgressStore,
     var supportsSteering: Boolean = true,
+    val lazyDraftCreation: Boolean = false,
 ) {
     val controllerJob = SupervisorJob(scope.coroutineContext[Job])
     // 控制器协程里的未捕获异常只应结束这一条订阅，而不是带走整个进程：

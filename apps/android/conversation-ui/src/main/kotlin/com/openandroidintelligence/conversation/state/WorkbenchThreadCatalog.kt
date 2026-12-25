@@ -112,5 +112,7 @@ private fun WorkbenchSession.reconcileThreadSelection(request: CatalogRead, auth
 }
 
 private fun WorkbenchSession.canRestoreSelection(): Boolean =
-    restoreLastThread && activeThreadId == null && bootstrapJob?.isActive != true && !mutableState.value.creatingThread &&
-        mutableState.value.draft.isBlank() && mutableState.value.attachments.isEmpty() && pendingSubmission == null && failedSubmission == null
+    restoreLastThread && !mutableState.value.isDraftSession && activeThreadId == null &&
+        bootstrapJob?.isActive != true && !mutableState.value.creatingThread &&
+        mutableState.value.draft.isBlank() && mutableState.value.attachments.isEmpty() &&
+        pendingSubmission == null && failedSubmission == null

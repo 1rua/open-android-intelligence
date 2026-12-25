@@ -108,6 +108,10 @@ data class WorkbenchUiState(
     val creatingThread: Boolean = false,
     /** 发起创建会话请求时的源会话 ID（若存在）。 */
     val creationSourceThreadId: String? = null,
+    /** 当前处于零延迟本地空白草稿页，尚未在服务端创建真实会话。 */
+    val isDraftSession: Boolean = false,
+    /** 进入草稿页时锁定的目标文件夹，首条消息原子创建后归类到该目录。 */
+    val draftTargetFolderId: String? = null,
     /** 入站回复流通道是否存活；通道断开时用于向界面解释无响应原因。 */
     val streamHealth: com.openandroidintelligence.conversation.model.StreamHealth =
         com.openandroidintelligence.conversation.model.StreamHealth.IDLE,
