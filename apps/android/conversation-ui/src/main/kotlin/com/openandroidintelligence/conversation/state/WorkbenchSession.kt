@@ -65,6 +65,7 @@ internal class WorkbenchSession(
     val initialOnline: Boolean,
     val sendAtomPersistence: WorkbenchPersistence?,
     val readingProgress: ConversationReadingProgressStore,
+    var supportsSteering: Boolean = true,
 ) {
     val controllerJob = SupervisorJob(scope.coroutineContext[Job])
     // 控制器协程里的未捕获异常只应结束这一条订阅，而不是带走整个进程：
@@ -80,13 +81,15 @@ internal class WorkbenchSession(
         conversationArchiveSupported=supportsConversationArchive,
         conversationUnarchiveSupported=supportsConversationUnarchive,
         conversationRenameSupported=supportsConversationRename,
-        organizationStoredLocally=organizationStoredLocally))
+        organizationStoredLocally=organizationStoredLocally,
+        steeringSupported=supportsSteering))
     val state: StateFlow<WorkbenchUiState> = mutableState.asStateFlow()
     var conversationNoticeText: (Int) -> String? = { null }
     val localConversationScope: ConversationScope get() = scopeFactory()
 
     @Volatile var remoteConversationOnline = initialOnline
     @Volatile var remoteSendSupported = true
+    @Volatile var observedStreamHealth: com.openandroidintelligence.conversation.model.StreamHealth? = null
 
     var localSendRecoveryClock: () -> Long = android.os.SystemClock::elapsedRealtime
     val localSendRecovery = WorkbenchLocalSendRecovery { localSendRecoveryClock() }

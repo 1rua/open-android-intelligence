@@ -31,47 +31,85 @@ import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.resources.R as UiR
 
-/** 只切换本次发送方式。始终由输入框的发送键提交当前草稿。 */
+/** 只切换本次发送方式；不支持引导时仅展示排队并说明原因，始终由发送键提交当前草稿。 */
 @Composable
 internal fun BusyDeliveryChoice(
     selectedMode: MessageDeliveryMode,
     onSelect: (MessageDeliveryMode) -> Unit,
+    canSteer: Boolean = true,
+    steerBlockedByAttachments: Boolean = false,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth().padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceTiny),
         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
     ) {
-        ButtonGroup(
-            modifier = Modifier.fillMaxWidth().selectableGroup(),
-            overflowIndicator = { ButtonGroupDefaults.OverflowIndicator(it) },
-        ) {
-            for (mode in listOf(MessageDeliveryMode.QUEUE, MessageDeliveryMode.STEER)) {
-                customItem(
-                    buttonGroupContent = {
-                        DeliveryModeChip(mode, selectedMode == mode, { onSelect(mode) }, Modifier.weight(1f))
-                    },
-                    menuContent = { menu ->
-                        DropdownMenuItem(
-                            text = { Text(deliveryModeDescription(mode)) },
-                            modifier = Modifier.semantics {
-                                role = Role.RadioButton
-                                selected = selectedMode == mode
-                            },
-                            onClick = {
-                                menu.dismiss()
-                                onSelect(mode)
-                            },
-                        )
-                    },
-                )
-            }
+        if (canSteer) {
+            BusyDeliveryModeSelector(selectedMode, onSelect)
+            Text(
+                text = stringResource(UiR.string.conv_composer_mode_hint),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            BusyQueueOnlyNotice(
+                onSelectQueue = { onSelect(MessageDeliveryMode.QUEUE) },
+                steerBlockedByAttachments = steerBlockedByAttachments,
+            )
         }
-        Text(
-            text = stringResource(UiR.string.conv_composer_mode_hint),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
+}
+
+@Composable
+private fun BusyDeliveryModeSelector(
+    selectedMode: MessageDeliveryMode,
+    onSelect: (MessageDeliveryMode) -> Unit,
+) {
+    ButtonGroup(
+        modifier = Modifier.fillMaxWidth().selectableGroup(),
+        overflowIndicator = { ButtonGroupDefaults.OverflowIndicator(it) },
+    ) {
+        for (mode in listOf(MessageDeliveryMode.QUEUE, MessageDeliveryMode.STEER)) {
+            customItem(
+                buttonGroupContent = {
+                    DeliveryModeChip(mode, selectedMode == mode, { onSelect(mode) }, Modifier.weight(1f))
+                },
+                menuContent = { menu ->
+                    DropdownMenuItem(
+                        text = { Text(deliveryModeDescription(mode)) },
+                        modifier = Modifier.semantics {
+                            role = Role.RadioButton
+                            selected = selectedMode == mode
+                        },
+                        onClick = {
+                            menu.dismiss()
+                            onSelect(mode)
+                        },
+                    )
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun BusyQueueOnlyNotice(
+    onSelectQueue: () -> Unit,
+    steerBlockedByAttachments: Boolean,
+) {
+    DeliveryModeChip(
+        mode = MessageDeliveryMode.QUEUE,
+        active = true,
+        onClick = onSelectQueue,
+        modifier = Modifier,
+    )
+    Text(
+        text = stringResource(
+            if (steerBlockedByAttachments) UiR.string.conv_composer_queue_only_attachments_hint
+            else UiR.string.conv_composer_queue_only_hint,
+        ),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 @Composable

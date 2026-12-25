@@ -43,24 +43,28 @@ private fun WorkbenchSession.stateForPublication(current: WorkbenchUiState, cand
             turnFileChanges.project(transformed.activeThreadId, recentLiveDiffs),
         ),
         recentLiveTurnFileChangeGenerationIds = recentLiveDiffs,
-        isOnline = allowSending && remoteConversationOnline,
-        sendSupported = remoteSendSupported,
-        localSendRecoveryActive = !remoteConversationOnline && localSendRecovery.isActive,
-        recoveryFailures = localSendRecovery.failures(scopeFactory(), transformed.activeThreadId),
         pendingFolderAssignments = nextPendingFolders,
         hasRecoverableSubmissions = recoverable,
         hasUnknownSubmissionOutcome = unknownOutcome,
-        conversationManagementSupported = supportsConversationManagement,
-        conversationDeleteSupported = supportsConversationDelete && remoteConversationOnline,
-        conversationArchiveSupported = supportsConversationArchive && remoteConversationOnline,
-        conversationUnarchiveSupported = supportsConversationUnarchive && remoteConversationOnline,
-        conversationRenameSupported = supportsConversationRename && remoteConversationOnline,
-        organizationStoredLocally = organizationStoredLocally,
+        recoveryFailures = localSendRecovery.failures(scopeFactory(), transformed.activeThreadId),
         generationSnapshot = transformed.generationSnapshot?.takeIf { it.conversationId == transformed.activeThreadId },
         busyThreadIds = stableBusyThreadIds,
     )
-    return next.withApprovalSupport(supportsApprovalCards)
+    return withPublishedCapabilities(next)
 }
+
+private fun WorkbenchSession.withPublishedCapabilities(state: WorkbenchUiState): WorkbenchUiState = state.copy(
+    isOnline = allowSending && remoteConversationOnline,
+    sendSupported = remoteSendSupported,
+    steeringSupported = supportsSteering,
+    localSendRecoveryActive = !remoteConversationOnline && localSendRecovery.isActive,
+    conversationManagementSupported = supportsConversationManagement,
+    conversationDeleteSupported = supportsConversationDelete && remoteConversationOnline,
+    conversationArchiveSupported = supportsConversationArchive && remoteConversationOnline,
+    conversationUnarchiveSupported = supportsConversationUnarchive && remoteConversationOnline,
+    conversationRenameSupported = supportsConversationRename && remoteConversationOnline,
+    organizationStoredLocally = organizationStoredLocally,
+).withApprovalSupport(supportsApprovalCards)
 
 private fun WorkbenchSession.withHistoryWindowPublication(ui: WorkbenchUiState): WorkbenchUiState = ui.copy(
     timelineDataSource = ui.publishedTimelineSource(),

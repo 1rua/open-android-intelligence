@@ -41,6 +41,7 @@ internal fun WorkbenchBottomDock(
                 failure = failure.failure,
                 modifier = Modifier.padding(horizontal = Dimensions.SpaceMedium),
                 subscription = true,
+                sessionNotice = failure.sessionNotice,
                 onRetry = if (failure.canRetry) config.controller::retryTimeline else null,
             )
         }
@@ -99,6 +100,7 @@ private fun WorkbenchDockComposer(
         onRetryAttachment = controller::retryAttachment,
         modelSelector = config.modelSelector,
         localSendRecoveryActive = state.localSendRecoveryActive,
+        steeringSupported = state.steeringSupported,
         recoveryContent = {
             DeliveryRows(state.recoveryFailures, controller::retryLocalRecoveryDraft, canRetry = state.canRetryLocalRecovery)
         },

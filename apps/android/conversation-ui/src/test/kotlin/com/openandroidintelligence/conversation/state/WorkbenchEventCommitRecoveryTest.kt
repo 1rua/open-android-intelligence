@@ -14,6 +14,52 @@ import org.junit.Test
 class WorkbenchEventCommitRecoveryTest {
     @Test fun normalFlushKeepsReceivingTheNextTerminalEvent() = runTest { scenario(false) }
     @Test fun oneFlushFailureCannotPermanentlyStopReceivingCriticalEvents() = runTest { scenario(true) }
+    @Test fun transientFlushFailureRecoversStreamHealthAndClearsLocalSaveNotice() = runTest {
+        val host = Host()
+        val storage = Storage()
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val controller = WorkbenchController(backgroundScope, host, object : AgentCommandCatalogRepository {
+            override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("synthetic"), emptyList())
+        }, { ConversationScope("profile", "gateway", "account", "install") }, supportsConversationManagement = true,
+            persistence = storage, mediaDispatcher = dispatcher, persistenceDispatcher = dispatcher,
+            replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false))
+        try {
+            runCurrent(); controller.openThread("chat"); runCurrent()
+            storage.failNextFlush = true
+            host.events.emit(event("retry-ok", 1)); runCurrent()
+            assertEquals(StreamHealth.RECONNECTING, controller.state.value.streamHealth)
+            assertTrue(controller.state.value.notice.orEmpty().startsWith("LOCAL_SAVE_FAILED:"))
+            advanceTimeBy(251); runCurrent()
+            assertEquals("瞬时落盘重试成功后必须立即恢复健康态", StreamHealth.LIVE, controller.state.value.streamHealth)
+            assertNull("瞬时落盘重试成功后必须清除 LOCAL_SAVE_FAILED 提示", controller.state.value.notice)
+        } finally { controller.close() }
+    }
+    @Test fun transientFlushFailureRestoresAuthoritativeHealthWithoutOverwritingOtherNotice() = runTest {
+        val host = Host()
+        val healthFlow = MutableStateFlow(StreamHealth.RECONNECTING)
+        val failureFlow = MutableStateFlow<String?>("REMOTE_TEMP")
+        val source = object : StreamHealthSource {
+            override val streamHealth = healthFlow
+            override val streamFailure = failureFlow
+        }
+        val storage = Storage()
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val controller = WorkbenchController(backgroundScope, host, object : AgentCommandCatalogRepository {
+            override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("synthetic"), emptyList())
+        }, { ConversationScope("profile", "gateway", "account", "install") }, supportsConversationManagement = true,
+            streamHealthSource = source, persistence = storage, mediaDispatcher = dispatcher, persistenceDispatcher = dispatcher,
+            replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false))
+        try {
+            runCurrent(); controller.openThread("chat"); runCurrent()
+            storage.failNextFlush = true
+            host.events.emit(event("retry-auth", 1)); runCurrent()
+            // 模拟重试期间外部来源仍停留在非 IDLE 权威状态，且存在非本地保存类提示
+            failureFlow.value = "UPSTREAM_BUSY"
+            advanceTimeBy(251); runCurrent()
+            assertEquals("必须恢复为仓储权威健康态而非伪造 LIVE", StreamHealth.RECONNECTING, controller.state.value.streamHealth)
+            assertEquals("非 LOCAL_SAVE_FAILED 提示不得被误清", "EVENTS_FAILED:UPSTREAM_BUSY", controller.state.value.notice)
+        } finally { controller.close() }
+    }
     private suspend fun TestScope.scenario(injectFailure:Boolean) {
         val host=Host()
         val storage=Storage()

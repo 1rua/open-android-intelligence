@@ -124,6 +124,8 @@ data class WorkbenchUiState(
     val isOnline: Boolean = true,
     /** Agent 在线与支持发送分别呈现，缺少发送能力不能冒充离线。 */
     val sendSupported: Boolean = true,
+    /** 当前会话是否支持运行中实时引导；不支持时仅允许排队等待本轮结束。 */
+    val steeringSupported: Boolean = true,
     /** 当前网络故障仍处于允许本地暂存的时间内。 */
     val localSendRecoveryActive: Boolean = false,
     val recoveryFailures: List<com.openandroidintelligence.conversation.ports.PendingDelivery> = emptyList(),
