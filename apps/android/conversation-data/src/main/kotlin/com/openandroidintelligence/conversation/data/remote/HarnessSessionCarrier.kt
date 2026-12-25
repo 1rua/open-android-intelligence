@@ -14,6 +14,8 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
@@ -37,7 +39,8 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         SessionCapability.STEER, SessionCapability.APPROVAL, SessionCapability.MODEL_SELECTION,
         SessionCapability.EFFORT_SELECTION, SessionCapability.RENAME, SessionCapability.SESSION_TASKS,
         SessionCapability.BACKGROUND_JOBS, SessionCapability.AGENT_TEAMS, SessionCapability.PERMISSION_PRESETS,
-        SessionCapability.AGENT_QUESTIONS, SessionCapability.SLASH_COMMANDS) else emptySet()
+        SessionCapability.AGENT_QUESTIONS, SessionCapability.COMMANDS,
+        SessionCapability.SLASH_COMMANDS, SessionCapability.SKILL_COMMANDS) else emptySet()
 
     private suspend fun invoke(endpoint: String, args: JsonValue.JObject = obj()): JsonValue =
         wire.call(obj("endpoint" to endpoint, "payload" to obj("args" to args))).unwrapResult().unwrapResult()
@@ -338,19 +341,18 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
 
     override suspend fun commands(sessionId: String?): AgentCommandCatalog {
         if (sessionId == null || "harness.remote.v3" !in channel.capabilities) return RemoteCommandCatalog.empty
-        val value = try {
-            invoke("commands/list", obj("agentId" to sessionId))
-        } catch (cause: RemoteRpcException) {
-            if (cause.code == "METHOD_NOT_FOUND" || cause.code == "METHOD_NOT_ALLOWED") return RemoteCommandCatalog.empty
-            throw cause
-        } catch (cause: RemoteSessionException) {
-            return when (cause.code) {
-                "METHOD_NOT_FOUND", "gateway/invocation-unavailable", "gateway/method-unavailable" ->
-                    RemoteCommandCatalog.empty
-                else -> throw cause
+        return coroutineScope {
+            val commands = async {
+                RemoteCommandCatalog.optional {
+                    RemoteCommandCatalog.decode(invoke("commands/list", obj("agentId" to sessionId)))
+                }
             }
+            // 两个入口参数不同，旧宿主可能只支持其中一个。
+            val skills = RemoteCommandCatalog.optional {
+                RemoteCommandCatalog.decodeSkills(invoke("skills/list", obj("request" to obj("sessionId" to sessionId))))
+            }
+            RemoteCommandCatalog.merge(commands.await(), skills)
         }
-        return RemoteCommandCatalog.decode(value)
     }
 
     override suspend fun steer(sessionId: String, generationId: String, requestId: String, text: String): JsonValue {

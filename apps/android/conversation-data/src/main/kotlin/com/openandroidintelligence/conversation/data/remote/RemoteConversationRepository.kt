@@ -69,25 +69,14 @@ class RemoteConversationRepository(
 
     private val commandCreations = mutableSetOf<CommandCreation>()
     private val commandAnnouncements: Flow<RemoteCommandAnnouncement>?
-    val commandCatalog: AgentCommandCatalogRepository = object : AgentCommandCatalogRepository {
-        override suspend fun get(gatewayId: String, languageCode: String): AgentCommandCatalog =
-            get(gatewayId, languageCode, activeConversationId())
-
-        override suspend fun get(gatewayId: String, languageCode: String, conversationId: String?): AgentCommandCatalog {
-            current()
-            val nativeId = conversationId?.let(RemoteLocalIds::decode)
-            val fetched = carrier.commands(nativeId)
-            current()
-            return conversationId?.let { announcedCommands.value[it] } ?: fetched ?: RemoteCommandCatalog.empty
-        }
-
-        override fun observe(gatewayId: String, conversationId: String?): Flow<AgentCommandCatalog> =
-            if (conversationId == null) emptyFlow()
-            else announcedCommands.mapNotNull { it[conversationId] }.distinctUntilChanged()
+    private val commands = RemoteRepositoryCommands(this, activeConversationId, announcedCommands) { id ->
+        // 已列出或创建的会话属于当前工作区，镜像恢复时还要覆盖工作台和助理当前正在打开的会话。
+        rows.containsKey(id) || id == activeConversationId() || surfaces.any { it.isSelected(id) }
     }
+    val commandCatalog: AgentCommandCatalogRepository get() = commands
 
     private fun acceptCommandAnnouncement(announcement: RemoteCommandAnnouncement) = synchronized(commandLock) {
-        if (!isCurrent()) return@synchronized
+        if (!isCurrent() || announcement.catalog.commands.isEmpty()) return@synchronized
         val id = runCatching { RemoteLocalIds.encode(announcement.sessionId) }.getOrElse { failure ->
             if (failure !is IllegalArgumentException) throw failure
             return@synchronized
@@ -267,6 +256,7 @@ class RemoteConversationRepository(
         override val generationId = generation.generationId
         override val generationState = generation.generationState
         val capabilities get() = repository.carrier.capabilities
+        internal fun isSelected(id: String) = !closed && activeThread() == id
 
         val commandCatalog: AgentCommandCatalogRepository = object : AgentCommandCatalogRepository by repository.commandCatalog {
             override suspend fun get(gatewayId: String, languageCode: String): AgentCommandCatalog =
@@ -467,6 +457,7 @@ class RemoteConversationRepository(
         questionControlFailures.clear()
         synchronized(commandLock) {
             commandCreations.clear()
+            commands.clear()
             announcedCommands.value = emptyMap()
         }
         sharedStreamHealth.value = StreamHealth.IDLE

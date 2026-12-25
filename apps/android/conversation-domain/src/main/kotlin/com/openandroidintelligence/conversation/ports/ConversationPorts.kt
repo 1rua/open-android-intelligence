@@ -132,10 +132,13 @@ data class PendingSubmissionIntent(
     val attachments: List<AttachmentDraftId> = emptyList(),
 )
 
+enum class CommandTrigger(val prefix: Char) { SLASH('/'), SKILL('$') }
+
 data class AgentCommand(
     val command: String,
     val description: String,
     val argumentHint: String? = null,
+    val trigger: CommandTrigger = if (command.startsWith("$")) CommandTrigger.SKILL else CommandTrigger.SLASH,
 )
 
 data class AgentCommandCatalog(val version: CatalogVersion, val commands: List<AgentCommand>)
