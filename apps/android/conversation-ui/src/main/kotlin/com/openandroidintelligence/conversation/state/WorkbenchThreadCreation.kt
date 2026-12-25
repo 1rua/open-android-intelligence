@@ -1,5 +1,7 @@
 package com.openandroidintelligence.conversation.state
 
+import com.openandroidintelligence.conversation.model.ComposerState
+import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.ports.Conversation
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.ConversationSummary
@@ -116,7 +118,74 @@ internal fun WorkbenchSession.creationBlocksActiveThread(): Boolean =
     (mutableState.value.creatingThread && mutableState.value.creationSourceThreadId == activeThreadId) ||
         pendingCreation?.let { it.sourceThreadId == activeThreadId } == true
 
+/** 零延迟切入本地空白草稿页，不发创建请求、不触发持久化写入且不向侧栏注入空白壳会话。 */
+internal fun WorkbenchSession.startDraftThread(folderId: String? = null) {
+    if (closed || retiring || mutableState.value.managingThreads) return
+    val targetFolderId = folderId ?: mutableState.value.selectedFolderId
+    rememberActiveTimeline()
+    rememberComposerDraft()
+    attachmentTargetRevision++
+    timelineJob?.cancel()
+    disarmReplyWatchdog()
+    cancelPendingSubmission()
+    clearOpeningMirror()
+    resetOpeningHistoryState()
+    threadEpoch++
+    activeThreadId = null
+    val savedDraft = composerDrafts[null]
+    failedSubmission = recoveredAttachmentSubmissions[null]
+    draftRevision = savedDraft?.revision ?: 0L
+    publishDraftSession(targetFolderId, savedDraft)
+    attachmentCoordinator?.let { coordinator ->
+        mutableState.value.attachments.forEach { observeAttachment(coordinator, it.id.value) }
+    }
+    onActiveThreadChanged(null)
+    loadCatalog()
+}
+
+private fun WorkbenchSession.resetOpeningHistoryState() {
+    historyWindow.reset()
+    openingHistoryEpoch = null
+    unverifiedRecentHistoryEpoch = null
+    historyFailureFallbackEpoch = null
+    openingPresentationIdentities.clear()
+    openingSubmissionClients.clear()
+    openingLiveFailureMessageIds.clear()
+    openingLiveFailureReceiptIds.clear()
+}
+
+private fun WorkbenchSession.publishDraftSession(targetFolderId: String?, savedDraft: SavedComposerDraft?) {
+    update {
+        it.copy(
+            activeThreadId = null,
+            isDraftSession = true,
+            draftTargetFolderId = targetFolderId,
+            activeThreadTitle = "",
+            draft = savedDraft?.text.orEmpty(),
+            attachments = savedDraft?.attachments.orEmpty(),
+            draftEpoch = it.draftEpoch + 1,
+            timelineRequestEpoch = threadEpoch,
+            timelineOpenedAtNs = 0L,
+            timelineDataSource = null,
+            historyWindow = WorkbenchHistoryWindowState(),
+            openingSubmissionRows = emptyList(),
+            timeline = Loadable.Empty,
+            historyHydrated = true,
+            pendingBatch = emptyList(),
+            pendingDeliveries = emptyList(),
+            generation = GenerationState.IDLE,
+            composer = ComposerState.EDITING,
+            streamFailureDetail = null,
+            notice = null,
+        )
+    }
+}
+
 internal fun WorkbenchSession.createThread() {
+    if (lazyDraftCreation) {
+        startDraftThread()
+        return
+    }
     GatewayLog.protocolEvidence("create.clicked", mapOf("closed" to closed,
         "controllerActive" to controllerJob.isActive, "managingThreads" to mutableState.value.managingThreads,
         "creatingThread" to mutableState.value.creatingThread, "bootstrapping" to (bootstrapJob?.isActive == true)))
@@ -160,9 +229,10 @@ internal fun WorkbenchSession.cancelThreadCreation() {
 internal fun WorkbenchSession.bootstrapConversationForFirstMessage(optimisticEntry: TimelineEntry?): Deferred<Result<String>> {
     bootstrapJob?.takeIf { it.isActive }?.let { return it }
     val sourceEpoch = threadEpoch
+    val targetFolderId = mutableState.value.draftTargetFolderId ?: mutableState.value.selectedFolderId
     return workScope.async {
         timelineLoadResult {
-            val conversation = createGatewayConversation()
+            val conversation = createGatewayConversation(targetFolderId)
             if (activeThreadId != null || threadEpoch != sourceEpoch) {
                 refreshThreads()
                 return@async Result.success(conversation.id.value)
@@ -172,14 +242,21 @@ internal fun WorkbenchSession.bootstrapConversationForFirstMessage(optimisticEnt
             mirrored.clear(); streamPresentations.clear()
             renderedEntryCache.clear()
             mirroredRevisions.clear()
+            composerDrafts.remove(null)
             timelineJob?.cancel()
             update { state ->
                 // 发送记录落盘前保留首次提交的占位行。
                 val pending = optimisticEntry?.let(::listOf).orEmpty()
-                state.copy(activeThreadId = conversation.id.value, activeThreadTitle = ContextInjectionFilter.sanitizeTitleText(conversation.title),
+                state.copy(
+                    activeThreadId = conversation.id.value,
+                    isDraftSession = false,
+                    draftTargetFolderId = null,
+                    activeThreadTitle = ContextInjectionFilter.sanitizeTitleText(conversation.title),
                     timelineRequestEpoch = threadEpoch,
                     timeline = if (pending.isEmpty()) Loadable.Empty else Loadable.Ready(renderTimeline(pending)),
-                    pendingBatch = pending, notice = null)
+                    pendingBatch = pending,
+                    notice = null,
+                )
             }
             loadCatalog()
             observeThreadEvents()

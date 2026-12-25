@@ -149,7 +149,8 @@ private fun WorkbenchSession.retainedDeferredDraft(ui: WorkbenchUiState): Workbe
     deferredThreadCheckpoint?.takeIf { canKeepDeferredDraft(ui, it) }.also { deferredThreadCheckpoint = it }
 
 private fun WorkbenchSession.canKeepDeferredDraft(ui: WorkbenchUiState, checkpoint: WorkbenchCheckpoint): Boolean =
-    activeThreadId == null && ui.draft.isEmpty() && ui.attachments.isEmpty() && checkpoint.threadId !in deletedThreads
+    !ui.isDraftSession && activeThreadId == null && ui.draft.isEmpty() && ui.attachments.isEmpty() &&
+        checkpoint.threadId !in deletedThreads
 
 private fun WorkbenchSession.checkpointAttachments(attachments: List<AttachmentDraft>, pending: DraftSubmission?): List<AttachmentDraft> =
     if (pending?.voiceAttempt == null) attachments else attachments.withoutAttachmentIds(pending.attachmentIds)
