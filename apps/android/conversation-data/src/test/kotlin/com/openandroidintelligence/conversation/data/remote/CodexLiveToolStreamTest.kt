@@ -21,6 +21,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -30,6 +31,21 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CodexLiveToolStreamTest {
+    @Test fun `线程设置实时写回权限快照且其他线程或缺字段不能覆盖`() = runTest {
+        val channel = Wire()
+        val carrier = CodexSessionCarrier(channel)
+        backgroundScope.launch { carrier.follow(THREAD).collect {} }
+        runCurrent()
+        deliver(channel, "thread/settings/updated", "permissionPreset" to "read-only")
+        assertEquals("read-only", carrier.readQuickControlSnapshot(THREAD).permission?.currentPreset)
+        deliver(channel, "thread/settings/updated", "threadSettings" to obj(
+            "approvalPolicy" to "on-request", "sandboxPolicy" to obj("type" to "dangerFullAccess"),
+        ))
+        deliver(channel, "thread/settings/updated", "threadId" to "another", "permissionPreset" to "workspace-write")
+        deliver(channel, "thread/settings/updated", "approvalPolicy" to "never")
+        assertEquals("custom", carrier.readQuickControlSnapshot(THREAD).permission?.currentPreset)
+    }
+
     @Test fun `存储短暂失败后仍按顺序发布并合并等待期间的连续分片`() = runTest {
         val channel = Wire()
         val local = RemoteLocalIds.encode(THREAD)

@@ -8,6 +8,7 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.logging.Level
 import java.util.logging.Logger
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 
 private const val CODEX_THREAD_BUSY = "CODEX_THREAD_BUSY"
 private val codexCarrierLogger = Logger.getLogger("CodexSessionCarrier")
@@ -93,13 +94,17 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
         val readOrder = permissionPresets.beginRead()
         val result = call("dsh/sessionHistory", obj(*params.toTypedArray()), transfer = true)
         val history = codexHistoryPage(result, isLatestPage = page.cursor == null).withCodexArchiveBodies(result, sessionId)
-        permissionPresets.recordRead(sessionId, result.nonBlankText("permissionPreset"), readOrder)
+        permissionPresets.recordRead(sessionId, codexPermissionPreset(result), readOrder)
         return history
     }
 
     override fun follow(sessionId: String): Flow<JsonValue> {
         val thread = nativeThread(sessionId)
-        return wire.stream({ id -> obj("streamId" to id, "threadId" to thread) })
+        val decoder = permissionFrameDecoder { frame ->
+            // 只接收当前订阅的实时设置。早先发出的历史读取不能覆盖此处更新。
+            codexLivePermission(frame, thread)?.let { permissionPresets.recordSelection(thread, it) }
+        }
+        return wire.stream({ id -> obj("streamId" to id, "threadId" to thread) }, decoder = decoder)
     }
 
     private fun nativeThread(id: String): String =
@@ -127,11 +132,15 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     }
 
     override suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot =
-        SessionQuickControlSnapshot(permission = standardPermissionState(permissionPresets[sessionId]))
+        SessionQuickControlSnapshot(permission = codexPermissionState(permissionPresets[sessionId]))
+
+    override fun observeQuickControl(sessionId: String): Flow<RemoteQuickControlUpdate> =
+        permissionPresets.observe(sessionId).map { RemoteQuickControlUpdate.PermissionUpdated(codexPermissionState(it)) }
 
     override suspend fun selectPermissionPreset(sessionId: String, preset: String): SessionPermissionState {
+        requireCodexPermissionOption(preset)
         val result = try {
-            call("thread/resume", obj("threadId" to sessionId, "permissionPreset" to preset))
+            call("thread/resume", obj("threadId" to sessionId, "permissionPreset" to preset)).checkedPermissionReply(sessionId)
         } catch (failure: RemoteRpcException) {
             if (failure.code != CODEX_THREAD_BUSY && failure.diagnostic?.wireCode != CODEX_THREAD_BUSY) throw failure
             throw codexThreadBusyFailure(failure)
@@ -139,9 +148,11 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
             if (failure.code == CODEX_THREAD_BUSY || failure.failure?.code != CODEX_THREAD_BUSY) throw failure
             throw RemoteSessionException(CODEX_THREAD_BUSY, failure.failure, failure.deliveryOutcome)
         }
-        val confirmed = codexPermissionPreset(result) ?: preset
+        val returnedId = result.at("thread")?.text("id")
+        if (returnedId != null && returnedId != sessionId) throw RemoteSessionException("REMOTE_INVALID_SESSION")
+        val confirmed = codexPermissionPreset(result) ?: throw RemoteSessionException("REMOTE_PERMISSION_NOT_CONFIRMED")
         permissionPresets.recordSelection(sessionId, confirmed)
-        return standardPermissionState(confirmed)
+        return codexPermissionState(confirmed)
     }
 
     override suspend fun steer(sessionId: String, generationId: String, requestId: String, text: String): JsonValue =

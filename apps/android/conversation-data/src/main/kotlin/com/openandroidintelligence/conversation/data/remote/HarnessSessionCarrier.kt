@@ -36,9 +36,8 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         SessionCapability.CREATE, SessionCapability.SEND, SessionCapability.STREAM, SessionCapability.CANCEL,
         SessionCapability.STEER, SessionCapability.APPROVAL, SessionCapability.MODEL_SELECTION,
         SessionCapability.EFFORT_SELECTION, SessionCapability.RENAME, SessionCapability.SESSION_TASKS,
-        SessionCapability.BACKGROUND_JOBS, SessionCapability.AGENT_TEAMS, SessionCapability.PERMISSION_PRESETS) else emptySet()
-
-    override val supportsAgentQuestions: Boolean get() = "harness.remote.v3" in channel.capabilities
+        SessionCapability.BACKGROUND_JOBS, SessionCapability.AGENT_TEAMS, SessionCapability.PERMISSION_PRESETS,
+        SessionCapability.AGENT_QUESTIONS, SessionCapability.SLASH_COMMANDS) else emptySet()
 
     private suspend fun invoke(endpoint: String, args: JsonValue.JObject = obj()): JsonValue =
         wire.call(obj("endpoint" to endpoint, "payload" to obj("args" to args))).unwrapResult().unwrapResult()
@@ -269,7 +268,10 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
             else -> throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
         }
         val permission = readQuickControlSnapshot(sessionId).permission ?: SessionPermissionState(supported = true)
-        return permission.copy(currentPreset = permission.currentPreset ?: preset)
+        // 命令执行成功只表示已处理，优先采用投影回读，再看明确的当前值。
+        val confirmed = permission.currentPreset ?: result.nonBlankText("currentValue") ?: result.nonBlankText("permissionPreset")
+            ?: throw RemoteSessionException("REMOTE_PERMISSION_NOT_CONFIRMED")
+        return permission.copy(currentPreset = confirmed)
     }
 
     private fun retainPermissionOptions(sessionId: String, permission: SessionPermissionState?): SessionPermissionState? {
@@ -430,6 +432,7 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     }
 }
 
+// 与上游 sessionSelectPermission 一致，只接受单个合法参数。
 private val harnessPresetId = Regex("[a-z0-9]+(?:-[a-z0-9]+)*")
 private val unavailableHarnessEndpoints = setOf(
     "METHOD_NOT_FOUND", "METHOD_NOT_ALLOWED",

@@ -33,7 +33,7 @@ interface RemoteSessionCarrier {
     val backend: String
     val capabilities: Set<SessionCapability>
     /** 只有已接通结构化提问的载体才进入问答状态流。 */
-    val supportsAgentQuestions: Boolean get() = false
+    val supportsAgentQuestions: Boolean get() = SessionCapability.AGENT_QUESTIONS in capabilities
     fun questionRemovals(onReady: () -> Unit): Flow<RemoteQuestionUpdate.Ended>? = null
     /** 全连接的控制帧由仓储共享。打开单个会话时单独请求其历史快照。 */
     fun questionControlFrames(): Flow<JsonValue>? = null
