@@ -160,18 +160,22 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
         finish(if (cancelled) AgentQuestionState.CANCELLED else AgentQuestionState.CLOSED)
     }
 
+    /** 撤下本次连接的答复权限前记录活跃状态，避免把已关闭的旧卡误当作新断流。 */
     @Synchronized
-    fun disconnect(conversationId: String) {
-        val session = sessions[conversationId] ?: return
+    fun disconnect(conversationId: String): Boolean {
+        val session = sessions[conversationId] ?: return false
+        var interrupted = false
         session.entries.values.forEach { entry ->
             entry.attempt = null
             if (entry.card.state !in terminalStates) {
+                interrupted = true
                 entry.turnQuestionAtDisconnect = entry.followsTurn()
                 entry.finish(AgentQuestionState.CLOSED)
                 entry.streamClosed = true
             }
         }
         session.publish()
+        return interrupted
     }
 
     suspend fun submit(

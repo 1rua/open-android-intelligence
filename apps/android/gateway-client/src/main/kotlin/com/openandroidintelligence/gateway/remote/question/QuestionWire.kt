@@ -1,5 +1,6 @@
 package com.openandroidintelligence.gateway.remote.question
 
+import com.openandroidintelligence.conversation.model.AgentQuestionAction
 import com.openandroidintelligence.conversation.model.AgentQuestionAnswer
 import com.openandroidintelligence.conversation.model.AgentQuestionForm
 import com.openandroidintelligence.conversation.model.AgentQuestionItem
@@ -18,44 +19,70 @@ internal fun JsonValue?.flag(name: String) = JsonFields.bool(this as? JsonValue.
 internal fun JsonValue?.number(name: String) = JsonFields.long(this as? JsonValue.JObject, name)
 internal fun JsonValue?.rows(name: String) = (field(name) as? JsonValue.JArray)?.items
 
-internal fun decodeQuestionForm(value: JsonValue?, cursor: Boolean = false): AgentQuestionForm? {
+internal const val CODEX_USER_INPUT = "item/tool/requestUserInput"
+
+fun isStructuredQuestionMethod(method: String?): Boolean = when (method) {
+    "cursor/ask_question", "session/ask_question", "ask_question", "user-questions/request", CODEX_USER_INPUT -> true
+    else -> false
+}
+
+/** 至少有一个会话标识，且同时携带两个标识时必须一致。 */
+internal fun JsonValue.questionParams(sessionId: String): JsonValue? {
+    val params = field("params") ?: return null
+    val ids = listOfNotNull(params.field("sessionId"), params.field("threadId"))
+    return params.takeIf { ids.isNotEmpty() && ids.all { it == JsonValue.JString(sessionId) } }
+}
+
+internal enum class QuestionDialect { HARNESS, ACP, CODEX }
+
+internal fun decodeQuestionForm(
+    value: JsonValue?, dialect: QuestionDialect = QuestionDialect.HARNESS,
+): AgentQuestionForm? {
     val rows = value.rows("questions")?.takeIf { it.isNotEmpty() } ?: return null
     val questions = rows.mapIndexed { index, row ->
-        val id = row.text("id") ?: if (cursor && row.field("id") == null) "q-${index + 1}" else return null
-        val prompt = (if (cursor) row.text("prompt") ?: row.text("question") else row.text("question")) ?: return null
-        val options = decodeOptions(row.field("options"), cursor) ?: return null
-        questionItem(row, id, prompt, options, cursor)
+        val id = row.text("id") ?: if (dialect == QuestionDialect.ACP && row.field("id") == null) "q-${index + 1}" else return null
+        val prompt = if (dialect == QuestionDialect.HARNESS) row.text("question") else row.text("prompt") ?: row.text("question")
+        val options = decodeOptions(row.field("options"), dialect) ?: return null
+        questionItem(row, id, prompt ?: return null, options, dialect)
     }
     if (questions.distinctBy { it.id }.size != questions.size) return null
     return AgentQuestionForm(title = value.text("title"), questions = questions)
 }
 
-private fun decodeOptions(rawOptions: JsonValue?, cursor: Boolean): List<AgentQuestionOption>? {
-    if (rawOptions == null) return emptyList()
+private fun decodeOptions(rawOptions: JsonValue?, dialect: QuestionDialect): List<AgentQuestionOption>? {
+    if (rawOptions == null || rawOptions == JsonValue.JNull && dialect != QuestionDialect.HARNESS) return emptyList()
     if (rawOptions !is JsonValue.JArray) return null
     val options = rawOptions.items.map { option ->
-        val wireId = option.text("id")
-        val label = (option.text("label") ?: wireId?.takeIf { cursor }) ?: return null
-        AgentQuestionOption(if (cursor) wireId ?: label else label, label, option.text("description"))
+        val wireId = option.text("id")?.takeIf { dialect == QuestionDialect.ACP }
+        val label = option.text("label") ?: wireId ?: return null
+        AgentQuestionOption(wireId ?: label, label, option.text("description"))
     }
     if (options.distinctBy { it.id }.size != options.size || options.distinctBy { it.title }.size != options.size) return null
     return options
 }
 
 private fun questionItem(
-    row: JsonValue, id: String, prompt: String, options: List<AgentQuestionOption>, cursor: Boolean,
+    row: JsonValue, id: String, prompt: String, options: List<AgentQuestionOption>, dialect: QuestionDialect,
 ): AgentQuestionItem {
-    // DSH 的权限问法只接受协议中给出的固定动作。
-    val fixedChoices = !cursor && row.field("intent").text("kind") == "approval"
+    // DSH 的权限问法只接受协议中给出的固定动作。无选项的文本题不受 isOther 限制。
+    val fixedChoices = dialect == QuestionDialect.HARNESS && row.field("intent").text("kind") == "approval"
+    val other = row.flag("isOther")?.takeIf { dialect != QuestionDialect.HARNESS && options.isNotEmpty() }
     return AgentQuestionItem(
         id = id,
         prompt = prompt,
         title = row.text("header") ?: row.text("title"),
         detail = row.text("detail"),
         options = options,
-        multiple = row.flag("multiSelect") == true || (cursor && row.flag("allowMultiple") == true),
-        allowsCustom = !fixedChoices && (row.flag("allowsCustom") ?: row.flag("allowCustom") ?: true),
+        multiple = row.flag("multiSelect") == true || (dialect == QuestionDialect.ACP && row.flag("allowMultiple") == true),
+        allowsCustom = !fixedChoices && (row.flag("allowsCustom") ?: row.flag("allowCustom") ?: other ?: true),
     )
+}
+
+internal fun JsonValue.questionReceipt(action: AgentQuestionAction): RemoteQuestionResult {
+    val error = field("error")?.takeUnless { it == JsonValue.JNull }
+    if (error != null || flag("ok") == false) return rejectedQuestionWrite(error.text("code") ?: text("code"))
+    if (flag("resolved") != true) return RemoteQuestionResult.UNKNOWN
+    return if (action is AgentQuestionAction.Answer) RemoteQuestionResult.ANSWERED else RemoteQuestionResult.CANCELLED
 }
 
 /** 原客户端按题目顺序发送选项标签。通用表单使用选项身份，编码时恢复协议标签。 */
@@ -82,10 +109,14 @@ internal fun decodeHarnessAnswers(row: JsonValue): List<AgentQuestionAnswer> = r
 }.orEmpty()
 
 internal fun rejectedQuestionWrite(code: String?): RemoteQuestionResult = when (code) {
+    "APPROVAL_EXPIRED", "APPROVAL_WITHDRAWN", "APPROVAL_ALREADY_RESOLVED", "APPROVAL_NOT_FOUND",
+    "ACP_REQUEST_NOT_FOUND", "REQUEST_NOT_FOUND", "-32601",
+    "CODEX_APPROVAL_NOT_FOUND", "CODEX_CONNECTION_CLOSED", "ACP_APPROVAL_NOT_FOUND", "method-not-found",
     "CURSOR_APPROVAL_NOT_FOUND", "ACP_CONNECTION_CLOSED", "CONNECTION_CLOSED", "RPC_CLOSED",
     "METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND", "PERMISSION_NOT_PENDING", "ASK_CANCELLED", "ASK_TIMED_OUT",
     "gateway/invocation-unavailable", "gateway/method-unavailable", "gateway/interactions-forbidden" -> RemoteQuestionResult.CLOSED
-    "BAD_ANSWER", "BAD_QUESTION_ANSWER", "INVALID_MESSAGE" -> RemoteQuestionResult.UNSUPPORTED_ANSWER
+    "BAD_ANSWER", "BAD_QUESTION_ANSWER", "INVALID_MESSAGE", "APPROVAL_UNSUPPORTED", "NOT_IMPLEMENTED" ->
+        RemoteQuestionResult.UNSUPPORTED_ANSWER
     "REPLY_QUEUED" -> RemoteQuestionResult.QUEUED
     "REQUEST_CONFLICT", "RATE_LIMITED" -> RemoteQuestionResult.RETRY
     else -> RemoteQuestionResult.UNKNOWN

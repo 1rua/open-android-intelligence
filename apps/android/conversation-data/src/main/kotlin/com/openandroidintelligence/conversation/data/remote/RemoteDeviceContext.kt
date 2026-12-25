@@ -23,7 +23,9 @@ internal suspend fun RemoteConversationRepository.withDeviceContext(
 
 internal suspend fun RemoteConversationRepository.deviceContextFor(message: OutgoingMessage): String? {
     val nameProvider = deviceNameProvider ?: return null
-    if (message.command != null || message.text.trimStart().startsWith("/")) return null
+    // 保持宿主要求的行首触发符，手输命令可能没有单独的命令元数据。
+    val text = message.text.trimStart()
+    if (message.command != null || text.startsWith("/") || text.startsWith("$")) return null
     return deviceContext(nameProvider(), connectionScope.clientDeviceId)
 }
 

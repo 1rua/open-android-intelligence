@@ -50,9 +50,8 @@ private suspend fun RemoteConversationRepository.receiveFollow(id: String, follo
     restorePriorStreams(id)
     val frames = sessionFollows.open(sessionId)
     val source = if (carrier.canReadHistoryAfterOwnershipDenied) frames.withOpeningOwnershipFailure(follow.ready) else frames
-    collectFollowFrames(id, sessionId, follow, source)
-    // 问答在订阅关闭后需要明确的重试入口。
-    if (carrier.supportsAgentQuestions) RemoteSessionException("REMOTE_STREAM_CLOSED") else null
+    val interrupted = collectFollowFrames(id, sessionId, follow, source)
+    if (interrupted || carrier.requiresRetryOnClose()) RemoteSessionException("REMOTE_STREAM_CLOSED") else null
 } catch (cancelled: CancellationException) {
     throw cancelled
 } catch (failure: IllegalStateException) {
@@ -64,6 +63,10 @@ private suspend fun RemoteConversationRepository.receiveFollow(id: String, follo
 } catch (failure: ArithmeticException) {
     failure
 }
+
+/** Cursor 接管和 DSH 订阅仍需显式重试，其余正常关闭仅在打断问答时提示。 */
+private fun RemoteSessionCarrier.requiresRetryOnClose() =
+    supportsAgentQuestions && (backend == "cursor" || backend == "harness")
 
 private suspend fun RemoteConversationRepository.restorePriorStreams(id: String) {
     val read = readPriorStreams ?: return
@@ -97,15 +100,21 @@ private fun RemoteConversationRepository.finishFollow(id: String, failure: Excep
 /** 写盘期间只预取有限帧，按原顺序消化已经排队的内容，不为凑批等待下一个字。 */
 private suspend fun RemoteConversationRepository.collectFollowFrames(
     id: String, sessionId: String, follow: RemoteFollowBindings.Binding, source: Flow<RemoteFollowFrame>,
-) = supervisorScope {
+): Boolean = supervisorScope {
     val incoming = source.buffer(MAX_FOLLOW_BATCH).produceIn(this)
+    var interrupted: Boolean? = null
     try {
         for (first in incoming) {
             var next: RemoteFollowFrame? = first
             while (next != null) {
+                if (next.value.text("type") == "remote-stream-closed" && next.sharedEventsStatus == null) {
+                    interrupted = questions.disconnect(id)
+                }
                 next = acceptFollowFrame(id, sessionId, follow, next, incoming)
             }
         }
+        // 少数载体直接结束流，没有单独的关闭帧。
+        interrupted ?: questions.disconnect(id)
     } finally {
         incoming.cancel()
     }
@@ -155,17 +164,14 @@ private suspend fun RemoteConversationRepository.acceptFollowControl(id: String,
             val started = withSessionLock(id) { acceptFollowQuestion(id, question) }
             if (started) activeConversationChanged()
         }
-        else -> {
-            if (frame.value.text("type") == "remote-stream-closed") questions.disconnect(id)
-            return false
-        }
+        else -> return false
     }
     return true
 }
 
 private suspend fun RemoteConversationRepository.acceptFollowQuestion(id: String, update: RemoteQuestionUpdate): Boolean {
     val target = projection(id)
-    val result = synchronized(target) { target.projectFollowQuestion(id, update, questions, clock, carrier.backend == "cursor") }
+    val result = synchronized(target) { target.projectFollowQuestion(id, update, questions, clock, carrier is AcpSessionCarrier) }
     result.events.forEach { publish(id, it) }
     return result.started
 }

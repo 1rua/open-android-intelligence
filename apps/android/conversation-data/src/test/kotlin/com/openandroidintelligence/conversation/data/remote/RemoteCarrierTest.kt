@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.conversation.remote.SessionCapability
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
@@ -12,6 +13,7 @@ import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.Base64
 import kotlin.test.assertFailsWith
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -230,17 +232,33 @@ class RemoteCarrierTest {
         }
     }
 
-    @Test fun `Harness以原生会话标识获取官方无版本目录数组`() = runTest {
+    @Test fun `Harness 按各自的原生会话参数并发申请命令与技能并保序合并`() = runTest {
         val channel = Channel()
+        val skillsRequested = CompletableDeferred<Unit>()
+        val commandsRequested = CompletableDeferred<Unit>()
         channel.result = { _, request ->
-            assertEquals("commands/list", request.text("endpoint"))
-            assertEquals("session:原生/标识", request.at("payload")?.at("args")?.text("agentId"))
-            obj("ok" to true, "value" to obj("ok" to true, "value" to listOf(
-                obj("name" to "inspect", "description" to "检查", "input" to obj("hint" to "<目标>")),
-            )))
+            val args = request.at("payload")?.at("args")
+            when (request.text("endpoint")) {
+                "skills/list" -> {
+                    assertEquals(obj("request" to obj("sessionId" to "session:原生/标识")), args)
+                    skillsRequested.complete(Unit)
+                    kotlinx.coroutines.withTimeout(5000) { commandsRequested.await() }
+                    obj("ok" to true, "value" to obj("skills" to listOf(obj("name" to "/inspect"))))
+                }
+                "commands/list" -> {
+                    assertEquals(obj("agentId" to "session:原生/标识"), args)
+                    commandsRequested.complete(Unit)
+                    kotlinx.coroutines.withTimeout(5000) { skillsRequested.await() }
+                    obj("ok" to true, "value" to obj("ok" to true, "value" to listOf(
+                        obj("name" to "inspect", "description" to "检查", "input" to obj("hint" to "<目标>")),
+                    )))
+                }
+                else -> error("未预期的目录请求")
+            }
         }
         val catalog = HarnessSessionCarrier(channel).commands("session:原生/标识")
-        assertEquals(listOf(com.openandroidintelligence.conversation.ports.AgentCommand("/inspect", "检查", "<目标>")),
+        assertEquals(listOf(com.openandroidintelligence.conversation.ports.AgentCommand("/inspect", "检查", "<目标>"),
+            com.openandroidintelligence.conversation.ports.AgentCommand("\$inspect", "")),
             catalog.commands)
     }
 
@@ -248,24 +266,97 @@ class RemoteCarrierTest {
         val channel = Channel()
         channel.result = { method, request ->
             assertEquals("harness.remote.call", method)
-            assertEquals("commands/list", request.text("endpoint"))
+            assertTrue(request.text("endpoint") in setOf("commands/list", "skills/list"))
             obj("ok" to true, "value" to obj("ok" to false, "error" to obj("code" to "METHOD_NOT_FOUND")))
         }
 
         assertEquals(RemoteCommandCatalog.empty, HarnessSessionCarrier(channel).commands("session:原生/标识"))
-        assertEquals(1, channel.calls.size)
+        assertEquals(setOf("commands/list", "skills/list"), channel.calls.map { it.second.text("endpoint") }.toSet())
     }
 
     @Test fun `Harness目录保留其他业务错误`() = runTest {
         val channel = Channel()
         val carrier = HarnessSessionCarrier(channel)
-        for (code in listOf("METHOD_NOT_ALLOWED", "AUTH_REQUIRED", "REQUEST_TIMEOUT")) {
+        for (code in listOf("AUTH_REQUIRED", "REQUEST_TIMEOUT")) {
             channel.result = { _, _ ->
                 obj("ok" to true, "value" to obj("ok" to false, "error" to obj("code" to code)))
             }
             val failure = assertFailsWith<RemoteSessionException> { carrier.commands("session:原生/标识") }
             assertEquals(code, failure.code)
         }
+    }
+
+    @Test fun `旧 Harness 单边接口缺失时仍返回另一边的完整目录`() = runTest {
+        val channel = Channel()
+        val carrier = HarnessSessionCarrier(channel)
+        assertTrue(carrier.capabilities.containsAll(listOf(SessionCapability.COMMANDS,
+            SessionCapability.SLASH_COMMANDS, SessionCapability.SKILL_COMMANDS)))
+        val missing = listOf("METHOD_NOT_FOUND", "METHOD_NOT_ALLOWED", "gateway/invocation-unavailable",
+            "gateway/method-unavailable", "gateway/definition-unavailable", "-32601")
+        missing.forEach { code ->
+            channel.result = { _, params ->
+                if (params.text("endpoint") == "skills/list") throw RemoteRpcException(code)
+                obj("items" to listOf(obj("name" to "check")))
+            }
+            assertEquals("/check", carrier.commands("s").commands.single().command)
+            channel.result = { _, params ->
+                if (params.text("endpoint") == "commands/list") obj("ok" to false, "error" to obj("code" to code))
+                else obj("skills" to listOf(obj("name" to "review")))
+            }
+            assertEquals("\$review", carrier.commands("s").commands.single().command)
+        }
+    }
+
+    @Test fun `Codex 按线程绑定技能工作目录，未知线程不猜路径`() = runTest {
+        val channel = Channel()
+        val carrier: RemoteSessionCarrier = CodexSessionCarrier(channel)
+        assertTrue(carrier.capabilities.containsAll(listOf(SessionCapability.COMMANDS, SessionCapability.SKILL_COMMANDS)))
+        val requests = mutableListOf<JsonValue>()
+        channel.result = { method, params ->
+            assertEquals("codex.app.call", method)
+            val args = requireNotNull(params.at("params"))
+            when (params.text("method")) {
+                "project/list" -> throw RemoteRpcException("METHOD_NOT_ALLOWED")
+                "thread/list" -> if (args.text("cwd") == null) {
+                    obj("data" to listOf(obj("id" to "known", "cwd" to "/project")))
+                } else obj("data" to listOf(obj("id" to "listed", "cwd" to "/nested")))
+                "thread/start" -> obj("thread" to obj("id" to "new"))
+                "skills/list" -> {
+                    requests += args
+                    obj("data" to listOf(obj("skills" to listOf(obj("name" to "review"), obj("name" to "/lint"))),
+                        obj("skills" to listOf(obj("name" to "\$REVIEW")))))
+                }
+                else -> error("未预期的 Codex 请求")
+            }
+        }
+        val workspace = carrier.workspaces().single()
+        val listed = carrier.sessions(workspace, PageRequest()).items.single()
+        val created = carrier.create(workspace)
+        for (thread in listOf("known", listed.id, created.id, "unknown")) {
+            assertEquals(listOf("\$review", "\$lint"), carrier.commands(thread)?.commands?.map { it.command })
+        }
+        assertEquals(listOf(obj("cwds" to listOf("/project")), obj("cwds" to listOf("/nested")),
+            obj("cwds" to listOf("/project")), obj()), requests)
+    }
+
+    @Test fun `ACP 方法能力与主动读取使用动态后端和原生标识，错误不能影响历史`() = runTest {
+        val channel = Channel(setOf("agent.acp.experimental.v1"))
+        val carrier: RemoteSessionCarrier = AcpSessionCarrier(channel, "experimental")
+        assertTrue(carrier.capabilities.containsAll(listOf(SessionCapability.COMMANDS,
+            SessionCapability.SLASH_COMMANDS, SessionCapability.SKILL_COMMANDS, SessionCapability.AGENT_QUESTIONS)))
+        channel.result = { method, params ->
+            assertEquals("agent.acp.call", method)
+            assertEquals(obj("method" to "dsh/sessionCommands", "params" to obj("sessionId" to "session",
+                "backend" to "experimental")), params)
+            obj("commands" to listOf(obj("name" to "tools")))
+        }
+        assertEquals("/tools", carrier.commands("session")?.commands?.single()?.command)
+        channel.result = { method, _ ->
+            if (method.endsWith(".commit")) obj("kind" to "inline",
+                "response" to obj("events" to listOf(obj("id" to "event")), "commands" to listOf(obj("name" to " "))))
+            else obj()
+        }
+        assertEquals("event", carrier.history("session", PageRequest()).records.single().text("id"))
     }
 
     @Test fun `打开流前注册事件并在首帧后关闭同一通道的订阅`() = runTest {

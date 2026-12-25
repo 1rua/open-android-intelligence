@@ -33,6 +33,24 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AcpDecisionTimelineRepositoryTest {
+    @Test fun `动态 ACP 在首帧提问时接管轮次且不会生成二元审批`() = runTest {
+        withRepository("custom-acp") { repository, host, events ->
+            host.request("session/ask_question", "choice", "questions" to listOf(
+                obj("id" to "target", "question" to "选择目标", "multiSelect" to true,
+                    "options" to listOf(obj("id" to "a", "label" to "A"), obj("id" to "b", "label" to "B"))),
+            ))
+            runCurrent()
+            val card = repository.observeAgentQuestions(localThread).first().single()
+            assertTrue(events.none { it is VerifiedConversationEvent.ApprovalRequested })
+            assertEquals(GenerationState.RUNNING, repository.generationState.value)
+            val answer = AgentQuestionAction.Answer(listOf(AgentQuestionAnswer("target", listOf("b", "a"))))
+            assertTrue(repository.submitQuestionAction(localThread, card.id, answer))
+            assertEquals(obj("requestHandle" to "choice", "decision" to "allow-once",
+                "result" to obj("answers" to listOf(obj("id" to "target", "selected" to listOf("B", "A"))))),
+                host.response)
+        }
+    }
+
     @Test fun `Cursor 问题位于同一轮次的两次工具调用之间且保留迟到的结果`() = runTest {
         withRepository("cursor") { repository, host, events ->
             host.toolCall("before")
@@ -160,12 +178,13 @@ class AcpDecisionTimelineRepositoryTest {
         override val capabilities = setOf("agent.acp.v1", "agent.acp.$backend.v1")
         override val events = MutableSharedFlow<RemoteRpcEvent>()
         private lateinit var streamId: String
+        var response: JsonValue? = null
 
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue =
             when (method) {
                 "agent.acp.stream.open" -> obj().also { streamId = params.requiredText("streamId") }
                 "agent.acp.transfer.commit" -> obj("kind" to "inline", "response" to obj("events" to emptyList<JsonValue>()))
-                "agent.acp.respond" -> obj("resolved" to true)
+                "agent.acp.respond" -> obj("resolved" to true).also { response = params }
                 else -> obj()
             }
 

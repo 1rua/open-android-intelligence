@@ -19,6 +19,42 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CursorQuestionAdapterTest {
+    @Test fun `ACP 不限后端，各提问入口均保留自定义输入与原始选项身份`() = runTest {
+        val methods = listOf("cursor/ask_question", "session/ask_question", "ask_question", "user-questions/request",
+            "item/tool/requestUserInput")
+        val channel = Channel()
+        val adapter = AcpQuestionAdapter("antigravity", SESSION, channel)
+        for (method in methods) {
+            val body = obj("questions" to listOf(
+                obj("prompt" to "目标", "options" to listOf(obj("id" to "one", "label" to "第一项")), "isOther" to false),
+                obj("id" to "notes", "question" to "备注", "options" to null),
+            ))
+            val params = obj("sessionId" to SESSION, "requestHandle" to method, "request" to body)
+            val card = requireNotNull(adapter.acceptLive(obj("method" to method, "params" to params)))
+            assertEquals("acp:antigravity:approval:$method", card.key)
+            val (choice, text) = card.form.questions
+            assertFalse(choice.allowsCustom || choice.multiple)
+            assertTrue(text.allowsCustom)
+            val answer = AgentQuestionAction.Answer(listOf(
+                AgentQuestionAnswer(choice.id, listOf("one")), AgentQuestionAnswer(text.id, customText = "补充说明"),
+            ))
+            assertEquals(RemoteQuestionResult.ANSWERED, requireNotNull(card.respond)(answer))
+            assertEquals("allow-once", channel.calls.last().second.text("decision"))
+            val remove = obj("event" to "attention.follow.event", "data" to obj("type" to "remove", "itemId" to card.key))
+            assertNull(acpQuestionRemoval("other", remove))
+            assertEquals(card.key, acpQuestionRemoval("antigravity", remove)?.key)
+        }
+    }
+
+    @Test fun `ACP 拒绝错后端和冲突会话的请求`() {
+        val adapter = AcpQuestionAdapter("pi", SESSION, Channel())
+        fun frame(extra: Pair<String, String>) = obj("method" to "ask_question", "params" to obj(
+            "sessionId" to SESSION, "requestHandle" to HANDLE, "question" to "继续？", extra,
+        ))
+        assertNull(adapter.acceptLive(frame("backend" to "other")))
+        assertNull(adapter.acceptLive(frame("threadId" to "other")))
+    }
+
     @Test fun `首发顶层文本问题显示自由输入并通过 response 回传`() = runTest {
         val channel = Channel()
         val offer = requireNotNull(CursorQuestionAdapter(SESSION, channel).acceptLive(textRequest()))

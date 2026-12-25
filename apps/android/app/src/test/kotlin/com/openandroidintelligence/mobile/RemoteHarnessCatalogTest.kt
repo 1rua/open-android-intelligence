@@ -167,7 +167,7 @@ class RemoteHarnessCatalogTest {
         assertNull(runtime.agentConnection.value.errorCode)
     }
 
-    @Test fun `通过工作台获取当前远程会话的实际命令并在输入斜杠时刷新`() = runBlocking {
+    @Test fun `旧宿主拒绝技能列表时工作台仍能获取当前命令并在输入斜杠时刷新`() = runBlocking {
         runtime.restoreSessionIfAvailable().join()
         runtime.discover(account.listHosts().single()).join()
         runtime.select(runtime.state.value.endpoints.single { it.endpoint.key.backendId.value == "harness" }).join()
@@ -250,6 +250,10 @@ class RemoteHarnessCatalogTest {
                             "roots" to listOf(mapOf("path" to "/codex-workspace"))))))
                     }
                     check(method == "harness.remote.call") { "本测试不应调用其他载体" }
+                    return harnessCall(params)
+                }
+
+                private suspend fun harnessCall(params: JsonValue.JObject): JsonValue {
                     val result = when (JsonFields.string(params, "endpoint")) {
                         "session/list" -> mapOf("items" to listOf(mapOf("sessionId" to "harness-session", "title" to "DSH 会话",
                             "updatedAt" to 2, "running" to false, "blank" to false),
@@ -272,10 +276,17 @@ class RemoteHarnessCatalogTest {
                                     mapOf("id" to "second", "name" to "二号提供商", "models" to listOf(mapOf("id" to "shared", "name" to "二号模型")))
                                 ), "failures" to emptyList<Any>())
                         }
+                        else -> sessionTools(params)
+                    }
+                    return value(mapOf("ok" to true, "value" to result))
+                }
+
+                private suspend fun sessionTools(params: JsonValue.JObject): Any {
+                    val payload = JsonFields.obj(JsonFields.field(params, "payload"))
+                    val args = JsonFields.obj(JsonFields.field(payload, "args"))
+                    val request = JsonFields.obj(JsonFields.field(args, "request"))
+                    return when (JsonFields.string(params, "endpoint")) {
                         "session/projections" -> {
-                            val payload = JsonFields.obj(JsonFields.field(params, "payload"))
-                            val args = JsonFields.obj(JsonFields.field(payload, "args"))
-                            val request = JsonFields.obj(JsonFields.field(args, "request"))
                             val sessionId = requireNotNull(JsonFields.string(request, "sessionId"))
                             projectionReads.add(sessionId)
                             beforeProjection?.invoke(sessionId)
@@ -286,9 +297,6 @@ class RemoteHarnessCatalogTest {
                         }
                         "session/selectModel" -> {
                             beforeSelection?.invoke()
-                            val payload = JsonFields.obj(JsonFields.field(params, "payload"))
-                            val args = JsonFields.obj(JsonFields.field(payload, "args"))
-                            val request = JsonFields.obj(JsonFields.field(args, "request"))
                             val sessionId = requireNotNull(JsonFields.string(request, "sessionId"))
                             assertEquals("second", JsonFields.string(request, "provider"))
                             assertEquals("shared", JsonFields.string(request, "model"))
@@ -296,15 +304,16 @@ class RemoteHarnessCatalogTest {
                             selections[sessionId] = selected
                             mapOf("selected" to selected)
                         }
+                        "skills/list" -> {
+                            assertTrue(JsonFields.string(request, "sessionId") in setOf("harness-session", "harness-other"))
+                            throw RemoteRpcException("METHOD_NOT_ALLOWED")
+                        }
                         "commands/list" -> {
-                            val payload = JsonFields.obj(JsonFields.field(params, "payload"))
-                            val args = JsonFields.obj(JsonFields.field(payload, "args"))
                             assertTrue(JsonFields.string(args, "agentId") in setOf("harness-session", "harness-other"))
                             listOf(mapOf("name" to commandName, "description" to "宿主命令", "input" to mapOf("hint" to "<文件>")))
                         }
                         else -> error("本测试不应调用其他 Harness 接口")
                     }
-                    return value(mapOf("ok" to true, "value" to result))
                 }
                 override suspend fun close() { peers.remove(binding.connectionId) }
             }

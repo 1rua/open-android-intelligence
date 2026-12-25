@@ -93,13 +93,19 @@ class HarnessQueuedDispatchTest {
         }
     }
 
-    @Test fun `原生斜杠命令保持原始文本`() = runTest {
+    @Test fun `原生命令与技能保留原始前缀和空白且不读取设备名称`() = runTest {
+        for (text in listOf("/compact", "  /compact", "\$review", "  \$review sample")) {
+            checkCommandText(text)
+        }
+    }
+
+    private suspend fun TestScope.checkCommandText(text: String) {
         val host = Host()
         val repository = repository(host, deviceNameProvider = { error("命令不读取设备名称") })
         try {
-            repository.submitMessage(conversationId, OutgoingMessage(ClientMessageId("command"), "/compact"))
+            repository.submitMessage(conversationId, OutgoingMessage(ClientMessageId("command"), text))
             runCurrent()
-            assertEquals("/compact", host.prompts.single().requiredArray("content").single().requiredText("text"))
+            assertEquals(text, host.prompts.single().requiredArray("content").single().requiredText("text"))
         } finally {
             repository.close()
         }

@@ -1,12 +1,13 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
-import com.openandroidintelligence.gateway.remote.question.CursorQuestionAdapter
+import com.openandroidintelligence.gateway.remote.question.AcpQuestionAdapter
 import com.openandroidintelligence.gateway.remote.question.RemoteQuestionUpdate
-import com.openandroidintelligence.gateway.remote.question.cursorQuestionRemoval
+import com.openandroidintelligence.gateway.remote.question.acpQuestionRemoval
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.JsonValue
@@ -15,11 +16,9 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.channelFlow
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.onCompletion
@@ -70,6 +69,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         }
     }
     private val sessionPreparations = ConcurrentHashMap<String, SessionPreparation>()
+    private val commandCatalogs = ConcurrentHashMap<String, AcpCommandCatalog>()
     private val capabilityMutex = Mutex()
     private val permissions = AcpModeControl(backend) { method, params -> call(method, params) }
 
@@ -78,7 +78,8 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
             addAll(setOf(SessionCapability.LIST, SessionCapability.HISTORY, SessionCapability.CREATE,
                 SessionCapability.SEND, SessionCapability.STREAM, SessionCapability.CANCEL, SessionCapability.APPROVAL,
                 SessionCapability.MODEL_SELECTION, SessionCapability.EFFORT_SELECTION, SessionCapability.SESSION_TASKS))
-            if (backend == "cursor") add(SessionCapability.AGENT_QUESTIONS)
+            addAll(setOf(SessionCapability.AGENT_QUESTIONS, SessionCapability.COMMANDS,
+                SessionCapability.SLASH_COMMANDS, SessionCapability.SKILL_COMMANDS))
             if (backend == "opencode" && "agent.acp.opencode.archive.v1" in channel.capabilities) add(SessionCapability.ARCHIVE)
         }
     }
@@ -90,7 +91,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     ): JsonValue {
         val timeout = when (method) {
             "session/prompt" -> 10 * 60_000L
-            "session/load", "dsh/sessionHistory", "dsh/sessionModels", ACP_SESSION_MODES -> 150_000L
+            "session/load", "dsh/sessionHistory", "dsh/sessionModels", "dsh/sessionCommands", ACP_SESSION_MODES -> 150_000L
             ACP_SELECT_PERMISSION, "dsh/selectModel", ACP_SET_MODE, "session/fork" -> 270_000L
             else -> 30_000L
         }
@@ -170,6 +171,8 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override suspend fun history(sessionId: String, page: PageRequest): RemoteHistoryPage {
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
         val readOrder = permissions.beginRead()
+        val catalog = catalog(sessionId)
+        val commandOrder = catalog.beginRead()
         val result = call("dsh/sessionHistory", obj("sessionId" to sessionId, "backend" to backend), transfer = true)
         val records = result.requiredArray("events")
         if (antigravityHistory != null || backend == "pi") {
@@ -181,6 +184,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
             origin = RemoteHistoryOrigin.ACP_SESSION_HISTORY,
         )
         permissions.snapshot(sessionId, result, readOrder)
+        catalog.recordHistory(commandOrder, result)
         return history.copy(windowActivity = result.flag("running"))
     }
 
@@ -210,55 +214,49 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         acceptsSessionId = sessionId,
     ).onCompletion { sessionPreparations[sessionId]?.invalidate() }
 
-    override fun followWithApprovalSource(sessionId: String, questionControls: Flow<JsonValue>?): Flow<RemoteFollowFrame> {
-        if (!supportsAgentQuestions) return super.followWithApprovalSource(sessionId, questionControls)
-        return flow {
-            val approvalSource = RemoteApprovalSource { handle, allow -> respond(sessionId, handle, allow) }
-            val questions = CursorQuestionAdapter(sessionId, channel)
-            try {
-                follow(sessionId).collect { frame ->
-                    val question = questions.acceptLive(frame)
-                    if (question != null) emit(RemoteFollowFrame(JsonValue.JNull, questionUpdate = question))
-                    else emit(RemoteFollowFrame(frame, approvalSource))
-                }
-            } finally {
-                approvalSource.close()
-            }
-        }
-    }
+    override fun followWithApprovalSource(sessionId: String, questionControls: Flow<JsonValue>?): Flow<RemoteFollowFrame> =
+        super.followWithApprovalSource(sessionId, questionControls)
+            .withQuestions(supportsAgentQuestions, AcpQuestionAdapter(backend, sessionId, channel)::acceptLive)
 
     override fun questionRemovals(onReady: () -> Unit): Flow<RemoteQuestionUpdate.Ended>? {
         if (!supportsAgentQuestions || "attention.inbox.v1" !in channel.capabilities) return null
-        val rpc = channel
+        val locks = questionConnectionLocks(channel)
         return channelFlow {
-            questionConnectionLocks(rpc).cursorAttention.withLock {
-                val events = Channel<JsonValue>(Channel.BUFFERED)
-                val listener = launch(start = CoroutineStart.UNDISPATCHED) {
-                    try {
-                        rpc.events.collect { event ->
-                            if (event.event == "attention.follow.event") events.send(event.data)
-                        }
-                    } finally {
-                        events.close()
-                    }
+            suspend fun subscribe() = collectAttention(locks, onReady) { send(it) }
+            if (backend == "cursor") locks.cursorHandoff.withLock { subscribe() } else subscribe()
+        }
+    }
+
+    private suspend fun collectAttention(
+        locks: QuestionConnectionLocks, onReady: () -> Unit, publish: suspend (RemoteQuestionUpdate.Ended) -> Unit,
+    ) = coroutineScope {
+        val rpc = channel
+        val events = Channel<JsonValue>(Channel.BUFFERED)
+        val listener = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                rpc.events.catch { failure ->
+                    // 辅助订阅的缺口仅终止移除通知，正文流独立上报自己的连接故障。
+                    if (failure !is RemoteRpcException) throw failure
+                    GatewayLog.protocolEvidence("question.attention", mapOf("code" to "QUESTION_ATTENTION_INTERRUPTED"))
+                }.collect { event ->
+                    if (event.event == "attention.follow.event") events.send(event.data)
                 }
-                try {
-                    remoteOperation {
-                        val baseline = rpc.invoke("attention.follow", obj("enabled" to true), timeoutMs = 5_000)
-                        val initial = baseline.number("revision") ?: return@withLock
-                        onReady()
-                        collectRemovals(events, initial) { send(it) }
-                    }.onFailure {
-                        GatewayLog.protocolEvidence("question.attention", mapOf("code" to "QUESTION_ATTENTION_UNAVAILABLE"))
-                    }
-                } finally {
-                    onReady()
-                    listener.cancel()
-                    withContext(NonCancellable) {
-                        runCatching { rpc.invoke("attention.unfollow", obj(), timeoutMs = 5_000) }
-                    }
-                }
+            } finally {
+                events.close()
             }
+        }
+        try {
+            remoteOperation {
+                locks.withAcpAttention(rpc) { initial ->
+                    onReady()
+                    collectRemovals(events, initial, publish)
+                }
+            }.onFailure {
+                GatewayLog.protocolEvidence("question.attention", mapOf("code" to "QUESTION_ATTENTION_UNAVAILABLE"))
+            }
+        } finally {
+            onReady()
+            listener.cancel()
         }
     }
 
@@ -270,7 +268,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
             val next = event.number("revision") ?: continue
             if (next < revision) continue
             revision = next
-            cursorQuestionRemoval(event)?.let { publish(it) }
+            acpQuestionRemoval(backend, event)?.let { publish(it) }
         }
     }
 
@@ -324,6 +322,21 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     private fun RemoteSessionException.isUnavailableAcpMethod(): Boolean =
         code in unavailableAcpMethods || failure?.code in unavailableAcpMethods
 
+    private fun catalog(sessionId: String) = commandCatalogs.computeIfAbsent(sessionId) { AcpCommandCatalog() }
+
+    internal fun observeCommands(sessionId: String): Flow<AgentCommandCatalog> = catalog(sessionId).snapshots
+
+    override suspend fun commands(sessionId: String?): AgentCommandCatalog {
+        if (sessionId == null || SessionCapability.COMMANDS !in capabilities) return RemoteCommandCatalog.empty
+        val catalog = catalog(sessionId)
+        val order = catalog.beginRead()
+        val queried = RemoteCommandCatalog.optional {
+            val response = call("dsh/sessionCommands", obj("sessionId" to sessionId, "backend" to backend))
+            RemoteCommandCatalog.decode(RemoteCommandCatalog.checkedReply(response))
+        }
+        return catalog.recordQuery(order, queried)
+    }
+
     override fun commandAnnouncements(workspace: RemoteWorkspace): Flow<RemoteCommandAnnouncement> {
         requireWorkspaceConnection(workspace)
         return channel.events.catch { cause ->
@@ -339,6 +352,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     }
 
     private fun decodeAnnouncement(params: JsonValue, data: JsonValue): RemoteCommandAnnouncement? {
+        if (params.at("backend") != null && params.text("backend") != backend) return null
         val sessionId = params.text("sessionId")?.takeIf { it.isNotEmpty() } ?: return null
         val streamId = data.text("streamId")?.takeIf { it.isNotEmpty() } ?: return null
         // 显式订阅 ID 不携带会话标识，公告以帧内的会话为准。
