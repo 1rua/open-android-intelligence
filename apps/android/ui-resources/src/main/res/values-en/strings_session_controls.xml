@@ -100,6 +100,10 @@
     <string name="conv_quick_control_permission_preset_workspace_desc">Allows edits inside the workspace; asks before risky actions</string>
     <string name="conv_quick_control_permission_preset_full">Full access</string>
     <string name="conv_quick_control_permission_preset_full_desc">Bypasses approval prompts with full access; use in trusted workspaces only</string>
+    <string name="conv_quick_control_permission_preset_auto">Auto-approve</string>
+    <string name="conv_quick_control_permission_preset_auto_desc">Lets the server handle routine approvals automatically; risky actions remain governed by backend rules</string>
+    <string name="conv_quick_control_permission_preset_custom">Custom</string>
+    <string name="conv_quick_control_permission_preset_custom_desc">Uses a custom permission or approval policy configured by the server</string>
     <string name="conv_quick_control_permission_switching">Updating permission mode…</string>
     <string name="conv_quick_control_permission_selected_cd">Selected</string>
 </resources>

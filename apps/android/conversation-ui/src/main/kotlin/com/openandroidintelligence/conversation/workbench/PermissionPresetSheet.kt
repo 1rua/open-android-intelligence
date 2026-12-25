@@ -81,12 +81,7 @@ fun PermissionPresetSheetContent(
     modifier: Modifier = Modifier,
 ) {
     val effectiveOptions = remember(permission.options, permission.currentPreset) {
-        if (permission.options.isNotEmpty()) {
-            permission.options
-        } else {
-            val current = permission.currentPreset
-            if (current != null) listOf(PermissionPresetOption(value = current, name = current)) else emptyList()
-        }
+        resolveEffectivePermissionOptions(permission.options, permission.currentPreset)
     }
 
     Column(
@@ -109,12 +104,23 @@ fun PermissionPresetSheetContent(
     }
 }
 
+/** 当后端当前预设不在目录列表中时，将其置顶补入选项以如实呈现真实状态。 */
+internal fun resolveEffectivePermissionOptions(
+    options: List<PermissionPresetOption>,
+    currentPreset: String?,
+): List<PermissionPresetOption> {
+    val current = currentPreset?.trim()?.takeIf { it.isNotEmpty() } ?: return options
+    if (options.any { it.value.trim() == current }) return options
+    return listOf(PermissionPresetOption(value = current, name = current)) + options
+}
+
 @Composable
 private fun PermissionPresetListBody(
     permission: SessionPermissionState,
     options: List<PermissionPresetOption>,
     onSelectPreset: (String) -> Unit,
 ) {
+    val normalizedCurrent = permission.currentPreset?.trim()?.takeIf { it.isNotEmpty() }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -150,7 +156,8 @@ private fun PermissionPresetListBody(
         }
         Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
             options.forEach { option ->
-                val isSelected = option.value == permission.currentPreset
+                // 统一去除首尾空白后匹配当前值，防止兜底置顶项被误判为未选中而重复提交。
+                val isSelected = normalizedCurrent != null && option.value.trim() == normalizedCurrent
                 PermissionPresetOptionCard(
                     option = option,
                     selected = isSelected,

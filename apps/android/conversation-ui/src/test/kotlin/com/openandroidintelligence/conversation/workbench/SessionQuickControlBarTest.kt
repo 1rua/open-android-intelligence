@@ -328,6 +328,65 @@ class SessionQuickControlBarTest {
     }
 
     @Test
+    fun permissionSwitchErrorKeepsPillAndSheetVisibleEvenWithoutPresetOrOptions() {
+        val fullError = "PERMISSION_SWITCH_FAILED: 宿主暂时拒绝修改权限模式，请稍后重试"
+        var permission by mutableStateOf(
+            SessionPermissionState(
+                currentPreset = "auto",
+                options = listOf(PermissionPresetOption("read-only", "Read-only")),
+                supported = true,
+            ),
+        )
+        mountQuickControl(
+            stateProvider = { SessionQuickControlUiState(SessionQuickControlSnapshot(permission = permission)) },
+        )
+
+        compose.onNodeWithText("替我审批").assertIsDisplayed()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_SHEET).assertIsDisplayed()
+
+        // 即使失败态暂未携带当前预设和目录，只要 supported 且存在错误，胶囊与弹层都不得静默隐藏。
+        compose.runOnIdle {
+            permission = SessionPermissionState(
+                currentPreset = null,
+                options = emptyList(),
+                busy = false,
+                supported = true,
+                error = fullError,
+            )
+        }
+        compose.waitForIdle()
+
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertIsDisplayed()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_SHEET).assertIsDisplayed()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_ERROR)
+            .assertIsDisplayed()
+            .assertTextContains(fullError)
+    }
+
+    @Test
+    fun permissionErrorAloneShowsPillAndOpensErrorSheet() {
+        val fullError = "PERMISSION_CATALOG_UNAVAILABLE: 后端未返回权限目录"
+        val permission = SessionPermissionState(
+            currentPreset = null,
+            options = emptyList(),
+            supported = true,
+            error = fullError,
+        )
+        mountQuickControl(
+            stateProvider = { SessionQuickControlUiState(SessionQuickControlSnapshot(permission = permission)) },
+        )
+
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_SHEET).assertIsDisplayed()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_ERROR)
+            .assertIsDisplayed()
+            .assertTextContains(fullError)
+    }
+
+    @Test
     fun clearingOnlyVisibleJobsListClosesJobLogSubscriptionAndSheet() {
         var closedLogCount = 0
         val clearedErrors = mutableListOf<String?>()
