@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.model.ToolCallPairing
 
 private const val LEGACY_USER_REPLAY_WINDOW_MS = 10_000L
 private const val ASSISTANT_REPLAY_TOLERANCE_MS = 5_000L
@@ -75,13 +76,80 @@ private fun isDuplicateUser(entry: TimelineEntry, last: TimelineEntry, authorita
     val sameClientId = sameClientIdentity(entry, last)
     if (authoritative) {
         if (hasDistinctNativeUserIds(entry, last)) return false
-        return sameClientId || entry.key == last.key
+        return sameClientId || entry.key == last.key || sameEphemeralUserEcho(entry, last, adjacent = true)
     }
     return sameClientId || normalizeEntryKey(entry.key) == normalizeEntryKey(last.key) || isLegacyUserReplay(entry, last)
 }
 
+/** 识别实时临时用户回显（本地占位或尚无归档序号的 ACP 临时用户行）。 */
+internal fun isEphemeralUserEcho(entry: TimelineEntry): Boolean =
+    entry.localPlaceholder || (entry.key.startsWith("remote-acp-user:") && entry.historySequence == null)
+
+/** 判定列表中某一行是否为未及时清理、已有权威用户行对应的重复临时回显。 */
+internal fun isStaleDuplicateUserEcho(entries: List<TimelineEntry>, index: Int): Boolean {
+    val candidate = entries[index]
+    if (!candidate.isUser || candidate.pendingAcceptance || !isEphemeralUserEcho(candidate)) return false
+    return entries.indices.any { otherIndex ->
+        otherIndex != index && matchesAuthoritativeUserEcho(entries, index, otherIndex, candidate, entries[otherIndex])
+    }
+}
+
+private fun matchesAuthoritativeUserEcho(
+    entries: List<TimelineEntry>,
+    echoIndex: Int,
+    otherIndex: Int,
+    echo: TimelineEntry,
+    other: TimelineEntry,
+): Boolean {
+    if (!other.isUser || isEphemeralUserEcho(other) || differentClientIds(echo, other)) return false
+    if (sameClientIdentity(echo, other)) return true
+    return sameEphemeralUserEcho(echo, other, adjacent = noTurnBoundaryBetween(entries, echoIndex, otherIndex))
+}
+
+private fun noTurnBoundaryBetween(entries: List<TimelineEntry>, firstIndex: Int, secondIndex: Int): Boolean {
+    val start = minOf(firstIndex, secondIndex) + 1
+    val end = maxOf(firstIndex, secondIndex)
+    return (start until end).all { mid ->
+        val row = entries[mid]
+        !row.isUser && row.approval == null && row.systemThreadId == null && !row.failureDiagnostic && row.text.isBlank()
+    }
+}
+
+private fun isEphemeralUserKey(key: String): Boolean =
+    key.startsWith("remote-acp-user:") || key.startsWith("local_")
+
 private fun hasDistinctNativeUserIds(first: TimelineEntry, second: TimelineEntry): Boolean =
-    !first.localPlaceholder && !second.localPlaceholder && first.key != second.key
+    !isEphemeralUserEcho(first) && !isEphemeralUserEcho(second) && first.key != second.key
+
+private fun sameEphemeralUserEcho(first: TimelineEntry, second: TimelineEntry, adjacent: Boolean): Boolean {
+    if (!isComparableEchoPair(first, second)) return false
+    val firstGen = first.generationId?.takeIf(String::isNotBlank)
+    val secondGen = second.generationId?.takeIf(String::isNotBlank)
+    if (firstGen != null && firstGen == secondGen) {
+        return !ToolCallPairing.isProvisionalGenerationId(firstGen) || adjacent
+    }
+    if (!adjacent || first.clientMessageId != null || second.clientMessageId != null) return false
+    // 仅在相邻且至少一方带归档序号、且无两个冲突权威轮次 ID 时收敛无客户端 ID 的临时回显。
+    return hasCompatibleArchiveTurn(first, second, firstGen, secondGen)
+}
+
+private fun isComparableEchoPair(first: TimelineEntry, second: TimelineEntry): Boolean =
+    !first.pendingAcceptance && !second.pendingAcceptance &&
+        isEphemeralUserEcho(first) != isEphemeralUserEcho(second) &&
+        (first.text.isNotBlank() || first.attachments.isNotEmpty()) &&
+        first.text == second.text && first.attachments == second.attachments
+
+private fun hasCompatibleArchiveTurn(
+    first: TimelineEntry,
+    second: TimelineEntry,
+    firstGen: String?,
+    secondGen: String?,
+): Boolean {
+    val hasArchive = first.historySequence != null || second.historySequence != null
+    val eitherProvisional = firstGen == null || secondGen == null ||
+        ToolCallPairing.isProvisionalGenerationId(firstGen) || ToolCallPairing.isProvisionalGenerationId(secondGen)
+    return hasArchive && eitherProvisional
+}
 
 private fun sameClientIdentity(first: TimelineEntry, second: TimelineEntry): Boolean =
     first.clientMessageId != null && first.clientMessageId == second.clientMessageId
@@ -111,11 +179,22 @@ private fun deduplicateUserIdentities(entries: List<TimelineEntry>, authoritativ
             keep[index] = false
         }
     }
-    return if (keep.all { it }) entries else entries.filterIndexed { index, _ -> keep[index] }
+    val deduped = if (keep.all { it }) entries else entries.filterIndexed { index, _ -> keep[index] }
+    return if (authoritative) collapseSameTurnEphemeralUsers(deduped) else deduped
+}
+
+private fun collapseSameTurnEphemeralUsers(entries: List<TimelineEntry>): List<TimelineEntry> {
+    val authoritativeUsers = entries.filter { it.isUser && !isEphemeralUserEcho(it) && !it.generationId.isNullOrBlank() }
+    if (authoritativeUsers.isEmpty()) return entries
+    return entries.filterNot { entry ->
+        entry.isUser && isEphemeralUserEcho(entry) && authoritativeUsers.any { auth ->
+            !differentClientIds(entry, auth) && sameEphemeralUserEcho(entry, auth, adjacent = false)
+        }
+    }
 }
 
 private fun distinctNativeIdsByClient(entries: List<TimelineEntry>): Map<String, List<String>> = entries.asSequence()
-    .filter { it.isUser && !it.localPlaceholder && it.clientMessageId != null }
+    .filter { it.isUser && !isEphemeralUserEcho(it) && it.clientMessageId != null }
     .groupBy { requireNotNull(it.clientMessageId).value }
     .mapValues { (_, rows) -> rows.map { it.key }.distinct() }
 
@@ -128,9 +207,8 @@ private fun userRowIdentity(entry: TimelineEntry, authoritative: Boolean, native
 }
 
 private fun preferUserRow(candidate: TimelineEntry, current: TimelineEntry): Boolean {
-    // 先保留已确认的行，再比较真实时间戳及正文完整度。
-    if (candidate.localPlaceholder != current.localPlaceholder) return current.localPlaceholder
-    if (current.pendingAcceptance != candidate.pendingAcceptance) return current.pendingAcceptance
+    // 先保留已确认且具归档主干顺序的用户行，避免被仅有墙钟时间的实时回显替换。
+    preferAuthoritativeUser(candidate, current)?.let { return it }
     val candidateTimed = candidate.timestamp > 0L
     val currentTimed = current.timestamp > 0L
     if (candidateTimed != currentTimed) return candidateTimed
@@ -138,6 +216,18 @@ private fun preferUserRow(candidate: TimelineEntry, current: TimelineEntry): Boo
         return candidate.timestamp < current.timestamp
     }
     return candidate.text.length > current.text.length
+}
+
+private fun preferAuthoritativeUser(candidate: TimelineEntry, current: TimelineEntry): Boolean? {
+    if (candidate.localPlaceholder != current.localPlaceholder) return current.localPlaceholder
+    if (current.pendingAcceptance != candidate.pendingAcceptance) return current.pendingAcceptance
+    val candidateArchived = candidate.historySequence != null
+    val currentArchived = current.historySequence != null
+    if (candidateArchived != currentArchived) return candidateArchived
+    val candidateEphemeral = isEphemeralUserKey(candidate.key)
+    val currentEphemeral = isEphemeralUserKey(current.key)
+    if (candidateEphemeral != currentEphemeral) return currentEphemeral
+    return null
 }
 
 private fun deduplicateAssistantGroup(group: List<TimelineEntry>, authoritative: Boolean): List<TimelineEntry> {
@@ -173,16 +263,18 @@ private fun coversStreamingRow(confirmed: TimelineEntry, current: TimelineEntry,
     if (sameLegacyKey(current, confirmed)) return true
     if (sameClientIdentity(current, confirmed)) return true
     if (differentClientIds(current, confirmed)) return false
-    if (confirmed.timestamp - current.timestamp < -ASSISTANT_REPLAY_TOLERANCE_MS) return false
-    return coversStreamingBody(confirmed, current) || isStalePlaceholder(confirmed, current)
+    // 任一方缺少真实时间戳（如零时间戳原生归档）时，不按负时间差拒绝覆盖。
+    val bothTimed = confirmed.timestamp > 0L && current.timestamp > 0L
+    if (bothTimed && confirmed.timestamp - current.timestamp < -ASSISTANT_REPLAY_TOLERANCE_MS) return false
+    return coversStreamingBody(confirmed, current) || isStalePlaceholder(confirmed, current, bothTimed)
 }
 
 private fun coversStreamingBody(confirmed: TimelineEntry, current: TimelineEntry): Boolean =
     (current.text.isNotBlank() && confirmed.text.startsWith(current.text)) ||
         (current.attachments.isNotEmpty() && current.attachments == confirmed.attachments)
 
-private fun isStalePlaceholder(confirmed: TimelineEntry, current: TimelineEntry): Boolean =
-    current.text.isBlank() && current.attachments.isEmpty() && confirmed.timestamp >= current.timestamp
+private fun isStalePlaceholder(confirmed: TimelineEntry, current: TimelineEntry, bothTimed: Boolean): Boolean =
+    current.text.isBlank() && current.attachments.isEmpty() && (!bothTimed || confirmed.timestamp >= current.timestamp)
 
 private fun reduceStreamingRows(streaming: List<TimelineEntry>, authoritative: Boolean): List<TimelineEntry> {
     val kept = mutableListOf<TimelineEntry>()
