@@ -32,7 +32,7 @@ private suspend fun RemoteConversationRepository.followConversation(id: String, 
             finishFollow(id, failure)
         } finally {
             // 清理也可能失败。释放后才唤醒等待方，避免重入时复用已结束的订阅。
-            follows.release(id, follow, failedBeforeReady = failure != null && !follow.ready.isCompleted)
+            follows.release(id, follow, failed = failure != null)
         }
         activeConversationChanged()
     }
@@ -119,7 +119,8 @@ private suspend fun RemoteConversationRepository.acceptFollowFrame(
     if (acceptFollowControl(id, frame)) return null
     if (frame.value.text("type") == "remote-stream-ready") {
         streamFailures.remove(id)
-        follows.ready(id, follow)
+        sessionNotices.remove(id)
+        follow.opened()
         sessionFollowHealth.update { it + (id to StreamHealth.LIVE) }
         activeConversationChanged()
         sharedStreamHealth.value = StreamHealth.LIVE
@@ -130,6 +131,7 @@ private suspend fun RemoteConversationRepository.acceptFollowFrame(
         acceptSessionNotice(id, it)
         return null
     }
+    if (frame.value.text("type") != "remote-stream-closed") follow.receivedData = true
     val boundary = withSessionLock(id) { acceptTurnFrames(id, sessionId, frame, incoming) }
     if (follow.ready.isCompleted) scheduleDeliveryRetry(id)
     return boundary
@@ -173,7 +175,7 @@ private fun RemoteConversationRepository.acceptSessionNotice(id: String, args: L
     val target = projection(id)
     val terminal = synchronized(target) { target.generationId?.let(target::terminal) }
     if (terminal?.failure?.containsNotice(detail) == true) return
-    sessionNotices[id] = ConversationStreamFailure(id, detail, sessionNotice = true)
+    sessionNotices[id] = ConversationStreamFailure(id, detail, sessionNotice = true, canRetry = true)
     activeConversationChanged()
 }
 
@@ -263,7 +265,8 @@ internal fun RemoteConversationRepository.recordTurnEnd(id: String, target: Remo
     if (carrier.supportsAgentQuestions && ended.newTerminal) {
         questions.settleTurn(id, target, terminal, ended.submittedGenerationId, recovered)
     }
-    if (notice?.sessionNotice == true && terminal?.failure?.containsNotice(notice.failure) == true) {
+    val succeeded = ended.newTerminal && terminal?.state == GenerationState.COMPLETED
+    if (notice != null && (succeeded || terminal?.failure?.containsNotice(notice.failure) == true)) {
         sessionNotices.remove(id, notice)
     }
     val turns = pending[id] ?: return

@@ -1,7 +1,6 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.gateway.schema.JsonValue
-import java.util.Base64
 
 /** 图片大小以解码后的文件字节计。未声明消息限额的载体不套用 ACP 的数量和总量。 */
 internal data class RemoteImageLimits(
@@ -45,7 +44,7 @@ private fun JsonValue.readLimit(key: String, ceiling: Long): Long? =
     (at(key) as? JsonValue.JNumber)?.raw?.toBigDecimalOrNull()?.coerceIn(0.toBigDecimal(), ceiling.toBigDecimal())?.toLong()
 
 /** 只汇总当前消息的内联图片。使用标准 Base64 末尾补位还原字节数，避免再解码多份大图。 */
-internal fun RemoteSessionCarrier.validateImagePayloads(content: List<JsonValue>) {
+internal fun RemoteSessionCarrier.validateImagePayloads(content: List<JsonValue>, sources: RemotePromptImages? = null) {
     val images = content.filter { it.text("type") == "image" }
     if (images.isEmpty()) return
     val limits = if (this is HarnessSessionCarrier) cachedImageLimits() else imageLimits()
@@ -53,7 +52,7 @@ internal fun RemoteSessionCarrier.validateImagePayloads(content: List<JsonValue>
     if (images.size > limits.maxImagesPerMessage) throw unsentPromptError("ATTACHMENT_COUNT_EXCEEDED")
     var total = 0L
     for (image in images) {
-        val size = validatedImageByteCount(image, limits)
+        val size = validatedImageByteCount(image, limits, sources)
         total += size
         if (size > limits.maxImageBytes || total > limits.maxMessageImageBytes) {
             throw unsentPromptError("IMAGE_TOO_LARGE")
@@ -61,10 +60,11 @@ internal fun RemoteSessionCarrier.validateImagePayloads(content: List<JsonValue>
     }
 }
 
-private fun validatedImageByteCount(image: JsonValue, limits: RemoteImageLimits): Long {
+private fun validatedImageByteCount(image: JsonValue, limits: RemoteImageLimits, sources: RemotePromptImages?): Long {
     val mediaType = image.text("mediaType") ?: image.text("mimeType")
     if (mediaType !in limits.mediaTypes) throw unsentPromptError("IMAGE_FORMAT_UNSUPPORTED")
     val data = image.text("data") ?: throw unsentPromptError("IMAGE_FORMAT_UNSUPPORTED")
+    sources?.byteCount(data)?.let { return it }
     if (data.isEmpty() || data.length % 4 != 0) throw unsentPromptError("IMAGE_FORMAT_UNSUPPORTED")
     val padding = when {
         data.endsWith("==") -> 2
@@ -75,8 +75,7 @@ private fun validatedImageByteCount(image: JsonValue, limits: RemoteImageLimits)
 }
 
 /** 三套协议都只带一份原始数据，且只写本协议允许的字段。 */
-internal fun RemoteSessionCarrier.imagePayload(bytes: ByteArray, mediaType: String, name: String): JsonValue {
-    val data = Base64.getEncoder().encodeToString(bytes)
+internal fun RemoteSessionCarrier.imagePayload(data: String, mediaType: String, name: String): JsonValue {
     return when (this) {
         is AcpSessionCarrier -> obj("type" to "image", "mimeType" to mediaType, "data" to data)
         is CodexSessionCarrier -> obj("type" to "image", "mediaType" to mediaType, "data" to data)

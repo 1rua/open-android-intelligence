@@ -31,6 +31,11 @@ internal class RemoteFollowBindings(private val scope: CoroutineScope) {
         val ready = CompletableDeferred<Unit>()
         val retryNow = CompletableDeferred<Unit>()
         lateinit var job: Job
+        private var readyAt = 0L
+        var receivedData = false
+
+        fun opened() { readyAt = System.nanoTime() }
+        fun wasStable() = receivedData || System.nanoTime() - readyAt >= 2_000_000_000L
 
         suspend fun awaitRetry() {
             if (retryDelay > 0) withTimeoutOrNull(retryDelay) { retryNow.await() }
@@ -64,7 +69,7 @@ internal class RemoteFollowBindings(private val scope: CoroutineScope) {
         }
     }
 
-    private fun retryDelay(id: String): Long = failures[id]?.let { 250L shl (it - 1).coerceAtMost(3) } ?: 0L
+    private fun retryDelay(id: String): Long = failures[id]?.takeIf { it > 0 }?.let { 250L shl (it - 1) } ?: 0L
 
     fun selected(id: String) {
         // 切回会话时中断等待，唤醒订阅的动作放在锁外。
@@ -75,20 +80,19 @@ internal class RemoteFollowBindings(private val scope: CoroutineScope) {
         binding?.retryNow?.complete(Unit)
     }
 
-    fun ready(id: String, binding: Binding) = synchronized(monitor) {
-        if (sessions[id] !== binding) return@synchronized
-        failures.remove(id)
-        // 曾经正常收流的会话可立即重开，允许一次开流失败后继续当场恢复。
-        immediateRecovery.add(id)
-    }
-
-    fun release(id: String, binding: Binding, failedBeforeReady: Boolean = false) = synchronized(monitor) {
+    fun release(id: String, binding: Binding, failed: Boolean = false) = synchronized(monitor) {
         if (sessions[id] !== binding) return@synchronized
         sessions.remove(id)
-        if (failedBeforeReady && !immediateRecovery.remove(id)) {
-            failures[id] = ((failures[id] ?: 0) + 1).coerceAtMost(4)
-        } else {
-            failures.remove(id)
+        // 仅收到就绪帧不能证明订阅稳定。首次断流可以立即恢复，连续早退才逐档退避。
+        when {
+            !failed -> failures.remove(id)
+            binding.ready.isCompleted -> {
+                immediateRecovery.add(id)
+                val previous = if (binding.wasStable()) null else failures[id]
+                failures[id] = ((previous ?: -1) + 1).coerceAtMost(4)
+            }
+            immediateRecovery.remove(id) -> failures.remove(id)
+            else -> failures[id] = ((failures[id] ?: 0) + 1).coerceAtMost(4)
         }
     }
 }

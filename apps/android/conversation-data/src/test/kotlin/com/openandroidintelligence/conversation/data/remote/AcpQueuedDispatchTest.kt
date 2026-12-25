@@ -48,11 +48,15 @@ class AcpQueuedDispatchTest {
             repo.submitBatch(conversationId, MessageBatch("batch", messages))
             val ids = messages.map { it.clientMessageId }
             assertEquals(ids, events.filter { it.delivery.state == PendingDeliveryState.QUEUED }.map { it.delivery.clientMessageId })
+            val expected = messages.map { it.text to it.attachmentIds.size }
+            assertEquals(expected, repo.pendingDeliveries(conversationId).map { it.text to it.attachmentCount })
+            assertEquals(expected, events.map { it.delivery.text to it.delivery.attachmentCount })
             host.nextFailure = RemoteRpcException("INVALID_MESSAGE", origin = RemoteRpcFailureOrigin.REMOTE)
             host.turn("completed", "external")
             runCurrent()
             assertEquals(listOf("head\ntail"), host.prompts)
             assertEquals(ids, events.filter { it.delivery.state == PendingDeliveryState.FAILED }.map { it.delivery.clientMessageId })
+            assertEquals(expected, events.takeLast(2).map { it.delivery.text to it.delivery.attachmentCount })
         } finally {
             repo.close()
         }
