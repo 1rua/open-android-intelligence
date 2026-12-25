@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.test.core.app.ApplicationProvider
@@ -102,6 +103,56 @@ class ContentResolverExtensionsTest {
             "maxImagePixels" to 100, "maxImageDimension" to 12, "mediaTypes" to types,
         )
         return HarnessSessionCarrier(E2ERpcChannel(setOf("harness.remote.v3"), limits))
+    }
+
+    @Test
+    fun `超限照片按 EXIF 方向旋转或镜像后发送并保持四角像素方向`() = runTest {
+        // 从左上到右下按行读取四角，原图依次为红、绿、蓝、白。
+        val corners = mapOf(6 to "BRWG", 8 to "GWRB", 3 to "WBGR", 2 to "GRWB",
+            4 to "BWRG", 5 to "RBGW", 7 to "WGBR", 1 to "RGBW")
+        for ((orientation, expected) in corners) {
+            val uri = register("photo-$orientation.jpg", orientedPhoto(orientation))
+            val selection = ContentResolverExtensions.resolveAttachment(resolver, uri)
+            val block = backgroundScope.prompt(harness(1024, listOf("image/png")), selection)
+            val bytes = Base64.getDecoder().decode(JsonFields.string(block, "data"))
+            val image = requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
+            try {
+                assertEquals(if (orientation >= 5) 6 to 12 else 12 to 6, image.width to image.height)
+                assertEquals(expected, image.corners())
+            } finally {
+                image.recycle()
+            }
+        }
+    }
+
+    private fun orientedPhoto(orientation: Int): ByteArray {
+        val colors = intArrayOf(Color.RED, Color.GREEN, Color.BLUE, Color.WHITE)
+        val pixels = IntArray(96 * 48) { colors[it / (96 * 24) * 2 + it % 96 / 48] }
+        val bitmap = Bitmap.createBitmap(pixels, 96, 48, Bitmap.Config.ARGB_8888)
+        val output = ByteArrayOutputStream()
+        try {
+            check(bitmap.compress(Bitmap.CompressFormat.JPEG, 100, output))
+        } finally {
+            bitmap.recycle()
+        }
+        // 在 JPEG 起始标记后插入仅含方向标签的标准大端 EXIF 段。
+        val exif = byteArrayOf(-1, -31, 0, 34) + "Exif".toByteArray() + byteArrayOf(
+            0, 0, 77, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 18, 0, 3, 0, 0, 0, 1, 0, orientation.toByte(), 0, 0, 0, 0, 0, 0,
+        )
+        val jpeg = output.toByteArray()
+        return jpeg.copyOf(2) + exif + jpeg.copyOfRange(2, jpeg.size)
+    }
+
+    private fun Bitmap.corners(): String = listOf(
+        getPixel(0, 0), getPixel(width - 1, 0), getPixel(0, height - 1), getPixel(width - 1, height - 1),
+    ).joinToString("") { color ->
+        when {
+            Color.red(color) > 200 && Color.blue(color) > 200 -> "W"
+            Color.red(color) > 200 -> "R"
+            Color.green(color) > 200 -> "G"
+            Color.blue(color) > 200 -> "B"
+            else -> "?"
+        }
     }
 
     @Test

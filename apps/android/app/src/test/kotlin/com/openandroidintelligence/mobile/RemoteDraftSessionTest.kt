@@ -1,6 +1,7 @@
 package com.openandroidintelligence.mobile
 
 import android.app.Application
+import android.content.SharedPreferences
 import com.openandroidintelligence.conversation.data.remote.RemoteModelSelection
 import com.openandroidintelligence.conversation.remote.ModelKey
 import com.openandroidintelligence.conversation.state.Loadable
@@ -34,12 +35,118 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
     private val preset = "workspace-write"
     private val created = "draft-created"
 
+    @Test fun `仅关闭通道也应取消草稿模型请求并淘汰旧身份的待确认设置`() = runBlocking {
+        openPrimary()
+        runtime.refreshModels().finish()
+        runtime.hydrateWorkspaces().finish()
+        val two = runtime.workspaceContext.value.workspaces.first { it.endpoint.key.workspaceId == "two" }
+        val started = CompletableDeferred<Unit>()
+        val stopped = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        connection.chatReply = { method, args ->
+            if (method == "session/modelCatalog") {
+                started.complete(Unit)
+                try {
+                    gate.await()
+                } finally {
+                    stopped.complete(Unit)
+                }
+            }
+            reply("harness", method, args)
+        }
+        try {
+            runtime.createSessionInWorkspace(two).finish()
+            withTimeout(TEST_TIMEOUT) { started.await() }
+            val active = requireNotNull(runtime.assistantIdentity)
+            val settings = runtime.pendingDrafts.getValue(active)
+            val oldPeer = active.copy(hostFingerprint = "old-host")
+            val oldLogin = active.copy(account = active.account.copy(epoch = active.account.epoch + 1))
+            runtime.pendingDrafts[oldPeer] = settings
+            runtime.pendingDrafts[oldLogin] = settings
+            val request = requireNotNull(runtime.draftModelWarm)
+            runtime.closeChannelOnly()
+            assertTrue(request.isCancelled)
+            withTimeout(TEST_TIMEOUT) { stopped.await() }
+            assertFalse(runtime.pendingDrafts.containsKey(oldPeer))
+            assertFalse(runtime.pendingDrafts.containsKey(oldLogin))
+            assertSame(settings, runtime.pendingDrafts[active])
+        } finally {
+            gate.complete(Unit)
+        }
+    }
+
+    @Test fun `工作区草稿发布时通知存储失败不得保留已关闭的控制器且可重试`() = runBlocking {
+        openPrimary()
+        runtime.hydrateWorkspaces().finish()
+        val two = runtime.workspaceContext.value.workspaces.first { it.endpoint.key.workspaceId == "two" }
+        val notifications = runtime.nativeConversationNotifications
+        // 模拟重新绑定通知账户时，上一批未写入的数据遇到存储故障。
+        notifications.leave()
+        val storage = object : SharedPreferences by runtime.preferences {
+            override fun edit(): SharedPreferences.Editor = error("LOCAL_SAVE_FAILED")
+        }
+        notifications.metadata["previous"] = NativeConversationNotifications.MetadataBatch(storage).apply {
+            changes["completed"] = 1L
+        }
+        try {
+            runtime.createSessionInWorkspace(two).finish()
+            assertNotNull(runtime.agentConnection.value.errorCode)
+            assertNull(runtime.controller.value)
+            assertNull(runtime.ownerConversationScope)
+            assertNull(runtime.hotRepository)
+        } finally {
+            notifications.metadata.remove("previous")
+        }
+        runtime.createSessionInWorkspace(two).finish()
+        val state = requireNotNull(runtime.controller.value).state.value
+        assertTrue(state.isOnline && state.isDraftSession)
+        assertNull(state.activeThreadId)
+    }
+
     @Test fun `DSH 草稿预选后只在新会话首发前写入模型与权限`() = runBlocking {
         verifyFirstMessage("harness", MAIN_SESSION, "session/create", "session/prompt")
         val calls = connection.channel(PRIMARY).calls
         assertEquals(created, calls.single { it.endpoint == "session/selectModel" }.args.child("request").text("sessionId"))
         assertEquals(created, calls.single { it.endpoint == "commands/execute" }.args.text("agentId"))
         assertEquals("/permission $preset", calls.single { it.endpoint == "commands/execute" }.args.text("line"))
+    }
+
+    @Test fun `跨 Agent 新建在宿主确认之前显示空白草稿且不恢复上次历史`() = runBlocking {
+        openPrimary("codex", CODEX_SESSION)
+        val codex = runtime.workspaceContext.value.workspaces.single()
+        val original = requireNotNull(runtime.controller.value)
+        withTimeout(TEST_TIMEOUT) { original.state.first { it.historyHydrated } }
+        original.flushPendingPersistence()
+        runtime.selectAgent(RemoteRuntimeRedesignTestData.agent(PRIMARY, "harness"), initialThreadId = local(MAIN_SESSION)).finish()
+        val channel = connection.channel(PRIMARY)
+        val from = channel.calls.size
+        val confirming = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        connection.chatReply = { method, args ->
+            if (method == "project/list") {
+                confirming.complete(Unit)
+                gate.await()
+            }
+            reply("codex", method, args)
+        }
+        val selection = runtime.createSessionInWorkspace(codex)
+        try {
+            withTimeout(TEST_TIMEOUT) { confirming.await() }
+            assertEquals(codex.endpoint.key, runtime.workspaceContext.value.activeWorkspace)
+            val draft = requireNotNull(runtime.controller.value)
+            assertTrue(draft.state.value.isDraftSession)
+            assertNull(draft.state.value.activeThreadId)
+            draft.editDraft("new")
+            gate.complete(Unit)
+            selection.finish()
+            assertActive(PRIMARY, "codex")
+            assertSame(draft, runtime.controller.value)
+            assertEquals("new", draft.state.value.draft)
+            assertTrue(draft.state.value.isOnline)
+            assertTrue(channel.calls.drop(from).none { it.endpoint in setOf("thread/start", "dsh/sessionHistory") })
+        } finally {
+            gate.complete(Unit)
+        }
     }
 
     @Test fun `ACP 草稿复用命令模型权限且首发跳过空历史`() = runBlocking {
@@ -92,10 +199,13 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
             assertTrue(channel.calls.drop(from).none { it.endpoint == "session/page" &&
                 it.args.child("request")?.child("address").text("sessionId") in connection.secondWorkspaceSessionIds })
             val returning = channel.calls.size
+            // 目标暂未出现在当前目录，旧检查点仍包含之前选中的会话。
+            runtime.updateLayerStates(workspaceTransform = { it.copy(workspaces = listOf(two)) })
             runtime.createSessionInWorkspace(one).finish()
             val returned = requireNotNull(runtime.controller.value)
             assertTrue(returned.state.value.isDraftSession)
             assertNull(returned.state.value.activeThreadId)
+            assertTrue(runtime.workspaceContext.value.containsWorkspace(one.endpoint.key))
             assertEquals(emptyList<RpcCall>(), channel.calls.drop(returning).filter { it.endpoint in setOf("session/create", "session/page") })
         } finally {
             gate.complete(Unit)

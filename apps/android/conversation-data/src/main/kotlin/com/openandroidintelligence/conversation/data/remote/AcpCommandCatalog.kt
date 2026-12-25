@@ -31,10 +31,10 @@ internal class AcpCommandCatalog {
 
     @Synchronized
     fun recordHistory(order: Long, value: JsonValue) {
-        if (order <= historyOrder || value.array("commands").isNullOrEmpty()) return
+        if (order <= historyOrder) return
         // 命令是可选元数据，异常条目不能破坏历史正文。
         val catalog = try {
-            RemoteCommandCatalog.decode(value)
+            RemoteCommandCatalog.decodeIfPresent(value) ?: return
         } catch (failure: RemoteSessionException) {
             GatewayLog.protocolEvidence("command.history", mapOf("code" to failure.code))
             return

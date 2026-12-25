@@ -56,7 +56,7 @@ internal class RemotePromptImages : AbstractCoroutineContextElement(Key) {
     }
 }
 
-private fun base64Length(size: Int) = (size + 2) / 3 * 4
+private fun base64Length(size: Int): Long = (size + 2L) / 3 * 4
 
 internal class ImageSource(val size: Int, private val digest: ByteArray, private val open: () -> InputStream) {
     fun digestText() = "sha256:" + digest.joinToString("") { "%02x".format(it) }
@@ -95,7 +95,7 @@ internal class RemoteTransferBody {
 
     fun append(text: String) {
         val bytes = text.toByteArray()
-        count(bytes.size)
+        count(bytes.size.toLong())
         textParts.add(bytes)
         parts.add { write -> write(bytes) }
     }
@@ -111,9 +111,10 @@ internal class RemoteTransferBody {
         parts.add(image::writeTo)
     }
 
-    private fun count(length: Int) {
+    private fun count(length: Long) {
         if (length > RemoteCarrierWire.MAX_BYTES - size) throw unsentPromptError("REMOTE_TRANSFER_TOO_LARGE")
-        size += length
+        // 只有确认未超出传输上限后，才可收窄为分片接口使用的整数。
+        size += length.toInt()
     }
 
     suspend fun sendChunks(capacity: Int, send: suspend (Int, ByteArray) -> Unit) {

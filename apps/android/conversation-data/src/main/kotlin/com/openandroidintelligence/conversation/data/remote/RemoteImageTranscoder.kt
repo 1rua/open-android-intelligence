@@ -2,6 +2,8 @@ package com.openandroidintelligence.conversation.data.remote
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.os.Build
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -57,10 +59,15 @@ private fun RemoteImageLimits.transcode(
 ): Pair<ByteArray, String> {
     val formats = listOf("image/webp", "image/jpeg", "image/png").filter { it in mediaTypes }
     if (formats.isEmpty()) throw IOException("IMAGE_FORMAT_UNSUPPORTED")
+    val orientation = open().use {
+        ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+    }
     val options = BitmapFactory.Options().apply { inSampleSize = sampleSize(header) }
     var bitmap = open().use { BitmapFactory.decodeStream(it, null, options) } ?: throw IOException("IMAGE_FORMAT_UNSUPPORTED")
     try {
+        // 限制只取最长边和总像素，交换宽高不影响缩放比。先缩小再旋转以降低峰值内存。
         if (!fits(bitmap.width, bitmap.height)) bitmap = bitmap.shrink(scaleFor(bitmap.width, bitmap.height))
+        bitmap = bitmap.oriented(orientation)
         while (true) {
             bitmap.encodeImage(formats, maxBytes)?.let { return it }
             if (maxOf(bitmap.width, bitmap.height) == 1) throw IOException("IMAGE_TOO_LARGE")
@@ -69,6 +76,26 @@ private fun RemoteImageLimits.transcode(
     } finally {
         bitmap.recycle()
     }
+}
+
+/** 编码不会保留相机的方向标签，须把旋转和镜像写入像素。 */
+private fun Bitmap.oriented(orientation: Int): Bitmap {
+    val matrix = Matrix()
+    when (orientation) {
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.setScale(1f, -1f)
+        ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+        ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(270f)
+        ExifInterface.ORIENTATION_TRANSPOSE, ExifInterface.ORIENTATION_TRANSVERSE -> {
+            matrix.setScale(-1f, 1f)
+            matrix.postRotate(if (orientation == ExifInterface.ORIENTATION_TRANSPOSE) 270f else 90f)
+        }
+        else -> return this
+    }
+    val result = Bitmap.createBitmap(this, 0, 0, width, height, matrix, false)
+    if (result !== this) recycle()
+    return result
 }
 
 /** 先限制解码内存，再按实际解码尺寸等比缩小。 */

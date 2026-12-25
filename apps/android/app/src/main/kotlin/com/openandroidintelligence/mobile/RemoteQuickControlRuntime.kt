@@ -290,7 +290,7 @@ internal class RemoteQuickControlRuntime(
     ): SessionPermissionState? {
         if (current?.supported == false && (!fromCarrier || incoming?.supported != true)) return current
         if (!accepts(Field.PERMISSION, fromCarrier)) return current
-        val options = pendingServerPermission?.permission?.options ?: current?.options.orEmpty()
+        val options = pendingServerPermission?.permission?.options?.takeIf { it.isNotEmpty() } ?: current?.options.orEmpty()
         val merged = incoming.withMissingOptions(options)
         // 失败回调之后到达的状态只更新服务端事实，错误由下一次主动重试清除。
         if (current?.busy != true) return merged?.copy(error = merged.error ?: current?.error)
@@ -411,7 +411,8 @@ internal class RemoteQuickControlRuntime(
                 active.pendingServerPermission = null
                 val current = state.snapshot.permission
                 val reported = confirmed ?: if (pending != null) pending.permission else current
-                val permission = reported.withMissingOptions(current?.options.orEmpty())
+                val options = pending?.permission?.options?.takeIf { it.isNotEmpty() } ?: current?.options.orEmpty()
+                val permission = reported.withMissingOptions(options)
                 val result = permission?.copy(busy = false, error = error ?: permission.error)
                 state.copy(snapshot = state.snapshot.copy(permission = result), permissionError = error)
             }

@@ -14,11 +14,20 @@ internal object RemoteCommandCatalog {
     private val missingMethods = setOf("METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND", "method-not-found", "-32601",
         "gateway/invocation-unavailable", "gateway/method-unavailable", "gateway/definition-unavailable")
 
-    fun decode(value: JsonValue): AgentCommandCatalog {
+    fun decode(value: JsonValue): AgentCommandCatalog =
+        decodeIfPresent(value) ?: throw RemoteSessionException("REMOTE_INVALID_COMMAND_CATALOG")
+
+    /** 历史可省略目录。并列的命令与技能分别校验后按完整触发词合并。 */
+    fun decodeIfPresent(value: JsonValue): AgentCommandCatalog? {
         val entries = (value as? JsonValue.JArray)?.items
             ?: value.array("items") ?: value.array("commands") ?: value.array("availableCommands")
-            ?: throw RemoteSessionException("REMOTE_INVALID_COMMAND_CATALOG")
-        return catalog(value, entries, CommandTrigger.SLASH)
+        val commands = entries?.let { catalog(value, it, CommandTrigger.SLASH) }
+        val skills = value.array("skills")?.let { catalog(value, it, CommandTrigger.SKILL) }
+        return when {
+            commands == null -> skills
+            skills == null -> commands
+            else -> merge(commands, skills)
+        }
     }
 
     fun decodeSkills(value: JsonValue): AgentCommandCatalog {

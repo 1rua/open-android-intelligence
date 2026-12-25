@@ -8,9 +8,12 @@ import com.openandroidintelligence.conversation.remote.ModelKey
 import com.openandroidintelligence.conversation.remote.PermissionPresetOption
 import com.openandroidintelligence.conversation.remote.SessionModelOption
 import com.openandroidintelligence.conversation.remote.SessionPermissionState
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.ports.PendingDeliveryState
+import kotlin.test.assertFailsWith
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -25,6 +28,58 @@ class RemoteDraftCreationTest : RemoteRepositoryFixture() {
 
     private val model = RemoteModelSelection(ModelKey("chosen", "hermes"))
     private val permission = SessionPermissionState("old", listOf(PermissionPresetOption("safe", "safe")), supported = true)
+
+    @Test fun `宿主返回会话后保存失败或被取消都不能把已消耗权限恢复给下一次创建`() = runTest {
+        for (cancel in listOf(false, true)) {
+            val storage = object : RemoteDraftSettings.Storage {
+                override suspend fun load() = emptyMap<String, RemoteDraftSettings.Selection>()
+                override suspend fun save(records: Map<String, RemoteDraftSettings.Selection>) {
+                    if (cancel) throw CancellationException()
+                    throw java.io.IOException()
+                }
+            }
+            val repo = RemoteConversationRepository(RepositoryTestCarrier(workspace), workspace, backgroundScope,
+                { null }, draftSettings = RemoteDraftSettings(storage))
+            try {
+                repo.metadata.rememberPermission(permission)
+                repo.metadata.selectDraftPermission("safe")
+                if (cancel) {
+                    assertFailsWith<CancellationException> { repo.createConversation(scope, "first") }
+                } else {
+                    val failure = assertFailsWith<RemoteSessionException> { repo.createConversation(scope, "first") }
+                    assertEquals("LOCAL_SAVE_FAILED", failure.code)
+                }
+                assertNull(repo.metadata.draftPermission?.currentPreset)
+                repo.createConversation(scope, "second")
+            } finally {
+                repo.close()
+            }
+        }
+    }
+
+    @Test fun `创建派发前取消或明确拒绝才恢复预选而结果未知不得复用`() = runTest {
+        var outcome = RemoteDeliveryOutcome.REJECTED
+        val host = object : RemoteSessionCarrier by RepositoryTestCarrier(workspace) {
+            override suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow =
+                throw RemoteRpcException("CREATE_FAILED", outcome)
+        }
+        val repo = RemoteConversationRepository(host, workspace, backgroundScope, { null })
+        try {
+            repo.metadata.rememberPermission(permission)
+            repo.metadata.selectDraftPermission("safe")
+            assertFailsWith<CancellationException> {
+                repo.reserveDraftCreation().createConversation(scope, "local") { throw CancellationException() }
+            }
+            assertEquals("safe", repo.metadata.draftPermission?.currentPreset)
+            assertFailsWith<RemoteRpcException> { repo.createConversation(scope, "rejected") }
+            assertEquals("safe", repo.metadata.draftPermission?.currentPreset)
+            outcome = RemoteDeliveryOutcome.UNKNOWN
+            assertFailsWith<RemoteRpcException> { repo.createConversation(scope, "unknown") }
+            assertNull(repo.metadata.draftPermission?.currentPreset)
+        } finally {
+            repo.close()
+        }
+    }
 
     @Test fun `权限未确认时阻止首发且只重试尚未确认的选项`() = runTest {
         val base = RepositoryTestCarrier(workspace)

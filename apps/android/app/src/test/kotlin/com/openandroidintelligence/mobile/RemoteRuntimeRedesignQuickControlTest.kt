@@ -100,6 +100,49 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
     }
 
     @Test
+    fun `权限切换中收到新目录再收到仅模式推送时无目录的成功回执保留新选项`() = runBlocking {
+        openPrimary()
+        val channel = connection.channel(PRIMARY)
+        val control = channel.awaitStream("session/control")
+        awaitQuick { it.snapshot.permission?.options?.size == 2 }
+        val waiting = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        connection.chatReply = { method, _ ->
+            when (method) {
+                "commands/execute" -> {
+                    waiting.complete(Unit)
+                    release.await()
+                    obj("result" to obj("kind" to "success", "currentValue" to "danger-full-access"))
+                }
+                "session/projections" -> obj("values" to obj())
+                else -> null
+            }
+        }
+        val request = runtime.selectPermissionPreset("danger-full-access")
+        try {
+            withTimeout(TEST_TIMEOUT) { waiting.await() }
+            val options = listOf("read-only", "danger-full-access", "workspace-write")
+            val directory = obj("currentValue" to "workspace-write", "options" to options.map { obj("value" to it) })
+            channel.emitFrame(control, obj("type" to "projection", "sessionId" to MAIN_SESSION,
+                "key" to "permissions", "value" to directory))
+            channel.emitFrame(control, obj("type" to "projection", "sessionId" to MAIN_SESSION, "changes" to listOf(
+                obj("key" to "permissions", "val" to obj("currentValue" to "read-only")),
+                obj("key" to "todos", "val" to todos("received")),
+            )))
+            val pending = awaitQuick { it.snapshot.tasks.singleOrNull()?.content == "received" }
+            assertTrue(pending.snapshot.permission?.busy == true)
+            assertEquals("workspace-write", pending.snapshot.permission?.currentPreset)
+            release.complete(Unit)
+            request.finish()
+            val result = runtime.quickControlState.value.snapshot.permission
+            assertEquals("danger-full-access", result?.currentPreset)
+            assertEquals(options, result?.options?.map { it.value })
+        } finally {
+            release.complete(Unit)
+        }
+    }
+
+    @Test
     fun `首次进入会话时稍后返回的权限目录也能显示全部选项`(): Unit = runBlocking {
         val catalogRequested = CompletableDeferred<Unit>()
         val releaseCatalog = CompletableDeferred<Unit>()
