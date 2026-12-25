@@ -27,6 +27,7 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
@@ -106,7 +107,7 @@ internal data class RemoteSubmission(val message: OutgoingMessage, val drafts: L
 internal class RemoteDeliveryQueue {
     private var messages = linkedMapOf<String, RemoteSubmission>()
     private var head: QueuedSubmission? = null
-    private var preparingDirect: String? = null
+    private var preparingDirect: Pair<String, Deferred<MessageAcceptance>>? = null
     private var delayToken: Any? = null
     private var busyRetries = 0
 
@@ -128,9 +129,9 @@ internal class RemoteDeliveryQueue {
 
     /** 首条消息读取附件期间还没有轮次，先占住本会话的发送位置。 */
     @Synchronized
-    fun beginDirect(key: String): Boolean {
+    fun beginDirect(key: String, receipt: Deferred<MessageAcceptance>): Boolean {
         if (preparingDirect != null || messages.isNotEmpty()) return false
-        preparingDirect = key
+        preparingDirect = key to receipt
         return true
     }
 
@@ -138,13 +139,10 @@ internal class RemoteDeliveryQueue {
     fun endDirect() { preparingDirect = null }
 
     @Synchronized
-    fun existingReceipt(key: String): MessageAcceptance? {
-        val mode = when {
-            key in messages -> MessageDeliveryMode.QUEUE
-            key == preparingDirect -> MessageDeliveryMode.NORMAL
-            else -> return null
-        }
-        return MessageAcceptance(key, key, delivery = mode, authoritative = false)
+    fun existingReceipt(key: String): Deferred<MessageAcceptance>? {
+        preparingDirect?.takeIf { it.first == key }?.let { return it.second }
+        if (key !in messages) return null
+        return CompletableDeferred(MessageAcceptance(key, key, delivery = MessageDeliveryMode.QUEUE, authoritative = false))
     }
 
     @Synchronized

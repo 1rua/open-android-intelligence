@@ -24,24 +24,39 @@ internal suspend fun RemoteConversationRepository.submitMessageInternal(
         head.beginPreparation()
         return prepareAndSubmit(conversationId, head.submission, recovery, head)
     }
-    val queue = held.computeIfAbsent(conversationId) { RemoteDeliveryQueue() }
-    val queued = withSessionLock(conversationId) {
-        // 重入时复用本地受理信息，不能在上一轮结束后再次派发同一请求。
-        val active = pending[conversationId]?.let { turns -> synchronized(turns) { turns[submission.key] } }
-        active?.let { return@withSessionLock it.provisionalAcceptance() }
+    return admitSubmission(conversationId, submission, recovery, mustQueue = false)
+}
+
+/** 在会话锁内只登记发送位置。重入方在锁外等待原请求，允许附件读取方继续进入派发边界。 */
+private suspend fun RemoteConversationRepository.admitSubmission(
+    id: String, submission: RemoteSubmission, recovery: RemoteRecoveryDispatch?, mustQueue: Boolean,
+): MessageAcceptance {
+    val queue = held.computeIfAbsent(id) { RemoteDeliveryQueue() }
+    val direct = CompletableDeferred<MessageAcceptance>()
+    val receipt = withSessionLock(id) {
+        current()
         queue.existingReceipt(submission.key)?.let { return@withSessionLock it }
-        if (!queueBlocked(conversationId) && queue.beginDirect(submission.key)) null
-        else enqueueMessage(conversationId, submission)
+        val active = pending[id]?.let { turns -> synchronized(turns) { turns[submission.key] } }
+        if (active != null) return@withSessionLock CompletableDeferred(active.provisionalAcceptance())
+        if (!queueBlocked(id)) {
+            if (mustQueue) throw unsentPromptError("STEERING_UNSUPPORTED")
+            if (queue.beginDirect(submission.key, direct)) return@withSessionLock null
+        }
+        CompletableDeferred(enqueueMessage(id, submission))
     }
-    if (queued != null) {
-        scheduleDeliveryRetry(conversationId)
-        return queued
+    if (receipt != null) {
+        scheduleDeliveryRetry(id)
+        return receipt.await()
     }
     try {
-        return prepareAndSubmit(conversationId, submission, recovery, null)
+        // 只转交原结果，取消和异常仍由首个调用方接收。
+        return runCatching { prepareAndSubmit(id, submission, recovery, null) }
+            .onSuccess { direct.complete(it) }
+            .onFailure { direct.completeExceptionally(it) }
+            .getOrThrow()
     } finally {
         queue.endDirect()
-        scheduleDeliveryRetry(conversationId)
+        scheduleDeliveryRetry(id)
     }
 }
 
@@ -91,7 +106,8 @@ internal suspend fun RemoteConversationRepository.steerMessageInternal(
     current()
     val message = submission.message
     if (SessionCapability.STEER !in carrier.capabilities || message.attachmentIds.isNotEmpty()) {
-        return queueUnsupportedSteer(conversationId, submission)
+        validateSubmission(conversationId, message)
+        return admitSubmission(conversationId, submission, null, mustQueue = true)
     }
     val target = projection(conversationId)
     val generation = target.steerGeneration() ?: throw RemoteSessionException("NO_RUNNING_GENERATION")
@@ -111,23 +127,11 @@ private fun RemoteTimelineProjection.steerGeneration(): String? = synchronized(t
     generationId?.takeIf { terminal(it) == null && generationState.holdsRemoteQueue }
 }
 
-/** 旧窗口仍可能发出引导请求。仅当轮次仍在进行中时，将其安全转入本机队列。 */
-private suspend fun RemoteConversationRepository.queueUnsupportedSteer(
-    id: String, submission: RemoteSubmission,
-): MessageAcceptance {
-    validateSubmission(id, submission.message)
-    return withSessionLock(id) {
-        current()
-        if (!queueBlocked(id)) throw unsentPromptError("STEERING_UNSUPPORTED")
-        enqueueMessage(id, submission)
-    }
-}
-
 private suspend fun RemoteConversationRepository.enqueueMessage(
     id: String, submission: RemoteSubmission, first: Boolean = false,
 ): MessageAcceptance {
     // 会话锁内先提交排队回执，全部成功后才向派发协程开放本批消息。
-    submission.drafts.forEach { publish(id, it.queueAdmission(id, clock())) }
+    publishQueueAdmissions(submission.drafts.map { it.queueAdmission(id, clock()) })
     currentCoroutineContext().ensureActive()
     return held.computeIfAbsent(id) { RemoteDeliveryQueue() }.enqueue(submission, first)
 }

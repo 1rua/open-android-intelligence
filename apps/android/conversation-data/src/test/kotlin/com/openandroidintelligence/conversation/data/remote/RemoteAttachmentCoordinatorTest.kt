@@ -413,6 +413,23 @@ class RemoteAttachmentCoordinatorTest : RemoteRepositoryFixture() {
     }
 
     @Test
+    fun `只有起止标记却没有扫描数据的JPEG不得直接发送`() = runTest {
+        val bytes = "ffd8ffc0000b080001000101011100ffdaffd9".chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val failure = assertFailsWith<RemoteSessionException> {
+            backgroundScope.imageContent(CodexSessionCarrier(ImageChannel()), bytes, "image/jpeg")
+        }
+        assertEquals("IMAGE_FORMAT_UNSUPPORTED", failure.code)
+    }
+
+    @Test
+    fun `含空注释扩展的合法GIF保留原始字节`() = runTest {
+        val bytes = "47494638396101000100800000000000ffffff21fe002c00000000010001000002014c003b"
+            .chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val content = backgroundScope.imageContent(CodexSessionCarrier(ImageChannel()), bytes, "image/gif")
+        assertArrayEquals(bytes, Base64.getDecoder().decode(content.single().requiredText("data")))
+    }
+
+    @Test
     fun `图片格式按真实字节识别且不会破坏动图`() = runTest {
         val gif = Base64.getDecoder().decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
         val block = backgroundScope.imageContent(CodexSessionCarrier(ImageChannel()), gif, "image/png").single()

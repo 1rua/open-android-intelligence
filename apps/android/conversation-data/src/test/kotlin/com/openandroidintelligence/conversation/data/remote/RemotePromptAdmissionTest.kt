@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
+import com.openandroidintelligence.conversation.ports.MessageBatch
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PendingDeliveryState
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
@@ -24,6 +25,50 @@ class RemotePromptAdmissionTest : RemoteRepositoryFixture() {
     private val workspace = RemoteWorkspace(AgentEndpoint(key("workspace"), "工作区"), "/workspace")
     private val first = OutgoingMessage(ClientMessageId("first"), "first")
     private val next = OutgoingMessage(ClientMessageId("next"), "next")
+
+    @Test fun `同一请求在首条读取附件时重入也要等到真实失败`() = runTest {
+        val host = RepositoryTestCarrier(workspace)
+        val wait = CompletableDeferred<Unit>()
+        val repo = RemoteConversationRepository(host, workspace, backgroundScope, { local },
+            attachmentContent = { _, _ -> wait.await(); throw IOException("读取失败") })
+        val message = first.copy(attachmentIds = listOf("file"))
+        try {
+            val original = async { assertFailsWith<RemoteSessionException> { repo.submitMessage(message) } }
+            runCurrent()
+            val duplicate = async { assertFailsWith<RemoteSessionException> { repo.submitMessage(message) } }
+            runCurrent()
+            wait.complete(Unit)
+            assertEquals(original.await().code, duplicate.await().code)
+            assertEquals(emptyList<Any>(), repo.pendingDeliveries(local))
+            assertEquals(emptyList<Any>(), host.prompts)
+        } finally {
+            wait.complete(Unit)
+            repo.close()
+        }
+    }
+
+    @Test fun `批次第二条排队回执落盘失败不能提前对外发布第一条`() = runTest {
+        val host = RepositoryTestCarrier(workspace).apply { promptResult = { obj("generationId" to "turn") } }
+        val events = mutableListOf<VerifiedConversationEvent.PendingDeliveryUpdated>()
+        val last = OutgoingMessage(ClientMessageId("last"), "last")
+        val repo = RemoteConversationRepository(host, workspace, backgroundScope, { local }, commitEvent = { event, _ ->
+            if (event is VerifiedConversationEvent.PendingDeliveryUpdated && event.delivery.clientMessageId == last.clientMessageId) {
+                throw IOException("写入失败")
+            }
+        }, onEvent = { _, event -> if (event is VerifiedConversationEvent.PendingDeliveryUpdated) events += event })
+        try {
+            repo.submitMessage(first)
+            runCurrent()
+            assertFailsWith<IOException> { repo.submitBatch(local, MessageBatch("batch", listOf(next, last))) }
+            assertEquals(emptyList<Any>(), events)
+            assertEquals(emptyList<Any>(), repo.pendingDeliveries(local))
+            host.end("turn")
+            runCurrent()
+            assertEquals(listOf("first"), host.texts())
+        } finally {
+            repo.close()
+        }
+    }
 
     @Test fun `排队回执落盘失败或调用被取消后不得偷偷派发`() = runTest {
         for (cancel in listOf(false, true)) {
