@@ -219,4 +219,55 @@ class StateViewsTest {
         assertTrue(formatAttachmentSize(1024 * 1024).contains("1.0 MB"))
         assertTrue(formatAttachmentSize(5 * 1024 * 1024).contains("5.0 MB"))
     }
+
+    @Test
+    fun validationAndSteeringErrorCodesHaveDistinctChineseGuidance() {
+        val codes = listOf(
+            "IMAGE_FORMAT_UNSUPPORTED",
+            "IMAGE_TOO_LARGE",
+            "IMAGE_DIMENSIONS_INVALID",
+            "ATTACHMENT_COUNT_EXCEEDED",
+            "MESSAGE_TEXT_TOO_LONG",
+            "IMAGE_ATTACHMENT_UNSUPPORTED",
+            "STEERING_UNSUPPORTED",
+        )
+        val fallback = "FALLBACK_SENTINEL"
+        val messages = codes.map { code ->
+            val text = context.readableFailure("SEND_FAILED:$code", fallback)
+            assertTrue("错误码 $code 必须命中独立文案而非兜底", text != fallback && text.isNotBlank())
+            assertTrue("错误码 $code 不得原样暴露给用户：$text", !text.contains(code))
+            text
+        }
+        assertEquals("7 个错误码文案必须互不相同", codes.size, messages.toSet().size)
+        val queueOnly = context.getString(UiR.string.conv_composer_queue_only_hint)
+        val attachQueueOnly = context.getString(UiR.string.conv_composer_queue_only_attachments_hint)
+        assertTrue(queueOnly.isNotBlank() && attachQueueOnly.isNotBlank() && queueOnly != attachQueueOnly)
+    }
+
+    @Test
+    @Config(qualifiers = "en-rUS")
+    fun validationAndSteeringErrorCodesHaveDistinctEnglishGuidance() {
+        val codes = listOf(
+            "IMAGE_FORMAT_UNSUPPORTED",
+            "IMAGE_TOO_LARGE",
+            "IMAGE_DIMENSIONS_INVALID",
+            "ATTACHMENT_COUNT_EXCEEDED",
+            "MESSAGE_TEXT_TOO_LONG",
+            "IMAGE_ATTACHMENT_UNSUPPORTED",
+            "STEERING_UNSUPPORTED",
+        )
+        val fallback = "FALLBACK_SENTINEL"
+        val messages = codes.map { code ->
+            val text = context.readableFailure("SEND_FAILED:$code", fallback)
+            assertTrue("English copy for $code must not fall back", text != fallback && text.isNotBlank())
+            assertTrue("English copy for $code must not leak raw code: $text", !text.contains(code))
+            assertTrue("English copy for $code must not contain Chinese: $text", text.none { it in '\u4e00'..'\u9fff' })
+            text
+        }
+        assertEquals("All 7 English messages must be distinct", codes.size, messages.toSet().size)
+        val queueOnly = context.getString(UiR.string.conv_composer_queue_only_hint)
+        val attachQueueOnly = context.getString(UiR.string.conv_composer_queue_only_attachments_hint)
+        assertTrue(queueOnly.isNotBlank() && attachQueueOnly.isNotBlank() && queueOnly != attachQueueOnly)
+        assertTrue(listOf(queueOnly, attachQueueOnly).all { hint -> hint.none { it in '\u4e00'..'\u9fff' } })
+    }
 }

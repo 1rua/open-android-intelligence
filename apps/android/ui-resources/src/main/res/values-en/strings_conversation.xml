@@ -94,4 +94,13 @@
     <string name="agent_question_bridge_payload_too_large">This answer is too large to send from the assistant. You can answer in the main app.</string>
     <string name="conv_state_reading_progress_read_failed">Could not restore your last reading position. You can still read the conversation.</string>
     <string name="conv_state_reading_progress_write_failed">Could not save your reading position. You may need to reread part of the conversation next time.</string>
+    <string name="conv_composer_queue_only_hint">This conversation only supports queueing; your message will be sent after the current turn.</string>
+    <string name="conv_composer_queue_only_attachments_hint">Messages with attachments only support queueing and will be sent after the current turn.</string>
+    <string name="conv_state_steering_unsupported">Live steering is not supported in this conversation. Queue your message for the next turn instead.</string>
+    <string name="conv_state_image_format_unsupported">This image format is not supported. Choose a common format such as PNG, JPEG, or WebP and try again.</string>
+    <string name="conv_state_image_too_large">This image is too large. Compress or resize it and try again.</string>
+    <string name="conv_state_image_dimensions_invalid">This image has invalid or unsupported dimensions. Crop or choose another image and try again.</string>
+    <string name="conv_state_attachment_count_exceeded">Too many attachments for one message. Remove some attachments and try again.</string>
+    <string name="conv_state_message_text_too_long">This message is too long. Shorten it or split it into multiple messages.</string>
+    <string name="conv_state_image_attachment_unsupported">This agent does not support image attachments. Send text only or switch to an agent that supports images.</string>
 </resources>

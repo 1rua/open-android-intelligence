@@ -157,6 +157,11 @@ class WorkbenchController(
         rename: Boolean, approvals: Boolean, unarchive: Boolean = false) =
         session.updateRemoteCapabilities(online, send, delete, archive, rename, approvals, unarchive)
 
+    /** 更新远端能力并同步运行中引导开关；旧 7 参重载保留二进制兼容并维持既有引导能力。 */
+    fun updateRemoteCapabilities(online: Boolean, send: Boolean, delete: Boolean, archive: Boolean,
+        rename: Boolean, approvals: Boolean, unarchive: Boolean = false, steer: Boolean) =
+        session.updateRemoteCapabilities(online, send, delete, archive, rename, approvals, unarchive, steer)
+
     /** 所有会话中尚未完成的发送，包含网关确认前的请求。 */
     val hasActiveWork: StateFlow<Boolean> get() = session.hasActiveWork
 

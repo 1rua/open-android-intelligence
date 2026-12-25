@@ -59,10 +59,30 @@ private suspend fun WorkbenchSession.applyWithCommitRetry(event: VerifiedConvers
             // 重试时投影可能已推进，仍须补齐落盘和标记。
             if (storageFailures > 0 && event.eventId !in handledEventIds) commitHandledEvent(event.eventId)
         }
-        val failure = result.exceptionOrNull() ?: break
+        val failure = result.exceptionOrNull()
+        if (failure == null) {
+            // 瞬时落盘重试成功后立即恢复流健康态，并仅清除本地保存失败提示。
+            if (storageFailures > 0) recoverAfterCommitRetry()
+            break
+        }
         storageFailures++
         reportEventFailure(failure, storageFailures)
         delay((250L shl (storageFailures - 1)).coerceAtMost(1000L))
+    }
+}
+
+private fun WorkbenchSession.recoverAfterCommitRetry() {
+    val observed = (streamHealthSource?.streamHealth as? kotlinx.coroutines.flow.StateFlow<*>)
+        ?.value as? com.openandroidintelligence.conversation.model.StreamHealth
+        ?: observedStreamHealth
+    val authoritativeHealth = observed
+        ?.takeUnless { it == com.openandroidintelligence.conversation.model.StreamHealth.IDLE }
+        ?: com.openandroidintelligence.conversation.model.StreamHealth.LIVE
+    mutableState.update { state ->
+        state.copy(
+            streamHealth = authoritativeHealth,
+            notice = state.notice?.takeUnless { it.startsWith("LOCAL_SAVE_FAILED:") },
+        )
     }
 }
 

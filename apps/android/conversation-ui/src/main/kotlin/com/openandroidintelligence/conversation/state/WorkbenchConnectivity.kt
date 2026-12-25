@@ -20,20 +20,25 @@ private fun WorkbenchSession.onRemoteConnectivityChanged(online: Boolean, recove
 }
 
 internal fun WorkbenchSession.updateRemoteCapabilities(online: Boolean, send: Boolean, delete: Boolean, archive: Boolean,
-    rename: Boolean, approvals: Boolean, unarchive: Boolean = false) {
-    if (closed || retiring || remoteConversationOnline == online && remoteSendSupported == send &&
-        supportsConversationDelete == delete && supportsConversationArchive == archive &&
-        supportsConversationRename == rename && supportsApprovalCards == approvals &&
-        supportsConversationUnarchive == unarchive) return
-    GatewayLog.protocolEvidence("conversation.connection",mapOf("wasOnline" to remoteConversationOnline,"online" to online,"canSend" to send))
+    rename: Boolean, approvals: Boolean, unarchive: Boolean = false, steer: Boolean = supportsSteering) {
+    if (closed || retiring || capabilitiesUnchanged(online, send, delete, archive, rename, approvals, unarchive, steer)) return
+    GatewayLog.protocolEvidence("conversation.connection",mapOf("wasOnline" to remoteConversationOnline,"online" to online,"canSend" to send,"canSteer" to steer))
     remoteSendSupported = send
     supportsConversationDelete = delete
     supportsConversationArchive = archive
     supportsConversationRename = rename
     supportsConversationUnarchive = unarchive
     supportsApprovalCards = approvals
+    supportsSteering = steer
     onRemoteConnectivityChanged(online, null, recoverOnConnect = true)
 }
+
+private fun WorkbenchSession.capabilitiesUnchanged(online: Boolean, send: Boolean, delete: Boolean, archive: Boolean,
+    rename: Boolean, approvals: Boolean, unarchive: Boolean, steer: Boolean): Boolean =
+    remoteConversationOnline == online && remoteSendSupported == send &&
+        supportsConversationDelete == delete && supportsConversationArchive == archive &&
+        supportsConversationRename == rename && supportsApprovalCards == approvals &&
+        supportsConversationUnarchive == unarchive && supportsSteering == steer
 
 internal fun WorkbenchSession.dismissNotice() {
     update { it.copy(notice = null) }
