@@ -71,6 +71,7 @@ class WorkbenchController(
     /** 发送记录可借用宿主镜像，工作台 checkpoint 及镜像关闭仍由持有者管理。 */
     sendAtomPersistence: WorkbenchPersistence? = persistence,
     readingProgressStore: ConversationReadingProgressStore? = null,
+    supportsSteering: Boolean = true,
 ) : AutoCloseable {
     data class ReplyTimeouts(
         // 首段回复超时先重读时间线，仍没有终态则结束等待。
@@ -125,6 +126,7 @@ class WorkbenchController(
         initialOnline = initialOnline,
         sendAtomPersistence = sendAtomPersistence,
         readingProgress = readingProgressStore ?: ConversationReadingProgressStore(scopeFactory(), dispatcher = persistenceDispatcher),
+        supportsSteering = supportsSteering,
     )
 
     val state: StateFlow<WorkbenchUiState> get() = session.state
