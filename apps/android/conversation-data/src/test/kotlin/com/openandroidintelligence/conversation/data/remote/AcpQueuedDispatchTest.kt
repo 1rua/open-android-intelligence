@@ -79,6 +79,9 @@ class AcpQueuedDispatchTest {
             runCurrent()
             assertEquals(listOf(head.text), host.prompts)
             assertTrue(host.transfers.isEmpty())
+            // 首条已派发但尚未结束，重复的引导降级不能再把同一条插入队尾。
+            repo.steerMessage(conversationId, head.copy(delivery = MessageDeliveryMode.STEER))
+            assertEquals(listOf(tail.clientMessageId), repo.queuedIds())
             host.turn("completed", "head-turn")
             runCurrent()
             assertEquals(listOf(head.text, tail.text), host.prompts)

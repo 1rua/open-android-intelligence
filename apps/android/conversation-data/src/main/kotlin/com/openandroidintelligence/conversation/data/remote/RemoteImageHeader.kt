@@ -176,7 +176,7 @@ private fun java.nio.ByteBuffer.hasGifFrame(): Boolean {
     if (!skipGifTable(screen = true)) return false
     while (hasRemaining()) {
         when (get().toInt()) {
-            0x21 -> if (!advance(1) || !skipGifBlocks()) return false
+            0x21 -> if (!advance(1) || !skipGifBlocks(allowEmpty = true)) return false
             0x2c -> return readGifImage()
             else -> return false
         }
@@ -194,8 +194,8 @@ private fun java.nio.ByteBuffer.skipGifTable(screen: Boolean = false): Boolean {
     return advance(tableSize + if (screen) 2 else 0)
 }
 
-private fun java.nio.ByteBuffer.skipGifBlocks(): Boolean {
-    var data = false
+private fun java.nio.ByteBuffer.skipGifBlocks(allowEmpty: Boolean = false): Boolean {
+    var data = allowEmpty
     while (hasRemaining()) {
         val size = get().toInt() and 255
         if (size == 0) return data
@@ -211,12 +211,42 @@ private fun java.nio.ByteBuffer.advance(count: Int): Boolean {
     return true
 }
 
+/** 跳过元数据中的缩略图，验证扫描头长度和首段压缩像素，不能仅靠两个标记认定为有效。 */
 private fun ByteArray.hasJpegScan(): Boolean {
-    var scan = false
-    for (index in 1 until size) {
-        if (this[index - 1] != 0xff.toByte()) continue
-        if (this[index] == 0xda.toByte()) scan = true
-        if (scan && this[index] == 0xd9.toByte()) return true
+    val input = java.nio.ByteBuffer.wrap(this)
+    input.position(2)
+    while (input.remaining() >= 4) {
+        if (input.get() != 0xff.toByte()) return false
+        val marker = input.nextMarker()
+        if (marker == 1 || marker in 0xd0..0xd7) continue
+        val length = input.skipJpegSegment(marker) ?: return false
+        if (marker == 0xda) return length >= 8 && input.hasScanData()
+    }
+    return false
+}
+
+private fun java.nio.ByteBuffer.skipJpegSegment(marker: Int): Int? {
+    if (remaining() < 2 || marker == 0xd9) return null
+    val length = short.toInt() and 0xffff
+    return length.takeIf { it >= 2 && advance(it - 2) }
+}
+
+private fun java.nio.ByteBuffer.nextMarker(): Int {
+    while (hasRemaining()) {
+        val marker = get().toInt() and 255
+        if (marker != 255) return marker
+    }
+    return -1
+}
+
+private fun java.nio.ByteBuffer.hasScanData(): Boolean {
+    val firstByte = position()
+    while (remaining() > 1) {
+        if (get() != 0xff.toByte()) continue
+        val markerOffset = position() - 1
+        val marker = nextMarker()
+        if (marker == 0xd9) return markerOffset > firstByte
+        if (markerOffset == firstByte && marker != 0) return false
     }
     return false
 }

@@ -307,6 +307,17 @@ internal suspend fun RemoteConversationRepository.publish(id: String, event: Ver
     eventSubscribers.publish(event)
 }
 
+/** 合并批次的排队回执全部提交后再通知窗口，避免后续提交失败时出现半批排队消息。 */
+internal suspend fun RemoteConversationRepository.publishQueueAdmissions(events: List<VerifiedConversationEvent.PendingDeliveryUpdated>) {
+    eventSubscribers.observeOnEvent {
+        events.forEach { commitWithRetry(it, checkpoint = true) }
+        current()
+        currentCoroutineContext().ensureActive()
+        events.forEach { onEvent(workspace.endpoint.key, it) }
+    }
+    events.forEach { eventSubscribers.publish(it) }
+}
+
 private suspend fun RemoteConversationRepository.acceptRepositoryEvent(event: VerifiedConversationEvent, checkpoint: Boolean) {
     eventSubscribers.observeOnEvent {
         commitWithRetry(event, checkpoint)
