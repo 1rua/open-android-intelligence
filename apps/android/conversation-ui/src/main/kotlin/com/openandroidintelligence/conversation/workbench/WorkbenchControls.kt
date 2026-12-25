@@ -251,7 +251,10 @@ internal fun ConversationWelcome(
             if (commands.isNotEmpty()) {
                 Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
                     commands.take(3).forEach { command ->
-                        AssistChip(onClick = { onSelectCommand(command.command) }, label = { Text("/${command.command}") })
+                        AssistChip(
+                            onClick = { onSelectCommand(command.command) },
+                            label = { Text(normalizeCommandPrefix(command.command)) },
+                        )
                     }
                 }
             } else if (onCreate == null) {

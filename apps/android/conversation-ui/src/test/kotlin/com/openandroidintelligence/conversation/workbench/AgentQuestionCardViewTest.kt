@@ -154,6 +154,51 @@ class AgentQuestionCardViewTest {
         status.assertTextContains("已取消")
     }
 
+    @Test fun `单选自定义答案在连接不支持卡片回答时禁用并保留草稿与取消入口`() {
+        val offer = card(
+            AgentQuestionItem(
+                id = "choice",
+                prompt = "请选择目标环境",
+                options = listOf(AgentQuestionOption("staging", "预发布")),
+            ),
+        ).copy(canCancel = true)
+        var current by mutableStateOf(offer)
+        val actions = mutableListOf<AgentQuestionAction>()
+        render({ current }) { _, _, action -> actions += action }
+
+        compose.onNodeWithTag(AgentQuestionCardTags.customChoice("choice")).performScrollTo().performClick()
+        val input = compose.onNodeWithTag(AgentQuestionCardTags.customInput("choice"))
+        input.performScrollTo().performTextInput("沙箱集群")
+        compose.onNodeWithTag(AgentQuestionCardTags.SUBMIT).assertIsEnabled()
+
+        // 模拟旧 Host 拒收自定义答案并回传不支持标志。
+        compose.runOnIdle { current = offer.copy(replyUnsupported = true) }
+        compose.onNodeWithTag(AgentQuestionCardTags.STATUS).assertTextContains("当前连接不支持通过卡片回答")
+        compose.onNodeWithTag(AgentQuestionCardTags.SUBMIT).assertDoesNotExist()
+        compose.onNodeWithText("预发布").assertIsNotEnabled()
+        input.assertIsNotEnabled().assertTextContains("沙箱集群")
+        compose.onNodeWithTag(AgentQuestionCardTags.CANCEL).performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(listOf(AgentQuestionAction.Cancel), actions) }
+    }
+
+    @Test fun `多选带自定义输入在连接不支持卡片回答时全部禁用且隐藏提交按钮`() {
+        val offer = card(
+            AgentQuestionItem(
+                id = "multi",
+                prompt = "需要包含哪些检查？",
+                options = listOf(AgentQuestionOption("lint", "静态检查")),
+                multiple = true,
+            ),
+        ).copy(replyUnsupported = true, canCancel = false)
+        render({ offer }) { _, _, _ -> }
+
+        compose.onNodeWithTag(AgentQuestionCardTags.STATUS).assertTextContains("当前连接不支持通过卡片回答")
+        compose.onNodeWithTag(AgentQuestionCardTags.SUBMIT).assertDoesNotExist()
+        compose.onNodeWithTag(AgentQuestionCardTags.CANCEL).assertDoesNotExist()
+        compose.onNodeWithText("静态检查").assertIsNotEnabled()
+        compose.onNodeWithTag(AgentQuestionCardTags.customInput("multi")).assertIsNotEnabled()
+    }
+
     private fun card(vararg items: AgentQuestionItem) = AgentQuestionCard(
         AgentQuestionId("question-1"), "thread-1", AgentQuestionForm(questions = items.toList()),
         requestedAt = 2L, canSubmit = true,

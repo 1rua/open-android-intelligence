@@ -42,20 +42,59 @@ import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
 import com.openandroidintelligence.ui.resources.R as UiR
 
+/** 命令触发词类型：行首斜杠命令或行首/空白后的技能命令。 */
+enum class CommandTriggerKind { SLASH, SKILL }
+
+/** 输入草稿中处于活跃状态的命令触发词及其替换区间。 */
+data class ActiveCommandToken(
+    val kind: CommandTriggerKind,
+    val prefix: String,
+    val startIndex: Int,
+    val endIndex: Int,
+)
+
+/** 规范化命令/技能前缀：保留已有 `/` 或 `$`，均缺失时补 `/`（兼容旧目录项）。 */
+internal fun normalizeCommandPrefix(command: String): String =
+    if (command.startsWith("/") || command.startsWith("$")) command else "/$command"
+
+/**
+ * 解析输入框中当前活跃的命令触发词：
+ * 1. 优先识别末尾（最后一个空白之后，或整串）以 `$` 开头的技能命令，忽略词中 `$`；
+ * 2. 无尾部 `$` 触发词时，若行首为 `/`，提取首个空白前的斜杠命令前缀。
+ */
+fun activeCommandToken(query: String): ActiveCommandToken? {
+    if (query.isEmpty()) return null
+    val tailStart = query.indexOfLast { it.isWhitespace() } + 1
+    val tail = query.substring(tailStart)
+    if (tail.startsWith("$")) {
+        return ActiveCommandToken(CommandTriggerKind.SKILL, tail, tailStart, query.length)
+    }
+    if (query.startsWith("/")) {
+        val prefixEnd = query.indexOfFirst { it.isWhitespace() }.takeIf { it >= 0 } ?: query.length
+        return ActiveCommandToken(CommandTriggerKind.SLASH, query.substring(0, prefixEnd), 0, prefixEnd)
+    }
+    return null
+}
+
+/** 判断输入框当前是否存在活跃的 `/` 或 `$` 命令触发词。 */
+fun hasActiveCommandQuery(query: String): Boolean = activeCommandToken(query) != null
+
 /** 只提示当前 Agent 实际提供的命令。 */
 fun resolveCommands(catalogState: Loadable<AgentCommandCatalog>): List<AgentCommand> =
     (catalogState as? Loadable.Ready)?.value?.commands.orEmpty()
 
 /**
- * 提取输入框中首个空格前的子串作为搜索前缀，执行忽略大小写的前缀匹配。
+ * 根据活跃命令触发词执行忽略大小写的前缀匹配；`/` 仅匹配 `/` 项，`$` 仅匹配 `$` 项。
  */
 fun filterCommands(
     commands: List<AgentCommand>,
     query: String,
 ): List<AgentCommand> {
-    if (!query.startsWith("/")) return emptyList()
-    val prefix = query.substringBefore(' ')
-    return commands.filter { it.command.startsWith(prefix, ignoreCase = true) }
+    val token = activeCommandToken(query) ?: return emptyList()
+    val sigil = if (token.kind == CommandTriggerKind.SKILL) "$" else "/"
+    return commands.filter { command ->
+        command.command.startsWith(sigil) && command.command.startsWith(token.prefix, ignoreCase = true)
+    }
 }
 
 /**
@@ -71,7 +110,7 @@ fun CommandAutocompletePopup(
     query: String,
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
-    visible: Boolean = query.startsWith("/"),
+    visible: Boolean = hasActiveCommandQuery(query),
     onDismissRequest: (() -> Unit)? = null,
     onRetry: (() -> Unit)? = null,
 ) {
@@ -105,7 +144,7 @@ fun CommandAutocompletePopup(
     query: String,
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
-    visible: Boolean = query.startsWith("/"),
+    visible: Boolean = hasActiveCommandQuery(query),
     onDismissRequest: (() -> Unit)? = null,
     catalogStatus: String? = null,
     onRetry: (() -> Unit)? = null,
@@ -120,7 +159,7 @@ fun CommandAutocompletePopup(
         lastQuery = query
     }
 
-    val isVisible = visible && !dismissedLocally && query.startsWith("/")
+    val isVisible = visible && !dismissedLocally && hasActiveCommandQuery(query)
     val risePx = with(LocalDensity.current) { CommandMenuRise.roundToPx() }
 
     AnimatedVisibility(
@@ -153,8 +192,13 @@ fun CommandAutocompletePopup(
     }
 }
 
-private fun shouldResetCommandDismissal(lastQuery: String, query: String): Boolean =
-    !query.startsWith("/") || (lastQuery.startsWith("/") && query.length < lastQuery.length)
+internal fun shouldResetCommandDismissal(lastQuery: String, query: String): Boolean {
+    val current = activeCommandToken(query) ?: return true
+    val previous = activeCommandToken(lastQuery) ?: return true
+    return previous.kind != current.kind ||
+        previous.startIndex != current.startIndex ||
+        query.length < lastQuery.length
+}
 
 private fun commandMenuEnterTransition(reduced: Boolean, risePx: Int): EnterTransition =
     if (reduced) {
@@ -280,7 +324,7 @@ fun CommandMenu(
     onSelect: (String) -> Unit,
     onRetry: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
-    visible: Boolean = query.startsWith("/"),
+    visible: Boolean = hasActiveCommandQuery(query),
     onDismissRequest: (() -> Unit)? = null,
 ) {
     CommandAutocompletePopup(
