@@ -296,7 +296,7 @@ private fun TimelinePage.messageIds() = messages.inTimelineOrder().map { it.id }
 /** 只采信实际读取过的会话历史，窗口缺失不代表会话为空。 */
 internal fun SqliteConversationRecords.submissionBoundary(id: String, window: MirrorHistoryWindow?): Long? {
     if (window == null || !window.hasRecentHistory) return null
-    val last = window.recentIds.lastOrNull()
-    if (last == null) return (-1L).takeIf { window.hasCompleteHistory }
-    return readTimelineRow(id, last)?.historySequence
+    if (window.recentIds.isEmpty()) return (-1L).takeIf { window.hasCompleteHistory }
+    // 归档行按序号升序保存。尾部可能还有实时增量，不能用它们覆盖已核实的发送边界。
+    return window.recentIds.asReversed().firstNotNullOfOrNull { readTimelineRow(id, it)?.historySequence }
 }

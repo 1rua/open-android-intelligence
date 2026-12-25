@@ -61,12 +61,21 @@ private fun JsonValue.withAntigravityHistorySources(sessionId: String, order: Ac
             historyOrigin = RemoteHistoryOrigin.ACP_SESSION_HISTORY)) return this
     val data = event.at("data") as? JsonValue.JObject ?: return this
     val context = listOf(envelope, event, data)
-    val updated = when (event.text("type")) {
-        "user/message" -> data.withAntigravityUserHistorySource(order, sequence, context)
-        "assistant/message" -> data.withAntigravityAssistantHistorySource(sessionId, order, sequence, context)
-        else -> return this
-    }
+    val updated = event.withHistorySource(data, sessionId, order, sequence, context)
     return if (updated === data) this else envelope.replacingArchiveField("event", event.replacingArchiveField("data", updated))
+}
+
+private fun JsonValue.withHistorySource(
+    data: JsonValue.JObject, sessionId: String, order: AcpFoldedHistoryOrder, sequence: Long, context: List<JsonValue>,
+): JsonValue.JObject = when (text("type")) {
+    "user/message" -> data.withAntigravityUserHistorySource(order, sequence, context)
+    "assistant/message" -> data.withAntigravityAssistantHistorySource(sessionId, order, sequence, context)
+    "tool/result" -> {
+        // 原生结果消息和提问共用同一计数器，旧转录没有该编号。
+        historyMessageSequence(order)?.let { (counter, seq) -> order.observe(counter, seq) }
+        data
+    }
+    else -> data
 }
 
 private fun JsonValue.JObject.withAntigravityUserHistorySource(

@@ -68,9 +68,16 @@ data class LocalSendAtom(
     private fun hasProvisionalIdentity(): Boolean = messageId == null || messageId == clientMessageId.value ||
         (delivery == MessageDeliveryMode.STEER && isLegacySyntheticSteerId(messageId, clientMessageId))
 
-    fun matchesTimelineIdentity(row: TimelineMessage): Boolean = row.isInAtomScope(this) &&
-        (row.clientMessageId == null || row.clientMessageId == clientMessageId) &&
-        (row.id == messageId || (hasProvisionalIdentity() && !row.localPlaceholder && row.clientMessageId == clientMessageId))
+    // 旧回执的临时编号仍供投递状态查找，归档仅接管展示身份。
+    internal val hasAcpEcho get() = messageId?.startsWith("remote-acp-user:") == true
+
+    fun matchesTimelineIdentity(row: TimelineMessage): Boolean {
+        if (!row.isInAtomScope(this) || row.clientMessageId?.let { it != clientMessageId } == true) return false
+        if (row.id == messageId) return true
+        if (row.clientMessageId != clientMessageId) return false
+        if (hasAcpEcho) return !row.localPlaceholder && row.historySequence != null
+        return hasProvisionalIdentity() && (!row.localPlaceholder || row.isAcpUserEcho())
+    }
 
     /** 明确关联的 Remote 回声只传递身份。非 Remote 的单条修订仍支持显式编辑。 */
     fun reconcileTimelineBody(row: TimelineMessage, revision: Long? = row.contentRevision): LocalSendAtom {
@@ -172,7 +179,7 @@ private fun MutableMap<String, TimelineMessage>.mergeSendAtom(atom: LocalSendAto
 
 /** 本地投递终态不能作为取得权威消息编号的证据。 */
 private fun LocalSendAtom.isTimelinePlaceholder(syntheticSteer: Boolean, idConflict: Boolean): Boolean =
-    messageId == null || messageId == clientMessageId.value || syntheticSteer || idConflict
+    messageId == null || messageId == clientMessageId.value || hasAcpEcho || syntheticSteer || idConflict
 
 private fun LocalSendAtom.toMergedTimelineMessage(
     id: String, matching: TimelineMessage?, isPlaceholder: Boolean,

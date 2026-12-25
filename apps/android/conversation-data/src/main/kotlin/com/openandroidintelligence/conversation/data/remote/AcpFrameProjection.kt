@@ -10,6 +10,8 @@ internal fun RemoteTimelineProjection.projectAcpTasks(update: JsonValue, source:
 }
 
 internal fun RemoteTimelineProjection.projectAcpAssistantDelta(kind: String, text: String, source: Source): List<VerifiedConversationEvent> {
+    // 已归档的工具保留原位置和迟到结果。后续正文另起同轮消息，不增加决策边界。
+    if (!source.historical && rows[liveAcpMessage?.id]?.historySequence != null) liveAcpMessage = null
     val message = ensureAcpAssistantMessage(source)
     message.content.append(kind, text)
     return upsertAcpAssistantContent(message, source)
@@ -33,14 +35,26 @@ internal fun RemoteTimelineProjection.projectAcpUserChunk(params: JsonValue, upd
     val finalized = beforeAcpUserChunk(messageId, source)
     val chunk = visibleAcpUserBlock(params, update) ?: return finalized
     val explicitTurn = explicitNativeFrameTurn(params, update)
-    if (messageId == null) {
-        val input = acpDeviceFragments.accept(chunk, source, toolTurn)
-        return finalized + projectBufferedUsers(input)
+    val id = messageId?.let { "remote-acp-user:message:$it" }
+    val turn = when {
+        source.quickControlReplay || explicitTurn != null -> toolTurn
+        id != null && id in rows -> rows[id]?.generationId
+        else -> ensureAcpLiveGeneration()
     }
-    val id = "remote-acp-user:message:$messageId"
-    val content = acpUserContent.getOrPut(id) { mutableListOf() }.apply { add(chunk) }
-    if (acpDeviceFragments.waitForSource(id, content, source, toolTurn)) return finalized
-    return finalized + projectUserBlocks(id, content, source, explicitTurn)
+    return finalized + inToolTurn(turn) { appendAcpUser(id, chunk, source, explicitTurn) }
+}
+
+private fun RemoteTimelineProjection.appendAcpUser(
+    id: String?, chunk: JsonValue, source: Source, explicitTurn: String?,
+): List<VerifiedConversationEvent> {
+    if (id == null) {
+        val input = acpDeviceFragments.accept(chunk, source, toolTurn)
+        return projectBufferedUsers(input)
+    }
+    // 分片缓冲只由当前投影追加，待回放输入和本次事件都使用不可变快照。
+    val content = acpUserContent.getOrPut(id) { mutableListOf() }.apply { add(chunk) }.toList()
+    if (acpDeviceFragments.waitForSource(id, content, source, toolTurn)) return emptyList()
+    return projectUserBlocks(id, content, source, explicitTurn)
 }
 
 internal fun RemoteTimelineProjection.projectBufferedUsers(inputs: List<AcpDeviceFragments.Input>) =
@@ -53,13 +67,8 @@ internal fun RemoteTimelineProjection.projectBufferedUsers(inputs: List<AcpDevic
 private fun RemoteTimelineProjection.projectUserBlocks(
     id: String, content: List<JsonValue>, source: Source, explicitTurn: String?,
 ): List<VerifiedConversationEvent> {
-    // 迟到的同 ID 用户分片不能重开上一轮。
-    if (!source.quickControlReplay && generationState == GenerationState.FAILED && id !in rows) {
-        ensureAcpLiveGeneration()
-        generationState = GenerationState.RUNNING
-    }
-    if (!source.historical) userEchoes.observeAcp(toolTurn, id, content)
-    val newUser = id !in rows
+    val echo = !source.historical && userEchoes.observeAcp(toolTurn, id, content)
+    val newUser = !echo && id !in rows
     val events = upsertAcpUserContent(id, content, source)
     return splitAcpOnUserMessage(newUser, events, explicitTurn, source) + events
 }

@@ -141,6 +141,12 @@ internal fun RemoteTimelineProjection.flushBeforeLiveAcpUpdate(): List<VerifiedC
 internal fun RemoteTimelineProjection.ensureAcpLiveGeneration(): String {
     val active = generationId
     if (active != null && terminal(active) == null) return active
+    // 首帧可能是用户输入。分配新轮次时同时丢弃前一轮的提交引用和已冻结执行段。
+    if (active != null) {
+        submittedGenerationId = null
+        liveAcpMessage = null
+        generationState = GenerationState.RUNNING
+    }
     return nextAcpId("acp-turn").also { generationId = it }
 }
 

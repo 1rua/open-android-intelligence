@@ -185,7 +185,7 @@ private fun RemoteTimelineProjection.replayHistoryRecords(
         val replay: (JsonValue) -> List<VerifiedConversationEvent> = { value ->
             accept(value, history = true, historyRead = mediaRead, historyOrigin = history.origin, projectQuickControl = firstPage)
         }
-        if (history.origin == RemoteHistoryOrigin.CODEX_SESSION_HISTORY) observeArchivedUserEcho(record)
+        if (history.origin != RemoteHistoryOrigin.DEFAULT) observeArchivedUserEcho(record)
         val events = if (id == null) replay(record) else {
             replayCodexArchiveFallback(
                 id, record, history.codexArchiveFallbackRecords[index], mediaRead, archiveEvidence, retractions, archiveCompletion, replay,
@@ -367,9 +367,11 @@ private fun RemoteTimelineProjection.durableMessageIds(record: JsonValue): List<
     val event = record.at("event") ?: record
     val data = event.at("data") ?: return emptyList()
     val type = event.text("type")
-    if (type != "tool/call" && type != "tool/result") {
+    if (type == "user/message" || type == "assistant/message") {
         return listOfNotNull((data.at("message") ?: data).nonBlankText("id"))
     }
+    // 标题、会话和步骤记录中的 id 不是消息身份，不能将同名旧气泡纳入当前页。
+    if (type != "tool/call" && type != "tool/result") return emptyList()
     val turn = data.nonBlankText("turnId") ?: data.number("turn")?.toString()
     return extractToolCallIdsForDurableEvent(type, data).mapNotNull { callId -> ownerMessageIdForTool(callId, turn) }
 }
