@@ -1,9 +1,14 @@
 package com.openandroidintelligence.conversation.workbench
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
+import com.openandroidintelligence.conversation.model.NativeExecutionStep
+import com.openandroidintelligence.conversation.model.MessageReasoning
+import com.openandroidintelligence.conversation.model.ReplyPhase
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin.LIVE
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin.SNAPSHOT
+import com.openandroidintelligence.conversation.state.ConversationReadingProgress
 import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import org.junit.Assert.*
@@ -28,6 +33,144 @@ class StreamingPresentationRegistryTest {
             }
         }
     }
+    @Test fun 在前台拆分成过程与终答时不把合并帧挂到终答上() {
+        val step = NativeExecutionStep("read", "ev", "read", "{}")
+        val draft = reply("remote-stream:attempt", "正在检查。" + "答".repeat(120)).copy(
+            timelineSteps = listOf(ExecutionTimelineStep.ToolCallStep(step, 5, 0)),
+        )
+        val registry = StreamingPresentationRegistry(emptyList())
+        registry.prepare(listOf(draft), true)
+        registry.accept(listOf(draft), true, 0)
+        registry.advance(48_000_000)
+        val seen = requireNotNull(registry.frameFor(draft)).text.drop(5)
+        assertTrue(seen.length in 1 until 120)
+        val prior = reply("prior", "正在检查。").copy(replyPhase = ReplyPhase.PROGRESS, isStreaming = false)
+        val answer = reply("host", draft.text.drop(5) + "完成").copy(replyPhase = ReplyPhase.FINAL, isStreaming = false)
+        val archive = listOf(prior, answer)
+        registry.prepare(archive, true)
+        assertEquals(seen, registry.frameFor(answer)?.text)
+        registry.accept(archive, true, 49_000_000)
+        val shown = requireNotNull(registry.frameFor(answer)).text
+        assertTrue(shown.startsWith(seen) && answer.text.startsWith(shown))
+        registry.advance(220_000_000)
+        assertEquals(answer.text, registry.frameFor(answer)?.text)
+    }
+
+    @Test fun 同轮合并正文在后台归档成多行时终答仅补回未读部分() {
+        val step = NativeExecutionStep("read", "ev", "read", "{}")
+        val draft = reply("remote-stream:attempt", "正在检查。已读部分", origin = SNAPSHOT).copy(
+            timelineSteps = listOf(ExecutionTimelineStep.ToolCallStep(step, 5, 0)),
+        )
+        val earlier = reply("earlier", "先前的独立消息", origin = SNAPSHOT).copy(isStreaming = false)
+        val initial = listOf(earlier, draft)
+        val registry = StreamingPresentationRegistry(initial)
+        registry.prepare(initial, true)
+        registry.accept(initial, true, 0)
+        registry.hide()
+        val prior = reply("prior", "正在检查。", origin = SNAPSHOT).copy(isStreaming = false)
+        val tool = reply("tool", "", origin = SNAPSHOT).copy(executionFact = true, executionSteps = listOf(step), isStreaming = false)
+        val answer = reply("host", "已读部分" + "后".repeat(400), origin = SNAPSHOT).copy(isStreaming = false)
+        val archive = listOf(earlier, prior, tool, answer)
+        registry.prepare(archive, true)
+        assertEquals("已读部分", registry.frameFor(answer)?.text)
+        registry.accept(archive, true, 0)
+        assertEquals("已读部分", registry.frameFor(answer)?.text)
+        registry.advance(160_000_000)
+        assertEquals(answer.text, registry.frameFor(answer)?.text)
+        assertFalse(requireNotNull(registry.frameFor(answer)).hapticEligible)
+    }
+
+    @Test fun 先出现的空正文思考行收到正式回答时接替正在显示的临时正文() {
+        val thought = reply("host", "", origin = SNAPSHOT).copy(
+            isStreaming = false, clientMessageId = null, reasoning = listOf(MessageReasoning("r", "核对", 0, true)),
+        )
+        val draft = reply("remote-stream:draft", "字".repeat(120)).copy(clientMessageId = null)
+        val registry = StreamingPresentationRegistry(listOf(thought))
+        val rows = listOf(thought, draft)
+        registry.prepare(rows, true)
+        registry.accept(rows, true, 0)
+        registry.advance(48_000_000)
+        val seen = requireNotNull(registry.frameFor(draft)).text
+        assertTrue(seen.length in 1 until draft.text.length)
+        val host = thought.copy(text = draft.text + "完成", presentation = StreamPresentationMetadata(LIVE, 2))
+        registry.prepare(listOf(host), true)
+        assertEquals(seen, registry.frameFor(host)?.text)
+        registry.accept(listOf(host), true, 49_000_000)
+        assertEquals(seen, registry.frameFor(host)?.text)
+        registry.advance(220_000_000)
+        assertEquals(host.text, registry.frameFor(host)?.text)
+    }
+
+    @Test fun 正式正文和新的无正文工具消息一起到达时沿用临时快照() {
+        val draft = reply("remote-stream:draft", "字".repeat(120), origin = SNAPSHOT)
+        val registry = StreamingPresentationRegistry(listOf(draft))
+        val archive = reply("host", draft.text + "结束").copy(isStreaming = false)
+        val tool = reply("history-tool:read", "", origin = SNAPSHOT).copy(isStreaming = false)
+        val entries = listOf(tool, archive)
+        registry.prepare(entries, true)
+        assertEquals(draft.text, registry.frameFor(archive)?.text)
+        registry.accept(entries, true, 0)
+        assertTrue(requireNotNull(registry.frameFor(archive)).text.startsWith(draft.text))
+    }
+
+    @Test fun 冷重开时独立工具事实不抢占已读临时回复的归档身份() {
+        val prior = reply("prior", "先读取文件", origin = SNAPSHOT).copy(orderSequence = 1, isStreaming = false)
+        val draft = reply("remote-stream:attempt", "字".repeat(120)).copy(orderSequence = 2)
+        var saved: ConversationReadingProgress? = null
+        val first = TimelineReadingPlayback(null) { progress, _ -> saved = progress }
+        first.prepare(listOf(prior, draft))
+        first.drawn(prior, prior.text.length)
+        first.drawn(draft, 80)
+        first.flush()
+
+        val archive = reply("host", draft.text + "结束", origin = SNAPSHOT).copy(isStreaming = false, orderSequence = 3)
+        val tool = reply("tool", "", origin = SNAPSHOT).copy(executionFact = true, isStreaming = false, orderSequence = 2)
+        val reading = TimelineReadingPlayback(requireNotNull(saved)) { _, _ -> }
+        val restored = reading.prepare(listOf(prior, tool, archive))
+        val registry = StreamingPresentationRegistry(restored).also { it.reading = reading }
+        registry.prepare(restored, true)
+        assertEquals("首帧保留上次已读的 80 字", draft.text.take(80), registry.frameFor(restored.last())?.text)
+    }
+
+    @Test fun 同轮早已存在的正文不应干扰当前气泡归档() {
+        val prior = reply("prior", "先读一下文件", origin = SNAPSHOT).copy(isStreaming = false)
+        val registry = StreamingPresentationRegistry(listOf(prior))
+        val temp = reply("remote-stream:attempt", "字".repeat(120))
+        val start = listOf(prior, temp)
+        registry.prepare(start, true)
+        registry.accept(start, true, 0)
+        registry.advance(48_000_000)
+        val seen = requireNotNull(registry.frameFor(temp)).text
+        val archived = temp.copy(key = "archive", text = temp.text + "尾", isStreaming = false)
+        val end = listOf(prior, archived)
+        registry.prepare(end, true)
+        assertNull("同一轮较早的独立正文仍保持原样", registry.frameFor(prior))
+        assertEquals(seen, registry.frameFor(archived)?.text)
+        registry.accept(end, true, 49_000_000)
+        assertEquals(seen, registry.frameFor(archived)?.text)
+    }
+
+    @Test fun 重开后实时事件先于历史返回仍从上次已显示的位置继续() {
+        val old = reply(text = "已读".repeat(80))
+        var saved: ConversationReadingProgress? = null
+        val first = TimelineReadingPlayback(null) { progress, _ -> saved = progress }
+        first.prepare(listOf(old))
+        first.drawn(old, 120)
+        first.flush()
+
+        val reading = TimelineReadingPlayback(requireNotNull(saved)) { _, _ -> }
+        val registry = StreamingPresentationRegistry(emptyList()).also { it.reading = reading }
+        val live = reply(text = old.text + "新增".repeat(80), revision = 2)
+        val entries = reading.prepare(listOf(live))
+        registry.prepare(entries, true)
+        val seen = old.text.take(120)
+        assertEquals("首个实时帧必须保留已显示前缀", seen, registry.frameFor(entries.single())?.text)
+        registry.accept(entries, true, 0)
+        assertTrue(requireNotNull(registry.frame).text.startsWith(seen))
+        registry.advance(160_000_000)
+        assertEquals(live.text, registry.frame?.text)
+    }
+
     @Test fun 首次挂载现有LIVE和快照都以完整正文建立基线() {
         for (origin in listOf(LIVE, SNAPSHOT)) {
             val cached = reply(text = "缓存正文", origin = origin)
@@ -117,9 +260,9 @@ class StreamingPresentationRegistryTest {
         registry.accept(listOf(hidden), true, 3_000_000_000)
         registry.advance(3_034_000_000)
         val shown = requireNotNull(registry.frameFor(hidden))
-        assertTrue(shown.text.length in (seen.length + 1)..(seen.length + 6))
+        assertTrue(shown.text.length in (seen.length + 1) until hidden.text.length)
         assertFalse(registry.consumeHaptic(shown.batchId))
-        for (tick in 1L..270) registry.advance(3_034_000_000 + tick * 16_000_000)
+        for (tick in 1L..8) registry.advance(3_034_000_000 + tick * 16_000_000)
         assertEquals(hidden.text, registry.frameFor(hidden)?.text)
         val next = hidden.copy(text = hidden.text + "新内容", presentation = StreamPresentationMetadata(LIVE, 3))
         registry.accept(listOf(next), true, 8_000_000_000)

@@ -56,8 +56,7 @@ internal class TimelineReadingPlayback(
     private var continuationOffset = 0
     val waitingForReply get() = nextTurn == 0 && continuation != null
     val turnDelayMillis get() = if (waitingForReply) {
-        val remaining = requireNotNull(continuation).text.length - continuationOffset
-        (ReplyCatchUp.durationFor(remaining) * 1000).toLong() + 115
+        ReplyCatchUp.ResumeMillis + 115
     } else 280L
     private var insertedKeys = emptySet<String>()
     private var nextTurn by mutableStateOf(0)
@@ -135,9 +134,16 @@ internal class TimelineReadingPlayback(
         val latest = entries.lastOrNull { it.isAnswerEligible() && it.text.isNotBlank() && !it.executionFact }
         latestReplyKey = latest?.key
         if (!visited || latest == null) return entries
-        val offset = resumeOffset(latest, entries) ?: return entries
+        return resumeLatest(entries, latest)
+    }
+
+    private fun resumeLatest(entries: List<TimelineEntry>, latest: TimelineEntry): List<TimelineEntry> {
         val meta = latest.presentation ?: return entries
-        if (offset == 0 && stagedTail == null) stageEarlierTurns(entries, latest)
+        if (meta.origin != StreamPresentationOrigin.SNAPSHOT && meta.snapshotTextLength == 0) return entries
+        val mark = marks[latest.key] ?: upgradedMark(latest, entries)
+        val offset = (if (mark == null) unseenStart(latest) else resumeOffset(latest, mark)) ?: return entries
+        // 终答的局部位置为零，也可能刚读到同一回复的分段处。只有全新回复才分轮带入。
+        if (mark == null && stagedTail == null) stageEarlierTurns(entries, latest)
         return entries.map { if (it === latest) it.copy(presentation = meta.copy(resumeOffset = offset)) else it }
     }
 
@@ -145,7 +151,7 @@ internal class TimelineReadingPlayback(
         val seen = marks.values.lastOrNull()?.key?.let(order::get) ?: -1
         val previous = entries.getOrNull(seen)
         if (previous != null && previous.key != latest.key) {
-            val priorOffset = resumeOffset(previous, entries)
+            val priorOffset = marks[previous.key]?.let { resumeOffset(previous, it) }
             if (priorOffset != null && priorOffset > 0) {
                 continuation = previous
                 continuationOffset = maxOf(priorOffset, StreamingReplySource().start(previous))
@@ -157,11 +163,8 @@ internal class TimelineReadingPlayback(
         stagedTail = entries.lastOrNull()?.key
     }
 
-    private fun resumeOffset(entry: TimelineEntry, entries: List<TimelineEntry>): Int? {
+    private fun resumeOffset(entry: TimelineEntry, mark: ReplyReadingMark): Int? {
         val meta = entry.presentation ?: return null
-        if (meta.origin != StreamPresentationOrigin.SNAPSHOT && meta.snapshotTextLength == 0) return null
-        val mark = marks[entry.key] ?: upgradedMark(entry, entries)
-        if (mark == null) return unseenStart(entry)
         if (!matchesPrefix(mark, entry)) return null
         if (mark.offset !in 0 until entry.text.length || meta.origin == StreamPresentationOrigin.LIVE && mark.offset >= meta.snapshotTextLength) return null
         return mark.offset
@@ -174,6 +177,14 @@ internal class TimelineReadingPlayback(
     fun visibleOffset(entry: TimelineEntry): Int? = (marks[entry.key] ?: upgradedMark(entry, rows))
         ?.takeIf { canRecord(entry) && matchesPrefix(it, entry) }?.offset
 
+    /** 切出期间列表模型已释放，只有通过同轮身份和前缀核验的占位回复能转交滚动位置。 */
+    fun resumesArchivedReply(key: String, entry: TimelineEntry): Boolean {
+        val previous = marks[key] ?: return false
+        if (!previous.placeholder || !previous.identity().isUpgrade(entry)) return false
+        val mark = upgradedMark(entry, rows) ?: return false
+        return mark.key == key && mark.offset > 0 && matchesPrefix(mark, entry)
+    }
+
     fun earlierOffset(entry: TimelineEntry): Int? {
         if (entry.key == latestReplyKey || !entry.isAnswerEligible() || entry.executionFact) return null
         return visibleOffset(entry)?.takeIf { it in 1 until entry.text.length }
@@ -184,20 +195,46 @@ internal class TimelineReadingPlayback(
         val index = order[entry.key] ?: return null
         val boundary = order[latest.key]
         if (boundary != null) return 0.takeIf { index > boundary }
-        return 0.takeIf { isAfter(entry, latest) }
+        return 0.takeIf { comparePosition(entry, latest) > 0 }
     }
 
-    private fun isAfter(entry: TimelineEntry, previous: ReplyReadingMark): Boolean = when {
-        previous.historySequence != null && entry.historySequence != null -> entry.historySequence > previous.historySequence
-        previous.orderSequence != null && entry.orderSequence != null -> entry.orderSequence > previous.orderSequence
-        else -> false
+    private fun comparePosition(entry: TimelineEntry, previous: ReplyReadingMark): Int = when {
+        previous.historySequence != null && entry.historySequence != null -> entry.historySequence.compareTo(previous.historySequence)
+        previous.orderSequence != null && entry.orderSequence != null -> entry.orderSequence.compareTo(previous.orderSequence)
+        else -> -1
     }
 
     private fun upgradedMark(entry: TimelineEntry, entries: List<TimelineEntry>): ReplyReadingMark? =
-        marks.values.singleOrNull { mark ->
-            mark.placeholder && mark.key !in order && mark.identity().isUpgrade(entry) &&
-                entries.count { it.isAnswerEligible() && mark.identity().isUpgrade(it) } == 1
+        marks.values.asSequence().filter { it.placeholder && it.key !in order && it.identity().isUpgrade(entry) }
+            .mapNotNull { mark ->
+                // 过程回答和终答可能有同样的开头，先核验整段，再考虑单行接替。
+                val offset = mark.splitOffset(entry, entries)
+                    ?: return@mapNotNull mark.takeIf { uniqueSuccessor(mark, entries)?.key == entry.key }
+                mark.copy(offset = offset, prefixDigest = readingPrefixDigest(entry.text, offset))
+            }.singleOrNull()
+
+    private fun ReplyReadingMark.splitOffset(entry: TimelineEntry, entries: List<TimelineEntry>): Int? {
+        val matches = { text: String -> readingPrefixDigest(text, offset) == prefixDigest }
+        val source = identity()
+        source.archivedReplyOffset(entry, entries, offset, marks.keys, matches)?.let { return it }
+        // 前一段归档可能先完成排版。归档首段可沿用原序号，仍需核验全文与原合并前缀。
+        val earlier = marks.keys.filterNotTo(mutableSetOf()) { key ->
+            val row = order[key]?.let(entries::getOrNull) ?: return@filterNotTo false
+            val part = marks.getValue(key)
+            comparePosition(row, this) >= 0 && part.offset == row.text.length && matchesPrefix(part, row)
         }
+        if (earlier.size == marks.size) return null
+        return source.archivedReplyOffset(entry, entries, offset, earlier, matches)
+    }
+
+    private fun uniqueSuccessor(mark: ReplyReadingMark, entries: List<TimelineEntry>): TimelineEntry? {
+        // 已独立阅读的同轮播报和空工具行都不能接手占位回复。多条新正文只认唯一匹配的已读前缀。
+        val identity = mark.identity()
+        val candidates = entries.filter {
+            it.key !in marks && it.isAnswerEligible() && !it.executionFact && it.text.isNotBlank() && identity.isUpgrade(it)
+        }
+        return candidates.singleOrNull() ?: candidates.singleOrNull { matchesPrefix(mark, it) }
+    }
 
     private fun ReplyReadingMark.identity() = TimelineReplyIdentity(key, generationId, clientId, placeholder)
 

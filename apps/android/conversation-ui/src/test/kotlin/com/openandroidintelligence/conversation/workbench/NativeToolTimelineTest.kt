@@ -1,6 +1,9 @@
 package com.openandroidintelligence.conversation.workbench
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.state.TimelineEntry
@@ -124,15 +127,19 @@ class NativeToolTimelineTest : HeterogeneousStepTimelineFixture() {
 
         compose.setContent {
             MaterialTheme {
-                MessageTimeline(entries = listOf(entry), generation = GenerationState.COMPLETED)
+                MessageTimeline(entries = listOf(entry), generation = GenerationState.COMPLETED,
+                    modifier = Modifier.verticalScroll(rememberScrollState()))
             }
         }
 
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
-        compose.onNodeWithText("2 次工具调用").assertIsDisplayed().performClick()
+        val cards = compose.onAllNodesWithText("1 次工具调用").assertCountEquals(2)
+        compose.onNodeWithText("中间长分析段落", substring = true).assertIsDisplayed()
+        cards[0].performClick()
         compose.onNodeWithText("[heavy_tool]").assertIsDisplayed()
-        compose.onNodeWithText("[finish_tool]").assertIsDisplayed()
-        compose.onNodeWithText("全部执行完毕。").assertIsDisplayed()
+        cards[1].performScrollTo().performClick()
+        compose.onNodeWithText("[finish_tool]").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("全部执行完毕。").performScrollTo().assertIsDisplayed()
     }
 
     @Test

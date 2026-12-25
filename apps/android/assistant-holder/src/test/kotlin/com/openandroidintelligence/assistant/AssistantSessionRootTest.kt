@@ -183,8 +183,11 @@ class AssistantSessionRootTest : AssistantSessionRootCases() {
         compose.waitForIdle()
         compose.onNodeWithText("字".repeat(100), substring = true, useUnmergedTree = true).assertExists()
         compose.onNodeWithText(text, useUnmergedTree = true).assertDoesNotExist()
-        compose.mainClock.advanceTimeBy(850)
-        compose.waitForIdle()
+        // 逐帧等待真正上屏的进度，避免把指定时间内的字符速度写死。
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.mainClock.advanceTimeByFrame()
+            saved.marks.single().offset > 100
+        }
         val displayed = saved.marks.single().offset
         assertTrue("助手必须把实际新位置回传，当前 $displayed", displayed in 101..499)
         compose.runOnIdle { mounted = false }

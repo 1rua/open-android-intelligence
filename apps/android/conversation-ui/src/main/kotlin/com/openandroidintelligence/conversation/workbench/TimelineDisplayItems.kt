@@ -25,6 +25,10 @@ sealed interface TimelineDisplayItem {
         /** 该轮结束后归属到本条最终助手展示项的文件变动汇总；未结束或无变动时为空。 */
         val turnFileChanges: TurnFileChangeSummary? = null,
         val finalOnly: Boolean = false,
+        /** 同轮后续执行可确定这是过程回答。宿主给出的回复阶段仍按原值保存。 */
+        val isProcessReply: Boolean = false,
+        /** 同一条聚合消息中的过程正文范围，源消息身份和完整正文仍在 entry 中。 */
+        val bodyRange: IntRange? = null,
     ) : TimelineDisplayItem {
         override val contentType: String get() = "single"
     }
@@ -104,6 +108,7 @@ sealed interface ExecutionStep {
         val entryIsStreaming: Boolean,
         val thoughtKey: String = "$entryKey:thought:$blockIndex",
         val stepId: String? = null,
+        val presentationOrigin: StreamPresentationOrigin? = null,
     ) : ExecutionStep {
         override val stepKey: String
             get() = stepId?.takeIf { it.isNotBlank() }?.let { "$entryKey:thought:$it" } ?: "$entryKey#$blockIndex"
@@ -131,6 +136,8 @@ sealed interface ExecutionStep {
     data class Narrative(
         val block: TimelineBlock,
         override val entryKey: String,
+        val sourceEntry: TimelineEntry? = null,
+        val bodyRange: IntRange? = null,
     ) : ExecutionStep {
         override val stepKey: String? get() = null
     }
@@ -164,6 +171,7 @@ internal sealed interface OrderedTimelineBlock {
 
     data class Other(
         override val block: TimelineBlock,
+        val bodyRange: IntRange? = null,
     ) : OrderedTimelineBlock
 }
 

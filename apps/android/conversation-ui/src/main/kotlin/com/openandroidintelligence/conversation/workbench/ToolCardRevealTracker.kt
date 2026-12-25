@@ -116,7 +116,7 @@ class ToolCardRevealTracker(
             when (item) {
                 is TimelineDisplayItem.Question -> Unit
                 is TimelineDisplayItem.Execution -> addExecutionRevealKeys(item.run)
-                is TimelineDisplayItem.Single -> if (!item.finalOnly) addSingleRevealKeys(item.entry)
+                is TimelineDisplayItem.Single -> if (!item.finalOnly && item.bodyRange == null) addSingleRevealKeys(item.entry)
             }
         }
     }

@@ -11,6 +11,23 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class StreamingPresentationStateTest {
+    @Test fun 局域网连续快速输出时显示进度紧跟已收正文() {
+        val state = StreamingPresentationState()
+        var worstLag = 0
+        // 每 80 毫秒到 24 字，持续 4 秒。显示不能越来越落后。
+        for (time in 0L until 4_000L step 16) {
+            if (time % 80 == 0L) {
+                state.update(state.receivedText + "雨".repeat(24), time, LIVE, true, time * 1_000_000)
+            }
+            state.advance(time * 1_000_000)
+            worstLag = maxOf(worstLag, state.pendingBuffer.length)
+        }
+        assertTrue("最多滞后两批，实际最多落后 ${worstLag} 字", worstLag <= 48)
+        state.update(state.receivedText, 4_000, LIVE, false, 4_000_000_000)
+        repeat(10) { state.advance(4_016_000_000L + it * 16_000_000L) }
+        assertEquals("收尾不能再逐字播放数秒", state.receivedText, state.displayedText)
+    }
+
     @Test fun 同版快照与实时闭合语法同帧仍不获得触觉() {
         val state = StreamingPresentationState("**旧文", 0)
         state.update("**旧文**", 1, LIVE, true, 0)
@@ -43,8 +60,8 @@ class StreamingPresentationStateTest {
             }
         }
         assertTrue("持续输入不应每三帧才跳一次", gaps.count { it == 16 } >= 100)
-        assertTrue("不能提前耗尽所有缓冲", gaps.max() <= 48)
-        assertTrue("只保留少量待显示正文", state.pendingBuffer.length in 1..18)
+        assertTrue("分片到达间隙仍应平滑显示", gaps.max() <= 48)
+        assertTrue("只保留少量待显示正文", state.pendingBuffer.length <= 18)
     }
 
     @Test fun 首批立即显示一个字素且突发全文不会瞬间弹出() {
@@ -56,11 +73,11 @@ class StreamingPresentationStateTest {
         assertTrue(state.advance(16_000_000).changed)
         val next = state.advance(34_000_000)
         assertTrue(next.changed)
-        assertTrue(state.displayedText.length in 2..20)
+        assertTrue(state.displayedText.length in 2 until 150)
         assertEquals("字".repeat(150), state.receivedText)
     }
 
-    @Test fun 长回答终态按行追赶且没有单帧跳完或尾段停顿() {
+    @Test fun 长回答确认后只短暂过渡且无多秒积压() {
         val state = StreamingPresentationState()
         val text = "正文".repeat(2000)
         state.update(text, 1, LIVE, true, 0)
@@ -68,13 +85,13 @@ class StreamingPresentationStateTest {
         var completed = 0L
         for (time in 17L..8_000L step 17) {
             val step = state.advance(time * 1_000_000)
-            assertTrue("一次最多推进一行左右", step.advancedGraphemes <= 24)
+            if (time == 17L) assertTrue("保留过渡帧", step.advancedGraphemes in 1 until text.length - 1)
             if (!state.isPresenting) {
                 completed = time
                 break
             }
         }
-        assertTrue("四千字补回应连续推进六到八秒", completed in 6_000L..8_000L)
+        assertTrue("四千字突发只安排少量过渡帧，实际用时 ${completed} 毫秒", completed in 34L..64L)
         assertEquals(text, state.displayedText)
         assertEquals("", state.pendingBuffer)
         assertFalse(state.isPresenting)
@@ -112,14 +129,14 @@ class StreamingPresentationStateTest {
         var completed = 0
         for (time in 16..5_000 step 16) {
             val step = state.advance((8_000L + time) * 1_000_000)
-            assertTrue("不能突然跳到末尾", step.advancedGraphemes <= 5)
+            if (time == 16) assertTrue("先展示新增部分的起点", step.advancedGraphemes in 1 until 500)
             assertFalse(step.hapticEligible)
             if (!state.needsFrame) {
                 completed = time
                 break
             }
         }
-        assertTrue("补回时间 $completed", completed in 3000..5000)
+        assertTrue("补回时间 $completed", completed in 32..160)
         assertEquals(snapshot, state.displayedText)
         val next = snapshot + "实时续写".repeat(30)
         state.update(next, 3, LIVE, true, 14_000_000_000)

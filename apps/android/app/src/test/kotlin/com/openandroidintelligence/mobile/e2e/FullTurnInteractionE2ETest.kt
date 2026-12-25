@@ -276,6 +276,7 @@ class FullTurnInteractionE2ETest {
     // ==========================================
 
     @Test
+    @Config(qualifiers = "zh-rCN-w411dp-h891dp-420dpi")
     fun t3_Combo_01_Heterogeneous_Order_With_General_Tools() {
         // Combo 1 (F1 + F3): 异构时序流中穿插通用工具调用与 Markdown 文本
         // 验证思考 -> 通用工具(read_file) -> 叙述文本 -> 通用工具(bash) 严格线性排列且无大空行
@@ -300,33 +301,26 @@ class FullTurnInteractionE2ETest {
             }
         }
 
-        // 验证回合结束后折叠为「2 次工具调用」大卡，点击展开后保持异构步骤严格线性顺序，且不出现旧版文案与空气泡
+        // 过程正文隔开两张工具卡。分别展开后，思考、工具、正文仍严格按顺序排列。
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
         compose.onNodeWithText("已执行", substring = true).assertDoesNotExist()
         compose.onNodeWithText("此消息没有可显示的文本").assertDoesNotExist()
 
-        val summaryTop = compose.onNodeWithText("2 次工具调用").assertIsDisplayed()
-            .fetchSemanticsNode().boundsInRoot.top
-        val finalTopCollapsed = compose.onNodeWithText("所有测试均已成功通过！").assertIsDisplayed()
-            .fetchSemanticsNode().boundsInRoot.top
-        assertTrue("折叠大卡必须在最终回答之上", summaryTop < finalTopCollapsed)
+        val cards = compose.onAllNodesWithText("1 次工具调用").assertCountEquals(2)
+        val progress = compose.onNodeWithText("文件读取完毕，接下来运行校验。")
+        val collapsed = listOf(cards[0], progress, cards[1], compose.onNodeWithText("所有测试均已成功通过！"))
+        val positions = collapsed.map { it.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top }
+        assertTrue("两张工具卡应分列过程气泡前后，终答位于最后", positions.zipWithNext().all { (a, b) -> a < b })
 
-        compose.onNodeWithText("2 次工具调用").performClick()
-        val thoughtTop = compose.onNodeWithText("已思考", substring = true).assertIsDisplayed()
-            .fetchSemanticsNode().boundsInRoot.top
-        val readTop = compose.onNodeWithText("[read_file]").assertIsDisplayed()
-            .fetchSemanticsNode().boundsInRoot.top
-        val narrativeTop = compose.onNodeWithText("文件读取完毕，接下来运行校验。").assertIsDisplayed()
-            .fetchSemanticsNode().boundsInRoot.top
-        val bashTop = compose.onNodeWithText("[bash]").assertIsDisplayed()
-            .fetchSemanticsNode().boundsInRoot.top
-        val finalTop = compose.onNodeWithText("所有测试均已成功通过！").assertIsDisplayed()
-            .fetchSemanticsNode().boundsInRoot.top
-
-        assertTrue("思考卡必须在 [read_file] 之上", thoughtTop < readTop)
-        assertTrue("[read_file] 必须在中间叙述之上", readTop < narrativeTop)
-        assertTrue("中间叙述必须在 [bash] 之上", narrativeTop < bashTop)
-        assertTrue("[bash] 必须在最终回答之上", bashTop < finalTop)
+        cards[0].performClick()
+        compose.onNodeWithText("[bash]").assertDoesNotExist()
+        cards[1].performClick()
+        val expanded = listOf(
+            compose.onNodeWithText("已思考", substring = true), compose.onNodeWithText("[read_file]"), progress,
+            compose.onNodeWithText("[bash]"), compose.onNodeWithText("所有测试均已成功通过！"),
+        )
+        val expandedPositions = expanded.map { it.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top }
+        assertTrue("展开后思考、读取、进度、校验、终答的顺序应保持不变", expandedPositions.zipWithNext().all { (a, b) -> a < b })
     }
 
     @Test

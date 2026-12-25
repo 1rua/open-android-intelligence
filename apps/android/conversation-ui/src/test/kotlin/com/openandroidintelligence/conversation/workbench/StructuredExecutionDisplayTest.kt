@@ -24,16 +24,19 @@ class StructuredExecutionDisplayTest : StructuredExecutionDisplayFixture() {
             executionGenerationState = GenerationState.COMPLETED,
         )
 
-        val item = TimelineDisplayModel().build(listOf(opening, progress, answer)).single()
-        val run = (item as TimelineDisplayItem.Execution).run
+        val items = TimelineDisplayModel().build(listOf(opening, progress, answer))
+        val before = (items[0] as TimelineDisplayItem.Execution).run
+        assertEquals(progress, (items[1] as TimelineDisplayItem.Single).entry)
+        val run = (items[2] as TimelineDisplayItem.Execution).run
 
         assertEquals(answer.key, run.finalEntry.key)
         assertEquals(answer.attachments, run.finalEntry.attachments)
         assertTrue(run.hasCompletedFinalAnswer)
         assertTrue(run.finalBlocks.isEmpty())
-        assertEquals(listOf(opening.key, answer.key), run.steps.filterIsInstance<ExecutionStep.Thought>().map { it.entryKey })
+        assertEquals(listOf(opening.key), before.steps.filterIsInstance<ExecutionStep.Thought>().map { it.entryKey })
+        assertEquals(listOf(answer.key), run.steps.filterIsInstance<ExecutionStep.Thought>().map { it.entryKey })
         assertEquals(listOf("export"), run.steps.filterIsInstance<ExecutionStep.ToolCall>().map { it.nativeStepId })
-        assertEquals(listOf(progress.key), run.steps.filterIsInstance<ExecutionStep.Narrative>().map { it.entryKey })
+        assertTrue(run.steps.none { it is ExecutionStep.Narrative })
         assertTrue(run.steps.none { it is ExecutionStep.Attachments })
     }
 
@@ -58,18 +61,19 @@ class StructuredExecutionDisplayTest : StructuredExecutionDisplayFixture() {
         )
         val model = TimelineDisplayModel()
 
-        val completed = model.build(oldTurn, GenerationState.COMPLETED).single() as TimelineDisplayItem.Execution
-        assertEquals(answer.key, completed.run.finalEntry.key)
-        assertTrue(completed.run.hasCompletedFinalAnswer)
+        val completed = model.build(oldTurn, GenerationState.COMPLETED)
+        val visible = TimelineRowPresentation().separateAnswers(completed)
+        assertEquals(answer.attachments, (visible.last() as TimelineDisplayItem.Single).entry.attachments)
+        assertTrue((completed[2] as TimelineDisplayItem.Execution).run.hasCompletedFinalAnswer)
 
         val beforeNewRows = TimelineDisplayModel().build(oldTurn, GenerationState.RUNNING, generationId = "new-turn")
-        assertEquals(completed, beforeNewRows.single())
+        assertEquals(completed, beforeNewRows)
 
         val beforeNewReply = model.build(oldTurn + newRequest, GenerationState.RUNNING)
-        assertEquals(completed, beforeNewReply.first())
+        assertEquals(completed, beforeNewReply.take(completed.size))
 
         val duringNewReply = model.build(oldTurn + newRequest + newProgress + newAttachment, GenerationState.RUNNING)
-        assertEquals(completed, duringNewReply.first())
+        assertEquals(completed, duringNewReply.take(completed.size))
         val active = (duringNewReply.last() as TimelineDisplayItem.Execution).run
         assertFalse(active.hasCompletedFinalAnswer)
         assertEquals(listOf(newAttachment.key), active.steps.filterIsInstance<ExecutionStep.Attachments>().map { it.entryKey })
@@ -88,7 +92,7 @@ class StructuredExecutionDisplayTest : StructuredExecutionDisplayFixture() {
         val steering = entry("steering", "turn", "继续检查").copy(isUser = true, sender = "user")
 
         val items = TimelineDisplayModel().build(listOf(opening, progress, export, attachment, steering), GenerationState.RUNNING)
-        val run = (items.first() as TimelineDisplayItem.Execution).run
+        val run = (items[2] as TimelineDisplayItem.Execution).run
 
         assertTrue(run.isStreaming)
         assertFalse(run.hasCompletedFinalAnswer)

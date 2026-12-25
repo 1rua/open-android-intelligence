@@ -53,6 +53,14 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [34], qualifiers = "zh-rCN-w411dp-h891dp-420dpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class WorkbenchOlderHistoryUiTest : WorkbenchHistoryUiFixture() {
+    // 从第一帧已排版的新增内容开始断言，避免固定等待跳过整个过渡。
+    private fun awaitFirstVisible(text: String) {
+        compose.waitUntil(3_000) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.onNodeWithText(text, substring = true).isDisplayed()
+        }
+    }
+
     @Test fun `重开对话先保留已显示前缀再逐渐展示后台新增的同条回复`() {
         val known = "先看到的回答"
         val extra = "补".repeat(500)
@@ -67,13 +75,11 @@ class WorkbenchOlderHistoryUiTest : WorkbenchHistoryUiFixture() {
         repo.recent = current(known + extra, 2)
         compose.mainClock.autoAdvance = false
         compose.runOnIdle { controller.openThread(thread.value) }
-        compose.mainClock.advanceTimeBy(300)
-        compose.waitForIdle()
+        awaitFirstVisible("补")
         compose.onNodeWithText(known, substring = true).assertExists()
         compose.onNodeWithText("补", substring = true).assertExists()
         compose.onNodeWithText(known + extra).assertDoesNotExist()
-        compose.mainClock.advanceTimeBy(4_500)
-        compose.waitForIdle()
+        awaitFirstVisible(known + extra)
         compose.onNodeWithText(known + extra).assertExists()
     }
 
@@ -91,15 +97,11 @@ class WorkbenchOlderHistoryUiTest : WorkbenchHistoryUiFixture() {
             recentTurnStartId = "b-user", earlierTurnStartIds = listOf("a-user"))
         compose.mainClock.autoAdvance = false
         compose.runOnIdle { controller.openThread(thread.value) }
-        compose.mainClock.advanceTimeBy(320)
+        awaitFirstVisible(first + "补")
         compose.onNodeWithText(first + "补", substring = true).assertExists()
         compose.onNodeWithText(full).assertDoesNotExist()
         compose.onNodeWithText("后来问的").assertDoesNotExist()
-        compose.mainClock.advanceTimeBy(3_300)
-        compose.waitUntil(3000) {
-            compose.mainClock.advanceTimeByFrame()
-            compose.onNodeWithText("尾", substring = true).isDisplayed()
-        }
+        awaitFirstVisible("尾")
         compose.onNodeWithText("后来问的").assertExists()
         compose.onNodeWithText("尾", substring = true).assertExists()
         compose.onNodeWithText("尾".repeat(500)).assertDoesNotExist()
@@ -118,7 +120,7 @@ class WorkbenchOlderHistoryUiTest : WorkbenchHistoryUiFixture() {
         repo.recent = answer(full, 2)
         compose.mainClock.autoAdvance = false
         compose.runOnIdle { controller.openThread(thread.value) }
-        compose.mainClock.advanceTimeBy(500)
+        awaitFirstVisible("补")
         timeline().performTouchInput {
             swipe(Offset(center.x, height * 0.20f), Offset(center.x, height * 0.85f), 300)
         }
@@ -175,8 +177,7 @@ class WorkbenchOlderHistoryUiTest : WorkbenchHistoryUiFixture() {
         repo.recent = TimelinePage(listOf(question, row("answer", 2, full)), null)
         compose.mainClock.autoAdvance = false
         compose.runOnIdle { controller.openThread(thread.value) }
-        compose.mainClock.advanceTimeBy(300)
-        compose.waitForIdle()
+        awaitFirstVisible("答")
         compose.onNodeWithText("答", substring = true).assertExists()
         compose.onNodeWithText(full).assertDoesNotExist()
         compose.mainClock.advanceTimeBy(2000)
@@ -198,7 +199,7 @@ class WorkbenchOlderHistoryUiTest : WorkbenchHistoryUiFixture() {
         compose.mainClock.advanceTimeBy(180)
         compose.onNodeWithText("新增回答一").assertExists()
         compose.onNodeWithText("尾", substring = true).assertDoesNotExist()
-        compose.mainClock.advanceTimeBy(420)
+        awaitFirstVisible("尾")
         compose.onNodeWithText("尾", substring = true).assertExists()
         compose.onNodeWithText("尾".repeat(150)).assertDoesNotExist()
     }
@@ -256,8 +257,9 @@ class WorkbenchOlderHistoryUiTest : WorkbenchHistoryUiFixture() {
             row("b-user", 3, "又有新问题"), row("b-answer", 4, "实时进展").copy(state = "STREAMING", generationId = "g")), null)
         compose.mainClock.autoAdvance = false
         compose.runOnIdle { controller.openThread(thread.value) }
-        compose.mainClock.advanceTimeBy(280)
+        awaitFirstVisible("已看还")
         compose.onNodeWithText("又有新问题").assertExists()
+        awaitFirstVisible("实时进展")
         compose.onNodeWithText("实时进展").assertExists()
         compose.onNodeWithText("已看还", substring = true).assertExists()
         compose.onNodeWithText(full).assertDoesNotExist()

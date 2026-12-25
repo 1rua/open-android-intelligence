@@ -415,6 +415,7 @@ class TimelineDisplayModel(
                 nativeSteps = sourceSteps,
                 terminalGeneration = terminalGeneration,
                 streamActive = streamActive,
+                splitReplies = parse == MarkdownParser::parse,
                 parse = parse,
             )
         }.getOrElse {

@@ -136,9 +136,9 @@ fun MarkdownThoughtBlockView(
             ThoughtHeader(block, live, expanded, expandable, duration)
         },
         expandedContent = {
-            val reading = presentations?.reading?.takeIf { presentations.canRecord }
-            val current = rememberExpandedThought(block.thought, live, reduced, stream, thoughtKey, reading,
-                presentations?.foregroundEpoch, expanded)
+            // 隐藏时停在已显示位置，防止切回首帧先露出后台全文再退回原处。
+            val current = rememberExpandedThought(block.thought, live, reduced, stream, thoughtKey, presentations?.reading,
+                presentations?.foregroundEpoch, expanded && presentations?.canRecord != false)
             ThoughtContent(block.thought, live, reduced, current) { displayed ->
                 if (expanded) presentations?.recordVisibleThought(thoughtKey, displayed, block.thought)
             }

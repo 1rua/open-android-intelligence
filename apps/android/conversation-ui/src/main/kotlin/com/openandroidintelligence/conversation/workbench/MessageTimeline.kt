@@ -301,7 +301,11 @@ private fun AssistantMessageRow(
         }
         TimelineTurnFileChangesSlot(turnFileChanges, onOpenFileDiff)
         if (showMetadata) MessageMetadata(entry = entry, failed = failed)
-        if (entry.text.isNotBlank()) MessageCopyAction(messageKey = displayKey, text = entry.text)
+        val replySource = remember(displayKey) { StreamingReplySource() }
+        val copyText = remember(entry, finalOnly) {
+            if (finalOnly) entry.text.drop(replySource.start(entry)) else entry.text
+        }
+        if (copyText.isNotBlank()) MessageCopyAction(messageKey = displayKey, text = copyText)
     }
 }
 
@@ -338,6 +342,10 @@ fun TimelineDisplayRow(
     questionActionsAvailable: Boolean = true,
     onQuestionAction: AgentQuestionActionHandler? = null,
 ) {
+    if (item is TimelineDisplayItem.Single && item.bodyRange != null) {
+        ProcessReplySlice(item, item.bodyRange, modifier, onOpenFileDiff)
+        return
+    }
     val inheritedPreviewScope = LocalImagePreviewScope.current
     ObserveTimelineDisplayEvidence(item = item, evidenceOwner = evidenceOwner)
     CompositionLocalProvider(
@@ -382,6 +390,23 @@ fun TimelineDisplayRow(
                 )
             }
         }
+    }
+}
+
+/** 闭合的过程正文独立渲染，不把局部范围作为整条宿主消息记录阅读进度。 */
+@Composable
+private fun ProcessReplySlice(
+    item: TimelineDisplayItem.Single, range: IntRange, modifier: Modifier,
+    onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)?,
+) {
+    val text = remember(item.entry.text, range) { item.entry.text.substring(range).trim('\n', '\r') }
+    val blocks = remember(text) { MarkdownParser.parseNarrative(text) }
+    MessageRowLayout(isUser = false, modifier = modifier) {
+        MessageBubble(false, item.key, Modifier.fillMaxWidth()) {
+            MarkdownDocumentView(blocks = blocks, isStreaming = false)
+        }
+        TimelineTurnFileChangesSlot(item.turnFileChanges, onOpenFileDiff)
+        MessageCopyAction(messageKey = item.key, text = text)
     }
 }
 

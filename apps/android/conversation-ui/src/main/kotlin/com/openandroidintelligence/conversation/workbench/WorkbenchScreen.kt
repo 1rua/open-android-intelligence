@@ -77,12 +77,19 @@ internal fun Modifier.dockBottomPadding(
     layout(width, height) { placeable.placeRelative(0, 0) }
 }
 
-internal data class TimelineReadingAnchor(val key: String, val offset: Int)
+internal data class TimelineReadingAnchor(val key: String, val offset: Int, val messageKey: String?) {
+    fun matches(item: TimelineDisplayItem?, reading: TimelineReadingPlayback?): Boolean {
+        if (key == item?.key) return true
+        if (messageKey == null || item !is TimelineDisplayItem.Single || item.isProcessReply) return false
+        return messageKey == item.entry.key || reading?.resumesArchivedReply(messageKey, item.entry) == true
+    }
+}
 
 internal fun TimelineDisplayItem.hasLiveEntrance(): Boolean = when (this) {
     is TimelineDisplayItem.Question -> false
-    is TimelineDisplayItem.Single -> entry.presentation?.origin == StreamPresentationOrigin.LIVE ||
-        entry.pendingAcceptance || entry.approval != null || entry.systemThreadId != null
+    // 同一条已显示的正文被后续步骤分段时直接留在原处，避免新分段重复淡入。
+    is TimelineDisplayItem.Single -> bodyRange == null && (entry.presentation?.origin == StreamPresentationOrigin.LIVE ||
+        entry.pendingAcceptance || entry.approval != null || entry.systemThreadId != null)
     is TimelineDisplayItem.Execution -> run.processOrigin == StreamPresentationOrigin.LIVE ||
         run.finalEntry.presentation?.origin == StreamPresentationOrigin.LIVE
 }
@@ -95,6 +102,26 @@ internal class TimelineReadingPosition {
     var keepHistoricalPosition = false
     var hasBrowsedHistory = false
     var opened = false
+    var pendingTail: String? = null
+
+    fun restoreMeasuredTail(key: String, height: Int, target: Int) {
+        if (pendingTail == null) return
+        val sameReply = pendingTail == key
+        pendingTail = null
+        if (sameReply && followLatest.value) listState.requestScrollToItem(target, height)
+    }
+}
+
+// 同一窗口优先用原行内位置。重建时只有已核验的回复可以在量出高度后定位至已读末尾。
+internal fun WorkbenchTimelineHandles.scrollToReply(target: Int, anchor: TimelineReadingAnchor?) {
+    val item = displayItems.getOrNull(target - 1)
+    val reading = presentations.reading
+    val offset = anchor?.takeIf { it.matches(item, reading) }?.offset
+    // 其他窗口可能已读完正式消息，本窗口的临时列表键此时已失效。
+    readingPosition.pendingTail = if (offset == null && target == lastItemIndex &&
+        item is TimelineDisplayItem.Single && !item.isProcessReply && (reading?.visibleOffset(item.entry) ?: 0) > 0
+    ) item.key else null
+    listState.requestScrollToItem(target, offset ?: 0)
 }
 
 /**

@@ -1,38 +1,31 @@
 package com.openandroidintelligence.conversation.workbench
 
-/** 对已经拿到的整段回复按累计进度取样。首尾柔和过渡，长文中段接近匀速。 */
-internal class ReplyCatchUp(private val size: Int, private val duration: Double = durationFor(size)) {
-    private var elapsed = 0.0
-    private val slope = (72.0 * duration / size.coerceAtLeast(1)).coerceIn(0.08, 0.88)
-    private val ramp = (0.34 / duration).coerceIn(0.05, 0.38)
-    private var displayed = 0
+/** 只跟踪最近一次到达时间。新分片直接更新目标，不让长回复排队播放。 */
+internal class ReplyCatchUp {
+    private var lastArrival: Long? = null
+    private var intervalNanos = DefaultInterval
 
-    fun next(seconds: Double): Int {
-        if (finished) return 0
-        elapsed += seconds
-        val x = (elapsed / duration).coerceAtMost(1.0)
-        val u = minOf(x, 1.0 - x)
-        val integral = if (u < ramp) u * u / (2 * ramp) else u - ramp / 2
-        val eased = slope * u + (1 - slope) * integral / (1 - ramp)
-        val target = (size * (if (x <= 0.5) eased else 1 - eased)).toInt()
-        return (target - displayed).also { displayed = target }
+    fun received(now: Long, live: Boolean) {
+        val gap = lastArrival?.let { now - it }
+        lastArrival = now
+        // 同一屏幕帧合并的突发内容与恢复快照只做短过渡。
+        intervalNanos = if (!live || gap == null || gap > 300_000_000L) DefaultInterval
+            else gap.coerceIn(MinimumInterval, 144_000_000L)
     }
 
-    val finished get() = displayed == size
+    fun next(remaining: Int, previous: Long, now: Long): Int {
+        // 一次积压上千字素时缩短本批剩余时间，避免连续多次排版大段即将过时的中间正文。
+        if (remaining >= 1_024) intervalNanos = MinimumInterval
+        // 按分片间隔分配完整字素。帧延误时直接跟上，避免反复绘制已经过时的前缀。
+        val window = (lastArrival ?: previous) + intervalNanos - previous
+        val elapsed = now - previous
+        if (elapsed >= window) return remaining
+        return (remaining * elapsed / window).toInt().coerceAtLeast(1)
+    }
 
     companion object {
-        // 用户确认的预览曲线，单位为完整字素和秒。中间长度连续插值，避免跨档跳变。
-        private val samples = listOf(0 to 0.0, 1 to 0.018, 12 to 0.12, 30 to 0.27, 80 to 0.68, 150 to 1.26,
-            400 to 3.03, 500 to 3.65, 1000 to 4.5, 4000 to 6.95)
-
-        fun durationFor(size: Int): Double {
-            for (i in 1 until samples.size) {
-                val (upper, seconds) = samples[i]
-                if (size > upper) continue
-                val (lower, previous) = samples[i - 1]
-                return previous + (seconds - previous) * (size - lower) / (upper - lower)
-            }
-            return 6.95 + (size - 4000) / 1150.0
-        }
+        const val ResumeMillis = 128L
+        private const val MinimumInterval = 48_000_000L
+        private const val DefaultInterval = ResumeMillis * 1_000_000L
     }
 }

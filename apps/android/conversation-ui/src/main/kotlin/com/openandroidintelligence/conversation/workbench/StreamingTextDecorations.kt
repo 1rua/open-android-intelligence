@@ -39,6 +39,9 @@ internal val LocalMarkdownLeafSource = staticCompositionLocalOf<MarkdownSourceTe
 private const val TextFadeMillis = 165L
 private const val CursorTrailMillis = 160L
 private const val MaximumFadeBatches = 8
+// 单帧补回大段文字时直接绘制，避免多段同时创建离屏图层并在下一帧重绘。
+private const val MaximumFadeLength = 128
+private val StreamingTextPresentation.largeBatch get() = sourceRevealEnd - sourceRevealStart > MaximumFadeLength
 
 internal data class StreamingFadeBatch(val id: Long, val sourceStart: Int, val sourceEnd: Int, val enteredAt: Long)
 internal data class StreamingTextLayout(
@@ -95,6 +98,10 @@ internal class StreamingDecorationState {
     }
 
     private fun updateFadeBatches(next: StreamingTextPresentation) {
+        if (next.largeBatch) {
+            batches.clear()
+            return
+        }
         if (next.sourceRevealEnd <= next.sourceRevealStart) {
             // 权威改写的批次没有新增范围：旧透明度和坐标不可投射到更正后的正文。
             batches.clear()
@@ -412,9 +419,10 @@ private fun registerTextLayout(
 }
 
 private fun needsFade(state: StreamingDecorationState, sourceOffsets: IntArray, current: StreamingTextPresentation): Boolean {
+    if (current.reduceMotion || current.largeBatch) return false
     val fadeRanges = state.batches.map { it.sourceStart until it.sourceEnd } +
         if (state.presentation.batchId != current.batchId) listOf(current.sourceRevealStart until current.sourceRevealEnd) else emptyList()
-    return !current.reduceMotion && sourceOffsets.any { offset -> fadeRanges.any { offset in it } }
+    return sourceOffsets.any { offset -> fadeRanges.any { offset in it } }
 }
 
 private fun fadeText(

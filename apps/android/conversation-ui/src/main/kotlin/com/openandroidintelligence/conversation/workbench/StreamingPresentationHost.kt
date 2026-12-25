@@ -15,8 +15,13 @@ import com.openandroidintelligence.conversation.state.TimelineEntry
 /** 列表外只保存当前活跃正文，列表项回收和执行容器切换不重新播放。 */
 class StreamingPresentationRegistry internal constructor(initial: List<TimelineEntry>) {
     internal var reading: TimelineReadingPlayback? = null
-    private data class Observation(val identity: TimelineReplyIdentity, val revision: Long, val text: String) {
-        constructor(entry: TimelineEntry) : this(TimelineReplyIdentity(entry), entry.presentation?.revision ?: -1L, entry.text)
+    private data class Observation(
+        val identity: TimelineReplyIdentity, val revision: Long, val text: String, val answer: Boolean,
+    ) {
+        constructor(entry: TimelineEntry) : this(
+            TimelineReplyIdentity(entry), entry.presentation?.revision ?: -1L, entry.text,
+            entry.isAnswerEligible() && !entry.executionFact,
+        )
         val length: Int get() = text.length
         fun isPrefixOf(entry: TimelineEntry): Boolean = entry.text.length > length && entry.text.startsWith(text)
     }
@@ -41,6 +46,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     private var prepared = false
     private var preparedKey: String? = null
     private var preparedEntries = initial
+    private var splitArchive: Pair<String, Int>? = null
     internal var frame by mutableStateOf<StreamingPresentationFrame?>(null)
         private set
     internal var hasPending by mutableStateOf(false)
@@ -63,6 +69,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         }
         prepared = true
         preparedEntries = entries
+        splitArchive = splitArchivePosition(entries)
         preparedKey = entries.lastOrNull(::canStart)?.key
     }
 
@@ -257,19 +264,53 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         !entry.executionFact && entry.approval == null && entry.systemThreadId == null
 
     private fun upgradeFor(identity: TimelineReplyIdentity, entries: List<TimelineEntry>): TimelineEntry? =
-        entries.singleOrNull { eligible(it) && it.replyPhase != ReplyPhase.PROGRESS && identity.isUpgrade(it) }
+        // 同轮先前已独立出现的气泡有自己的身份，只有新到的正式消息才可能接替临时回复。
+        entries.singleOrNull {
+            observed[it.key]?.text.isNullOrBlank() && eligible(it) && it.replyPhase != ReplyPhase.PROGRESS &&
+                it.text.isNotBlank() && identity.isUpgrade(it)
+        }?.takeUnless { it.key == splitArchive?.first }
+
+    // 聚合气泡被多行归档替换时，先换算终答的局部位置，避免把过程文字也挂到终答上。
+    private fun splitArchivePosition(entries: List<TimelineEntry>): Pair<String, Int>? {
+        val tail = entries.lastOrNull { it.isAnswerEligible() && !it.executionFact && it.text.isNotBlank() } ?: return null
+        if (!observed[tail.key]?.text.isNullOrBlank()) return null
+        val offsets = observed.values.asSequence().filter { it.answer && it.identity.isUpgrade(tail) }.mapNotNull { old ->
+            val shown = if (old.identity == currentIdentity) frame?.text.orEmpty() else old.text
+            val known = observed.filterValues { it.text.isNotBlank() }.keys
+            old.identity.archivedReplyOffset(tail, entries, shown.length, known) { it == shown }
+        }
+        val offset = offsets.singleOrNull() ?: return null
+        return tail.key to maxOf(offset, reading?.visibleOffset(tail) ?: 0)
+    }
+
+    // 重开时首屏的临时消息只建立了静态基线，没有正在播放的帧可交接。
+    private fun previousReply(entry: TimelineEntry): Observation? {
+        val existing = observationFor(entry)
+        // 只有思考、还没有正文的正式行，可以接替同一轮已显示的临时回答。
+        if (!existing?.text.isNullOrBlank() || !entry.isAnswerEligible() || entry.executionFact) return existing
+        return observed.values.singleOrNull { old ->
+            old.answer && old.identity.isUpgrade(entry) && preparedEntries.none(old.identity::matchesMessage) &&
+                upgradeFor(old.identity, preparedEntries)?.key == entry.key
+        } ?: existing
+    }
 
     private fun returnOffset(entry: TimelineEntry): Int? {
+        val split = splitArchive
+        if (split?.first == entry.key) return split.second.takeIf { it < entry.text.length }
         if (!returning || !entry.isAnswerEligible() || entry.executionFact || entry.text.isEmpty()) return null
+        return unseenSuffixStart(entry)
+    }
+
+    private fun unseenSuffixStart(entry: TimelineEntry): Int? {
         val offset = reading?.visibleOffset(entry)
-        val old = observationFor(entry) ?: return (offset ?: entry.presentation?.resumeOffset ?: 0.takeIf { observed.isNotEmpty() })
+        val old = previousReply(entry) ?: return (offset ?: entry.presentation?.resumeOffset ?: 0.takeIf { observed.isNotEmpty() })
             ?.takeIf { it < entry.text.length }
         val seen = maxOf(old.length, offset ?: 0)
         return seen.takeIf { it < entry.text.length && entry.text.startsWith(old.text.take(it)) }
     }
 
     private fun canStart(entry: TimelineEntry): Boolean {
-        if (returning) return returnOffset(entry) != null
+        if (returning || splitArchive?.first == entry.key) return returnOffset(entry) != null
         if (entry.presentation?.resumeOffset != null && !ownsFrame(entry)) return true
         if (!eligible(entry) || entry.replyPhase == ReplyPhase.PROGRESS || entry.presentation?.origin != StreamPresentationOrigin.LIVE) {
             return false
@@ -280,16 +321,18 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
 
     private fun baselineText(entry: TimelineEntry): String {
         (returnOffset(entry) ?: entry.presentation?.resumeOffset)?.let { return entry.text.take(it) }
-        val previous = observationFor(entry) ?: return ""
-        if (entry.text.length < previous.length) return entry.text
-        val prefix = entry.text.substring(0, previous.length)
-        return if (prefix == previous.text) prefix else entry.text
+        val previous = previousReply(entry)
+        if (previous != null && !entry.text.startsWith(previous.text)) return entry.text
+        // 实时事件可能先于本地快照到达。只复用身份和正文前缀都通过校验的已读位置。
+        val seen = reading?.visibleOffset(entry) ?: 0
+        return entry.text.take(maxOf(previous?.length ?: 0, seen))
     }
 
     private fun observationFor(entry: TimelineEntry): Observation? = observed[entry.key]
         ?.takeIf { it.identity.matchesMessage(entry) }
 
     private fun rememberAll(entries: List<TimelineEntry>) {
+        splitArchive = null
         observed.clear()
         entries.forEach { observed[it.key] = Observation(it) }
     }

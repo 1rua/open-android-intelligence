@@ -216,7 +216,8 @@ class ExecutionLocaleEnglishTest {
     private fun assertEnglishProcessLabels() {
         compose.onNodeWithText("1 tool call").assertIsDisplayed()
         compose.onNodeWithText("2 tool calls").assertIsDisplayed()
-        compose.onNodeWithText("Thought process").assertIsDisplayed()
+        compose.onAllNodesWithText("Thought process").assertCountEquals(2)
+        compose.onNodeWithText("Middle note").assertIsDisplayed()
         compose.onNodeWithText("次工具调用", substring = true).assertDoesNotExist()
         compose.onNodeWithText("思考过程", substring = true).assertDoesNotExist()
 

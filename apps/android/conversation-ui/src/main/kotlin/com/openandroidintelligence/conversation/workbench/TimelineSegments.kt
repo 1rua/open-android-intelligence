@@ -7,12 +7,61 @@ internal fun TimelineDisplayModel.buildTurnSegment(
     segment: List<TurnSegmentItem>,
     generation: GenerationState?,
 ): List<TimelineDisplayItem> {
+    val hasExecution = segment.any { it.sourceSteps.isNotEmpty() || (it.analysis?.executionCount ?: 0) > 0 }
+    fun keepsBubble(index: Int) = segment[index].keepsProgressBubble(hasExecution, segment.getOrNull(index - 1))
+    val firstProgress = segment.indices.firstOrNull(::keepsBubble) ?: return buildSegmentItems(segment, generation)
+    return buildList {
+        var start = 0
+        for (index in firstProgress until segment.size) {
+            val item = segment[index]
+            if (!keepsBubble(index)) continue
+            // 助手播报独立显示，前后的执行步骤各自形成连续过程卡。
+            if (start < index) {
+                val before = buildSegmentItems(segment.subList(start, index), generation, splitByProgress = true)
+                addAll(before.map { it.beforeProgressReply() })
+            }
+            add(item.progressBubble(generation))
+            start = index + 1
+        }
+        if (start < segment.size) {
+            addAll(buildSegmentItems(segment.subList(start, segment.size), generation, splitByProgress = true))
+        }
+    }
+}
+
+private fun TimelineDisplayItem.beforeProgressReply(): TimelineDisplayItem {
+    if (this !is TimelineDisplayItem.Execution || !run.isStreaming || run.steps.any(ExecutionStep::isActivelyStreaming)) return this
+    // 整轮仍在执行时，已结束的卡片不再跟随尾部回答显示生成动画。
+    return copy(run = run.copy(isStreaming = false, finalEntryIsStreaming = false))
+}
+
+private fun TurnSegmentItem.progressBubble(generation: GenerationState?): TimelineDisplayItem.Single {
+    val terminal = (entry.executionGenerationState ?: generation)?.isTerminal() == true
+    return TimelineDisplayItem.Single(if (terminal) entry.copy(isStreaming = false) else entry, isProcessReply = true)
+}
+
+// 有正文时附件跟随气泡，仅有附件时继续按执行步骤或终答归属展示。
+private fun TurnSegmentItem.keepsProgressBubble(hasExecution: Boolean, previous: TurnSegmentItem?): Boolean =
+    !isFinal && sourceSteps.isEmpty() && analysis?.executionCount == 0 && analysis.finalVisible &&
+        (isProgress || hasExecution && !isLastInTurn && !belongsToNativeTool(previous))
+
+// 同条原生工具消息会先拆出工具再处理附件说明，保留附件与该工具的归属。
+private fun TurnSegmentItem.belongsToNativeTool(previous: TurnSegmentItem?): Boolean =
+    isProcessAttachment && previous?.nativeOnly == true && previous.entry.key == entry.key
+
+private fun TimelineDisplayModel.buildSegmentItems(
+    segment: List<TurnSegmentItem>,
+    generation: GenerationState?,
+    splitByProgress: Boolean = false,
+): List<TimelineDisplayItem> {
     val allNativeOnly = segment.all { it.nativeOnly }
-    val generationState = segment.firstNotNullOfOrNull { it.entry.executionGenerationState } ?: generation
+    // 独立原生工具沿用自身状态，播报拆出的工具卡仍要随整轮结束。
+    val generationState = segment.firstNotNullOfOrNull { it.entry.executionGenerationState }
+        ?: generation?.takeIf { !allNativeOnly || splitByProgress && it.isTerminal() }
     val terminalGeneration = generationState?.isTerminal() == true
 
     if (allNativeOnly) {
-        return listOf(TimelineDisplayItem.Execution(buildUnifiedRun(segment, generation, allNativeOnly = true)))
+        return listOf(TimelineDisplayItem.Execution(buildUnifiedRun(segment, generationState, allNativeOnly = true)))
     }
 
     val hasAnyExecution = segment.any(TurnSegmentItem::hasEffectiveProcess)
@@ -20,7 +69,7 @@ internal fun TimelineDisplayModel.buildTurnSegment(
         return visibleSingles(segment, terminalGeneration)
     }
 
-    val run = buildUnifiedRun(segment, generation, allNativeOnly = false)
+    val run = buildUnifiedRun(segment, generationState, allNativeOnly = false)
     if (run.steps.isEmpty() && !run.hasFinalAnswer) {
         return visibleSingles(segment, terminalGeneration)
     }
@@ -41,7 +90,22 @@ private fun TimelineDisplayModel.findLegacyFinalItem(segment: List<TurnSegmentIt
     val index = segment.indexOfLast { !it.entry.executionFact && (it.hasEffectiveProcess || it.hasFinalText) }
     val candidate = segment.getOrNull(index) ?: return null
     if (!candidate.hasFinalText || candidate.analysis?.executionCount == 0) return null
-    return candidate.takeIf { segment.drop(index + 1).none { it.hasVisibleProgress } }
+    return candidate.takeIf {
+        segment.drop(index + 1).none { later -> later.hasVisibleProgress || later.hasIndependentToolAfter(candidate) }
+    }
+}
+
+private fun TurnSegmentItem.hasIndependentToolAfter(previous: TurnSegmentItem): Boolean {
+    if (!entry.executionFact) return false
+    // 有来源时按归属判断。无来源但先后顺序明确时，完成任务不能把后续工具移到正文前。
+    val reply = previous.entry
+    val archivedAnswer = reply.hasReasoningSteps && reply.executionGenerationState == GenerationState.COMPLETED
+    return sourceSteps.any { step ->
+        val source = step.sourceMessageId
+        val order = step.orderSequence ?: entry.orderSequence
+        val later = order != null && reply.orderSequence != null && order > reply.orderSequence
+        if (source.isNullOrBlank()) !archivedAnswer || later else source != reply.key
+    }
 }
 
 private data class SegmentAnswer(val item: TurnSegmentItem, val attachmentOnly: Boolean)
@@ -77,11 +141,9 @@ private fun TimelineDisplayModel.buildUnifiedRun(
     allNativeOnly: Boolean,
 ): AssistantExecutionRun {
     val generationId = segment.firstNotNullOfOrNull { it.entry.generationId?.takeIf { id -> id.isNotBlank() } }
-    val explicitGenerationState = segment.firstNotNullOfOrNull { it.entry.executionGenerationState }
-    val effectiveGenerationState = explicitGenerationState ?: generation.takeUnless { allNativeOnly }
-    val terminalGeneration = effectiveGenerationState?.isTerminal() == true
+    val terminalGeneration = generation?.isTerminal() == true
     val allNativeSteps = segment.flatMap { it.sourceSteps }
-    val streamActive = isProcessStreaming(segment, allNativeSteps, effectiveGenerationState)
+    val streamActive = isProcessStreaming(segment, allNativeSteps, generation)
     val resolved = segment.map { item -> resolveProcessItem(item, terminalGeneration, streamActive) }
 
     val (finalItem, attachmentOnlyAnswer) = selectSegmentAnswer(resolved, allNativeOnly, streamActive)

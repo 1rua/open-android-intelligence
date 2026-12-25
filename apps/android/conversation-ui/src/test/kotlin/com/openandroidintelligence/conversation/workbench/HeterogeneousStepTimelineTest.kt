@@ -27,6 +27,7 @@ import kotlin.test.assertTrue
 @Config(sdk = [34])
 class HeterogeneousStepTimelineTest : HeterogeneousStepTimelineFixture() {
     @Test
+    @Config(qualifiers = "+h1100dp")
     fun t1_F3_01_Step_Sequence_Order() {
         // 验证异构时序：通过真实 MessageTimeline 渲染 思考 -> 工具1 -> 中间叙述 -> 工具2 -> 最终回答，
         // 展开段内过程卡，验证屏幕纵坐标严格按真实发生顺序递增。
@@ -66,8 +67,9 @@ class HeterogeneousStepTimelineTest : HeterogeneousStepTimelineFixture() {
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
         compose.onNodeWithText("已执行", substring = true).assertDoesNotExist()
 
-        // 回合结束并输出最终回答后默认折叠为「2 次工具调用」大卡
-        val summaryTop = compose.onNodeWithText("2 次工具调用").assertIsDisplayed()
+        // 叙述保留为气泡，两侧的工具独立折叠。
+        val cards = compose.onAllNodesWithText("1 次工具调用").assertCountEquals(2)
+        val summaryTop = cards[0].assertIsDisplayed()
             .fetchSemanticsNode().boundsInRoot.top
         val finalTopCollapsed = compose.onNodeWithText("网络正常可用。").assertIsDisplayed()
             .fetchSemanticsNode().boundsInRoot.top
@@ -75,7 +77,9 @@ class HeterogeneousStepTimelineTest : HeterogeneousStepTimelineFixture() {
         compose.onNodeWithText("[check_wifi]").assertDoesNotExist()
 
         // 点击展开后内部异构步骤按真实发生顺序单调递增
-        compose.onNodeWithText("2 次工具调用").performClick()
+        compose.onNodeWithText("中间过渡叙述").assertIsDisplayed()
+        cards[0].performClick()
+        cards[1].performClick()
         val thoughtTop = compose.onNodeWithText("已思考", substring = true).assertIsDisplayed()
             .fetchSemanticsNode().boundsInRoot.top
         val tool1Top = compose.onNodeWithText("[check_wifi]").assertIsDisplayed()
