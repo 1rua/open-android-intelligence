@@ -4,6 +4,9 @@ import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -21,6 +24,8 @@ internal class RemoteRepositoryCommands(
     private val contains: (String) -> Boolean,
 ) : AgentCommandCatalogRepository {
     private val carrier = repository.carrier
+    private val metadata = repository.metadata
+    private var warming: Job? = null
     private val lastCommands = mutableMapOf<String, AgentCommandCatalog>()
 
     override suspend fun get(gatewayId: String, languageCode: String) =
@@ -28,10 +33,44 @@ internal class RemoteRepositoryCommands(
 
     override suspend fun get(gatewayId: String, languageCode: String, conversationId: String?): AgentCommandCatalog {
         repository.current()
-        if (conversationId == null) return (carrier.commands(null) ?: RemoteCommandCatalog.empty).also { repository.current() }
+        if (conversationId == null) return draftCatalog()
         if (carrier is AcpSessionCarrier && !contains(conversationId)) return RemoteCommandCatalog.empty
         val fetched = carrier.commands(RemoteLocalIds.decode(conversationId)) ?: RemoteCommandCatalog.empty
-        return merge(conversationId, fetched)
+        return merge(conversationId, fetched).also(metadata::rememberCommands)
+    }
+
+    @Synchronized
+    private fun draftCatalog(): AgentCommandCatalog {
+        metadata.commands.value?.let { return it }
+        if (warming?.isActive != true) warming = repository.scope.launch {
+            // 即使控制器运行在立即调度器上，也不把远端读取放进新建点击的调用栈。
+            yield()
+            val row = repository.recentSession()
+            if (!repository.isCurrent() || metadata.commands.value != null) return@launch
+            // 冷启动正在选择已有会话时也短暂没有线程，不能抢在工作台之前发布另一份目录。
+            if (row != null && !repository.canPrewarmDraft()) return@launch
+            remoteOperation {
+                val result = readDraftCommands(row)
+                if (repository.isCurrent() && metadata.commands.value == null) metadata.rememberCommands(result)
+            }.onFailure { failure ->
+                GatewayLog.protocolEvidence("command.prewarm", mapOf("exception" to failure.javaClass.simpleName))
+            }
+        }
+        return RemoteCommandCatalog.empty
+    }
+
+    private suspend fun readDraftCommands(row: RemoteSessionRow?): AgentCommandCatalog = when {
+        row != null -> merge(RemoteLocalIds.encode(row.id), carrier.commands(row.id) ?: RemoteCommandCatalog.empty)
+        carrier is CodexSessionCarrier -> carrier.workspaceSkills(repository.workspace.path)
+        else -> carrier.commands(null) ?: RemoteCommandCatalog.empty
+    }
+
+    /** 历史和实时公告可在没有会话观察者时到达。按同一会话合并后再复用。 */
+    fun rememberAcpCommands(id: String) {
+        if (carrier !is AcpSessionCarrier || !contains(id) || !repository.isCurrent()) return
+        val live = announcements.value[id] ?: RemoteCommandCatalog.empty
+        val fetched = carrier.cachedCommands(RemoteLocalIds.decode(id)) ?: RemoteCommandCatalog.empty
+        metadata.rememberCommands(RemoteCommandCatalog.merge(live, fetched))
     }
 
     private fun merge(id: String, fetched: AgentCommandCatalog) = synchronized(lastCommands) {
@@ -48,7 +87,11 @@ internal class RemoteRepositoryCommands(
     }
 
     override fun observe(gatewayId: String, conversationId: String?): Flow<AgentCommandCatalog> {
-        if (conversationId == null || !repository.isCurrent()) return emptyFlow()
+        if (!repository.isCurrent()) return emptyFlow()
+        if (conversationId == null) {
+            draftCatalog()
+            return metadata.commands.filterNotNull().filter { repository.isCurrent() }
+        }
         val live = announcements.map { it[conversationId] }.distinctUntilChanged()
         if (carrier !is AcpSessionCarrier) return live.filterNotNull()
         if (!contains(conversationId)) return emptyFlow()

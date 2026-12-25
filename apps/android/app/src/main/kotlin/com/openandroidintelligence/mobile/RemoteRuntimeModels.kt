@@ -18,7 +18,7 @@ internal fun RemoteRuntime.onWorkspaceThreadChanged(active: AtomicReference<Stri
     repository?.activeConversationChanged()
     if (!primarySurface) return
     quickControl.refreshQuickControlBinding(id)
-    if (previous != id && workspaceContext.value.activeWorkspace?.backendId?.value == "harness") {
+    if (id != null && previous != id && workspaceContext.value.activeWorkspace?.backendId?.value == "harness") {
         updateLayerStates(workspaceTransform = { it.copy(models = null, modelBusy = false) })
     }
     refreshModels(id)
@@ -35,12 +35,12 @@ private fun RemoteRuntime.clearWorkspaceErrorOnThreadChange() {
 private val RemoteConversationRepository.isNativeHarness: Boolean
     get() = workspace.endpoint.key.backendId.value == "harness"
 
+// 线程回调早于部分界面状态发布。三种载体都以工作区正在持有的会话为准。
 internal fun RemoteRuntime.modelThreadId(repo: RemoteConversationRepository): String? =
-    if (repo.isNativeHarness) activeThreadRef?.get() else controller.value?.state?.value?.activeThreadId
+    if (repository === repo) activeThreadRef?.get() else null
 
-private fun RemoteRuntime.beginModelRequest(harness: RemoteConversationRepository?, id: String?): Long? = synchronized(stateLock) {
-    if (harness != null && (repository !== harness || modelThreadId(harness) != id)) null
-    else modelSequence.incrementAndGet()
+private fun RemoteRuntime.beginModelRequest(repo: RemoteConversationRepository, id: String?): Long? = synchronized(stateLock) {
+    if (repository !== repo || modelThreadId(repo) != id) null else modelSequence.incrementAndGet()
 }
 
 private fun RemoteRuntime.ownsModelRequest(repo: RemoteConversationRepository, id: String?, sequence: Long): Boolean =
@@ -51,26 +51,45 @@ private fun RemoteRuntime.updateModelWorkspace(
     transform: (WorkspaceContextState) -> WorkspaceContextState,
 ) = updateLayerStates(workspaceTransform = { if (ownsModelRequest(repo, id, sequence)) transform(it) else it })
 
-private fun RemoteRuntime.acceptsModelRequest(
-    repo: RemoteConversationRepository,
-    harness: RemoteConversationRepository?,
-    id: String?,
-    sequence: Long,
-): Boolean = (!repo.isNativeHarness && harness == null) || (repo === harness && ownsModelRequest(repo, id, sequence))
+private fun RemoteRuntime.showingDraft(repo: RemoteConversationRepository) =
+    repository === repo && activeThreadRef?.get() == null && controller.value?.state?.value?.isDraftSession == true
+
+private fun RemoteRuntime.refreshDraftModels(repo: RemoteConversationRepository, sequence: Long): Job {
+    val cached = repo.metadata.draftModels
+    updateModelWorkspace(repo, null, sequence) { it.copy(models = cached, modelBusy = false) }
+    if (cached == null) draftModelWarm = scope.launch(Dispatchers.IO) {
+        runWorkspaceOperation(onFailure = { failure -> logRemoteRuntimeFailure("DRAFT_MODEL_PREWARM_FAILED", failure) }) {
+            repo.prewarmDraftModels()
+            if (showingDraft(repo)) updateModelWorkspace(repo, null, sequence) {
+                it.copy(models = repo.metadata.draftModels, modelBusy = false)
+            }
+        }
+    }
+    return CompletableDeferred(Unit)
+}
+
+internal fun RemoteRuntime.confirmDraftModel(active: AtomicReference<String?>, id: String, model: RemoteModelSelection) {
+    updateLayerStates(workspaceTransform = { state ->
+        if (activeThreadRef !== active || active.get() != id) state else {
+            modelSequence.incrementAndGet()
+            val models = state.models ?: repository?.metadata?.draftModels
+            state.copy(models = models?.copy(selected = model), modelBusy = false)
+        }
+    })
+}
 
 internal fun RemoteRuntime.runtimeRefreshModels(id: String?): Job {
-    val harness = repository?.takeIf { it.isNativeHarness }
-    val sequence = beginModelRequest(harness, id) ?: return CompletableDeferred(Unit)
+    val repo = repository ?: return CompletableDeferred(Unit)
+    val sequence = beginModelRequest(repo, id) ?: return CompletableDeferred(Unit)
+    draftModelWarm?.cancel()
+    if (id == null && showingDraft(repo)) return refreshDraftModels(repo, sequence)
     return scope.launch {
-        val repo = repository ?: return@launch
-        if (!acceptsModelRequest(repo, harness, id, sequence)) return@launch
+        if (!ownsModelRequest(repo, id, sequence)) return@launch
         if (id == null) {
-            if (repo.isNativeHarness) updateModelWorkspace(repo, id, sequence) { it.copy(models = null, modelBusy = false) }
-            else updateLayerStates(workspaceTransform = { it.copy(models = null) })
+            updateModelWorkspace(repo, id, sequence) { it.copy(models = null, modelBusy = false) }
             return@launch
         }
-        if (repo.isNativeHarness) updateModelWorkspace(repo, id, sequence) { it.copy(modelBusy = true) }
-        else updateLayerStates(workspaceTransform = { it.copy(modelBusy = true) })
+        updateModelWorkspace(repo, id, sequence) { it.copy(modelBusy = true) }
         try {
             runWorkspaceOperation(onFailure = { failure ->
                 android.util.Log.w("RemoteRuntime", "MODEL_CATALOG_FAILED:" + failure.javaClass.simpleName)
@@ -87,17 +106,25 @@ internal fun RemoteRuntime.runtimeRefreshModels(id: String?): Job {
 }
 
 internal fun RemoteRuntime.runtimeSelectModel(selection: RemoteModelSelection): Job {
-    val harness = repository?.takeIf { it.isNativeHarness }
-    val harnessId = harness?.let(::modelThreadId)
-    val sequence = beginModelRequest(harness, harnessId) ?: return CompletableDeferred(Unit)
-    val start = if (harness != null) CoroutineStart.UNDISPATCHED else CoroutineStart.DEFAULT
+    val current = repository
+    if (controller.value?.state?.value?.isDraftSession == true && activeThreadRef?.get() == null) {
+        val metadata = current?.metadata ?: cachedDraftMetadata() ?: return CompletableDeferred(Unit)
+        metadata.selectDraftModel(selection)
+        updateLayerStates(workspaceTransform = {
+            if (cachedDraftMetadata() === metadata) it.copy(models = metadata.draftModels, modelBusy = false) else it
+        })
+        return CompletableDeferred(Unit)
+    }
+    return current?.let { selectThreadModel(it, selection) } ?: CompletableDeferred(Unit)
+}
+
+private fun RemoteRuntime.selectThreadModel(repo: RemoteConversationRepository, selection: RemoteModelSelection): Job {
+    val id = modelThreadId(repo) ?: return CompletableDeferred(Unit)
+    val sequence = beginModelRequest(repo, id) ?: return CompletableDeferred(Unit)
+    val start = if (repo.isNativeHarness) CoroutineStart.UNDISPATCHED else CoroutineStart.DEFAULT
     return scope.launch(start = start) {
-        val repo = repository ?: return@launch
-        val id = modelThreadId(repo) ?: return@launch
-        if (harness != null && id != harnessId) return@launch
-        if (!acceptsModelRequest(repo, harness, id, sequence)) return@launch
-        if (repo.isNativeHarness) updateModelWorkspace(repo, id, sequence) { it.copy(modelBusy = true) }
-        else updateLayerStates(workspaceTransform = { it.copy(modelBusy = true) })
+        if (!ownsModelRequest(repo, id, sequence)) return@launch
+        updateModelWorkspace(repo, id, sequence) { it.copy(modelBusy = true) }
         try {
             runWorkspaceOperation(onFailure = { failure ->
                 modelSelectionFailed(repo, id, sequence, failure)
@@ -112,6 +139,7 @@ internal fun RemoteRuntime.runtimeSelectModel(selection: RemoteModelSelection): 
 }
 
 private fun RemoteRuntime.modelSelectionFailed(repo: RemoteConversationRepository, id: String, sequence: Long, failure: Throwable) {
+    if (!ownsModelRequest(repo, id, sequence)) return
     if (!repo.isNativeHarness) return fail(failure)
     updateLayerStates(agentTransform = {
         if (ownsModelRequest(repo, id, sequence)) it.copy(errorCode = errorCodeOf(failure)) else it
@@ -119,8 +147,5 @@ private fun RemoteRuntime.modelSelectionFailed(repo: RemoteConversationRepositor
 }
 
 private fun RemoteRuntime.finishModelRequest(repo: RemoteConversationRepository, id: String, sequence: Long) {
-    updateLayerStates(workspaceTransform = {
-        val current = repository === repo && modelSequence.get() == sequence
-        if (current && (!repo.isNativeHarness || modelThreadId(repo) == id)) it.copy(modelBusy = false) else it
-    })
+    updateModelWorkspace(repo, id, sequence) { it.copy(modelBusy = false) }
 }

@@ -13,6 +13,10 @@ internal suspend fun RemoteConversationRepository.loadTimeline(
     read: (suspend (String) -> RemoteHistoryPage)? = null,
 ): Pair<TimelinePage, RemoteReconciliationSnapshot> {
     current()
+    if (notifySnapshot && page.cursor == null && freshlyCreatedSessions.remove(conversationId)) {
+        followFreshSession(conversationId)
+        return TimelinePage(emptyList(), null) to RemoteReconciliationSnapshot(null, false, emptyList())
+    }
     ensureHistoryFollow(conversationId, page.cursor, notifySnapshot)
     val shouldNotify = historyNotifiesSnapshot(notifySnapshot, page, carrier.backend)
     // 身份围栏必须在远端历史读取前捕获，防止在途的旧快照覆盖更新的状态。
@@ -23,6 +27,8 @@ internal suspend fun RemoteConversationRepository.loadTimeline(
     val nativeId = RemoteLocalIds.decode(conversationId)
     val history = if (read == null) carrier.readTimelineHistory(nativeId, page) else read(nativeId)
     current()
+    freshlyCreatedSessions.remove(conversationId)
+    commands.rememberAcpCommands(conversationId)
     requireHistory(conversationId, page, history)
     val candidates = history.codexArchiveFallbackRecords.keys.mapNotNull(history::codexArchiveFallbackMessageId).toSet()
     val replay = withSessionLock(conversationId) {

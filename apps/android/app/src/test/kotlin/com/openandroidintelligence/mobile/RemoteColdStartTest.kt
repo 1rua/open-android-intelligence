@@ -248,10 +248,10 @@ internal class RemoteColdStartTest : RemoteConnectionFixture() {
             // 打开/新建会话时同样触发 onActiveThreadChanged -> refreshModels，不得污染 errorCode
             val controller = requireNotNull(coldRuntime.controller.value)
             val beforeThread = controller.state.value.activeThreadId
-            controller.createThread()
+            sendFromLocalDraft(coldRuntime, controller)
             eventually {
                 val st = controller.state.value
-                !st.creatingThread && st.activeThreadId != null && st.activeThreadId != beforeThread
+                !st.isDraftSession && st.activeThreadId != null && st.activeThreadId != beforeThread
             }
             delay(50)
             assertEquals(AgentConnectionPhase.CONNECTED, coldRuntime.agentConnection.value.phase)
@@ -265,6 +265,15 @@ internal class RemoteColdStartTest : RemoteConnectionFixture() {
             coldRuntime.logout().join()
             coldRoot.cancelAndJoin()
         }
+    }
+
+    private fun sendFromLocalDraft(runtime: RemoteRuntime, controller: WorkbenchController) {
+        controller.createThread()
+        assertTrue(controller.state.value.isDraftSession)
+        assertNull(controller.state.value.activeThreadId)
+        assertNull("进入草稿应立即清除旧错误", runtime.agentConnection.value.errorCode)
+        controller.editDraft("first")
+        controller.sendDraft()
     }
 
     @Test
@@ -297,7 +306,7 @@ internal class RemoteColdStartTest : RemoteConnectionFixture() {
             assertEquals("KEYSTORE_UNAVAILABLE", testRuntime.agentConnection.value.errorCode)
             failKeyInit.set(false)
 
-            controller.createThread()
+            sendFromLocalDraft(testRuntime, controller)
             eventually {
                 !controller.state.value.creatingThread &&
                     controller.state.value.activeThreadId == RemoteLocalIds.encode("s-created-1")

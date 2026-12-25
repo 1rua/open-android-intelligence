@@ -116,9 +116,12 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     }
 
     override suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest): RemoteSessionPage {
+        val limit = page.limit.coerceIn(1, ACP_SESSION_LIST_MAX)
+        // 声明会话工具的宿主支持偏移续页，旧宿主只接受首屏。
+        if ("agent.acp.session.tools.v1" in channel.capabilities) return prefetchDirectoryPage(workspace, page.cursor, limit)
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
-        val result = call("dsh/sessionList", obj("path" to workspace.path, "backend" to backend))
-        return RemoteSessionPage(result.requiredArray("items").map(::sessionRow))
+        val result = requestSessionList(workspace, limit, null)
+        return RemoteSessionPage(result.rowsFor(workspace).map(::sessionRow))
     }
 
     /** 历史预取按固定 Host 支持的最大目录范围读取会话。 */
@@ -136,6 +139,10 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     private suspend fun workspaceSessionList(workspace: RemoteWorkspace, limit: Int, offset: Int? = null): JsonValue {
         requireWorkspaceConnection(workspace)
         check(workspace.path.isNotBlank() && workspace.endpoint.key.workspaceId == workspace.path) { "REMOTE_WORKSPACE_MISMATCH" }
+        return requestSessionList(workspace, limit, offset)
+    }
+
+    private suspend fun requestSessionList(workspace: RemoteWorkspace, limit: Int, offset: Int?): JsonValue {
         val args = obj("path" to workspace.path, "backend" to backend, "limit" to limit, "prewarm" to false)
         val params = offset?.let { JsonValue.JObject(args.fields + obj("offset" to it).fields) } ?: args
         return call("dsh/sessionList", params)
@@ -190,6 +197,12 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
 
     override suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot =
         SessionQuickControlSnapshot(permission = readPermissionState(sessionId))
+
+    internal suspend fun defaultPermissionOptions(): SessionPermissionState? {
+        if (baseCapabilities.isEmpty()) return null
+        val methods = negotiateMethods()
+        return if (methods.selectPermission && !methods.setMode) standardPermissionState() else null
+    }
 
     private suspend fun readPermissionState(sessionId: String): SessionPermissionState {
         if (baseCapabilities.isEmpty()) return unsupportedAcpPermission
@@ -323,6 +336,8 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         code in unavailableAcpMethods || failure?.code in unavailableAcpMethods
 
     private fun catalog(sessionId: String) = commandCatalogs.computeIfAbsent(sessionId) { AcpCommandCatalog() }
+
+    internal fun cachedCommands(sessionId: String) = commandCatalogs[sessionId]?.snapshots?.value
 
     internal fun observeCommands(sessionId: String): Flow<AgentCommandCatalog> = catalog(sessionId).snapshots
 

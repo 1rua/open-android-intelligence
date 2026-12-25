@@ -4,6 +4,7 @@ import android.content.Context
 import com.openandroidintelligence.conversation.assistant.AssistantHistoricalMediaPreviews
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.SessionCapability
+import com.openandroidintelligence.conversation.state.DraftCreationSource
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.mobile.conversations.AndroidAttachmentDownloads
@@ -22,6 +23,8 @@ internal class RemoteWorkspaceControllerFactory(
     private val localDocumentKeyProvider: AesGcmKeyProvider?,
     private val currentCapabilities: () -> Set<SessionCapability>,
     private val onThreadChanged: (AtomicReference<String?>, String?, String?, Boolean) -> Unit,
+    private val enterDraft: (AtomicReference<String?>, Boolean) -> Unit = { _, _ -> },
+    private val reserveCreation: (AtomicReference<String?>, () -> Boolean) -> ConversationCreationDispatch? = { _, _ -> null },
 ) {
     fun create(
         ownedScope: CoroutineScope,
@@ -38,16 +41,18 @@ internal class RemoteWorkspaceControllerFactory(
         capabilitiesOverride: Set<SessionCapability>? = null,
         onSurfaceThreadChanged: (String?) -> Unit = {},
         assistantPreviewBudget: Boolean = false,
+        startDraft: Boolean = false,
     ): WorkbenchController {
         val supported = capabilitiesOverride ?: currentCapabilities()
-        val history = workspaceHistoryRepository(repo, local)
+        val history = workspaceHistoryRepository(repo, local, active)
         return WorkbenchController(
             scope = ownedScope,
             repository = history,
             catalogRepository = catalogRepo,
             scopeFactory = { local },
             attachmentCoordinator = attachments,
-            restoreLastThread = primarySurface,
+            restoreLastThread = primarySurface && !startDraft,
+            lazyDraftCreation = true,
             supportsApprovalCards = SessionCapability.APPROVAL in supported,
             onActiveThreadChanged = { id ->
                 val previousId = active.getAndSet(id)
@@ -78,9 +83,13 @@ internal class RemoteWorkspaceControllerFactory(
         }
     }
 
-    private fun workspaceHistoryRepository(repo: HotSwappableConversationRepository, local: ConversationScope): ConversationRepository {
+    private fun workspaceHistoryRepository(
+        repo: HotSwappableConversationRepository, local: ConversationScope, active: AtomicReference<String?>,
+    ): ConversationRepository {
         val organization = EncryptedNativeConversationOrganizationStore(context, local, localDocumentKeyProvider)
-        return object : ConversationRepository by repo, GenerationTracker by repo, EventCommitBarrier by repo, MessageOutcomeQuery by repo {
+        return object : ConversationRepository by repo, GenerationTracker by repo, EventCommitBarrier by repo, MessageOutcomeQuery by repo, DraftCreationSource {
+            override fun enterDraft(discardPrevious: Boolean) = enterDraft(active, discardPrevious)
+            override fun reserveDraftCreation(stillOwnsDraft: () -> Boolean) = reserveCreation(active, stillOwnsDraft)
             override suspend fun readOrganization() = withContext(Dispatchers.IO) { organization.read(local.gatewayId) }
             override suspend fun updateOrganization(expectedRevision: Long, value: ConversationOrganization) =
                 withContext(Dispatchers.IO) { organization.update(local.gatewayId, expectedRevision, value) }

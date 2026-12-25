@@ -153,7 +153,7 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         else permissionOptionsBySession.putIfAbsent(sessionId, options) ?: options
     }
 
-    private suspend fun fetchPermissionOptions(): List<PermissionPresetOption> =
+    internal suspend fun fetchPermissionOptions(): List<PermissionPresetOption> =
         optionalHarnessEndpoint { parseHarnessPermissionOptions(invoke("permissionPresets/catalog")) }.orEmpty()
 
     override fun observeQuickControl(sessionId: String): Flow<RemoteQuickControlUpdate> = flow {
@@ -373,11 +373,23 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     override suspend fun respond(sessionId: String, handle: String, allow: Boolean): JsonValue =
         throw RemoteSessionException("REMOTE_APPROVAL_SOURCE_REQUIRED")
 
-    override suspend fun models(sessionId: String): RemoteModelCatalog {
+    internal suspend fun modelDirectory(): RemoteModelCatalog {
         val directory = invoke("session/modelCatalog")
         val defaultSelection = directory.at("default").harnessSelectionOrNull()
             ?: throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
         val catalog = parseModelCatalog(directory)
+        val repeatedNames = catalog.models.groupingBy { it.displayName }.eachCount()
+        val options = catalog.models.map { option ->
+            if (repeatedNames.getValue(option.displayName) == 1) option else {
+                val key = option.key
+                option.copy(displayName = "${option.displayName} (${key.providerId}/${key.modelId})")
+            }
+        }
+        return catalog.copy(models = options, selected = defaultSelection)
+    }
+
+    override suspend fun models(sessionId: String): RemoteModelCatalog {
+        val catalog = modelDirectory()
         modelWrites[sessionId]?.join()
         val projection = requestProjections(sessionId)
         val selection = projection.takeUnless { it == JsonValue.JNull }?.let {
@@ -387,15 +399,8 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         val current = selection?.at("next").harnessSelectionOrNull()
             ?: selection?.at("lastUsed").harnessSelectionOrNull()
             ?: selection.harnessSelectionOrNull()
-            ?: defaultSelection
-        val repeatedNames = catalog.models.groupingBy { it.displayName }.eachCount()
-        val options = catalog.models.map { option ->
-            if (repeatedNames.getValue(option.displayName) == 1) option else {
-                val key = option.key
-                option.copy(displayName = "${option.displayName} (${key.providerId}/${key.modelId})")
-            }
-        }
-        return catalog.copy(models = options, selected = current)
+            ?: catalog.selected
+        return catalog.copy(selected = current)
     }
 
     override suspend fun selectModel(sessionId: String, selection: RemoteModelSelection): RemoteModelSelection {
@@ -451,29 +456,6 @@ internal fun sessionHistoryPage(result: JsonValue): RemoteHistoryPage {
     } else null
     val activeTurnId = result.text("activeTurnId")?.takeIf { it.isNotBlank() }
     return RemoteHistoryPage(records, next, cursor, activeTurnId, activityKnown = true)
-}
-
-internal fun parseSelection(value: JsonValue): RemoteModelSelection = RemoteModelSelection(
-    ModelKey(value.requiredText("model"), value.text("provider")), value.text("reasoningEffort"))
-
-private fun JsonValue?.harnessSelectionOrNull(): RemoteModelSelection? {
-    val provider = this?.text("provider")?.takeIf { it.isNotBlank() } ?: return null
-    val model = text("model")?.takeIf { it.isNotBlank() } ?: return null
-    return RemoteModelSelection(ModelKey(model, provider), text("reasoningEffort"))
-}
-
-internal fun parseModelCatalog(value: JsonValue): RemoteModelCatalog {
-    val efforts = linkedMapOf<ModelKey, List<ReasoningEffortOption>>()
-    val models = value.requiredArray("groups").flatMap { group ->
-        group.requiredArray("models").map { model ->
-            val key = ModelKey(model.requiredText("id"), group.requiredText("id"))
-            efforts[key] = model.at("reasoning")?.array("efforts")?.map { effort ->
-                ReasoningEffortOption(effort.requiredText("id"), effort.text("name") ?: effort.requiredText("id"))
-            }.orEmpty()
-            SessionModelOption(key, model.text("name") ?: key.modelId, group.nonBlankText("name"))
-        }
-    }
-    return RemoteModelCatalog(models, efforts, (value.at("current") ?: value.at("default"))?.let(::parseSelection))
 }
 
 /** 直传与大帧使用相同的封套。显式空值也占用 value 字段，不能与分片同时出现。 */

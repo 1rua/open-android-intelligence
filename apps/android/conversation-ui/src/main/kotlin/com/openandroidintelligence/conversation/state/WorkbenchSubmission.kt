@@ -71,6 +71,11 @@ private class SubmissionAttempt(
     private var remoteIds: List<String>,
     private val recoveryRevision: Long?,
 ) {
+    private val sourceEpoch = session.threadEpoch
+    // 在派发协程排队前固定本次首发，连续点击新建也不能复用下一份草稿的创建任务。
+    private val creation = if (session.lazyDraftCreation && submission.conversationId == null &&
+        submission.isolatedThreadEpoch == null && session.activeThreadId == null
+    ) session.bootstrapConversationForFirstMessage(submission.optimisticEntry) else null
     private var localEntryKey = submission.optimisticEntry?.key
     private var sendTarget = submission.conversationId
     private var draftWasCleared = submission.optimisticEntry != null
@@ -127,7 +132,7 @@ private class SubmissionAttempt(
     }
 
     private suspend fun resolveTarget(): String = with(session) {
-        val target = submission.conversationId ?: if (activeThreadId == null) {
+        val target = submission.conversationId ?: creation?.await()?.getOrThrow() ?: if (activeThreadId == null) {
             bootstrapConversationForFirstMessage(submission.optimisticEntry).await().getOrThrow()
         } else {
             // 空白页的已确认输入拥有独立创建意图，不能借用后来选择的会话。
@@ -392,7 +397,15 @@ private class SubmissionAttempt(
         }
     }
 
+    // 两份空白草稿的会话标识同为 null。旧创建失败只通知，不能回填新输入框或认领其重试。
+    private fun reportInactiveCreation(cause: Throwable): Boolean = with(session) {
+        if (creation == null || sendTarget != null || threadEpoch == sourceEpoch) return false
+        update { it.copy(notice = it.notice ?: "CONVERSATION_CREATE_FAILED:${errorCodeOf(cause)}") }
+        true
+    }
+
     private suspend fun recordFailure(cause: Throwable) = with(session) {
+        if (reportInactiveCreation(cause)) return@with
         if (activeThreadId == sendTarget) failedSubmission = submission.copy(conversationId = sendTarget ?: submission.conversationId)
         val failure = (cause as? ConversationFailureException)?.failure
         val code = errorCodeOf(cause)

@@ -32,10 +32,17 @@ class RemoteConversationRepository(
     internal val readPriorStreams: (suspend (String) -> List<TimelineMessage>)? = null,
     internal val hasMirroredHistory: suspend (String) -> Boolean = { false },
     internal val isImageAttachment: (String) -> Boolean = { false },
+    metadataCache: WorkspaceMetadataCache = WorkspaceMetadataCache(),
+    internal val canPrewarmDraft: () -> Boolean = { true },
+    internal val draftSettings: RemoteDraftSettings = RemoteDraftSettings(),
+    internal val onDraftApplied: (String, RemoteModelSelection?, SessionPermissionState?) -> Unit = { _, _, _ -> },
 ) : ConversationRepository, GenerationTracker, EventCommitBarrier, StreamHealthSource, MessageOutcomeQuery {
     internal val connectionScope = carrier.channel.scope
     internal val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
     internal val scope = CoroutineScope(parentScope.coroutineContext + lifetime)
+    val metadata = metadataCache.bind(workspace.endpoint.key, connectionScope)
+    internal val firstSessionPage = MutableStateFlow<RemoteSessionPage?>(null)
+    internal val freshlyCreatedSessions = ConcurrentHashMap.newKeySet<String>()
     internal val projections = ConcurrentHashMap<String, RemoteTimelineProjection>()
     private val stopRequests = RemoteStopRequests(carrier, scope, ::isCurrent, ::activeConversationChanged) { fetchReconciliationSnapshot(it) }
     internal var codexArchiveEvidence: (suspend (String, Set<String>) -> CodexArchiveEvidence)? = null
@@ -69,7 +76,7 @@ class RemoteConversationRepository(
 
     private val commandCreations = mutableSetOf<CommandCreation>()
     private val commandAnnouncements: Flow<RemoteCommandAnnouncement>?
-    private val commands = RemoteRepositoryCommands(this, activeConversationId, announcedCommands, ::ownsCommandSession)
+    internal val commands = RemoteRepositoryCommands(this, activeConversationId, announcedCommands, ::ownsCommandSession)
     val commandCatalog: AgentCommandCatalogRepository get() = commands
 
     /** 镜像恢复可能早于列表返回。查询、观察和实时公告均接受当前工作台或助理已选中的会话。 */
@@ -84,6 +91,7 @@ class RemoteConversationRepository(
         }
         if (ownsCommandSession(id)) {
             announcedCommands.value += id to announcement.catalog
+            commands.rememberAcpCommands(id)
         } else {
             // 尚未确认的会话只能进入正在创建的请求，不能被目录读取或观察到。
             commandCreations.forEach { it.candidates[id] = announcement.catalog }
@@ -278,6 +286,10 @@ class RemoteConversationRepository(
             selected?.let(repository.follows::selected)
         }
 
+        // 助理与主工作台共享存储，但不能消费主工作台的草稿预选。
+        override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
+            repository.createNativeConversation(null)
+
         override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance =
             repository.submitMessage(activeThread() ?: throw RemoteSessionException("CONVERSATION_REQUIRED"), message)
 
@@ -312,12 +324,16 @@ class RemoteConversationRepository(
         synchronized(commandLock) {
             current()
             result.items.forEach { rows[RemoteLocalIds.encode(it.id)] = it }
+            if (page.cursor == null) firstSessionPage.value = result
         }
         result.items.forEach { mediaSource?.confirmSession(it.id) }
         return result.toConversationPage()
     }
 
-    override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation {
+    override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation =
+        reserveDraftCreation().createConversation(scope, clientConversationId) {}
+
+    internal suspend fun createNativeConversation(selection: DraftSelection?): Conversation {
         current()
         val creation = commandAnnouncements?.let {
             synchronized(commandLock) {
@@ -328,12 +344,16 @@ class RemoteConversationRepository(
         try {
             val created = carrier.create(workspace)
             val localId = RemoteLocalIds.encode(created.id)
+            current()
+            draftSettings.bind(localId, selection)
             synchronized(commandLock) {
                 current()
                 // 把会话确证和候选提升放在同一处，后到的已确证公告可直接覆盖。
                 rows[localId] = created
+                freshlyCreatedSessions.add(localId)
                 if (localId !in announcedCommands.value) creation?.candidates?.get(localId)?.let { catalog ->
                     announcedCommands.value += localId to catalog
+                    commands.rememberAcpCommands(localId)
                 }
             }
             mediaSource?.confirmSession(created.id)
@@ -441,9 +461,14 @@ class RemoteConversationRepository(
 
     override suspend fun setArchived(conversationId: String, archived: Boolean) { current(); carrier.archive(RemoteLocalIds.decode(conversationId), archived); current() }
 
-    suspend fun modelCatalog(sessionId: String): RemoteModelCatalog = modelCatalogInternal(sessionId)
+    suspend fun modelCatalog(sessionId: String): RemoteModelCatalog =
+        modelCatalogInternal(sessionId).also(metadata::rememberModels)
 
-    suspend fun selectModel(sessionId: String, selection: RemoteModelSelection): RemoteModelSelection = selectModelInternal(sessionId, selection)
+    suspend fun selectModel(sessionId: String, selection: RemoteModelSelection): RemoteModelSelection =
+        draftSettings.change(sessionId, { choice, confirmed ->
+            // Codex 在 turn/start 才写入，手动改选也要保留到该轮受理。
+            choice.copy(model = confirmed.takeIf { carrier is CodexSessionCarrier })
+        }) { selectModelInternal(sessionId, selection).also(metadata::rememberModel) }
 
     suspend fun close() {
         generation.close()
@@ -465,6 +490,7 @@ class RemoteConversationRepository(
         approvals.clear()
         questions.close()
         pending.clear()
+        freshlyCreatedSessions.clear()
         acceptedUserMessages.clear()
         sessionLocks.clear()
         deliveryLocks.clear()

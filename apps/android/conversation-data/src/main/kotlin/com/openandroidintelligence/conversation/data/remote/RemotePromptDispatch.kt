@@ -83,10 +83,13 @@ private suspend fun RemoteConversationRepository.prepareAndSubmit(
         turn.runPrompt(recovery, { settlePromptFailure(conversationId, turn, it) }) {
             if (preparing && !isCurrentTurn(conversationId, turn)) return@runPrompt
             carrier.prepareSubmission(nativeSessionId)
-            val result = carrier.dispatchSubmission(nativeSessionId, turn, content, models[conversationId], preparing) {
+            // 预选与正文共用单飞、队首和失败结算，拒绝时保留未发送许可与宿主错误详情。
+            draftSettings.applyBeforePrompt(this@prepareAndSubmit, conversationId)
+            val model = models[conversationId]
+            val result = carrier.dispatchSubmission(nativeSessionId, turn, content, model, preparing) {
                 beginPromptDispatch(conversationId, turn, recovery, images.forEcho(content))
             }
-            settlePromptResult(conversationId, turn, result)
+            settlePromptResult(conversationId, turn, result, model)
         }
     }
     recovery?.await(preparation) {
@@ -147,14 +150,18 @@ private suspend fun RemoteConversationRepository.stageSubmission(
     val client = submission.key
     val turn = synchronized(target) { target.stageRemoteTurn(submission, lifetime, preparing, head) }
     synchronized(turns) { check(turns.putIfAbsent(client, turn) == null) { "REMOTE_SUBMISSION_ALREADY_PENDING" } }
+    freshlyCreatedSessions.remove(id)
     synchronized(target) { target.beginTurn(turn.requestGeneration) }
     activeConversationChanged()
     turn
 }
 
-private suspend fun RemoteConversationRepository.settlePromptResult(id: String, turn: PendingTurn, result: JsonValue) {
+private suspend fun RemoteConversationRepository.settlePromptResult(
+    id: String, turn: PendingTurn, result: JsonValue, model: RemoteModelSelection?,
+) {
     current()
     val receipt = RemotePromptReceipt(result)
+    if (receipt.accepted && carrier is CodexSessionCarrier) draftSettings.confirmCodexTurn(id, model)
     val target = projection(id)
     val settled = withSessionLock(id) {
         turn.generation = receipt.generation ?: synchronized(target) { target.resolveGeneration(turn.generation) }

@@ -12,6 +12,19 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.channels.ReceiveChannel
 
+/** 首屏已经确定为空，开流失败仍由原有的订阅状态与手动重试入口呈现。 */
+internal fun RemoteConversationRepository.followFreshSession(id: String) {
+    scope.launch {
+        try {
+            ensureFollow(id)
+        } catch (failure: ConversationFailureException) {
+            GatewayLog.w("RemoteSessionHistory", "stage=stream.open kind=" + failure.javaClass.simpleName)
+        } catch (failure: RemoteSessionException) {
+            GatewayLog.w("RemoteSessionHistory", "stage=stream.open kind=" + failure.javaClass.simpleName)
+        }
+    }
+}
+
 internal suspend fun RemoteConversationRepository.ensureHistoryFollow(id: String, cursor: String?, legacyRead: Boolean) {
     if (cursor == null || legacyRead) ensureFollow(id, carrier.canReadHistoryAfterOwnershipDenied)
 }
@@ -24,7 +37,8 @@ internal suspend fun RemoteConversationRepository.ensureFollow(id: String, allow
 private suspend fun RemoteConversationRepository.followConversation(id: String, follow: RemoteFollowBindings.Binding) {
     var failure: Exception? = null
     try {
-        sessionFollowHealth.update { it + (id to StreamHealth.CONNECTING) }
+        // 新会话首次建流没有断线缺口。不要让界面把初次连接误判为掉线而补读空历史。
+        if (id !in freshlyCreatedSessions) sessionFollowHealth.update { it + (id to StreamHealth.CONNECTING) }
         activeConversationChanged()
         failure = receiveFollow(id, follow)
     } finally {
@@ -229,9 +243,8 @@ private suspend fun RemoteConversationRepository.acceptTurnFrame(
     val (decoded, ended) = synchronized(target) {
         target.projectFollowFrame(id, frame.value, approvalEvents, questions.takeIf { carrier.supportsAgentQuestions })
     }
-    val reply = (decoded.singleOrNull() as? VerifiedConversationEvent.TimelineUpsert)?.takeIf {
-        commitEvent != null && ended == null && it.canBatchReply()
-    }
+    if (decoded.isNotEmpty()) freshlyCreatedSessions.remove(id)
+    val reply = batchableReply(decoded, ended)
     if (reply == null || buffered.lastOrNull()?.message?.isCumulativeTextPrefixOf(reply.message) == false) {
         flushReplies(buffered)
     }
@@ -240,6 +253,12 @@ private suspend fun RemoteConversationRepository.acceptTurnFrame(
     if (reply != null) buffered.add(reply) else decoded.forEach { publish(id, it) }
     settleFollowTurnEnd(id, target, ended)
     activeConversationChanged()
+}
+
+private fun RemoteConversationRepository.batchableReply(
+    decoded: List<VerifiedConversationEvent>, ended: RemoteFollowTurnEnd?,
+) = (decoded.singleOrNull() as? VerifiedConversationEvent.TimelineUpsert)?.takeIf {
+    commitEvent != null && ended == null && it.canBatchReply()
 }
 
 internal suspend fun RemoteConversationRepository.settleFollowTurnEnd(id: String, target: RemoteTimelineProjection, ended: RemoteFollowTurnEnd?) {

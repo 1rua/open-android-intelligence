@@ -179,16 +179,17 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     override suspend fun respond(sessionId: String, handle: String, allow: Boolean): JsonValue =
         channel.invoke("codex.app.respond", obj("requestHandle" to handle, "decision" to if (allow) "accept" else "decline"))
 
-    override suspend fun commands(sessionId: String?): AgentCommandCatalog {
+    override suspend fun commands(sessionId: String?) = workspaceSkills(sessionId?.let(workingDirectories::get))
+
+    internal suspend fun workspaceSkills(cwd: String?): AgentCommandCatalog {
         if (SessionCapability.SKILL_COMMANDS !in capabilities) return RemoteCommandCatalog.empty
-        val cwd = sessionId?.let(workingDirectories::get)
         val params = if (cwd == null) obj() else obj("cwds" to listOf(cwd))
         return RemoteCommandCatalog.optional {
             RemoteCommandCatalog.decodeSkills(RemoteCommandCatalog.checkedReply(call("skills/list", params)))
         }
     }
 
-    override suspend fun models(sessionId: String): RemoteModelCatalog {
+    internal suspend fun modelDirectory(): RemoteModelCatalog {
         val efforts = linkedMapOf<ModelKey, List<ReasoningEffortOption>>()
         val models = all("model/list", listOf("includeHidden" to false)).filter { it.flag("hidden") != true }.map { value ->
             val key = ModelKey(value.text("model") ?: value.requiredText("id"), "codex")
@@ -198,10 +199,15 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
             }
             SessionModelOption(key, value.text("displayName") ?: key.modelId)
         }
+        return RemoteModelCatalog(models, efforts)
+    }
+
+    override suspend fun models(sessionId: String): RemoteModelCatalog {
+        val directory = modelDirectory()
         val thread = call("thread/read", obj("threadId" to sessionId, "includeTurns" to false)).at("thread")
             ?: throw RemoteSessionException("REMOTE_INVALID_SESSION")
         val selected = thread.text("model")?.let { RemoteModelSelection(ModelKey(it, "codex"), thread.text("reasoningEffort")) }
-        return RemoteModelCatalog(models, efforts, selected)
+        return directory.copy(selected = selected)
     }
 
     override suspend fun selectModel(sessionId: String, selection: RemoteModelSelection): RemoteModelSelection {
