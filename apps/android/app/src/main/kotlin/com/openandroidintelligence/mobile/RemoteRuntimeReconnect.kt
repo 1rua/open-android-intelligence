@@ -211,7 +211,7 @@ private suspend fun RemoteRuntime.prepareWorkspaceReconnect(account: RemoteActiv
     return restored
 }
 
-private suspend fun RemoteRuntime.handleInPlaceReconnectFailure(failure: Exception, target: RemoteWorkspace, ticket: Long): ReconnectResult {
+internal suspend fun RemoteRuntime.handleInPlaceReconnectFailure(failure: Exception, target: RemoteWorkspace, ticket: Long): ReconnectResult {
     val code = errorCodeOf(failure)
     val terminal = workspaceAuthorizationFailure(code)
     if (terminal != null) {

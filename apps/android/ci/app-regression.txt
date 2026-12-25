@@ -41,6 +41,7 @@ RemoteWorkspaceUiDecouplingTest
 RemoteWorkbenchRecoveryUiTest
 RemoteHarnessCatalogTest
 RemoteNewSessionNavigationTest
+RemoteDraftSessionTest
 RemoteSessionDeliveryIntegrationTest
 RemoteStreamingDeliveryIntegrationTest
 AccountAvatarTest

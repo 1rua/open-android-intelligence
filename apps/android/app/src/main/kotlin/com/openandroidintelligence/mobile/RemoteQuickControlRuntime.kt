@@ -1,31 +1,26 @@
 package com.openandroidintelligence.mobile
 
 import android.util.Log
-import com.openandroidintelligence.conversation.data.remote.RemoteBackgroundJobLogEvent
 import com.openandroidintelligence.conversation.data.remote.RemoteConversationRepository
 import com.openandroidintelligence.conversation.data.remote.RemoteQuickControlUpdate
-import com.openandroidintelligence.conversation.data.remote.RemoteSessionException
+import com.openandroidintelligence.conversation.data.remote.RemoteSessionCarrier
+import com.openandroidintelligence.conversation.data.remote.WorkspaceMetadata
+import com.openandroidintelligence.conversation.data.remote.prewarmDraftPermission
+import com.openandroidintelligence.conversation.data.remote.selectPermissionPreset
 import com.openandroidintelligence.conversation.remote.AgentTeamSnapshot
-import com.openandroidintelligence.conversation.remote.BackgroundJobItem
 import com.openandroidintelligence.conversation.remote.BackgroundJobLogState
-import com.openandroidintelligence.conversation.remote.BackgroundJobStatus
-import com.openandroidintelligence.conversation.remote.PermissionPresetOption
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.conversation.remote.SessionCapability
 import com.openandroidintelligence.conversation.remote.SessionPermissionState
 import com.openandroidintelligence.conversation.remote.SessionQuickControlSnapshot
 import com.openandroidintelligence.conversation.remote.SessionTaskItem
-import com.openandroidintelligence.gateway.remote.protocol.RemoteProtocolException
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -37,6 +32,8 @@ import kotlinx.coroutines.supervisorScope
 /** 管理当前会话的快捷控制。上下文回调在锁内同步读取连接归属。 */
 internal class RemoteQuickControlRuntime(
     private val scope: CoroutineScope,
+    private val isDraft: () -> Boolean,
+    private val cachedDraft: () -> WorkspaceMetadata?,
     private val currentThread: () -> String?,
     private val onlineRepository: () -> RemoteConversationRepository?,
     private val ownsConversation: (RemoteConversationRepository, String) -> Boolean,
@@ -70,6 +67,7 @@ internal class RemoteQuickControlRuntime(
     private val mutableState = MutableStateFlow(SessionQuickControlState())
     val quickControlState: StateFlow<SessionQuickControlState> = mutableState.asStateFlow()
     private var binding: Binding? = null
+    private var draftWarm: Job? = null
     private var jobLogObserver: Job? = null
     private var previewObserver: Job? = null
 
@@ -95,7 +93,8 @@ internal class RemoteQuickControlRuntime(
     }
 
     private fun resetBindingLocked(): Job? {
-        val previous = binding?.owner
+        val previous = binding?.owner ?: draftWarm
+        draftWarm = null
         binding = null
         jobLogObserver = null
         previewObserver = null
@@ -103,6 +102,7 @@ internal class RemoteQuickControlRuntime(
     }
 
     private fun bindLocked(repo: RemoteConversationRepository?, threadId: String?): Job? {
+        if (threadId == null && isDraft()) return bindDraftLocked(repo)
         val nativeId = if (repo != null && threadId != null) decodeThreadId(threadId) else null
         if (repo == null || threadId == null || nativeId == null) {
             mutableState.value = SessionQuickControlState()
@@ -114,6 +114,32 @@ internal class RemoteQuickControlRuntime(
         binding = next
         mutableState.value = SessionQuickControlState(conversationId = threadId)
         return worker.launch(start = CoroutineStart.LAZY) { observeQuickControl(next) }
+    }
+
+    private fun bindDraftLocked(repo: RemoteConversationRepository?): Job? {
+        showDraftPermission(repo?.metadata ?: cachedDraft())
+        if (repo == null || repo.metadata.draftPermission != null) return null
+        return scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            readQuickControl { repo.prewarmDraftPermission() }
+            synchronized(lock) {
+                if (isDraft() && currentThread() == null && onlineRepository() === repo) showDraftPermission(repo.metadata)
+            }
+        }.also { draftWarm = it }
+    }
+
+    private fun showDraftPermission(metadata: WorkspaceMetadata?) {
+        val snapshot = SessionQuickControlSnapshot(permission = metadata?.draftPermission)
+        mutableState.value = SessionQuickControlState(snapshot = snapshot)
+    }
+
+    fun confirmDraftPermission(carrier: RemoteSessionCarrier, id: String, permission: SessionPermissionState) {
+        synchronized(lock) {
+            val active = activeBindingLocked() ?: return
+            if (active.carrier !== carrier || active.conversationId != id) return
+            val state = mutableState.value
+            active.observedFields += Field.PERMISSION
+            mutableState.value = state.copy(snapshot = state.snapshot.copy(permission = permission))
+        }
     }
 
     private fun decodeThreadId(threadId: String): String? = try {
@@ -130,7 +156,14 @@ internal class RemoteQuickControlRuntime(
 
     private fun update(candidate: Binding, transform: (SessionQuickControlState) -> SessionQuickControlState) {
         synchronized(lock) {
-            if (ownsBindingLocked(candidate)) mutableState.value = transform(mutableState.value)
+            if (!ownsBindingLocked(candidate)) return
+            val previous = mutableState.value
+            val next = transform(previous)
+            val permission = next.snapshot.permission
+            if (permission != previous.snapshot.permission && permission?.busy != true) {
+                candidate.repo.metadata.rememberPermission(permission)
+            }
+            mutableState.value = next
         }
     }
 
@@ -186,9 +219,6 @@ internal class RemoteQuickControlRuntime(
     }
 
     // 目录回包只能补齐已确认支持的权限状态，不能覆盖当前模式或恢复已撤销的入口。
-    private fun SessionPermissionState?.withMissingOptions(options: List<PermissionPresetOption>): SessionPermissionState? =
-        if (this?.supported == true && this.options.isEmpty() && options.isNotEmpty()) copy(options = options) else this
-
     private suspend fun observeProjection(active: Binding) {
         var previous = SessionQuickControlSnapshot()
         active.repo.projectedQuickControl(active.conversationId).collect { projected ->
@@ -208,13 +238,6 @@ internal class RemoteQuickControlRuntime(
         active.carrier.observeBackgroundJobs(active.nativeSessionId).collect { jobs ->
             update(active) { it.withJobRows(jobs) }
         }
-    }
-
-    private fun SessionQuickControlState.withJobRows(jobs: List<BackgroundJobItem>): SessionQuickControlState {
-        val running = jobs.filter { it.status == BackgroundJobStatus.RUNNING }.mapTo(hashSetOf()) { it.id }
-        val errors = jobErrorsById.filterKeys { it in running }
-        return copy(snapshot = snapshot.copy(jobs = jobs), jobErrorsById = errors,
-            jobError = if (errors == jobErrorsById) jobError else errors.values.lastOrNull())
     }
 
     private fun Binding.mergeProjection(
@@ -308,14 +331,6 @@ internal class RemoteQuickControlRuntime(
         if (jobLogObserver !== observer || log == null) state else state.copy(activeJobLog = transform(log))
     }
 
-    private fun BackgroundJobLogState.appendEvent(event: RemoteBackgroundJobLogEvent): BackgroundJobLogState = copy(
-        content = content + event.contentDelta,
-        truncatedBefore = truncatedBefore || event.truncatedBefore,
-        lossy = lossy || event.lossy,
-        nextOffset = event.nextOffset ?: event.openedFromOffset ?: nextOffset,
-        loading = false,
-    )
-
     fun stopFollowingBackgroundJob() {
         val previous = synchronized(lock) {
             val previous = jobLogObserver
@@ -355,16 +370,6 @@ internal class RemoteQuickControlRuntime(
         true
     }
 
-    private fun SessionQuickControlState.finishJobStop(jobId: String, error: String?): SessionQuickControlState {
-        val errors = if (error == null) jobErrorsById - jobId else jobErrorsById + (jobId to error)
-        val currentLog = activeJobLog
-        val log = if (error != null && currentLog?.jobId == jobId) currentLog.copy(error = error) else currentLog
-        return copy(
-            activeJobLog = log, killingJobIds = killingJobIds - jobId,
-            jobErrorsById = errors, jobError = error ?: errors.values.lastOrNull(),
-        )
-    }
-
     fun setAgentTeamsEnabled(enabled: Boolean): Job = launchBound { active ->
         readQuickControl {
             active.carrier.setAgentTeamsEnabled(active.nativeSessionId, enabled)
@@ -379,13 +384,25 @@ internal class RemoteQuickControlRuntime(
         }
     }
 
-    fun selectPermissionPreset(preset: String): Job = launchBound { active ->
+    fun selectPermissionPreset(preset: String): Job {
+        synchronized(lock) {
+            if (currentThread() == null && isDraft()) {
+                val metadata = onlineRepository()?.metadata ?: cachedDraft() ?: return CompletableDeferred(Unit)
+                metadata.selectDraftPermission(preset)
+                showDraftPermission(metadata)
+                return CompletableDeferred(Unit)
+            }
+        }
+        return selectBoundPermission(preset)
+    }
+
+    private fun selectBoundPermission(preset: String): Job = launchBound { active ->
         if (!beginPermissionSelection(active)) return@launchBound
         var confirmed: SessionPermissionState? = null
         var error: String? = null
         try {
             handleRemoteFailure(onFailure = { error = permissionFailureText(it, errorCodeOf(it)) }) {
-                confirmed = active.carrier.selectPermissionPreset(active.nativeSessionId, preset)
+                confirmed = active.repo.selectPermissionPreset(active.conversationId, preset)
             }
         } finally {
             // 成功采用回执，失败或取消恢复最新推送，并保留切换期间补齐的目录。
@@ -471,26 +488,6 @@ internal class RemoteQuickControlRuntime(
 
     private suspend fun readQuickControl(action: suspend () -> Unit) =
         handleRemoteFailure(onFailure = { logFailure("QUICK_CONTROL_REQUEST_FAILED", it) }, action = action)
-
-    private suspend fun handleRemoteFailure(onFailure: (Throwable) -> Unit, action: suspend () -> Unit) {
-        try {
-            action()
-        } catch (failure: TimeoutCancellationException) {
-            // 请求自己的超时可呈现为错误，调用方取消时继续传播取消。
-            currentCoroutineContext().ensureActive()
-            onFailure(failure)
-        } catch (failure: RemoteRpcException) {
-            onFailure(failure)
-        } catch (failure: RemoteSessionException) {
-            onFailure(failure)
-        } catch (failure: RemoteProtocolException) {
-            onFailure(failure)
-        } catch (failure: ArithmeticException) {
-            onFailure(failure)
-        } catch (failure: ClosedSendChannelException) {
-            onFailure(failure)
-        }
-    }
 
     private fun logFailure(operation: String, failure: Throwable) {
         Log.w("RemoteRuntime", "$operation: ${errorCodeOf(failure)}")

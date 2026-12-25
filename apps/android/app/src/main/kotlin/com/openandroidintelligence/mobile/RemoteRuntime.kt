@@ -77,10 +77,20 @@ class RemoteRuntime(
     private val foregroundBootstrap by lazy { bootstrapColdStartCacheFirst() }
 
     internal val preferences = context.getSharedPreferences("remote-workspace-selection-v1", Context.MODE_PRIVATE)
+    internal var draftModelWarm: Job? = null
+    internal val workspaceMetadata = WorkspaceMetadataCache()
+    internal val pendingDrafts = java.util.concurrent.ConcurrentHashMap<AssistantWorkspaceIdentity, RemoteDraftSettings>()
     internal val workspaceCatalogCache = RemoteWorkspaceCatalogCache(preferences, ::profileId, ::endpointId)
     internal val acpCarrierFactory = AcpSessionCarrier.Factory()
     internal val workspaceControllerFactory = RemoteWorkspaceControllerFactory(
         context, localDocumentKeyProvider, { repository?.carrier?.capabilities.orEmpty() }, ::onWorkspaceThreadChanged,
+        enterDraft = { active, discardPrevious ->
+            if (activeThreadRef === active) (repository?.metadata ?: cachedDraftMetadata())?.enterDraft(discardPrevious)
+        },
+        reserveCreation = { active, ownsDraft ->
+            repository?.takeIf { activeThreadRef === active && hotRepository?.isOnline == true }
+                ?.reserveDraftCreation { activeThreadRef === active && ownsDraft() }
+        },
     )
     internal val cachedWorkspacesByAgent = LinkedHashMap<AgentKey, List<RemoteWorkspace>>()
 
@@ -122,6 +132,8 @@ class RemoteRuntime(
     internal val quickControl = RemoteQuickControlRuntime(
         scope = scope,
         currentThread = { activeThreadRef?.get() },
+        isDraft = { controller.value?.state?.value?.isDraftSession == true },
+        cachedDraft = ::cachedDraftMetadata,
         onlineRepository = {
             repository?.takeIf { hotRepository?.isOnline == true && it.carrier.channel === channel && !hasPendingNetworkLoss() }
         },

@@ -38,17 +38,20 @@ class RemoteSessionDeliveryIntegrationTest : RemoteSessionDeliveryTestSupport() 
         val controller = requireNotNull(runtime.controller.value)
         runtime.createSessionInWorkspace(workspace).join()
         val conversation = RemoteLocalIds.encode(HERMES_SESSION_ID)
-        withTimeout(5_000) {
-            controller.state.first { it.activeThreadId == conversation && it.historyHydrated }
-        }
-        val creation = account.calls.single { it.method == "session/new" }.params
-        assertEquals("hermes", JsonFields.string(creation, "backend"))
-        assertEquals(HERMES_CWD, JsonFields.string(creation, "cwd"))
+        assertTrue(controller.state.value.isDraftSession)
+        assertNull(controller.state.value.activeThreadId)
+        assertTrue(account.calls.none { it.method == "session/new" })
 
         val draft = "请回复一条测试消息"
         controller.editDraft(draft)
         val submittedId = requireNotNull(controller.enqueueDraft())
         val prompt = withTimeout(5_000) { account.prompt.await() }
+        val creation = account.calls.single { it.method == "session/new" }.params
+        assertEquals("hermes", JsonFields.string(creation, "backend"))
+        assertEquals(HERMES_CWD, JsonFields.string(creation, "cwd"))
+        assertEquals(conversation, controller.state.value.activeThreadId)
+        assertTrue(controller.state.value.historyHydrated)
+        assertTrue(account.calls.none { it.method == "dsh/sessionHistory" })
         assertEquals(1, account.calls.count { it.method == "session/prompt" })
         val meta = requireNotNull(JsonFields.obj(JsonFields.field(prompt.params, "_meta")))
         assertEquals(submittedId, JsonFields.string(meta, "openandroidintelligence/clientRequestId"))

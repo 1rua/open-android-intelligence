@@ -260,6 +260,12 @@ class WorkbenchController(
     /** 秒开零延迟本地空白草稿页，首条消息发送前不请求服务端创建会话。 */
     fun startDraftThread(folderId: String? = null) = session.startDraftThread(folderId)
 
+    /** 已验证目录可在切换工作区的本地阶段使用，联网后由正常观察流接替。 */
+    fun startWorkspaceDraft(catalog: com.openandroidintelligence.conversation.ports.AgentCommandCatalog?) {
+        session.startDraftThread()
+        if (catalog != null && state.value.isDraftSession) session.update { it.copy(catalog = Loadable.Ready(catalog)) }
+    }
+
     fun cancelThreadCreation() = session.cancelThreadCreation()
 
     /** 从卡片来源会话发起动作。仓储认领提交权后，状态仍以观察流为准。 */

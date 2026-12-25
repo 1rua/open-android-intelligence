@@ -29,6 +29,7 @@ internal suspend fun RemoteRuntime.detachOnlineWorkspaceInPlace(nextHealth: Stre
 internal suspend fun RemoteRuntime.retireOnlineHandlesOnly() {
     val cleanup = RemoteWorkspaceCleanup()
     quickControl.clearQuickControlBinding()
+    draftModelWarm?.cancel()
     modelSequence.incrementAndGet()
     val oldObserver = reconcileObserver.also { reconcileObserver = null }
     cleanup.close { oldObserver?.cancelAndJoin() }
@@ -86,19 +87,24 @@ internal fun RemoteRuntime.attachAssistantSurfaces(
 }
 
 /** 关闭当前工作区控制器与镜像上下文，但保留底层 Host 通道以供同 Agent/同 Host 复用。 */
-internal suspend fun RemoteRuntime.retireWorkspaceContextKeepingChannel() {
+internal suspend fun RemoteRuntime.retireWorkspaceContextKeepingChannel(onDetached: () -> Unit = {}) {
     mainSessionDiagnostics?.retire()
     withContext(NonCancellable) {
         quickControl.clearQuickControlBinding()
         val cleanup = RemoteWorkspaceCleanup()
+        draftModelWarm?.cancel()
         modelSequence.incrementAndGet()
         val main = controller.value
         val retiringLocal = localWorkspace
         localWorkspace = null
         val retiringAssistantWorkspace = detachWorkspaceForRetirement(main)
+        val retiringRepository = repository
+        repository = null
+        // 界面已与旧仓储断开。等待远端关流前即可发布目标工作区的本地草稿。
+        cleanup.close { onDetached() }
         stopRetiringWorkspaceObservers(retiringLocal, cleanup)
         retireWorkspaceAssistants(retiringAssistantWorkspace, cleanup)
-        releaseWorkspaceHandles(main, retiringLocal?.owner, cleanup)
+        releaseWorkspaceHandles(main, retiringLocal?.owner, retiringRepository, cleanup)
         cleanup.throwIfFailed()
     }
     currentCoroutineContext().ensureActive()
@@ -155,11 +161,12 @@ private suspend fun RemoteRuntime.retireWorkspaceAssistants(workspace: Assistant
     assistantWrappers.clear()
 }
 
-private suspend fun RemoteRuntime.releaseWorkspaceHandles(main: WorkbenchController?, owner: Job?, cleanup: RemoteWorkspaceCleanup) {
+private suspend fun RemoteRuntime.releaseWorkspaceHandles(
+    main: WorkbenchController?, owner: Job?, retiring: RemoteConversationRepository?, cleanup: RemoteWorkspaceCleanup,
+) {
     // 先停远端事件，工作台随后关闭共用的本地镜像。
-    cleanup.close { repository?.close() }
+    cleanup.close { retiring?.close() }
     cleanup.close { main?.closeAndAwait() }
-    repository = null
     owner?.cancelAndJoin()
     swappableWorkspace = null
     cleanup.close { ownerAttachmentDraftState?.close() }
@@ -173,6 +180,7 @@ private suspend fun RemoteRuntime.releaseWorkspaceHandles(main: WorkbenchControl
 }
 
 internal suspend fun RemoteRuntime.closeChannelOnly(reason: String? = null, closeReason: CloseReason? = null) {
+    workspaceMetadata.clear()
     quickControl.clearQuickControlBinding()
     modelSequence.incrementAndGet()
     activeCarriers = emptyList()
@@ -196,6 +204,7 @@ internal suspend fun RemoteRuntime.retireAllAndClearController() {
     } finally {
         // 认证终态必须先撤掉控制器，关闭部分句柄失败也要尝试退役通道。
         mutableController.value = null
+        pendingDrafts.clear()
         cleanup.close { closeChannelOnly() }
         handledNetworkLossEpoch.updateAndGet { maxOf(it, networkLossEpoch.get()) }
     }

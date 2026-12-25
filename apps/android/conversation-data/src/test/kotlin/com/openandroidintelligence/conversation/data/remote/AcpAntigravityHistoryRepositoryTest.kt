@@ -254,6 +254,8 @@ class AcpAntigravityHistoryRepositoryTest {
         }
         withRepository(channel) { repository, _ ->
             val created = repository.createConversation(conversationScope, "local-new").id.value
+            // 首屏只开流，后续两次实际远端读取仍须防止迟到空回包覆盖正文。
+            assertCompleteEmptyHistory(repository, created)
             val lateRead = async { assertHistoryNotReturned(repository, created) }
             emptyRequest.await()
             assertEquals(expectedTranscript, repository.timeline(created, PageRequest()).transcript())

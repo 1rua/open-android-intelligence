@@ -24,6 +24,7 @@ internal fun RemoteRuntime.putCachedWorkspaces(agentKey: AgentKey, workspaces: L
 internal fun RemoteRuntime.clearCachedWorkspaces() {
     synchronized(stateLock) {
         cachedWorkspacesByAgent.clear()
+        workspaceMetadata.clear()
     }
 }
 

@@ -226,6 +226,30 @@ class RemoteCommandCatalogTest {
         repo.close()
     }
 
+    @Test fun `没有既有会话的 Codex 工作区能读取限定目录的技能模型与权限且不创建线程`() = runTest {
+        val host = Channel()
+        val work = workspace("empty", "codex")
+        val repo = RemoteConversationRepository(CodexSessionCarrier(host), work, backgroundScope, { null })
+        try {
+            host.codexResult = obj("data" to emptyList<JsonValue>())
+            repo.listConversations(conversationScope, PageRequest())
+            host.codexResult = obj("skills" to listOf(obj("name" to "inspect")))
+            repo.commandCatalog.get("empty", "zh-CN", null)
+            runCurrent()
+            assertEquals(listOf("thread/list", "skills/list"), host.calls)
+            assertEquals(obj("cwds" to listOf("/empty")), host.lastCodexParams)
+            assertEquals("\$inspect", repo.commandCatalog.get("empty", "zh-CN", null).commands.single().command)
+            host.codexResult = obj("data" to listOf(obj("id" to "model", "supportedReasoningEfforts" to emptyList<JsonValue>())))
+            repo.prewarmDraftModels()
+            assertEquals("model", repo.metadata.draftModels?.models?.single()?.key?.modelId)
+            repo.prewarmDraftPermission()
+            assertEquals(true, repo.metadata.draftPermission?.options?.any { it.value == "read-only" })
+            assertEquals(listOf("thread/list", "skills/list", "model/list"), host.calls)
+        } finally {
+            repo.close()
+        }
+    }
+
     @Test fun `旧 Codex 宿主拒绝技能列表时只尝试读取并返回空目录`() = runTest {
         val channel = Channel()
         val workspace = workspace("codex-workspace", "codex")
@@ -257,11 +281,41 @@ class RemoteCommandCatalogTest {
             val observed = repo.commandCatalog.observe("work", id).first()
             assertEquals(setOf("/inspect", "\$run", "/history", "/live"), observed.commands.map { it.command }.toSet())
             assertEquals(4, observed.commands.size)
+            val reads = host.calls.size
+            assertEquals(observed, repo.commandCatalog.get("work", "zh-CN", null))
+            assertEquals(observed, repo.commandCatalog.observe("work", null).first())
+            assertEquals(reads, host.calls.size)
             host.onCommands = { obj("commands" to emptyList<JsonValue>()) }
             assertEquals(observed, repo.commandCatalog.get("work", "zh-CN", id))
             host.onCommands = { throw RemoteRpcException("METHOD_NOT_FOUND") }
             assertEquals(observed, repo.commandCatalog.get("work", "zh-CN", id))
         } finally {
+            repo.close()
+        }
+    }
+
+    @Test fun `草稿命令未命中时立即返回并从当前工作区已有会话静默补齐`() = runTest {
+        val host = Channel()
+        val repo = RemoteConversationRepository(AcpSessionCarrier(host, "hermes"), workspace("work"), backgroundScope, { null })
+        val gate = CompletableDeferred<Unit>()
+        try {
+            host.sessionsByPath["/work"] = listOf("own")
+            repo.listConversations(conversationScope, PageRequest())
+            host.onCommands = {
+                assertEquals("own", it.text("sessionId"))
+                gate.await()
+                obj("commands" to listOf(obj("name" to "inspect"), obj("name" to "\$build")))
+            }
+            val observed = async { repo.commandCatalog.observe("work", null).first() }
+            assertEquals(emptyList<AgentCommand>(), repo.commandCatalog.get("work", "zh-CN", null).commands)
+            runCurrent()
+            assertEquals(listOf("dsh/sessionList", "dsh/sessionCommands"), host.calls)
+            gate.complete(Unit)
+            assertEquals(listOf("/inspect", "\$build"), observed.await().commands.map { it.command })
+            assertEquals(observed.await(), repo.commandCatalog.get("work", "zh-CN", null))
+            assertEquals(2, host.calls.size)
+        } finally {
+            gate.complete(Unit)
             repo.close()
         }
     }
@@ -366,6 +420,7 @@ class RemoteCommandCatalogTest {
         var onCommands: suspend (JsonValue) -> JsonValue = { throw RemoteRpcException("METHOD_NOT_ALLOWED") }
         var history = obj("events" to emptyList<JsonValue>())
         var codexResult: JsonValue? = null
+        var lastCodexParams: JsonValue? = null
         var onNew: suspend (JsonValue) -> JsonValue = { error("未配置会话创建响应") }
 
         suspend fun announce(streamSession: String, frameSession: String, vararg commands: String) =
@@ -384,7 +439,10 @@ class RemoteCommandCatalogTest {
             calls += params.text("method") ?: method
             return when (method) {
                 "agent.acp.call" -> acpCall(params)
-                "codex.app.call" -> codexResult ?: throw RemoteRpcException("method-not-found")
+                "codex.app.call" -> {
+                    lastCodexParams = params.at("params")
+                    codexResult ?: throw RemoteRpcException("method-not-found")
+                }
                 "agent.acp.stream.open" -> {
                     sessionStreams[params.requiredText("sessionId")] = params.requiredText("streamId")
                     obj()

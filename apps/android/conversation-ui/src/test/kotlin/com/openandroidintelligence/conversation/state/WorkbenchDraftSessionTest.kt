@@ -357,6 +357,35 @@ class WorkbenchDraftSessionTest {
         controller.close()
     }
 
+    @Test fun `同一调度周期连续发送两份草稿时各自绑定独立的创建意图和正文`() = runTest {
+        verifyIndependentCreations(firstIsDraft = true)
+    }
+
+    @Test fun `空白首页首发与随后新建的草稿不能共用创建任务`() = runTest {
+        verifyIndependentCreations(firstIsDraft = false)
+    }
+
+    private fun TestScope.verifyIndependentCreations(firstIsDraft: Boolean) {
+        val repo = DraftFakeRepo()
+        val controller = newController(repo, lazyDraftCreation = true, restoreLastThread = false)
+        runCurrent()
+        try {
+            // 刻意不给首次派发协程运行机会。
+            listOf("first", "second").forEachIndexed { index, body ->
+                if (firstIsDraft || index != 0) controller.createThread()
+                controller.editDraft(body)
+                controller.sendDraft()
+            }
+            runCurrent()
+            assertEquals(2, repo.creations.distinct().size)
+            assertEquals(mapOf("conv_created" to "first", "conv_created_2" to "second"),
+                repo.sentMessages.associate { (id, message) -> id to message.text })
+            assertEquals("conv_created_2", controller.state.value.activeThreadId)
+        } finally {
+            controller.close()
+        }
+    }
+
     private fun TestScope.newController(
         repo: DraftFakeRepo,
         store: CountingPersistence? = null,
@@ -432,7 +461,8 @@ class WorkbenchDraftSessionTest {
         override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation {
             creations += clientConversationId
             if (createFailure) error("CREATE_FAILED")
-            return Conversation(ConversationId("conv_created"), "新对话", 2L)
+            val id = if (creations.size == 1) "conv_created" else "conv_created_${creations.size}"
+            return Conversation(ConversationId(id), "新对话", 2L)
         }
 
         override suspend fun readOrganization() = organization

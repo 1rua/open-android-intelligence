@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.*
+import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
 import kotlinx.coroutines.*
@@ -61,4 +62,27 @@ internal suspend fun RemoteConversationRepository.selectModelInternal(sessionId:
         }
         models[sessionId] ?: validated
     }
+}
+
+internal fun parseSelection(value: JsonValue): RemoteModelSelection = RemoteModelSelection(
+    ModelKey(value.requiredText("model"), value.text("provider")), value.text("reasoningEffort"))
+
+internal fun JsonValue?.harnessSelectionOrNull(): RemoteModelSelection? {
+    val provider = this?.text("provider")?.takeIf { it.isNotBlank() } ?: return null
+    val model = text("model")?.takeIf { it.isNotBlank() } ?: return null
+    return RemoteModelSelection(ModelKey(model, provider), text("reasoningEffort"))
+}
+
+internal fun parseModelCatalog(value: JsonValue): RemoteModelCatalog {
+    val efforts = linkedMapOf<ModelKey, List<ReasoningEffortOption>>()
+    val models = value.requiredArray("groups").flatMap { group ->
+        group.requiredArray("models").map { model ->
+            val key = ModelKey(model.requiredText("id"), group.requiredText("id"))
+            efforts[key] = model.at("reasoning")?.array("efforts")?.map { effort ->
+                ReasoningEffortOption(effort.requiredText("id"), effort.text("name") ?: effort.requiredText("id"))
+            }.orEmpty()
+            SessionModelOption(key, model.text("name") ?: key.modelId, group.nonBlankText("name"))
+        }
+    }
+    return RemoteModelCatalog(models, efforts, (value.at("current") ?: value.at("default"))?.let(::parseSelection))
 }

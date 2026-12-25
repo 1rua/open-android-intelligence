@@ -110,10 +110,82 @@ internal fun RemoteRuntime.runtimeCreateSessionInWorkspace(workspace: RemoteWork
         controller.value?.createThread()
         return CompletableDeferred(Unit)
     }
-    return scope.launch {
-        selectWorkspace(workspace).join()
-        if (workspaceContext.value.activeWorkspace == workspace.endpoint.key) {
-            controller.value?.createThread()
+    return launchWorkspaceSelection { ticket, lossEpoch ->
+        val key = workspace.endpoint.key
+        val target = workspaceContext.value.workspaces.firstOrNull { it.endpoint.key == key }
+        val account = accountRuntime.account.value
+        if (target != null && account != null && agentConnection.value.activeAgent == AgentKey.fromEndpointKey(key)) {
+            openWorkspaceDraft(account, target, ticket)
+        } else {
+            // 不在当前已知目录的目标仍须先完成身份与工作区确认。
+            selectWorkspaceLocked(workspace, null, ticket, lossEpoch)
+            if (switchGeneration.get() == ticket && workspaceContext.value.activeWorkspace == key) {
+                controller.value?.createThread()
+            }
         }
     }
+}
+
+/** 切换目录时先挂本机草稿，再在同一控制器上恢复认证和发送能力。 */
+private suspend fun RemoteRuntime.openWorkspaceDraft(account: RemoteActiveAccount, workspace: RemoteWorkspace, ticket: Long) {
+    val key = workspace.endpoint.key
+    if (key.accountId != account.accountId || key.origin.value != account.origin) return
+    runWorkspaceOperation(onFailure = { failure ->
+        if (switchGeneration.get() != ticket) return
+        if (workspaceContext.value.activeWorkspace == key && failure is Exception) {
+            handleInPlaceReconnectFailure(failure, workspace, ticket)
+        } else fail(failure)
+    }) {
+        installLocalDraft(workspace, ticket)
+        if (switchGeneration.get() != ticket) return
+        connectAndUpgradeCurrentWorkspaceLocked(account, workspace)
+        if (switchGeneration.get() == ticket) refreshModels()
+    }
+}
+
+/** 先构造本地候选，旧仓储断开后发布。取消时只释放尚未接管的候选。 */
+private suspend fun RemoteRuntime.installLocalDraft(workspace: RemoteWorkspace, ticket: Long) {
+    val key = workspace.endpoint.key
+    val preparation = RemoteWorkspacePreparation(context, localDocumentKeyProvider, conversationScope(key), scope)
+    var published = false
+    try {
+        val handles = withContext(Dispatchers.IO) {
+            val local = preparation.openLocalHandles(preparation.openMirror())
+            val hot = preparation.openSwappableHandles(local, StreamHealth.CONNECTING)
+            val controller = createPrimaryController(preparation, local, hot, initialOnline = false, startDraft = true)
+            preparation.ready(local, hot, controller)
+        }
+        currentCoroutineContext().ensureActive()
+        if (ticket != switchGeneration.get()) return
+        withContext(NonCancellable) {
+            // 已切换的草稿即使遇到旧流释放失败也仍须接管本地句柄。
+            logWorkspaceCleanupFailure("DRAFT_WORKSPACE_CLEANUP_FAILED") {
+                retireWorkspaceContextKeepingChannel { presentWorkspaceDraft(handles, key) }
+            }
+            publishOfflineWorkspaceHandle(handles)
+            published = true
+        }
+    } finally {
+        if (!published) preparation.discardOffline()
+    }
+}
+
+private fun RemoteRuntime.presentWorkspaceDraft(handles: PreparedWorkspaceHandles, key: EndpointKey) {
+    val cached = channel?.let { workspaceMetadata.existing(key, it.scope) }
+    cached?.enterDraft(discardPrevious = false)
+    handles.controller.startWorkspaceDraft(cached?.draftCommands)
+    mutableController.value = handles.controller
+    updateLayerStates(
+        agentTransform = { it.copy(errorCode = null) },
+        workspaceTransform = { it.copy(activeWorkspace = key, models = cached?.draftModels, modelBusy = false) },
+    )
+    quickControl.refreshQuickControlBinding(null)
+}
+
+internal fun RemoteRuntime.cachedDraftMetadata(): WorkspaceMetadata? {
+    if (controller.value?.state?.value?.isDraftSession != true || hasPendingNetworkLoss()) return null
+    val key = workspaceContext.value.activeWorkspace ?: return null
+    val connection = channel?.scope ?: return null
+    if (accountRuntime.account.value != agentConnection.value.account) return null
+    return workspaceMetadata.existing(key, connection)
 }
