@@ -48,9 +48,12 @@ internal class WorkbenchTimelineReplies(
         )
 
     private fun hasUserMessageBetween(first: TimelineMessage, second: TimelineMessage): Boolean {
+        // 任一方缺少有效时间戳或时间戳相等时，按镜像顺序判定用户消息是否隔开两条回复。
+        if (first.timestamp <= 0L || second.timestamp <= 0L || first.timestamp == second.timestamp) {
+            return userBetweenEqualTimestamps(first.id, second.id)
+        }
         val minT = minOf(first.timestamp, second.timestamp)
         val maxT = maxOf(first.timestamp, second.timestamp)
-        if (minT == maxT) return userBetweenEqualTimestamps(first.id, second.id)
         val userInMirror = messages.values.any { it.sender == "user" && it.timestamp > minT && it.timestamp <= maxT }
         val userInPending = pendingBatch().any { it.isUser && it.timestamp > minT && it.timestamp <= maxT }
         return userInMirror || userInPending
@@ -78,7 +81,7 @@ internal class WorkbenchTimelineReplies(
 
     private fun confirmedTextCovers(previous: TimelineMessage, incoming: TimelineMessage, text: String): Boolean =
         text.isNotBlank() && compatibleClients(previous, incoming) && !hasUserMessageBetween(previous, incoming) &&
-            previous.timestamp >= incoming.timestamp - 5_000L && messageTextOf(previous).startsWith(text)
+            withinReplyTolerance(previous.timestamp, incoming.timestamp, 5_000L) && messageTextOf(previous).startsWith(text)
 
     private fun isDuplicateReply(key: String, previous: TimelineMessage, incoming: TimelineMessage, text: String): Boolean {
         if (previous.sender != "assistant" || previous.state != "CONFIRMED") return false
@@ -113,7 +116,8 @@ internal class WorkbenchTimelineReplies(
 
     private fun sameStreamingTurn(stream: TimelineMessage, confirmed: TimelineMessage, latestUser: Long): Boolean =
         compatibleClients(stream, confirmed) && !hasUserMessageBetween(stream, confirmed) &&
-            confirmed.timestamp >= stream.timestamp - 5_000L && (latestUser == 0L || confirmed.timestamp >= latestUser - 10_000L)
+            withinReplyTolerance(confirmed.timestamp, stream.timestamp, 5_000L) &&
+            (latestUser == 0L || confirmed.timestamp <= 0L || confirmed.timestamp >= latestUser - 10_000L)
 }
 
 internal fun messageTextOf(message: TimelineMessage): String =
@@ -133,5 +137,9 @@ private fun sameReplyContent(previous: TimelineMessage, incoming: TimelineMessag
 private fun confirmedCoversStream(confirmed: TimelineMessage, text: String, stream: TimelineMessage, streamText: String): Boolean =
     (text.isNotBlank() && text.startsWith(streamText)) || (stream.parts.isNotEmpty() && stream.parts == confirmed.parts)
 
+private fun withinReplyTolerance(confirmedTimestamp: Long, streamTimestamp: Long, toleranceMs: Long): Boolean =
+    confirmedTimestamp <= 0L || streamTimestamp <= 0L || confirmedTimestamp >= streamTimestamp - toleranceMs
+
 private fun isStaleEmptyStream(confirmed: TimelineMessage, stream: TimelineMessage, streamText: String): Boolean =
-    streamText.isBlank() && stream.parts.none { it is MessagePart.Attachment } && confirmed.timestamp >= stream.timestamp
+    streamText.isBlank() && stream.parts.none { it is MessagePart.Attachment } &&
+        (confirmed.timestamp <= 0L || stream.timestamp <= 0L || confirmed.timestamp >= stream.timestamp)
