@@ -365,7 +365,7 @@ internal fun PermissionQuickPill(
     val isHighRisk = isHighRiskPermissionPreset(currentPreset)
     val icon = when {
         isHighRisk -> Icons.Outlined.GppMaybe
-        currentPreset == PRESET_READ_ONLY -> Icons.Outlined.VerifiedUser
+        currentPreset?.trim()?.lowercase() == PRESET_READ_ONLY -> Icons.Outlined.VerifiedUser
         else -> Icons.Outlined.Shield
     }
     val palette = if (isHighRisk) {

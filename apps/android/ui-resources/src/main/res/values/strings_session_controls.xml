@@ -98,6 +98,10 @@
     <string name="conv_quick_control_permission_preset_workspace_desc">允许在工作区内读写，高风险操作仍需逐次确认</string>
     <string name="conv_quick_control_permission_preset_full">完全权限</string>
     <string name="conv_quick_control_permission_preset_full_desc">跳过审批限制并允许完全访问，请仅在受信任环境中开启</string>
+    <string name="conv_quick_control_permission_preset_auto">替我审批</string>
+    <string name="conv_quick_control_permission_preset_auto_desc">由服务端按自动策略处理常规审批，高风险操作仍受后端规则约束</string>
+    <string name="conv_quick_control_permission_preset_custom">自定义</string>
+    <string name="conv_quick_control_permission_preset_custom_desc">当前使用服务端配置的自定义权限或审批策略</string>
     <string name="conv_quick_control_permission_switching">正在切换权限模式…</string>
     <string name="conv_quick_control_permission_selected_cd">当前已选中</string>
 </resources>
