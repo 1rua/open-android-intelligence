@@ -69,7 +69,18 @@ data class TimelineMessage(
     val streamAttemptPosition: StreamAttemptPosition? = null,
     /** 正式归档已扣除的决策前分段，仅记录同一会话内已核验的行身份。 */
     val executionPrefixIds: List<String> = emptyList(),
+    /** 归档自报的请求号只用于排除身份冲突，不能充当本机受理回执。 */
+    val archiveRequestIds: Set<String> = emptySet(),
+    /** 仅在向前分页时见过的记录不得按内容认领实时提交。 */
+    val olderHistoryOnly: Boolean = false,
+    /** 实时行对应轮次开始时已知的归档尾序。 */
+    val sentAfterSequence: Long? = null,
+    /** 端侧生成的序号只在同一份投影内可比，空值沿用宿主序号规则。 */
+    val localOrderSource: String? = null,
 ) {
+    fun conflictsWithRequest(client: ClientMessageId?): Boolean =
+        archiveRequestIds.isNotEmpty() && (client == null || archiveRequestIds.singleOrNull() != client.value)
+
     val bodyVisibilityRevision: Long get() = when {
         bodyOrigin == MessageBodyOrigin.UNVERIFIED -> 0L
         hasUnverifiedBody -> verifiedBodyRevision ?: 0L

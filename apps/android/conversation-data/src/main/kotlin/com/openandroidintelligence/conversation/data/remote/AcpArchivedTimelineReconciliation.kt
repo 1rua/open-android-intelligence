@@ -47,26 +47,29 @@ private fun NativeExecutionStep.covers(step: NativeExecutionStep): Boolean =
 private fun TimelineMessage.visibleBody() = parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value }
 
 /** 只在当前页同一个提问与其后回复之间对账，保留独立插话和决策分段。 */
-private data class ArchiveTurn(val user: TimelineMessage, val body: List<TimelineMessage>, val request: String?) {
+private data class ArchiveTurn(val user: TimelineMessage, val body: List<TimelineMessage>) {
     fun identifies(echo: TimelineMessage): Boolean {
         val client = echo.clientMessageId
-        if (client != null && conflictsWith(client)) return false
+        if (conflictsWith(client)) return false
         return samePrompt(echo) && (user.generationId == echo.generationId || client != null && hasClient(client))
     }
 
     fun covers(echo: TimelineMessage, stream: TimelineMessage): Boolean {
         if (!echo.hasTemporaryTurn() || !samePrompt(echo)) return false
-        if (echo.clientMessageId?.let(::conflictsWith) == true) return false
+        if (conflictsWith(echo.clientMessageId) || !after(echo)) return false
         return body.matchesAcpStream(stream)
     }
 
     private fun samePrompt(echo: TimelineMessage) =
         user.conversationId == echo.conversationId && user.parts.matchesUserEcho(echo.parts)
 
-    private fun conflictsWith(client: ClientMessageId) =
-        request != null && request != client.value || user.clientMessageId != null && user.clientMessageId != client
+    fun after(live: TimelineMessage) =
+        !user.olderHistoryOnly && requireNotNull(user.historySequence) > (live.sentAfterSequence ?: -1L)
 
-    private fun hasClient(client: ClientMessageId) = request == client.value || user.clientMessageId == client
+    private fun conflictsWith(client: ClientMessageId?) =
+        user.conflictsWithRequest(client) || user.clientMessageId != null && user.clientMessageId != client
+
+    private fun hasClient(client: ClientMessageId) = client.value in user.archiveRequestIds || user.clientMessageId == client
 }
 
 private fun List<TimelineMessage>.archiveTurn(target: RemoteTimelineProjection): ArchiveTurn? {
@@ -75,9 +78,8 @@ private fun List<TimelineMessage>.archiveTurn(target: RemoteTimelineProjection):
     val body = filterNot { it === user }.sortedBy { it.historySequence }
     if (body.any { !it.canCompareReply() }) return null
     if (body.firstOrNull()?.historySequence?.let { it < requireNotNull(user.historySequence) } == true) return null
-    val request = target.userEchoes.archiveRequest(user.id)
     target.userEchoes.archivedClient(user)?.let { target.confirmArchivedUser(user, it) }
-    return ArchiveTurn(target.rows.getValue(user.id), body, request)
+    return ArchiveTurn(target.rows.getValue(user.id), body)
 }
 
 private fun TimelineMessage.canCompareReply() =
@@ -95,6 +97,14 @@ private fun RemoteTimelineProjection.confirmArchivedUser(user: TimelineMessage, 
 
 /** 上条连接只提供核对依据。修订、消息和轮次均在本次会话中重新确认。 */
 internal class PriorStreamEvidence {
+    var archiveTail = -1L
+        private set
+
+    private fun observeTail(rows: Collection<TimelineMessage>) {
+        val tail = rows.maxOfOrNull { it.historySequence ?: -1L } ?: return
+        archiveTail = maxOf(archiveTail, tail)
+    }
+
     private val users = mutableMapOf<String, TimelineMessage>()
     private val streams = mutableMapOf<String, TimelineMessage>()
 
@@ -102,6 +112,7 @@ internal class PriorStreamEvidence {
         users.clear()
         streams.clear()
         val verified = saved.filter { it.isPriorEvidence(target.sessionId) }
+        observeTail(verified)
         if (target.backend == "harness") target.harnessAttemptSegments.restoreArchives(verified)
         verified.forEach { row ->
             if (row.isAcpEcho() || row.sender == "user" && row.clientMessageId != null) users[row.id] = row
@@ -115,10 +126,11 @@ internal class PriorStreamEvidence {
         } else if (row.id.startsWith("remote-acp-stream:")) streams[row.id] = row
     }
 
-    fun coveredBy(target: RemoteTimelineProjection, pageIds: Set<String>, idle: Boolean): List<TimelineMessage> {
+    fun coveredBy(target: RemoteTimelineProjection, pageIds: Set<String>, idle: Boolean, recent: Boolean): List<TimelineMessage> {
         val current = target.rows
-        val archives = pageIds.mapNotNull(current::get).filter { it.historySequence != null }
-            .groupBy { it.generationId }.values.mapNotNull { it.archiveTurn(target) }.sortedBy { it.user.historySequence }
+        val page = pageIds.mapNotNull(current::get).filter { it.historySequence != null }
+        observeTail(page)
+        val archives = page.groupBy { it.generationId }.values.mapNotNull { it.archiveTurn(target) }.sortedBy { it.user.historySequence }
         if (archives.isEmpty()) return emptyList()
         val candidates = streams.filterKeys { it !in current }.values + current.values.filter { it.isAcpAttempt() }
         val replies = candidates.filter { it.historySequence == null }.groupBy { it.generationId }
@@ -132,7 +144,7 @@ internal class PriorStreamEvidence {
             if (echo == null && turn in prompts) return@mapNotNull null
             Attempt(echo, stream)
         }.sortedBy { it.echo?.orderSequence ?: it.stream?.orderSequence }
-        val positions = uniqueArchivePositions(attempts.map { it.candidates(archives) }, archives.indices)
+        val positions = uniqueArchivePositions(attempts.map { it.candidates(archives, recent) }, archives.indices)
         return attempts.flatMapIndexed { index, attempt ->
             val position = positions[index] ?: return@flatMapIndexed emptyList()
             attempt.replacedRows(target, archives[position])
@@ -147,10 +159,10 @@ internal class PriorStreamEvidence {
         state == "CONFIRMED" || state == "STREAMING" && idle && id !in current
 
     private class Attempt(val echo: TimelineMessage?, val stream: TimelineMessage?) {
-        fun candidates(archives: List<ArchiveTurn>): Set<Int> {
-            if (echo == null) return toolPositions(archives)
+        fun candidates(archives: List<ArchiveTurn>, recent: Boolean): Set<Int> {
+            if (echo == null) return if (recent) toolPositions(archives) else emptySet()
             val identified = archives.indices.filterTo(linkedSetOf()) { archives[it].identifies(echo) }
-            if (identified.isNotEmpty() || stream == null) return identified
+            if (!recent || identified.isNotEmpty() || stream == null) return identified
             val matches = archives.indices.filterTo(linkedSetOf()) { archives[it].covers(echo, stream) }
             // 只有已受理且具有本地顺序的多轮发送能按次序区分同文同答。
             if (matches.size > 1 && (echo.clientMessageId == null || echo.orderSequence == null)) return emptySet()
@@ -162,7 +174,9 @@ internal class PriorStreamEvidence {
             val same = archives.indexOfFirst { it.user.generationId == stream.generationId }
             if (same >= 0 && archives[same].body.any { it.isAcpToolOwner() }) return setOf(same)
             if (!stream.hasExecutionSteps || !stream.hasTemporaryTurn()) return emptySet()
-            val match = archives.indices.singleOrNull { archives[it].body.matchesAcpStream(stream) }
+            val match = archives.indices.singleOrNull {
+                archives[it].after(stream) && archives[it].user.archiveRequestIds.isEmpty() && archives[it].body.matchesAcpStream(stream)
+            }
             return setOfNotNull(match)
         }
 
@@ -170,7 +184,19 @@ internal class PriorStreamEvidence {
             echo?.clientMessageId?.let { target.confirmArchivedUser(archive.user, it) }
             if (echo != null && echo.isAcpEcho() && echo.id != archive.user.id) add(echo)
             // 当前连接已原位接收调用结果的行就是归档中的工具归属行。
-            if (stream != null && archive.body.matchesAcpStream(stream)) add(stream)
+            if (stream != null && archive.body.matchesAcpStream(stream)) {
+                target.retainReplyIdentity(stream, archive.body)
+                add(stream)
+            }
         }
     }
+}
+
+/** 整轮核对成功后，只将阅读身份交给唯一承接实时正文的归档行。 */
+private fun RemoteTimelineProjection.retainReplyIdentity(live: TimelineMessage, body: List<TimelineMessage>) {
+    val client = live.clientMessageId ?: return
+    val text = live.visibleBody().takeIf { it.isNotBlank() } ?: return
+    val saved = body.singleOrNull { it.visibleBody() == text } ?: return
+    if (saved.clientMessageId != null || saved.localPlaceholder) return
+    rows[saved.id] = saved.copy(clientMessageId = client, contentRevision = nextRevision())
 }

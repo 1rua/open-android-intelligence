@@ -25,7 +25,9 @@ internal class RemoteUserEchoes(private val backend: String) {
         val first: String? get() = users.keys.firstOrNull()
     }
     private val dispatched = linkedMapOf<String, Dispatch>()
-    private val acpArchiveRequests = mutableMapOf<String, String>()
+    private val acpArchiveRequests = mutableMapOf<String, Set<String>>()
+    private val archiveFingerprints = mutableMapOf<String, String>()
+    private val olderUsers = mutableSetOf<String>()
     // 受理后只保留原文摘要及附件指纹，用于归档回显核对。
     private val acceptedAcp = mutableMapOf<String, String>()
     private val liveCodexPositions = mutableMapOf<String, Position>()
@@ -58,20 +60,26 @@ internal class RemoteUserEchoes(private val backend: String) {
         row.id.startsWith("remote-acp-user:") && row.clientMessageId != null &&
             blocks.matchAcpBody(row)
 
-    fun observeAcpArchive(id: String, record: JsonValue, blocks: List<JsonValue>) {
-        acpArchiveRequests.remove(id)
-        val request = record.acpArchiveRequest() ?: return
-        val content = EchoContent.from(blocks) ?: return
-        if (acceptedAcp[request]?.let { it != content.fingerprint() } == true) return
-        acpArchiveRequests[id] = request
+    fun observeAcpArchive(id: String, record: JsonValue, blocks: List<JsonValue>?, recent: Boolean, known: Boolean) {
+        // 陌生号和同一帧内互相冲突的编号也必须保留，不将它们提升为本机身份。
+        val requests = record.acpArchiveRequests()
+        if (requests.isNotEmpty()) acpArchiveRequests[id] = requests
+        archiveFingerprints.remove(id)
+        if (requests.singleOrNull() in acceptedAcp && blocks != null) {
+            EchoContent.from(blocks)?.let { archiveFingerprints[id] = it.fingerprint() }
+        }
+        if (recent) olderUsers.remove(id) else if (!known) olderUsers.add(id)
     }
 
-    fun archiveRequest(id: String): String? = acpArchiveRequests[id]
+    fun archiveRequests(id: String): Set<String> = acpArchiveRequests[id].orEmpty()
+
+    fun olderOnly(id: String) = id in olderUsers
 
     /** 归档元数据只有与本会话已受理的原稿一致时才能补写本机身份。 */
     fun archivedClient(row: TimelineMessage): ClientMessageId? {
-        val request = archiveRequest(row.id) ?: return null
+        val request = row.archiveRequestIds.singleOrNull() ?: return null
         val sent = acceptedAcp[request] ?: return null
+        if (archiveFingerprints[row.id] != sent) return null
         val visible = row.parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value }
         val attachments = row.parts.filterIsInstance<MessagePart.Attachment>().map { it.sha256 ?: return null }
         if (EchoContent(visible.userEchoText(), attachments).fingerprint() != sent) return null
@@ -153,13 +161,13 @@ internal class RemoteUserEchoes(private val backend: String) {
     private fun codexPositions(historical: Boolean) = if (historical) historyCodexPositions else liveCodexPositions
 }
 
-internal fun JsonValue.acpArchiveRequest(): String? {
+internal fun JsonValue.acpArchiveRequests(): Set<String> {
     val event = historyEvent()
-    val data = event.at("data") ?: return null
+    val data = event.at("data") ?: return emptySet()
     val message = data.at("message") ?: data
     val keys = listOfNotNull(this, event, data, message, message.at("source"))
         .mapNotNull { it.at("_meta")?.nonBlankText("openandroidintelligence/clientRequestId") }
-    return keys.distinct().singleOrNull()
+    return keys.toSet()
 }
 
 internal fun List<JsonValue>.matchAcpBody(row: TimelineMessage): Boolean {

@@ -18,6 +18,8 @@ sealed interface RemoteQuestionUpdate {
         val respond: (suspend (AgentQuestionAction) -> RemoteQuestionResult)? = null,
         /** 生命周期由 Host 投影收敛，普通轮次结束不应关闭卡片。 */
         val managedByProjection: Boolean = false,
+        /** 已核对会话归属的原生轮次。 */
+        val turnId: String? = null,
     ) : RemoteQuestionUpdate
 
     data class Ended(

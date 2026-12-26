@@ -210,6 +210,13 @@ class AcpFoldedHistoryInteropTest {
         })
         fun client(request: String, text: String) = target.replayTimelinePage(annotated(request, text), 1L, null, true)
             .messages.single { it.sender == "user" }.clientMessageId
+        val foreign = target.replayTimelinePage(annotated("other", message.text), 1L, null, true).messages
+        val atom = LocalSendAtom(requireNotNull(foreign.first().conversationId), message.clientMessageId,
+            listOf(MessagePart.Text(message.text)), 1, status = AgentMessageStatus.COMPLETED,
+            generationId = "request:sent", sentAfterSequence = -1)
+        val merged = mergeLocalSendAtoms(foreign, listOf(atom)).filter { it.sender == "user" }
+        assertEquals(2, merged.size)
+        assertEquals(null, merged.single { it.historySequence != null }.clientMessageId)
         assertEquals(null, client("other", message.text))
         assertEquals(null, client("sent", "other"))
         assertEquals(message.clientMessageId, client("sent", message.text))
@@ -288,10 +295,15 @@ class AcpFoldedHistoryInteropTest {
         target.accept(update("agent_message_chunk", "content" to obj("type" to "text", "text" to "样例有一行。")))
         target.accept(update("prompt_completed", "stopReason" to "end_turn"))
         val ids = target.rows.keys.toSet()
+        val live = target.rows.values.single { it.sender == "assistant" }
         val history = nativePage("antigravity")
         repeat(2) {
             val replay = target.replayTimelinePage(history, 1L, null, true)
             assertEquals(ids, replay.page.projectionRetractions.keys)
+            val answer = replay.page.messages.single { it.sender == "assistant" && it.parts.any { part -> part is MessagePart.Text } }
+            assertTrue(live.localPlaceholder && !answer.localPlaceholder)
+            assertTrue(live.generationId != answer.generationId)
+            assertTrue(live.clientMessageId != null && live.clientMessageId == answer.clientMessageId)
             assertTranscriptAndTool(replay.page.copy(messages = replay.messages))
         }
     }
@@ -316,6 +328,42 @@ class AcpFoldedHistoryInteropTest {
         }
     }
 
+    @Test fun `Pi 翻旧页的同文同答不能认领或撤回刚完成的问答`() = runTest {
+        val target = projection("pi")
+        val message = OutgoingMessage(ClientMessageId("sent"), "question")
+        val turn = target.stageRemoteTurn(RemoteSubmission(message), backgroundScope.coroutineContext.job, false, null)
+        target.beginTurn(turn.requestGeneration)
+        val body = obj("type" to "text", "text" to message.text, "source" to obj("kind" to "user"))
+        target.userEchoes.dispatch(turn, listOf(body))
+        target.accept(update("user_message_chunk", "content" to body))
+        target.acceptUserEcho(turn, null)
+        target.accept(update("agent_message_chunk", "content" to obj("type" to "text", "text" to "answer")))
+        target.accept(update("prompt_completed", "stopReason" to "end_turn"))
+        turn.identityReady.complete(IdentityResolution.PROMPT_FINISHED)
+        assertEquals(message.clientMessageId, target.rows.values.single { it.sender == "user" }.clientMessageId)
+        val history = RemoteHistoryPage(listOf(archivedText(1, 2, "user", "question"), archivedText(1, 3, "assistant", "answer")),
+            origin = RemoteHistoryOrigin.ACP_SESSION_HISTORY)
+        val replay = target.replayTimelinePage(history, 1L, "older", true)
+        assertTrue(replay.page.projectionRetractions.isEmpty())
+        assertEquals(null, replay.page.messages.single { it.sender == "user" }.clientMessageId)
+        assertEquals(4, replay.messages.size)
+    }
+
+    @Test fun `Pi 当前页中发送前已读的问答也不能认领本次实时输入`() {
+        val target = projection("pi")
+        val history = RemoteHistoryPage(listOf(archivedText(1, 2, "user", "question"), archivedText(1, 3, "assistant", "answer")),
+            origin = RemoteHistoryOrigin.ACP_SESSION_HISTORY)
+        target.replayTimelinePage(history, 1L, null, true)
+        target.beginTurn("request:sent")
+        val body = obj("type" to "text", "text" to "question", "source" to obj("kind" to "user"))
+        target.accept(update("user_message_chunk", "content" to body))
+        target.accept(update("agent_message_chunk", "content" to obj("type" to "text", "text" to "answer")))
+        target.accept(update("prompt_completed", "stopReason" to "end_turn"))
+        val replay = target.replayTimelinePage(history, 2L, null, true)
+        assertTrue(replay.page.projectionRetractions.isEmpty())
+        assertEquals(4, replay.messages.size)
+    }
+
     @Test fun `两次同文同答按归档先后一一认领而单次同文不猜归属`() {
         val old = projection("pi")
         val prior = listOf("first", "second").map { request ->
@@ -335,7 +383,10 @@ class AcpFoldedHistoryInteropTest {
         target.priorStreams.remember(target, prior.flatten())
         val page = target.replayTimelinePage(history, 2L, null, true).page
         assertEquals(old.rows.keys, page.projectionRetractions.keys)
-        assertEquals(listOf("first", "second"), page.messages.mapNotNull { it.clientMessageId?.value })
+        val liveIds = prior.flatten().filter { it.sender == "assistant" }.map { it.clientMessageId }
+        assertEquals(2, liveIds.filterNotNull().distinct().size)
+        assertEquals(liveIds, page.messages.filter { it.sender == "assistant" }.map { it.clientMessageId })
+        assertEquals(listOf("first", "second"), page.messages.filter { it.sender == "user" }.mapNotNull { it.clientMessageId?.value })
     }
 
     private fun Collection<TimelineMessage>.takeLastRows(request: String) =

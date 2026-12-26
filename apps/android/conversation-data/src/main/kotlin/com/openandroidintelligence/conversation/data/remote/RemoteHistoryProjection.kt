@@ -38,7 +38,7 @@ internal fun RemoteTimelineProjection.bindUserRequest(itemId: String, clientId: 
 internal fun RemoteTimelineProjection.userEchoAccepted(id: String, clientId: ClientMessageId, time: Long) =
     VerifiedConversationEvent.MessageAccepted("user-accepted:${clientId.value}", time, id, clientId.value, ConversationId(sessionId))
 
-internal fun RemoteTimelineProjection.nextAcpId(prefix: String): String = "$prefix:$acpProjectionId:${++liveSequence}"
+internal fun RemoteTimelineProjection.nextAcpId(prefix: String): String = "$prefix:$projectionId:${++liveSequence}"
 
 internal fun RemoteTimelineProjection.currentAcpMessage(source: Source) =
     if (source.historical) historicalAcpMessage else liveAcpMessage
@@ -147,6 +147,7 @@ internal fun RemoteTimelineProjection.ensureAcpLiveGeneration(): String {
         liveAcpMessage = null
         generationState = GenerationState.RUNNING
     }
+    recordAcpBoundary()
     return nextAcpId("acp-turn").also { generationId = it }
 }
 

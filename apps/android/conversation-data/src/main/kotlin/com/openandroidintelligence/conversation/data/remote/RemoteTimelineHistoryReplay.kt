@@ -108,7 +108,7 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     val retractions = linkedMapOf<String, Long>()
     val firstPage = requestCursor == null
     val archiveCompletion = codexArchivePagination.completion(history, requestCursor)
-    verifyArchiveTurns(history)
+    verifyArchiveTurns(history, firstPage)
     val croppedReplacements = replayCroppedHarnessArchives(history, mediaRead)
     val replacements = replayHistoryRecords(history, mediaRead, firstPage, archiveEvidence, archiveCompletion, acceptedPageIds, retractions)
     // 同一次首屏校验约束轮次对账与空闲发布。
@@ -128,7 +128,7 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     retractions.putAll(harnessReplyAttempts.retractionsFor(pageIds))
     val matchedEchoes = matchCodexUserEcho()
     if (history.origin == RemoteHistoryOrigin.ACP_SESSION_HISTORY) {
-        retractions.putAll(acpHistoryRetractions(pageIds, idle = history.windowActivity == false))
+        retractions.putAll(acpHistoryRetractions(pageIds, idle = history.windowActivity == false, recent = firstPage))
     }
     val visibleRows = visibleHistoryRows(retractions)
     return ReplayedRemoteTimeline(
@@ -185,7 +185,7 @@ private fun RemoteTimelineProjection.replayHistoryRecords(
         val replay: (JsonValue) -> List<VerifiedConversationEvent> = { value ->
             accept(value, history = true, historyRead = mediaRead, historyOrigin = history.origin, projectQuickControl = firstPage)
         }
-        if (history.origin != RemoteHistoryOrigin.DEFAULT) observeArchivedUserEcho(record)
+        if (history.origin != RemoteHistoryOrigin.DEFAULT) observeArchivedUserEcho(record, firstPage)
         val events = if (id == null) replay(record) else {
             replayCodexArchiveFallback(
                 id, record, history.codexArchiveFallbackRecords[index], mediaRead, archiveEvidence, retractions, archiveCompletion, replay,
