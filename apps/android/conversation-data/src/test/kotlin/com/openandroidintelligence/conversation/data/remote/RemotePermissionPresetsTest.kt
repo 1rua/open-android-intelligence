@@ -97,9 +97,12 @@ class RemotePermissionPresetsTest {
         val carrier = CodexSessionCarrier(channel)
         val initial = requireNotNull(carrier.readQuickControlSnapshot("thread").permission)
         assertNull(initial.currentPreset)
-        assertEquals(listOf(READ_ONLY, WORKSPACE_WRITE, FULL_ACCESS), initial.options.map { it.value })
+        assertEquals(listOf(WORKSPACE_WRITE, FULL_ACCESS), initial.options.map { it.value })
         channel.reply = { _, _ -> obj("approvalPolicy" to "on-request", "sandbox" to FULL_ACCESS) }
-        val mixed = carrier.selectPermissionPreset("thread", READ_ONLY)
+        val failure = assertFailsWith<RemoteSessionException> { carrier.selectPermissionPreset("thread", READ_ONLY) }
+        assertEquals(RemoteDeliveryOutcome.NOT_SENT, failure.deliveryOutcome)
+        assertTrue(channel.requests.isEmpty())
+        val mixed = carrier.selectPermissionPreset("thread", WORKSPACE_WRITE)
         assertEquals("custom", mixed.currentPreset)
         assertEquals(initial.options, mixed.options)
         channel.reply = { _, _ -> obj("thread" to obj("id" to "thread")) }
@@ -475,6 +478,9 @@ class RemotePermissionPresetsTest {
         private suspend fun dispatch(envelope: JsonValue): JsonValue {
             val method = envelope.requiredText("method")
             val params = requireNotNull(envelope.at("params")).objectValue()
+            if (prefix == CODEX && method == "thread/resume" && params.text("permissionPreset") !in setOf(null, WORKSPACE_WRITE, FULL_ACCESS)) {
+                throw RemoteRpcException("INVALID_MESSAGE", origin = RemoteRpcFailureOrigin.REMOTE)
+            }
             requests += method to params
             return reply(method, params)
         }

@@ -290,6 +290,8 @@ internal class PendingTurn(
     val message get() = submission.message
     val members = submission.drafts.map { it.clientMessageId }
     var generation = requestGeneration
+    // 只在正文尚未提交时使用，和取消操作一起在会话锁下登记。
+    var preparation: Job? = null
     var cancelledBeforeDispatch = false
     // 已退出活跃跟踪，只保留对原轮次迟到终态的关联。
     var awaitingTerminalEvidence = false

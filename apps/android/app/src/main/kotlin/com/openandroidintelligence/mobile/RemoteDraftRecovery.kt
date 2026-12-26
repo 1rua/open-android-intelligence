@@ -12,7 +12,7 @@ import com.openandroidintelligence.mobile.storage.EncryptedDocuments
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/** 只保存真实会话尚待确认的首发设置。认证代次、双方指纹与工作区共同限制恢复范围。 */
+/** 只保存真实会话及创建结果未知的原请求尚待确认的首发设置。认证代次、双方指纹与工作区共同限制恢复范围。 */
 internal class RemoteDraftRecovery(
     context: Context,
     local: ConversationScope,

@@ -240,7 +240,11 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         assertEquals(local(created), controller.state.value.activeThreadId)
     }
 
-    @Test fun `连续草稿即使首个创建挂起也分别创建和发送`() = runBlocking {
+    @Test fun `连续草稿即使首个创建挂起也分别创建和发送`() = runBlocking { verifyTwoDrafts(false) }
+
+    @Test fun `创建时尝试改选权限和模型不能污染下一份草稿`() = runBlocking { verifyTwoDrafts(true) }
+
+    private suspend fun verifyTwoDrafts(changeWhileCreating: Boolean) {
         val gate = CompletableDeferred<Unit>()
         val started = CompletableDeferred<Unit>()
         var creations = 0
@@ -264,11 +268,20 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         }
         openPrimary()
         val controller = requireNotNull(runtime.controller.value)
+        awaitQuick { it.snapshot.permission?.options?.isNotEmpty() == true }
         try {
             controller.createThread()
             controller.editDraft("one")
             controller.sendDraft()
             withTimeout(TEST_TIMEOUT) { started.await() }
+            if (changeWhileCreating) {
+                assertTrue(runtime.quickControlState.value.snapshot.permission?.busy == true)
+                assertTrue(runtime.workspaceContext.value.modelBusy)
+                runtime.selectPermissionPreset("danger-full-access").finish()
+                runtime.selectModel(RemoteModelSelection(ModelKey("chosen", "harness"))).finish()
+                gate.complete(Unit)
+                withTimeout(TEST_TIMEOUT) { controller.state.first { it.activeThreadId == local("new-1") } }
+            }
             controller.createThread()
             controller.editDraft("two")
             controller.sendDraft()
@@ -276,6 +289,7 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
             withTimeout(TEST_TIMEOUT) { controller.state.first { it.activeThreadId == local("new-2") } }
             withTimeout(TEST_TIMEOUT) { while (delivered.size < 2) kotlinx.coroutines.delay(10) }
             assertEquals(setOf("new-1", "new-2"), delivered.toSet())
+            assertFalse(connection.channel(PRIMARY).calls.any { it.endpoint in setOf("commands/execute", "session/selectModel") })
         } finally {
             gate.complete(Unit)
         }

@@ -1,19 +1,8 @@
 package com.openandroidintelligence.conversation.data.remote
 
-import com.openandroidintelligence.conversation.ports.AgentCommand
-import com.openandroidintelligence.conversation.ports.CommandTrigger
-import com.openandroidintelligence.conversation.ports.ConversationScope
-import com.openandroidintelligence.conversation.ports.PageRequest
-import com.openandroidintelligence.conversation.remote.AgentEndpoint
-import com.openandroidintelligence.conversation.remote.BackendId
-import com.openandroidintelligence.conversation.remote.EndpointAvailability
-import com.openandroidintelligence.conversation.remote.EndpointKey
-import com.openandroidintelligence.conversation.remote.RemoteLocalIds
-import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.conversation.ports.*
+import com.openandroidintelligence.conversation.remote.*
+import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.schema.JsonValue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -258,7 +247,7 @@ class RemoteCommandCatalogTest {
             repo.prewarmDraftModels()
             assertEquals("model", repo.metadata.draftModels?.models?.single()?.key?.modelId)
             repo.prewarmDraftPermission()
-            assertEquals(true, repo.metadata.draftPermission?.options?.any { it.value == "read-only" })
+            assertEquals(false, repo.metadata.draftPermission?.options?.any { it.value == "read-only" })
             assertEquals(listOf("thread/list", "skills/list", "model/list"), host.calls)
         } finally {
             repo.close()
@@ -309,7 +298,7 @@ class RemoteCommandCatalogTest {
         }
     }
 
-    @Test fun `草稿命令未命中时立即返回并从当前工作区已有会话静默补齐`() = runTest {
+    @Test fun `草稿命令异步读取不阻塞打开且从当前工作区已有会话补齐`() = runTest {
         val host = Channel()
         val repo = RemoteConversationRepository(AcpSessionCarrier(host, "hermes"), workspace("work"), backgroundScope, { null })
         val gate = CompletableDeferred<Unit>()
@@ -322,15 +311,36 @@ class RemoteCommandCatalogTest {
                 obj("commands" to listOf(obj("name" to "inspect"), obj("name" to "\$build")))
             }
             val observed = async { repo.commandCatalog.observe("work", null).first() }
-            assertEquals(emptyList<AgentCommand>(), repo.commandCatalog.get("work", "zh-CN", null).commands)
+            val fetched = async { repo.commandCatalog.get("work", "zh-CN", null) }
             runCurrent()
             assertEquals(listOf("dsh/sessionList", "dsh/sessionCommands"), host.calls)
+            assertEquals(false, fetched.isCompleted)
+            assertEquals(0L, testScheduler.currentTime)
             gate.complete(Unit)
+            assertEquals(observed.await(), fetched.await())
             assertEquals(listOf("/inspect", "\$build"), observed.await().commands.map { it.command })
             assertEquals(observed.await(), repo.commandCatalog.get("work", "zh-CN", null))
             assertEquals(2, host.calls.size)
         } finally {
             gate.complete(Unit)
+            repo.close()
+        }
+    }
+
+    @Test fun `草稿命令超时和拒绝向调用方报告并允许重试`() = runTest {
+        val host = Channel()
+        val repo = RemoteConversationRepository(AcpSessionCarrier(host, "hermes"), workspace("work"), backgroundScope, { null })
+        try {
+            host.sessionsByPath["/work"] = listOf("own")
+            repo.listConversations(conversationScope, PageRequest())
+            for (code in listOf("RPC_TIMEOUT", "METHOD_NOT_ALLOWED")) {
+                host.onCommands = { throw RemoteRpcException(code) }
+                val error = runCatching { repo.commandCatalog.get("work", "zh-CN", null) }.exceptionOrNull()
+                assertEquals(code, (error as? RemoteRpcException)?.code)
+            }
+            host.onCommands = { obj("commands" to listOf(obj("name" to "inspect"))) }
+            assertEquals("/inspect", repo.commandCatalog.get("work", "zh-CN", null).commands.single().command)
+        } finally {
             repo.close()
         }
     }

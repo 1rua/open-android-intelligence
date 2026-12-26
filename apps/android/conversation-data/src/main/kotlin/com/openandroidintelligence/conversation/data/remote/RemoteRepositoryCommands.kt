@@ -4,8 +4,7 @@ import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -25,7 +24,6 @@ internal class RemoteRepositoryCommands(
 ) : AgentCommandCatalogRepository {
     private val carrier = repository.carrier
     private val metadata = repository.metadata
-    private var warming: Job? = null
     private val lastCommands = mutableMapOf<String, AgentCommandCatalog>()
 
     override suspend fun get(gatewayId: String, languageCode: String) =
@@ -39,24 +37,19 @@ internal class RemoteRepositoryCommands(
         return merge(conversationId, fetched).also(metadata::rememberCommands)
     }
 
-    @Synchronized
-    private fun draftCatalog(): AgentCommandCatalog {
+    private suspend fun draftCatalog(): AgentCommandCatalog {
         metadata.commands.value?.let { return it }
-        if (warming?.isActive != true) warming = repository.scope.launch {
-            // 即使控制器运行在立即调度器上，也不把远端读取放进新建点击的调用栈。
-            yield()
-            val row = repository.recentSession()
-            if (!repository.isCurrent() || metadata.commands.value != null) return@launch
-            // 冷启动正在选择已有会话时也短暂没有线程，不能抢在工作台之前发布另一份目录。
-            if (row != null && !repository.canPrewarmDraft()) return@launch
-            remoteOperation {
-                val result = readDraftCommands(row)
-                if (repository.isCurrent() && metadata.commands.value == null) metadata.rememberCommands(result)
-            }.onFailure { failure ->
-                GatewayLog.protocolEvidence("command.prewarm", mapOf("exception" to failure.javaClass.simpleName))
-            }
-        }
-        return RemoteCommandCatalog.empty
+        // 工作台异步读取目录。让出点击调用栈，同时将失败交给发起读取的草稿展示和重试。
+        yield()
+        val row = repository.recentSession()
+        repository.current()
+        metadata.commands.value?.let { return it }
+        if (row != null && !repository.canPrewarmDraft()) return RemoteCommandCatalog.empty
+        val fetched = withContext(DraftCommandRead()) { readDraftCommands(row) }
+        repository.current()
+        metadata.commands.value?.let { return it }
+        metadata.rememberCommands(fetched)
+        return fetched
     }
 
     private suspend fun readDraftCommands(row: RemoteSessionRow?): AgentCommandCatalog = when {
@@ -89,7 +82,6 @@ internal class RemoteRepositoryCommands(
     override fun observe(gatewayId: String, conversationId: String?): Flow<AgentCommandCatalog> {
         if (!repository.isCurrent()) return emptyFlow()
         if (conversationId == null) {
-            draftCatalog()
             return metadata.commands.filterNotNull().filter { repository.isCurrent() }
         }
         val live = announcements.map { it[conversationId] }.distinctUntilChanged()

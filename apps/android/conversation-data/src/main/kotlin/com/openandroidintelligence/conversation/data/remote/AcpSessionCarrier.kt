@@ -201,7 +201,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     internal suspend fun defaultPermissionOptions(): SessionPermissionState? {
         if (baseCapabilities.isEmpty()) return null
         val methods = negotiateMethods()
-        return if (methods.selectPermission && !methods.setMode) standardPermissionState() else null
+        return if (methods.selectPermission) standardPermissionState() else null
     }
 
     private suspend fun readPermissionState(sessionId: String): SessionPermissionState {

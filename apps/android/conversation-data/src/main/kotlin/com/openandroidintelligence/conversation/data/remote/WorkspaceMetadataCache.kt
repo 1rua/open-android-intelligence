@@ -31,6 +31,8 @@ internal data class DraftSelection(
     val model: RemoteModelSelection? = null,
     val permission: String? = null,
     val revision: Long = 0,
+    val creating: Boolean = false,
+    val creationId: String? = null,
 )
 
 /** 工作区只共享目录与显式预选，不共享会话的运行状态、任务或团队。 */
@@ -65,21 +67,23 @@ class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcC
         get() = modelState.value?.copy(selected = draft.value.model)
 
     val draftPermission: SessionPermissionState?
-        get() = permissionState.value?.copy(currentPreset = draft.value.permission)
+        get() = draft.value.let { permissionState.value?.copy(currentPreset = it.permission, busy = it.creating) }
+
+    val creatingDraft: Boolean get() = draft.value.creating
 
     fun selectDraftModel(selection: RemoteModelSelection) {
-        draft.update { it.copy(model = selection) }
+        draft.update { if (it.creating) it else it.copy(model = selection) }
     }
 
     fun selectDraftPermission(preset: String) {
         if (draftPermission?.options?.none { it.value == preset } != false) return
-        draft.update { it.copy(permission = preset) }
+        draft.update { if (it.creating) it else it.copy(permission = preset) }
     }
 
     /** 进入草稿时即分代。切回未发送的草稿保留其选项，已派发的旧草稿不得迟到回填。 */
     fun enterDraft(discardPrevious: Boolean) {
         draft.update {
-            if (discardPrevious) DraftSelection(revision = it.revision + 1)
+            if (discardPrevious || it.creating) DraftSelection(revision = it.revision + 1)
             else it.copy(revision = it.revision + 1)
         }
     }
@@ -87,13 +91,16 @@ class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcC
     internal fun reserve(): DraftSelection {
         while (true) {
             val selection = draft.value
-            if (draft.compareAndSet(selection, DraftSelection(revision = selection.revision + 1))) return selection
+            check(!selection.creating) { "REMOTE_CREATION_IN_PROGRESS" }
+            val reserved = selection.copy(creating = true, revision = selection.revision + 1)
+            if (draft.compareAndSet(selection, reserved)) return reserved
         }
     }
 
-    internal fun restore(selection: DraftSelection) {
-        // 旧创建失败只能恢复自己的空槽，不覆盖下一份草稿。
-        val next = selection.revision + 1
-        draft.compareAndSet(DraftSelection(revision = next), selection.copy(revision = next))
+    /** 旧创建结束时只释放自己的选择，下一页已经取得独立的代次。 */
+    internal fun finish(reserved: DraftSelection, restore: Boolean, creationId: String?): Boolean {
+        val next = if (restore) reserved.copy(creating = false, creationId = creationId)
+            else DraftSelection(revision = reserved.revision)
+        return draft.compareAndSet(reserved, next)
     }
 }

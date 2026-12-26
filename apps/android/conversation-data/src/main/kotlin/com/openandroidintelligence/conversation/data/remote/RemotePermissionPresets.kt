@@ -28,16 +28,13 @@ internal fun standardPermissionState(preset: String? = null): SessionPermissionS
     supported = true,
 )
 
-// 当前策略可以是自定义，写入目录只列出可切换的三个预设。
-private val codexPermissionOptions = listOf(PermissionPresetOption(READ_ONLY_PRESET, READ_ONLY_PRESET)) + standardPermissionOptions
+// 只读和自定义均可描述当前沙箱，固定宿主只允许写入两个标准预设。
 private const val CUSTOM_PRESET = "custom"
 
-internal fun codexPermissionState(preset: String?) = SessionPermissionState(
-    currentPreset = preset, options = codexPermissionOptions, supported = true,
-)
+internal fun codexPermissionState(preset: String?) = standardPermissionState(preset)
 
 internal fun requireCodexPermissionOption(preset: String) {
-    if (codexPermissionOptions.none { it.value == preset }) {
+    if (standardPermissionOptions.none { it.value == preset }) {
         throw RemoteSessionException("REMOTE_INVALID_PERMISSION_PRESET", deliveryOutcome = RemoteDeliveryOutcome.NOT_SENT)
     }
 }
