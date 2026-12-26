@@ -6,12 +6,20 @@ import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.CommandTrigger
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.JsonValue
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.currentCoroutineContext
+
+/** 草稿没有可回退的会话现场，权限拒绝必须交给工作台重试。 */
+internal class DraftCommandRead : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<DraftCommandRead>
+}
 
 /** 触发符属于命令身份。同名的斜杠命令与技能互不覆盖。 */
 internal object RemoteCommandCatalog {
     private val unversioned = CatalogVersion("unversioned")
     val empty = AgentCommandCatalog(unversioned, emptyList())
-    private val missingMethods = setOf("METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND", "method-not-found", "-32601",
+    private val missingMethods = setOf("METHOD_NOT_FOUND", "method-not-found", "-32601",
         "gateway/invocation-unavailable", "gateway/method-unavailable", "gateway/definition-unavailable")
 
     fun decode(value: JsonValue): AgentCommandCatalog =
@@ -57,14 +65,18 @@ internal object RemoteCommandCatalog {
         return body
     }
 
-    /** 仅缺失扩展方法时降级，鉴权、传输和目录格式错误继续交给调用方。 */
+    /** 老宿主会用禁止调用表示既有会话的可选接口未开放，保留该会话的另一半目录。 */
+    private suspend fun unavailable(code: String?) = code in missingMethods ||
+        code == "METHOD_NOT_ALLOWED" && currentCoroutineContext()[DraftCommandRead] == null
+
+    /** 草稿仅缺失扩展方法时降级，鉴权、传输和目录格式错误继续交给调用方。 */
     suspend fun optional(read: suspend () -> AgentCommandCatalog): AgentCommandCatalog = try {
         read()
     } catch (failure: RemoteRpcException) {
-        if (failure.code !in missingMethods && failure.diagnostic?.wireCode !in missingMethods) throw failure
+        if (!unavailable(failure.code) && !unavailable(failure.diagnostic?.wireCode)) throw failure
         empty
     } catch (failure: RemoteSessionException) {
-        if (failure.code !in missingMethods && failure.failure?.code !in missingMethods) throw failure
+        if (!unavailable(failure.code) && !unavailable(failure.failure?.code)) throw failure
         empty
     }
 

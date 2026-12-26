@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
+import com.openandroidintelligence.conversation.ports.RecoveryDispatch
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.remote.AgentEndpoint
 import com.openandroidintelligence.conversation.remote.BackendId
@@ -25,6 +26,8 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlin.test.assertFailsWith
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -32,6 +35,88 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CodexQueuedDispatchTest {
+    @Test fun `断线第四秒恢复时遇到忙轮次 切走过期后也不能出队发送`() = runTest {
+        val host = Host()
+        val repo = repository(host)
+        var remaining = 1_000L
+        try {
+            repo.submitMessage(conversationId, OutgoingMessage(ClientMessageId("first"), "previous"))
+            runCurrent()
+            val failure = runCatching {
+                withContext(RecoveryDispatch { remaining }) {
+                    repo.submitMessage(conversationId, OutgoingMessage(ClientMessageId("recovery"), "retry"))
+                }
+            }.exceptionOrNull() as? RemoteSessionException
+            remaining = 0L
+            testScheduler.advanceTimeBy(6_000)
+            host.turn("completed", "previous-turn")
+            runCurrent()
+            assertEquals(listOf("previous"), host.promptTexts())
+            assertTrue(repo.queuedIds().isEmpty())
+            assertEquals("REMOTE_SUBMISSION_NOT_SENT", failure?.code)
+            assertEquals(RemoteDeliveryOutcome.NOT_SENT, failure?.deliveryOutcome)
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test fun `恢复稿在读取设备信息时遇到新轮也不得转入普通队列`() = runTest {
+        val host = Host()
+        val gate = CompletableDeferred<Unit>()
+        val repo = repository(host, deviceNameProvider = { gate.await(); "phone" })
+        try {
+            val failed = async {
+                assertFailsWith<RemoteSessionException> {
+                    withContext(RecoveryDispatch { 1_000L }) {
+                        repo.submitMessage(conversationId, OutgoingMessage(ClientMessageId("retry"), "retry"))
+                    }
+                }
+            }
+            runCurrent()
+            host.turn("started", "other")
+            runCurrent()
+            gate.complete(Unit)
+            assertEquals(RemoteDeliveryOutcome.NOT_SENT, failed.await().deliveryOutcome)
+            host.turn("completed", "other")
+            runCurrent()
+            assertTrue(host.prompts.isEmpty())
+            assertTrue(repo.queuedIds().isEmpty())
+        } finally {
+            gate.complete(Unit)
+            repo.close()
+        }
+    }
+
+    @Test fun `Codex 临界正文带非空设备名仍能完整派发且所有文本块合规`() = runTest {
+        val host = Host()
+        val repo = repository(host, deviceNameProvider = { "phone" })
+        val text = "x".repeat(262_144)
+        try {
+            repo.submitMessage(conversationId, OutgoingMessage(ClientMessageId("full"), text))
+            runCurrent()
+            val blocks = host.prompts.single().map { it.requiredText("text") }
+            assertTrue(blocks.all { it.length <= 262_144 })
+            assertEquals(text, blocks.last())
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test fun `Codex 超限正文明确未发送并保留具体校验码`() = runTest {
+        val host = Host()
+        val repo = repository(host)
+        try {
+            val failure = assertFailsWith<RemoteSessionException> {
+                repo.submitMessage(conversationId, OutgoingMessage(ClientMessageId("long"), "x".repeat(262_145)))
+            }
+            assertEquals("MESSAGE_TEXT_TOO_LONG", failure.code)
+            assertEquals(RemoteDeliveryOutcome.NOT_SENT, failure.deliveryOutcome)
+            assertTrue(host.prompts.isEmpty())
+        } finally {
+            repo.close()
+        }
+    }
+
     @Test fun `读取设备名期间原轮结束或被替换时引导不会派发`() = runTest {
         for (nextTurn in listOf(false, true)) {
             val host = Host()

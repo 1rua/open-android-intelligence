@@ -1,5 +1,9 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
+import com.openandroidintelligence.conversation.ports.OutgoingMessage
+import com.openandroidintelligence.conversation.remote.AgentEndpoint
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.ModelKey
 import com.openandroidintelligence.conversation.remote.PermissionPresetOption
@@ -22,13 +26,84 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class AcpModeControlTest {
+class AcpModeControlTest : RemoteRepositoryFixture() {
     private val session = ACP_FIXTURE_SESSION
     private val modes = listOf(
         obj("id" to "review", "name" to "Review", "description" to "Check first"),
         obj("id" to "edit", "name" to "Edit"),
     )
-    private val options = listOf(PermissionPresetOption("review", "Review", "Check first"), PermissionPresetOption("edit", "Edit"))
+    private val options = listOf(PermissionPresetOption("review", "Review", "Check first", "review"),
+        PermissionPresetOption("edit", "Edit", nativeModeId = "edit"))
+
+    @Test fun `首发模型写入挂起期间取消后不再授权或发送正文`() = runTest {
+        val host = Host(listOf("dsh/selectPermission"))
+        val workspace = RemoteWorkspace(AgentEndpoint(key("work", "antigravity"), "work"), "/work")
+        val repo = RemoteConversationRepository(host.carrier, workspace, backgroundScope, { null })
+        val gate = CompletableDeferred<Unit>()
+        host.respond = { method, _ -> when (method) {
+            "session/new" -> obj("sessionId" to session)
+            "dsh/selectModel" -> {
+                gate.await()
+                obj("selected" to obj("provider" to "antigravity", "model" to "chosen"))
+            }
+            "dsh/selectPermission" -> obj("preset" to "danger-full-access")
+            "session/prompt" -> obj("accepted" to true)
+            else -> error(method)
+        } }
+        try {
+            repo.metadata.rememberPermission(standardPermissionState())
+            repo.metadata.selectDraftPermission("danger-full-access")
+            repo.metadata.selectDraftModel(RemoteModelSelection(ModelKey("chosen", "antigravity")))
+            val id = repo.createConversation(scope, "first").id.value
+            val receipt = repo.submitMessage(id, OutgoingMessage(ClientMessageId("send"), "text"))
+            runCurrent()
+            assertEquals("dsh/selectModel", host.methods.last())
+            assertEquals(CancelGenerationOutcome.CANCELLED, repo.cancelGeneration(id, requireNotNull(receipt.generationId), "stop").outcome)
+            gate.complete(Unit)
+            runCurrent()
+            assertTrue(host.methods.none { it == "dsh/selectPermission" || it == "session/prompt" })
+            assertEquals("dsh/selectModel", host.methods.last())
+        } finally {
+            gate.complete(Unit)
+            repo.close()
+        }
+    }
+
+    @Test fun `双能力会话加载前展示的权限与加载后原生模式分别走自己的写入方法`() = runTest {
+        val host = Host(listOf("session/load", "session/set_mode", "dsh/selectPermission"))
+        host.load = { obj("sessionId" to session, "modes" to obj("currentModeId" to "review", "availableModes" to modes)) }
+        host.respond = { method, params -> when (method) {
+            "dsh/selectPermission" -> obj("preset" to params.requiredText("preset"))
+            "session/set_mode" -> obj("currentModeId" to params.requiredText("modeId"))
+            else -> error(method)
+        } }
+        val carrier = host.carrier
+        assertEquals(standardPermissionState(), carrier.readQuickControlSnapshot(session).permission)
+        val selected = carrier.selectPermissionPreset(session, "workspace-write")
+        assertEquals("workspace-write", selected.currentPreset)
+        assertEquals(setOf("review", "edit", "workspace-write", "danger-full-access"), selected.options.map { it.value }.toSet())
+        assertEquals("edit", carrier.selectPermissionPreset(session, "edit").currentPreset)
+        assertEquals("danger-full-access", carrier.selectPermissionPreset(session, "danger-full-access").currentPreset)
+        assertEquals(listOf("initialize", "session/load", "dsh/selectPermission", "session/set_mode", "dsh/selectPermission"), host.methods)
+    }
+
+    @Test fun `权限预设与模式同名时保留两条通路并按来源选择`() = runTest {
+        val host = Host(listOf("session/load", "session/set_mode", "dsh/selectPermission"))
+        val same = "workspace-write"
+        host.load = { obj("modes" to obj("currentModeId" to same, "availableModes" to listOf(obj("id" to same, "name" to "Mode")))) }
+        host.respond = { method, params -> when (method) {
+            "dsh/selectPermission" -> obj("preset" to params.requiredText("preset"))
+            "session/set_mode" -> obj("currentModeId" to params.requiredText("modeId"))
+            else -> error(method)
+        } }
+        assertEquals(standardPermissionState(), host.carrier.defaultPermissionOptions())
+        val selected = host.carrier.selectPermissionPreset(session, same)
+        val mode = selected.options.single { it.nativeModeId == same }
+        assertEquals(same, selected.currentPreset)
+        assertTrue(mode.value != same)
+        assertEquals(mode.value, host.carrier.selectPermissionPreset(session, mode.value).currentPreset)
+        assertEquals(listOf("initialize", "session/load", "dsh/selectPermission", "session/set_mode"), host.methods)
+    }
 
     @Test fun `历史原生模式优先并在冷会话加载后切换且复用加载`() = runTest {
         val history = obj("events" to emptyList<Any>(), "permissionPreset" to "workspace-write",
@@ -36,7 +111,7 @@ class AcpModeControlTest {
         val host = Host(listOf("session/load", "session/set_mode", "dsh/selectPermission"), history)
         val carrier = host.carrier
         carrier.history(session, PageRequest())
-        assertEquals(SessionPermissionState("review", options, supported = true), carrier.readQuickControlSnapshot(session).permission)
+        assertEquals(SessionPermissionState("review", options + standardPermissionState().options, supported = true), carrier.readQuickControlSnapshot(session).permission)
         assertTrue(carrier.capabilities.any { it.name == "SESSION_MODES" })
         host.respond = { method, params ->
             assertEquals("session/set_mode", method)
@@ -44,7 +119,7 @@ class AcpModeControlTest {
             assertEquals("edit", params.text("modeId"))
             obj("currentModeId" to "edit")
         }
-        assertEquals(SessionPermissionState("edit", options, supported = true), carrier.selectPermissionPreset(session, "edit"))
+        assertEquals(SessionPermissionState("edit", options + standardPermissionState().options, supported = true), carrier.selectPermissionPreset(session, "edit"))
         carrier.promptPreparation(session)
         assertEquals(listOf("dsh/sessionHistory", "initialize", "session/load", "session/set_mode"), host.methods)
         assertEquals(150_000L, host.timeouts["dsh/sessionHistory"])

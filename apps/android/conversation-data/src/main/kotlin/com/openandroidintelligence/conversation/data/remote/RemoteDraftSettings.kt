@@ -6,8 +6,10 @@ import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.conversation.remote.SessionPermissionState
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcSendGuard
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -70,6 +72,19 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
         entry.lock.withLock { commit(id, entry, next) }
     }
 
+    /** 未知结果只按工作台持久化的创建请求号恢复，独立草稿不能读取其他请求的授权。 */
+    internal suspend fun forCreation(clientId: String, reserved: DraftSelection): DraftSelection {
+        val prior = lookup("creation:$clientId")?.selection
+        val choice = reserved.takeIf { it.creationId == null || it.creationId == clientId }
+        return DraftSelection(model = choice?.model ?: prior?.model, permission = choice?.permission ?: prior?.permission)
+    }
+
+    internal suspend fun completeCreation(clientId: String) {
+        val id = "creation:$clientId"
+        val entry = lookup(id) ?: return
+        commit(id, entry, Selection(null, null))
+    }
+
     internal suspend fun <T> change(id: String, update: (Selection, T) -> Selection, operation: suspend () -> T): T {
         val entry = lookup(id) ?: return operation()
         return entry.lock.withLock {
@@ -80,11 +95,11 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
         }
     }
 
-    internal suspend fun applyBeforePrompt(repo: RemoteConversationRepository, id: String) {
+    internal suspend fun applyBeforePrompt(repo: RemoteConversationRepository, id: String, turn: PendingTurn) {
         remoteOperation {
             try {
                 val entry = lookup(id) ?: return
-                entry.lock.withLock { applySelection(repo, id, entry) }
+                entry.lock.withLock { applySelection(repo, id, entry, turn) }
             } catch (timeout: TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive()
                 throw RemoteSessionException("RPC_TIMEOUT").apply { initCause(timeout) }
@@ -97,9 +112,9 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
         }
     }
 
-    private suspend fun applySelection(repo: RemoteConversationRepository, id: String, entry: Pending) {
+    private suspend fun applySelection(repo: RemoteConversationRepository, id: String, entry: Pending, turn: PendingTurn) {
         entry.selection.model?.let { requested ->
-            val confirmed = repo.selectModelInternal(id, requested)
+            val confirmed = repo.writeDraftSetting(id, turn) { repo.selectModelInternal(id, requested) }
             if (confirmed.key != requested.key || requested.effortId != null && confirmed.effortId != requested.effortId) {
                 throw RemoteSessionException("REMOTE_MODEL_NOT_CONFIRMED")
             }
@@ -109,7 +124,7 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
             repo.onDraftApplied(id, confirmed, null)
         }
         entry.selection.permission?.let { requested ->
-            val confirmed = repo.confirmPermission(id, requested)
+            val confirmed = repo.writeDraftSetting(id, turn) { repo.confirmPermission(id, requested) }
             commit(id, entry, entry.selection.copy(permission = null))
             repo.onDraftApplied(id, null, confirmed)
         }
@@ -126,6 +141,17 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
             }
         }
     }
+}
+
+/** 准备会挂起等加载或前一个模型回执，传输认领时仍需复核同一提交和轮次。 */
+private suspend fun <T> RemoteConversationRepository.writeDraftSetting(id: String, turn: PendingTurn, write: suspend () -> T): T {
+    val target = projection(id)
+    val turns = pending[id] ?: throw unsentPromptError(QUEUE_DISPATCH_DEFERRED)
+    fun valid() = isCurrent() && !turn.cancelledBeforeDispatch &&
+        synchronized(turns) { turns[turn.submission.key] === turn } && turn.ownsQueuedDispatch(target)
+    currentCoroutineContext().ensureActive()
+    if (!synchronized(target) { valid() }) throw unsentPromptError(QUEUE_DISPATCH_DEFERRED)
+    return withContext(RemoteRpcSendGuard(target) { valid() }) { write() }
 }
 
 private suspend fun RemoteConversationRepository.confirmPermission(id: String, preset: String): SessionPermissionState {
@@ -178,23 +204,36 @@ suspend fun RemoteConversationRepository.prewarmDraftPermission() {
     if (metadata.draftPermission == null) metadata.rememberPermission(permission)
 }
 
-/** 首发开始时即认领选择。即便磁盘或上一份草稿仍在等待，后一次编辑也不会改写本次请求。 */
-fun RemoteConversationRepository.reserveDraftCreation(stillOwnsDraft: () -> Boolean = { true }): ConversationCreationDispatch {
-    val selection = metadata.reserve()
+/** 首发一开始就冻结本页预选。工作台换页后由新代次独立接收编辑。 */
+fun RemoteConversationRepository.reserveDraftCreation(
+    onSelectionChanged: () -> Unit = {}, stillOwnsDraft: (() -> Boolean)? = null,
+): ConversationCreationDispatch {
+    val reserved = metadata.reserve()
+    onSelectionChanged()
     return object : ConversationCreationDispatch {
         override suspend fun createConversation(
             scope: ConversationScope, clientConversationId: String, beforeDispatch: suspend () -> Unit,
         ): Conversation {
             var dispatched = false
             var created = false
+            var choice = reserved
             return runCatching {
                 current()
+                choice = draftSettings.forCreation(clientConversationId, reserved)
                 beforeDispatch()
                 dispatched = true
-                createNativeConversation(selection) { created = true }
+                val conversation = createNativeConversation(choice) { created = true }
+                draftSettings.completeCreation(clientConversationId)
+                conversation
             }.onFailure { failure ->
-                // 已拿到会话或派发结果未知时，后续取消和落盘失败均不得回填预选。
-                if (!created && (!dispatched || failure.creationRejected()) && stillOwnsDraft()) metadata.restore(selection)
+                val unknown = dispatched && !created && !failure.creationRejected()
+                val owned = stillOwnsDraft?.invoke() ?: !unknown
+                val id = if (unknown) clientConversationId else reserved.creationId
+                if (metadata.finish(reserved, !created && owned, id) && owned) onSelectionChanged()
+                // 固定宿主没有按创建号查询的接口。仅显式原稿重试时恢复待确认限制。
+                if (unknown) draftSettings.bind("creation:$clientConversationId", choice)
+            }.onSuccess {
+                metadata.finish(reserved, false, null)
             }.getOrThrow()
         }
     }

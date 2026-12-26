@@ -63,15 +63,26 @@ internal fun RemoteRuntime.retireModelRequests() {
     previous?.cancel()
 }
 
+/** 创建占用权限与模型控件，失败回到同一份草稿时同步解锁。 */
+internal fun RemoteRuntime.refreshDraftSelection(active: AtomicReference<String?>) {
+    val repo = repository ?: return
+    if (activeThreadRef !== active || !showingDraft(repo)) return
+    quickControl.refreshQuickControlBinding(null)
+    updateLayerStates(workspaceTransform = { state ->
+        if (!showingDraft(repo)) state
+        else state.copy(models = repo.metadata.draftModels, modelBusy = repo.metadata.creatingDraft)
+    })
+}
+
 private fun RemoteRuntime.refreshDraftModels(repo: RemoteConversationRepository, sequence: Long): Job {
     val cached = repo.metadata.draftModels
-    updateModelWorkspace(repo, null, sequence) { it.copy(models = cached, modelBusy = false) }
+    updateModelWorkspace(repo, null, sequence) { it.copy(models = cached, modelBusy = repo.metadata.creatingDraft) }
     if (cached != null) return CompletableDeferred(Unit)
     val warm = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
         runWorkspaceOperation(onFailure = { failure -> logRemoteRuntimeFailure("DRAFT_MODEL_PREWARM_FAILED", failure) }) {
             repo.prewarmDraftModels()
             if (showingDraft(repo)) updateModelWorkspace(repo, null, sequence) {
-                it.copy(models = repo.metadata.draftModels, modelBusy = false)
+                it.copy(models = repo.metadata.draftModels, modelBusy = repo.metadata.creatingDraft)
             }
         }
     }
@@ -131,7 +142,7 @@ internal fun RemoteRuntime.runtimeSelectModel(selection: RemoteModelSelection): 
         val metadata = current?.metadata ?: cachedDraftMetadata() ?: return CompletableDeferred(Unit)
         metadata.selectDraftModel(selection)
         updateLayerStates(workspaceTransform = {
-            if (cachedDraftMetadata() === metadata) it.copy(models = metadata.draftModels, modelBusy = false) else it
+            if (cachedDraftMetadata() === metadata) it.copy(models = metadata.draftModels, modelBusy = metadata.creatingDraft) else it
         })
         return CompletableDeferred(Unit)
     }

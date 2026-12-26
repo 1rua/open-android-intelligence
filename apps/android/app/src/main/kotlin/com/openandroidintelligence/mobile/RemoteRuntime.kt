@@ -89,7 +89,9 @@ class RemoteRuntime(
         },
         reserveCreation = { active, ownsDraft ->
             repository?.takeIf { activeThreadRef === active && hotRepository?.isOnline == true }
-                ?.reserveDraftCreation { activeThreadRef === active && ownsDraft() }
+                ?.reserveDraftCreation(onSelectionChanged = { refreshDraftSelection(active) }) {
+                    activeThreadRef === active && ownsDraft()
+                }
         },
     )
     internal val cachedWorkspacesByAgent = LinkedHashMap<AgentKey, List<RemoteWorkspace>>()

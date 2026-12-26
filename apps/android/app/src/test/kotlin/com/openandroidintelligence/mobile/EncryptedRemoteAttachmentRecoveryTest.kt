@@ -38,6 +38,26 @@ class EncryptedRemoteAttachmentRecoveryTest {
         EncryptedAttachmentRecovery(context, scope, key).save(listOf(confirmed))
         assertEquals(confirmed.remoteUpload, EncryptedAttachmentRecovery(context, scope, key).load().single().remoteUpload)
     }
+    @Test fun `前置校验失败经加密合并重开后仍保留未发送事实与具体校验码`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val key = object : AesGcmKeyProvider {
+            override fun getOrCreate() = SecretKeySpec(ByteArray(32) { 74 }, "AES")
+            override fun delete() = Unit
+        }
+        val scope = ConversationScope("remote_validation", "endpoint", "account", "install")
+        val first = EncryptedConversationMirror(context, scope, key)
+        val atom = LocalSendAtom(ConversationId("session"), ClientMessageId("message"), listOf(MessagePart.Text("test")), 1)
+        first.saveSendAtoms("session", listOf(atom))
+        val code = "REMOTE_SUBMISSION_NOT_SENT:MESSAGE_TEXT_TOO_LONG"
+        first.saveSendAtoms("session", listOf(atom.copy(submissionState = LocalSubmissionState.FAILED, submissionErrorCode = code)))
+        first.closeStore()
+        val reopened = EncryptedConversationMirror(context, scope, key)
+        val saved = reopened.loadSendAtoms("session").single()
+        assertEquals(LocalSubmissionState.FAILED, saved.submissionState)
+        assertEquals(code, saved.submissionErrorCode)
+        reopened.closeStore()
+    }
+
     @Test fun `未知附件未发送事实合并后可重开读取且发送边界空值必须消费旧许可`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Application>()
         val key = object : AesGcmKeyProvider {

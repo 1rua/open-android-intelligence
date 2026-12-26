@@ -410,10 +410,16 @@ abstract class RemoteRuntimeRedesignTestSupport {
             else -> obj()
         }
 
+        private fun validateCodexPreset(method: String, args: JsonValue.JObject) {
+            if (method == "thread/resume" && args.text("permissionPreset") !in setOf(null, "workspace-write", "danger-full-access")) {
+                throw RemoteRpcException("INVALID_MESSAGE")
+            }
+        }
         private suspend fun codexCall(envelope: JsonValue.JObject): JsonValue {
             val method = requireNotNull(envelope.text("method"))
             val args = requireNotNull(envelope.child("params"))
             calls += RpcCall(method, args)
+            validateCodexPreset(method, args)
             owner.chatReply?.invoke(method, args)?.let { return it }
             return when (method) {
                 "project/list" -> obj("data" to listOf(obj("id" to "codex-workspace", "roots" to listOf(obj("path" to "/codex")))))

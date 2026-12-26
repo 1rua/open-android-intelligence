@@ -42,6 +42,8 @@ private suspend fun RemoteConversationRepository.admitSubmission(
             if (mustQueue) throw unsentPromptError("STEERING_UNSUPPORTED")
             if (queue.beginDirect(submission.key, direct)) return@withSessionLock null
         }
+        // 普通队列不携带恢复期限和当前会话校验，忙碌时保留本机恢复稿。
+        if (recovery != null) throw unsentPromptError("REMOTE_SUBMISSION_NOT_SENT")
         CompletableDeferred(enqueueMessage(id, submission))
     }
     if (receipt != null) {
@@ -60,31 +62,49 @@ private suspend fun RemoteConversationRepository.admitSubmission(
     }
 }
 
+private suspend fun RemoteConversationRepository.prepareContent(
+    id: String, message: OutgoingMessage, images: RemotePromptImages,
+): List<JsonValue> {
+    val prepared = withContext(images) { message.prepareRemoteContent { attachmentContent(id, it) } }
+    val content = withDeviceContext(message, prepared)
+    if (carrier is AcpSessionCarrier) validateAcpPrompt(content)
+    if (carrier is CodexSessionCarrier) validatePromptText(content)
+    carrier.validateImagePayloads(content, images)
+    return content
+}
+
+private fun RemoteConversationRepository.needsPreparation(recovery: RemoteRecoveryDispatch?) =
+    carrier.promptPreparation != null || recovery != null || carrier is HarnessSessionCarrier || carrier is CodexSessionCarrier
+
+/** 已开始的 ACP 加载由会话持有，下一条消息可复用它。取消首发只停止本轮等待与设置写入。 */
+private suspend fun RemoteConversationRepository.prepareSession(nativeId: String) {
+    if (carrier is AcpSessionCarrier) scope.async(start = CoroutineStart.UNDISPATCHED) {
+        carrier.prepareSubmission(nativeId)
+    }.await() else carrier.prepareSubmission(nativeId)
+}
+
 private suspend fun RemoteConversationRepository.prepareAndSubmit(
     conversationId: String, submission: RemoteSubmission, recovery: RemoteRecoveryDispatch?, head: QueuedSubmission?,
 ): MessageAcceptance {
     val message = submission.message
     val images = RemotePromptImages()
-    val content = recovery.beforeDeadline {
-        val prepared = withContext(images) { message.prepareRemoteContent { attachmentContent(conversationId, it) } }
-        withDeviceContext(message, prepared).also {
-            if (carrier is AcpSessionCarrier) validateAcpPrompt(it)
-            carrier.validateImagePayloads(it, images)
-        }
-    }
+    val content = recovery.beforeDeadline { prepareContent(conversationId, message, images) }
     val nativeSessionId = RemoteLocalIds.decode(conversationId)
-    val preparing = carrier.promptPreparation != null || recovery != null ||
-        carrier is HarnessSessionCarrier || carrier is CodexSessionCarrier
+    val preparing = needsPreparation(recovery)
     val turns = pending.computeIfAbsent(conversationId) { linkedMapOf() }
     val target = projection(conversationId)
     val turn = stageSubmission(conversationId, submission, target, turns, preparing, head)
-        ?: return withSessionLock(conversationId) { enqueueMessage(conversationId, submission, first = true) }
-    val preparation = scope.launch((recovery ?: kotlin.coroutines.EmptyCoroutineContext) + images) {
+        ?: return withSessionLock(conversationId) {
+            // 读取附件期间也可能出现其他设备启动的轮次。
+            if (recovery != null) throw unsentPromptError("REMOTE_SUBMISSION_NOT_SENT")
+            enqueueMessage(conversationId, submission, first = true)
+        }
+    val preparation = scope.launch((recovery ?: kotlin.coroutines.EmptyCoroutineContext) + images, start = CoroutineStart.LAZY) {
         turn.runPrompt(recovery, { settlePromptFailure(conversationId, turn, it) }) {
             if (preparing && !isCurrentTurn(conversationId, turn)) return@runPrompt
-            carrier.prepareSubmission(nativeSessionId)
+            prepareSession(nativeSessionId)
             // 预选与正文共用单飞、队首和失败结算，拒绝时保留未发送许可与宿主错误详情。
-            draftSettings.applyBeforePrompt(this@prepareAndSubmit, conversationId)
+            draftSettings.applyBeforePrompt(this@prepareAndSubmit, conversationId, turn)
             val model = models[conversationId]
             val result = carrier.dispatchSubmission(nativeSessionId, turn, content, model, preparing) {
                 beginPromptDispatch(conversationId, turn, recovery, images.forEcho(content))
@@ -92,6 +112,11 @@ private suspend fun RemoteConversationRepository.prepareAndSubmit(
             settlePromptResult(conversationId, turn, result, model)
         }
     }
+    // 先建立取消关联，再允许准备协程执行第一笔写入。
+    synchronized(turns) {
+        if (turns[submission.key] === turn) turn.preparation = preparation else preparation.cancel()
+    }
+    preparation.start()
     recovery?.await(preparation) {
         withSessionLock(conversationId) {
             synchronized(turns) { turns.remove(message.clientMessageId.value, turn) }
@@ -110,11 +135,14 @@ internal suspend fun RemoteConversationRepository.steerMessageInternal(
     val message = submission.message
     if (SessionCapability.STEER !in carrier.capabilities || message.attachmentIds.isNotEmpty()) {
         validateSubmission(conversationId, message)
-        return admitSubmission(conversationId, submission, null, mustQueue = true)
+        val recovery = currentCoroutineContext()[RecoveryDispatch]?.let(::RemoteRecoveryDispatch)
+        return admitSubmission(conversationId, submission, recovery, mustQueue = true)
     }
     val target = projection(conversationId)
     val generation = target.steerGeneration() ?: throw RemoteSessionException("NO_RUNNING_GENERATION")
-    val text = deviceContextFor(message)?.let { "$it\n\n${message.text}" } ?: message.text
+    if (carrier is CodexSessionCarrier) validateSubmission(conversationId, message)
+    val text = deviceContextFor(message)?.let { "$it\n\n${message.text}" }
+        ?.takeUnless { carrier is CodexSessionCarrier && it.length > PROMPT_TEXT_LIMIT } ?: message.text
     current()
     // 读取设备名、等待切换模型和上传分块都不持锁。直到实际发送时仍要核对原轮次。
     val dispatch = RemoteSteerDispatch(target) { isCurrent() && target.steerGeneration() == generation }
@@ -208,7 +236,7 @@ private suspend fun RemoteConversationRepository.settlePromptFailure(id: String,
         }
         turn.consumeQueueHead()
         val failure = cause.promptFailure()
-        if (carrier is AcpSessionCarrier && failure.isBusyRejection()) {
+        if (carrier is AcpSessionCarrier && failure.isBusyRejection() && currentCoroutineContext()[RemoteRecoveryDispatch] == null) {
             parkBusyPrompt(id, target, turn)
             return@withSessionLock false
         }
@@ -289,6 +317,7 @@ private suspend fun RemoteConversationRepository.beginPromptDispatch(
     recovery?.begin(carrier.channel.guardsTransportSend) { isCurrent() && isCurrentTurn(id, turn) }
     turn.consumeQueueHead()
     synchronized(target) { target.userEchoes.dispatch(turn, content) }
+    turn.preparation = null
     turn.awaitingDispatch = false
 }
 

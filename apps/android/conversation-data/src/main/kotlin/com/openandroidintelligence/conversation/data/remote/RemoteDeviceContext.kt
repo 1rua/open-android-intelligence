@@ -13,7 +13,9 @@ internal suspend fun RemoteConversationRepository.withDeviceContext(
     val context = deviceContextFor(message) ?: return content
     val combined = "$context\n\n${message.text}"
     val isAcp = carrier is AcpSessionCarrier
-    if (message.text.isNotEmpty() && (!isAcp || combined.length <= ACP_PROMPT_TEXT_LIMIT)) {
+    // Codex 达到单块上限时省略来源，避免改变用户输入的块顺序。
+    if (carrier is CodexSessionCarrier && combined.length > PROMPT_TEXT_LIMIT) return content
+    if (message.text.isNotEmpty() && (!isAcp || combined.length <= PROMPT_TEXT_LIMIT)) {
         return listOf(obj("type" to "text", "text" to combined)) + content.drop(1)
     }
     // 已满的 ACP 请求保留正文与独立附件块，避免新增信息令整条消息被拒绝。

@@ -81,6 +81,49 @@ class RemoteDraftCreationTest : RemoteRepositoryFixture() {
         }
     }
 
+    @Test fun `未知创建跨仓储恢复只允许相同创建号继承限制`() = runTest {
+        var saved = emptyMap<String, RemoteDraftSettings.Selection>()
+        val storage = object : RemoteDraftSettings.Storage {
+            override suspend fun load() = saved
+            override suspend fun save(records: Map<String, RemoteDraftSettings.Selection>) { saved = records }
+        }
+        val base = RepositoryTestCarrier(workspace)
+        val writes = mutableListOf<String>()
+        var attempts = 0
+        val host = object : RemoteSessionCarrier by base {
+            override suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow {
+                if (++attempts == 1) throw RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN)
+                return RemoteSessionRow("created-$attempts", "", 0, 0)
+            }
+            override suspend fun selectPermissionPreset(sessionId: String, preset: String): SessionPermissionState {
+                writes += "$sessionId:$preset"
+                return permission.copy(currentPreset = preset)
+            }
+        }
+        fun open() = RemoteConversationRepository(host, workspace, backgroundScope, { null }, draftSettings = RemoteDraftSettings(storage))
+        val original = open()
+        try {
+            original.metadata.rememberPermission(permission)
+            original.metadata.selectDraftPermission("safe")
+            assertFailsWith<RemoteRpcException> { original.createConversation(scope, "original") }
+        } finally {
+            original.close()
+        }
+        val afterRestart = open()
+        try {
+            for (client in listOf("another", "original")) {
+                val id = afterRestart.createConversation(scope, client).id.value
+                afterRestart.submitMessage(id, OutgoingMessage(ClientMessageId(client), "send"))
+                runCurrent()
+            }
+            assertEquals(listOf("created-3:safe"), writes)
+            assertEquals(listOf("created-2", "created-3"), base.prompts.map { it.first })
+            assertTrue(saved.isEmpty())
+        } finally {
+            afterRestart.close()
+        }
+    }
+
     @Test fun `权限未确认时阻止首发且只重试尚未确认的选项`() = runTest {
         val base = RepositoryTestCarrier(workspace)
         var selections = 0
