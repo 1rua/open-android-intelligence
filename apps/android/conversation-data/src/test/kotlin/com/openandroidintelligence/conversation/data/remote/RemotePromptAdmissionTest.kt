@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.model.ConfirmedUnsentFailure
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.MessageBatch
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
@@ -10,6 +11,7 @@ import com.openandroidintelligence.conversation.remote.AgentEndpoint
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.IOException
 import kotlin.test.assertFailsWith
@@ -28,6 +30,33 @@ class RemotePromptAdmissionTest : RemoteRepositoryFixture() {
     private val workspace = RemoteWorkspace(AgentEndpoint(key("workspace"), "工作区"), "/workspace")
     private val first = OutgoingMessage(ClientMessageId("first"), "first")
     private val next = OutgoingMessage(ClientMessageId("next"), "next")
+
+    @Test fun `会话异常按派发结果标识未发送且保留具体错误码`() {
+        val codes = listOf(
+            "MESSAGE_TEXT_TOO_LONG", "IMAGE_TOO_LARGE", "REMOTE_TRANSFER_TOO_LARGE",
+            "REMOTE_INVALID_PERMISSION_PRESET", "REMOTE_QUEUE_DISPATCH_DEFERRED", "STALE_GENERATION", "INVALID_MESSAGE",
+        )
+        for (code in codes) {
+            for (outcome in RemoteDeliveryOutcome.entries + null) {
+                val error = RemoteSessionException(code, deliveryOutcome = outcome)
+                assertEquals(code, error.code)
+                assertDelivery(error, code, outcome == RemoteDeliveryOutcome.NOT_SENT)
+            }
+        }
+    }
+
+    @Test fun `直接冒出的通道异常也按派发结果标识未发送`() {
+        for (outcome in RemoteDeliveryOutcome.entries) {
+            val error = RemoteRpcException("INVALID_MESSAGE", outcome)
+            assertEquals("INVALID_MESSAGE", error.code)
+            assertDelivery(error, "INVALID_MESSAGE", outcome == RemoteDeliveryOutcome.NOT_SENT)
+        }
+    }
+
+    private fun assertDelivery(error: Throwable, code: String, unsent: Boolean) {
+        assertEquals(code, error.message)
+        assertEquals(code, unsent, (error as ConfirmedUnsentFailure).confirmedNotDelivered)
+    }
 
     @Test fun `合并正文前按批次图片总数检查 ACP 和已声明的 DSH 上限且文件不占图片名额`() = runTest {
         val channel = object : RemoteRpcChannel by RepositoryTestCarrier(workspace).channel {

@@ -9,6 +9,8 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcSendGuard
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -73,14 +75,13 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
     }
 
     /** 未知结果只按工作台持久化的创建请求号恢复，独立草稿不能读取其他请求的授权。 */
-    internal suspend fun forCreation(clientId: String, reserved: DraftSelection): DraftSelection {
-        val prior = lookup("creation:$clientId")?.selection
-        val choice = reserved.takeIf { it.creationId == null || it.creationId == clientId }
+    internal suspend fun forCreation(key: String, reserved: DraftSelection?): DraftSelection {
+        val prior = lookup(key)?.selection
+        val choice = reserved?.takeIf { it.creationId == null || key == "creation:${it.creationId}" }
         return DraftSelection(model = choice?.model ?: prior?.model, permission = choice?.permission ?: prior?.permission)
     }
 
-    internal suspend fun completeCreation(clientId: String) {
-        val id = "creation:$clientId"
+    internal suspend fun completeCreation(id: String) {
         val entry = lookup(id) ?: return
         commit(id, entry, Selection(null, null))
     }
@@ -204,6 +205,16 @@ suspend fun RemoteConversationRepository.prewarmDraftPermission() {
     if (metadata.draftPermission == null) metadata.rememberPermission(permission)
 }
 
+/** 离页重试只读取原创建号。成功绑定到真实会话后才消费，超时或取消仍可按原号恢复。 */
+internal suspend fun RemoteConversationRepository.createFromSavedSelection(clientConversationId: String): Conversation {
+    current()
+    val key = "creation:$clientConversationId"
+    val choice = draftSettings.forCreation(key, null)
+    val conversation = createNativeConversation(choice)
+    draftSettings.completeCreation(key)
+    return conversation
+}
+
 /** 首发一开始就冻结本页预选。工作台换页后由新代次独立接收编辑。 */
 fun RemoteConversationRepository.reserveDraftCreation(
     onSelectionChanged: () -> Unit = {}, stillOwnsDraft: (() -> Boolean)? = null,
@@ -214,28 +225,38 @@ fun RemoteConversationRepository.reserveDraftCreation(
         override suspend fun createConversation(
             scope: ConversationScope, clientConversationId: String, beforeDispatch: suspend () -> Unit,
         ): Conversation {
+            val key = "creation:$clientConversationId"
             var dispatched = false
             var created = false
             var choice = reserved
             return runCatching {
                 current()
-                choice = draftSettings.forCreation(clientConversationId, reserved)
+                choice = draftSettings.forCreation(key, reserved)
                 beforeDispatch()
                 dispatched = true
                 val conversation = createNativeConversation(choice) { created = true }
-                draftSettings.completeCreation(clientConversationId)
+                draftSettings.completeCreation(key)
                 conversation
             }.onFailure { failure ->
                 val unknown = dispatched && !created && !failure.creationRejected()
                 val owned = stillOwnsDraft?.invoke() ?: !unknown
                 val id = if (unknown) clientConversationId else reserved.creationId
                 if (metadata.finish(reserved, !created && owned, id) && owned) onSelectionChanged()
-                // 固定宿主没有按创建号查询的接口。仅显式原稿重试时恢复待确认限制。
-                if (unknown) draftSettings.bind("creation:$clientConversationId", choice)
+                if (unknown) draftSettings.retainUnknownCreation(key, choice, failure)
             }.onSuccess {
                 metadata.finish(reserved, false, null)
             }.getOrThrow()
         }
+    }
+}
+
+/** 请求已派发后即使离页取消也要保存原限制，写入故障不能覆盖取消信号。 */
+private suspend fun RemoteDraftSettings.retainUnknownCreation(key: String, choice: DraftSelection, failure: Throwable) {
+    try {
+        withContext(NonCancellable) { bind(key, choice) }
+    } catch (saveFailure: RemoteSessionException) {
+        if (failure !is CancellationException) throw saveFailure
+        failure.addSuppressed(saveFailure)
     }
 }
 
