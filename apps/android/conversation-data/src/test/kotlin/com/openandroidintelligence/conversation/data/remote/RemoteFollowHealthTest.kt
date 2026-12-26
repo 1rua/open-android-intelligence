@@ -161,6 +161,30 @@ class RemoteFollowHealthTest : RemoteRepositoryFixture() {
         }
     }
 
+    @Test fun 原流仍在线时重读只清除重试开始时的业务提示且不重发正文() = runTest {
+        val host = Channel()
+        val repo = RemoteConversationRepository(CodexSessionCarrier(host), workspace, backgroundScope, { a })
+        try {
+            repo.timeline(a, PageRequest())
+            suspend fun notice() {
+                val frame = obj("type" to "emit", "event" to "api-session/error", "args" to listOf("A", obj("code" to "INVALID_MESSAGE")))
+                host.events.emit(RemoteRpcEvent("codex.app.frame", obj("streamId" to host.streams.single(), "frame" to frame)))
+                runCurrent()
+            }
+            notice()
+            assertNotNull(repo.streamFailureDetail.first())
+            host.onRead = { notice() }
+            repo.readRecentHistory(a)
+            assertNotNull(repo.streamFailureDetail.first())
+            host.onRead = {}
+            repo.readRecentHistory(a)
+            assertNull(repo.streamFailureDetail.first())
+            assertEquals(1, host.streams.size)
+        } finally {
+            repo.close()
+        }
+    }
+
     @Test fun 会话业务提示可重试且该会话恢复时清除() = runTest {
         val channel = Channel()
         val repository = RemoteConversationRepository(CodexSessionCarrier(channel), workspace, backgroundScope, { a })
@@ -319,6 +343,7 @@ class RemoteFollowHealthTest : RemoteRepositoryFixture() {
         override val capabilities = emptySet<String>()
         override val events = MutableSharedFlow<RemoteRpcEvent>()
         val streams = mutableListOf<String>()
+        var onRead: suspend () -> Unit = {}
         var open: suspend (String) -> Unit = {}
 
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue =
@@ -330,7 +355,7 @@ class RemoteFollowHealthTest : RemoteRepositoryFixture() {
                 }
                 "codex.app.stream.close", "codex.app.transfer.open", "codex.app.transfer.chunk", "codex.app.transfer.close" -> obj()
                 "codex.app.transfer.commit" -> obj("kind" to "inline",
-                    "response" to obj("records" to emptyList<JsonValue>(), "cursor" to 0L))
+                    "response" to obj("records" to emptyList<JsonValue>(), "cursor" to 0L)).also { onRead() }
                 else -> error("意外的远端请求")
             }
 

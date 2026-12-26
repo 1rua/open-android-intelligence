@@ -27,6 +27,7 @@ class CodexQuestionAdapterTest {
 
     @Test fun `按题号提交答案，保留描述且不把选项外的值交给单选题`() = runTest {
         val offer = requireNotNull(adapter.acceptLive(obj("frame" to request())))
+        assertEquals("turn", offer.turnId)
         val (target, notes) = offer.form.questions
         assertEquals("Platform", target.title)
         assertEquals("Local", target.options.single().description)

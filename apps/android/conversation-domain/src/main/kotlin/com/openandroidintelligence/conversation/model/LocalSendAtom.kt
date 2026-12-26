@@ -136,7 +136,8 @@ fun reconcileSnapshotDeletions(remote: List<TimelineMessage>, atoms: List<LocalS
     }
 
 private fun TimelineMessage.isInAtomScope(atom: LocalSendAtom): Boolean {
-    return ContextInjectionFilter.classifySender(sender) == ContextInjectionFilter.SenderRole.USER &&
+    return !conflictsWithRequest(atom.clientMessageId) &&
+        ContextInjectionFilter.classifySender(sender) == ContextInjectionFilter.SenderRole.USER &&
         (conversationId == null || conversationId == atom.conversationId) &&
         (isDeleted || !ContextInjectionFilter.isNonConversationalMessage(sender, isMeta, visibility, messageType))
 }
@@ -203,6 +204,10 @@ private fun LocalSendAtom.toMergedTimelineMessage(
         historySequence = matching?.historySequence,
         localSubmissionFailure = submissionErrorCode.takeIf { submissionState == LocalSubmissionState.FAILED },
         contentRevision = contentRevision.takeIf { it >= 0L } ?: matching?.contentRevision,
+        archiveRequestIds = matching?.archiveRequestIds.orEmpty(),
+        olderHistoryOnly = matching?.olderHistoryOnly == true,
+        sentAfterSequence = matching?.sentAfterSequence ?: sentAfterSequence,
+        localOrderSource = matching?.localOrderSource,
         orderSequence = matching?.orderSequence,
     )
 }

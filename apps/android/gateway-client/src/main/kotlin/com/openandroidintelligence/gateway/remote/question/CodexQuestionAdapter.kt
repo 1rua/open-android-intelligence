@@ -12,10 +12,13 @@ class CodexQuestionAdapter(private val sessionId: String, private val channel: R
         val request = frame.field("frame") ?: frame
         if (request.text("method") != CODEX_USER_INPUT) return null
         val params = request.questionParams(sessionId) ?: return null
+        val turnId = params.text("turnId")
+        if (params.field("turnId") != null && turnId == null) return null
         val handle = params.text("requestHandle") ?: return null
         val form = decodeQuestionForm(params, QuestionDialect.CODEX) ?: return null
         return RemoteQuestionUpdate.Present(
             key = "codex:approval:$handle",
+            turnId = turnId,
             form = form,
             canSubmit = true,
             canCancel = true,

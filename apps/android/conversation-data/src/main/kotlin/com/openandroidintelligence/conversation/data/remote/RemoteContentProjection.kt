@@ -39,7 +39,10 @@ internal fun RemoteTimelineProjection.upsertContent(
         timestamp = effectiveTimestamp,
         state = if (streaming) "STREAMING" else "CONFIRMED",
         conversationId = ConversationId(sessionId),
-        clientMessageId = previous?.clientMessageId,
+        // 每个实时回复段使用独立身份，绝不复用提问的受理号或从正文生成。
+        clientMessageId = acpReplyIdentity(id, previous),
+        sentAfterSequence = acpReplyBoundary(id, previous),
+        localOrderSource = orderSource(source, previous),
         contentRevision = nextRevision(),
         generationId = nativeGeneration,
         executionSteps = executionSteps,
@@ -54,6 +57,12 @@ internal fun RemoteTimelineProjection.upsertContent(
     ).retainingExecutionBoundary(previous ?: segment).retainingReplyEvidence(previous)
     return publishAssistantContent(row, source, presentationOrigin)
 }
+
+private fun RemoteTimelineProjection.acpReplyIdentity(id: String, previous: TimelineMessage?): ClientMessageId? =
+    previous?.clientMessageId ?: if (id == liveAcpMessage?.id) ClientMessageId(id.replace(':', '_')) else null
+
+private fun RemoteTimelineProjection.acpReplyBoundary(id: String, previous: TimelineMessage?) =
+    previous?.sentAfterSequence ?: acpSentAfter.takeIf { id == liveAcpMessage?.id }
 
 private fun RemoteTimelineProjection.assistantContentOrder(
     id: String, explicitOrder: Long?, segment: TimelineMessage?, source: Source,

@@ -22,7 +22,9 @@ internal fun RemoteTimelineProjection.accept(
     val wrappedEvent = value.at("event")
     if (type == "event" || wrappedEvent != null) return acceptDurableEvent(value, wrappedEvent, source, historyOrigin)
     val method = value.text("method") ?: return emptyList()
-    return acceptNativeFrame(value, method, source)
+    // 原生实时帧没有跨连接可比的宿主序号。即使稍后补齐归档，也保留本次订阅的来源。
+    val native = if (history) source else source.copy(localOrderSource = projectionId)
+    return acceptNativeFrame(value, method, native)
 }
 
 private fun RemoteTimelineProjection.acceptSnapshot(value: JsonValue, receivedAt: Long, source: Source): List<VerifiedConversationEvent> {

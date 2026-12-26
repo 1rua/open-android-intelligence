@@ -289,6 +289,31 @@ class TimelineReconciliationTest {
         assertEquals(3, mergeLocalSendAtoms(listOf(echo, archive), listOf(queued)).size)
     }
 
+    @Test fun `冲突归档请求号和仅翻页所见的旧输入不能按内容认领或替换当前轮`() {
+        val atom = atom("sent").copy(generationId = "request:sent")
+        val prompt = archivedUser(2).copy(id = "pi-history:thread:2")
+        val live = reply("answer", "request:sent", 1)
+        for (foreign in listOf(prompt.copy(archiveRequestIds = setOf("other")),
+            prompt.copy(archiveRequestIds = setOf("sent", "other")), prompt.copy(olderHistoryOnly = true))) {
+            val merged = mergeLocalSendAtoms(listOf(foreign, live.saved(3), live), listOf(atom))
+            assertEquals(2, merged.count { it.sender == "user" })
+            assertEquals(2, merged.count { it.sender == "assistant" })
+            assertEquals(null, merged.single { it.id == foreign.id }.clientMessageId)
+            assertEquals(merged, mergeLocalSendAtoms(merged, listOf(atom)))
+        }
+    }
+
+    @Test fun `本地接收序只在同一来源内可比且重复排序稳定`() {
+        val answer = reply("answer", "turn", 1).copy(localPlaceholder = false, localOrderSource = "live")
+        val question = archivedUser(5, "turn").copy(orderSequence = 5)
+        val progress = reply("progress", "turn", 6).saved(6, "turn")
+        val sorted = listOf(answer, question, progress).inTimelineOrder()
+        assertEquals(listOf(question, progress, answer), sorted)
+        assertEquals(sorted, sorted.inTimelineOrder())
+        val sameSource = progress.copy(localOrderSource = "live")
+        assertEquals(listOf(answer, sameSource), listOf(sameSource, answer).inTimelineOrder())
+    }
+
     private fun atom(turn: String) = LocalSendAtom(
         thread, ClientMessageId(turn), question, 100, messageId = turn, generationId = turn,
         status = AgentMessageStatus.COMPLETED, sentAfterSequence = -1L, bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION,

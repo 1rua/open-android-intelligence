@@ -213,7 +213,7 @@ private fun RemoteTimelineProjection.canAdoptAcpTurn(previous: String, explicit:
     isLocalAcpTurn(previous) && terminal(previous) == null && terminal(explicit) == null
 
 private fun RemoteTimelineProjection.isLocalAcpTurn(id: String?): Boolean =
-    id?.startsWith("acp-turn:$acpProjectionId:") == true
+    id?.startsWith("acp-turn:$projectionId:") == true
 
 private fun RemoteTimelineProjection.isAcpToolCatchUpFrame(frame: JsonValue): Boolean {
     val (_, update) = frame.acpSessionUpdate(nativeSessionId) ?: return false

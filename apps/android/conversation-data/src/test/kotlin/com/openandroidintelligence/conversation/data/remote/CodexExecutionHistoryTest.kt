@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.inTimelineOrder
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
@@ -179,6 +180,26 @@ class CodexExecutionHistoryTest : ExecutionOrderFixture() {
                 repo.close()
             }
         }
+    }
+
+    @Test fun `冷开先收 Codex 终答再补首屏时本地序号不能与宿主序号混排`() {
+        val projection = RemoteTimelineProjection(local, backend = "codex")
+        val turn = "turn_native"
+        projection.accept(codex("item/agentMessage/delta", "turnId" to turn, "itemId" to "answer", "delta" to "done"))
+        projection.accept(codex("turn/completed", "turn" to obj("id" to turn, "status" to "completed")))
+        projection.accept(durable(4, "turn/start", obj("turn" to 2)), history = true)
+        for ((seq, role, id) in listOf(Triple(5, "user", "prompt"), Triple(6, "assistant", "progress"))) {
+            val source = obj("kind" to if (role == "user") "user" else "model")
+            val block = obj("type" to "text", "source" to source, "text" to id)
+            val message = obj("id" to id, "content" to listOf(block))
+            projection.accept(durable(seq, "$role/message", obj("turn" to 2, "message" to message)), history = true)
+        }
+        projection.accept(durable(7, "tool/call", obj("turn" to 2, "callId" to "call", "name" to "commandExecution")), history = true)
+        projection.finishHistoricalReplay(activeGenerationId = turn, inferTrailingActiveTurnAlias = false, latestTurnNumber = 2L)
+        val ordered = projection.rows.values.toList().inTimelineOrder()
+        assertEquals(setOf(turn), ordered.map { it.generationId }.toSet())
+        assertEquals(listOf("prompt", "progress", "history-tool:call", "answer"), ordered.map { it.id })
+        assertEquals(ordered, ordered.inTimelineOrder())
     }
 
     @Test

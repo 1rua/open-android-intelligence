@@ -17,6 +17,7 @@ internal suspend fun RemoteConversationRepository.loadTimeline(
         followFreshSession(conversationId)
         return TimelinePage(emptyList(), null) to RemoteReconciliationSnapshot(null, false, emptyList())
     }
+    val finishRetry = sessionNoticeRetry(conversationId, notifySnapshot, page)
     ensureHistoryFollow(conversationId, page.cursor, notifySnapshot)
     val shouldNotify = historyNotifiesSnapshot(notifySnapshot, page, carrier.backend)
     // 身份围栏必须在远端历史读取前捕获，防止在途的旧快照覆盖更新的状态。
@@ -47,7 +48,18 @@ internal suspend fun RemoteConversationRepository.loadTimeline(
         if (prepareTimelineSnapshot != null) prepared?.invoke(snapshot)
         else onTimelineSnapshot(workspace.endpoint.key, conversationId, snapshot)
     }
+    finishRetry?.invoke()
     return replay.page to snapshot
+}
+
+/** 成功重读只确认开始时看到的那一条。并发到达的同码提示也有独立身份。 */
+private fun RemoteConversationRepository.sessionNoticeRetry(id: String, notify: Boolean, page: PageRequest): (() -> Unit)? {
+    if (!notify || page.cursor != null) return null
+    val notice = sessionNotices[id] ?: return null
+    return {
+        sessionNotices.computeIfPresent(id) { _, current -> current.takeUnless { it === notice } }
+        activeConversationChanged()
+    }
 }
 
 private suspend fun RemoteConversationRepository.requireHistory(id: String, page: PageRequest, history: RemoteHistoryPage) {

@@ -85,6 +85,12 @@ private fun RemoteTimelineProjection.projectVisibleMessage(
     return publishProjectedMessage(candidate, placement, extracted.updatedOwnerEvents)
 }
 
+/** 原生实时帧无宿主序号，归档补正文时沿用首次分配序号的来源。 */
+internal fun RemoteTimelineProjection.orderSource(source: Source, previous: TimelineMessage?): String? {
+    if (previous?.orderSequence != null) return previous.localOrderSource
+    return source.localOrderSource
+}
+
 private fun RemoteTimelineProjection.buildTimelineMessage(
     frame: RemoteMessageFrame, placement: MessagePlacement, extracted: ExtractedMessageContent,
     previous: TimelineMessage?, clientId: ClientMessageId?,
@@ -114,6 +120,10 @@ private fun RemoteTimelineProjection.buildTimelineMessage(
         visibility = frame.visibility,
         messageType = frame.messageType,
         timelineSteps = sanitized.timelineSteps,
+        localOrderSource = orderSource(placement.source, previous),
+        archiveRequestIds = userEchoes.archiveRequests(placement.id),
+        olderHistoryOnly = userEchoes.olderOnly(placement.id),
+        sentAfterSequence = previous?.sentAfterSequence ?: acpSentAfter.takeIf { placement.id.startsWith("remote-acp-user:") },
         orderSequence = placement.order,
         bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE,
         hasUnverifiedBody = frame.hasUnverifiedBody(rawParts),

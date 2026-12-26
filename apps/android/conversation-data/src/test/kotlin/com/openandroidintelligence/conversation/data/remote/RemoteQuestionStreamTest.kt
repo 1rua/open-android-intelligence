@@ -130,6 +130,51 @@ class RemoteQuestionStreamTest {
         }
     }
 
+    @Test fun `首帧为 Codex 邀请时只在对应轮次结束后关闭提交入口`() = runTest {
+        val host = Host()
+        val repo = repository(CodexSessionCarrier(host))
+        try {
+            repo.timeline(local, PageRequest())
+            host.ask("codex.app", turn = "turn_a")
+            runCurrent()
+            suspend fun complete(turn: String) {
+                host.frame("codex.app", "turn/completed", obj("threadId" to "thread",
+                    "turn" to obj("id" to turn, "status" to "completed")))
+                runCurrent()
+            }
+            complete("turn_b")
+            val pending = repo.observeAgentQuestions(local).first().single()
+            assertTrue(pending.canSubmit)
+            complete("turn_a")
+            val closed = repo.observeAgentQuestions(local).first().single()
+            assertEquals(AgentQuestionState.CLOSED, closed.state)
+            assertTrue(!closed.canSubmit && !closed.canCancel)
+            assertTrue(!repo.submitQuestionAction(local, pending.id, AgentQuestionAction.Cancel))
+            assertTrue(host.responses.isEmpty())
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test fun `Codex 切换到新轮后仍能按迟到的上一轮终态关闭原邀请`() = runTest {
+        val host = Host()
+        val repo = repository(CodexSessionCarrier(host))
+        try {
+            repo.timeline(local, PageRequest())
+            host.ask("codex.app", turn = "previous")
+            host.frame("codex.app", "turn/started", obj("threadId" to "thread", "turn" to obj("id" to "next")))
+            runCurrent()
+            assertTrue(repo.observeAgentQuestions(local).first().single().canSubmit)
+            host.frame("codex.app", "turn/completed", obj("threadId" to "thread",
+                "turn" to obj("id" to "previous", "status" to "completed")))
+            runCurrent()
+            assertEquals(AgentQuestionState.CLOSED, repo.observeAgentQuestions(local).first().single().state)
+            assertEquals("next", repo.generationSnapshot.value.generationId)
+        } finally {
+            repo.close()
+        }
+    }
+
     @Test fun `Codex 仅向当前线程交付问答并按题号回传，普通审批独立显示`() = runTest {
         val host = Host()
         val events = mutableListOf<VerifiedConversationEvent>()
@@ -188,10 +233,11 @@ class RemoteQuestionStreamTest {
             }
         }
 
-        suspend fun ask(prefix: String, id: String = "thread") {
+        suspend fun ask(prefix: String, id: String = "thread", turn: String? = null) {
             val codex = prefix == "codex.app"
             frame(prefix, if (codex) "item/tool/requestUserInput" else "ask_question",
                 obj((if (codex) "threadId" else "sessionId") to id, "requestHandle" to "q-$id",
+                    *listOfNotNull(turn?.let { "turnId" to it }).toTypedArray(),
                     "questions" to listOf(obj("id" to "path", "header" to "Path", "question" to "Which path?",
                         "isOther" to false, "options" to null))))
         }

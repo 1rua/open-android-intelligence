@@ -189,7 +189,7 @@ internal fun RemoteTimelineProjection.publishStandaloneToolRow(
     val id = standaloneToolRowId(step.stepId, toolTurn, rows, ::matchesTurnIdentity)
     val row = standaloneToolTimelineRow(
         id, step, rows[id], ConversationId(sessionId), source.time, nextRevision(), resolvedTurn, nativeTurn,
-    )
+    ).copy(localOrderSource = orderSource(source, rows[id]))
     rows[id] = row
     rowHistorical[id] = source.historical
     rowOrderSequences[id] = requireNotNull(row.orderSequence)
@@ -256,8 +256,9 @@ private fun JsonValue.matchesAcpPrompt(live: TimelineMessage): Boolean {
     val data = event.at("data") ?: return false
     val message = data.at("message") ?: data
     val blocks = visibleArchiveUserBlocks(event, data, message) ?: return false
-    val request = acpArchiveRequest()
-    if (request != null && live.clientMessageId?.value?.let { it != request } == true) return false
+    val requests = acpArchiveRequests()
+    if (requests.any { it != live.clientMessageId?.value }) return false
+    if (requests.isEmpty() && live.sentAfterSequence?.let { (event.number("seq") ?: -1) <= it } == true) return false
     return blocks.matchAcpBody(live)
 }
 

@@ -97,8 +97,12 @@ private fun LocalSendAtom.mayClaim(): Boolean =
         (messageId == null || messageId == clientMessageId.value || hasAcpEcho) && batchId == null &&
         (status == AgentMessageStatus.DELIVERED || status == AgentMessageStatus.COMPLETED)
 
+private fun TimelineMessage.allowsClaim(client: ClientMessageId) =
+    !conflictsWithRequest(client) && (!olderHistoryOnly || clientMessageId == client || client.value in archiveRequestIds)
+
 private fun TimelineMessage.canRepresent(atom: LocalSendAtom): Boolean =
     conversationId == atom.conversationId && clientMessageId == null && !isDeleted &&
+        allowsClaim(atom.clientMessageId) &&
         bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE && !hasUnverifiedBody && !hasHiddenBodyBlocks &&
         ContextInjectionFilter.projectMessage(this)?.parts?.matchesUserEcho(atom.parts) == true
 
@@ -192,7 +196,7 @@ private class CompletedTurn(
 
     private fun samePrompt(first: TimelineMessage) = first.sender == "user" && first.parts.matchesUserEcho(user.parts) &&
         first.conversationId == user.conversationId && !first.isDeleted && !first.hasUnverifiedBody && !first.hasHiddenBodyBlocks &&
-        (first.clientMessageId == null || first.clientMessageId == user.clientMessageId)
+        first.allowsClaim(atom.clientMessageId) && (first.clientMessageId == null || first.clientMessageId == user.clientMessageId)
 
     private fun hasIdentity(first: TimelineMessage) =
         first.clientMessageId == user.clientMessageId || first.generationId == user.generationId
@@ -223,6 +227,7 @@ private class CompletedTurn(
         val prompt = user.copy(
             id = if (adopt) first.id else user.id, localPlaceholder = !adopt && user.localPlaceholder,
             generationId = if (adopt) first.generationId else user.generationId,
+            archiveRequestIds = first.archiveRequestIds, olderHistoryOnly = first.olderHistoryOnly,
             historySequence = first.historySequence, timestamp = first.timestamp.takeIf { it > 0 } ?: user.timestamp,
         )
         val body = archive.drop(1)

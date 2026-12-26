@@ -132,6 +132,10 @@ internal fun RemoteTimelineProjection.projectFollowFrame(
     id: String, frame: JsonValue, approvals: List<VerifiedConversationEvent>, questions: RemoteQuestionInbox?,
 ): Pair<List<VerifiedConversationEvent>, RemoteFollowTurnEnd?> {
     val (decoded, ended) = applyFollowFrame(frame, approvals)
+    // 迟到的旧轮终态只结束显式绑定该轮的邀请，不能改变当前运行轮次或关闭尚未绑定的卡片。
+    if (ended == null && backend == "codex") terminalGeneration?.let { (turn, state) ->
+        questions?.endTurn(id, turn, cancelled = state == GenerationState.CANCELLED, includeUnbound = false)
+    }
     if (questions != null && ended == null && generationState == GenerationState.RUNNING) {
         questionTurn()?.let { questions.bindTurn(id, it) }
     }
@@ -143,7 +147,10 @@ internal data class FollowQuestionProjection(val started: Boolean, val events: L
 internal fun RemoteTimelineProjection.projectFollowQuestion(
     id: String, update: RemoteQuestionUpdate, questions: RemoteQuestionInbox, clock: () -> Long, isCursor: Boolean,
 ): FollowQuestionProjection {
-    val turn = questionTurn()
+    val explicit = (update as? RemoteQuestionUpdate.Present)?.turnId
+    val active = questionTurn()
+    val turn = explicit ?: active
+    if (explicit != null && terminal(explicit) != null) return FollowQuestionProjection(false, emptyList())
     var events = emptyList<VerifiedConversationEvent>()
     val offered = questions.accept(id, update, turn) {
         // 宿主恢复的迟答属于此前的轮次，不切开当前正在执行的步骤。
@@ -153,9 +160,19 @@ internal fun RemoteTimelineProjection.projectFollowQuestion(
         boundary.anchorId
     }
     // 接管时问卷可能是当前轮次的第一帧，后续终态再确认轮次身份。
-    val started = offered && turn == null && isCursor
-    if (started) questions.bindTurn(id, markAcpQuestionRequested())
+    val started = offered && active == null && bindFirstQuestion(id, explicit, questions, isCursor)
     return FollowQuestionProjection(started, events)
+}
+
+private fun RemoteTimelineProjection.bindFirstQuestion(
+    id: String, turnId: String?, questions: RemoteQuestionInbox, isCursor: Boolean,
+): Boolean {
+    when {
+        turnId != null -> confirmGeneration(turnId)
+        isCursor -> questions.bindTurn(id, markAcpQuestionRequested())
+        else -> return false
+    }
+    return true
 }
 
 private fun RemoteTimelineProjection.placeApprovalEvents(

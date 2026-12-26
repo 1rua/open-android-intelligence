@@ -24,7 +24,7 @@ fun List<TimelineMessage>.inTimelineOrder(): List<TimelineMessage> {
         if (prompt != null) positions.getOrPut(turn.first()) { mutableListOf() }.add(rows[prompt])
         rows.forEachIndexed { index, row ->
             if (index == prompt) return@forEachIndexed
-            val position = history.insertionIndex(turn, row.orderSequence)
+            val position = history.insertionIndex(turn, row)
             positions.getOrPut(position) { mutableListOf() }.add(row)
         }
     }
@@ -46,15 +46,17 @@ private fun List<TimelineMessage>.openingPrompt(turn: List<Int>, rows: List<Time
     val first = rows.indexOfFirst { it.isUserMessage() }
     if (first < 0 || turn.any { this[it].isUserMessage() }) return null
     val order = rows[first].orderSequence ?: return first
-    return first.takeUnless { turn.any { index -> this[index].savedOrder()?.let { it <= order } == true } }
+    return first.takeUnless { turn.any { index -> this[index].savedOrder(rows[first])?.let { it <= order } == true } }
 }
 
 // 临时占位行的本地计数不能用来判断归档消息的先后。
-private fun TimelineMessage.savedOrder() = orderSequence.takeUnless { localPlaceholder }
+private fun TimelineMessage.savedOrder(row: TimelineMessage) =
+    orderSequence.takeIf { !localPlaceholder && localOrderSource == row.localOrderSource }
 
-private fun List<TimelineMessage>.insertionIndex(turn: List<Int>, order: Long?): Int {
-    if (order == null) return turn.last() + 1
-    return turn.firstOrNull { (this[it].savedOrder() ?: Long.MIN_VALUE) > order } ?: (turn.last() + 1)
+private fun List<TimelineMessage>.insertionIndex(turn: List<Int>, row: TimelineMessage): Int {
+    val order = row.orderSequence ?: return turn.last() + 1
+    // 冷开先到的终答只有本地计数，无法与后来补齐的宿主序号比较，接在这一轮归档末尾。
+    return turn.firstOrNull { (this[it].savedOrder(row) ?: Long.MIN_VALUE) > order } ?: (turn.last() + 1)
 }
 
 private fun TimelineMessage.hasTurnOrder() = !generationId.isNullOrBlank() && orderSequence != null
@@ -76,7 +78,7 @@ private fun List<TimelineMessage>.inLiveTurnOrder(archived: Set<String?>): List<
         { if (it.slotTurn() != null) it.timestamp else 0L }, { it.slotTurn() != null && !it.isUserMessage() },
     )).toMutableList()
     val slots = rows.indices.filter { rows[it].hasTurnOrder() }
-    for (turn in slots.groupBy { rows[it].generationId }.values) {
+    for (turn in slots.groupBy { rows[it].generationId to rows[it].localOrderSource }.values) {
         if (turn.size < 2) continue
         // 仅有临时流式占位时可能混合多次订阅的本地计数，只消解相同时间的到达顺序。
         if (turn.all { rows[it].localPlaceholder }) {
