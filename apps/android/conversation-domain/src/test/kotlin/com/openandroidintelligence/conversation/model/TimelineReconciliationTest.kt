@@ -54,6 +54,94 @@ class TimelineReconciliationTest {
         assertEquals(listOf(fresh, same, later), listOf(later, same, fresh).inTimelineOrder())
     }
 
+    @Test fun `模拟宿主仅归档回复时本机时钟领先的提问仍排在回复前`() {
+        val sent = atom("cm_e2e").copy(generationId = "turn-1", parts = listOf(MessagePart.Text("Hello OAI E2E")))
+        val answer = reply("E2E_PONG: <device_context>...</device_context>\n\nHello OAI E2E", "turn-1", 3).copy(
+            id = "assistant-e2e-session-1-1", historySequence = 3, localPlaceholder = false,
+        )
+        val ordered = mergeLocalSendAtoms(listOf(answer), listOf(sent))
+        assertEquals(listOf("cm_e2e", answer.id), ordered.map { it.id })
+        assertEquals(ordered, ordered.inTimelineOrder())
+    }
+
+    @Test fun `归档缺少到达序号或仅有占位序号时带序号的提问排在本轮开头`() {
+        val previous = reply("previous", "old", 1).saved(1, "old")
+        val prompt = archivedUser(2).copy(sender = "human", historySequence = null, orderSequence = 2)
+        val progress = reply("progress", "saved", 1).copy(historySequence = 3)
+        val answer = reply("answer", "saved", 4).saved(4).copy(orderSequence = null)
+        val ordered = listOf(answer, prompt, previous, progress).inTimelineOrder()
+        assertEquals(listOf(previous, prompt, progress, answer), ordered)
+        assertEquals(ordered, ordered.inTimelineOrder())
+    }
+
+    @Test fun `已有归档提问时按到达序插入引导且无序号引导留在轮尾`() {
+        val prompt = archivedUser(1).copy(sender = "client", orderSequence = 1)
+        val answer = reply("answer", "saved", 3).saved(3)
+        val steer = archivedUser(2).copy(historySequence = null, orderSequence = 2)
+        val tail = archivedUser(4).copy(historySequence = null)
+        val ordered = listOf(tail, answer, steer, prompt).inTimelineOrder()
+        assertEquals(listOf(prompt, steer, answer, tail), ordered)
+        assertEquals(ordered, ordered.inTimelineOrder())
+    }
+
+    @Test fun `同轮两次本地发送只把首次提问放到归档回复之前`() {
+        val prompt = archivedUser(1).copy(historySequence = null, timestamp = 100)
+        val steer = archivedUser(3).copy(historySequence = null, timestamp = 101)
+        val answer = reply("answer", "saved", 2).saved(2)
+        val ordered = listOf(steer, answer, prompt).inTimelineOrder()
+        assertEquals(listOf(prompt, answer, steer), ordered)
+        assertEquals(ordered, ordered.inTimelineOrder())
+    }
+
+    @Test fun `已知归档进展先于用户引导时不能把引导当作首问`() {
+        val progress = reply("progress", "saved", 1).saved(1)
+        val steer = archivedUser(2).copy(historySequence = null, orderSequence = 2)
+        val answer = reply("answer", "saved", 3).saved(3)
+        val ordered = listOf(answer, steer, progress).inTimelineOrder()
+        assertEquals(listOf(progress, steer, answer), ordered)
+        assertEquals(ordered, ordered.inTimelineOrder())
+    }
+
+    @Test fun `共享归档间隙先接上轮尾行再放本轮提问和实时进展`() {
+        val previous = reply("previous", "old", 1).saved(1, "old")
+        val tail = reply("tail", "old", 2).copy(timestamp = 300)
+        val prompt = archivedUser(2).copy(historySequence = null, timestamp = 100)
+        val progress = reply("progress", "saved", 3)
+        val answer = reply("answer", "saved", 4).saved(4)
+        val ordered = listOf(previous, tail, prompt, progress, answer).inTimelineOrder()
+        assertEquals(listOf(previous, tail, prompt, progress, answer), ordered)
+        assertEquals(ordered, ordered.inTimelineOrder())
+    }
+
+    @Test fun `同轮按序交换实时行后同一时间的无序号行不再漂移`() {
+        val answer = reply("answer", "live", 3).copy(timestamp = 1, localPlaceholder = false)
+        val note = reply("note", "live", 1).copy(orderSequence = null)
+        val prompt = archivedUser(1, "live").copy(historySequence = null, orderSequence = 1)
+        val ordered = listOf(answer, note, prompt).inTimelineOrder()
+        assertEquals(ordered, ordered.inTimelineOrder())
+    }
+
+    @Test fun `同轮同序同时间的提问移至归档前后其余实时行顺序稳定`() {
+        val note = reply("note", "saved", 2).copy(orderSequence = null)
+        val progress = reply("progress", "saved", 2).copy(orderSequence = 0)
+        val steer = archivedUser(2).copy(historySequence = null, timestamp = 1, orderSequence = 1, localPlaceholder = true)
+        val prompt = archivedUser(1).copy(historySequence = null, timestamp = 2, orderSequence = 0)
+        val answer = reply("answer", "saved", 1).copy(historySequence = 2)
+        val ordered = listOf(note, progress, steer, prompt, answer).inTimelineOrder()
+        assertEquals(listOf(prompt, answer), ordered.take(2))
+        assertEquals(ordered, ordered.inTimelineOrder())
+    }
+
+    @Test fun `空白轮次不能认领归档位置且同时间不同轮次保留输入顺序`() {
+        val first = reply("first", "z", 1)
+        val second = reply("second", "a", 1)
+        val unknown = archivedUser(2, "").copy(historySequence = null)
+        val history = reply("archive", "", 3).saved(3, "")
+        val ordered = listOf(first, second, unknown, history).inTimelineOrder()
+        assertEquals(listOf(history, first, second, unknown), ordered)
+        assertEquals(ordered, ordered.inTimelineOrder())
+    }
+
     @Test fun `旧轮补页不能越过已有归档行拆散同轮实时增量`() {
         val first = reply("first", "current", 1).copy(historySequence = 10)
         val tail = reply("tail", "current", 2)
