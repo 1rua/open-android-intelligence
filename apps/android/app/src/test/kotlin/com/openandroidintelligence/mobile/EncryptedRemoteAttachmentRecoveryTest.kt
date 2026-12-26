@@ -120,12 +120,12 @@ class EncryptedRemoteAttachmentRecoveryTest {
             firstMirror.closeStore()
         }
 
-        // 先直接从真实加密镜像重开重发，模拟重启后页面预选回到默认值，仍须凭持久化 creationClientId 恢复 read-only。
+        // 先直接从真实加密镜像与全新仓储实例重开重发，模拟进程重启后未改选预选仍凭持久化 creationClientId 恢复 read-only。
         val secondMirror = harness.openMirror()
-        val second = harness.newController(secondMirror, null)
+        val restartedRepo = harness.createRepository()
+        val second = harness.newController(secondMirror, null, restartedRepo)
         try {
             runCurrent()
-            harness.repository.metadata.selectDraftPermission("workspace-write")
             second.sendDraft()
             runCurrent()
             assertEquals(listOf(savedCreationId, savedCreationId), harness.createIds)
@@ -136,6 +136,7 @@ class EncryptedRemoteAttachmentRecoveryTest {
             second.closeAndAwait()
         } finally {
             secondMirror.closeStore()
+            restartedRepo.close()
             harness.repository.close()
         }
         // 旧记录缺少 creationClientId 字段时反序列化必须向后兼容默认 null。
@@ -277,12 +278,12 @@ class EncryptedRemoteAttachmentRecoveryTest {
         var pauseNextCreate: CompletableDeferred<Unit>? = null
         var failNextCreate: Throwable? = null
         private val savedSelections = mutableMapOf<String, RemoteDraftSettings.Selection>()
-        private val draftSettings = RemoteDraftSettings(object : RemoteDraftSettings.Storage {
+        private val selectionStorage = object : RemoteDraftSettings.Storage {
             override suspend fun load() = savedSelections.toMap()
             override suspend fun save(records: Map<String, RemoteDraftSettings.Selection>) {
                 savedSelections.clear(); savedSelections.putAll(records)
             }
-        })
+        }
         private val channel = object : RemoteRpcChannel {
             override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "conn-$profile", 1)
             override val capabilities = setOf("harness.remote.v3")
@@ -323,17 +324,17 @@ class EncryptedRemoteAttachmentRecoveryTest {
             override suspend fun close() = Unit
         }
         private val ep = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin), "account", "host", BackendId("harness"), "ws")
-        val repository = RemoteConversationRepository(
+        val repository = createRepository()
+
+        fun createRepository() = RemoteConversationRepository(
             carrier = HarnessSessionCarrier(channel),
             workspace = RemoteWorkspace(AgentEndpoint(ep, "工作区"), "/ws"),
             parentScope = test.backgroundScope,
             activeConversationId = { null },
             attachmentContent = { _, _ -> listOf(Json.of(mapOf("type" to "text", "text" to "[img]")) as JsonValue.JObject) },
-            draftSettings = draftSettings,
-        )
-
-        init {
-            repository.metadata.rememberPermission(
+            draftSettings = RemoteDraftSettings(selectionStorage),
+        ).also { repo ->
+            repo.metadata.rememberPermission(
                 SessionPermissionState(
                     options = listOf(PermissionPresetOption("read-only", "只读"), PermissionPresetOption("workspace-write", "读写")),
                     supported = true,
@@ -343,12 +344,16 @@ class EncryptedRemoteAttachmentRecoveryTest {
 
         fun openMirror() = EncryptedConversationMirror(context, scope, key, UnconfinedTestDispatcher(test.testScheduler))
 
-        fun newController(mirror: EncryptedConversationMirror, coord: AttachmentDraftCoordinator?): WorkbenchController {
-            val wrapped = object : ConversationRepository by repository, GenerationTracker by repository,
-                EventCommitBarrier by repository, MessageOutcomeQuery by repository, DraftCreationSource {
-                override fun enterDraft(discardPrevious: Boolean) = repository.metadata.enterDraft(discardPrevious)
+        fun newController(
+            mirror: EncryptedConversationMirror,
+            coord: AttachmentDraftCoordinator?,
+            targetRepo: RemoteConversationRepository = repository,
+        ): WorkbenchController {
+            val wrapped = object : ConversationRepository by targetRepo, GenerationTracker by targetRepo,
+                EventCommitBarrier by targetRepo, MessageOutcomeQuery by targetRepo, DraftCreationSource {
+                override fun enterDraft(discardPrevious: Boolean) = targetRepo.metadata.enterDraft(discardPrevious)
                 override fun reserveDraftCreation(stillOwnsDraft: () -> Boolean): ConversationCreationDispatch? {
-                    val dispatch = repository.reserveDraftCreation(stillOwnsDraft = stillOwnsDraft) ?: return null
+                    val dispatch = targetRepo.reserveDraftCreation(stillOwnsDraft = stillOwnsDraft) ?: return null
                     return object : ConversationCreationDispatch by dispatch {
                         override suspend fun createConversation(
                             scope: ConversationScope, clientConversationId: String, beforeDispatch: suspend () -> Unit,

@@ -72,10 +72,10 @@ private fun WorkbenchSession.freezePendingDraft(
         mutableState.value.draftTargetFolderId ?: mutableState.value.selectedFolderId
     } else frozen.draftTargetFolderId
     val creationId = if (isNewDraft) {
-        frozen.creationClientId ?: newCreationClientId().also { id ->
-            // 仅首次冻结新草稿时同步捕获模型与权限预选，避免切走或晚到附件串用其他草稿预选。
-            repository.captureDraftCreationSettings(id)
-        }
+        val id = frozen.creationClientId ?: newCreationClientId()
+        // 同页首次冻结或明确拒绝后改选重发时同步捕获预选；离页重试（draftSourceEpoch == -1L）绝不碰当前页草稿。
+        if (frozen.draftSourceEpoch != -1L) repository.captureDraftCreationSettings(id)
+        id
     } else frozen.creationClientId
     val expectedGen = (repository as? GenerationTracker)?.generationId?.value
         .takeIf { frozen.delivery == MessageDeliveryMode.STEER }

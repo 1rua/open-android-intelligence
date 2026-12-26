@@ -8,6 +8,7 @@ import com.openandroidintelligence.conversation.model.AgentQuestionId
 import com.openandroidintelligence.conversation.model.AgentQuestionItem
 import com.openandroidintelligence.conversation.model.AgentQuestionOption
 import com.openandroidintelligence.conversation.model.AgentQuestionState
+import com.openandroidintelligence.conversation.workbench.SECRET_ANSWER_MASK
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -107,7 +108,9 @@ internal fun AgentQuestionCard.toQuestionJson(): JSONObject = JSONObject().apply
     put("state", state.name)
     put("canSubmit", canSubmit)
     put("canCancel", canCancel)
-    put("answers", answers.toAnswerJson())
+    val secretIds = form.questions.filter { it.isSecret }.mapTo(hashSetOf()) { it.id }
+    // 已答同步帧对敏感题目仅保留脱敏掩码，绝不向助理浮层回传明文。
+    put("answers", answers.toAnswerJson(secretIds))
     put("nextTurn", nextTurn)
     put("retryableError", retryableError)
     deadlineAtMillis?.let { put("deadlineAtMillis", it) }
@@ -122,6 +125,7 @@ internal fun AgentQuestionCard.toQuestionJson(): JSONObject = JSONObject().apply
                 item.detail?.let { put("detail", it) }
                 put("multiple", item.multiple)
                 put("allowsCustom", item.allowsCustom)
+                put("isSecret", item.isSecret)
                 put("options", item.options.toJson { option ->
                     JSONObject().apply {
                         put("id", option.id)
@@ -152,6 +156,7 @@ internal fun JSONObject.toQuestionCard(): AgentQuestionCard {
                     detail = item.opt("detail") as? String,
                     multiple = item.optBoolean("multiple"),
                     allowsCustom = item.optBoolean("allowsCustom"),
+                    isSecret = item.optBoolean("isSecret"),
                     options = item.getJSONArray("options").read { option ->
                         AgentQuestionOption(option.requiredString("id"), option.requiredString("title"), option.opt("description") as? String)
                     },
@@ -175,11 +180,14 @@ private fun String.fitsQuestionCommand(): Boolean =
 
 private fun JSONObject.requiredString(key: String): String = (get(key) as String).also { require(it.isNotBlank()) }
 
-private fun List<AgentQuestionAnswer>.toAnswerJson() = toJson { answer ->
+private fun List<AgentQuestionAnswer>.toAnswerJson(secretQuestionIds: Set<String> = emptySet()) = toJson { answer ->
     JSONObject().apply {
         put("questionId", answer.questionId)
         put("selectedOptionIds", JSONArray(answer.selectedOptionIds))
-        answer.customText?.let { put("customText", it) }
+        val text = answer.customText?.let { value ->
+            if (answer.questionId in secretQuestionIds && value.isNotBlank()) SECRET_ANSWER_MASK else value
+        }
+        text?.let { put("customText", it) }
     }
 }
 
