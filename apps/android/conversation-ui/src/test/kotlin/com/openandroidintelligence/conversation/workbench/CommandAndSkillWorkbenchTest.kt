@@ -164,6 +164,18 @@ class CommandAndSkillWorkbenchTest {
         controller.selectCommand("/plan")
         assertEquals("/plan arg1 arg2", controller.state.value.draft)
 
+        controller.editDraft("/pl\n保留完整描述")
+        controller.selectCommand("/plan")
+        assertEquals("/plan\n保留完整描述", controller.state.value.draft)
+
+        controller.editDraft("/pl\t保留制表符参数")
+        controller.selectCommand("/plan")
+        assertEquals("/plan\t保留制表符参数", controller.state.value.draft)
+
+        controller.editDraft("/pl")
+        controller.selectCommand("/plan")
+        assertEquals("/plan ", controller.state.value.draft)
+
         controller.editDraft("")
         controller.selectCommand("\$tdd")
         assertEquals("\$tdd ", controller.state.value.draft)

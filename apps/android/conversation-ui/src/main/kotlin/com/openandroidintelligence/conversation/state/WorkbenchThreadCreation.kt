@@ -27,12 +27,19 @@ interface DraftCreationSource {
 internal suspend fun WorkbenchSession.createGatewayConversation(
     folderId: String? = mutableState.value.selectedFolderId,
     reserved: ConversationCreationDispatch? = null,
+    isolated: Boolean = false,
 ): Conversation {
     val requestedScope = scopeFactory()
-    val attempt = unconfirmedConversationCreation?.takeIf { it.scope == requestedScope }
-        ?: ConversationCreationAttempt(requestedScope, "cconv_" + UUID.randomUUID().toString().replace("-", ""),
+    // 独立创建（如切走后晚到附件的草稿）持有专属创建意图，绝不与当前草稿复用 clientConversationId。
+    val attempt = if (isolated) {
+        ConversationCreationAttempt(requestedScope, "cconv_" + UUID.randomUUID().toString().replace("-", ""),
             folderId.takeIf { supportsConversationManagement })
-            .also { unconfirmedConversationCreation = it }
+    } else {
+        unconfirmedConversationCreation?.takeIf { it.scope == requestedScope }
+            ?: ConversationCreationAttempt(requestedScope, "cconv_" + UUID.randomUUID().toString().replace("-", ""),
+                folderId.takeIf { supportsConversationManagement })
+                .also { unconfirmedConversationCreation = it }
+    }
     val recoveringCreation = attempt.mayHaveBeenSent
     // 远端懒创建走普通仓储入口，下面的派发标记会把创建身份与已派发事实合并保存。
     val lazyRemote = lazyDraftCreation && reserved != null
@@ -43,7 +50,7 @@ internal suspend fun WorkbenchSession.createGatewayConversation(
         GatewayLog.protocolEvidence("create.persistence_completed", mapOf("requestId" to attempt.clientId))
     }
     val conversation = dispatchCreation(attempt, recoveringCreation, reserved)
-    if (unconfirmedConversationCreation === attempt) unconfirmedConversationCreation = null
+    if (!isolated && unconfirmedConversationCreation === attempt) unconfirmedConversationCreation = null
     creationsAwaitingCatalog[attempt.scope to conversation.id.value] =
         ConversationSummary(conversation.id, conversation.title, conversation.createdAt)
     if (attempt.folderId != null) {
@@ -145,6 +152,7 @@ internal fun WorkbenchSession.startDraftThread(folderId: String? = null) {
     if (previous != null) {
         creationSendJob = previous
         bootstrapJob = null
+        bootstrapJobEpoch = null
     }
     rememberActiveTimeline()
     rememberComposerDraft()
@@ -250,13 +258,16 @@ internal fun WorkbenchSession.cancelThreadCreation() {
     update { it.copy(creatingThread=false,creationSourceThreadId=null,notice="CONVERSATION_CREATE_CANCELLED:USER_CANCELLED") }
 }
 
-/** 首次发送与手动新建均向网关申请权威会话身份。 */
-internal fun WorkbenchSession.bootstrapConversationForFirstMessage(optimisticEntry: TimelineEntry?): Deferred<Result<String>> {
-    bootstrapJob?.takeIf { it.isActive }?.let { return it }
-    val sourceEpoch = threadEpoch
-    val targetFolderId = mutableState.value.draftTargetFolderId ?: mutableState.value.selectedFolderId
+/** 首次发送与手动新建均向网关申请权威会话身份；仅同草稿代次共享一次创建。 */
+internal fun WorkbenchSession.bootstrapConversationForFirstMessage(
+    optimisticEntry: TimelineEntry?,
+    sourceEpoch: Long = threadEpoch,
+    targetFolderId: String? = mutableState.value.draftTargetFolderId ?: mutableState.value.selectedFolderId,
+): Deferred<Result<String>> {
+    bootstrapJob?.takeIf { it.isActive && bootstrapJobEpoch == sourceEpoch }?.let { return it }
     val predecessor = creationSendJob?.takeIf { lazyDraftCreation }
     val reserved = reserveDraft(sourceEpoch)
+    val createdAttempt = unconfirmedConversationCreation
     return workScope.async {
         timelineLoadResult {
             if (predecessor != null) awaitPreviousDraft(predecessor)
@@ -268,11 +279,35 @@ internal fun WorkbenchSession.bootstrapConversationForFirstMessage(optimisticEnt
             bindFirstMessage(conversation, optimisticEntry)
             conversation.id.value
         }.onFailure {
-            // 用户已切入其他会话，旧创建意图不能在返回空白页时被重新领取。
-            if (lazyDraftCreation && threadEpoch != sourceEpoch) unconfirmedConversationCreation = null
+            clearFailedBootstrapAttempt(sourceEpoch, createdAttempt)
         }
-    }.also { bootstrapJob = it }
+    }.also {
+        bootstrapJob = it
+        bootstrapJobEpoch = sourceEpoch
+    }
 }
+
+// 仅在仍持有同一创建意图时清理，避免切走后的旧失败误清下一份草稿的创建记录。
+private fun WorkbenchSession.clearFailedBootstrapAttempt(
+    sourceEpoch: Long,
+    createdAttempt: ConversationCreationAttempt?,
+) {
+    if (lazyDraftCreation && threadEpoch != sourceEpoch &&
+        createdAttempt != null && unconfirmedConversationCreation === createdAttempt
+    ) {
+        unconfirmedConversationCreation = null
+    }
+}
+
+/** 切走后晚到附件或非当前草稿重试走专属独立创建，绝不碰当前页面的 bootstrapJob 与预选。 */
+internal fun WorkbenchSession.createIsolatedConversationAsync(targetFolderId: String?): Deferred<Result<String>> =
+    workScope.async {
+        timelineLoadResult {
+            createGatewayConversation(targetFolderId, reserved = null, isolated = true).id.value.also {
+                refreshThreads()
+            }
+        }
+    }
 
 private suspend fun WorkbenchSession.awaitPreviousDraft(previous: Job) {
     previous.join()

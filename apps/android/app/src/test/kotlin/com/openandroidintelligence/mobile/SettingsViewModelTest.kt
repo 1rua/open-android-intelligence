@@ -1,9 +1,21 @@
 package com.openandroidintelligence.mobile
 
 import android.app.Application
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -215,6 +227,93 @@ class SettingsViewModelTest {
             SettingsRoutes.APP_UPDATES,
         )
         assertEquals(routes.size, routes.distinct().size)
+    }
+
+    @Test
+    @Config(sdk = [36], shadows = [LiveUpdateNotificationManagerShadow::class])
+    fun cancelledOlderPermissionCheckCannotOverwriteNewerGrantedResultOrCancelLiveUpdates() {
+        val base = ApplicationProvider.getApplicationContext<Application>()
+        val manager = postActiveLiveUpdate(base, "agent-live-active")
+        val gate = PermissionCheckGate(base)
+        val notifications = ReplyNotificationSettings(gate.context)
+        val refreshCount = AtomicInteger(0)
+        val secondCompleted = CountDownLatch(1)
+        val local = LocalSettingsRuntime(
+            replyNotifications = notifications,
+            refreshNotifications = {
+                refreshCount.incrementAndGet()
+                secondCompleted.countDown()
+            },
+            reloadMessageProcessing = {},
+            refreshThreads = {},
+        )
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val viewModel = SettingsViewModel(environment, local, testScope, executor.asCoroutineDispatcher())
+            gate.enabled.set(true)
+            viewModel.refreshReplyNotificationPermission()
+            assertTrue("旧权限检查应先进入读取阶段", gate.staleEntered.await(3, TimeUnit.SECONDS))
+
+            // 新权限检查返回已授权并先完成。
+            viewModel.refreshReplyNotificationPermission()
+            assertTrue("新权限检查应先完成刷新", secondCompleted.await(3, TimeUnit.SECONDS))
+            assertTrue(notifications.allowed.value && notifications.liveUpdatesAllowed.value)
+
+            // 放行已取消的旧检查并返回拒绝，不得覆盖新状态或误删活跃实时更新通知。
+            gate.releaseStale.countDown()
+            assertTrue("旧检查应完成返回", gate.staleReturned.await(3, TimeUnit.SECONDS))
+            Thread.sleep(150)
+            org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            assertTrue("旧检查返回拒绝不得覆盖已授权状态", notifications.allowed.value)
+            assertTrue("旧检查返回拒绝不得覆盖实时更新授权状态", notifications.liveUpdatesAllowed.value)
+            assertTrue("设置页状态应保持已授权", viewModel.uiState.value.isNotificationsGranted)
+            assertEquals("已取消的旧检查不得再次触发通知刷新", 1, refreshCount.get())
+            assertTrue("已取消的旧检查不得清理活跃的实时更新通知", manager.activeNotifications.any { it.tag == "agent-live-active" })
+        } finally {
+            gate.releaseStale.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    private fun postActiveLiveUpdate(base: Application, tag: String): NotificationManager {
+        org.robolectric.Shadows.shadowOf(base).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        val manager = base.getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel(LIVE_UPDATE_CHANNEL_ID, "Live", NotificationManager.IMPORTANCE_LOW),
+        )
+        manager.notify(
+            tag,
+            0,
+            Notification.Builder(base, LIVE_UPDATE_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_agent_reply)
+                .setContentTitle("Running")
+                .build(),
+        )
+        return manager
+    }
+
+    private class PermissionCheckGate(base: Application) {
+        val enabled = AtomicBoolean(false)
+        val staleEntered = CountDownLatch(1)
+        val releaseStale = CountDownLatch(1)
+        val staleReturned = CountDownLatch(1)
+        private val calls = AtomicInteger(0)
+
+        val context = object : ContextWrapper(base) {
+            override fun checkPermission(permission: String, pid: Int, uid: Int): Int {
+                if (enabled.get() && permission == android.Manifest.permission.POST_NOTIFICATIONS) {
+                    if (calls.incrementAndGet() == 1) {
+                        staleEntered.countDown()
+                        releaseStale.await(3, TimeUnit.SECONDS)
+                        staleReturned.countDown()
+                        return PackageManager.PERMISSION_DENIED
+                    }
+                    return PackageManager.PERMISSION_GRANTED
+                }
+                return super.checkPermission(permission, pid, uid)
+            }
+        }
     }
 
 }

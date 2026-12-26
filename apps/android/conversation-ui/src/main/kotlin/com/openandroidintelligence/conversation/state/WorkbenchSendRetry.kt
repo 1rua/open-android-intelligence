@@ -63,9 +63,15 @@ private class OrdinaryRecovery(private val session: WorkbenchSession, private va
     }
 
     private suspend fun queryOutcome(): TimelineMessage? = with(session) {
+        // 已确认本地前置校验或派发前拦截未送达时直接跳过远端查询，避免缺少查询端口时退化为结果未知。
+        if (isConfirmedNotDelivered(atom)) {
+            hydrateSendAtoms(threadId, refresh = true)
+            querying = false
+            return@with null
+        }
         val query = repository as? com.openandroidintelligence.conversation.ports.MessageOutcomeQuery
             ?: throw java.io.IOException("MESSAGE_QUERY_UNAVAILABLE")
-        val known = if (isConfirmedNotDelivered(atom)) null else query.queryMessage(threadId, atom.clientMessageId)
+        val known = query.queryMessage(threadId, atom.clientMessageId)
         hydrateSendAtoms(threadId,refresh=true)
         querying = false
         known
@@ -163,18 +169,19 @@ private class OrdinaryRecovery(private val session: WorkbenchSession, private va
 }
 
 internal suspend fun WorkbenchSession.recoverBatch(threadId: String, messages: List<OutgoingMessage>, frozenId: String?) {
+    val live = messages.filterNot { atomsFor(threadId)[it.clientMessageId.value]?.isDeleted == true }
+    val needsQuery = live.any { !isConfirmedNotDelivered(atomsFor(threadId)[it.clientMessageId.value]) }
     val query = repository as? com.openandroidintelligence.conversation.ports.MessageOutcomeQuery
-    if (query == null) {
+    if (needsQuery && query == null) {
         if (activeThreadId == threadId) update { it.copy(notice = "SEND_OUTCOME_UNKNOWN:MESSAGE_QUERY_UNAVAILABLE") }
         finishBatch(threadId, messages)
         return
     }
     try {
         timelineLoadResult {
-            val live = messages.filterNot { atomsFor(threadId)[it.clientMessageId.value]?.isDeleted == true }
             val known = live.map { message ->
                 val atom = atomsFor(threadId)[message.clientMessageId.value]
-                if (isConfirmedNotDelivered(atom)) null else query.queryMessage(threadId, message.clientMessageId)
+                if (isConfirmedNotDelivered(atom)) null else requireNotNull(query).queryMessage(threadId, message.clientMessageId)
             }
             hydrateSendAtoms(threadId, refresh = true)
             settleRecoveredBatch(threadId, messages, frozenId, live, known)

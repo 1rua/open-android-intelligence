@@ -17,6 +17,12 @@ internal data class CheckpointFailureNotice(
     val failure: Throwable,
 )
 
+/** 事件写盘重试持有的独立故障令牌；其他来源写盘失败后会立刻使其失效。 */
+internal data class EventCommitFailureNotice(
+    val token: Long,
+    val notice: String,
+)
+
 internal enum class PersistenceFailurePhase { CHECKPOINT_WRITE, CREATION_FLUSH, ATTACHMENT_ARCHIVE, EVENT_COMMIT }
 
 /** 只记录白名单阶段和异常类型；异常 message 可能含正文或凭据，不能写进日志。 */
@@ -46,11 +52,13 @@ private fun WorkbenchSession.originatedFromCheckpoint(failure: Throwable, origin
     return false
 }
 
-/** 同源 checkpoint 转抛保留令牌；真正异源错误即使文案相同也接管通知。 */
-internal fun WorkbenchSession.reportOtherPersistenceFailure(phase: PersistenceFailurePhase, failure: Throwable) {
-    if (checkpointFailureNotice?.let { originatedFromCheckpoint(failure, it.failure) } == true) return
+/** 同源 checkpoint 转抛保留令牌；真正异源错误即使文案相同也接管通知并使旧事件令牌失效。 */
+internal fun WorkbenchSession.reportOtherPersistenceFailure(phase: PersistenceFailurePhase, failure: Throwable): Boolean {
+    if (checkpointFailureNotice?.let { originatedFromCheckpoint(failure, it.failure) } == true) return false
     checkpointFailureNotice = null
+    eventCommitFailureNotice = null
     recordPersistenceFailure(phase, failure)
+    return true
 }
 
 internal fun WorkbenchSession.persistCheckpoint() {
@@ -92,6 +100,7 @@ private suspend fun WorkbenchSession.writeCheckpoint(store: WorkbenchPersistence
 
 private fun WorkbenchSession.recordCheckpointWriteFailure(failure: Throwable, attempt: Long, checkpoint: WorkbenchCheckpoint?) {
     checkpointFailure = failure
+    eventCommitFailureNotice = null
     recordPersistenceFailure(PersistenceFailurePhase.CHECKPOINT_WRITE, failure)
     val notice = "LOCAL_SAVE_FAILED:${errorCodeOf(failure)}"
     checkpointFailureNotice = CheckpointFailureNotice(notice, attempt, checkpoint?.draftVersion ?: 0L, failure)
@@ -142,7 +151,9 @@ private fun WorkbenchSession.buildCheckpoint(): WorkbenchCheckpoint {
 }
 
 private fun WorkbenchSession.savedPendingSubmissions(): List<SavedSubmission> =
-    (waitingAttachmentSubmissions.values.map { it.submission } + recoveredAttachmentSubmissions.values)
+    (waitingAttachmentSubmissions.values.map { it.submission } +
+        recoveredAttachmentSubmissions.values +
+        failedDraftCreations.values.map { it.submission })
         .distinctBy { it.clientMessageId }.mapNotNull(DraftSubmission::toSavedSubmission)
 
 private fun WorkbenchSession.retainedDeferredDraft(ui: WorkbenchUiState): WorkbenchCheckpoint? =

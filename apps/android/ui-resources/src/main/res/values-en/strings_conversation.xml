@@ -103,4 +103,5 @@
     <string name="conv_state_attachment_count_exceeded">Too many attachments for one message. Remove some attachments and try again.</string>
     <string name="conv_state_message_text_too_long">This message is too long. Shorten it or split it into multiple messages.</string>
     <string name="conv_state_image_attachment_unsupported">This agent does not support image attachments. Send text only or switch to an agent that supports images.</string>
+    <string name="conv_picker_read_failed">Could not read the attachment. Choose or share it again.</string>
 </resources>
