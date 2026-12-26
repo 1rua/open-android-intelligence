@@ -134,7 +134,7 @@ internal fun RemoteTimelineProjection.projectFollowFrame(
 ): Pair<List<VerifiedConversationEvent>, RemoteFollowTurnEnd?> {
     val (decoded, ended) = applyFollowFrame(frame, approvals)
     // 迟到的旧轮终态只结束显式绑定该轮的邀请，不能改变当前运行轮次或关闭尚未绑定的卡片。
-    if (ended == null && backend == "codex") terminalGeneration?.let { (turn, state) ->
+    if (ended == null && backend != "harness") terminalGeneration?.let { (turn, state) ->
         questions?.endTurn(id, turn, cancelled = state == GenerationState.CANCELLED, includeUnbound = false)
     }
     if (questions != null && ended == null && generationState == GenerationState.RUNNING) {

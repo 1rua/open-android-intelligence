@@ -11,8 +11,23 @@ import java.io.InputStream
 import kotlin.math.sqrt
 
 /** 选图和恢复历史附件共用同一份校验。返回实际文件字节和对应的媒体类型。 */
-fun prepareSelectedImage(open: () -> InputStream): Pair<ByteArray, String> =
-    prepareRemoteImage(RemoteImageLimits(), open).let { it.bytes to it.mediaType }
+fun prepareSelectedImage(open: () -> InputStream): Pair<ByteArray, String> {
+    val image = prepareRemoteImage(RemoteImageLimits(), open)
+    if (image.original && image.mediaType == "image/png") image.bytes.checkPngDecoder()
+    return image.bytes to image.mediaType
+}
+
+/** 选图时另用设备解码器验证兼容性，采样后最长边至多 512 像素，不改变发送字节。 */
+private fun ByteArray.checkPngDecoder() {
+    val header = imageHeader { inputStream() }
+    val options = BitmapFactory.Options().apply {
+        val edge = maxOf(header.width, header.height)
+        inSampleSize = 1
+        while (edge > 512 * inSampleSize) inSampleSize *= 2
+    }
+    val decoded = BitmapFactory.decodeByteArray(this, 0, size, options) ?: throw IOException("IMAGE_FORMAT_UNSUPPORTED")
+    decoded.recycle()
+}
 
 internal class PreparedImage(val bytes: ByteArray, val mediaType: String, val original: Boolean)
 

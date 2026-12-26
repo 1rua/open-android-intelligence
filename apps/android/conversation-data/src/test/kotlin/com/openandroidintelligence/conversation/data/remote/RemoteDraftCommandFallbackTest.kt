@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.AgentEndpoint
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
@@ -22,6 +23,60 @@ class RemoteDraftCommandFallbackTest : RemoteRepositoryFixture() {
         for (code in listOf("METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND")) {
             verifyCatalog("harness", "skills/list", code, listOf("/check"))
             verifyCatalog("harness", "commands/list", code, listOf("\$inspect"))
+        }
+    }
+
+    @Test fun `ACP 明确未声明命令方法时空白草稿无需调用旧宿主`() = runTest {
+        val host = AcpHost(emptyList())
+        val carrier = AcpSessionCarrier(host, "hermes")
+        val repo = RemoteConversationRepository(carrier, host.workspace, backgroundScope, { null })
+        try {
+            repo.listConversations(scope, PageRequest())
+            assertEquals(emptyList<String>(), repo.commandCatalog.get("work", "zh-CN", null).commands.map { it.command })
+            assertEquals(listOf("dsh/sessionList", "initialize"), host.calls)
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test fun `ACP 已声明命令接口时拒绝超时和格式错误均可见且允许重试`() = runTest {
+        val host = AcpHost(listOf("dsh/sessionCommands"))
+        val carrier = AcpSessionCarrier(host, "hermes")
+        val repo = RemoteConversationRepository(carrier, host.workspace, backgroundScope, { null })
+        try {
+            repo.listConversations(scope, PageRequest())
+            carrier.defaultPermissionOptions()
+            suspend fun read() = repo.commandCatalog.get("work", "zh-CN", null).commands.map { it.command }
+            for (code in listOf("METHOD_NOT_ALLOWED", "RPC_TIMEOUT")) {
+                host.reply = { throw RemoteRpcException(code) }
+                assertEquals(code, assertFailsWith<RemoteRpcException> { read() }.code)
+            }
+            host.reply = { obj("commands" to "invalid") }
+            assertEquals("REMOTE_INVALID_COMMAND_CATALOG", assertFailsWith<RemoteSessionException> { read() }.code)
+            host.reply = { obj("commands" to listOf(obj("name" to "inspect"))) }
+            assertEquals(listOf("/inspect"), read())
+        } finally {
+            repo.close()
+        }
+    }
+
+    private inner class AcpHost(
+        val methods: List<String>,
+        val workspace: RemoteWorkspace = RemoteWorkspace(AgentEndpoint(key("work", "hermes"), "work"), "/work"),
+    ) : RemoteRpcChannel by RepositoryTestCarrier(workspace).channel {
+        override val capabilities = setOf("agent.acp.v1", "agent.acp.hermes.v1")
+        val calls = mutableListOf<String>()
+        var reply: () -> JsonValue = { throw RemoteRpcException("METHOD_NOT_ALLOWED") }
+
+        override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
+            val name = params.requiredText("method")
+            calls += name
+            return when (name) {
+                "dsh/sessionList" -> obj("items" to listOf(obj("conversationId" to "own")))
+                "initialize" -> obj("capabilities" to obj("methods" to methods))
+                "dsh/sessionCommands" -> reply()
+                else -> error(name)
+            }
         }
     }
 

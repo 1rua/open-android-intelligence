@@ -21,6 +21,13 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.conversation.data.remote.CodexSessionCarrier
+import com.openandroidintelligence.conversation.data.remote.RemoteConversationRepository
+import com.openandroidintelligence.conversation.data.remote.RemoteWorkspace
+import com.openandroidintelligence.conversation.remote.AgentEndpoint
+import com.openandroidintelligence.conversation.remote.BackendId
+import com.openandroidintelligence.conversation.remote.EndpointKey
+import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
 import com.openandroidintelligence.conversation.model.CatalogVersion
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
@@ -79,6 +86,51 @@ class SettingsMainThreadPerformanceTest {
     }
 
     private val context get() = ApplicationProvider.getApplicationContext<Application>()
+
+    @Test
+    fun 后台发布通知被系统挂起时切回前台无需等待且可读取对账状态() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val timedOut = AtomicBoolean(false)
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val armed = AtomicBoolean(false)
+        val blocked = object : ContextWrapper(context) {
+            override fun getSystemService(name: String): Any? {
+                // API 34 先读取权限、清理实时通知，第三次调用开始发布运行中会话。
+                if (name == Context.NOTIFICATION_SERVICE && armed.get() && calls.incrementAndGet() == 3) {
+                    entered.countDown()
+                    timedOut.set(!release.await(5, TimeUnit.SECONDS))
+                }
+                return super.getSystemService(name)
+            }
+        }
+        val runtime = RemoteRuntime(blocked, testScope)
+        val host = E2ERpcChannel(setOf("codex.appserver.v1"))
+        val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(host.scope.origin), host.scope.accountId,
+            host.scope.hostDeviceId, BackendId("codex"), "work")
+        val workspace = RemoteWorkspace(AgentEndpoint(key, "work"), "/work")
+        val repository = RemoteConversationRepository(CodexSessionCarrier(host), workspace, testScope, { null })
+        runtime.repository = repository
+        val notifications = runtime.nativeConversationNotifications
+        val target = ReplyNotificationTarget("profile", "account", "thread")
+        notifications.bind(target.profileId, target.accountId)
+        notifications.update(NativeConversationSession(target, "turn", status = NativeConversationStatus.RUNNING,
+            updatedAt = System.currentTimeMillis()), terminal = false)
+        try {
+            armed.set(true)
+            runtime.onAppBackgrounded()
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertEquals(Looper.getMainLooper().thread, Thread.currentThread())
+            runtime.onAppForegrounded()
+            assertFalse(timedOut.get())
+            notifications.hasPendingReconciliation()
+            assertFalse(timedOut.get())
+        } finally {
+            release.countDown()
+            runtime.repository = null
+            kotlinx.coroutines.runBlocking { repository.close() }
+        }
+    }
 
     @Test
     fun 进程恢复及退回后台都在后台查询通知服务并更新权限() {

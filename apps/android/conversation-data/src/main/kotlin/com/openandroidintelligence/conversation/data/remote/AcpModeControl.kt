@@ -22,6 +22,8 @@ internal data class AcpMethods(
     val selectPermission: Boolean,
     val sessionModes: Boolean,
     val setMode: Boolean,
+    /** 未提供方法清单时仍可尝试读取旧宿主扩展。 */
+    val sessionCommands: Boolean?,
 ) {
     val canSelect get() = selectPermission || setMode
 }
@@ -56,7 +58,7 @@ private data class AcpSessionPermission(
         val selected = currentMode?.let(::modeKey) ?: preset.value?.takeIf { methods.selectPermission }
         // 当前模式可先于目录到达。补齐展示身份，不将未经目录确认的模式开放为新的写入选项。
         val current = if (currentMode != null && native.none { it.nativeModeId == currentMode }) {
-            listOf(PermissionPresetOption(modeKey(currentMode), currentMode, nativeModeId = currentMode))
+            listOf(PermissionPresetOption(modeKey(currentMode), currentMode, nativeModeId = currentMode, displayOnly = true))
         } else emptyList()
         return SessionPermissionState(selected, native + current + presets, supported = true)
     }

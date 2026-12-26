@@ -29,6 +29,8 @@ class CodexQuestionAdapterTest {
         val offer = requireNotNull(adapter.acceptLive(obj("frame" to request())))
         assertEquals("turn", offer.turnId)
         val (target, notes) = offer.form.questions
+        assertFalse(target.isSecret)
+        assertTrue(notes.isSecret)
         assertEquals("Platform", target.title)
         assertEquals("Local", target.options.single().description)
         assertFalse(target.allowsCustom || target.multiple)
@@ -81,9 +83,9 @@ class CodexQuestionAdapterTest {
     private fun request(vararg ids: Pair<String, String?>) = obj("method" to "item/tool/requestUserInput",
         "params" to obj(*(if (ids.isEmpty()) arrayOf("threadId" to "thread") else ids),
             "requestHandle" to "handle", "itemId" to "item", "turnId" to "turn", "questions" to listOf(
-                obj("id" to "target", "header" to "Platform", "question" to "Target?", "isOther" to false,
+                obj("id" to "target", "header" to "Platform", "question" to "Target?", "isOther" to false, "isSecret" to false,
                     "options" to listOf(obj("label" to "Linux", "description" to "Local"))),
-                obj("id" to "notes", "title" to "Notes", "prompt" to "More?", "isOther" to true,
+                obj("id" to "notes", "title" to "Notes", "prompt" to "More?", "isOther" to true, "isSecret" to true,
                     "multiSelect" to true, "options" to listOf(obj("label" to "A"), obj("label" to "B"))),
             )))
 

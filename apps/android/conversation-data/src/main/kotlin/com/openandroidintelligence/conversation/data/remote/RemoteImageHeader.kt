@@ -55,8 +55,24 @@ private fun DataInputStream.pngHeader(): RemoteImageHeader {
     if (readInt() != 13) throw IOException("IMAGE_FORMAT_UNSUPPORTED")
     expect("IHDR")
     val header = RemoteImageHeader("image/png", readInt(), readInt())
-    skipSegment(9)
+    val depth = readUnsignedByte()
+    val type = readUnsignedByte()
+    val compression = readUnsignedByte()
+    val filter = readUnsignedByte()
+    val interlace = readUnsignedByte()
+    if (!validPngDepth(type, depth) || compression != 0 || filter != 0 || interlace !in 0..1) {
+        throw IOException("IMAGE_FORMAT_UNSUPPORTED")
+    }
+    // 原图直发时统一核对各块的校验码。
+    skipSegment(4)
     return header
+}
+
+private fun validPngDepth(type: Int, depth: Int): Boolean = when (type) {
+    0 -> depth in listOf(1, 2, 4, 8, 16)
+    2, 4, 6 -> depth == 8 || depth == 16
+    3 -> depth in listOf(1, 2, 4, 8)
+    else -> false
 }
 
 private fun DataInputStream.little16(): Int = readUnsignedByte() + (readUnsignedByte() shl 8)
@@ -137,22 +153,6 @@ internal fun RemoteImageHeader.requireImageData(bytes: ByteArray) {
         else -> false
     }
     if (!valid) throw IOException("IMAGE_FORMAT_UNSUPPORTED")
-}
-
-private fun java.nio.ByteBuffer.hasPngFrame(): Boolean {
-    if (limit() < 33) return false
-    position(33)
-    var image = false
-    while (remaining() >= 12) {
-        val length = int
-        val tag = int
-        if (length !in 0..remaining() - 4) return false
-        // IDAT 包含像素数据，IEND 标记最后一个块。
-        if (tag == 0x49444154 && length > 0) image = true
-        if (tag == 0x49454e44) return length == 0 && image
-        position(position() + length + 4)
-    }
-    return false
 }
 
 private fun java.nio.ByteBuffer.hasWebpFrame(): Boolean {

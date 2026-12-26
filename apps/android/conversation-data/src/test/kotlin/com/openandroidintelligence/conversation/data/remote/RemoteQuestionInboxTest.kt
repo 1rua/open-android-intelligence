@@ -33,6 +33,17 @@ class RemoteQuestionInboxTest {
         RemoteQuestionUpdate.Present(key, form, canSubmit = true, canCancel = !nextTurn,
             nextTurn = nextTurn, respond = respond)
 
+    @Test fun `宿主回传已答结果也不能把敏感选项写入卡片`() {
+        val inbox = RemoteQuestionInbox { 10L }
+        val secret = form.copy(questions = listOf(form.questions.single().copy(isSecret = true)))
+        val request = offer { RemoteQuestionResult.ANSWERED }.copy(form = secret)
+        inbox.accept("thread", request, "turn")
+        inbox.accept("thread", RemoteQuestionUpdate.Ended(key, AgentQuestionState.ANSWERED, answers), "turn")
+        val card = inbox.observe("thread").value.single()
+        assertEquals(AgentQuestionState.ANSWERED, card.state)
+        assertTrue(card.answers.isEmpty())
+    }
+
     @Test fun `重复帧保留同一张卡和提交权且明确失败可以重试`() = runTest {
         val inbox = RemoteQuestionInbox { 10L }
         val flow = inbox.observe("会话一")

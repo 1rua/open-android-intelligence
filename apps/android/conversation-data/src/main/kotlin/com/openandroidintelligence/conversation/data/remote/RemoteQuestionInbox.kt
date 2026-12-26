@@ -28,7 +28,7 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
     )
 
     private class Attempt(
-        val action: AgentQuestionAction,
+        val answers: List<AgentQuestionAnswer>,
         val nextTurn: Boolean,
         val respond: suspend (AgentQuestionAction) -> RemoteQuestionResult,
     )
@@ -191,7 +191,9 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
             val card = entry.card
             if (!allowedAction(card, action)) return false
             val offer = entry.offer?.respond ?: return false
-            val attempt = Attempt(action, card.nextTurn, offer)
+            // 原始回答仅交给请求，等待回执时也不把敏感内容保留在卡片或尝试记录中。
+            val answers = (action as? AgentQuestionAction.Answer)?.answers.orEmpty()
+            val attempt = Attempt(card.form.displayAnswers(answers), card.nextTurn, offer)
             entry.attempt = attempt
             entry.card = card.copy(state = AgentQuestionState.SUBMITTING, canSubmit = false, canCancel = false, retryableError = false)
             session.publish()
@@ -199,7 +201,7 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
         }
         val result = runCatching {
             // 发起 RPC 前再次核对选中会话和连接身份。
-            if (isCurrent()) attempt.respond(attempt.action) else RemoteQuestionResult.RETRY
+            if (isCurrent()) attempt.respond(action) else RemoteQuestionResult.RETRY
         }.getOrElse { failure ->
             if (failure is CancellationException) {
                 complete(session, entry, attempt, RemoteQuestionResult.UNKNOWN)
@@ -237,7 +239,7 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
     private fun completeClosed(entry: Entry, attempt: Attempt, result: RemoteQuestionResult) {
         val neutralClose = entry.card.state == AgentQuestionState.CLOSED
         if (result == RemoteQuestionResult.ANSWERED && (neutralClose || entry.turnCancelled)) {
-            entry.finish(AgentQuestionState.ANSWERED, attempt.answers())
+            entry.finish(AgentQuestionState.ANSWERED, attempt.answers)
         } else if (result == RemoteQuestionResult.CANCELLED && neutralClose) {
             entry.finish(AgentQuestionState.CANCELLED)
         }
@@ -245,7 +247,7 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
 
     private fun applyAnswer(entry: Entry, attempt: Attempt, result: RemoteQuestionResult) {
         when (result) {
-            RemoteQuestionResult.ANSWERED -> entry.finish(AgentQuestionState.ANSWERED, attempt.answers())
+            RemoteQuestionResult.ANSWERED -> entry.finish(AgentQuestionState.ANSWERED, attempt.answers)
             RemoteQuestionResult.CANCELLED -> entry.finish(AgentQuestionState.CANCELLED)
             RemoteQuestionResult.CLOSED -> entry.finish(AgentQuestionState.CLOSED)
             RemoteQuestionResult.RECEIVED -> entry.card = entry.card.copy(state = AgentQuestionState.RECEIVED)
@@ -295,11 +297,9 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
     ) {
         offer = null
         this.withdrawn = withdrawn
-        card = card.copy(state = state, canSubmit = false, canCancel = false, answers = answers,
+        card = card.copy(state = state, canSubmit = false, canCancel = false, answers = card.form.displayAnswers(answers),
             retryableError = false, deadlineAtMillis = null, replyUnsupported = false)
     }
-
-    private fun Attempt.answers() = (action as? AgentQuestionAction.Answer)?.answers.orEmpty()
 
     private companion object {
         val definitiveSuccess = setOf(RemoteQuestionResult.ANSWERED, RemoteQuestionResult.CANCELLED)

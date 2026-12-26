@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.catch
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+private const val ACP_SESSION_COMMANDS = "dsh/sessionCommands"
 private const val ACP_SESSION_LIST_MAX = 100
 private const val ACP_SESSION_OFFSET_MAX = 100_000
 private val unavailableAcpMethods = setOf("METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND")
@@ -91,7 +93,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     ): JsonValue {
         val timeout = when (method) {
             "session/prompt" -> 10 * 60_000L
-            "session/load", "dsh/sessionHistory", "dsh/sessionModels", "dsh/sessionCommands", ACP_SESSION_MODES -> 150_000L
+            "session/load", "dsh/sessionHistory", "dsh/sessionModels", ACP_SESSION_COMMANDS, ACP_SESSION_MODES -> 150_000L
             ACP_SELECT_PERMISSION, "dsh/selectModel", ACP_SET_MODE, "session/fork" -> 270_000L
             else -> 30_000L
         }
@@ -314,6 +316,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
             selectPermission = methods?.contains(ACP_SELECT_PERMISSION) == true,
             sessionModes = methods?.contains(ACP_SESSION_MODES) == true,
             setMode = methods?.contains(ACP_SET_MODE) == true,
+            sessionCommands = methods?.contains(ACP_SESSION_COMMANDS),
         )
         permissions.negotiate(negotiated)
         negotiated
@@ -344,11 +347,15 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override suspend fun commands(sessionId: String?): AgentCommandCatalog {
         if (sessionId == null || SessionCapability.COMMANDS !in capabilities) return RemoteCommandCatalog.empty
         val catalog = catalog(sessionId)
+        // 草稿可能先于权限面板读取目录，复用同一次协商，区分接口缺失和真实拒绝。
+        val methods = if (currentCoroutineContext()[DraftCommandRead] != null) negotiateMethods() else permissions.methods
+        if (methods?.sessionCommands == false) return catalog.snapshots.value
         val order = catalog.beginRead()
-        val queried = RemoteCommandCatalog.optional("dsh/sessionCommands") {
-            val response = call("dsh/sessionCommands", obj("sessionId" to sessionId, "backend" to backend))
-            RemoteCommandCatalog.decode(RemoteCommandCatalog.checkedReply(response))
+        suspend fun query(): AgentCommandCatalog {
+            val response = call(ACP_SESSION_COMMANDS, obj("sessionId" to sessionId, "backend" to backend))
+            return RemoteCommandCatalog.decode(RemoteCommandCatalog.checkedReply(response))
         }
+        val queried = if (methods?.sessionCommands == true) query() else RemoteCommandCatalog.optional(ACP_SESSION_COMMANDS, ::query)
         return catalog.recordQuery(order, queried)
     }
 

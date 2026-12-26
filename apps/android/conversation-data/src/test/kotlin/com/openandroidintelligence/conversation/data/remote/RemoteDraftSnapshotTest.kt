@@ -3,6 +3,7 @@ package com.openandroidintelligence.conversation.data.remote
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.remote.AgentEndpoint
+import com.openandroidintelligence.conversation.remote.ModelKey
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import java.io.IOException
@@ -33,6 +34,76 @@ class RemoteDraftSnapshotTest : RemoteRepositoryFixture() {
 
     private fun TestScope.repository() = RemoteConversationRepository(host, workspace, backgroundScope, { null },
         draftSettings = RemoteDraftSettings(journal))
+
+    @Test fun `改选写盘失败后再次降低权限不得发送此前未保存的高权限`() = runTest {
+        val repo = repository()
+        try {
+            repo.metadata.rememberPermission(standardPermissionState())
+            repo.metadata.selectDraftPermission("workspace-write")
+            repo.captureDraftCreationSettings("attempt")
+            reject = true
+            assertFailsWith<RemoteRpcException> { repo.createConversation(scope, "attempt") }
+            reject = false
+            repo.metadata.selectDraftPermission("danger-full-access")
+            journal.failNext = true
+            val failure = assertFailsWith<RemoteSessionException> { repo.createConversation(scope, "attempt") }
+            assertEquals("LOCAL_SAVE_FAILED", failure.code)
+            assertEquals("danger-full-access", repo.metadata.draftPermission?.currentPreset)
+            repo.metadata.selectDraftPermission("workspace-write")
+            val id = repo.createConversation(scope, "attempt").id.value
+            repo.submitMessage(id, OutgoingMessage(ClientMessageId("retry"), "retry"))
+            runCurrent()
+            assertEquals(listOf("workspace-write"), confirmed)
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test fun `同页失败后只改模型保留原权限并在下次创建前写入新模型`() = runTest {
+        val repo = repository()
+        try {
+            val initial = RemoteModelSelection(ModelKey("first", "hermes"))
+            val latest = RemoteModelSelection(ModelKey("second", "hermes"))
+            repo.metadata.rememberPermission(standardPermissionState())
+            repo.metadata.selectDraftPermission("workspace-write")
+            repo.metadata.selectDraftModel(initial)
+            repo.captureDraftCreationSettings("attempt")
+            reject = true
+            assertFailsWith<RemoteRpcException> { repo.createConversation(scope, "attempt") }
+            assertEquals("workspace-write", repo.metadata.draftPermission?.currentPreset)
+            repo.metadata.selectDraftModel(latest)
+            val retry = repo.reserveDraftCreation(stillOwnsDraft = { true })
+            assertFailsWith<RemoteRpcException> {
+                retry.createConversation(scope, "attempt") {
+                    assertEquals(RemoteDraftSettings.Selection(latest, "workspace-write"), journal.entries["creation:attempt"])
+                }
+            }
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test fun `同一创建号再次捕获覆盖已落盘权限且空捕获不会抹掉新选择`() = runTest {
+        val repo = repository()
+        try {
+            repo.metadata.rememberPermission(standardPermissionState())
+            repo.metadata.selectDraftPermission("danger-full-access")
+            repo.captureDraftCreationSettings("first")
+            reject = true
+            assertFailsWith<RemoteRpcException> { repo.createConversation(scope, "first") }
+            repo.metadata.selectDraftPermission("workspace-write")
+            repo.captureDraftCreationSettings("first")
+            assertNull(repo.metadata.draftPermission?.currentPreset)
+            repo.captureDraftCreationSettings("first")
+            reject = false
+            val id = repo.createIsolatedConversation(scope, "first").id.value
+            repo.submitMessage(id, OutgoingMessage(ClientMessageId("retry"), "retry"))
+            runCurrent()
+            assertEquals(listOf("workspace-write"), confirmed)
+        } finally {
+            repo.close()
+        }
+    }
 
     @Test fun `发送前写盘遇到一次故障也不能用另页高权限覆盖原稿限制`() = runTest {
         val repo = repository()

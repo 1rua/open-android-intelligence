@@ -33,7 +33,9 @@ internal data class DraftSelection(
     val revision: Long = 0,
     val creating: Boolean = false,
     val creationId: String? = null,
-)
+) {
+    val hasChoice get() = model != null || permission != null
+}
 
 /** 工作区只共享目录与显式预选，不共享会话的运行状态、任务或团队。 */
 class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcConnectionScope) {
@@ -59,7 +61,9 @@ class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcC
     fun rememberPermission(permission: SessionPermissionState?) {
         if (permission == null || !permission.supported) return
         if (permission.options.isEmpty() && permission.currentPreset.isNullOrBlank()) return
-        permissionState.value = permission.copy(busy = false, error = null)
+        // 仅显示在已有会话上的当前模式没有写入能力，不得进入草稿预选。
+        val writable = permission.options.filterNot { it.displayOnly }
+        permissionState.value = permission.copy(options = writable, busy = false, error = null)
     }
 
     // 已有会话的选择只属于原会话。草稿可复用全部目录，但不能把旧权限伪装成新会话的授权。
@@ -108,9 +112,8 @@ class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcC
     }
 
     /** 旧创建结束时只释放自己的选择，下一页已经取得独立的代次。 */
-    internal fun finish(reserved: DraftSelection, restore: Boolean, creationId: String?): Boolean {
-        val next = if (restore) reserved.copy(creating = false, creationId = creationId)
-            else DraftSelection(revision = reserved.revision)
+    internal fun finish(reserved: DraftSelection, restore: DraftSelection?): Boolean {
+        val next = restore?.copy(revision = reserved.revision, creating = false) ?: DraftSelection(revision = reserved.revision)
         return draft.compareAndSet(reserved, next)
     }
 }

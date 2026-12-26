@@ -37,7 +37,8 @@ internal suspend fun RemoteConversationRepository.stopGeneration(
     if (SessionCapability.CANCEL !in carrier.capabilities) return CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
     val target = projection(conversationId)
     if (cancelUndispatchedTurn(conversationId, generationId, target)) {
-        scope.launch { retryPendingDeliveries(conversationId) }
+        // 队尾重开订阅也可能被拒绝，复用保留队首和重试提示的异常处理。
+        scheduleDeliveryRetry(conversationId)
         return CancelGenerationResult(CancelGenerationOutcome.CANCELLED)
     }
     if (carrier.backend == "codex") awaitNativeCancellationIdentity(conversationId, generationId, target)

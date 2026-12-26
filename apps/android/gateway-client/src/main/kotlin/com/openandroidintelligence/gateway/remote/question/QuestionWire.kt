@@ -72,6 +72,7 @@ private fun questionItem(
         prompt = prompt,
         title = row.text("header") ?: row.text("title"),
         detail = row.text("detail"),
+        isSecret = row.flag("isSecret") == true,
         options = options,
         multiple = row.flag("multiSelect") == true || (dialect == QuestionDialect.ACP && row.flag("allowMultiple") == true),
         allowsCustom = !fixedChoices && (row.flag("allowsCustom") ?: row.flag("allowCustom") ?: other ?: true),

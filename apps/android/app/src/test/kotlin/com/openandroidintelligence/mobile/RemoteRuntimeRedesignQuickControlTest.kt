@@ -4,6 +4,7 @@ import android.app.Application
 import com.openandroidintelligence.conversation.remote.SessionTaskStatus
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcDiagnostic
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
@@ -41,14 +42,18 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport() {
-    @Test fun `创建超时后原草稿重发仍先确认已展示的只读权限`() = runBlocking {
+    @Test fun `创建超时后原草稿重发仍先确认已展示的只读权限`() = verifyRetry("read-only", "RPC_TIMEOUT")
+    @Test fun `同页创建被拒后改选只读并重发不沿用旧的读写权限`() = verifyRetry("workspace-write", "CREATE_REJECTED")
+
+    private fun verifyRetry(initial: String, error: String) = runBlocking {
         val failed = CompletableDeferred<Unit>()
         val sent = CompletableDeferred<Unit>()
         connection.harnessPermissionProjection = { current -> obj("currentValue" to current, "options" to
             listOf("read-only", "workspace-write").map { obj("value" to it, "name" to it) }) }
         connection.chatReply = { method, _ -> when (method) {
             "session/create" -> {
-                if (failed.complete(Unit)) throw RemoteRpcException("RPC_TIMEOUT", com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome.UNKNOWN)
+                val outcome = if (error == "RPC_TIMEOUT") RemoteDeliveryOutcome.UNKNOWN else RemoteDeliveryOutcome.REJECTED
+                if (failed.complete(Unit)) throw RemoteRpcException(error, outcome)
                 obj("sessionId" to "retry")
             }
             "session/prompt" -> obj("accepted" to true).also { sent.complete(Unit) }
@@ -58,10 +63,11 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         awaitQuick { it.snapshot.permission?.options?.any { option -> option.value == "read-only" } == true }
         val controller = requireNotNull(runtime.controller.value)
         controller.createThread()
-        runtime.selectPermissionPreset("read-only").finish()
+        runtime.selectPermissionPreset(initial).finish()
         controller.editDraft("retry")
         controller.sendDraft()
         withTimeout(TEST_TIMEOUT) { failed.await(); controller.state.first { it.draft == "retry" && !it.creatingThread } }
+        if (initial != "read-only") runtime.selectPermissionPreset("read-only").finish()
         assertEquals("read-only", runtime.quickControlState.value.snapshot.permission?.currentPreset)
         controller.sendDraft()
         withTimeout(TEST_TIMEOUT) { sent.await() }
@@ -70,8 +76,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         assertTrue(calls.indexOfFirst { it.endpoint == "commands/execute" } < calls.indexOfFirst { it.endpoint == "session/prompt" })
     }
 
-    @Test
-    fun `按宿主能力动态发现真实后端并排除协议扩展和保留名`(): Unit = runBlocking {
+    @Test fun `按宿主能力动态发现真实后端并排除协议扩展和保留名`(): Unit = runBlocking {
         val valid = listOf("cursor", "antigravity", "pi", "opencode", "claude", "hermes", "kimi", "New_1", "x".repeat(32))
         val invalid = listOf("codex", "HARNESS", "acp", "constructor", "toString", "valueOf", "hasOwnProperty",
             "__proto__", "prototype", "invalid.id", "-agent", "x".repeat(33), "transfer", "workspace-files", "terminal")
@@ -94,8 +99,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         assertTrue(prefetchCarriers(noTransport).isEmpty())
     }
 
-    @Test
-    fun `会话快照和控制流同步任务及权限且草稿状态独立`(): Unit = runBlocking {
+    @Test fun `会话快照和控制流同步任务及权限且草稿状态独立`(): Unit = runBlocking {
         openPrimary()
         val channel = connection.channel(PRIMARY)
         val controller = requireNotNull(runtime.controller.value)
@@ -129,8 +133,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
             channel.calls.single { it.endpoint == "commands/execute" }.args)
     }
 
-    @Test
-    fun `权限切换中收到新目录再收到仅模式推送时无目录的成功回执保留新选项`() = runBlocking {
+    @Test fun `权限切换中收到新目录再收到仅模式推送时无目录的成功回执保留新选项`() = runBlocking {
         openPrimary()
         val channel = connection.channel(PRIMARY)
         val control = channel.awaitStream("session/control")
@@ -172,8 +175,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         }
     }
 
-    @Test
-    fun `首次进入会话时稍后返回的权限目录也能显示全部选项`(): Unit = runBlocking {
+    @Test fun `首次进入会话时稍后返回的权限目录也能显示全部选项`(): Unit = runBlocking {
         val catalogRequested = CompletableDeferred<Unit>()
         val releaseCatalog = CompletableDeferred<Unit>()
         connection.harnessPermissionProjection = { obj("currentValue" to "read-only") }
@@ -207,8 +209,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         assertTrue(channel.calls.none { it.endpoint == "commands/execute" })
     }
 
-    @Test
-    fun `初始已知当前权限但首次读目录暂不可用时主动补查`(): Unit = runBlocking {
+    @Test fun `初始已知当前权限但首次读目录暂不可用时主动补查`(): Unit = runBlocking {
         var attempts = 0
         connection.harnessPermissionProjection = { obj("currentValue" to it) }
         connection.harnessPermissionCatalog = {
@@ -222,8 +223,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         assertTrue(connection.channel(PRIMARY).calls.none { it.endpoint == "commands/execute" })
     }
 
-    @Test
-    fun `切换失败保留等待期间补齐的目录与已确认模式`(): Unit = runBlocking {
+    @Test fun `切换失败保留等待期间补齐的目录与已确认模式`(): Unit = runBlocking {
         val releaseCatalog = CompletableDeferred<Unit>()
         val selecting = CompletableDeferred<Unit>()
         val reject = CompletableDeferred<Unit>()
@@ -269,8 +269,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         }
     }
 
-    @Test
-    fun `迁移提示未报告权限时由后续控制流补齐目录且实时模式继续更新`(): Unit = runBlocking {
+    @Test fun `迁移提示未报告权限时由后续控制流补齐目录且实时模式继续更新`(): Unit = runBlocking {
         val baselineReady = CompletableDeferred<Unit>()
         val catalogStarted = CompletableDeferred<Unit>()
         val releaseCatalog = CompletableDeferred<Unit>()
@@ -319,8 +318,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         assertTrue(channel.calls.none { it.endpoint == "commands/execute" })
     }
 
-    @Test
-    fun `团队切换和子会话预览独立于主会话 切线程释放旧订阅`(): Unit = runBlocking {
+    @Test fun `团队切换和子会话预览独立于主会话 切线程释放旧订阅`(): Unit = runBlocking {
         openPrimary()
         val channel = connection.channel(PRIMARY)
         val controller = requireNotNull(runtime.controller.value)
@@ -357,8 +355,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         assertEquals(SessionQuickControlState(), runtime.quickControlState.value)
     }
 
-    @Test
-    fun `ACP 协商后展示权限入口 历史回填预设且宿主拒绝后可重试`(): Unit = runBlocking {
+    @Test fun `ACP 协商后展示权限入口 历史回填预设且宿主拒绝后可重试`(): Unit = runBlocking {
         connection.primaryCapabilities = setOf("agent.acp.v1", "agent.acp.pi.v1")
         val historyRequested = CompletableDeferred<Unit>()
         val releaseHistory = CompletableDeferred<Unit>()
@@ -397,8 +394,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         assertEquals(3, channel.calls.count { it.endpoint == "dsh/selectPermission" })
     }
 
-    @Test
-    fun `Codex 投影更新任务及只读团队且权限切换忙碌时保留已确认值`(): Unit = runBlocking {
+    @Test fun `Codex 投影更新任务及只读团队且权限切换忙碌时保留已确认值`(): Unit = runBlocking {
         openPrimary(backend = "codex", session = CODEX_SESSION)
         val initial = awaitQuick { it.snapshot.permission?.supported == true }
         assertNull(initial.snapshot.permission?.currentPreset)

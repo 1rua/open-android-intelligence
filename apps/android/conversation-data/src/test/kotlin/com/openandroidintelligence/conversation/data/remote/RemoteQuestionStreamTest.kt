@@ -32,11 +32,21 @@ import org.junit.Test
 class RemoteQuestionStreamTest {
     private val local = RemoteLocalIds.encode("thread")
 
-    @Test fun `首帧明确绑定轮次的 ACP 问答只能由同轮结束帧关闭`() = runTest {
+    @Test fun `首帧明确绑定轮次的 ACP 问答只能由同轮结束帧关闭`() = checkAcpTurn(withText = false)
+
+    @Test fun `ACP 正文先到后提问仍只按显式绑定的轮次关闭`() = checkAcpTurn(withText = true)
+
+    private fun checkAcpTurn(withText: Boolean) = runTest {
         val host = Host()
         val repo = repository(AcpSessionCarrier(host, "antigravity"))
         try {
             repo.timeline(local, PageRequest())
+            if (withText) {
+                host.frame("agent.acp", "session/update", obj("sessionId" to "thread", "update" to obj(
+                    "sessionUpdate" to "agent_message_chunk", "turnId" to "turn_a",
+                    "content" to obj("type" to "text", "text" to "first"))))
+                runCurrent()
+            }
             host.ask("agent.acp", turn = "turn_a")
             runCurrent()
             val cards = repo.observeAgentQuestions(local)
@@ -191,6 +201,29 @@ class RemoteQuestionStreamTest {
             runCurrent()
             assertEquals(AgentQuestionState.CLOSED, repo.observeAgentQuestions(local).first().single().state)
             assertEquals("next", repo.generationSnapshot.value.generationId)
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test fun `敏感答案只随回执请求发送且不进入已答卡片或调试文本`() = runTest {
+        val host = Host()
+        val repo = repository(CodexSessionCarrier(host))
+        try {
+            repo.timeline(local, PageRequest())
+            host.frame("codex.app", "item/tool/requestUserInput", obj("threadId" to "thread", "requestHandle" to "secret",
+                "questions" to listOf(obj("id" to "key", "question" to "Key?", "isSecret" to true),
+                    obj("id" to "name", "question" to "Name?"))))
+            runCurrent()
+            val cards = repo.observeAgentQuestions(local)
+            val name = AgentQuestionAnswer("name", customText = "guest")
+            val action = AgentQuestionAction.Answer(listOf(AgentQuestionAnswer("key", customText = "private-value"), name))
+            assertTrue(repo.submitQuestionAction(local, cards.first().single().id, action))
+            val result = cards.first().single()
+            assertEquals(AgentQuestionState.ANSWERED, result.state)
+            assertTrue(host.responses.single().second.toString().contains("private-value"))
+            assertEquals(listOf(name), result.answers)
+            assertTrue("private-value" !in result.toString())
         } finally {
             repo.close()
         }

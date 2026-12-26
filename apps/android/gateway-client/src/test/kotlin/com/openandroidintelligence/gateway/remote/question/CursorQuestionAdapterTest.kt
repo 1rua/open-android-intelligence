@@ -27,13 +27,15 @@ class CursorQuestionAdapterTest {
         for (method in methods) {
             val body = obj("questions" to listOf(
                 obj("prompt" to "目标", "options" to listOf(obj("id" to "one", "label" to "第一项")), "isOther" to false),
-                obj("id" to "notes", "question" to "备注", "options" to null),
+                obj("id" to "notes", "question" to "备注", "options" to null, "isSecret" to true),
             ))
             val params = obj("sessionId" to SESSION, "requestHandle" to method, "request" to body)
             val card = requireNotNull(adapter.acceptLive(obj("method" to method, "params" to params)))
             assertEquals("acp:antigravity:approval:$method", card.key)
             val (choice, text) = card.form.questions
             assertFalse(choice.allowsCustom || choice.multiple)
+            assertFalse(choice.isSecret)
+            assertTrue(text.isSecret)
             assertTrue(text.allowsCustom)
             val answer = AgentQuestionAction.Answer(listOf(
                 AgentQuestionAnswer(choice.id, listOf("one")), AgentQuestionAnswer(text.id, customText = "补充说明"),
@@ -51,6 +53,7 @@ class CursorQuestionAdapterTest {
         fun frame(extra: Pair<String, Any>) = obj("method" to "ask_question", "params" to obj(
             "sessionId" to SESSION, "requestHandle" to HANDLE, "question" to "继续？", extra,
         ))
+        assertEquals(true, adapter.acceptLive(frame("isSecret" to true))?.form?.questions?.single()?.isSecret)
         assertEquals("turn_a", adapter.acceptLive(frame("turnId" to "turn_a"))?.turnId)
         assertNull(adapter.acceptLive(frame("turnId" to " ")))
         assertNull(adapter.acceptLive(frame("turnId" to 1)))

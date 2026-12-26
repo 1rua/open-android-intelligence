@@ -116,6 +116,7 @@ internal suspend fun RemoteRuntime.reconcileActiveNotifications(repo: RemoteConv
             Unit
         }) {
             val snapshot = repo.fetchReconciliationSnapshot(request.session.target.conversationId)
+            if (!canReconcile(repo, key)) return
             nativeConversationNotifications.reconcile(
                 request,
                 snapshot.activeGenerationId?.let { it to "running" },
@@ -127,7 +128,8 @@ internal suspend fun RemoteRuntime.reconcileActiveNotifications(repo: RemoteConv
 }
 
 private fun RemoteRuntime.canReconcile(repo: RemoteConversationRepository, key: EndpointKey) =
-    networkConnected && repository === repo && repo.workspace.endpoint.key == key
+    networkConnected && repository === repo && repo.workspace.endpoint.key == key &&
+        (workspaceContext.value.activeWorkspace ?: key) == key
 
 internal fun RemoteRuntime.runtimeOnAppStarting() {
     historyPrefetch?.appVisible = true
@@ -188,10 +190,14 @@ internal fun RemoteRuntime.runtimeOnAppForegrounded() {
     requestImmediateDataReconnect(ReconnectReason.APP_FOREGROUND)
     refreshRuntimeNotifications()
     refreshBackgroundWork(foregrounded = true)
-    val currentRepo = repository
-    val currentSelected = workspaceContext.value.activeWorkspace ?: currentRepo?.workspace?.endpoint?.key
-    if (networkConnected && currentRepo != null && currentSelected != null && nativeConversationNotifications.hasPendingReconciliation()) {
-        scope.launch { reconcileActiveNotifications(currentRepo, currentSelected) }
+    val currentRepo = repository ?: return
+    val currentSelected = workspaceContext.value.activeWorkspace ?: currentRepo.workspace.endpoint.key
+    // 即使只是检查待核对状态也可能等待后台通知处理。切换仓储或工作区后放弃旧请求。
+    scope.launch(Dispatchers.IO) {
+        if (!canReconcile(currentRepo, currentSelected)) return@launch
+        if (nativeConversationNotifications.hasPendingReconciliation()) {
+            reconcileActiveNotifications(currentRepo, currentSelected)
+        }
     }
 }
 

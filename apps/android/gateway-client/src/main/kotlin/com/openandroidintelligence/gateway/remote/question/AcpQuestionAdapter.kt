@@ -46,7 +46,8 @@ class AcpQuestionAdapter(
         if (!textOnly) return decodeQuestionForm(body, QuestionDialect.ACP)
         val prompt = body.text("question") ?: body.text("prompt") ?: return null
         return AgentQuestionForm(title = body.text("title"),
-            questions = listOf(AgentQuestionItem(id = "q-1", prompt = prompt, detail = body.text("detail"))))
+            questions = listOf(AgentQuestionItem(id = "q-1", prompt = prompt, detail = body.text("detail"),
+                isSecret = body.flag("isSecret") == true)))
     }
 
     private suspend fun respond(

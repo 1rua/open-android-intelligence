@@ -1,26 +1,10 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
-import com.openandroidintelligence.conversation.ports.AgentMessageStatus
-import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
-import com.openandroidintelligence.conversation.ports.MessageBatch
-import com.openandroidintelligence.conversation.ports.PendingDelivery
-import com.openandroidintelligence.conversation.ports.PendingDeliveryState
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
-import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
-import com.openandroidintelligence.conversation.ports.OutgoingMessage
-import com.openandroidintelligence.conversation.ports.RecoveryDispatch
-import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
-import com.openandroidintelligence.conversation.remote.AgentEndpoint
-import com.openandroidintelligence.conversation.remote.BackendId
-import com.openandroidintelligence.conversation.remote.EndpointKey
-import com.openandroidintelligence.conversation.remote.RemoteLocalIds
-import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
+import com.openandroidintelligence.conversation.ports.*
+import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
-import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
+import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.ByteArrayOutputStream
 import java.util.Base64
@@ -28,6 +12,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -40,6 +25,32 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CodexQueuedDispatchTest {
+    @Test fun `停止首条后队尾开流被拒仍保留且可手动重试`() = runTest {
+        val host = Host(PauseAt.FIRST_RESUME)
+        val repo = repository(host)
+        val tail = OutgoingMessage(ClientMessageId("tail"), "tail", delivery = MessageDeliveryMode.QUEUE)
+        try {
+            repo.submitMessage(conversationId, OutgoingMessage(ClientMessageId("first"), "first"))
+            runCurrent()
+            assertTrue(host.paused.isCompleted)
+            repo.submitMessage(conversationId, tail)
+            host.closeStream()
+            runCurrent()
+            host.rejectOpen = true
+            assertEquals(CancelGenerationOutcome.CANCELLED, repo.tryStopCurrent().getOrThrow().outcome)
+            runCurrent()
+            assertEquals(listOf(tail.clientMessageId), repo.queuedIds())
+            assertEquals(true, repo.streamFailureDetail.first()?.canRetry)
+            host.rejectOpen = false
+            repo.retryPendingDeliveries(conversationId)
+            runCurrent()
+            assertEquals(listOf("tail"), host.promptTexts())
+        } finally {
+            host.resume.complete(Unit)
+            repo.close()
+        }
+    }
+
     @Test fun `Codex 恢复线程时停止立即撤销准备且不启动也不中断原生轮次`() = runTest {
         val host = Host(PauseAt.FIRST_RESUME)
         val repo = repository(host)
@@ -401,6 +412,9 @@ class CodexQueuedDispatchTest {
         val paused = CompletableDeferred<Unit>()
         val resume = CompletableDeferred<Unit>()
         var timeout: String? = null
+        var rejectOpen = false
+        suspend fun closeStream() = events.emit(RemoteRpcEvent("codex.app.stream.closed",
+            obj("streamId" to streamId, "reason" to "completed")))
         val prompts = mutableListOf<List<JsonValue>>()
         val steers = mutableListOf<JsonValue>()
         val interrupts = mutableListOf<String>()
@@ -408,7 +422,10 @@ class CodexQueuedDispatchTest {
         fun promptTexts() = prompts.map { it.first().requiredText("text") }
 
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue = when (method) {
-            "codex.app.stream.open" -> obj().also { streamId = params.requiredText("streamId") }
+            "codex.app.stream.open" -> obj().also {
+                if (rejectOpen) throw RemoteRpcException("METHOD_NOT_ALLOWED", RemoteDeliveryOutcome.REJECTED)
+                streamId = params.requiredText("streamId")
+            }
             "codex.app.stream.close" -> obj()
             "codex.app.call" -> call(params)
             else -> transfer(method, params)

@@ -313,14 +313,14 @@ class RemoteCommandCatalogTest {
             val observed = async { repo.commandCatalog.observe("work", null).first() }
             val fetched = async { repo.commandCatalog.get("work", "zh-CN", null) }
             runCurrent()
-            assertEquals(listOf("dsh/sessionList", "dsh/sessionCommands"), host.calls)
+            assertEquals(listOf("dsh/sessionList", "initialize", "dsh/sessionCommands"), host.calls)
             assertEquals(false, fetched.isCompleted)
             assertEquals(0L, testScheduler.currentTime)
             gate.complete(Unit)
             assertEquals(observed.await(), fetched.await())
             assertEquals(listOf("/inspect", "\$build"), observed.await().commands.map { it.command })
             assertEquals(observed.await(), repo.commandCatalog.get("work", "zh-CN", null))
-            assertEquals(2, host.calls.size)
+            assertEquals(3, host.calls.size)
         } finally {
             gate.complete(Unit)
             repo.close()
@@ -480,6 +480,7 @@ class RemoteCommandCatalogTest {
         private suspend fun acpCall(params: JsonValue): JsonValue {
             val args = params.at("params") ?: error("缺少 ACP 请求参数")
             return when (params.text("method")) {
+                "initialize" -> obj("capabilities" to obj())
                 "session/new" -> onNew(args)
                 "dsh/sessionCommands" -> onCommands(args)
                 "dsh/sessionList" -> obj("items" to sessionsByPath[args.text("path")].orEmpty().map {

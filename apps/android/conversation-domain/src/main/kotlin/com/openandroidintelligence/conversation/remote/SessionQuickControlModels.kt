@@ -114,6 +114,8 @@ data class PermissionPresetOption(
     val description: String? = null,
     /** 非空时仅允许走原生模式通路，权限预设走各载体的预设通路。 */
     val nativeModeId: String? = null,
+    /** 宿主只报告当前值、尚未提供可选目录时，仅供原会话显示。 */
+    val displayOnly: Boolean = false,
 )
 
 /** 会话权限控制的当前状态。 */

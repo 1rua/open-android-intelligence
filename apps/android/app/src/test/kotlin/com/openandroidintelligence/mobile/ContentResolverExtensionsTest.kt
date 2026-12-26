@@ -18,7 +18,9 @@ import com.openandroidintelligence.mobile.util.ContentResolverExtensions
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.util.Base64
+import java.util.zip.CRC32
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
@@ -103,6 +105,52 @@ class ContentResolverExtensionsTest {
             "maxImagePixels" to 100, "maxImageDimension" to 12, "mediaTypes" to types,
         )
         return HarnessSessionCarrier(E2ERpcChannel(setOf("harness.remote.v3"), limits))
+    }
+
+    @Test
+    fun `PNG 颜色类型非法时即使块校验码正确也在选图时拒绝`() {
+        val invalid = changedPng(25, 1)
+        assertNull(BitmapFactory.decodeByteArray(invalid, 0, invalid.size))
+        assertUnsupportedPng(invalid)
+    }
+
+    @Test
+    fun `PNG 位深组合压缩过滤交错字段和压缩内容都要合法`() {
+        for ((index, value) in listOf(24 to 4, 26 to 1, 27 to 1, 28 to 2, 41 to 0)) {
+            assertUnsupportedPng(changedPng(index, value))
+        }
+    }
+
+    private fun changedPng(index: Int, value: Int) = png.copyOf().apply {
+        this[index] = value.toByte()
+        val offset = if (index < 29) 8 else 33
+        val data = ByteBuffer.wrap(this)
+        val size = data.getInt(offset) + 4
+        val crc = CRC32().apply { update(data.array(), offset + 4, size) }
+        data.putInt(offset + 4 + size, crc.value.toInt())
+    }
+
+    private fun assertUnsupportedPng(bytes: ByteArray) {
+        val uri = register("corrupt.png", bytes)
+        val error = assertThrows(IOException::class.java) { ContentResolverExtensions.resolveAttachment(resolver, uri) }
+        assertEquals("IMAGE_FORMAT_UNSUPPORTED", error.message)
+    }
+
+    @Test
+    fun `合法大尺寸 PNG 通过选图并原样进入发送载荷`() = runTest {
+        val image = Bitmap.createBitmap(4096, 1024, Bitmap.Config.ARGB_8888)
+        val output = ByteArrayOutputStream()
+        try {
+            check(image.compress(Bitmap.CompressFormat.PNG, 100, output))
+        } finally {
+            image.recycle()
+        }
+        val original = output.toByteArray()
+        val selected = ContentResolverExtensions.resolveAttachment(resolver, register("large.png", original))
+        assertArrayEquals(original, selected.contentSource.openStream().use { it.readBytes() })
+        val carrier = CodexSessionCarrier(E2ERpcChannel(setOf("codex.appserver.v1")))
+        val block = backgroundScope.prompt(carrier, selected)
+        assertArrayEquals(original, Base64.getDecoder().decode(JsonFields.string(block, "data")))
     }
 
     @Test

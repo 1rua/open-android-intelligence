@@ -7,6 +7,13 @@ data class AgentQuestionForm(
     val title: String? = null,
     val questions: List<AgentQuestionItem>,
 ) {
+    /** 摘要只保留本问卷明确允许展示的题目，选项身份也可能包含敏感内容。 */
+    fun displayAnswers(answers: List<AgentQuestionAnswer>): List<AgentQuestionAnswer> {
+        if (answers.isEmpty()) return emptyList()
+        val visible = questions.filterNot { it.isSecret }.mapTo(hashSetOf()) { it.id }
+        return answers.filter { it.questionId in visible }
+    }
+
     /** 每题的选项身份独立校验，文本和单选项只保留一种作答方式。 */
     fun accepts(answers: List<AgentQuestionAnswer>): Boolean {
         if (questions.isEmpty() || answers.size != questions.size) return false
@@ -24,6 +31,8 @@ data class AgentQuestionItem(
     val options: List<AgentQuestionOption> = emptyList(),
     val multiple: Boolean = false,
     val allowsCustom: Boolean = true,
+    /** 只允许在回答请求中传递该题答案，禁止进入展示、持久化摘要和日志。 */
+    val isSecret: Boolean = false,
 ) {
     internal fun accepts(answer: AgentQuestionAnswer): Boolean {
         val selected = answer.selectedOptionIds
@@ -42,7 +51,10 @@ data class AgentQuestionAnswer(
     val questionId: String,
     val selectedOptionIds: List<String> = emptyList(),
     val customText: String? = null,
-)
+) {
+    // 独立的回答不知道题目是否敏感，调试文本始终省略答案。
+    override fun toString() = "AgentQuestionAnswer(questionId=$questionId)"
+}
 
 sealed interface AgentQuestionAction {
     data class Answer(val answers: List<AgentQuestionAnswer>) : AgentQuestionAction

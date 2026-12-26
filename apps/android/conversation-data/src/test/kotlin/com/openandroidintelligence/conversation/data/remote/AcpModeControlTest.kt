@@ -84,6 +84,12 @@ class AcpModeControlTest : RemoteRepositoryFixture() {
         val current = requireNotNull(carrier.readQuickControlSnapshot(session).permission)
         assertEquals("review", current.currentPreset)
         assertEquals("review", current.options.single { it.value == current.currentPreset }.nativeModeId)
+        val metadata = WorkspaceMetadata(host.scope)
+        metadata.rememberPermission(current)
+        metadata.selectDraftPermission("review")
+        assertEquals(standardPermissionState(), metadata.draftPermission)
+        metadata.selectDraftPermission("workspace-write")
+        assertEquals("workspace-write", metadata.draftPermission?.currentPreset)
         // 展示已确认的当前值不代表宿主也允许主动切到这个值。
         val unlisted = assertFailsWith<RemoteSessionException> { carrier.selectPermissionPreset(session, "review") }
         assertEquals("REMOTE_INVALID_PERMISSION_PRESET", unlisted.code)
