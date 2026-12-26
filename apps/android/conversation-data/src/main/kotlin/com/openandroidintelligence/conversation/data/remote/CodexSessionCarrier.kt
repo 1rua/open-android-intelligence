@@ -184,7 +184,7 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     internal suspend fun workspaceSkills(cwd: String?): AgentCommandCatalog {
         if (SessionCapability.SKILL_COMMANDS !in capabilities) return RemoteCommandCatalog.empty
         val params = if (cwd == null) obj() else obj("cwds" to listOf(cwd))
-        return RemoteCommandCatalog.optional {
+        return RemoteCommandCatalog.optional("skills/list") {
             RemoteCommandCatalog.decodeSkills(RemoteCommandCatalog.checkedReply(call("skills/list", params)))
         }
     }

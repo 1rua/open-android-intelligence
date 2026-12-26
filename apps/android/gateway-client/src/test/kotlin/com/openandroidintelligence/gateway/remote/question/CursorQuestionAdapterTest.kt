@@ -48,9 +48,12 @@ class CursorQuestionAdapterTest {
 
     @Test fun `ACP 拒绝错后端和冲突会话的请求`() {
         val adapter = AcpQuestionAdapter("pi", SESSION, Channel())
-        fun frame(extra: Pair<String, String>) = obj("method" to "ask_question", "params" to obj(
+        fun frame(extra: Pair<String, Any>) = obj("method" to "ask_question", "params" to obj(
             "sessionId" to SESSION, "requestHandle" to HANDLE, "question" to "继续？", extra,
         ))
+        assertEquals("turn_a", adapter.acceptLive(frame("turnId" to "turn_a"))?.turnId)
+        assertNull(adapter.acceptLive(frame("turnId" to " ")))
+        assertNull(adapter.acceptLive(frame("turnId" to 1)))
         assertNull(adapter.acceptLive(frame("backend" to "other")))
         assertNull(adapter.acceptLive(frame("threadId" to "other")))
     }

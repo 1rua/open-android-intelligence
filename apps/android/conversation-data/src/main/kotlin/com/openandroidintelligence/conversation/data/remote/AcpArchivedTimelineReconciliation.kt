@@ -192,11 +192,14 @@ internal class PriorStreamEvidence {
     }
 }
 
-/** 整轮核对成功后，只将阅读身份交给唯一承接实时正文的归档行。 */
+/** 整轮核对成功后，按归档顺序移交阅读身份。任一正文行已有独立身份时整组保留。 */
 private fun RemoteTimelineProjection.retainReplyIdentity(live: TimelineMessage, body: List<TimelineMessage>) {
     val client = live.clientMessageId ?: return
     val text = live.visibleBody().takeIf { it.isNotBlank() } ?: return
-    val saved = body.singleOrNull { it.visibleBody() == text } ?: return
-    if (saved.clientMessageId != null || saved.localPlaceholder) return
-    rows[saved.id] = saved.copy(clientMessageId = client, contentRevision = nextRevision())
+    val segments = body.filter { it.visibleBody().isNotEmpty() }
+    if (segments.any { it.clientMessageId != null || it.localPlaceholder }) return
+    if (segments.joinToString("") { it.visibleBody() } != text) return
+    for (saved in segments) {
+        rows[saved.id] = saved.copy(clientMessageId = client, contentRevision = nextRevision())
+    }
 }

@@ -2,6 +2,8 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
+import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PageRequest
@@ -38,6 +40,30 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class HarnessQueuedDispatchTest {
+    @Test fun `Harness 首发选模型时停止只撤销本轮且不再写权限或正文`() = runTest {
+        val host = Host(PauseAt.MODEL)
+        val repo = repository(host)
+        try {
+            repo.metadata.rememberPermission(standardPermissionState())
+            repo.metadata.selectDraftModel(selection)
+            repo.metadata.selectDraftPermission("danger-full-access")
+            val scope = ConversationScope("profile", "endpoint", "account", "install")
+            val id = repo.createConversation(scope, "first").id.value
+            val receipt = repo.submitMessage(id, OutgoingMessage(ClientMessageId("first"), "first"))
+            runCurrent()
+            assertTrue(host.paused.isCompleted)
+            val stop = repo.cancelGeneration(id, requireNotNull(receipt.generationId), "stop")
+            host.resume.complete(Unit)
+            runCurrent()
+            assertEquals(CancelGenerationOutcome.CANCELLED, stop.outcome)
+            assertEquals(listOf("session/create", "session/selectModel"), host.calls)
+            assertTrue(host.prompts.isEmpty())
+        } finally {
+            host.resume.complete(Unit)
+            repo.close()
+        }
+    }
+
     @Test fun `引导排队等发送权时换轮则不写入且正常清理分片`() = runTest {
         for (chunked in listOf(false, true)) {
             val host = Host()
@@ -313,6 +339,7 @@ class HarnessQueuedDispatchTest {
         private lateinit var followId: String
         val paused = CompletableDeferred<Unit>()
         val resume = CompletableDeferred<Unit>()
+        val calls = mutableListOf<String>()
         val prompts = mutableListOf<JsonValue>()
         val transfers = mutableMapOf<String, ByteArrayOutputStream>()
 
@@ -347,8 +374,12 @@ class HarnessQueuedDispatchTest {
         }
 
         private suspend fun call(envelope: JsonValue): JsonValue {
+            calls += envelope.requiredText("endpoint")
+            if (calls.last() == "commands/execute") return obj("ok" to true, "value" to obj("result" to obj("kind" to "error")))
             val request = checkNotNull(envelope.at("payload")?.at("args")?.at("request"))
             val value = when (val endpoint = envelope.text("endpoint")) {
+                "session/create" -> obj("sessionId" to sessionId)
+                "session/cancel" -> obj("accepted" to true)
                 "session/page" -> obj("cursor" to 0, "records" to emptyList<JsonValue>())
                 "session/selectModel" -> obj("selected" to request).also { pause(PauseAt.MODEL) }
                 "session/prompt" -> {

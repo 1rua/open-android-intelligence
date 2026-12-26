@@ -37,6 +37,33 @@ class RemoteDraftCreationTest : RemoteRepositoryFixture() {
     private val model = RemoteModelSelection(ModelKey("chosen", "hermes"))
     private val permission = SessionPermissionState("old", listOf(PermissionPresetOption("safe", "safe")), supported = true)
 
+    @Test fun `点击发送冻结模型和只读权限且下一份草稿不能继承迟到附件的预选`() = runTest {
+        val host = DraftHost()
+        val repo = RemoteConversationRepository(host, workspace, backgroundScope, { null })
+        try {
+            repo.metadata.rememberPermission(host.options)
+            repo.metadata.rememberModels(RemoteModelCatalog(listOf(SessionModelOption(model.key, "chosen")), emptyMap()))
+            repo.metadata.selectDraftPermission("read-only")
+            repo.metadata.selectDraftModel(model)
+            repo.captureDraftCreationSettings("cc_a")
+            assertNull(repo.metadata.draftPermission?.currentPreset)
+            assertNull(repo.metadata.draftModels?.selected)
+            repo.metadata.enterDraft(discardPrevious = false)
+            val second = repo.createConversation(scope, "cc_b").id.value
+            repo.submitMessage(second, OutgoingMessage(ClientMessageId("b"), "b"))
+            runCurrent()
+            assertEquals(listOf("new-1:prompt"), host.calls)
+            repo.metadata.selectDraftPermission("danger-full-access")
+            val first = repo.createIsolatedConversation(scope, "cc_a").id.value
+            repo.submitMessage(first, OutgoingMessage(ClientMessageId("a"), "a"))
+            runCurrent()
+            assertEquals(listOf("new-1:prompt", "new-2:chosen", "new-2:read-only", "new-2:prompt"), host.calls)
+            assertEquals("danger-full-access", repo.metadata.draftPermission?.currentPreset)
+        } finally {
+            repo.close()
+        }
+    }
+
     @Test fun `当前草稿正在创建时独立创建仍能完成且不释放当前草稿锁`() = runTest {
         val started = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()

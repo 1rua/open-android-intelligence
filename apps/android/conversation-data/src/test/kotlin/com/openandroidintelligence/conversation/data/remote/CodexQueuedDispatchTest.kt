@@ -2,6 +2,11 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
+import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
+import com.openandroidintelligence.conversation.ports.MessageBatch
+import com.openandroidintelligence.conversation.ports.PendingDelivery
+import com.openandroidintelligence.conversation.ports.PendingDeliveryState
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.RecoveryDispatch
@@ -35,6 +40,71 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CodexQueuedDispatchTest {
+    @Test fun `Codex 恢复线程时停止立即撤销准备且不启动也不中断原生轮次`() = runTest {
+        val host = Host(PauseAt.FIRST_RESUME)
+        val repo = repository(host)
+        try {
+            repo.submitMessage(conversationId, OutgoingMessage(ClientMessageId("first"), "first"))
+            runCurrent()
+            assertTrue(host.paused.isCompleted)
+            val stop = async { repo.tryStopCurrent() }
+            runCurrent()
+            assertTrue(stop.isCompleted)
+            assertEquals(CancelGenerationOutcome.CANCELLED, stop.await().getOrThrow().outcome)
+            host.resume.complete(Unit)
+            runCurrent()
+            assertTrue(host.prompts.isEmpty())
+            assertTrue(host.interrupts.isEmpty())
+        } finally {
+            host.resume.complete(Unit)
+            repo.close()
+        }
+    }
+
+    @Test fun `Codex 恢复超时明确未派发且释放下一条`() = runTest { verifyTimeout("thread/resume", false) }
+
+    @Test fun `Codex 恢复线程自身的协程超时也释放当前占位`() = runTest { verifyTimeout("deadline", false) }
+
+    @Test fun `恢复稿在 Codex 恢复线程超时时明确未派发并携带原始详情`() = runTest {
+        val host = Host().apply { timeout = "thread/resume" }
+        val repo = repository(host)
+        try {
+            val error = assertFailsWith<RemoteSessionException> {
+                withContext(RecoveryDispatch { 1_000L }) {
+                    repo.submitMessage(conversationId, OutgoingMessage(ClientMessageId("restore"), "restore"))
+                }
+            }
+            assertTrue(error.confirmedNotDelivered)
+            assertEquals("RPC_TIMEOUT", error.failure?.code)
+            assertTrue(host.prompts.isEmpty())
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test fun `Codex 正文派发后回执超时保持结果未知并阻止自动重发`() = runTest { verifyTimeout("turn/start", true) }
+
+    private suspend fun TestScope.verifyTimeout(method: String, sent: Boolean) {
+        val host = Host().apply { timeout = method }
+        val failures = mutableListOf<PendingDelivery>()
+        val repo = repository(host, failures = failures)
+        try {
+            repo.submitMessage(conversationId, OutgoingMessage(ClientMessageId("first"), "first"))
+            runCurrent()
+            val failure = failures.single()
+            assertEquals("RPC_TIMEOUT", failure.failure?.code)
+            assertEquals(if (sent) "REMOTE_SUBMISSION_OUTCOME_UNKNOWN" else "REMOTE_SUBMISSION_NOT_SENT", failure.errorCode)
+            assertEquals(if (sent) PendingDeliveryState.OUTCOME_UNKNOWN else PendingDeliveryState.FAILED, failure.state)
+            host.timeout = null
+            val next = repo.submitMessage(conversationId, OutgoingMessage(ClientMessageId("next"), "next"))
+            runCurrent()
+            assertEquals(sent, next.delivery == MessageDeliveryMode.QUEUE)
+            assertEquals(listOf(if (sent) "first" else "next"), host.promptTexts())
+        } finally {
+            repo.close()
+        }
+    }
+
     @Test fun `断线第四秒恢复时遇到忙轮次 切走过期后也不能出队发送`() = runTest {
         val host = Host()
         val repo = repository(host)
@@ -83,6 +153,35 @@ class CodexQueuedDispatchTest {
             assertTrue(repo.queuedIds().isEmpty())
         } finally {
             gate.complete(Unit)
+            repo.close()
+        }
+    }
+
+    @Test fun `Codex 单条与合批均在派发前拒绝十七块并保留满额用户块`() = runTest {
+        val host = Host()
+        val repo = repository(host, deviceNameProvider = { "phone" })
+        val images = List(8) { "image-draft" }
+        val first = OutgoingMessage(ClientMessageId("one"), "one", images)
+        val second = OutgoingMessage(ClientMessageId("two"), "two", images)
+        try {
+            val batch = assertFailsWith<RemoteSessionException> {
+                repo.submitBatch(conversationId, MessageBatch("batch", listOf(first, second)))
+            }
+            val single = assertFailsWith<RemoteSessionException> {
+                repo.submitMessage(conversationId, first.copy(attachmentIds = images + images))
+            }
+            val expanded = assertFailsWith<RemoteSessionException> {
+                repo.submitMessage(conversationId, first.copy(attachmentIds = listOf("expanded")))
+            }
+            for (error in listOf(batch, single, expanded)) {
+                assertEquals("ATTACHMENT_COUNT_EXCEEDED", error.code)
+                assertTrue(error.confirmedNotDelivered)
+            }
+            assertTrue(host.prompts.isEmpty())
+            repo.submitMessage(conversationId, first.copy(text = "", attachmentIds = images + images))
+            runCurrent()
+            assertEquals(List(16) { "image" }, host.prompts.single().map { it.requiredText("type") })
+        } finally {
             repo.close()
         }
     }
@@ -187,18 +286,19 @@ class CodexQueuedDispatchTest {
             runCurrent()
             assertTrue(host.paused.isCompleted)
             assertEquals(listOf(tail.clientMessageId), repository.queuedIds())
-            val stop = async { repository.tryStopCurrent() }
-            runCurrent()
-            assertFalse(stop.isCompleted)
-
+            val oldGeneration = requireNotNull(repository.generationSnapshot.value.generationId)
             host.turn("started", "remote-turn")
             runCurrent()
             assertEquals("remote-turn", repository.generationSnapshot.value.generationId)
+            // 换轮后才到达的旧停止请求不能取消新轮，也不能移除原队首。
+            val stop = async { runCatching { repository.cancelGeneration(conversationId, oldGeneration, "stop") } }
+            runCurrent()
             host.resume.complete(Unit)
             runCurrent()
             assertEquals(listOf("previous"), host.promptTexts())
             assertEquals(listOf(head.clientMessageId, tail.clientMessageId), repository.queuedIds())
             assertTrue(stop.isCompleted)
+            assertEquals("STALE_GENERATION", (stop.await().exceptionOrNull() as? RemoteSessionException)?.code)
             assertTrue(host.interrupts.isEmpty())
 
             host.turn("completed", "remote-turn")
@@ -273,20 +373,24 @@ class CodexQueuedDispatchTest {
     private fun TestScope.repository(
         host: Host, statuses: MutableList<VerifiedConversationEvent.MessageStatus> = mutableListOf(),
         deviceNameProvider: (suspend () -> String)? = null,
+        failures: MutableList<PendingDelivery> = mutableListOf(),
     ): RemoteConversationRepository {
         val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(host.scope.origin), "account", "host", BackendId("codex"), "workspace")
         val workspace = RemoteWorkspace(AgentEndpoint(key, "fixture"), "workspace")
         return RemoteConversationRepository(CodexSessionCarrier(host), workspace, backgroundScope, { conversationId },
             attachmentContent = { _, draft ->
-                assertEquals("image-draft", draft)
-                listOf(image)
-            }, onEvent = { _, event -> if (event is VerifiedConversationEvent.MessageStatus) statuses += event },
+                if (draft == "expanded") List(16) { image }
+                else listOf(image).also { assertEquals("image-draft", draft) }
+            }, onEvent = { _, event ->
+                if (event is VerifiedConversationEvent.MessageStatus) statuses += event
+                if (event is VerifiedConversationEvent.PendingDeliveryUpdated) failures += event.delivery
+            },
             deviceNameProvider = deviceNameProvider)
     }
 
     private suspend fun RemoteConversationRepository.queuedIds() = pendingDeliveries(conversationId).map { it.clientMessageId }
 
-    private enum class PauseAt { RESUME, CHUNK, REPLY }
+    private enum class PauseAt { FIRST_RESUME, RESUME, CHUNK, REPLY }
 
     private class Host(private val step: PauseAt? = null) : RemoteRpcChannel {
         override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "connection", 1)
@@ -296,6 +400,7 @@ class CodexQueuedDispatchTest {
         private val chunks = mutableMapOf<String, ByteArrayOutputStream>()
         val paused = CompletableDeferred<Unit>()
         val resume = CompletableDeferred<Unit>()
+        var timeout: String? = null
         val prompts = mutableListOf<List<JsonValue>>()
         val steers = mutableListOf<JsonValue>()
         val interrupts = mutableListOf<String>()
@@ -330,18 +435,28 @@ class CodexQueuedDispatchTest {
             val params = requireNotNull(envelope.at("params"))
             assertEquals(threadId, params.requiredText("threadId"))
             return when (val method = envelope.requiredText("method")) {
-                "thread/resume" -> obj("thread" to obj("id" to threadId)).also { pause(PauseAt.RESUME) }
-                "turn/start" -> {
-                    val input = params.requiredArray("input")
-                    prompts += input
-                    if (prompts.size > 1) pause(PauseAt.REPLY)
-                    val text = input.first().requiredText("text").substringAfter("</device_context>\n\n")
-                    obj("turn" to obj("id" to "$text-turn", "status" to "inProgress"))
-                }
+                "thread/resume" -> resumeThread()
+                "turn/start" -> startTurn(params.requiredArray("input"))
                 "turn/steer" -> obj().also { steers += params }
                 "turn/interrupt" -> obj().also { interrupts += params.requiredText("turnId") }
                 else -> error("UNEXPECTED_CODEX_METHOD:$method")
             }
+        }
+
+        private suspend fun resumeThread(): JsonValue {
+            if (timeout == "deadline") kotlinx.coroutines.withTimeout(0L) { kotlinx.coroutines.awaitCancellation() }
+            if (timeout == "thread/resume") throw RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN)
+            if (step == PauseAt.FIRST_RESUME && paused.complete(Unit)) resume.await()
+            pause(PauseAt.RESUME)
+            return obj("thread" to obj("id" to threadId))
+        }
+
+        private suspend fun startTurn(input: List<JsonValue>): JsonValue {
+            prompts += input
+            if (timeout == "turn/start") throw RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN)
+            if (prompts.size > 1) pause(PauseAt.REPLY)
+            val text = input.first().text("text").orEmpty().substringAfter("</device_context>\n\n")
+            return obj("turn" to obj("id" to "$text-turn", "status" to "inProgress"))
         }
 
         private suspend fun pause(at: PauseAt) {

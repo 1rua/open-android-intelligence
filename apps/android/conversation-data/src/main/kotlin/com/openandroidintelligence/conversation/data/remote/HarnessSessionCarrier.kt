@@ -343,12 +343,12 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         if (sessionId == null || "harness.remote.v3" !in channel.capabilities) return RemoteCommandCatalog.empty
         return coroutineScope {
             val commands = async {
-                RemoteCommandCatalog.optional {
+                RemoteCommandCatalog.optional("commands/list") {
                     RemoteCommandCatalog.decode(invoke("commands/list", obj("agentId" to sessionId)))
                 }
             }
             // 两个入口参数不同，旧宿主可能只支持其中一个。
-            val skills = RemoteCommandCatalog.optional {
+            val skills = RemoteCommandCatalog.optional("skills/list") {
                 RemoteCommandCatalog.decodeSkills(invoke("skills/list", obj("request" to obj("sessionId" to sessionId))))
             }
             RemoteCommandCatalog.merge(commands.await(), skills)

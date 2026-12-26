@@ -37,6 +37,8 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
 
     private val journal = Mutex()
     private val pending = mutableMapOf<String, Pending>()
+    // 点击回调只移交内存快照。实际创建前在原有写入锁下落盘，避免主线程访问加密存储。
+    private val captured = mutableMapOf<String, DraftSelection>()
     private var loaded = storage == null
 
     /** 首次提交或改选时才读取加密记录。创建草稿页和切换工作区不做同步读写。 */
@@ -74,16 +76,35 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
         entry.lock.withLock { commit(id, entry, next) }
     }
 
-    /** 未知结果只按工作台持久化的创建请求号恢复，独立草稿不能读取其他请求的授权。 */
+    internal fun capture(metadata: WorkspaceMetadata, clientId: String) = synchronized(captured) {
+        val key = "creation:$clientId"
+        if (key !in captured) metadata.takeDraft(clientId)?.let { captured[key] = it.copy(creationId = clientId) }
+    }
+
+    internal fun snapshot(key: String) = synchronized(captured) { captured[key] }
+
+    /** 失败路径仅补写缺失的专属记录，不能用当前页的预选覆盖已有快照。 */
+    internal suspend fun retain(key: String, choice: DraftSelection) {
+        if (lookup(key) != null) return
+        val original = synchronized(captured) { captured.getOrPut(key) { choice.copy(creationId = key.removePrefix("creation:")) } }
+        bind(key, original)
+    }
+
+    /** 创建号独占点击时的预选，迟到附件、离页重试和重连均不得混入当前页面的选择。 */
     internal suspend fun forCreation(key: String, reserved: DraftSelection?): DraftSelection {
         val prior = lookup(key)?.selection
-        val choice = reserved?.takeIf { it.creationId == null || key == "creation:${it.creationId}" }
-        return DraftSelection(model = choice?.model ?: prior?.model, permission = choice?.permission ?: prior?.permission)
+        val id = key.removePrefix("creation:")
+        if (prior != null) return DraftSelection(prior.model, prior.permission, creationId = id)
+        snapshot(key)?.let {
+            bind(key, it)
+            return it
+        }
+        return reserved?.takeIf { it.creationId == null || it.creationId == id } ?: DraftSelection()
     }
 
     internal suspend fun completeCreation(id: String) {
-        val entry = lookup(id) ?: return
-        commit(id, entry, Selection(null, null))
+        lookup(id)?.let { commit(id, it, Selection(null, null)) }
+        synchronized(captured) { captured.remove(id) }
     }
 
     internal suspend fun <T> change(id: String, update: (Selection, T) -> Selection, operation: suspend () -> T): T {
@@ -228,7 +249,8 @@ fun RemoteConversationRepository.reserveDraftCreation(
             val key = "creation:$clientConversationId"
             var dispatched = false
             var created = false
-            var choice = reserved
+            // 读盘或保存可能先于 forCreation 返回而失败，清理时也要认准原稿。
+            var choice = draftSettings.snapshot(key) ?: reserved
             return runCatching {
                 current()
                 choice = draftSettings.forCreation(key, reserved)
@@ -240,20 +262,27 @@ fun RemoteConversationRepository.reserveDraftCreation(
             }.onFailure { failure ->
                 val unknown = dispatched && !created && !failure.creationRejected()
                 val owned = stillOwnsDraft?.invoke() ?: !unknown
-                val id = if (unknown) clientConversationId else reserved.creationId
-                if (metadata.finish(reserved, !created && owned, id) && owned) onSelectionChanged()
-                if (unknown) draftSettings.retainUnknownCreation(key, choice, failure)
+                val independent = choice.preserves(reserved)
+                val id = if (unknown && !independent) clientConversationId else reserved.creationId
+                val released = metadata.finish(reserved, independent || !created && owned, id)
+                if (released && owned) onSelectionChanged()
+                // 即使宿主明确拒绝，离页原稿也只能从创建号找回限制，不能按默认权限重试。
+                if (!created && (unknown || !owned || !released)) draftSettings.retainCreation(key, choice, failure)
             }.onSuccess {
-                metadata.finish(reserved, false, null)
+                metadata.finish(reserved, choice.preserves(reserved), reserved.creationId)
             }.getOrThrow()
         }
     }
 }
 
+/** 已有专属快照时，保留点击之后另外选入的模型或权限。 */
+private fun DraftSelection.preserves(reserved: DraftSelection) =
+    creationId != null && creationId != reserved.creationId && (reserved.model != null || reserved.permission != null)
+
 /** 请求已派发后即使离页取消也要保存原限制，写入故障不能覆盖取消信号。 */
-private suspend fun RemoteDraftSettings.retainUnknownCreation(key: String, choice: DraftSelection, failure: Throwable) {
+private suspend fun RemoteDraftSettings.retainCreation(key: String, choice: DraftSelection, failure: Throwable) {
     try {
-        withContext(NonCancellable) { bind(key, choice) }
+        withContext(NonCancellable) { retain(key, choice) }
     } catch (saveFailure: RemoteSessionException) {
         if (failure !is CancellationException) throw saveFailure
         failure.addSuppressed(saveFailure)

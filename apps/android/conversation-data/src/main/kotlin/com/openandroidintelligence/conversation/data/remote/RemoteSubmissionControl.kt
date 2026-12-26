@@ -29,6 +29,21 @@ internal suspend fun RemoteConversationRepository.awaitNativeCancellationIdentit
     current()
 }
 
+/** 仅已越过正文派发边界的轮次需要宿主中断。准备中的轮次在会话锁内撤销。 */
+internal suspend fun RemoteConversationRepository.stopGeneration(
+    conversationId: String, generationId: String, stopRequests: RemoteStopRequests,
+): CancelGenerationResult {
+    current()
+    if (SessionCapability.CANCEL !in carrier.capabilities) return CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
+    val target = projection(conversationId)
+    if (cancelUndispatchedTurn(conversationId, generationId, target)) {
+        scope.launch { retryPendingDeliveries(conversationId) }
+        return CancelGenerationResult(CancelGenerationOutcome.CANCELLED)
+    }
+    if (carrier.backend == "codex") awaitNativeCancellationIdentity(conversationId, generationId, target)
+    return stopRequests.interrupt(conversationId, generationId, target)
+}
+
 internal suspend fun RemoteConversationRepository.cancelUndispatchedTurn(id: String, generationId: String, target: RemoteTimelineProjection): Boolean =
     withSessionLock(id) {
         current()

@@ -114,10 +114,10 @@ private fun RemoteRootSideEffects(
 ) {
     val uiScope = rememberCoroutineScope()
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-        runtime.replyNotifications.refreshPermission()
+        runtime.refreshRuntimeNotifications()
     }
     LaunchedEffect(activeAccount) {
-        runtime.replyNotifications.refreshPermission()
+        runtime.refreshRuntimeNotifications()
         if (activeAccount != null && runtime.replyNotifications.enabled.value && runtime.replyNotifications.shouldRequestPermission()) {
             runtime.replyNotifications.markPermissionRequested()
             notifications.launch(Manifest.permission.POST_NOTIFICATIONS)

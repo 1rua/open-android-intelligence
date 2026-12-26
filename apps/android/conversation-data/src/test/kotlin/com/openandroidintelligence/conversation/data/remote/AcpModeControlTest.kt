@@ -69,6 +69,29 @@ class AcpModeControlTest : RemoteRepositoryFixture() {
         }
     }
 
+    @Test fun `双能力无目录时最新模式独立展示且仍可确认权限预设`() = runTest {
+        val host = Host(listOf("session/set_mode", "dsh/selectPermission"))
+        host.respond = { method, args ->
+            assertEquals("dsh/selectPermission", method)
+            obj("preset" to args.requiredText("preset"))
+        }
+        val carrier = host.carrier
+        assertEquals("workspace-write", carrier.selectPermissionPreset(session, "workspace-write").currentPreset)
+        backgroundScope.launch { carrier.follow(session).collect {} }
+        runCurrent()
+        host.update(obj("sessionUpdate" to "current_mode_update", "currentModeId" to "review"))
+        runCurrent()
+        val current = requireNotNull(carrier.readQuickControlSnapshot(session).permission)
+        assertEquals("review", current.currentPreset)
+        assertEquals("review", current.options.single { it.value == current.currentPreset }.nativeModeId)
+        // 展示已确认的当前值不代表宿主也允许主动切到这个值。
+        val unlisted = assertFailsWith<RemoteSessionException> { carrier.selectPermissionPreset(session, "review") }
+        assertEquals("REMOTE_INVALID_PERMISSION_PRESET", unlisted.code)
+        assertTrue(unlisted.confirmedNotDelivered)
+        assertTrue(current.options.containsAll(standardPermissionState().options))
+        assertEquals("workspace-write", carrier.selectPermissionPreset(session, "workspace-write").currentPreset)
+    }
+
     @Test fun `双能力会话加载前展示的权限与加载后原生模式分别走自己的写入方法`() = runTest {
         val host = Host(listOf("session/load", "session/set_mode", "dsh/selectPermission"))
         host.load = { obj("sessionId" to session, "modes" to obj("currentModeId" to "review", "availableModes" to modes)) }

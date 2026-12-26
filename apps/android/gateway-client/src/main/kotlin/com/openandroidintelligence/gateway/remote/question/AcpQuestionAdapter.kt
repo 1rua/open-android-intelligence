@@ -20,19 +20,24 @@ class AcpQuestionAdapter(
         val request = frame.field("frame") ?: frame
         if (!isStructuredQuestionMethod(request.text("method"))) return null
         val params = request.questionParams(sessionId) ?: return null
-        if (params.field("backend") != null && params.text("backend") != backend) return null
+        if (!params.validQuestionSource()) return null
         val handle = params.text("requestHandle") ?: return null
         val body = params.field("request") ?: params
         val textOnly = isTextQuestion(body.field("questions"))
         val form = decodeForm(body, textOnly) ?: return null
         return RemoteQuestionUpdate.Present(
             key = questionPrefix(backend) + handle,
+            turnId = params.text("turnId"),
             form = form,
             canSubmit = true,
             canCancel = true,
             respond = { action -> respond(handle, form, textOnly, action) },
         )
     }
+
+    // 显式轮次无效时不能降级绑定当前轮次，否则别轮终态可能关闭这张卡片。
+    private fun JsonValue.validQuestionSource() =
+        (field("backend") == null || text("backend") == backend) && (field("turnId") == null || text("turnId") != null)
 
     private fun isTextQuestion(items: JsonValue?) =
         items == null || (items is JsonValue.JArray && items.items.isEmpty())

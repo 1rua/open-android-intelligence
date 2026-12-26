@@ -113,20 +113,29 @@ class RemoteFollowHealthTest : RemoteRepositoryFixture() {
         }
     }
 
+    @Test fun 单次开流本机超时仅提示会话重试并保持连接在线() = runTest {
+        verifyOpeningFailure("RPC_TIMEOUT", sessionNotice = true)
+    }
+
     @Test fun 传输中断只令失败会话可重试并且重开成功清除故障() = runTest {
+        verifyOpeningFailure("TRANSPORT_CLOSED", sessionNotice = false)
+    }
+
+    private suspend fun TestScope.verifyOpeningFailure(code: String, sessionNotice: Boolean) {
         val channel = Channel()
         val repository = RemoteConversationRepository(CodexSessionCarrier(channel), workspace, backgroundScope, { a })
         val other = repository.openSurface { c }
         try {
             repository.timeline(a, PageRequest())
             channel.open = {
-                throw RemoteRpcException("TRANSPORT_CLOSED", RemoteDeliveryOutcome.UNKNOWN, RemoteRpcFailureOrigin.LOCAL_TRANSPORT)
+                throw RemoteRpcException(code, RemoteDeliveryOutcome.UNKNOWN, RemoteRpcFailureOrigin.LOCAL_TRANSPORT)
             }
             assertFailsWith<ConversationFailureException> { other.timeline(c, PageRequest()) }
             val detail = requireNotNull(other.streamFailureDetail.first())
             assertTrue(detail.canRetry)
-            assertFalse(detail.sessionNotice)
-            assertEquals(StreamHealth.FAILED, other.streamHealth.first())
+            assertEquals(code, detail.failure.code)
+            assertEquals(sessionNotice, detail.sessionNotice)
+            assertEquals(if (sessionNotice) StreamHealth.LIVE else StreamHealth.FAILED, other.streamHealth.first())
             assertEquals(StreamHealth.LIVE, repository.streamHealth.first())
             channel.open = {}
             other.timeline(c, PageRequest())

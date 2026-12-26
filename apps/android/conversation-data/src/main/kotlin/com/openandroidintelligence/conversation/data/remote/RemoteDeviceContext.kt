@@ -18,8 +18,8 @@ internal suspend fun RemoteConversationRepository.withDeviceContext(
     if (message.text.isNotEmpty() && (!isAcp || combined.length <= PROMPT_TEXT_LIMIT)) {
         return listOf(obj("type" to "text", "text" to combined)) + content.drop(1)
     }
-    // 已满的 ACP 请求保留正文与独立附件块，避免新增信息令整条消息被拒绝。
-    if (isAcp && content.size >= ACP_PROMPT_BLOCK_LIMIT) return content
+    // 用户块优先。设备信息需要另起一块时不能挤占最后一个名额。
+    if ((isAcp || carrier is CodexSessionCarrier) && content.size >= PROMPT_BLOCK_LIMIT) return content
     return listOf(obj("type" to "text", "text" to context)) + content
 }
 

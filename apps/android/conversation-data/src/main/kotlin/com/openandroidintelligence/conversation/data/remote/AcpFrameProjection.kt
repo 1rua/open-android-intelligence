@@ -10,11 +10,12 @@ internal fun RemoteTimelineProjection.projectAcpTasks(update: JsonValue, source:
 }
 
 internal fun RemoteTimelineProjection.projectAcpAssistantDelta(kind: String, text: String, source: Source): List<VerifiedConversationEvent> {
+    val boundary = finishAcpUserPrefix(source)
     // 已归档的工具保留原位置和迟到结果。后续正文另起同轮消息，不增加决策边界。
     if (!source.historical && rows[liveAcpMessage?.id]?.historySequence != null) liveAcpMessage = null
     val message = ensureAcpAssistantMessage(source)
     message.content.append(kind, text)
-    return upsertAcpAssistantContent(message, source)
+    return boundary + upsertAcpAssistantContent(message, source)
 }
 
 private fun RemoteTimelineProjection.upsertAcpAssistantContent(message: AcpAssistantMessage, source: Source): List<VerifiedConversationEvent> {
@@ -67,18 +68,29 @@ internal fun RemoteTimelineProjection.projectBufferedUsers(inputs: List<AcpDevic
 private fun RemoteTimelineProjection.projectUserBlocks(
     id: String, content: List<JsonValue>, source: Source, explicitTurn: String?,
 ): List<VerifiedConversationEvent> {
-    val echo = !source.historical && userEchoes.observeAcp(toolTurn, id, content)
-    val newUser = !echo && id !in rows
+    val echo = if (source.historical) AcpEchoMatch.NONE else userEchoes.observeAcp(toolTurn, id, content)
+    val newUser = id !in rows || liveAcpMessage?.pendingEchoId == id
     val events = upsertAcpUserContent(id, content, source)
-    return splitAcpOnUserMessage(newUser, events, explicitTurn, source) + events
+    if (!newUser || source.quickControlReplay || events.none { it is VerifiedConversationEvent.TimelineUpsert }) return events
+    return splitAcpOnUserMessage(id, echo, explicitTurn, source) + events
 }
 
 private fun RemoteTimelineProjection.splitAcpOnUserMessage(
-    newUser: Boolean, events: List<VerifiedConversationEvent>, turn: String?, source: Source,
+    id: String, echo: AcpEchoMatch, turn: String?, source: Source,
 ): List<VerifiedConversationEvent> {
-    if (!newUser || source.quickControlReplay || events.none { it is VerifiedConversationEvent.TimelineUpsert }) return emptyList()
-    val currentRow = rows[liveAcpMessage?.id] ?: return emptyList()
+    val message = liveAcpMessage ?: return emptyList()
+    val currentRow = rows[message.id] ?: return emptyList()
     if (turn != null && !matchesTurnIdentity(currentRow.generationId, turn)) return emptyList()
+    if (echo == AcpEchoMatch.NONE) return freezeAcpExecutionSegment(source.time)
+    message.pendingEchoId = id.takeIf { echo == AcpEchoMatch.PREFIX }
+    return emptyList()
+}
+
+/** 下一次工具调用或助手发言开始时，仍未拼成原稿的短输入按真实插话分段。 */
+private fun RemoteTimelineProjection.finishAcpUserPrefix(source: Source): List<VerifiedConversationEvent> {
+    val message = liveAcpMessage ?: return emptyList()
+    if (source.quickControlReplay || message.pendingEchoId == null) return emptyList()
+    if (!matchesTurnIdentity(rows[message.id]?.generationId, toolTurn)) return emptyList()
     return freezeAcpExecutionSegment(source.time)
 }
 
@@ -107,7 +119,7 @@ internal fun RemoteTimelineProjection.projectAcpTool(update: JsonValue, source: 
     } else if (!source.historical) {
         claimUnassignedAcpToolResult(id)
     }
-    return projectAcpToolCall(id, update, completed, source)
+    return finishAcpUserPrefix(source) + projectAcpToolCall(id, update, completed, source)
 }
 
 private fun RemoteTimelineProjection.claimUnassignedAcpToolResult(id: String) {
@@ -190,10 +202,11 @@ private fun RemoteTimelineProjection.finishLiveAcpTurn(
     if (resolveGeneration(id) != generationId) return recordTerminal(id, state, source, failure)
     // 旧用户输入先于失败终态显示，不能把刚刚确认归属的原稿当作新一轮问题。
     val pending = projectBufferedUsers(acpDeviceFragments.finish(source))
+    val boundary = finishAcpUserPrefix(source)
     val echo = userEchoes.finishAcp(id, previousGeneration)?.let { bindUserRequest(it.first, it.second) }.orEmpty()
     val diagnostic = recordTerminal(id, state, source, failure)
     unclaimedAcpResults.clear()
-    return pending + echo + finalizeStreaming("turn-end:${++liveSequence}", source, previousGeneration) + diagnostic
+    return pending + boundary + echo + finalizeStreaming("turn-end:${++liveSequence}", source, previousGeneration) + diagnostic
 }
 
 private fun RemoteTimelineProjection.bindLiveAcpTurnRequest(explicitId: String?, update: JsonValue, previousGeneration: String?) {

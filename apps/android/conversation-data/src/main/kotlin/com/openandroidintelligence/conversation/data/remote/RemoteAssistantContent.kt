@@ -320,5 +320,7 @@ internal fun assistantContentIsEmpty(
 
 /** 单条 ACP 聚合消息的位置与正文一起保存，实时流和历史各自维护当前段。 */
 internal class AcpAssistantMessage(val id: String, val timestamp: Long, val order: Long) {
+    // 只对当前助手段延后判定，决策或换轮结束该段时自动失效。
+    var pendingEchoId: String? = null
     val content = AssistantContent()
 }
