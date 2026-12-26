@@ -52,6 +52,30 @@ class TimelineTurnDedupTest {
     }
 
     @Test
+    fun `上一轮仅保留用户消息时新轮同文回显凭sentAfterSequence保留两条`() = runTest {
+        val archived = user("继续", 0L).copy(
+            id = "pi-history:2",
+            generationId = "pi-turn:1",
+            historySequence = 2L,
+        )
+        val nextEcho = user("继续", 10_000L).copy(
+            id = "remote-acp-user:2",
+            generationId = "acp-turn:2",
+            sentAfterSequence = 2L,
+        )
+        assertEquals(
+            listOf("pi-history:2", "remote-acp-user:2"),
+            rendered(archived, nextEcho, authoritativeMessageIds = true).map { it.key },
+        )
+        // 若边界小于归档序号，则非该归档之后的提问，仍按同轮临时回显收敛。
+        val sameRoundEcho = nextEcho.copy(sentAfterSequence = 1L)
+        assertEquals(
+            listOf("pi-history:2"),
+            rendered(archived, sameRoundEcho, authoritativeMessageIds = true).map { it.key },
+        )
+    }
+
+    @Test
     fun nativeUserIdsThatLookLikeLocalPrefixesRemainDifferentAcrossAnAnswer() = runTest {
         val first = user("第一问", 1_000L).copy(id = "local_shared")
         val answer = assistant("第一答", "native-answer", 1_500L)

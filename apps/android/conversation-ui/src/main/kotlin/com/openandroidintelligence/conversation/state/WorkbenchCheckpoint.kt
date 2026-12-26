@@ -17,10 +17,12 @@ internal data class CheckpointFailureNotice(
     val failure: Throwable,
 )
 
-/** 事件写盘重试持有的独立故障令牌；其他来源写盘失败后会立刻使其失效。 */
+/** 事件写盘重试持有的独立故障令牌；跨订阅交接保留事件身份与失败次数，异源故障会立刻使其失效。 */
 internal data class EventCommitFailureNotice(
     val token: Long,
     val notice: String,
+    val eventId: String = "",
+    val failures: Int = 1,
 )
 
 internal enum class PersistenceFailurePhase { CHECKPOINT_WRITE, CREATION_FLUSH, ATTACHMENT_ARCHIVE, EVENT_COMMIT }

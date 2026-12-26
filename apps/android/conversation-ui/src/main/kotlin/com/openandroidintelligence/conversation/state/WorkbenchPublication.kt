@@ -99,7 +99,7 @@ private fun WorkbenchSession.rememberOpeningPresentation(state: WorkbenchUiState
 }
 
 internal fun WorkbenchSession.hasRecoverableSubmissions(threadId: String?): Boolean =
-    recoveredAttachmentSubmissions.containsKey(threadId) ||
+    hasRecoveredSubmission(threadId) ||
         (threadId == null && failedDraftCreations.isNotEmpty()) ||
         waitingAttachmentSubmissions.values.any { it.submission.conversationId == threadId } ||
         frozenBatches.values.any { it.conversationId == threadId } ||

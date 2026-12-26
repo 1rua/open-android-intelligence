@@ -283,6 +283,48 @@ class WorkbenchDraftIsolationRecoveryTest {
         }
     }
 
+    @Test
+    fun `纯文字首发仍在建会话时新建下一页落盘保留甲原稿且成功后自动移除`() = runTest {
+        val repo = LazyCreationRepo()
+        val store = MemoryStore()
+        val first = newController(repo, upload = null, store = store)
+        val gate = CompletableDeferred<Unit>()
+        repo.pauseNextCreate = gate
+        val clientA: String
+        val creationA: String
+        try {
+            runCurrent()
+            first.startDraftThread("work")
+            first.editDraft("甲在途纯文字原稿")
+            clientA = requireNotNull(first.enqueueDraft())
+            runCurrent()
+            creationA = repo.creations.single()
+
+            // 暂停甲创建期间新建乙并输入正文，强制落盘检查点。
+            first.startDraftThread("home")
+            first.editDraft("乙草稿内容")
+            first.flushPendingPersistence()
+            val saved = requireNotNull(store.checkpoint)
+            assertEquals("乙草稿内容", saved.draft)
+            val keptA = saved.failedDraftCreations.single { it.submission.clientMessageId == clientA }
+            assertEquals("甲在途纯文字原稿", keptA.submission.text)
+            assertEquals(creationA, keptA.creationClientId)
+            assertEquals("work", keptA.targetFolderId)
+            // 创建中尚未结束，同进程内禁止误重试或取回覆盖乙。
+            assertFalse(first.restoreFailedDraftCreation(clientA))
+
+            // 若宿主随后成功回包并落盘 LocalSendAtom，则自动移除该恢复记录。
+            gate.complete(Unit)
+            runCurrent()
+            first.flushPendingPersistence()
+            assertTrue(store.checkpoint?.failedDraftCreations.orEmpty().none { it.submission.clientMessageId == clientA })
+            assertEquals("乙草稿内容", first.state.value.draft)
+        } finally {
+            gate.complete(Unit)
+            first.close()
+        }
+    }
+
     private fun TestScope.captureFailedDraft(
         controller: WorkbenchController,
         repo: LazyCreationRepo,

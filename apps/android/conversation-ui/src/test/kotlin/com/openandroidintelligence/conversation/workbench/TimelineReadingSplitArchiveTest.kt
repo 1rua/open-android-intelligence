@@ -105,6 +105,33 @@ class TimelineReadingSplitArchiveTest {
         assertNull(reading.visibleOffset(segB))
     }
 
+    @Test
+    fun `重复字拆分读到第2字时两段可见偏移严格为1和1`() {
+        val mark = placeholderMark("remote-stream:dup", clientId = "c1", text = "哈哈哈哈", offset = 2)
+        val reading = TimelineReadingPlayback(ConversationReadingProgress(listOf(mark))) { _, _ -> }
+        val segA = entry("msg-dup-a", "哈", clientId = "c1")
+        val segB = entry("msg-dup-b", "哈哈哈", clientId = "c1")
+        val prepared = reading.prepare(listOf(user("u1", "问"), segA, segB))
+
+        assertEquals(listOf(1, 1), listOf(reading.visibleOffset(segA), reading.visibleOffset(segB)))
+        assertEquals(1, prepared.single { it.key == "msg-dup-b" }.presentation?.resumeOffset)
+    }
+
+    @Test
+    fun `首段确认排版后再次准备时间线仍保留尾段续读偏移`() {
+        val mark = placeholderMark("remote-stream:abc", clientId = "c1", text = "ABC", offset = 2)
+        val reading = TimelineReadingPlayback(ConversationReadingProgress(listOf(mark))) { _, _ -> }
+        val segA = entry("msg-abc-a", "A", clientId = "c1")
+        val segB = entry("msg-abc-b", "BC", clientId = "c1")
+        val rows = listOf(user("u1", "问"), segA, segB)
+        reading.prepare(rows)
+        reading.drawn(segA, 1)
+
+        val reprised = reading.prepare(rows)
+        assertEquals(1, reprised.single { it.key == "msg-abc-b" }.presentation?.resumeOffset)
+        assertEquals(1, reading.visibleOffset(segB))
+    }
+
     private fun placeholderMark(key: String, clientId: String, text: String, offset: Int) = ReplyReadingMark(
         key = key,
         generationId = "gen-1",

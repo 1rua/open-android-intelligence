@@ -42,6 +42,8 @@ internal data class DraftSubmission(
     val draftTargetFolderId: String? = null,
     /** 离页失败原稿重试时携带的原创建请求号，用于恢复远端持久化预选。 */
     val creationClientId: String? = null,
+    /** 点击发送时固化的句中点选命令/技能快照，防止后续编辑或合批丢失命令身份。 */
+    val selectedCommand: SelectedDraftCommand? = null,
 )
 
 /** 判断该提交是否仍归属于当前页面上下文，防止两份空白草稿互串状态。 */

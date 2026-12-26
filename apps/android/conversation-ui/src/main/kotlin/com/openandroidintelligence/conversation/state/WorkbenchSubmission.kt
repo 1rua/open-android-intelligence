@@ -13,7 +13,6 @@ import com.openandroidintelligence.conversation.model.LocalSubmissionState
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.model.TimelineAttachment
-import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.MessageAcceptance
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
@@ -28,19 +27,9 @@ import kotlinx.coroutines.launch
 private fun WorkbenchSession.resolveCommandWithFallback(
     text: String,
     initialCommand: MessagePart.Command?,
+    selectedCommand: SelectedDraftCommand?,
 ): MessagePart.Command? = initialCommand?.takeIf { it.catalogVersion != null }
-    ?: resolveSubmittedCommand(text, mutableState.value.catalog)
-
-/** 当提交文本（忽略前导空白）以 `/` 或 `$` 开头时，构造命令元数据供后端与上下文识别。 */
-internal fun resolveSubmittedCommand(
-    text: String,
-    catalog: Loadable<AgentCommandCatalog>,
-): MessagePart.Command? {
-    val trimmed = text.trimStart()
-    if (!trimmed.startsWith("/") && !trimmed.startsWith("$")) return null
-    val catalogVersion = (catalog as? Loadable.Ready)?.value?.version
-    return MessagePart.Command(rawText = trimmed, catalogVersion = catalogVersion)
-}
+    ?: resolveSubmittedCommand(text, mutableState.value.catalog, selectedCommand)
 
 internal fun WorkbenchSession.submitVerifiedSubmission(submission: DraftSubmission, drafts: Map<String, AttachmentDraft>): Job? {
     val remoteIds = verifiedIds(submission, drafts) ?: return null
@@ -81,7 +70,7 @@ private class SubmissionAttempt(
 ) {
     private val sourceEpoch = session.threadEpoch
     // 在派发协程与首发建会话协程排队前先捕获当前目录版本，防止 bindFirstMessage 重置目录为 Loading。
-    private val initialCommand = resolveSubmittedCommand(submission.text, session.mutableState.value.catalog)
+    private val initialCommand = resolveSubmittedCommand(submission.text, session.mutableState.value.catalog, submission.selectedCommand)
     // 在派发协程排队前固定本次首发与创建请求号容器；离页重试与晚到附件走独立创建。
     private val creationAttemptRef = CreationAttemptRef()
     private val creation = resolveSubmissionCreation(session, submission, creationAttemptRef)
@@ -113,7 +102,7 @@ private class SubmissionAttempt(
         if (!prepareTarget(target)) return@with
         val attachments = submissionDisplayAttachments(submission, drafts)
         val entry = localEntry(target, attachments)
-        val command = resolveCommandWithFallback(submission.text, initialCommand)
+        val command = resolveCommandWithFallback(submission.text, initialCommand, submission.selectedCommand)
         val message = OutgoingMessage(
             ClientMessageId(entry.key.removePrefix("local_")),
             submission.text,
@@ -166,9 +155,8 @@ private class SubmissionAttempt(
 
     private suspend fun prepareTarget(target: String): Boolean = with(session) {
         bindVerifiedSubmission(target, submission)
-        if (recoveredAttachmentSubmissions.values.any { it.clientMessageId == submission.clientMessageId }) {
-            recoveredAttachmentSubmissions.entries.removeAll { it.value.clientMessageId == submission.clientMessageId }
-            recoveredAttachmentSubmissions[target] = submission.copy(conversationId=target)
+        if (recoveredAttachmentSubmissions.containsKey(submission.clientMessageId)) {
+            recoveredAttachmentSubmissions[submission.clientMessageId] = submission.copy(conversationId = target)
         }
         submission.voiceAttempt?.conversationId = target
         hydrateSendAtoms(target)
@@ -216,7 +204,7 @@ private class SubmissionAttempt(
             )
         }
         flushPendingPersistence()
-        recoveredAttachmentSubmissions.entries.removeAll { it.value.clientMessageId == submission.clientMessageId }
+        recoveredAttachmentSubmissions.remove(submission.clientMessageId)
         confirmFailedDraftCreationPersisted(submission.clientMessageId)
         persistCheckpoint()
         archiveBeforeMessageSubmit(target,submission.attachmentIds)

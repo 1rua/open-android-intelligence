@@ -70,6 +70,8 @@ data class TimelineEntry(
         com.openandroidintelligence.conversation.model.ReplyPhase.UNKNOWN,
     val historySequence: Long? = null,
     val endsExecutionSegment: Boolean = false,
+    /** 临时用户回显所处归档边界：若归档用户行序号不大于此值，则为新一轮提问，禁止误合并。 */
+    val sentAfterSequence: Long? = null,
 ) {
     /** 是否包含原生或统一时间线中的工具调用步骤。 */
     val hasExecutionSteps: Boolean

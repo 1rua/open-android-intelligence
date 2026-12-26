@@ -173,6 +173,7 @@ internal fun WorkbenchSession.startDraftThread(folderId: String? = null) {
     val targetFolderId = folderId ?: mutableState.value.selectedFolderId
     // 已发送的草稿继续在原会话完成。下一个草稿只等它释放创建检查点，不能复用其会话身份。
     val previous = bootstrapJob?.takeIf { it.isActive }
+    preserveInFlightDraftCreation(previous)
     (repository as? DraftCreationSource)?.enterDraft(discardPrevious = previous != null)
     if (previous != null) {
         creationSendJob = previous
@@ -190,9 +191,12 @@ internal fun WorkbenchSession.startDraftThread(folderId: String? = null) {
     resetOpeningHistoryState()
     threadEpoch++
     activeThreadId = null
-    if (previous != null) composerDrafts.remove(null)
+    if (previous != null) {
+        composerDrafts.remove(null)
+        selectedDraftCommands.remove(null)
+    }
     val savedDraft = composerDrafts[null]
-    failedSubmission = recoveredAttachmentSubmissions[null]
+    failedSubmission = recoveredSubmissionFor(null)
     draftRevision = savedDraft?.revision ?: 0L
     publishDraftSession(targetFolderId, savedDraft)
     attachmentCoordinator?.let { coordinator ->

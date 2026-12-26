@@ -123,6 +123,7 @@ private fun hasDistinctNativeUserIds(first: TimelineEntry, second: TimelineEntry
 
 private fun sameEphemeralUserEcho(first: TimelineEntry, second: TimelineEntry, adjacent: Boolean): Boolean {
     if (!isComparableEchoPair(first, second)) return false
+    if (echoSentAfterArchive(first, second)) return false
     val firstGen = first.generationId?.takeIf(String::isNotBlank)
     val secondGen = second.generationId?.takeIf(String::isNotBlank)
     if (firstGen != null && firstGen == secondGen) {
@@ -131,6 +132,15 @@ private fun sameEphemeralUserEcho(first: TimelineEntry, second: TimelineEntry, a
     if (!adjacent || first.clientMessageId != null || second.clientMessageId != null) return false
     // 仅在相邻且至少一方带归档序号、且无两个冲突权威轮次 ID 时收敛无客户端 ID 的临时回显。
     return hasCompatibleArchiveTurn(first, second, firstGen, secondGen)
+}
+
+/** 临时回显明确晚于归档消息边界发出时，视为新一轮同文提问，绝不与旧归档用户行合并。 */
+private fun echoSentAfterArchive(first: TimelineEntry, second: TimelineEntry): Boolean {
+    val echo = if (isEphemeralUserEcho(first)) first else second
+    val archived = if (echo === first) second else first
+    val boundary = echo.sentAfterSequence ?: return false
+    val archivedSeq = archived.historySequence ?: return false
+    return archivedSeq <= boundary
 }
 
 private fun isComparableEchoPair(first: TimelineEntry, second: TimelineEntry): Boolean =

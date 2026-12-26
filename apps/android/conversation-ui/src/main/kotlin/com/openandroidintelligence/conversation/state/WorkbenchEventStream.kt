@@ -47,29 +47,47 @@ private suspend fun WorkbenchSession.retryStream(cause: Throwable): Boolean {
 }
 
 private suspend fun WorkbenchSession.applyWithCommitRetry(event: VerifiedConversationEvent, request: CoroutineScope) {
-    var storageFailures = 0
-    var activeFailureToken: Long? = null
+    val inherited = eventCommitFailureNotice?.takeIf { it.eventId == event.eventId }
+    var storageFailures = inherited?.failures ?: 0
+    var activeFailureToken: Long? = inherited?.token
     while (request.isActive) {
+        val alreadyHandledBefore = eventAlreadyHandled(event)
         val result = timelineLoadResult {
-            activeEventApplyCount.update { it + 1 }
-            try {
-                applyConversationEvent(event)
-            } finally {
-                activeEventApplyCount.update { (it - 1).coerceAtLeast(0) }
-            }
-            // 重试时投影可能已推进，仍须补齐落盘和标记。
-            if (storageFailures > 0 && event.eventId !in handledEventIds) commitHandledEvent(event.eventId)
+            applyEventAttempt(event, storageFailures)
         }
         val failure = result.exceptionOrNull()
         if (failure == null) {
-            // 瞬时落盘重试成功后立即恢复流健康态，并仅撤销本次重试仍持有的那条保存故障提示。
-            if (storageFailures > 0) recoverAfterCommitRetry(activeFailureToken)
+            val committed = !alreadyHandledBefore && event.eventId in handledEventIds
+            // 瞬时落盘重试或订阅重建后确认落盘成功，立即恢复权威流健康态并仅撤销仍归属本故障的提示。
+            commitRecoveryToken(event.eventId, storageFailures, activeFailureToken, committed)?.let(::recoverAfterCommitRetry)
             break
         }
         storageFailures++
-        activeFailureToken = reportEventFailure(failure, storageFailures)
+        activeFailureToken = reportEventFailure(event.eventId, failure, storageFailures)
         delay((250L shl (storageFailures - 1)).coerceAtMost(1000L))
     }
+}
+
+private suspend fun WorkbenchSession.applyEventAttempt(event: VerifiedConversationEvent, storageFailures: Int) {
+    activeEventApplyCount.update { it + 1 }
+    try {
+        applyConversationEvent(event)
+    } finally {
+        activeEventApplyCount.update { (it - 1).coerceAtLeast(0) }
+    }
+    // 重试时投影可能已推进，仍须补齐落盘和标记。
+    if (storageFailures > 0 && event.eventId !in handledEventIds) commitHandledEvent(event.eventId)
+}
+
+private fun WorkbenchSession.commitRecoveryToken(
+    eventId: String,
+    storageFailures: Int,
+    activeToken: Long?,
+    committed: Boolean,
+): Long? {
+    val pending = eventCommitFailureNotice
+    if (storageFailures > 0) return activeToken ?: pending?.token
+    return pending?.takeIf { committed || it.eventId == eventId }?.token
 }
 
 // 仅恢复到真实收集到的流健康态；仅当提示令牌仍归属本次事件重试时才清除 notice，绝不误清其他来源的同码故障。
@@ -91,13 +109,13 @@ private fun WorkbenchSession.recoverAfterCommitRetry(failureToken: Long?) {
     if (cleared && eventCommitFailureNotice?.token == failureToken) eventCommitFailureNotice = null
 }
 
-private fun WorkbenchSession.reportEventFailure(failure: Throwable, storageFailures: Int): Long? {
+private fun WorkbenchSession.reportEventFailure(eventId: String, failure: Throwable, storageFailures: Int): Long? {
     val retryable = failure is java.io.IOException && storageFailures < 4
     val notice = if (failure is java.io.IOException) "LOCAL_SAVE_FAILED:${errorCodeOf(failure)}" else "EVENT_APPLY_FAILED:${errorCodeOf(failure)}"
-    val token = if (failure is java.io.IOException) {
+    val token = if (retryable) {
         if (reportOtherPersistenceFailure(PersistenceFailurePhase.EVENT_COMMIT, failure)) {
             val nextToken = ++persistenceFailureNoticeToken
-            eventCommitFailureNotice = EventCommitFailureNotice(nextToken, notice)
+            eventCommitFailureNotice = EventCommitFailureNotice(nextToken, notice, eventId, storageFailures)
             nextToken
         } else null
     } else {
@@ -168,7 +186,7 @@ private fun WorkbenchSession.forgetDeletedConversation(id: String) {
     deletedThreads.add(id)
     timelineSnapshots.remove(scopeFactory() to id)
     composerDrafts.remove(id)
-    recoveredAttachmentSubmissions.remove(id)
+    removeRecoveredSubmissionsFor(id)
     waitingAttachmentSubmissions.entries.removeAll { it.value.submission.conversationId == id }
     sendAtomsByThread.remove(id)
     turnFailureRows.keys.removeAll { it.first == id }

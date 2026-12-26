@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.AttachmentState
 import com.openandroidintelligence.conversation.model.ComposerState
+import kotlinx.coroutines.Job
 
 /** 切走后首发创建失败而按提交身份保留的未送达原稿，保存原创建号以承接远端预选。 */
 internal data class FailedDraftCreation(
@@ -18,7 +19,7 @@ internal fun WorkbenchSession.savedFailedDraftCreations(): List<SavedFailedDraft
     failedDraftCreations.values.mapNotNull { failed ->
         failed.submission.toSavedSubmission()?.let { saved ->
             SavedFailedDraftCreation(
-                submission = saved.copy(conversationId = null),
+                submission = saved.copy(conversationId = null, creationClientId = failed.creationClientId),
                 attachments = failed.attachments,
                 errorCode = failed.errorCode,
                 targetFolderId = failed.submission.draftTargetFolderId,
@@ -55,6 +56,50 @@ internal fun WorkbenchSession.saveFailedDraftCreation(
         errorCode = errorCodeOf(cause),
         creationClientId = preservedCreationId,
     )
+}
+
+/** 切离仍在建会话的空白草稿前先固化未落盘的原稿，标记 retrying=true 防止误重试并在落盘后移除。 */
+internal fun WorkbenchSession.preserveInFlightDraftCreation(previousJob: Job?) {
+    if (previousJob == null || activeThreadId != null) return
+    val candidate = inFlightDraftCandidate() ?: return
+    val existing = failedDraftCreations[candidate.clientMessageId]
+    val preservedCreationId = candidate.creationClientId ?: bootstrapAttemptRef?.attempt?.clientId ?: existing?.creationClientId
+    val drafts = mutableState.value.attachments.associateBy { it.id.value }
+    failedDraftCreations[candidate.clientMessageId] = existing?.copy(retrying = true, creationClientId = preservedCreationId)
+        ?: FailedDraftCreation(
+            submission = candidate.copy(conversationId = null, creationClientId = preservedCreationId),
+            attachments = failedDraftAttachments(null, candidate, drafts),
+            errorCode = "CONVERSATION_CREATING",
+            creationClientId = preservedCreationId,
+            retrying = true,
+        )
+}
+
+private fun WorkbenchSession.inFlightDraftCandidate(): DraftSubmission? {
+    val active = failedSubmission?.takeIf { it.isUnboundActiveDraft(threadEpoch) }
+        ?: pendingSubmission?.takeIf { it.optimisticEntry != null && it.isUnboundActiveDraft(threadEpoch) }
+    return active?.takeUnless { it.clientMessageId in waitingAttachmentSubmissions }
+}
+
+private fun DraftSubmission.isUnboundActiveDraft(threadEpoch: Long): Boolean =
+    conversationId == null && recoveryTarget == null && ownsActiveContext(null, threadEpoch)
+
+/** 按 `clientMessageId` 索引的待校验提交集合查询辅助，避免多份新建页 `conversationId == null` 互覆。 */
+internal fun WorkbenchSession.recoveredSubmissionsFor(threadId: String?): List<DraftSubmission> =
+    recoveredAttachmentSubmissions.values.filter { it.conversationId == threadId }
+
+internal fun WorkbenchSession.recoveredSubmissionFor(threadId: String?): DraftSubmission? =
+    recoveredAttachmentSubmissions.values.lastOrNull { it.conversationId == threadId }
+
+internal fun WorkbenchSession.hasRecoveredSubmission(threadId: String?): Boolean =
+    recoveredAttachmentSubmissions.values.any { it.conversationId == threadId }
+
+internal fun WorkbenchSession.removeRecoveredSubmissionsFor(threadId: String) {
+    recoveredAttachmentSubmissions.entries.removeAll { it.value.conversationId == threadId }
+}
+
+internal fun WorkbenchSession.rememberRecoveredSubmission(submission: DraftSubmission) {
+    recoveredAttachmentSubmissions[submission.clientMessageId] = submission
 }
 
 /** 仅在空白草稿页/新建页发布可恢复的首发原稿摘要，避免打扰已有会话编辑。 */

@@ -26,7 +26,7 @@ internal fun WorkbenchSession.startWorkbench() {
 
 private fun WorkbenchSession.restoreCheckpoint(saved: WorkbenchCheckpoint) {
     saved.composerDrafts.forEach { composerDrafts[it.threadId] = it }
-    saved.pendingSubmissions.forEach { recoveredAttachmentSubmissions[it.conversationId] = it.toDraftSubmission() }
+    saved.pendingSubmissions.forEach { rememberRecoveredSubmission(it.toDraftSubmission()) }
     val restoredDrafts = attachmentCoordinator?.restoredDrafts().orEmpty().associateBy { it.id }
     saved.failedDraftCreations.forEach { savedFailed ->
         val restored = savedFailed.toFailedDraftCreation(restoredDrafts)
@@ -111,7 +111,7 @@ private fun WorkbenchSession.restoreSelectedThread(saved: WorkbenchCheckpoint, r
     handledEventIds.addAll(saved.eventIds)
     userRenamedThreads.addAll(saved.renamedThreads)
     draftRevision = if (restoreComposer) saved.draftRevision else 0
-    failedSubmission = saved.submission?.toDraftSubmission() ?: recoveredAttachmentSubmissions[activeThreadId]
+    failedSubmission = saved.submission?.toDraftSubmission() ?: recoveredSubmissionFor(activeThreadId)
     saved.threadId?.let(::reconcileDeletedRecoveryUnits)
     return openedSavedThread
 }
@@ -180,7 +180,7 @@ private fun WorkbenchSession.restoredBatch(saved: WorkbenchCheckpoint) =
 private fun WorkbenchSession.hasSavedBatch(): Boolean = frozenBatches.values.any { it.conversationId == activeThreadId } ||
     collectingUnits.values.any { it.first == activeThreadId }
 
-private fun WorkbenchSession.hasSavedSubmissions(): Boolean = recoveredAttachmentSubmissions.containsKey(activeThreadId) ||
+private fun WorkbenchSession.hasSavedSubmissions(): Boolean = hasRecoveredSubmission(activeThreadId) ||
     (activeThreadId == null && failedDraftCreations.isNotEmpty()) ||
     hasSavedBatch() || activeThreadId?.let { recoverableOrdinaryAtoms(it).isNotEmpty() } == true
 

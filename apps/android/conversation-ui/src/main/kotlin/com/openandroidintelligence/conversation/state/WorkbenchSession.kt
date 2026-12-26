@@ -292,8 +292,10 @@ internal class WorkbenchSession(
     var pendingSubmission: DraftSubmission? = null
     val waitingAttachmentSubmissions = linkedMapOf<String, FrozenAttachmentSubmission>()
     val composerDrafts = linkedMapOf<String?, SavedComposerDraft>()
-    val recoveredAttachmentSubmissions = linkedMapOf<String?, DraftSubmission>()
+    val recoveredAttachmentSubmissions = linkedMapOf<String, DraftSubmission>()
     val failedDraftCreations = linkedMapOf<String, FailedDraftCreation>()
+    /** 各草稿页显式点选的命令/技能词元快照，发送或编辑破坏边界后立即清除。 */
+    val selectedDraftCommands = mutableMapOf<String?, SelectedDraftCommand>()
 
     var failedSubmission: DraftSubmission? = null
     val inFlightAttachmentSubmissions = mutableMapOf<String, Pair<String?, List<String>>>()

@@ -204,6 +204,10 @@ internal class TimelineReadingPlayback(
         else -> -1
     }
 
+    private fun hasComparablePosition(entry: TimelineEntry, previous: ReplyReadingMark): Boolean =
+        (previous.historySequence != null && entry.historySequence != null) ||
+            (previous.orderSequence != null && entry.orderSequence != null)
+
     private fun upgradedMark(entry: TimelineEntry, entries: List<TimelineEntry>): ReplyReadingMark? =
         marks.values.asSequence().filter { it.placeholder && it.key !in order && it.identity().isUpgrade(entry) }
             .mapNotNull { mark ->
@@ -217,11 +221,12 @@ internal class TimelineReadingPlayback(
         val matches = { text: String -> readingPrefixDigest(text, offset) == prefixDigest }
         val source = identity()
         source.archivedReplyOffset(entry, entries, offset, marks.keys, matches)?.let { return it }
-        // 前一段归档可能先完成排版。归档首段可沿用原序号，仍需核验全文与原合并前缀。
+        // 前一段归档可能先完成排版。归档首段可沿用原序号或缺失序号，仍需核验同轮身份、全文与原合并前缀。
         val earlier = marks.keys.filterNotTo(mutableSetOf()) { key ->
             val row = order[key]?.let(entries::getOrNull) ?: return@filterNotTo false
             val part = marks.getValue(key)
-            comparePosition(row, this) >= 0 && part.offset == row.text.length && matchesPrefix(part, row)
+            val eligibleOrder = comparePosition(row, this) >= 0 || (!hasComparablePosition(row, this) && source.isUpgrade(row))
+            eligibleOrder && part.offset == row.text.length && matchesPrefix(part, row)
         }
         if (earlier.size == marks.size) return null
         return source.archivedReplyOffset(entry, entries, offset, earlier, matches)

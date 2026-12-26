@@ -140,6 +140,7 @@ private fun WorkbenchSession.prepareThreadOpening(threadId: String, clickedAt: L
     cancelLocalRecoveryDraft(restoreComposer = false)
     rememberActiveTimeline()
     rememberComposerDraft()
+    preserveInFlightDraftCreation(bootstrapJob?.takeIf { it.isActive && bootstrapJobEpoch == threadEpoch })
     val memory = timelineSnapshots[scopeFactory() to threadId]?.takeIf { it.hydrated }
     val restored = deferredThreadCheckpoint?.takeIf { it.threadId == threadId }
     deferredThreadCheckpoint = null
@@ -178,7 +179,7 @@ private fun WorkbenchSession.prepareOpeningSubmission() {
 }
 
 private fun WorkbenchSession.restoreOpeningDraftState(threadId: String, savedComposer: SavedComposerDraft?, restored: WorkbenchCheckpoint?) {
-    failedSubmission = recoveredAttachmentSubmissions[threadId] ?: failedSubmission?.takeIf { it.conversationId == threadId }
+    failedSubmission = recoveredSubmissionFor(threadId) ?: failedSubmission?.takeIf { it.conversationId == threadId }
     draftRevision = savedComposer?.revision ?: restored?.draftRevision ?: 0L
 }
 

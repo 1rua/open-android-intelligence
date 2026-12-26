@@ -344,6 +344,43 @@ class CommandAndSkillWorkbenchTest {
     }
 
     @Test
+    fun `句中点选技能保留命令身份与版本且不合批而编辑撤销或词中美元按普通文字处理`() = runTest {
+        val gateway = RecordingGateway()
+        val version = CatalogVersion("inline-v3")
+        val controller = WorkbenchController(
+            scope = backgroundScope, repository = gateway,
+            catalogRepository = object : AgentCommandCatalogRepository {
+                override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(version, defaultCommands)
+            },
+            scopeFactory = { ConversationScope("p", "g", "a", "i") },
+            debouncePolicy = DebouncePolicy(delay = 3.seconds), supportsMessageBatches = true,
+            replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false),
+        )
+        runCurrent(); controller.openThread("conv_cmd"); runCurrent()
+        // 句中点选 `$tdd` 后发送，再立即发普通说明：前者直发且保留前缀文字与命令身份，后者独立进合批。
+        controller.editDraft("帮我用 \$td")
+        controller.selectCommand("\$tdd")
+        controller.sendDraft(); runCurrent()
+        controller.editDraft("普通说明"); controller.sendDraft(); runCurrent()
+        assertEquals(1, gateway.sent.size)
+        assertEquals("帮我用 \$tdd ", gateway.sent[0].text)
+        assertEquals(MessagePart.Command("\$tdd", version), gateway.sent[0].command)
+        advanceTimeBy(4_000L); advanceUntilIdle()
+        assertEquals(1, gateway.batches.size)
+        assertEquals("普通说明", gateway.batches.single().messages.single().text)
+        assertNull(gateway.batches.single().messages.single().command)
+        // 改坏已点选技能词元或发送普通 `price$100`，均失去技能身份并走普通合批。
+        controller.editDraft("帮我用 \$td"); controller.selectCommand("\$tdd")
+        controller.editDraft("帮我用 \$tdx "); controller.sendDraft(); runCurrent()
+        controller.editDraft("price\$100"); controller.sendDraft(); runCurrent()
+        assertEquals(1, gateway.sent.size)
+        advanceTimeBy(4_000L); advanceUntilIdle()
+        assertEquals(2, gateway.batches.size)
+        assertTrue(gateway.batches.last().messages.all { it.command == null })
+        controller.close()
+    }
+
+    @Test
     fun `工作台返回键可收起技能浮层且从斜杠切到尾部技能可重新弹出并就地插入`() = runTest {
         val controller = WorkbenchController(
             scope = backgroundScope,

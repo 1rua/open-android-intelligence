@@ -45,6 +45,8 @@ internal fun WorkbenchSession.publishFrozenDraft(
     val localEntry = frozen.timelineEntry(timestamp, draftAttachments, attachmentPreviews)
     val pending = freezePendingDraft(frozen, localEntry, generation)
     pendingSubmission = pending
+    // 点击发送即消费本草稿页点选的命令快照，防止下一条普通消息误继承。
+    selectedDraftCommands.remove(activeThreadId)
     val waiting = draftAttachments.takeIf { it.isNotEmpty() }?.let {
         FrozenAttachmentSubmission(pending, it.associateBy { draft -> draft.id.value })
     }
@@ -88,8 +90,8 @@ private fun WorkbenchSession.freezePendingDraft(
 }
 
 private fun WorkbenchSession.clearRecoveredForFrozenDraft(frozen: DraftSubmission) {
-    if (frozen.conversationId != null) recoveredAttachmentSubmissions.remove(frozen.conversationId)
-    else recoveredAttachmentSubmissions.entries.removeAll { it.value.clientMessageId == frozen.clientMessageId }
+    if (frozen.conversationId != null) removeRecoveredSubmissionsFor(frozen.conversationId)
+    else recoveredAttachmentSubmissions.remove(frozen.clientMessageId)
 }
 
 internal suspend fun WorkbenchSession.submitMessageToRepository(
@@ -161,7 +163,9 @@ internal fun WorkbenchSession.canBatchVerifiedSubmission(submission: DraftSubmis
     remoteIds.isEmpty() && submission.recoveryTarget == null
 
 internal fun WorkbenchSession.rememberVerifiedAttachmentSubmission(submission: DraftSubmission) {
-    if (submission.recoveryTarget == null) recoveredAttachmentSubmissions[submission.conversationId] = submission
+    if (submission.recoveryTarget != null) return
+    if (submission.conversationId != null) removeRecoveredSubmissionsFor(submission.conversationId)
+    rememberRecoveredSubmission(submission)
 }
 
 internal fun WorkbenchSession.canSuggestTitleForSubmission(submission: DraftSubmission, threadId: String): Boolean =

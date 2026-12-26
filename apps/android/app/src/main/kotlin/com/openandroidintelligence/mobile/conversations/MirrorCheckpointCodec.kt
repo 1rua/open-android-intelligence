@@ -55,7 +55,8 @@ private fun decodeRevisions(doc: JsonValue.JObject) = JsonFields.obj(JsonFields.
 
 internal fun encodeSavedSubmission(item: SavedSubmission) = mapOf("text" to item.text,
     "ids" to item.attachmentIds, "revision" to item.revision, "conversationId" to item.conversationId,
-    "clientMessageId" to item.clientMessageId, "delivery" to item.delivery.wireValue, "generationId" to item.generationId)
+    "clientMessageId" to item.clientMessageId, "delivery" to item.delivery.wireValue, "generationId" to item.generationId,
+    "creationClientId" to item.creationClientId)
 
 internal fun encodeLocalRecoveryDraft(draft: SavedLocalRecoveryDraft) = mapOf("conversationId" to draft.conversationId,
     "clientMessageId" to draft.clientMessageId, "text" to draft.text, "revision" to draft.revision,
@@ -77,6 +78,7 @@ private fun decodeSubmission(doc: JsonValue.JObject) = SavedSubmission(
     JsonFields.string(doc, "conversationId"), required(doc, "clientMessageId"),
     MessageDeliveryMode.entries.firstOrNull { it.wireValue == JsonFields.string(doc, "delivery") } ?: MessageDeliveryMode.NORMAL,
     JsonFields.string(doc, "generationId"),
+    JsonFields.string(doc, "creationClientId"),
 )
 
 private fun decodeLocalRecoveryDraft(doc: JsonValue.JObject) = SavedLocalRecoveryDraft(

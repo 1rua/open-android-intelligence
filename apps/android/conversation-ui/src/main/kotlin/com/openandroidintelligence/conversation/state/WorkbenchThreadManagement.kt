@@ -112,7 +112,7 @@ internal fun WorkbenchSession.deleteThread(threadId: String) = beginManagement(t
     timelineSnapshots.remove(scopeFactory() to threadId)
     composerDrafts.remove(threadId)
     localSendRecovery.forgetThread(scopeFactory(), threadId)
-    recoveredAttachmentSubmissions.remove(threadId)
+    removeRecoveredSubmissionsFor(threadId)
     waitingAttachmentSubmissions.entries.removeAll { it.value.submission.conversationId == threadId }
     sendAtomsEpoch++
     sendAtomsByThread.remove(threadId)

@@ -10,7 +10,9 @@ data class SavedBatch(val batchId:String,val conversationId:String,val messages:
 data class SavedSubmission(val text: String, val attachmentIds: List<String>, val revision: Long,
     val conversationId: String?, val clientMessageId: String,
     val delivery: com.openandroidintelligence.conversation.ports.MessageDeliveryMode = com.openandroidintelligence.conversation.ports.MessageDeliveryMode.NORMAL,
-    val generationId: String? = null)
+    val generationId: String? = null,
+    /** 首发新建被拒或待校验期间保留的原创建请求号，重启重发时用于承接原草稿预选。 */
+    val creationClientId: String? = null)
 
 /** 本地等待结束后，仅由用户主动重试的正文和有序附件。 */
 data class SavedLocalRecoveryDraft(
@@ -19,11 +21,17 @@ data class SavedLocalRecoveryDraft(
 )
 
 internal fun DraftSubmission.toSavedSubmission(): SavedSubmission? = takeIf { it.recoveryTarget == null }?.let {
-    SavedSubmission(it.text, it.attachmentIds, it.revision, it.conversationId, it.clientMessageId, it.delivery, it.expectedGenerationId)
+    SavedSubmission(
+        it.text, it.attachmentIds, it.revision, it.conversationId, it.clientMessageId,
+        it.delivery, it.expectedGenerationId, it.creationClientId,
+    )
 }
 
 internal fun SavedSubmission.toDraftSubmission(): DraftSubmission =
-    DraftSubmission(text, attachmentIds, revision, conversationId, clientMessageId, delivery = delivery, expectedGenerationId = generationId)
+    DraftSubmission(
+        text, attachmentIds, revision, conversationId, clientMessageId,
+        delivery = delivery, expectedGenerationId = generationId, creationClientId = creationClientId,
+    )
 
 data class SavedComposerDraft(val threadId: String?, val text: String, val revision: Long,
     val attachments: List<AttachmentDraft>, val explicit: Boolean = true)

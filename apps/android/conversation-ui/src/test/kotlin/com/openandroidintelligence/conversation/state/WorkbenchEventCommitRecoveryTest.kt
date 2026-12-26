@@ -34,6 +34,31 @@ class WorkbenchEventCommitRecoveryTest {
             assertNull("瞬时落盘重试成功后必须清除 LOCAL_SAVE_FAILED 提示", controller.state.value.notice)
         } finally { controller.close() }
     }
+    @Test fun transientFlushFailureRecoversAfterSubscriptionRestartOnForeground() = runTest {
+        val host = Host()
+        val source = object : StreamHealthSource {
+            override val streamHealth = MutableStateFlow(StreamHealth.LIVE)
+        }
+        val storage = Storage()
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val controller = WorkbenchController(backgroundScope, host, object : AgentCommandCatalogRepository {
+            override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("synthetic"), emptyList())
+        }, { ConversationScope("profile", "gateway", "account", "install") }, supportsConversationManagement = true,
+            streamHealthSource = source, persistence = storage, mediaDispatcher = dispatcher, persistenceDispatcher = dispatcher,
+            replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false))
+        try {
+            runCurrent(); controller.openThread("chat"); runCurrent()
+            storage.failNextFlush = true
+            host.events.emit(event("restart-ok", 1)); runCurrent()
+            assertEquals(StreamHealth.RECONNECTING, controller.state.value.streamHealth)
+            assertTrue(controller.state.value.notice.orEmpty().startsWith("LOCAL_SAVE_FAILED:"))
+            // 在 250ms 退避期间重建事件订阅，模拟切回前台后新订阅重放同一事件并落盘成功。
+            controller.onForegrounded(); runCurrent()
+            host.events.emit(event("restart-ok", 1)); runCurrent()
+            assertEquals("新订阅落盘成功后必须恢复 LIVE 健康态", StreamHealth.LIVE, controller.state.value.streamHealth)
+            assertNull("新订阅落盘成功后必须清除本次 LOCAL_SAVE_FAILED 提示", controller.state.value.notice)
+        } finally { controller.close() }
+    }
     @Test fun transientFlushFailureRestoresAuthoritativeHealthWithoutOverwritingOtherNotice() = runTest {
         val host = Host()
         val healthFlow = MutableStateFlow(StreamHealth.RECONNECTING)

@@ -23,6 +23,7 @@ internal fun WorkbenchSession.editDraft(text: String) {
     val previous = mutableState.value
     val opensCommands = shouldRefreshCatalogForDraft(previous.draft, text, previous.catalog)
     cancelUnfrozenSubmission()
+    updateSelectedCommandAfterEdit(previous.draft, text)
     draftRevision++
     userDraftUpdate = true
     try { update { it.copy(draft = text) } } finally { userDraftUpdate = false }
@@ -91,7 +92,7 @@ private fun WorkbenchSession.renderPendingTimeline(pending: List<TimelineEntry>)
 private fun WorkbenchSession.removePendingSubmission(clientId: String) {
     activeWork.cancelPending(clientId)
     waitingAttachmentSubmissions.remove(clientId)
-    recoveredAttachmentSubmissions.entries.removeAll { (_, saved) -> saved.clientMessageId == clientId }
+    recoveredAttachmentSubmissions.remove(clientId)
 }
 
 internal fun WorkbenchSession.sendDraft() = sendDraft(MessageDeliveryMode.NORMAL)
@@ -154,12 +155,16 @@ private fun WorkbenchSession.selectDraftSubmission(
     val previous = failedSubmission?.takeIf {
         it.text == text && it.attachmentIds == ids && it.conversationId == activeThreadId
     }
-    if (previous != null && canReuseFailedDraft(previous, delivery)) return previous.copy(revision = draftRevision, delivery = delivery)
+    val selected = selectedDraftCommands[activeThreadId]
+    if (previous != null && canReuseFailedDraft(previous, delivery)) {
+        return previous.copy(revision = draftRevision, delivery = delivery, selectedCommand = previous.selectedCommand ?: selected)
+    }
     val recovered = activeThreadId?.let(::recoverableOrdinaryAtoms).orEmpty()
         .matchFailedAttachmentDraft(delivery, text, ids, attachmentCoordinator)
     return if (recovered != null) {
-        DraftSubmission(text, ids, draftRevision, activeThreadId, recovered.clientMessageId.value, delivery = delivery)
-    } else DraftSubmission(text, ids, draftRevision, activeThreadId, delivery = delivery)
+        DraftSubmission(text, ids, draftRevision, activeThreadId, recovered.clientMessageId.value,
+            delivery = delivery, selectedCommand = selected)
+    } else DraftSubmission(text, ids, draftRevision, activeThreadId, delivery = delivery, selectedCommand = selected)
 }
 
 private fun WorkbenchSession.isNewRecoveryDraft(submission: DraftSubmission): Boolean =
@@ -173,15 +178,20 @@ internal fun WorkbenchSession.selectCommand(command: String) {
     val normalized = normalizeCommandPrefix(command)
     update { state ->
         val token = activeCommandToken(state.draft)
+        val startIndex: Int
         val newDraft = if (token != null) {
             // 斜杠命令与技能触发词均按原区间替换，保留已有空白分隔符（换行/制表符/空格）及全部后文。
             val before = state.draft.substring(0, token.startIndex)
             val after = state.draft.substring(token.endIndex)
+            startIndex = token.startIndex
             if (after.isEmpty()) "$before$normalized " else "$before$normalized$after"
         } else {
             val rest = if (state.draft.contains(' ')) state.draft.substringAfter(' ') else ""
+            startIndex = 0
             if (rest.isEmpty()) "$normalized " else "$normalized $rest"
         }
+        val version = (state.catalog as? Loadable.Ready)?.value?.version
+        selectedDraftCommands[activeThreadId] = SelectedDraftCommand(normalized, startIndex, version)
         state.copy(draft = newDraft)
     }
 }
