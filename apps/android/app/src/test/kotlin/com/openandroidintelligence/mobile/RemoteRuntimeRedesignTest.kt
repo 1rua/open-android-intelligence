@@ -2,6 +2,11 @@ package com.openandroidintelligence.mobile
 
 import android.app.Application
 import com.openandroidintelligence.conversation.data.remote.RemoteWorkspace
+import com.openandroidintelligence.conversation.data.remote.reserveDraftCreation
+import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.ports.OutgoingMessage
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.text
 import com.openandroidintelligence.conversation.model.RemoteTransportRoute
 import com.openandroidintelligence.conversation.ports.ConversationSortMode
 import com.openandroidintelligence.conversation.state.Loadable
@@ -44,6 +49,76 @@ import org.robolectric.shadows.ShadowLog
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class RemoteRuntimeRedesignTest : RemoteRuntimeRedesignTestSupport() {
+    @Test fun `热切换仓储同步转交草稿预选且原页创建优先应用点击时快照`() = runBlocking {
+        val sent = CompletableDeferred<Unit>()
+        connection.chatReply = { method, _ ->
+            when (method) {
+                "session/create" -> obj("sessionId" to "captured")
+                "session/prompt" -> obj("accepted" to true).also { sent.complete(Unit) }
+                else -> null
+            }
+        }
+        openPrimary()
+        awaitQuick { it.snapshot.permission?.options?.isNotEmpty() == true }
+        val repo = requireNotNull(runtime.hotRepository)
+        val metadata = requireNotNull(runtime.repository).metadata
+        val scope = requireNotNull(runtime.controller.value).localConversationScope
+        metadata.selectDraftPermission("workspace-write")
+        assertEquals("workspace-write", metadata.draftPermission?.currentPreset)
+        repo.captureDraftCreationSettings("waiting")
+        assertNull(metadata.draftPermission?.currentPreset)
+        metadata.selectDraftPermission("danger-full-access")
+        val id = repo.createConversation(scope, "waiting").id.value
+        repo.submitMessage(id, OutgoingMessage(ClientMessageId("sent"), "sent"))
+        withTimeout(TEST_TIMEOUT) { sent.await() }
+        val commands = connection.channel(PRIMARY).calls.filter { it.endpoint == "commands/execute" }
+        assertEquals("/permission workspace-write", commands.single().args.text("line"))
+        assertEquals("danger-full-access", metadata.draftPermission?.currentPreset)
+    }
+
+    @Test fun `Harness 离页后明确拒绝创建仅给原号重试恢复只读限制`() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val sent = CompletableDeferred<Unit>()
+        connection.harnessPermissionProjection = { current ->
+            obj("currentValue" to current, "options" to listOf(obj("value" to "read-only", "name" to "Read")))
+        }
+        connection.chatReply = { method, _ ->
+            when {
+                method == "session/create" && started.complete(Unit) -> {
+                    release.await()
+                    throw RemoteRpcException("CREATE_REJECTED", RemoteDeliveryOutcome.REJECTED)
+                }
+                method == "session/create" -> obj("sessionId" to "retried")
+                method == "session/prompt" -> obj("accepted" to true).also { sent.complete(Unit) }
+                else -> null
+            }
+        }
+        openPrimary()
+        awaitQuick { it.snapshot.permission?.options?.any { option -> option.value == "read-only" } == true }
+        val repo = requireNotNull(runtime.repository)
+        val scope = requireNotNull(runtime.controller.value).localConversationScope
+        repo.metadata.selectDraftPermission("read-only")
+        val first = repo.reserveDraftCreation(stillOwnsDraft = { false })
+        val result = async { runCatching { first.createConversation(scope, "original") {} } }
+        try {
+            withTimeout(TEST_TIMEOUT) { started.await() }
+            repo.metadata.enterDraft(discardPrevious = true)
+            release.complete(Unit)
+            assertEquals("CREATE_REJECTED", (result.await().exceptionOrNull() as RemoteRpcException).code)
+            assertNull(repo.metadata.draftPermission?.currentPreset)
+            val id = requireNotNull(runtime.hotRepository).createIsolatedConversation(scope, "original").id.value
+            repo.submitMessage(id, OutgoingMessage(ClientMessageId("retry"), "retry"))
+            withTimeout(TEST_TIMEOUT) { sent.await() }
+            val writes = connection.channel(PRIMARY).calls.filter { it.endpoint in setOf("commands/execute", "session/prompt") }
+            assertEquals(listOf("commands/execute", "session/prompt"), writes.map { it.endpoint })
+            assertEquals("retried", writes.first().args.text("agentId"))
+            assertEquals("/permission read-only", writes.first().args.text("line"))
+        } finally {
+            release.complete(Unit)
+        }
+    }
+
     @Test fun `工作台热切换仓储在当前草稿创建时仍把独立请求转交给在线会话`() = runBlocking {
         val started = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()

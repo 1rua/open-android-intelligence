@@ -29,6 +29,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 
@@ -353,19 +355,30 @@ internal suspend fun RemoteSessionCarrier.prepareSubmission(sessionId: String) {
     }
 }
 
+/** 准备请求的超时只影响准备结果。正文尚未派发时解除占位，保留底层诊断和队首换轮信号。 */
+private fun PendingTurn.submissionFailure(cause: Exception): Exception {
+    if (cause is RemoteSessionException && cause.confirmedNotDelivered) return cause
+    if (cause is IllegalStateException && cause.message in attachmentStateErrors) return cause.asUnsentAttachmentMessage()
+    return if (awaitingDispatch) cause.asUnsentSubmission(SUBMISSION_NOT_SENT) else cause
+}
+
 /** 恢复期派发前的错误交回正在等待的调用者，已发出的请求仍通过原生事件结算。 */
 internal suspend fun PendingTurn.runPrompt(
     recovery: RemoteRecoveryDispatch?, settle: suspend (Exception) -> Unit, send: suspend () -> Unit,
 ) {
     suspend fun fail(cause: Exception) {
-        if (recovery?.reject(cause) != true) settle(cause)
+        val failure = submissionFailure(cause)
+        if (recovery?.reject(failure) != true) settle(failure)
     }
     try {
         send()
+    } catch (timeout: TimeoutCancellationException) {
+        currentCoroutineContext().ensureActive()
+        fail(RemoteSessionException("RPC_TIMEOUT").apply { initCause(timeout) })
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: IllegalStateException) {
-        fail(if (failure.message in attachmentStateErrors) failure.asUnsentAttachmentMessage() else failure)
+        fail(failure)
     } catch (failure: IllegalArgumentException) {
         fail(failure)
     } catch (failure: IOException) {

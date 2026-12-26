@@ -68,7 +68,7 @@ private suspend fun RemoteConversationRepository.prepareContent(
     val prepared = withContext(images) { message.prepareRemoteContent { attachmentContent(id, it) } }
     val content = withDeviceContext(message, prepared)
     if (carrier is AcpSessionCarrier) validateAcpPrompt(content)
-    if (carrier is CodexSessionCarrier) validatePromptText(content)
+    if (carrier is CodexSessionCarrier) validatePromptBlocks(content)
     carrier.validateImagePayloads(content, images)
     return content
 }

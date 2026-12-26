@@ -1,6 +1,11 @@
 package com.openandroidintelligence.mobile
 
 import android.app.Application
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import android.os.Looper
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
@@ -74,6 +79,41 @@ class SettingsMainThreadPerformanceTest {
     }
 
     private val context get() = ApplicationProvider.getApplicationContext<Application>()
+
+    @Test
+    fun 进程恢复及退回后台都在后台查询通知服务并更新权限() {
+        val calls = java.util.concurrent.CopyOnWriteArrayList<Thread>()
+        val recording = object : ContextWrapper(context) {
+            override fun getSystemService(name: String): Any? {
+                if (name == Context.NOTIFICATION_SERVICE) calls += Thread.currentThread()
+                return super.getSystemService(name)
+            }
+        }
+        val owner = object : LifecycleOwner {
+            override val lifecycle = LifecycleRegistry(this)
+        }
+        val app = Shadows.shadowOf(context)
+        app.grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        val runtime = RemoteRuntime(recording, testScope)
+        val visibility = RemoteAppVisibility(recording, owner.lifecycle, { visible ->
+            if (visible) runtime.onAppForegrounded() else runtime.onAppBackgrounded()
+        }, runtime::onAppStarting)
+        visibility.start()
+        owner.lifecycle.currentState = Lifecycle.State.STARTED
+        calls.clear()
+        app.denyPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        owner.lifecycle.currentState = Lifecycle.State.RESUMED
+        assertTrue(visibility.visible.value)
+        compose.waitUntil(3_000) { !runtime.replyNotifications.allowed.value && calls.size >= 2 }
+        assertEquals(0, calls.count { it === Looper.getMainLooper().thread })
+
+        calls.clear()
+        app.grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        owner.lifecycle.currentState = Lifecycle.State.CREATED
+        assertFalse(visibility.visible.value)
+        compose.waitUntil(3_000) { runtime.replyNotifications.allowed.value && calls.size >= 2 }
+        assertEquals(0, calls.count { it === Looper.getMainLooper().thread })
+    }
 
     @Test
     fun refreshReplyNotificationPermissionRunsOffCallingMainThread() {

@@ -52,13 +52,19 @@ private data class AcpSessionPermission(
         if (methods == null || !methods.canSelect) return SessionPermissionState()
         val presets = if (methods.selectPermission) standardPermissionState().options else emptyList()
         val native = if (methods.setMode) options.value.orEmpty() else emptyList()
-        return SessionPermissionState(selected(methods, native), native + presets, supported = true)
+        val currentMode = mode.value?.takeIf { methods.setMode && (!methods.selectPermission || mode.order >= preset.order) }
+        val selected = currentMode?.let(::modeKey) ?: preset.value?.takeIf { methods.selectPermission }
+        // 当前模式可先于目录到达。补齐展示身份，不将未经目录确认的模式开放为新的写入选项。
+        val current = if (currentMode != null && native.none { it.nativeModeId == currentMode }) {
+            listOf(PermissionPresetOption(modeKey(currentMode), currentMode, nativeModeId = currentMode))
+        } else emptyList()
+        return SessionPermissionState(selected, native + current + presets, supported = true)
     }
 
-    private fun selected(methods: AcpMethods, native: List<PermissionPresetOption>): String? = when {
-        !methods.setMode || native.isEmpty() && methods.selectPermission -> preset.value
-        !methods.selectPermission || mode.order >= preset.order -> mode.value?.let(::modeKey)
-        else -> preset.value
+    fun offered(methods: AcpMethods, key: String): PermissionPresetOption? {
+        if (methods.setMode) options.value?.singleOrNull { it.value == key }?.let { return it }
+        if (!methods.selectPermission) return null
+        return standardPermissionState().options.singleOrNull { it.value == key }
     }
 }
 
@@ -138,10 +144,10 @@ internal class AcpModeControl(
 
     suspend fun select(id: String, preset: String, negotiated: AcpMethods): SessionPermissionState {
         // 原生目录暂时不可用时，已经展示的协议预设仍走自己的写入通路。
-        val offered = state.value.permission(id).options.any { it.value == preset }
+        val offered = state.value.session(id).offered(negotiated, preset) != null
         if (!offered && negotiated.setMode && negotiated.sessionModes) readModes(id)
         val current = state.value.session(id)
-        val option = current.permission(negotiated).options.singleOrNull { it.value == preset }
+        val option = current.offered(negotiated, preset)
         if (option == null) {
             throw RemoteSessionException("REMOTE_INVALID_PERMISSION_PRESET", deliveryOutcome = RemoteDeliveryOutcome.NOT_SENT)
         }

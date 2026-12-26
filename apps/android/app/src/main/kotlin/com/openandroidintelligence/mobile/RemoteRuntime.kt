@@ -217,6 +217,7 @@ class RemoteRuntime(
     val assistantWorkspaceVersion = mutableAssistantVersion.asStateFlow()
 
     val replyNotifications = ReplyNotificationSettings(context)
+    internal val notificationRefreshGeneration = AtomicLong()
     internal val keepAlive = AgentSessionKeepAlive(context)
     internal val backgroundOwnership = Any()
     internal var ownerActive = false

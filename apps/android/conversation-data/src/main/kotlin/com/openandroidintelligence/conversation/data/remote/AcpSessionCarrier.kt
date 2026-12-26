@@ -345,7 +345,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         if (sessionId == null || SessionCapability.COMMANDS !in capabilities) return RemoteCommandCatalog.empty
         val catalog = catalog(sessionId)
         val order = catalog.beginRead()
-        val queried = RemoteCommandCatalog.optional {
+        val queried = RemoteCommandCatalog.optional("dsh/sessionCommands") {
             val response = call("dsh/sessionCommands", obj("sessionId" to sessionId, "backend" to backend))
             RemoteCommandCatalog.decode(RemoteCommandCatalog.checkedReply(response))
         }

@@ -65,18 +65,19 @@ internal object RemoteCommandCatalog {
         return body
     }
 
-    /** 老宿主会用禁止调用表示既有会话的可选接口未开放，保留该会话的另一半目录。 */
-    private suspend fun unavailable(code: String?) = code in missingMethods ||
-        code == "METHOD_NOT_ALLOWED" && currentCoroutineContext()[DraftCommandRead] == null
+    /** 旧宿主可单独缺少命令或技能扩展。草稿读取 ACP 会话目录时仍须报告真实拒绝。 */
+    private suspend fun unavailable(method: String, code: String?) = code in missingMethods ||
+        code == "METHOD_NOT_ALLOWED" && (method == "skills/list" || method == "commands/list" ||
+            currentCoroutineContext()[DraftCommandRead] == null)
 
     /** 草稿仅缺失扩展方法时降级，鉴权、传输和目录格式错误继续交给调用方。 */
-    suspend fun optional(read: suspend () -> AgentCommandCatalog): AgentCommandCatalog = try {
+    suspend fun optional(method: String, read: suspend () -> AgentCommandCatalog): AgentCommandCatalog = try {
         read()
     } catch (failure: RemoteRpcException) {
-        if (!unavailable(failure.code) && !unavailable(failure.diagnostic?.wireCode)) throw failure
+        if (!unavailable(method, failure.code) && !unavailable(method, failure.diagnostic?.wireCode)) throw failure
         empty
     } catch (failure: RemoteSessionException) {
-        if (!unavailable(failure.code) && !unavailable(failure.failure?.code)) throw failure
+        if (!unavailable(method, failure.code) && !unavailable(method, failure.failure?.code)) throw failure
         empty
     }
 

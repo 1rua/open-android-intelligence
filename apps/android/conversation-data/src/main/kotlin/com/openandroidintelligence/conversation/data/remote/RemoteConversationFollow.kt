@@ -103,11 +103,12 @@ internal class FollowOwnershipDenied(
 
 internal class LocalCommitExhausted(cause: java.io.IOException) : java.io.IOException("REMOTE_LOCAL_COMMIT_FAILED", cause)
 
-/** 只有已确认的传输中断才报告连接失败。 */
+private val closedTransports = setOf("TRANSPORT_CLOSED", "RTC_CLOSED", "WS_CLOSED", "NOISE_HANDSHAKE_FAILED", "REMOTE_CHANNEL_CLOSED")
+
+/** 本地传输层也会报告单次 RPC 超时。只有确证连接中断才显示断连。 */
 internal fun Throwable.isFollowTransportFailure(): Boolean = when (this) {
-    is RemoteRpcException -> origin == RemoteRpcFailureOrigin.LOCAL_TRANSPORT ||
-        origin == RemoteRpcFailureOrigin.LOCAL && code == "EVENT_DELIVERY_FAILED" && deliveryOutcome == RemoteDeliveryOutcome.UNKNOWN
-    is RemoteSessionException -> failure?.origin == ConversationFailureOrigin.LOCAL_TRANSPORT ||
+    is RemoteRpcException -> origin == RemoteRpcFailureOrigin.LOCAL_TRANSPORT && code in closedTransports
+    is RemoteSessionException -> failure?.origin == ConversationFailureOrigin.LOCAL_TRANSPORT && failure.code in closedTransports ||
         failure == null && code == "REMOTE_CHANNEL_CLOSED"
     else -> false
 }

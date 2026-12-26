@@ -11,6 +11,8 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 import java.security.MessageDigest
 import java.util.Base64
 
+internal enum class AcpEchoMatch { NONE, PREFIX, FULL }
+
 /** 发送和回显都已由当前端点及原生会话校验。无请求编号时还须有唯一的用户位置。 */
 internal class RemoteUserEchoes(private val backend: String) {
     private class Dispatch(val clientId: ClientMessageId, val content: EchoContent?) {
@@ -86,12 +88,16 @@ internal class RemoteUserEchoes(private val backend: String) {
         return ClientMessageId(request)
     }
 
-    fun observeAcp(turn: String?, id: String, blocks: List<JsonValue>): Boolean {
-        if (turn == null) return false
-        val request = dispatched[turn] ?: dispatched.values.singleOrNull { it.nativeTurn == turn } ?: return false
-        request.acpUsers[id] = EchoContent.from(blocks)
-        // 此处只判断是否需要分段。正式关联仍须等待本机请求的受理凭据。
-        return request.matchAcp() != null
+    fun observeAcp(turn: String?, id: String, blocks: List<JsonValue>): AcpEchoMatch {
+        if (turn == null) return AcpEchoMatch.NONE
+        val request = dispatched.entries.singleOrNull { it.key == turn || it.value.nativeTurn == turn }?.value
+            ?: return AcpEchoMatch.NONE
+        val received = EchoContent.from(blocks)
+        request.acpUsers[id] = received
+        // 前缀只能延后分段。正式认领仍须完整内容、唯一回显和本机请求的受理凭据。
+        if (request.matchAcp() != null) return AcpEchoMatch.FULL
+        if (request.acpUsers.size != 1 || !id.startsWith("remote-acp-user:message:")) return AcpEchoMatch.NONE
+        return if (received != null && request.content?.startsWith(received) == true) AcpEchoMatch.PREFIX else AcpEchoMatch.NONE
     }
 
     fun accept(request: String, nativeTurn: String, explicitItem: String?, ended: Boolean): Pair<String, ClientMessageId>? {
@@ -177,6 +183,9 @@ internal fun List<JsonValue>.matchAcpBody(row: TimelineMessage): Boolean {
 }
 
 private data class EchoContent(val text: String, val attachments: List<String>) {
+    fun startsWith(prefix: EchoContent): Boolean =
+        text.startsWith(prefix.text) && attachments.take(prefix.attachments.size) == prefix.attachments
+
     fun fingerprint(): String = Json.sha256(Json.of(listOf(text, attachments)))
 
     fun matchesVisibleBody(row: TimelineMessage): Boolean {

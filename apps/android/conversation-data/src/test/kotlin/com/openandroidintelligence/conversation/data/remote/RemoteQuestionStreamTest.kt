@@ -32,6 +32,27 @@ import org.junit.Test
 class RemoteQuestionStreamTest {
     private val local = RemoteLocalIds.encode("thread")
 
+    @Test fun `首帧明确绑定轮次的 ACP 问答只能由同轮结束帧关闭`() = runTest {
+        val host = Host()
+        val repo = repository(AcpSessionCarrier(host, "antigravity"))
+        try {
+            repo.timeline(local, PageRequest())
+            host.ask("agent.acp", turn = "turn_a")
+            runCurrent()
+            val cards = repo.observeAgentQuestions(local)
+            assertEquals(AgentQuestionState.PENDING, cards.first().single().state)
+            for (turn in listOf("turn_b", "turn_a")) {
+                host.frame("agent.acp", "session/update", obj("sessionId" to "thread", "update" to obj(
+                    "sessionUpdate" to "prompt_completed", "turnId" to turn, "stopReason" to "end_turn")))
+                runCurrent()
+                val expected = if (turn == "turn_a") AgentQuestionState.CLOSED else AgentQuestionState.PENDING
+                assertEquals(turn, expected, cards.first().single().state)
+            }
+        } finally {
+            repo.close()
+        }
+    }
+
     @Test fun `同连接的两个 Antigravity 工作区互不阻塞`() = runTest {
         val host = Host()
         val carrier = AcpSessionCarrier(host, "antigravity")

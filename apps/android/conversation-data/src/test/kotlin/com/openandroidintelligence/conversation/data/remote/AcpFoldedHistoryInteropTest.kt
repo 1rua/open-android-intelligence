@@ -145,7 +145,14 @@ class AcpFoldedHistoryInteropTest {
         assertEquals("REMOTE_INVALID_RESPONSE", failure.code)
     }
 
-    @Test fun `晚到的本机回显不拆断连续工具但保留真正的用户插话`() = runTest {
+    @Test fun `晚到的本机回显不拆断连续工具但保留真正的用户插话`() = runTest { verifyEcho(listOf("question")) }
+
+    @Test fun `同一编号的分片回显不拆断连续工具但前缀分歧仍分段`() = runTest {
+        verifyEcho(listOf("ques", "tion"))
+        for (pieces in listOf(listOf("ques", "x"), listOf("ques", "t"), listOf("ques"))) verifyEcho(pieces, split = true)
+    }
+
+    private fun TestScope.verifyEcho(pieces: List<String>, split: Boolean = false) {
         val target = projection("antigravity")
         val body = obj("type" to "text", "text" to "question", "source" to obj("kind" to "user"))
         val message = OutgoingMessage(ClientMessageId("sent"), "question")
@@ -153,8 +160,16 @@ class AcpFoldedHistoryInteropTest {
         target.beginTurn(turn.requestGeneration)
         target.userEchoes.dispatch(turn, listOf(body))
         target.accept(update("tool_call", "toolCallId" to "first", "title" to "read"))
-        target.accept(update("user_message_chunk", "messageId" to "echo", "content" to body))
+        pieces.forEach { piece ->
+            val chunk = obj("type" to "text", "text" to piece, "source" to obj("kind" to "user"))
+            target.accept(update("user_message_chunk", "messageId" to "echo", "content" to chunk))
+        }
         target.accept(update("tool_call", "toolCallId" to "second", "title" to "read"))
+        if (split) {
+            assertEquals(2, target.rows.values.count { it.hasExecutionSteps })
+            assertTrue(target.rows.values.first { it.hasExecutionSteps }.endsExecutionSegment)
+            return
+        }
         val owner = target.rows.values.single { it.hasExecutionSteps }
         assertEquals(listOf("first", "second"), owner.executionSteps.map { it.stepId })
         assertTrue(!owner.endsExecutionSegment)
@@ -362,6 +377,27 @@ class AcpFoldedHistoryInteropTest {
         val replay = target.replayTimelinePage(history, 2L, null, true)
         assertTrue(replay.page.projectionRetractions.isEmpty())
         assertEquals(4, replay.messages.size)
+    }
+
+    @Test fun `Pi 实时回答的阅读身份仅交给整轮精确匹配的连续归档分段`() {
+        val old = projection("pi")
+        old.beginTurn("request:sent")
+        old.accept(update("user_message_chunk", "content" to obj("type" to "text", "text" to "question", "source" to obj("kind" to "user"))))
+        old.accept(update("agent_message_chunk", "content" to obj("type" to "text", "text" to "AB")))
+        old.accept(update("prompt_completed", "stopReason" to "end_turn"))
+        val prior = old.rows.values.takeLastRows("sent")
+        val client = requireNotNull(prior.single { it.sender == "assistant" }.clientMessageId)
+        fun replay(last: String, turn: Int): List<ClientMessageId?> {
+            val target = projection("pi")
+            target.priorStreams.remember(target, prior)
+            val history = RemoteHistoryPage(listOf(archivedText(1, 1, "user", "question"),
+                archivedText(1, 2, "assistant", "A"), archivedText(turn, 3, "assistant", last)),
+                origin = RemoteHistoryOrigin.ACP_SESSION_HISTORY)
+            return target.replayTimelinePage(history, 1L, null, true).page.messages.filter { it.sender == "assistant" }.map { it.clientMessageId }
+        }
+        assertEquals(listOf(null, null), replay("C", 1))
+        assertEquals(listOf(null, null), replay("B", 2))
+        assertEquals(listOf(client, client), replay("B", 1))
     }
 
     @Test fun `两次同文同答按归档先后一一认领而单次同文不猜归属`() {

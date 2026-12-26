@@ -285,6 +285,8 @@ class RemoteConversationRepository(
         }
 
         // 助理与主工作台共享存储，但不能消费主工作台的草稿预选。
+        override fun captureDraftCreationSettings(clientConversationId: String) = Unit
+
         override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
             repository.createNativeConversation(null)
 
@@ -326,6 +328,10 @@ class RemoteConversationRepository(
         }
         result.items.forEach { mediaSource?.confirmSession(it.id) }
         return result.toConversationPage()
+    }
+
+    override fun captureDraftCreationSettings(clientConversationId: String) {
+        if (isCurrent()) draftSettings.capture(metadata, clientConversationId)
     }
 
     override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation =
@@ -429,17 +435,8 @@ class RemoteConversationRepository(
         return cancelGeneration(id, generationId, requestId)
     }
 
-    override suspend fun cancelGeneration(conversationId: String, generationId: String, requestId: String): CancelGenerationResult {
-        current()
-        if (SessionCapability.CANCEL !in carrier.capabilities) return CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
-        val target = projection(conversationId)
-        if (carrier.promptPreparation != null && cancelUndispatchedTurn(conversationId, generationId, target)) {
-            scope.launch { retryPendingDeliveries(conversationId) }
-            return CancelGenerationResult(CancelGenerationOutcome.CANCELLED)
-        }
-        if (carrier.backend == "codex") awaitNativeCancellationIdentity(conversationId, generationId, target)
-        return stopRequests.interrupt(conversationId, generationId, target)
-    }
+    override suspend fun cancelGeneration(conversationId: String, generationId: String, requestId: String): CancelGenerationResult =
+        stopGeneration(conversationId, generationId, stopRequests)
 
     override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? {
         current()

@@ -5,6 +5,8 @@ import kotlinx.coroutines.flow.Flow
 
 interface ConversationRepository {
     suspend fun listConversations(scope: ConversationScope, page: PageRequest): ConversationPage
+    /** 在空白草稿点击发送瞬间，将当前草稿的模型与权限预选原子转移绑定到指定创建号，避免后续新建草稿继承。 */
+    fun captureDraftCreationSettings(clientConversationId: String) = Unit
     suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation
     /** 脱离当前空白草稿的独立建会话（如晚到附件或已离页失败原稿重试），不得争抢或覆盖当前草稿锁与预选。 */
     suspend fun createIsolatedConversation(scope: ConversationScope, clientConversationId: String): Conversation =
