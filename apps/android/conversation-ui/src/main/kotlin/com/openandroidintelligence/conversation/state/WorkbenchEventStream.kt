@@ -81,11 +81,11 @@ private fun WorkbenchSession.recoverAfterCommitRetry(failureToken: Long?) {
     }
     var cleared = false
     mutableState.update { state ->
-        val shouldClear = ownedNotice != null && state.notice == ownedNotice.notice
-        if (shouldClear) cleared = true
+        // 每次 CAS 重试都重置判定，防止上一轮命中后残留脏布尔值误清其他来源提示。
+        cleared = ownedNotice != null && state.notice == ownedNotice.notice
         state.copy(
             streamHealth = authoritativeHealth ?: state.streamHealth,
-            notice = if (shouldClear) null else state.notice,
+            notice = if (cleared) null else state.notice,
         )
     }
     if (cleared && eventCommitFailureNotice?.token == failureToken) eventCommitFailureNotice = null

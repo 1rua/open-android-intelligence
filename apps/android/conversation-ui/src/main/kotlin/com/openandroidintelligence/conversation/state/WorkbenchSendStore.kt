@@ -90,7 +90,11 @@ internal suspend fun WorkbenchSession.persistDispatchBoundary(threadId: String, 
         clients.forEach { client ->
             val atom = existing[client.value] ?: error("LOCAL_SEND_ATOM_MISSING")
             check(!atom.isDeleted && atom.submissionState != LocalSubmissionState.ACCEPTED) { "SEND_ATOM_ALREADY_SETTLED" }
-            existing[client.value] = atom.copy(submissionState = LocalSubmissionState.OUTCOME_UNKNOWN, submissionErrorCode = null)
+            existing[client.value] = atom.copy(
+                submissionState = LocalSubmissionState.OUTCOME_UNKNOWN,
+                submissionErrorCode = null,
+                confirmedNotDelivered = false,
+            )
         }
         saveAtoms(threadId, existing.values.toList())
         sendAtomsByThread[threadId] = existing

@@ -1,14 +1,42 @@
 package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.AttachmentDraft
+import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.AttachmentState
 import com.openandroidintelligence.conversation.model.ComposerState
 
-/** 切走后首发创建失败而按提交身份保留的未送达原稿。 */
+/** 切走后首发创建失败而按提交身份保留的未送达原稿，保存原创建号以承接远端预选。 */
 internal data class FailedDraftCreation(
     val submission: DraftSubmission,
     val attachments: List<AttachmentDraft>,
     val errorCode: String,
+    val creationClientId: String? = null,
+)
+
+internal fun WorkbenchSession.savedFailedDraftCreations(): List<SavedFailedDraftCreation> =
+    failedDraftCreations.values.mapNotNull { failed ->
+        failed.submission.toSavedSubmission()?.let { saved ->
+            SavedFailedDraftCreation(
+                submission = saved.copy(conversationId = null),
+                attachments = failed.attachments,
+                errorCode = failed.errorCode,
+                targetFolderId = failed.submission.draftTargetFolderId,
+                creationClientId = failed.creationClientId,
+            )
+        }
+    }
+
+internal fun SavedFailedDraftCreation.toFailedDraftCreation(
+    restoredDrafts: Map<AttachmentDraftId, AttachmentDraft>,
+): FailedDraftCreation = FailedDraftCreation(
+    submission = submission.toDraftSubmission().copy(
+        conversationId = null,
+        draftTargetFolderId = targetFolderId,
+        creationClientId = creationClientId,
+    ),
+    attachments = attachments.map { restoredDrafts[it.id] ?: it },
+    errorCode = errorCode,
+    creationClientId = creationClientId,
 )
 
 /** 在不污染当前页面的前提下，按提交身份保存未送达的首发原稿。 */
@@ -16,12 +44,15 @@ internal fun WorkbenchSession.saveFailedDraftCreation(
     submission: DraftSubmission,
     drafts: Map<String, AttachmentDraft>,
     cause: Throwable,
+    creationClientId: String? = null,
 ) {
     val restored = failedDraftAttachments(null, submission, drafts)
+    val preservedCreationId = creationClientId ?: submission.creationClientId
     failedDraftCreations[submission.clientMessageId] = FailedDraftCreation(
-        submission = submission.copy(conversationId = null),
+        submission = submission.copy(conversationId = null, creationClientId = preservedCreationId),
         attachments = restored,
         errorCode = errorCodeOf(cause),
+        creationClientId = preservedCreationId,
     )
 }
 
@@ -50,6 +81,7 @@ internal fun WorkbenchSession.restoreFailedDraftCreation(clientId: String): Bool
         revision = draftRevision,
         conversationId = null,
         draftSourceEpoch = threadEpoch,
+        creationClientId = null,
     )
     failedSubmission = restoredSubmission
     update { state ->
@@ -67,15 +99,14 @@ internal fun WorkbenchSession.restoreFailedDraftCreation(clientId: String): Bool
     return true
 }
 
-/** 按原提交身份与目标文件夹独立重试失败的首发原稿，绝不覆盖当前页面草稿。 */
+/** 按原提交身份、原创建号与目标文件夹独立重试失败的首发原稿，绝不干扰当前新草稿预选与锁。 */
 internal fun WorkbenchSession.retryFailedDraftCreation(clientId: String) {
     if (!canRetryFailedDraftCreation()) return
-    val current = mutableState.value
     val failed = failedDraftCreations.remove(clientId) ?: return
-    val attachEmptyDraft = activeThreadId == null && current.draft.isEmpty() && current.editableAttachments.isEmpty()
     val submission = failed.submission.copy(
         conversationId = null,
-        draftSourceEpoch = if (attachEmptyDraft) threadEpoch else -1L,
+        draftSourceEpoch = -1L,
+        creationClientId = failed.creationClientId,
     )
     dispatchRetriedFailedDraft(submission, failed.attachments.associateBy { it.id.value })
     persistCheckpoint()

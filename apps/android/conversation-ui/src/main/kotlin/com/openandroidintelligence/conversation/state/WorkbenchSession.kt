@@ -264,6 +264,7 @@ internal class WorkbenchSession(
     /** 同一份空白草稿的多次首次发送共享一次会话创建；跨草稿严禁复用。 */
     var bootstrapJob: Deferred<Result<String>>? = null
     var bootstrapJobEpoch: Long? = null
+    var bootstrapAttemptRef: CreationAttemptRef? = null
     var unconfirmedConversationCreation: ConversationCreationAttempt? = null
     /** 创建回执先于目录落盘时保留权威身份，首次被完整目录收录后交回目录管理。 */
     val creationsAwaitingCatalog = linkedMapOf<Pair<ConversationScope, String>, ConversationSummary>()

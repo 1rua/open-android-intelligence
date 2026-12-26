@@ -26,3 +26,6 @@ internal data class ConversationCreationAttempt(
 ) {
     fun saved() = SavedConversationCreation(clientId, folderId, mayHaveBeenSent)
 }
+
+/** 供首发创建协程与失败原稿保存共享本次创建的真实请求号。 */
+internal class CreationAttemptRef(@Volatile var attempt: ConversationCreationAttempt? = null)

@@ -5,10 +5,13 @@ import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.AttachmentState
 import com.openandroidintelligence.conversation.model.CatalogVersion
 import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.model.ConfirmedUnsentFailure
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.LocalSubmissionState
 import com.openandroidintelligence.conversation.model.SubmitIntentId
+import com.openandroidintelligence.conversation.ports.HistoricalMediaMetadata
+import com.openandroidintelligence.conversation.ports.HistoricalMediaPort
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
 import com.openandroidintelligence.conversation.ports.AttachmentContentSource
@@ -191,6 +194,93 @@ class WorkbenchPreSendValidationRetryTest {
         }
     }
 
+    @Test
+    fun `非白名单ConfirmedUnsentFailure独立记录未派发事实且重试不误查远端`() = runTest {
+        val codes = listOf(
+            "REMOTE_TRANSFER_TOO_LARGE",
+            "REMOTE_INVALID_PERMISSION_PRESET",
+            "REMOTE_QUEUE_DISPATCH_DEFERRED",
+            "STALE_GENERATION",
+            "INVALID_MESSAGE",
+        )
+        codes.forEach { code ->
+            val repo = ValidationFailingRepo(code, throwAsIo = false, confirmedUnsent = true)
+            val store = AtomStore()
+            val controller = newController(repo, store, coordinator = null)
+            try {
+                runCurrent()
+                controller.openThread("conv_val")
+                runCurrent()
+                controller.editDraft("触发 $code")
+                controller.sendDraft()
+                runCurrent()
+
+                val first = store.atoms.getValue("conv_val").single()
+                assertEquals(LocalSubmissionState.FAILED, first.submissionState)
+                assertEquals(code, first.submissionErrorCode)
+                assertTrue("应持久化 confirmedNotDelivered=true ($code)", first.confirmedNotDelivered)
+                assertTrue(isConfirmedNotDelivered(first))
+
+                controller.retryPendingSubmissions()
+                runCurrent()
+
+                val retried = store.atoms.getValue("conv_val").single()
+                assertEquals("非白名单未派发错误重试不得误查远端 ($code)", 0, repo.queryCalls)
+                assertEquals(2, repo.submitCalls)
+                assertEquals(LocalSubmissionState.FAILED, retried.submissionState)
+                assertEquals(code, retried.submissionErrorCode)
+                assertTrue(retried.confirmedNotDelivered)
+                assertFalse(controller.state.value.hasUnknownSubmissionOutcome)
+            } finally {
+                controller.close()
+            }
+        }
+    }
+
+    @Test
+    fun `SubmissionAttempt重试阶段附件IOException保留原FAILED与未派发事实`() = runTest {
+        val repo = ValidationFailingRepo("REMOTE_TRANSFER_TOO_LARGE", throwAsIo = false, confirmedUnsent = true)
+        val store = AtomStore()
+        val coordinator = FailingRetryAttachmentCoordinator()
+        val media = StubHistoricalMediaPort()
+        val controller = newController(repo, store, coordinator, media)
+        try {
+            runCurrent()
+            controller.openThread("conv_val")
+            runCurrent()
+            controller.addAttachment(
+                LocalAttachmentSelection(
+                    filename = "retry.png",
+                    mediaType = "image/png",
+                    contentSource = AttachmentContentSource { ByteArrayInputStream(byteArrayOf(1, 2, 3)) },
+                ),
+            )
+            runCurrent()
+            controller.editDraft("附件重试故障")
+            controller.sendDraft()
+            runCurrent()
+
+            val first = store.atoms.getValue("conv_val").single()
+            assertEquals(LocalSubmissionState.FAILED, first.submissionState)
+            assertEquals("REMOTE_TRANSFER_TOO_LARGE", first.submissionErrorCode)
+            assertTrue(first.confirmedNotDelivered)
+
+            coordinator.failRetryWithIo = true
+            controller.sendDraft()
+            runCurrent()
+
+            val afterRetryIo = store.atoms.getValue("conv_val").single()
+            assertEquals(LocalSubmissionState.FAILED, afterRetryIo.submissionState)
+            assertEquals("REMOTE_TRANSFER_TOO_LARGE", afterRetryIo.submissionErrorCode)
+            assertTrue("附件重试 IO 失败不得清除未派发事实", afterRetryIo.confirmedNotDelivered)
+            assertFalse(controller.state.value.hasUnknownSubmissionOutcome)
+            assertEquals(0, repo.queryCalls)
+            assertEquals(1, repo.submitCalls)
+        } finally {
+            controller.close()
+        }
+    }
+
     private class NoQueryValidationFailingRepo(private val errorCode: String) : ConversationRepository {
         var submitCalls = 0
         override suspend fun listConversations(scope: ConversationScope, page: PageRequest) = ConversationPage(
@@ -214,6 +304,7 @@ class WorkbenchPreSendValidationRetryTest {
         repo: ValidationFailingRepo,
         store: AtomStore,
         coordinator: AttachmentDraftCoordinator?,
+        media: HistoricalMediaPort? = null,
     ) = WorkbenchController(
         scope = workbenchTestScope(),
         repository = repo,
@@ -225,8 +316,51 @@ class WorkbenchPreSendValidationRetryTest {
         attachmentCoordinator = coordinator,
         persistence = store,
         persistenceDispatcher = StandardTestDispatcher(testScheduler),
+        media = media,
         replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false),
     )
+
+    private class FailingRetryAttachmentCoordinator : AttachmentDraftCoordinator {
+        var failRetryWithIo = false
+        private val draft = AttachmentDraft(
+            id = AttachmentDraftId("img_retry"),
+            filename = "retry.png",
+            mediaType = "image/png",
+            sizeBytes = 3L,
+            sha256 = "sha256:" + "0".repeat(64),
+            state = AttachmentState.VERIFIED,
+        )
+        private val state = MutableStateFlow(AttachmentDraftState(draft.id, AttachmentState.VERIFIED, progress = 1f))
+        override suspend fun prepare(selection: LocalAttachmentSelection) = draft
+        override suspend fun armSubmission(draftId: String, revision: Long) = PendingSubmissionIntent(
+            SubmitIntentId("intent_$draftId"), ClientMessageId("client_$draftId"), revision, "",
+        )
+        override suspend fun cancelSubmission(intentId: String) = CancelSubmissionResult(true)
+        override fun observe(draftId: String): Flow<AttachmentDraftState> = state
+        override fun retry(draftId: String) = Unit
+        override suspend fun discard(draftId: String) = Unit
+        override suspend fun releaseAfterSubmit(draftId: String) = Unit
+        override fun remoteAttachmentId(draftId: String) = "remote_$draftId"
+        override fun restoredDrafts(): List<AttachmentDraft> = listOf(draft)
+        override suspend fun archiveSubmitted(conversationId: String, draftId: String, media: HistoricalMediaPort) = Unit
+        override suspend fun retrySubmittedSource(conversationId: String, draftId: String, media: HistoricalMediaPort): AttachmentDraft {
+            if (failRetryWithIo) throw IOException("UPLOAD_NETWORK_DOWN")
+            return draft
+        }
+    }
+
+    private class StubHistoricalMediaPort : HistoricalMediaPort {
+        override suspend fun metadata(conversationId: String, attachmentId: String): HistoricalMediaMetadata =
+            error("UNUSED")
+        override suspend fun retain(metadata: HistoricalMediaMetadata) = Unit
+        override fun isRetained(attachmentId: String) = false
+        override fun preview(attachmentId: String): ByteArray? = null
+        override fun remove(attachmentId: String) = Unit
+    }
+
+    private class ConfirmedUnsentException(code: String) : IllegalStateException(code), ConfirmedUnsentFailure {
+        override val confirmedNotDelivered: Boolean = true
+    }
 
     private class ReadyAttachmentCoordinator : AttachmentDraftCoordinator {
         private val state = MutableStateFlow(AttachmentDraftState(AttachmentDraftId("img_big"), AttachmentState.VERIFIED, progress = 1f))
@@ -263,6 +397,7 @@ class WorkbenchPreSendValidationRetryTest {
     private class ValidationFailingRepo(
         private val errorCode: String,
         private val throwAsIo: Boolean,
+        private val confirmedUnsent: Boolean = false,
     ) : ConversationRepository, MessageOutcomeQuery {
         var submitCalls = 0
         var queryCalls = 0
@@ -281,6 +416,7 @@ class WorkbenchPreSendValidationRetryTest {
 
         override suspend fun submitMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance {
             submitCalls++
+            if (confirmedUnsent) throw ConfirmedUnsentException(errorCode)
             if (throwAsIo) throw IOException(errorCode)
             error(errorCode)
         }

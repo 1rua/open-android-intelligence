@@ -122,6 +122,9 @@ private fun WorkbenchDockComposer(
                 FailedDraftCreationRows(
                     items = state.failedDraftCreations,
                     canRetry = state.canRetryLocalRecovery,
+                    // 仅允许在空白新建页取回原稿，避免误覆盖正在编辑的草稿或附件。
+                    canRestore = state.draft.isEmpty() && state.editableAttachments.isEmpty() && !state.managingThreads,
+                    onRestore = controller::restoreFailedDraftCreation,
                     onRetry = controller::retryFailedDraftCreation,
                 )
             }
@@ -148,6 +151,8 @@ private fun handleWorkbenchDraftEdit(
 private fun FailedDraftCreationRows(
     items: List<FailedDraftCreationSummary>,
     canRetry: Boolean,
+    canRestore: Boolean,
+    onRestore: (String) -> Unit,
     onRetry: (String) -> Unit,
 ) {
     Column(
@@ -157,7 +162,13 @@ private fun FailedDraftCreationRows(
         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
     ) {
         items.forEach { item ->
-            FailedDraftCreationRow(item = item, canRetry = canRetry, onRetry = { onRetry(item.clientMessageId) })
+            FailedDraftCreationRow(
+                item = item,
+                canRetry = canRetry,
+                canRestore = canRestore,
+                onRestore = { onRestore(item.clientMessageId) },
+                onRetry = { onRetry(item.clientMessageId) },
+            )
         }
     }
 }
@@ -166,6 +177,8 @@ private fun FailedDraftCreationRows(
 private fun FailedDraftCreationRow(
     item: FailedDraftCreationSummary,
     canRetry: Boolean,
+    canRestore: Boolean,
+    onRestore: () -> Unit,
     onRetry: () -> Unit,
 ) {
     Surface(
@@ -197,6 +210,9 @@ private fun FailedDraftCreationRow(
                     text = stringResource(UiR.string.conv_composer_delivery_failed),
                     style = MaterialTheme.typography.labelSmall,
                 )
+            }
+            TextButton(onClick = onRestore, enabled = canRestore) {
+                Text(stringResource(UiR.string.conv_composer_delivery_restore))
             }
             TextButton(onClick = onRetry, enabled = canRetry) {
                 Text(stringResource(UiR.string.conv_composer_delivery_retry))
