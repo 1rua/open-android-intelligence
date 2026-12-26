@@ -50,13 +50,25 @@ internal fun permissionPresetPillLabel(permission: SessionPermissionState): Stri
     }
     // 匹配后端目录时忽略首尾空白，避免原生模式名称丢失。
     val matchedOption = permission.options.firstOrNull { it.value.trim() == value }
-    return permissionPresetDisplayName(value, matchedOption?.name)
+    return permissionPresetDisplayName(
+        value = value,
+        fallbackName = matchedOption?.name,
+        nativeModeId = matchedOption?.nativeModeId,
+    )
 }
 
-/** 将标准权限预设键映射为本地化展示名称，未知原生模式按后端名称或键值原样展示。 */
+/** 携带 nativeModeId 的原生模式优先展示宿主名称，仅标准权限预设映射为本地化预设文案。 */
 @Composable
-internal fun permissionPresetDisplayName(value: String, fallbackName: String? = null): String =
-    when (value.trim().lowercase()) {
+internal fun permissionPresetDisplayName(
+    value: String,
+    fallbackName: String? = null,
+    nativeModeId: String? = null,
+): String {
+    val modeId = nativeModeId?.trim()?.takeIf { it.isNotEmpty() }
+    if (modeId != null) {
+        return fallbackName?.takeIf { it.isNotBlank() } ?: modeId
+    }
+    return when (value.trim().lowercase()) {
         PRESET_READ_ONLY -> stringResource(UiR.string.conv_quick_control_permission_preset_readonly)
         PRESET_WORKSPACE_WRITE -> stringResource(UiR.string.conv_quick_control_permission_preset_workspace)
         PRESET_DANGER_FULL_ACCESS -> stringResource(UiR.string.conv_quick_control_permission_preset_full)
@@ -64,11 +76,13 @@ internal fun permissionPresetDisplayName(value: String, fallbackName: String? = 
         PRESET_CUSTOM -> stringResource(UiR.string.conv_quick_control_permission_preset_custom)
         else -> fallbackName?.takeIf { it.isNotBlank() } ?: value.trim()
     }
+}
 
-/** 获取权限选项的说明文案，优先使用后端返回说明，缺省回退内置预设描述。 */
+/** 获取权限选项的说明文案：优先使用后端说明，原生模式缺省时不套用标准预设描述。 */
 @Composable
 internal fun permissionPresetDescription(option: PermissionPresetOption): String? {
     option.description?.takeIf { it.isNotBlank() }?.let { return it }
+    if (!option.nativeModeId.isNullOrBlank()) return null
     return when (option.value.trim().lowercase()) {
         PRESET_READ_ONLY -> stringResource(UiR.string.conv_quick_control_permission_preset_readonly_desc)
         PRESET_WORKSPACE_WRITE -> stringResource(UiR.string.conv_quick_control_permission_preset_workspace_desc)

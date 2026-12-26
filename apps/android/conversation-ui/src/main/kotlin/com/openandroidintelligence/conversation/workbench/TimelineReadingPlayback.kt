@@ -159,19 +159,30 @@ internal class TimelineReadingPlayback(
     private fun resumeOffset(entry: TimelineEntry, entries: List<TimelineEntry>): Int? {
         val meta = entry.presentation ?: return null
         if (meta.origin != StreamPresentationOrigin.SNAPSHOT && meta.snapshotTextLength == 0) return null
-        val mark = marks[entry.key] ?: upgradedMark(entry, entries)
-        if (mark == null) return unseenStart(entry)
-        if (!matchesPrefix(mark, entry)) return null
-        if (mark.offset !in 0 until entry.text.length || meta.origin == StreamPresentationOrigin.LIVE && mark.offset >= meta.snapshotTextLength) return null
-        return mark.offset
+        val resolved = resolveReadingMark(entry, entries)
+        if (resolved == null) return unseenStart(entry)
+        val localOffset = resolved.offset ?: return null
+        if (localOffset !in 0 until entry.text.length ||
+            meta.origin == StreamPresentationOrigin.LIVE && localOffset >= meta.snapshotTextLength
+        ) return null
+        return localOffset
+    }
+
+    private data class ResolvedReadingMark(val offset: Int?)
+
+    private fun resolveReadingMark(entry: TimelineEntry, entries: List<TimelineEntry>): ResolvedReadingMark? {
+        marks[entry.key]?.let { mark ->
+            return ResolvedReadingMark(mark.offset.takeIf { matchesPrefix(mark, entry) })
+        }
+        return upgradedOffset(entry, entries)
     }
 
     private fun matchesPrefix(mark: ReplyReadingMark, entry: TimelineEntry) =
         (mark.key != entry.key || mark.identity().matchesMessage(entry)) &&
             mark.offset <= entry.text.length && readingPrefixDigest(entry.text, mark.offset) == mark.prefixDigest
 
-    fun visibleOffset(entry: TimelineEntry): Int? = (marks[entry.key] ?: upgradedMark(entry, rows))
-        ?.takeIf { canRecord(entry) && matchesPrefix(it, entry) }?.offset
+    fun visibleOffset(entry: TimelineEntry): Int? =
+        if (!canRecord(entry)) null else resolveReadingMark(entry, rows)?.offset
 
     fun earlierOffset(entry: TimelineEntry): Int? {
         if (entry.key == latestReplyKey || !entry.isAnswerEligible() || entry.executionFact) return null
@@ -192,19 +203,69 @@ internal class TimelineReadingPlayback(
         else -> false
     }
 
-    private fun upgradedMark(entry: TimelineEntry, entries: List<TimelineEntry>): ReplyReadingMark? =
-        marks.values.singleOrNull { mark ->
-            mark.placeholder && mark.key !in order && mark.identity().isUpgrade(entry) &&
-                uniqueSuccessor(mark, entries)?.key == entry.key
-        }
+    private fun upgradedOffset(entry: TimelineEntry, entries: List<TimelineEntry>): ResolvedReadingMark? =
+        marks.values.mapNotNull { mark -> resolveUpgradeForMark(mark, entry, entries) }.singleOrNull()
 
-    private fun uniqueSuccessor(mark: ReplyReadingMark, entries: List<TimelineEntry>): TimelineEntry? {
-        // 已独立阅读的同轮播报和空工具行都不能接手占位回复。多条新正文只认唯一匹配的已读前缀。
+    private fun resolveUpgradeForMark(
+        mark: ReplyReadingMark,
+        entry: TimelineEntry,
+        entries: List<TimelineEntry>,
+    ): ResolvedReadingMark? {
         val identity = mark.identity()
-        val candidates = entries.filter {
-            it.key !in marks && it.isAnswerEligible() && !it.executionFact && it.text.isNotBlank() && identity.isUpgrade(it)
+        if (!mark.placeholder || mark.key in order || !identity.isUpgrade(entry)) return null
+        val candidates = upgradeCandidates(identity, entries)
+        if (candidates.isEmpty()) return null
+        // 单行升级或唯一匹配前缀优先保留既有语义，避免无关同身份消息被当作拆分尾段。
+        candidates.singleOrNull()?.value?.let { single ->
+            return if (single.key == entry.key) ResolvedReadingMark(mark.offset.takeIf { matchesPrefix(mark, single) })
+            else null
         }
-        return candidates.singleOrNull() ?: candidates.singleOrNull { matchesPrefix(mark, it) }
+        candidates.singleOrNull { matchesPrefix(mark, it.value) }?.value?.let { unique ->
+            return if (unique.key == entry.key) ResolvedReadingMark(mark.offset) else null
+        }
+        return segmentOffsetFor(mark, candidates, entries, entry.key)?.let(::ResolvedReadingMark)
+    }
+
+    private fun upgradeCandidates(
+        identity: TimelineReplyIdentity,
+        entries: List<TimelineEntry>,
+    ): List<IndexedValue<TimelineEntry>> = entries.withIndex().filter { (_, item) ->
+        item.key !in marks && item.isAnswerEligible() && !item.executionFact &&
+            item.text.isNotBlank() && identity.isUpgrade(item)
+    }
+
+    // 归档把已读实时回复拆成连续多段时，按拼接总正文核验摘要并把偏移折算到各段局部位置。
+    private fun segmentOffsetFor(
+        mark: ReplyReadingMark,
+        candidates: List<IndexedValue<TimelineEntry>>,
+        entries: List<TimelineEntry>,
+        targetKey: String,
+    ): Int? {
+        if (mark.offset <= 0 || !isContiguousGroup(candidates, entries, mark.identity())) return null
+        val joined = candidates.joinToString(separator = "") { it.value.text }
+        if (mark.offset > joined.length || readingPrefixDigest(joined, mark.offset) != mark.prefixDigest) return null
+        var segStart = 0
+        for ((_, seg) in candidates) {
+            val localOffset = (mark.offset - segStart).coerceIn(0, seg.text.length)
+            if (seg.key == targetKey) return localOffset
+            segStart += seg.text.length
+        }
+        return null
+    }
+
+    private fun isContiguousGroup(
+        candidates: List<IndexedValue<TimelineEntry>>,
+        entries: List<TimelineEntry>,
+        identity: TimelineReplyIdentity,
+    ): Boolean {
+        val first = candidates.first().index
+        val last = candidates.last().index
+        for (idx in first..last) {
+            val row = entries[idx]
+            val ignorable = !row.isAnswerEligible() || row.executionFact || row.text.isBlank()
+            if (row.isUser || (!ignorable && (row.key in marks || !identity.isUpgrade(row)))) return false
+        }
+        return true
     }
 
     private fun ReplyReadingMark.identity() = TimelineReplyIdentity(key, generationId, clientId, placeholder)

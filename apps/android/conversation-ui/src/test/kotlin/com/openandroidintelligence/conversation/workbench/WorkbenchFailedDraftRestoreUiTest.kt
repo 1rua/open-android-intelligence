@@ -31,6 +31,7 @@ import com.openandroidintelligence.conversation.state.SavedSubmission
 import com.openandroidintelligence.conversation.state.WorkbenchCheckpoint
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.state.WorkbenchPersistence
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -87,6 +88,42 @@ class WorkbenchFailedDraftRestoreUiTest {
         }
     }
 
+    @Test
+    fun `乙正在创建暂停期间UI取回按钮禁用且重试中显示正在发送并禁用按钮`() {
+        val gate = CompletableDeferred<Unit>()
+        val repo = DummyRepo(pauseCreate = gate)
+        val store = MemoryStore(failedDraftCheckpoint().copy(draft = ""))
+        val controller = newController(store, repo)
+        try {
+            compose.setContent {
+                MaterialTheme { WorkbenchScreen(controller, "gateway", {}, {}, {}, {}, {}, onLogout = {}) }
+            }
+            // 点甲重试并暂停独立创建：按钮应禁用且状态文案为“正在发送”。
+            compose.onAllNodesWithText("重试").onFirst().assertIsEnabled().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText("正在发送").assertExists()
+            compose.onAllNodesWithText("取回").onFirst().assertIsNotEnabled()
+            compose.onAllNodesWithText("重试").onFirst().assertIsNotEnabled()
+            gate.complete(Unit)
+            compose.waitForIdle()
+
+            // 新建乙并暂停乙的创建（输入框已清空）：剩余失败稿乙的“取回”按钮仍必须禁用。
+            val betaGate = CompletableDeferred<Unit>()
+            repo.pauseCreate = betaGate
+            compose.runOnIdle {
+                controller.editDraft("新建乙")
+                controller.enqueueDraft()
+            }
+            compose.waitForIdle()
+            assertEquals("", controller.state.value.draft)
+            compose.onAllNodesWithText("取回").onFirst().assertIsNotEnabled()
+            betaGate.complete(Unit)
+        } finally {
+            gate.complete(Unit)
+            controller.close()
+        }
+    }
+
     private fun failedDraftCheckpoint() = WorkbenchCheckpoint(
         threads = emptyList(), threadId = null, title = "", messages = emptyList(), revisions = emptyMap(),
         draft = "已有未发送输入", draftRevision = 1L, attachments = emptyList(), submission = null,
@@ -99,8 +136,8 @@ class WorkbenchFailedDraftRestoreUiTest {
         ),
     )
 
-    private fun newController(store: MemoryStore) = WorkbenchController(
-        scope = scope, repository = DummyRepo(),
+    private fun newController(store: MemoryStore, repo: DummyRepo = DummyRepo()) = WorkbenchController(
+        scope = scope, repository = repo,
         catalogRepository = object : AgentCommandCatalogRepository {
             override suspend fun get(gatewayId: String, languageCode: String) =
                 AgentCommandCatalog(com.openandroidintelligence.conversation.model.CatalogVersion("v1"), emptyList())
@@ -118,11 +155,19 @@ class WorkbenchFailedDraftRestoreUiTest {
         override fun saveSendAtoms(conversationId: String, atoms: List<LocalSendAtom>) = Unit
     }
 
-    private class DummyRepo : ConversationRepository {
+    private class DummyRepo(var pauseCreate: CompletableDeferred<Unit>? = null) : ConversationRepository {
+        private var created = 0
         override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
             ConversationPage(listOf(ConversationSummary(com.openandroidintelligence.conversation.model.ConversationId("c1"), "会话", 1L)), null)
-        override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
-            Conversation(com.openandroidintelligence.conversation.model.ConversationId("c2"), "新会话", 2L)
+        override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation {
+            val gate = pauseCreate
+            pauseCreate = null
+            gate?.await()
+            created++
+            return Conversation(com.openandroidintelligence.conversation.model.ConversationId("c_new_$created"), "新会话", 2L)
+        }
+        override suspend fun createIsolatedConversation(scope: ConversationScope, clientConversationId: String) =
+            createConversation(scope, clientConversationId)
         override suspend fun timeline(conversationId: String, page: PageRequest) = TimelinePage(emptyList(), null)
         override suspend fun submitMessage(message: OutgoingMessage) = MessageAcceptance("m1", message.clientMessageId.value)
         override suspend fun submitBatch(batch: MessageBatch) = BatchAcceptance(batch.batchId)

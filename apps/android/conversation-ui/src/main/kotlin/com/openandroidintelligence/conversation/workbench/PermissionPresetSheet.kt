@@ -176,11 +176,12 @@ private fun PermissionPresetOptionCard(
     busy: Boolean,
     onClick: () -> Unit,
 ) {
-    val isHighRisk = isHighRiskPermissionPreset(option.value)
+    val isNativeMode = !option.nativeModeId.isNullOrBlank()
+    val isHighRisk = !isNativeMode && isHighRiskPermissionPreset(option.value)
     val palette = permissionOptionPalette(selected = selected, isHighRisk = isHighRisk)
     val leadingIcon = when {
         isHighRisk -> Icons.Outlined.GppMaybe
-        option.value.trim().lowercase() == PRESET_READ_ONLY -> Icons.Outlined.VerifiedUser
+        !isNativeMode && option.value.trim().lowercase() == PRESET_READ_ONLY -> Icons.Outlined.VerifiedUser
         else -> Icons.Outlined.Shield
     }
 
@@ -241,7 +242,7 @@ private fun PermissionPresetOptionRow(
     leadingIcon: androidx.compose.ui.graphics.vector.ImageVector,
     palette: QuickSheetCardPalette,
 ) {
-    val title = permissionPresetDisplayName(option.value, option.name)
+    val title = permissionPresetDisplayName(option.value, option.name, option.nativeModeId)
     val description = permissionPresetDescription(option)
     val selectedCd = stringResource(UiR.string.conv_quick_control_permission_selected_cd)
 

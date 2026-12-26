@@ -95,6 +95,7 @@ private class SubmissionAttempt(
         try {
             timelineLoadResult { send() }.onFailure { cause -> recordFailure(cause) }
         } catch (cancelled: CancellationException) {
+            clearFailedDraftCreationRetrying(submission.clientMessageId)
             sendTarget?.let { persistCancelledSendOutcomes(it, listOf(submission.clientMessageId)) }
             throw cancelled
         } finally {
@@ -172,7 +173,8 @@ private class SubmissionAttempt(
         submission.voiceAttempt?.conversationId = target
         hydrateSendAtoms(target)
         if (atomsFor(target)[submission.clientMessageId]?.isDeleted == true) {
-            failedSubmission=null
+            failedSubmission = null
+            confirmFailedDraftCreationPersisted(submission.clientMessageId)
             update { it.copy(composer=ComposerState.EDITING,timeline=Loadable.Ready(renderTimeline(it.pendingBatch))) }
             return@with false
         }
@@ -215,6 +217,7 @@ private class SubmissionAttempt(
         }
         flushPendingPersistence()
         recoveredAttachmentSubmissions.entries.removeAll { it.value.clientMessageId == submission.clientMessageId }
+        confirmFailedDraftCreationPersisted(submission.clientMessageId)
         persistCheckpoint()
         archiveBeforeMessageSubmit(target,submission.attachmentIds)
         if (submission.delivery == com.openandroidintelligence.conversation.ports.MessageDeliveryMode.STEER &&
@@ -437,6 +440,7 @@ private class SubmissionAttempt(
 
     private suspend fun recordFailure(cause: Throwable) = with(session) {
         if (reportInactiveCreation(cause)) return@with
+        handleRetriedFailedDraftFailure(submission.clientMessageId, cause)
         val ownsTarget = ownsFailureTarget()
         if (ownsTarget) failedSubmission = submission.copy(conversationId = sendTarget ?: submission.conversationId)
         val failure = (cause as? ConversationFailureException)?.failure

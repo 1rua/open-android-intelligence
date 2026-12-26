@@ -89,6 +89,7 @@ data class FailedDraftCreationSummary(
     val attachmentCount: Int,
     val errorCode: String,
     val targetFolderId: String? = null,
+    val retrying: Boolean = false,
 )
 
 data class WorkbenchUiState(
@@ -144,6 +145,8 @@ data class WorkbenchUiState(
     val recoveryFailures: List<com.openandroidintelligence.conversation.ports.PendingDelivery> = emptyList(),
     /** 仅在新建页/空白草稿页展示的可恢复未送达首发原稿。 */
     val failedDraftCreations: List<FailedDraftCreationSummary> = emptyList(),
+    /** 当前空白草稿页是否仍有进行中的创建或待发送任务（用于禁取回防串会话）。 */
+    val activeDraftBusy: Boolean = false,
     val hasRecoverableSubmissions: Boolean = false,
     /** 未确认的发送结果单独保留，不阻止用户继续发送新消息。 */
     val hasUnknownSubmissionOutcome: Boolean = false,

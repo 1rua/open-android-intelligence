@@ -48,6 +48,7 @@ private fun WorkbenchSession.stateForPublication(current: WorkbenchUiState, cand
         hasUnknownSubmissionOutcome = unknownOutcome,
         recoveryFailures = localSendRecovery.failures(scopeFactory(), transformed.activeThreadId),
         failedDraftCreations = failedDraftCreationSummaries(transformed.activeThreadId),
+        activeDraftBusy = isActiveDraftCreationBusy(transformed.activeThreadId),
         generationSnapshot = transformed.generationSnapshot?.takeIf { it.conversationId == transformed.activeThreadId },
         busyThreadIds = stableBusyThreadIds,
     )
