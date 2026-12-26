@@ -38,8 +38,13 @@ internal fun mergeMirrorSendAtom(existing: LocalSendAtom, incoming: LocalSendAto
         submissionState = submission,
         failure = if (deleted) null else mirrorSendFailure(existing, incoming, status, submission),
         submissionErrorCode = mirrorSubmissionErrorCode(incoming, submission),
+        confirmedNotDelivered = submission.retainUnsentEvidence(incoming.confirmedNotDelivered),
     )
 }
+
+/** 未派发证据只属于当前失败的尝试，受理或再次派发后不得恢复旧的重发许可。 */
+internal fun LocalSubmissionState.retainUnsentEvidence(confirmed: Boolean): Boolean =
+    this == LocalSubmissionState.FAILED && confirmed
 
 private fun confirmedMessageId(existing: LocalSendAtom, incoming: LocalSendAtom): String? {
     val steering = existing.delivery == MessageDeliveryMode.STEER && incoming.delivery == MessageDeliveryMode.STEER

@@ -6,6 +6,7 @@ import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.AgentEndpoint
 import com.openandroidintelligence.conversation.remote.ModelKey
 import com.openandroidintelligence.conversation.remote.PermissionPresetOption
+import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.conversation.remote.SessionModelOption
 import com.openandroidintelligence.conversation.remote.SessionPermissionState
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
@@ -14,10 +15,17 @@ import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.ports.PendingDeliveryState
 import kotlin.test.assertFailsWith
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -28,6 +36,167 @@ class RemoteDraftCreationTest : RemoteRepositoryFixture() {
 
     private val model = RemoteModelSelection(ModelKey("chosen", "hermes"))
     private val permission = SessionPermissionState("old", listOf(PermissionPresetOption("safe", "safe")), supported = true)
+
+    @Test fun `当前草稿正在创建时独立创建仍能完成且不释放当前草稿锁`() = runTest {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val host = object : RemoteSessionCarrier by RepositoryTestCarrier(workspace) {
+            override suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow {
+                if (!started.complete(Unit)) return RemoteSessionRow("isolated", "", 0, 0)
+                release.await()
+                return RemoteSessionRow("active", "", 0, 0)
+            }
+        }
+        val repo = RemoteConversationRepository(host, workspace, backgroundScope, { null })
+        try {
+            val active = async { repo.createConversation(scope, "active-request") }
+            started.await()
+            val isolated = repo.createIsolatedConversation(scope, "old-request")
+            assertEquals(RemoteLocalIds.encode("isolated"), isolated.id.value)
+            assertTrue(repo.metadata.creatingDraft)
+            release.complete(Unit)
+            assertEquals(RemoteLocalIds.encode("active"), active.await().id.value)
+            assertFalse(repo.metadata.creatingDraft)
+        } finally {
+            release.complete(Unit)
+            repo.close()
+        }
+    }
+
+    @Test fun `独立创建及首发不读取或消费当前草稿的模型和权限`() = runTest {
+        val host = DraftHost()
+        val repo = RemoteConversationRepository(host, workspace, backgroundScope, { null })
+        try {
+            repo.metadata.rememberPermission(host.options)
+            repo.metadata.rememberModels(RemoteModelCatalog(listOf(SessionModelOption(model.key, "chosen")), emptyMap()))
+            repo.metadata.selectDraftPermission("danger-full-access")
+            repo.metadata.selectDraftModel(model)
+            val old = repo.createIsolatedConversation(scope, "old").id.value
+            repo.submitMessage(old, OutgoingMessage(ClientMessageId("old"), "old"))
+            runCurrent()
+            assertEquals(listOf("new-1:prompt"), host.calls)
+            assertEquals("danger-full-access", repo.metadata.draftPermission?.currentPreset)
+            assertEquals(model, repo.metadata.draftModels?.selected)
+            val active = repo.createConversation(scope, "active").id.value
+            repo.submitMessage(active, OutgoingMessage(ClientMessageId("active"), "active"))
+            runCurrent()
+            assertEquals(listOf("new-1:prompt", "new-2:chosen", "new-2:danger-full-access", "new-2:prompt"), host.calls)
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test fun `原稿连续超时后独立重试只恢复原限制并在成功后消费创建号`() = runTest {
+        val host = DraftHost(timeouts = 2)
+        val storage = DraftJournal()
+        val repo = RemoteConversationRepository(host, workspace, backgroundScope, { null },
+            draftSettings = RemoteDraftSettings(storage))
+        try {
+            repo.metadata.rememberPermission(host.options)
+            repo.metadata.selectDraftPermission("read-only")
+            assertFailsWith<RemoteRpcException> { repo.createConversation(scope, "old") }
+            repo.metadata.enterDraft(discardPrevious = true)
+            repo.metadata.selectDraftPermission("danger-full-access")
+            assertFailsWith<RemoteRpcException> { repo.createIsolatedConversation(scope, "old") }
+            assertEquals("read-only", storage.saved["creation:old"]?.permission)
+            val old = repo.createIsolatedConversation(scope, "old").id.value
+            assertNull(storage.saved["creation:old"])
+            assertEquals("read-only", storage.saved[old]?.permission)
+            repo.submitMessage(old, OutgoingMessage(ClientMessageId("old"), "old"))
+            runCurrent()
+            assertEquals(listOf("new-3:read-only", "new-3:prompt"), host.calls)
+            assertTrue(storage.saved.isEmpty())
+            assertEquals("danger-full-access", repo.metadata.draftPermission?.currentPreset)
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test fun `创建派发后协程被取消仍持久化原稿限制并保留取消信号`() = runTest {
+        val started = CompletableDeferred<Unit>()
+        val host = object : RemoteSessionCarrier by RepositoryTestCarrier(workspace) {
+            override suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow {
+                started.complete(Unit)
+                awaitCancellation()
+            }
+        }
+        val storage = DraftJournal()
+        val repo = RemoteConversationRepository(host, workspace, backgroundScope, { null },
+            draftSettings = RemoteDraftSettings(storage))
+        try {
+            repo.metadata.rememberPermission(permission)
+            repo.metadata.selectDraftPermission("safe")
+            val creating = async { repo.createConversation(scope, "old") }
+            started.await()
+            creating.cancelAndJoin()
+            assertFailsWith<CancellationException> { creating.await() }
+            assertEquals("safe", storage.saved["creation:old"]?.permission)
+            assertFalse(repo.metadata.creatingDraft)
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test fun `派发后取消遇到持久化故障仍保留取消信号和写入失败原因`() = runTest {
+        val host = object : RemoteSessionCarrier by RepositoryTestCarrier(workspace) {
+            override suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow = throw CancellationException()
+        }
+        val storage = object : RemoteDraftSettings.Storage {
+            override suspend fun load() = emptyMap<String, RemoteDraftSettings.Selection>()
+            override suspend fun save(records: Map<String, RemoteDraftSettings.Selection>) = throw java.io.IOException()
+        }
+        val repo = RemoteConversationRepository(host, workspace, backgroundScope, { null },
+            draftSettings = RemoteDraftSettings(storage))
+        try {
+            repo.metadata.rememberPermission(permission)
+            repo.metadata.selectDraftPermission("safe")
+            val cancelled = assertFailsWith<CancellationException> { repo.createConversation(scope, "old") }
+            assertEquals("LOCAL_SAVE_FAILED", cancelled.suppressed.single().message)
+            assertFalse(repo.metadata.creatingDraft)
+        } finally {
+            repo.close()
+        }
+    }
+
+    private class DraftJournal : RemoteDraftSettings.Storage {
+        var saved = emptyMap<String, RemoteDraftSettings.Selection>()
+        override suspend fun load() = saved
+        override suspend fun save(records: Map<String, RemoteDraftSettings.Selection>) {
+            // 模拟实际加密写入切换线程前的取消检查。
+            currentCoroutineContext().ensureActive()
+            saved = records
+        }
+    }
+
+    private inner class DraftHost(
+        private val timeouts: Int = 0, base: RepositoryTestCarrier = RepositoryTestCarrier(workspace),
+    ) : RemoteSessionCarrier by base {
+        val options = permission.copy(options = listOf("read-only", "danger-full-access").map { PermissionPresetOption(it, it) })
+        val calls = mutableListOf<String>()
+        private var attempts = 0
+
+        init {
+            base.promptResult = {
+                calls += "${base.prompts.last().first}:prompt"
+                obj("accepted" to true)
+            }
+        }
+
+        override suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow {
+            if (++attempts <= timeouts) throw RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN)
+            return RemoteSessionRow("new-$attempts", "", 0, 0)
+        }
+
+        override suspend fun selectModel(sessionId: String, selection: RemoteModelSelection): RemoteModelSelection {
+            calls += "$sessionId:${selection.key.modelId}"
+            return selection
+        }
+
+        override suspend fun selectPermissionPreset(sessionId: String, preset: String): SessionPermissionState {
+            calls += "$sessionId:$preset"
+            return options.copy(currentPreset = preset)
+        }
+    }
 
     @Test fun `宿主返回会话后保存失败或被取消都不能把已消耗权限恢复给下一次创建`() = runTest {
         for (cancel in listOf(false, true)) {

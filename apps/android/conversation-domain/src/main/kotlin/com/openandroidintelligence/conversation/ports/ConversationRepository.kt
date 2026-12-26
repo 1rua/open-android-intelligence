@@ -6,6 +6,9 @@ import kotlinx.coroutines.flow.Flow
 interface ConversationRepository {
     suspend fun listConversations(scope: ConversationScope, page: PageRequest): ConversationPage
     suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation
+    /** 脱离当前空白草稿的独立建会话（如晚到附件或已离页失败原稿重试），不得争抢或覆盖当前草稿锁与预选。 */
+    suspend fun createIsolatedConversation(scope: ConversationScope, clientConversationId: String): Conversation =
+        createConversation(scope, clientConversationId)
     suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage
     /** 只支持旧快照的适配器继续原子交付完整快照。渐进式载体从最近窗口实现此方法。 */
     suspend fun readRecentHistory(conversationId: String): TimelinePage = completeTimeline(conversationId)

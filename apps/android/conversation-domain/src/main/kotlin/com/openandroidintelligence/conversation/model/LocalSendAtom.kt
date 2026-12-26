@@ -35,6 +35,8 @@ data class LocalSendAtom(
     val generationId: String? = null,
     /** 首次提交前已核验的会话归档尾序，空历史为 -1，旧记录未知为 null。 */
     val sentAfterSequence: Long? = null,
+    /** 本次提交已确认未派发。旧记录缺少证据时不得推断可以重发。 */
+    val confirmedNotDelivered: Boolean = false,
 ) {
     val isDeleted: Boolean get() = snapshotDeleted || tombstoneRevision != null
 
@@ -43,7 +45,7 @@ data class LocalSendAtom(
         check(messageId == null || messageId == serverId) { "MESSAGE_ID_CONFLICT" }
         return copy(messageId = serverId, batchId = serverBatchId,
             submissionState = LocalSubmissionState.ACCEPTED, status = status ?: AgentMessageStatus.QUEUED,
-            submissionErrorCode = null)
+            submissionErrorCode = null, confirmedNotDelivered = false)
     }
 
     /**
@@ -62,6 +64,7 @@ data class LocalSendAtom(
             submissionState = LocalSubmissionState.ACCEPTED,
             status = status ?: AgentMessageStatus.QUEUED,
             submissionErrorCode = null,
+            confirmedNotDelivered = false,
         )
     }
 

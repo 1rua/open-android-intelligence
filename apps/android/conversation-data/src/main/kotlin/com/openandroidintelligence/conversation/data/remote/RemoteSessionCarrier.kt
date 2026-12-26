@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.gateway.remote.question.RemoteQuestionUpdate
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
+import com.openandroidintelligence.conversation.model.ConfirmedUnsentFailure
 import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.PageRequest
@@ -153,7 +154,9 @@ class RemoteSessionException(
     val code: String,
     val failure: ConversationFailure? = null,
     val deliveryOutcome: RemoteDeliveryOutcome? = null,
-) : IllegalStateException(code)
+) : IllegalStateException(code), ConfirmedUnsentFailure {
+    override val confirmedNotDelivered: Boolean get() = deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT
+}
 
 internal fun obj(vararg pairs: Pair<String, Any?>): JsonValue.JObject = Json.of(linkedMapOf(*pairs)) as JsonValue.JObject
 internal fun JsonValue.objectValue(): JsonValue.JObject = this as? JsonValue.JObject

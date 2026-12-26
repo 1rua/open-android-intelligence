@@ -118,9 +118,7 @@ class RemoteConversationRepository(
     private val surfaces = CopyOnWriteArrayList<Surface>()
 
     override val generationSnapshot: StateFlow<GenerationSnapshot> = generation.snapshot
-
     override val generationId: StateFlow<String?> = generation.generationId
-
     override val generationState: StateFlow<GenerationState> = generation.generationState
 
     internal val approvals = RemoteApprovalInbox(clock)
@@ -332,6 +330,9 @@ class RemoteConversationRepository(
 
     override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation =
         reserveDraftCreation().createConversation(scope, clientConversationId) {}
+
+    override suspend fun createIsolatedConversation(scope: ConversationScope, clientConversationId: String): Conversation =
+        createFromSavedSelection(clientConversationId)
 
     internal suspend fun createNativeConversation(selection: DraftSelection?, onCreated: () -> Unit = {}): Conversation {
         current()
