@@ -90,7 +90,7 @@ internal fun WorkbenchSession.restoreFailedDraftCreation(clientId: String): Bool
         revision = draftRevision,
         conversationId = null,
         draftSourceEpoch = threadEpoch,
-        creationClientId = null,
+        creationClientId = failed.creationClientId,
     )
     failedSubmission = restoredSubmission
     update { state ->

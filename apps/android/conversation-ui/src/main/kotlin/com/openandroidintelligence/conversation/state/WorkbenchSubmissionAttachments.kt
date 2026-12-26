@@ -51,7 +51,7 @@ internal fun DraftSubmission.ownsActiveContext(activeThreadId: String?, threadEp
 
 /** 仅允许当前空白草稿页（或仍在原空白页的语音首发）发起并认领共享的 `bootstrapJob`。 */
 internal fun DraftSubmission.usesCurrentDraftCreation(activeThreadId: String?, threadEpoch: Long): Boolean =
-    conversationId == null && creationClientId == null && activeThreadId == null && (
+    conversationId == null && activeThreadId == null && (
         (isolatedThreadEpoch == null && draftSourceEpoch == threadEpoch) ||
             (voiceAttempt != null && isolatedThreadEpoch == threadEpoch)
         )

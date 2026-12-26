@@ -55,6 +55,8 @@ internal suspend fun WorkbenchSession.createGatewayConversation(
     return conversation
 }
 
+internal fun newCreationClientId(): String = "cconv_" + UUID.randomUUID().toString().replace("-", "")
+
 // 独立创建（晚到附件或离页失败原稿重试）持有专属创建意图，绝不与当前草稿共享锁或预选。
 private fun WorkbenchSession.resolveCreationAttempt(
     requestedScope: ConversationScope,
@@ -64,12 +66,13 @@ private fun WorkbenchSession.resolveCreationAttempt(
 ): ConversationCreationAttempt {
     val scopedFolder = folderId.takeIf { supportsConversationManagement }
     if (isolated) {
-        val id = creationClientId ?: ("cconv_" + UUID.randomUUID().toString().replace("-", ""))
+        val id = creationClientId ?: newCreationClientId()
         return ConversationCreationAttempt(requestedScope, id, scopedFolder)
     }
-    return unconfirmedConversationCreation?.takeIf { it.scope == requestedScope }
-        ?: ConversationCreationAttempt(requestedScope, "cconv_" + UUID.randomUUID().toString().replace("-", ""), scopedFolder)
-            .also { unconfirmedConversationCreation = it }
+    return unconfirmedConversationCreation?.takeIf {
+        it.scope == requestedScope && (creationClientId == null || it.clientId == creationClientId)
+    } ?: ConversationCreationAttempt(requestedScope, creationClientId ?: newCreationClientId(), scopedFolder)
+        .also { unconfirmedConversationCreation = it }
 }
 
 private fun WorkbenchSession.recordCreatedConversation(attempt: ConversationCreationAttempt, conversation: Conversation) {
@@ -292,6 +295,7 @@ internal fun WorkbenchSession.bootstrapConversationForFirstMessage(
     optimisticEntry: TimelineEntry?,
     sourceEpoch: Long = threadEpoch,
     targetFolderId: String? = mutableState.value.draftTargetFolderId ?: mutableState.value.selectedFolderId,
+    creationClientId: String? = null,
     attemptRef: CreationAttemptRef = CreationAttemptRef(),
 ): Deferred<Result<String>> {
     bootstrapJob?.takeIf { it.isActive && bootstrapJobEpoch == sourceEpoch }?.let {
@@ -303,7 +307,7 @@ internal fun WorkbenchSession.bootstrapConversationForFirstMessage(
     return workScope.async {
         timelineLoadResult {
             if (predecessor != null) awaitPreviousDraft(predecessor)
-            val conversation = createGatewayConversation(targetFolderId, reserved, attemptRef = attemptRef)
+            val conversation = createGatewayConversation(targetFolderId, reserved, creationClientId = creationClientId, attemptRef = attemptRef)
             if (activeThreadId != null || threadEpoch != sourceEpoch) {
                 refreshThreads()
                 return@async Result.success(conversation.id.value)
@@ -356,16 +360,19 @@ internal fun resolveSubmissionCreation(
     attemptRef: CreationAttemptRef,
 ): Deferred<Result<String>>? = when {
     submission.conversationId != null || submission.isolatedThreadEpoch != null -> null
+    submission.usesCurrentDraftCreation(session.activeThreadId, session.threadEpoch) ->
+        if (session.lazyDraftCreation) {
+            session.bootstrapConversationForFirstMessage(
+                optimisticEntry = submission.optimisticEntry,
+                sourceEpoch = requireNotNull(submission.draftSourceEpoch),
+                targetFolderId = submission.draftTargetFolderId,
+                creationClientId = submission.creationClientId,
+                attemptRef = attemptRef,
+            )
+        } else null
     submission.creationClientId != null ||
         (submission.draftSourceEpoch != null && submission.draftSourceEpoch != session.threadEpoch) ->
         session.createIsolatedConversationAsync(submission.draftTargetFolderId, submission.creationClientId, attemptRef)
-    session.lazyDraftCreation && submission.usesCurrentDraftCreation(session.activeThreadId, session.threadEpoch) ->
-        session.bootstrapConversationForFirstMessage(
-            optimisticEntry = submission.optimisticEntry,
-            sourceEpoch = requireNotNull(submission.draftSourceEpoch),
-            targetFolderId = submission.draftTargetFolderId,
-            attemptRef = attemptRef,
-        )
     else -> null
 }
 

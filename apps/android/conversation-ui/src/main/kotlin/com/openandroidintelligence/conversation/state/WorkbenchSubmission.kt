@@ -153,7 +153,7 @@ private class SubmissionAttempt(
         if (submission.usesCurrentDraftCreation(activeThreadId, threadEpoch)) {
             bootstrapConversationForFirstMessage(
                 submission.optimisticEntry, sourceEpoch = submission.draftSourceEpoch ?: threadEpoch,
-                targetFolderId = submission.draftTargetFolderId, attemptRef = creationAttemptRef,
+                targetFolderId = submission.draftTargetFolderId, creationClientId = submission.creationClientId, attemptRef = creationAttemptRef,
             ).await().getOrThrow()
         } else {
             // 已切离原空白页、携带原创建号或无创建归属的提交走专属独立创建，不能借用他人创建意图。

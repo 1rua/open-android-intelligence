@@ -69,6 +69,12 @@ private fun WorkbenchSession.freezePendingDraft(
     val folderId = if (isNewDraft && frozen.draftTargetFolderId == null) {
         mutableState.value.draftTargetFolderId ?: mutableState.value.selectedFolderId
     } else frozen.draftTargetFolderId
+    val creationId = if (isNewDraft) {
+        frozen.creationClientId ?: newCreationClientId().also { id ->
+            // 仅首次冻结新草稿时同步捕获模型与权限预选，避免切走或晚到附件串用其他草稿预选。
+            repository.captureDraftCreationSettings(id)
+        }
+    } else frozen.creationClientId
     val expectedGen = (repository as? GenerationTracker)?.generationId?.value
         .takeIf { frozen.delivery == MessageDeliveryMode.STEER }
     return frozen.copy(
@@ -77,6 +83,7 @@ private fun WorkbenchSession.freezePendingDraft(
         expectedGenerationId = expectedGen,
         draftSourceEpoch = sourceEpoch,
         draftTargetFolderId = folderId,
+        creationClientId = creationId,
     )
 }
 
