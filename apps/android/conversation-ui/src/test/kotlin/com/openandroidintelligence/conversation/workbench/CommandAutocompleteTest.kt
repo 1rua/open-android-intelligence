@@ -35,6 +35,8 @@ class CommandAutocompleteTest {
     private val remoteCommands = listOf(
         AgentCommand("/deploy", "Deploy to the selected environment", "[environment]"),
         AgentCommand("/status", "Report the Agent status"),
+        AgentCommand("\$tdd", "Run test-driven workflow"),
+        AgentCommand("\$review", "Review current changes"),
     )
 
     private fun ready(commands: List<AgentCommand> = remoteCommands) = Loadable.Ready(
@@ -152,5 +154,67 @@ class CommandAutocompleteTest {
 
         compose.onNodeWithText("/deploy").assertDoesNotExist()
         compose.onNodeWithText("尚未加载 Agent 命令目录").assertDoesNotExist()
+    }
+
+    @Test
+    fun filterCommandsSeparatesSlashAndSkillTriggersAndIgnoresMidWordDollar() {
+        assertEquals(ActiveCommandToken(CommandTriggerKind.SKILL, "\$td", 0, 3), activeCommandToken("\$td"))
+        assertEquals(ActiveCommandToken(CommandTriggerKind.SKILL, "\$td", 4, 7), activeCommandToken("帮我用 \$td"))
+        assertEquals(ActiveCommandToken(CommandTriggerKind.SKILL, "\$td", 6, 9), activeCommandToken("/plan \$td"))
+        assertEquals(ActiveCommandToken(CommandTriggerKind.SLASH, "/status", 0, 7), activeCommandToken("/status argument"))
+        assertEquals(null, activeCommandToken("price\$100"))
+        assertEquals(null, activeCommandToken("\$tdd 帮我修 bug"))
+        assertTrue(hasActiveCommandQuery("帮我用 \$t"))
+        assertTrue(!hasActiveCommandQuery("price\$100"))
+
+        assertEquals(listOf("\$tdd", "\$review"), filterCommands(remoteCommands, "\$").map { it.command })
+        assertEquals(listOf("\$tdd"), filterCommands(remoteCommands, "帮我用 \$TD").map { it.command })
+        assertEquals(listOf("\$tdd"), filterCommands(remoteCommands, "/plan \$td").map { it.command })
+        assertEquals(listOf("/deploy", "/status"), filterCommands(remoteCommands, "/").map { it.command })
+        assertEquals(listOf("/status"), filterCommands(remoteCommands, "/status argument").map { it.command })
+        assertEquals(listOf("/status"), filterCommands(remoteCommands, "/status \$tdd ").map { it.command })
+        assertTrue(filterCommands(remoteCommands, "price\$100").isEmpty())
+        assertTrue(filterCommands(remoteCommands, "\$tdd 帮我修 bug").isEmpty())
+    }
+
+    @Test
+    fun shouldResetCommandDismissalTracksTriggerSwitchAndBackspacing() {
+        assertTrue(shouldResetCommandDismissal("/plan", "/plan \$t"))
+        assertTrue(shouldResetCommandDismissal("/plan \$t", "/plan "))
+        assertTrue(shouldResetCommandDismissal("/pla", "/pl"))
+        assertTrue(shouldResetCommandDismissal("帮我用 \$tdd", "帮我用 \$tdd "))
+        assertTrue(shouldResetCommandDismissal("hello", "\$"))
+        assertTrue(!shouldResetCommandDismissal("/pl", "/pla"))
+        assertTrue(!shouldResetCommandDismissal("帮我用 \$t", "帮我用 \$td"))
+    }
+
+    @Test
+    fun skillPopupRendersDollarCommandRetainsPrefixAndReopensAfterSlashDismiss() {
+        val query = mutableStateOf("帮我用 \$td")
+        var selected: String? = null
+        compose.setContent {
+            MaterialTheme {
+                CommandAutocompletePopup(
+                    catalogState = ready(),
+                    query = query.value,
+                    onSelect = { selected = it },
+                )
+            }
+        }
+
+        compose.onNodeWithText("\$tdd").assertIsDisplayed().performClick()
+        assertEquals("\$tdd", selected)
+
+        compose.runOnIdle { query.value = "price\$100" }
+        compose.onNodeWithText("\$tdd").assertDoesNotExist()
+
+        compose.runOnIdle { query.value = "\$tdd 帮我修 bug" }
+        compose.onNodeWithText("\$tdd").assertDoesNotExist()
+
+        // 从斜杠命令切换到尾部技能触发词时，即使之前被本地关闭也应重新显示。
+        compose.runOnIdle { query.value = "/deploy" }
+        compose.onNodeWithText("/deploy").assertIsDisplayed().performClick()
+        compose.runOnIdle { query.value = "/deploy \$t" }
+        compose.onNodeWithText("\$tdd").assertIsDisplayed()
     }
 }

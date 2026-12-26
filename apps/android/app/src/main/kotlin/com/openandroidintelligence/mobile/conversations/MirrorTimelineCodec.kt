@@ -67,6 +67,9 @@ internal fun message(m: TimelineMessage): Map<String,Any?> = mapOf("id" to m.id,
             "step" to encodeExecutionStep(step.step),
         )
     } },
+    "archiveRequestIds" to m.archiveRequestIds.takeIf { it.isNotEmpty() }?.toList(),
+    "olderHistoryOnly" to m.olderHistoryOnly, "sentAfterSequence" to m.sentAfterSequence,
+    "localOrderSource" to m.localOrderSource,
     "orderSequence" to m.orderSequence,"bodyOrigin" to m.bodyOrigin.name,"hasUnverifiedBody" to m.hasUnverifiedBody,
     "verifiedBodyRevision" to m.verifiedBodyRevision,"failure" to m.failure?.let(::encodeFailure),
     "hasHiddenBodyBlocks" to m.hasHiddenBodyBlocks,
@@ -88,6 +91,10 @@ internal fun decodeMessage(o: JsonValue.JObject) = TimelineMessage(str(o,"id"),s
     rawParts=(JsonFields.field(o, "rawParts") as? JsonValue.JArray)?.let { decodeParts(o, "rawParts") },
     executionSteps=JsonFields.objects(o,"executionSteps").map(::decodeExecutionStep),
     timelineSteps=JsonFields.objects(o,"timelineSteps").mapNotNull(::decodeTimelineStep),
+    archiveRequestIds = JsonFields.strings(o, "archiveRequestIds").toSet(),
+    olderHistoryOnly = JsonFields.bool(o, "olderHistoryOnly") == true,
+    sentAfterSequence = JsonFields.long(o, "sentAfterSequence"),
+    localOrderSource = JsonFields.string(o, "localOrderSource"),
     orderSequence=JsonFields.long(o,"orderSequence"),bodyOrigin=bodyOrigin(o),
     hasUnverifiedBody=JsonFields.bool(o,"hasUnverifiedBody") == true,
     verifiedBodyRevision=JsonFields.long(o,"verifiedBodyRevision"),failure=decodeFailure(o),
@@ -149,11 +156,17 @@ internal fun TimelineMessage.retainingTimelineEvidence(previous: TimelineMessage
     if (previous == null) return this
     return retainingReplyEvidence(previous).copy(
         historySequence = historySequence ?: previous.historySequence,
+        localOrderSource = if (previous.orderSequence != null) previous.localOrderSource else localOrderSource,
+        archiveRequestIds = archiveRequestIds.ifEmpty { previous.archiveRequestIds },
+        sentAfterSequence = sentAfterSequence ?: previous.sentAfterSequence,
         orderSequence = previous.orderSequence ?: orderSequence)
 }
 
 internal fun TimelineMessage.addingOlderTimelineEvidence(previous: TimelineMessage): TimelineMessage =
     copy(replyPhase = previous.replyPhase.mergeEvidence(replyPhase),
+        localOrderSource = if (orderSequence != null) localOrderSource else previous.localOrderSource,
+        archiveRequestIds = archiveRequestIds.ifEmpty { previous.archiveRequestIds },
+        sentAfterSequence = sentAfterSequence ?: previous.sentAfterSequence,
         historySequence = historySequence ?: previous.historySequence, orderSequence = orderSequence ?: previous.orderSequence)
         .retainingExecutionBoundary(previous)
 

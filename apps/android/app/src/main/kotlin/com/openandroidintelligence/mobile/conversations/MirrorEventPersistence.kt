@@ -199,7 +199,13 @@ private fun EncryptedConversationMirror.writeUpsertTimeline(
     id: String, upsert: TimelineMessage, previous: TimelineMessage?, event: VerifiedConversationEvent.TimelineUpsert, validated: Boolean,
 ) {
     if (!validated && previous != null) return
-    val updated = upsert.copy(contentRevision = event.revision, orderSequence = upsert.orderSequence ?: previous?.orderSequence)
+    val updated = upsert.copy(
+        contentRevision = event.revision,
+        orderSequence = upsert.orderSequence ?: previous?.orderSequence,
+        localOrderSource = if (upsert.orderSequence != null) upsert.localOrderSource else previous?.localOrderSource,
+        archiveRequestIds = upsert.archiveRequestIds.ifEmpty { previous?.archiveRequestIds.orEmpty() },
+        sentAfterSequence = upsert.sentAfterSequence ?: previous?.sentAfterSequence,
+    )
     val fields = if (documents.readTimelineIndex(id) == null) mapOf("hasCompleteHistory" to false) else emptyMap()
     val row = withDurableStatus(id, updated)
     documents.patchTimeline(id, fields, mapOf(row.id to message(row)), emptySet())

@@ -220,7 +220,9 @@ private fun CategorySymbol(category: SettingsCategory, active: Boolean) {
             colors.tertiaryContainer to colors.onTertiaryContainer
         else -> colors.secondaryContainer to colors.onSecondaryContainer
     }
-    Box(Modifier.size(44.dp).background(background, shape.toShape()), contentAlignment = Alignment.Center) {
+    // Material3 1.5.0 的 RoundedPolygon.toShape() 本身为 @Composable，内部已通过 remember 缓存 Shape，不能再套外层 remember。
+    val cachedShape = shape.toShape()
+    Box(Modifier.size(44.dp).background(background, cachedShape), contentAlignment = Alignment.Center) {
         Icon(icon, null, tint = foreground, modifier = Modifier.size(Dimensions.Icon))
     }
 }

@@ -17,6 +17,12 @@ internal data class CheckpointFailureNotice(
     val failure: Throwable,
 )
 
+/** 事件写盘重试持有的独立故障令牌；其他来源写盘失败后会立刻使其失效。 */
+internal data class EventCommitFailureNotice(
+    val token: Long,
+    val notice: String,
+)
+
 internal enum class PersistenceFailurePhase { CHECKPOINT_WRITE, CREATION_FLUSH, ATTACHMENT_ARCHIVE, EVENT_COMMIT }
 
 /** 只记录白名单阶段和异常类型；异常 message 可能含正文或凭据，不能写进日志。 */
@@ -46,11 +52,13 @@ private fun WorkbenchSession.originatedFromCheckpoint(failure: Throwable, origin
     return false
 }
 
-/** 同源 checkpoint 转抛保留令牌；真正异源错误即使文案相同也接管通知。 */
-internal fun WorkbenchSession.reportOtherPersistenceFailure(phase: PersistenceFailurePhase, failure: Throwable) {
-    if (checkpointFailureNotice?.let { originatedFromCheckpoint(failure, it.failure) } == true) return
+/** 同源 checkpoint 转抛保留令牌；真正异源错误即使文案相同也接管通知并使旧事件令牌失效。 */
+internal fun WorkbenchSession.reportOtherPersistenceFailure(phase: PersistenceFailurePhase, failure: Throwable): Boolean {
+    if (checkpointFailureNotice?.let { originatedFromCheckpoint(failure, it.failure) } == true) return false
     checkpointFailureNotice = null
+    eventCommitFailureNotice = null
     recordPersistenceFailure(phase, failure)
+    return true
 }
 
 internal fun WorkbenchSession.persistCheckpoint() {
@@ -92,6 +100,7 @@ private suspend fun WorkbenchSession.writeCheckpoint(store: WorkbenchPersistence
 
 private fun WorkbenchSession.recordCheckpointWriteFailure(failure: Throwable, attempt: Long, checkpoint: WorkbenchCheckpoint?) {
     checkpointFailure = failure
+    eventCommitFailureNotice = null
     recordPersistenceFailure(PersistenceFailurePhase.CHECKPOINT_WRITE, failure)
     val notice = "LOCAL_SAVE_FAILED:${errorCodeOf(failure)}"
     checkpointFailureNotice = CheckpointFailureNotice(notice, attempt, checkpoint?.draftVersion ?: 0L, failure)
@@ -138,7 +147,8 @@ private fun WorkbenchSession.buildCheckpoint(): WorkbenchCheckpoint {
         draftExplicit=deferred?.draftExplicit ?: true,draftVersion=ui.draftVersion,
         composerDrafts=composerDrafts.values.toList(),
         pendingSubmissions=savedPendingSubmissions(),
-        localRecoveryDrafts = localSendRecovery.savedDrafts(scopeFactory()))
+        localRecoveryDrafts = localSendRecovery.savedDrafts(scopeFactory()),
+        failedDraftCreations = savedFailedDraftCreations())
 }
 
 private fun WorkbenchSession.savedPendingSubmissions(): List<SavedSubmission> =
@@ -149,7 +159,8 @@ private fun WorkbenchSession.retainedDeferredDraft(ui: WorkbenchUiState): Workbe
     deferredThreadCheckpoint?.takeIf { canKeepDeferredDraft(ui, it) }.also { deferredThreadCheckpoint = it }
 
 private fun WorkbenchSession.canKeepDeferredDraft(ui: WorkbenchUiState, checkpoint: WorkbenchCheckpoint): Boolean =
-    activeThreadId == null && ui.draft.isEmpty() && ui.attachments.isEmpty() && checkpoint.threadId !in deletedThreads
+    !ui.isDraftSession && activeThreadId == null && ui.draft.isEmpty() && ui.attachments.isEmpty() &&
+        checkpoint.threadId !in deletedThreads
 
 private fun WorkbenchSession.checkpointAttachments(attachments: List<AttachmentDraft>, pending: DraftSubmission?): List<AttachmentDraft> =
     if (pending?.voiceAttempt == null) attachments else attachments.withoutAttachmentIds(pending.attachmentIds)

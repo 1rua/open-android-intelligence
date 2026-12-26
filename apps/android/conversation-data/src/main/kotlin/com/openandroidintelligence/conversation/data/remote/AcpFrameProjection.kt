@@ -10,6 +10,8 @@ internal fun RemoteTimelineProjection.projectAcpTasks(update: JsonValue, source:
 }
 
 internal fun RemoteTimelineProjection.projectAcpAssistantDelta(kind: String, text: String, source: Source): List<VerifiedConversationEvent> {
+    // 已归档的工具保留原位置和迟到结果。后续正文另起同轮消息，不增加决策边界。
+    if (!source.historical && rows[liveAcpMessage?.id]?.historySequence != null) liveAcpMessage = null
     val message = ensureAcpAssistantMessage(source)
     message.content.append(kind, text)
     return upsertAcpAssistantContent(message, source)
@@ -33,14 +35,26 @@ internal fun RemoteTimelineProjection.projectAcpUserChunk(params: JsonValue, upd
     val finalized = beforeAcpUserChunk(messageId, source)
     val chunk = visibleAcpUserBlock(params, update) ?: return finalized
     val explicitTurn = explicitNativeFrameTurn(params, update)
-    if (messageId == null) {
-        val input = acpDeviceFragments.accept(chunk, source, toolTurn)
-        return finalized + projectBufferedUsers(input)
+    val id = messageId?.let { "remote-acp-user:message:$it" }
+    val turn = when {
+        source.quickControlReplay || explicitTurn != null -> toolTurn
+        id != null && id in rows -> rows[id]?.generationId
+        else -> ensureAcpLiveGeneration()
     }
-    val id = "remote-acp-user:message:$messageId"
-    val content = acpUserContent.getOrPut(id) { mutableListOf() }.apply { add(chunk) }
-    if (acpDeviceFragments.waitForSource(id, content, source, toolTurn)) return finalized
-    return finalized + projectUserBlocks(id, content, source, explicitTurn)
+    return finalized + inToolTurn(turn) { appendAcpUser(id, chunk, source, explicitTurn) }
+}
+
+private fun RemoteTimelineProjection.appendAcpUser(
+    id: String?, chunk: JsonValue, source: Source, explicitTurn: String?,
+): List<VerifiedConversationEvent> {
+    if (id == null) {
+        val input = acpDeviceFragments.accept(chunk, source, toolTurn)
+        return projectBufferedUsers(input)
+    }
+    // 分片缓冲只由当前投影追加，待回放输入和本次事件都使用不可变快照。
+    val content = acpUserContent.getOrPut(id) { mutableListOf() }.apply { add(chunk) }.toList()
+    if (acpDeviceFragments.waitForSource(id, content, source, toolTurn)) return emptyList()
+    return projectUserBlocks(id, content, source, explicitTurn)
 }
 
 internal fun RemoteTimelineProjection.projectBufferedUsers(inputs: List<AcpDeviceFragments.Input>) =
@@ -53,13 +67,8 @@ internal fun RemoteTimelineProjection.projectBufferedUsers(inputs: List<AcpDevic
 private fun RemoteTimelineProjection.projectUserBlocks(
     id: String, content: List<JsonValue>, source: Source, explicitTurn: String?,
 ): List<VerifiedConversationEvent> {
-    // 迟到的同 ID 用户分片不能重开上一轮。
-    if (!source.quickControlReplay && generationState == GenerationState.FAILED && id !in rows) {
-        ensureAcpLiveGeneration()
-        generationState = GenerationState.RUNNING
-    }
-    if (!source.historical) userEchoes.observeAcp(toolTurn, id, content)
-    val newUser = id !in rows
+    val echo = !source.historical && userEchoes.observeAcp(toolTurn, id, content)
+    val newUser = !echo && id !in rows
     val events = upsertAcpUserContent(id, content, source)
     return splitAcpOnUserMessage(newUser, events, explicitTurn, source) + events
 }
@@ -153,8 +162,8 @@ internal fun RemoteTimelineProjection.projectAcpTitle(title: String, source: Sou
 
 internal fun RemoteTimelineProjection.projectAcpTerminal(params: JsonValue, update: JsonValue, source: Source): List<VerifiedConversationEvent> {
     val explicitId = update.nonBlankText("turnId") ?: params.nonBlankText("turnId")
-    // 已结算的 Cursor 终态重放时，补帧仍属于旧轮正文，不能交给当前投影。
-    if (backend == "cursor" && !source.historical && explicitId?.let(::terminal) != null) return emptyList()
+    // 接管期间重放的旧终态及其补帧不能归给新问卷。保留 Cursor 原有的重放保护。
+    if (!source.historical && isSettledAcpReplay(explicitId)) return emptyList()
     val recovered = recoverAcpCatchUp(update.array("catchUp").orEmpty(), source)
     val state = acpTimelineTerminalState(update)
     val failure = if (state == GenerationState.FAILED) remoteConversationFailure(update) else null
@@ -191,15 +200,20 @@ private fun RemoteTimelineProjection.bindLiveAcpTurnRequest(explicitId: String?,
     if (explicitId == null || previousGeneration == null) return
     val request = update.nonBlankText("clientRequestId")?.let { "request:$it" }
     val matchesRequest = request == previousGeneration && request == submittedGenerationId
-    // 接管后的正文没有轮次 ID，首个对应终态才携带 Host 的轮次 ID。
-    if (matchesRequest || canAdoptCursorTurn(previousGeneration, explicitId)) {
+    // ACP 接管后的首帧可能只有问卷，首个未结算的终态才携带 Host 的轮次 ID。
+    if (matchesRequest || canAdoptAcpTurn(previousGeneration, explicitId)) {
         bindSubmittedGeneration(previousGeneration, explicitId)
     }
 }
 
-private fun RemoteTimelineProjection.canAdoptCursorTurn(previous: String, explicit: String): Boolean =
-    backend == "cursor" && previous.startsWith("acp-turn:$acpProjectionId:") &&
-        terminal(previous) == null && terminal(explicit) == null
+private fun RemoteTimelineProjection.isSettledAcpReplay(explicit: String?): Boolean =
+    explicit?.let(::terminal) != null && (backend == "cursor" || isLocalAcpTurn(generationId))
+
+private fun RemoteTimelineProjection.canAdoptAcpTurn(previous: String, explicit: String): Boolean =
+    isLocalAcpTurn(previous) && terminal(previous) == null && terminal(explicit) == null
+
+private fun RemoteTimelineProjection.isLocalAcpTurn(id: String?): Boolean =
+    id?.startsWith("acp-turn:$projectionId:") == true
 
 private fun RemoteTimelineProjection.isAcpToolCatchUpFrame(frame: JsonValue): Boolean {
     val (_, update) = frame.acpSessionUpdate(nativeSessionId) ?: return false

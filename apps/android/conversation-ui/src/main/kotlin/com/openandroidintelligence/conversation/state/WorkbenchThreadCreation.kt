@@ -1,6 +1,9 @@
 package com.openandroidintelligence.conversation.state
 
+import com.openandroidintelligence.conversation.model.ComposerState
+import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.ports.Conversation
+import com.openandroidintelligence.conversation.ports.ConversationCreationDispatch
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.ConversationSummary
 import com.openandroidintelligence.conversation.ports.sort
@@ -15,31 +18,36 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal suspend fun WorkbenchSession.createGatewayConversation(folderId: String? = mutableState.value.selectedFolderId): com.openandroidintelligence.conversation.ports.Conversation {
+/** 在异步写入创建意图前冻结当前草稿的预选。 */
+interface DraftCreationSource {
+    fun enterDraft(discardPrevious: Boolean)
+    fun reserveDraftCreation(stillOwnsDraft: () -> Boolean): ConversationCreationDispatch?
+}
+
+internal suspend fun WorkbenchSession.createGatewayConversation(
+    folderId: String? = mutableState.value.selectedFolderId,
+    reserved: ConversationCreationDispatch? = null,
+    isolated: Boolean = false,
+    creationClientId: String? = null,
+    attemptRef: CreationAttemptRef? = null,
+): Conversation {
     val requestedScope = scopeFactory()
-    val attempt = unconfirmedConversationCreation?.takeIf { it.scope == requestedScope }
-        ?: ConversationCreationAttempt(requestedScope, "cconv_" + UUID.randomUUID().toString().replace("-", ""),
-            folderId.takeIf { supportsConversationManagement })
-            .also { unconfirmedConversationCreation = it }
+    val attempt = resolveCreationAttempt(requestedScope, folderId, isolated, creationClientId)
+    attemptRef?.attempt = attempt
     val recoveringCreation = attempt.mayHaveBeenSent
-    // 重启重试时复用已落盘的创建身份。
-    GatewayLog.protocolEvidence("create.persistence_started", mapOf("requestId" to attempt.clientId,
-        "recoveryOnly" to recoveringCreation))
-    flushPendingPersistence()
-    GatewayLog.protocolEvidence("create.persistence_completed", mapOf("requestId" to attempt.clientId))
-    val conversation = dispatchCreation(attempt, recoveringCreation)
-    if (unconfirmedConversationCreation === attempt) unconfirmedConversationCreation = null
-    creationsAwaitingCatalog[attempt.scope to conversation.id.value] =
-        ConversationSummary(conversation.id, conversation.title, conversation.createdAt)
-    if (attempt.folderId != null) {
-        pendingFolderAssignments[conversation.id.value] = attempt.folderId
-        folderAssignmentScope = attempt.scope
+    // 远端懒创建走普通仓储入口，下面的派发标记会把创建身份与已派发事实合并保存。
+    val lazyRemote = lazyDraftCreation && reserved != null
+    if (!lazyRemote) {
+        GatewayLog.protocolEvidence("create.persistence_started", mapOf("requestId" to attempt.clientId,
+            "recoveryOnly" to recoveringCreation))
+        flushPendingPersistence()
+        GatewayLog.protocolEvidence("create.persistence_completed", mapOf("requestId" to attempt.clientId))
     }
-    // 创建回执和文件夹归类分别提交，后者失败不会撤销创建。
-    update { state -> state.copy(threads=Loadable.Ready(state.organization.sort(
-        (state.threads as? Loadable.Ready)?.value.orEmpty().filterNot { it.id == conversation.id } +
-            ConversationSummary(conversation.id, conversation.title, conversation.createdAt)))) }
-    timelineLoadResult { flushPendingPersistence() }.onFailure { failure ->
+    val conversation = dispatchCreation(attempt, recoveringCreation, reserved, isolated)
+    if (!isolated && unconfirmedConversationCreation === attempt) unconfirmedConversationCreation = null
+    recordCreatedConversation(attempt, conversation)
+    // 懒创建的回执由紧随其后的首次发送检查点一起保存，不重复阻塞发送。
+    if (!lazyRemote) timelineLoadResult { flushPendingPersistence() }.onFailure { failure ->
         reportOtherPersistenceFailure(PersistenceFailurePhase.CREATION_FLUSH, failure)
         update { it.copy(notice="LOCAL_SAVE_FAILED:${errorCodeOf(failure)}") }
     }
@@ -47,7 +55,44 @@ internal suspend fun WorkbenchSession.createGatewayConversation(folderId: String
     return conversation
 }
 
-private suspend fun WorkbenchSession.dispatchCreation(attempt: ConversationCreationAttempt, recoveringCreation: Boolean): Conversation {
+// 独立创建（晚到附件或离页失败原稿重试）持有专属创建意图，绝不与当前草稿共享锁或预选。
+private fun WorkbenchSession.resolveCreationAttempt(
+    requestedScope: ConversationScope,
+    folderId: String?,
+    isolated: Boolean,
+    creationClientId: String?,
+): ConversationCreationAttempt {
+    val scopedFolder = folderId.takeIf { supportsConversationManagement }
+    if (isolated) {
+        val id = creationClientId ?: ("cconv_" + UUID.randomUUID().toString().replace("-", ""))
+        return ConversationCreationAttempt(requestedScope, id, scopedFolder)
+    }
+    return unconfirmedConversationCreation?.takeIf { it.scope == requestedScope }
+        ?: ConversationCreationAttempt(requestedScope, "cconv_" + UUID.randomUUID().toString().replace("-", ""), scopedFolder)
+            .also { unconfirmedConversationCreation = it }
+}
+
+private fun WorkbenchSession.recordCreatedConversation(attempt: ConversationCreationAttempt, conversation: Conversation) {
+    creationsAwaitingCatalog[attempt.scope to conversation.id.value] =
+        ConversationSummary(conversation.id, conversation.title, conversation.createdAt)
+    if (attempt.folderId != null) {
+        pendingFolderAssignments[conversation.id.value] = attempt.folderId
+        folderAssignmentScope = attempt.scope
+    }
+    // 创建回执和文件夹归类分别提交，后者失败不会撤销创建。
+    update { state ->
+        state.copy(threads = Loadable.Ready(state.organization.sort(
+            (state.threads as? Loadable.Ready)?.value.orEmpty().filterNot { it.id == conversation.id } +
+                ConversationSummary(conversation.id, conversation.title, conversation.createdAt))))
+    }
+}
+
+private suspend fun WorkbenchSession.dispatchCreation(
+    attempt: ConversationCreationAttempt,
+    recoveringCreation: Boolean,
+    reserved: ConversationCreationDispatch?,
+    isolated: Boolean = false,
+): Conversation {
     val creationContext = currentCoroutineContext().minusKey(Job)
     val markDispatched: suspend () -> Unit = {
         // 传输回调来自 IO；回到控制器调度器再读取和保存工作台状态。
@@ -60,9 +105,12 @@ private suspend fun WorkbenchSession.dispatchCreation(attempt: ConversationCreat
         }
     }
     return when {
+        // 独立建会话直连专属仓储入口，绕过当前草稿锁与预选。
+        isolated -> repository.createIsolatedConversation(attempt.scope, attempt.clientId)
         recoveringCreation && repository is com.openandroidintelligence.conversation.ports.ConversationCreationRecovery ->
             repository.recoverConversationCreation(attempt.scope, attempt.clientId)
-        repository is com.openandroidintelligence.conversation.ports.ConversationCreationDispatch ->
+        reserved != null -> reserved.createConversation(attempt.scope, attempt.clientId, markDispatched)
+        repository is ConversationCreationDispatch ->
             repository.createConversation(attempt.scope, attempt.clientId, markDispatched)
         else -> {
             // 旧仓储没有更细发送边界，只能在调用前保守持久化。
@@ -116,7 +164,90 @@ internal fun WorkbenchSession.creationBlocksActiveThread(): Boolean =
     (mutableState.value.creatingThread && mutableState.value.creationSourceThreadId == activeThreadId) ||
         pendingCreation?.let { it.sourceThreadId == activeThreadId } == true
 
+/** 零延迟切入本地空白草稿页，不发创建请求、不触发持久化写入且不向侧栏注入空白壳会话。 */
+internal fun WorkbenchSession.startDraftThread(folderId: String? = null) {
+    if (closed || retiring || mutableState.value.managingThreads) return
+    val targetFolderId = folderId ?: mutableState.value.selectedFolderId
+    // 已发送的草稿继续在原会话完成。下一个草稿只等它释放创建检查点，不能复用其会话身份。
+    val previous = bootstrapJob?.takeIf { it.isActive }
+    (repository as? DraftCreationSource)?.enterDraft(discardPrevious = previous != null)
+    if (previous != null) {
+        creationSendJob = previous
+        bootstrapJob = null
+        bootstrapJobEpoch = null
+        bootstrapAttemptRef = null
+    }
+    rememberActiveTimeline()
+    rememberComposerDraft()
+    attachmentTargetRevision++
+    timelineJob?.cancel()
+    disarmReplyWatchdog()
+    detachPendingSubmissionForDraft()
+    clearOpeningMirror()
+    resetOpeningHistoryState()
+    threadEpoch++
+    activeThreadId = null
+    if (previous != null) composerDrafts.remove(null)
+    val savedDraft = composerDrafts[null]
+    failedSubmission = recoveredAttachmentSubmissions[null]
+    draftRevision = savedDraft?.revision ?: 0L
+    publishDraftSession(targetFolderId, savedDraft)
+    attachmentCoordinator?.let { coordinator ->
+        mutableState.value.attachments.forEach { observeAttachment(coordinator, it.id.value) }
+    }
+    onActiveThreadChanged(null)
+    loadCatalog()
+}
+
+// 若上一份空白草稿已有冻结待传附件，仅解除当前页引用，防止取消它并把附件泄漏到新草稿页。
+private fun WorkbenchSession.detachPendingSubmissionForDraft() {
+    if (pendingSubmission?.clientMessageId in waitingAttachmentSubmissions) pendingSubmission = null
+    else cancelPendingSubmission()
+}
+
+private fun WorkbenchSession.resetOpeningHistoryState() {
+    historyWindow.reset()
+    openingHistoryEpoch = null
+    unverifiedRecentHistoryEpoch = null
+    historyFailureFallbackEpoch = null
+    openingPresentationIdentities.clear()
+    openingSubmissionClients.clear()
+    openingLiveFailureMessageIds.clear()
+    openingLiveFailureReceiptIds.clear()
+}
+
+private fun WorkbenchSession.publishDraftSession(targetFolderId: String?, savedDraft: SavedComposerDraft?) {
+    update {
+        it.copy(
+            activeThreadId = null,
+            isDraftSession = true,
+            draftTargetFolderId = targetFolderId,
+            activeThreadTitle = "",
+            draft = savedDraft?.text.orEmpty(),
+            attachments = savedDraft?.attachments.orEmpty(),
+            draftEpoch = it.draftEpoch + 1,
+            timelineRequestEpoch = threadEpoch,
+            timelineOpenedAtNs = 0L,
+            timelineDataSource = null,
+            historyWindow = WorkbenchHistoryWindowState(),
+            openingSubmissionRows = emptyList(),
+            timeline = Loadable.Empty,
+            historyHydrated = true,
+            pendingBatch = emptyList(),
+            pendingDeliveries = emptyList(),
+            generation = GenerationState.IDLE,
+            composer = ComposerState.EDITING,
+            streamFailureDetail = null,
+            notice = null,
+        )
+    }
+}
+
 internal fun WorkbenchSession.createThread() {
+    if (lazyDraftCreation) {
+        startDraftThread()
+        return
+    }
     GatewayLog.protocolEvidence("create.clicked", mapOf("closed" to closed,
         "controllerActive" to controllerJob.isActive, "managingThreads" to mutableState.value.managingThreads,
         "creatingThread" to mutableState.value.creatingThread, "bootstrapping" to (bootstrapJob?.isActive == true)))
@@ -156,35 +287,123 @@ internal fun WorkbenchSession.cancelThreadCreation() {
     update { it.copy(creatingThread=false,creationSourceThreadId=null,notice="CONVERSATION_CREATE_CANCELLED:USER_CANCELLED") }
 }
 
-/** 首次发送与手动新建均向网关申请权威会话身份。 */
-internal fun WorkbenchSession.bootstrapConversationForFirstMessage(optimisticEntry: TimelineEntry?): Deferred<Result<String>> {
-    bootstrapJob?.takeIf { it.isActive }?.let { return it }
-    val sourceEpoch = threadEpoch
+/** 首次发送与手动新建均向网关申请权威会话身份；仅同草稿代次共享一次创建。 */
+internal fun WorkbenchSession.bootstrapConversationForFirstMessage(
+    optimisticEntry: TimelineEntry?,
+    sourceEpoch: Long = threadEpoch,
+    targetFolderId: String? = mutableState.value.draftTargetFolderId ?: mutableState.value.selectedFolderId,
+    attemptRef: CreationAttemptRef = CreationAttemptRef(),
+): Deferred<Result<String>> {
+    bootstrapJob?.takeIf { it.isActive && bootstrapJobEpoch == sourceEpoch }?.let {
+        attemptRef.attempt = bootstrapAttemptRef?.attempt
+        return it
+    }
+    val predecessor = creationSendJob?.takeIf { lazyDraftCreation }
+    val reserved = reserveDraft(sourceEpoch)
     return workScope.async {
         timelineLoadResult {
-            val conversation = createGatewayConversation()
+            if (predecessor != null) awaitPreviousDraft(predecessor)
+            val conversation = createGatewayConversation(targetFolderId, reserved, attemptRef = attemptRef)
             if (activeThreadId != null || threadEpoch != sourceEpoch) {
                 refreshThreads()
                 return@async Result.success(conversation.id.value)
             }
-            activeThreadId = conversation.id.value
-            onActiveThreadChanged(conversation.id.value)
-            mirrored.clear(); streamPresentations.clear()
-            renderedEntryCache.clear()
-            mirroredRevisions.clear()
-            timelineJob?.cancel()
-            update { state ->
-                // 发送记录落盘前保留首次提交的占位行。
-                val pending = optimisticEntry?.let(::listOf).orEmpty()
-                state.copy(activeThreadId = conversation.id.value, activeThreadTitle = ContextInjectionFilter.sanitizeTitleText(conversation.title),
-                    timelineRequestEpoch = threadEpoch,
-                    timeline = if (pending.isEmpty()) Loadable.Empty else Loadable.Ready(renderTimeline(pending)),
-                    pendingBatch = pending, notice = null)
-            }
-            loadCatalog()
-            observeThreadEvents()
-            refreshThreads()
+            bindFirstMessage(conversation, optimisticEntry)
             conversation.id.value
+        }.onFailure {
+            clearFailedBootstrapAttempt(sourceEpoch, attemptRef.attempt)
         }
-    }.also { bootstrapJob = it }
+    }.also {
+        bootstrapJob = it
+        bootstrapJobEpoch = sourceEpoch
+        bootstrapAttemptRef = attemptRef
+    }
+}
+
+// 切走后的旧失败只释放当前会话持有的同一创建意图；原创建号保留在 attemptRef 供失败原稿重试沿用。
+private fun WorkbenchSession.clearFailedBootstrapAttempt(
+    sourceEpoch: Long,
+    failedAttempt: ConversationCreationAttempt?,
+) {
+    if (lazyDraftCreation && threadEpoch != sourceEpoch &&
+        failedAttempt != null && unconfirmedConversationCreation === failedAttempt
+    ) {
+        unconfirmedConversationCreation = null
+    }
+}
+
+/** 切走后晚到附件或非当前草稿重试走专属独立创建，绝不碰当前页面的 bootstrapJob 与预选。 */
+internal fun WorkbenchSession.createIsolatedConversationAsync(
+    targetFolderId: String?,
+    creationClientId: String? = null,
+    attemptRef: CreationAttemptRef = CreationAttemptRef(),
+): Deferred<Result<String>> = workScope.async {
+    timelineLoadResult {
+        createGatewayConversation(
+            folderId = targetFolderId,
+            reserved = null,
+            isolated = true,
+            creationClientId = creationClientId,
+            attemptRef = attemptRef,
+        ).id.value.also { refreshThreads() }
+    }
+}
+
+/** 在派发协程排队前固定本次建会话路径，防止切页或离页重试串用其他草稿的预选与锁。 */
+internal fun resolveSubmissionCreation(
+    session: WorkbenchSession,
+    submission: DraftSubmission,
+    attemptRef: CreationAttemptRef,
+): Deferred<Result<String>>? = when {
+    submission.conversationId != null || submission.isolatedThreadEpoch != null -> null
+    submission.creationClientId != null ||
+        (submission.draftSourceEpoch != null && submission.draftSourceEpoch != session.threadEpoch) ->
+        session.createIsolatedConversationAsync(submission.draftTargetFolderId, submission.creationClientId, attemptRef)
+    session.lazyDraftCreation && submission.usesCurrentDraftCreation(session.activeThreadId, session.threadEpoch) ->
+        session.bootstrapConversationForFirstMessage(
+            optimisticEntry = submission.optimisticEntry,
+            sourceEpoch = requireNotNull(submission.draftSourceEpoch),
+            targetFolderId = submission.draftTargetFolderId,
+            attemptRef = attemptRef,
+        )
+    else -> null
+}
+
+private suspend fun WorkbenchSession.awaitPreviousDraft(previous: Job) {
+    previous.join()
+    // 即使前一份草稿已提前失败，新草稿也只能使用自己的创建意图。
+    if (creationSendJob === previous) creationSendJob = null
+    unconfirmedConversationCreation = null
+}
+
+private fun WorkbenchSession.reserveDraft(sourceEpoch: Long) =
+    (repository as? DraftCreationSource)?.reserveDraftCreation {
+        !closed && !retiring && threadEpoch == sourceEpoch && activeThreadId == null
+    }
+
+private fun WorkbenchSession.bindFirstMessage(conversation: Conversation, optimisticEntry: TimelineEntry?) {
+    activeThreadId = conversation.id.value
+    mirrored.clear(); streamPresentations.clear()
+    renderedEntryCache.clear()
+    mirroredRevisions.clear()
+    composerDrafts.remove(null)
+    timelineJob?.cancel()
+    update { state ->
+        // 发送记录落盘前保留首次提交的占位行。
+        val pending = optimisticEntry?.let(::listOf).orEmpty()
+        state.copy(
+            activeThreadId = conversation.id.value,
+            isDraftSession = false,
+            draftTargetFolderId = null,
+            activeThreadTitle = ContextInjectionFilter.sanitizeTitleText(conversation.title),
+            timelineRequestEpoch = threadEpoch,
+            timeline = if (pending.isEmpty()) Loadable.Empty else Loadable.Ready(renderTimeline(pending)),
+            pendingBatch = pending,
+            notice = null,
+        )
+    }
+    onActiveThreadChanged(conversation.id.value)
+    loadCatalog()
+    observeThreadEvents()
+    refreshThreads()
 }

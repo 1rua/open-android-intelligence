@@ -71,6 +71,9 @@ class WorkbenchController(
     /** 发送记录可借用宿主镜像，工作台 checkpoint 及镜像关闭仍由持有者管理。 */
     sendAtomPersistence: WorkbenchPersistence? = persistence,
     readingProgressStore: ConversationReadingProgressStore? = null,
+    supportsSteering: Boolean = true,
+    /** 启用后新建会话先秒开本地空白草稿页，首条消息发送时再原子创建远端会话。 */
+    lazyDraftCreation: Boolean = false,
 ) : AutoCloseable {
     data class ReplyTimeouts(
         // 首段回复超时先重读时间线，仍没有终态则结束等待。
@@ -125,6 +128,8 @@ class WorkbenchController(
         initialOnline = initialOnline,
         sendAtomPersistence = sendAtomPersistence,
         readingProgress = readingProgressStore ?: ConversationReadingProgressStore(scopeFactory(), dispatcher = persistenceDispatcher),
+        supportsSteering = supportsSteering,
+        lazyDraftCreation = lazyDraftCreation,
     )
 
     val state: StateFlow<WorkbenchUiState> get() = session.state
@@ -156,6 +161,11 @@ class WorkbenchController(
     fun updateRemoteCapabilities(online: Boolean, send: Boolean, delete: Boolean, archive: Boolean,
         rename: Boolean, approvals: Boolean, unarchive: Boolean = false) =
         session.updateRemoteCapabilities(online, send, delete, archive, rename, approvals, unarchive)
+
+    /** 更新远端能力并同步运行中引导开关；旧 7 参重载保留二进制兼容并维持既有引导能力。 */
+    fun updateRemoteCapabilities(online: Boolean, send: Boolean, delete: Boolean, archive: Boolean,
+        rename: Boolean, approvals: Boolean, unarchive: Boolean = false, steer: Boolean) =
+        session.updateRemoteCapabilities(online, send, delete, archive, rename, approvals, unarchive, steer)
 
     /** 所有会话中尚未完成的发送，包含网关确认前的请求。 */
     val hasActiveWork: StateFlow<Boolean> get() = session.hasActiveWork
@@ -247,6 +257,15 @@ class WorkbenchController(
 
     fun createThread() = session.createThread()
 
+    /** 秒开零延迟本地空白草稿页，首条消息发送前不请求服务端创建会话。 */
+    fun startDraftThread(folderId: String? = null) = session.startDraftThread(folderId)
+
+    /** 已验证目录可在切换工作区的本地阶段使用，联网后由正常观察流接替。 */
+    fun startWorkspaceDraft(catalog: com.openandroidintelligence.conversation.ports.AgentCommandCatalog?) {
+        session.startDraftThread()
+        if (catalog != null && state.value.isDraftSession) session.update { it.copy(catalog = Loadable.Ready(catalog)) }
+    }
+
     fun cancelThreadCreation() = session.cancelThreadCreation()
 
     /** 从卡片来源会话发起动作。仓储认领提交权后，状态仍以观察流为准。 */
@@ -322,6 +341,12 @@ class WorkbenchController(
         com.openandroidintelligence.conversation.ports.MessageDeliveryMode.NORMAL): String? = session.enqueueDraft(delivery)
 
     fun retryLocalRecoveryDraft(clientId: String) = session.retryLocalRecoveryDraft(clientId)
+
+    /** 仅在空的新建页将指定未送达首发原稿取回输入框，不覆盖任何已有草稿。 */
+    fun restoreFailedDraftCreation(clientId: String): Boolean = session.restoreFailedDraftCreation(clientId)
+
+    /** 按原提交身份与目标文件夹独立重试失败的首发原稿。 */
+    fun retryFailedDraftCreation(clientId: String) = session.retryFailedDraftCreation(clientId)
 
     /** 用户确认恢复当前会话，保留原身份、内容及批次归属。 */
     fun retryPendingSubmissions() = session.retryPendingSubmissions()

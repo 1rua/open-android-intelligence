@@ -46,7 +46,7 @@ internal fun WorkbenchSession.presentationOf(message: TimelineMessage): StreamPr
         StreamPresentationOrigin.SNAPSHOT, message.contentRevision ?: mirroredRevisions[message.id] ?: 0L,
     )
 
-private fun WorkbenchSession.rememberActiveTimeline() {
+internal fun WorkbenchSession.rememberActiveTimeline() {
     val id = activeThreadId ?: return
     if (unverifiedRecentHistoryEpoch == threadEpoch || historyWindow.isWindowed || !mutableState.value.timeline.isTimelinePublished()) return
     val threadArrivals = mirroredArrivalOrder.entries
@@ -182,7 +182,7 @@ private fun WorkbenchSession.restoreOpeningDraftState(threadId: String, savedCom
     draftRevision = savedComposer?.revision ?: restored?.draftRevision ?: 0L
 }
 
-private fun WorkbenchSession.clearOpeningMirror() {
+internal fun WorkbenchSession.clearOpeningMirror() {
     mirrored.clear(); streamPresentations.clear()
     renderedEntryCache.clear()
     mirroredRevisions.clear()
@@ -224,6 +224,8 @@ private fun WorkbenchSession.publishThreadOpening(
     update {
         it.copy(
             activeThreadId = threadId,
+            isDraftSession = false,
+            draftTargetFolderId = null,
             draftEpoch = it.draftEpoch + 1,
             timelineOpenedAtNs = clickedAt,
             timelineRequestEpoch = threadEpoch,

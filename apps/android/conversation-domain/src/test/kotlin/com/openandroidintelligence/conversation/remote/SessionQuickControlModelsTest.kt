@@ -21,6 +21,12 @@ class SessionQuickControlModelsTest {
     )
 
     @Test
+    fun `提问、斜杠命令、技能和原生模式可独立声明并兼容旧命令能力`() {
+        val names = SessionCapability.entries.map { it.name }
+        assertTrue(names.containsAll(listOf("COMMANDS", "AGENT_QUESTIONS", "SLASH_COMMANDS", "SKILL_COMMANDS", "SESSION_MODES")))
+    }
+
+    @Test
     fun `远程传输路由完整覆盖四种承载类型`() {
         assertEquals(
             listOf(

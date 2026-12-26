@@ -65,6 +65,8 @@ internal class WorkbenchSession(
     val initialOnline: Boolean,
     val sendAtomPersistence: WorkbenchPersistence?,
     val readingProgress: ConversationReadingProgressStore,
+    var supportsSteering: Boolean = true,
+    val lazyDraftCreation: Boolean = false,
 ) {
     val controllerJob = SupervisorJob(scope.coroutineContext[Job])
     // 控制器协程里的未捕获异常只应结束这一条订阅，而不是带走整个进程：
@@ -80,13 +82,15 @@ internal class WorkbenchSession(
         conversationArchiveSupported=supportsConversationArchive,
         conversationUnarchiveSupported=supportsConversationUnarchive,
         conversationRenameSupported=supportsConversationRename,
-        organizationStoredLocally=organizationStoredLocally))
+        organizationStoredLocally=organizationStoredLocally,
+        steeringSupported=supportsSteering))
     val state: StateFlow<WorkbenchUiState> = mutableState.asStateFlow()
     var conversationNoticeText: (Int) -> String? = { null }
     val localConversationScope: ConversationScope get() = scopeFactory()
 
     @Volatile var remoteConversationOnline = initialOnline
     @Volatile var remoteSendSupported = true
+    @Volatile var observedStreamHealth: com.openandroidintelligence.conversation.model.StreamHealth? = null
 
     var localSendRecoveryClock: () -> Long = android.os.SystemClock::elapsedRealtime
     val localSendRecovery = WorkbenchLocalSendRecovery { localSendRecoveryClock() }
@@ -206,6 +210,9 @@ internal class WorkbenchSession(
     /** 每次真实 checkpoint 写入都有独立代次，不能用草稿版本代替事件/队列快照身份。 */
     var checkpointAttempt = 0L
     var checkpointFailureNotice: CheckpointFailureNotice? = null
+    /** 事件提交重试的独立故障令牌，避免重试成功后清掉其他来源的同码保存失败。 */
+    var persistenceFailureNoticeToken = 0L
+    var eventCommitFailureNotice: EventCommitFailureNotice? = null
 
     val persistenceFailureDiagnostics = mutableMapOf<PersistenceFailurePhase, String>()
 
@@ -254,8 +261,10 @@ internal class WorkbenchSession(
     val settledCreations = ArrayDeque<SettledCreation>()
     val creationReceipts = LinkedHashMap<String, CreationReceipt>()
 
-    /** 多条首次发送共享一次会话创建。 */
+    /** 同一份空白草稿的多次首次发送共享一次会话创建；跨草稿严禁复用。 */
     var bootstrapJob: Deferred<Result<String>>? = null
+    var bootstrapJobEpoch: Long? = null
+    var bootstrapAttemptRef: CreationAttemptRef? = null
     var unconfirmedConversationCreation: ConversationCreationAttempt? = null
     /** 创建回执先于目录落盘时保留权威身份，首次被完整目录收录后交回目录管理。 */
     val creationsAwaitingCatalog = linkedMapOf<Pair<ConversationScope, String>, ConversationSummary>()
@@ -284,6 +293,7 @@ internal class WorkbenchSession(
     val waitingAttachmentSubmissions = linkedMapOf<String, FrozenAttachmentSubmission>()
     val composerDrafts = linkedMapOf<String?, SavedComposerDraft>()
     val recoveredAttachmentSubmissions = linkedMapOf<String?, DraftSubmission>()
+    val failedDraftCreations = linkedMapOf<String, FailedDraftCreation>()
 
     var failedSubmission: DraftSubmission? = null
     val inFlightAttachmentSubmissions = mutableMapOf<String, Pair<String?, List<String>>>()

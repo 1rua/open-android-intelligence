@@ -152,6 +152,10 @@ class HotSwappableConversationRepository(
     override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation =
         currentRepo().createConversation(scope, clientConversationId)
 
+    // 直接转交独立请求，避免接口默认实现回到当前草稿的普通创建入口。
+    override suspend fun createIsolatedConversation(scope: ConversationScope, clientConversationId: String): Conversation =
+        currentRepo().createIsolatedConversation(scope, clientConversationId)
+
     override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage =
         currentRepo().timeline(conversationId, page)
 

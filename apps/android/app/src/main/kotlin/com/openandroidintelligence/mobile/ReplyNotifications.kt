@@ -22,6 +22,7 @@ import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicLong
 import com.openandroidintelligence.ui.resources.R as UiR
 
 /** 会话回复提醒单独管理自身的系统通知设置。 */
@@ -29,6 +30,8 @@ class ReplyNotificationSettings(
     private val context: Context,
     private val preferences: SharedPreferences = context.getSharedPreferences("agent-reply-alert-settings", Context.MODE_PRIVATE),
 ) {
+    private val permissionStateLock = Any()
+    private val permissionCheckSequence = AtomicLong(0L)
     private val _enabled = MutableStateFlow(preferences.getBoolean("enabled", true))
     val enabled = _enabled.asStateFlow()
     private val _allowed = MutableStateFlow(isAllowed())
@@ -56,10 +59,37 @@ class ReplyNotificationSettings(
         preferences.edit().putBoolean("permission-requested", true).commitOrLog(TAG)
     }
 
+    internal data class PermissionSnapshot(val allowed: Boolean, val liveUpdatesAllowed: Boolean)
+
+    /** 分配递增的权限检查代次，用于丢弃晚到的旧结果。 */
+    internal fun beginPermissionCheck(): Long = permissionCheckSequence.incrementAndGet()
+
+    /** 仅读取当前系统权限快照，不直接修改状态或清理通知。 */
+    internal fun readPermissionSnapshot(): PermissionSnapshot =
+        PermissionSnapshot(allowed = isAllowed(), liveUpdatesAllowed = canPostLiveUpdates())
+
+    /** 仅在代次仍为最新且调用方仍有效时提交状态并按需清理实时更新通知。 */
+    internal fun applyPermissionSnapshot(
+        generation: Long,
+        snapshot: PermissionSnapshot,
+        shouldApply: () -> Boolean = { true },
+    ): Boolean = synchronized(permissionStateLock) {
+        if (!isCurrentPermissionCheck(generation, shouldApply)) return@synchronized false
+        _allowed.value = snapshot.allowed
+        _liveUpdatesAllowed.value = snapshot.liveUpdatesAllowed
+        val shouldCancel = !enabled.value || !snapshot.liveUpdatesAllowed
+        if (shouldCancel && isCurrentPermissionCheck(generation, shouldApply)) {
+            cancelLiveUpdateNotifications(context)
+        }
+        true
+    }
+
+    private fun isCurrentPermissionCheck(generation: Long, shouldApply: () -> Boolean): Boolean =
+        generation == permissionCheckSequence.get() && shouldApply()
+
     fun refreshPermission() {
-        _allowed.value = isAllowed()
-        _liveUpdatesAllowed.value = canPostLiveUpdates()
-        if (!enabled.value || !_liveUpdatesAllowed.value) cancelLiveUpdateNotifications(context)
+        val generation = beginPermissionCheck()
+        applyPermissionSnapshot(generation, readPermissionSnapshot())
     }
 
     fun canPostLiveUpdates(): Boolean {

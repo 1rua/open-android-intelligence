@@ -37,8 +37,10 @@ internal suspend fun RemoteConversationRepository.cancelUndispatchedTurn(id: Str
         val preparing = synchronized(turns) {
             turns.values.firstOrNull { it.awaitingDispatch && it.generation == active }
         } ?: return@withSessionLock false
-        preparing.cancelledBeforeDispatch = true
-        preparing.consumeQueueHead(batchMembers)
+        synchronized(target) { preparing.cancelledBeforeDispatch = true }
+        // 先消费队首，再取消准备，避免取消回调先释放队首导致后续重发。
+        preparing.consumeQueueHead()
+        preparing.preparation?.cancel()
         preparing.identityReady.complete(IdentityResolution.TURN_ENDED)
         synchronized(target) { target.finishSubmission(active, GenerationState.CANCELLED, null, clock()) }
             .forEach { publish(id, it) }

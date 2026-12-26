@@ -274,8 +274,9 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         progressiveHistory.isPrefetchCurrent(conversationId, updatedAt)
 
     /** 后台任务提交已核验的最近窗口。 */
-    internal suspend fun commitPrefetchedRecent(summary: ConversationSummary, page: TimelinePage, stillCurrent: () -> Boolean): Boolean =
-        progressiveHistory.commitPrefetchedRecent(summary, page, stillCurrent)
+    internal suspend fun commitPrefetchedRecent(
+        summary: ConversationSummary, page: TimelinePage, backend: String? = null, stillCurrent: () -> Boolean,
+    ): Boolean = progressiveHistory.commitPrefetchedRecent(summary, page, backend, stillCurrent)
 
     /** 已保存的附件引用就是可恢复的保存意图，不扫描尚未读过的服务器会话。 */
     override suspend fun loadKnownMediaMessages(): List<TimelineMessage> = withContext(ioDispatcher) {

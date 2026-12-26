@@ -181,7 +181,9 @@ abstract class RemoteRuntimeRedesignTestSupport {
             { _, _ -> error("未授权手机探测") }
         @Volatile var connectHook: suspend (String) -> Unit = {}
         @Volatile var closeHook: suspend (FakeChannel) -> Unit = {}
+        @Volatile var chatReply: (suspend (String, JsonValue.JObject) -> JsonValue?)? = null
         @Volatile var workspaceHook: suspend (String) -> Unit = {}
+        @Volatile var firstWorkspaceSessionIds = listOf(MAIN_SESSION, NEXT_SESSION, CHILD_SESSION)
         @Volatile var secondWorkspaceSessionIds = listOf("s2", "s3", "s4")
         @Volatile var sessionsByRecentUpdate = listOf(MAIN_SESSION, NEXT_SESSION, "s2", "s3", "s4")
         @Volatile var workspaceEndsBeforeBaselineForHost: String? = null
@@ -318,7 +320,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
                     return obj()
                 }
                 emitFrame(stream, obj("type" to "baseline", "value" to obj("items" to listOf(
-                    obj("workspaceId" to "one", "path" to "/one", "sessionIds" to listOf(MAIN_SESSION, NEXT_SESSION, CHILD_SESSION)),
+                    obj("workspaceId" to "one", "path" to "/one", "sessionIds" to owner.firstWorkspaceSessionIds),
                     obj("workspaceId" to "two", "path" to "/two", "sessionIds" to owner.secondWorkspaceSessionIds),
                 ))))
             }
@@ -363,7 +365,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
             val endpoint = requireNotNull(params.text("endpoint"))
             val args = requireNotNull(params.child("payload")?.child("args"))
             calls += RpcCall(endpoint, args)
-            val reply = if (endpoint.startsWith("session/")) readHarnessSession(endpoint, args) else runHarnessControl(endpoint, args)
+            val reply = owner.chatReply?.invoke(endpoint, args) ?: if (endpoint.startsWith("session/")) readHarnessSession(endpoint, args) else runHarnessControl(endpoint, args)
             return obj("ok" to true, "value" to reply)
         }
 
@@ -408,10 +410,17 @@ abstract class RemoteRuntimeRedesignTestSupport {
             else -> obj()
         }
 
+        private fun validateCodexPreset(method: String, args: JsonValue.JObject) {
+            if (method == "thread/resume" && args.text("permissionPreset") !in setOf(null, "workspace-write", "danger-full-access")) {
+                throw RemoteRpcException("INVALID_MESSAGE")
+            }
+        }
         private suspend fun codexCall(envelope: JsonValue.JObject): JsonValue {
             val method = requireNotNull(envelope.text("method"))
             val args = requireNotNull(envelope.child("params"))
             calls += RpcCall(method, args)
+            validateCodexPreset(method, args)
+            owner.chatReply?.invoke(method, args)?.let { return it }
             return when (method) {
                 "project/list" -> obj("data" to listOf(obj("id" to "codex-workspace", "roots" to listOf(obj("path" to "/codex")))))
                 "thread/list" -> obj("data" to listOf(obj("id" to CODEX_SESSION, "name" to "Codex", "cwd" to "/codex", "createdAt" to 1, "updatedAt" to 10)))
@@ -430,6 +439,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
             val method = requireNotNull(envelope.text("method"))
             val args = requireNotNull(envelope.child("params"))
             calls += RpcCall(method, args)
+            owner.chatReply?.invoke(method, args)?.let { return it }
             return when (method) {
                 "initialize" -> obj("capabilities" to obj("methods" to listOf("dsh/selectPermission")))
                 "dsh/workspaceList" -> Json.of(listOf(obj("path" to "/pi")))

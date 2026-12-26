@@ -303,6 +303,124 @@ class FullscreenOverlayInputTest : SharedTransitionsAndPredictiveBackFixture() {
         assertTrue("覆盖层部分拉回露出底层后应恢复底层获焦能力", scene.bgFocused)
     }
 
+    @Test
+    fun fullscreenOverlayColdMountDefersStartAndAllowsSpringOvershootBeforeSettling() {
+        val scene = ColdMountOverlay(reduced = false).apply { mount() }
+        val fullWidthPx = with(compose.density) { 240.dp.toPx() }
+        val hasInvisibleToUser = SemanticsMatcher.keyIsDefined(SemanticsProperties.InvisibleToUser)
+        val bgWrapper = compose.onNodeWithTag("bg-overshoot-root", useUnmergedTree = true).onParent()
+
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { scene.overlayOpen = true }
+        // 推进帧直到 LaunchedEffect 冷挂载覆盖层，并验证 withFrameNanos 等待首帧测量完成前 openProgress 仍保持 0f。
+        var mountFrames = 0
+        while (!scene.capturedController.overlayMounted && mountFrames < 4) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+            mountFrames++
+        }
+        assertTrue("冷挂载应触发 overlayMounted=true (mountFrames=$mountFrames)", scene.capturedController.overlayMounted)
+        assertEquals("冷挂载首帧应等待一帧再起跑弹簧", 0f, scene.capturedController.openProgress.value, 0.0001f)
+        // 再推进一帧唤醒 withFrameNanos，弹簧从 0f 完整起跑。
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        assertEquals("起跑帧起始进度仍应为 0f", 0f, scene.capturedController.openProgress.value, 0.0001f)
+
+        var maxProgress = 0f
+        var maxFgX = Float.NEGATIVE_INFINITY
+        var sawOvershootWhileRunning = false
+        var sawUnoccludedDuringOvershoot = false
+
+        repeat(60) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.mainClock.advanceTimeBy(16)
+            val progress = scene.capturedController.openProgress.value
+            val fgX = compose.onNodeWithTag("overlay-overshoot-fg", useUnmergedTree = true)
+                .fetchSemanticsNode().positionInRoot.x
+            if (progress > maxProgress) maxProgress = progress
+            if (fgX > maxFgX) maxFgX = fgX
+            if (progress > 1.001f && scene.capturedController.openProgress.isRunning) {
+                sawOvershootWhileRunning = true
+                val invisible = bgWrapper.fetchSemanticsNode().config.contains(SemanticsProperties.InvisibleToUser)
+                if (!invisible) sawUnoccludedDuringOvershoot = true
+            }
+        }
+
+        assertTrue("MD3 Expressive 进场弹簧应自然过冲至 > 1.005f: maxProgress=$maxProgress", maxProgress > 1.005f)
+        assertTrue("前景 translationX 不得截断过冲位移: maxFgX=$maxFgX, fullWidth=$fullWidthPx", maxFgX > fullWidthPx * 0.005f)
+        assertTrue("过冲期间弹簧应保持运行态", sawOvershootWhileRunning)
+        assertTrue("过冲期间底层背景不得提前标记为 InvisibleToUser", sawUnoccludedDuringOvershoot)
+
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        assertEquals(1f, scene.capturedController.openProgress.value, 0.001f)
+        assertFalse("弹簧静止后 isRunning 应为 false", scene.capturedController.openProgress.isRunning)
+        assertEquals(0f, compose.onNodeWithTag("overlay-overshoot-fg", useUnmergedTree = true).fetchSemanticsNode().positionInRoot.x, 0.5f)
+        bgWrapper.assert(hasInvisibleToUser)
+    }
+
+    @Test
+    fun fullscreenOverlayOpenWithReducedMotionHasNoOvershootOrTranslation() {
+        val scene = ColdMountOverlay(reduced = true).apply { mount() }
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { scene.overlayOpen = true }
+
+        var maxProgress = 0f
+        repeat(20) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.mainClock.advanceTimeBy(16)
+            val progress = scene.capturedController.openProgress.value
+            if (progress > maxProgress) maxProgress = progress
+            val fgNodes = compose.onAllNodesWithTag("overlay-overshoot-fg", useUnmergedTree = true).fetchSemanticsNodes()
+            if (fgNodes.isNotEmpty()) {
+                assertEquals("减少动态下不得产生横向位移", 0f, fgNodes.first().positionInRoot.x, 0.5f)
+            }
+        }
+        assertTrue("减少动态下不得过冲: maxProgress=$maxProgress", maxProgress <= 1.0f)
+
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        assertEquals(1f, scene.capturedController.openProgress.value, 0.001f)
+    }
+
+    private inner class ColdMountOverlay(private val reduced: Boolean) {
+        var overlayOpen by mutableStateOf(false)
+        lateinit var capturedController: PredictiveOverlayBackController
+
+        fun mount() {
+            compose.setContent {
+                OpenAndroidIntelligenceTheme(reduceMotion = reduced) {
+                    Box(Modifier.size(240.dp)) {
+                        val controller = rememberPredictiveOverlayBackController(
+                            overlayOpen = overlayOpen,
+                            enabled = overlayOpen,
+                            reduced = reduced,
+                            onDismiss = { overlayOpen = false },
+                            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                        )
+                        capturedController = controller
+                        FullscreenPredictiveSlideOverlay(
+                            controller = controller,
+                            reduced = reduced,
+                            modifier = Modifier.fillMaxSize(),
+                            backgroundContent = {
+                                Box(Modifier.fillMaxSize().testTag("bg-overshoot-root")) {
+                                    Text("BgOvershoot")
+                                }
+                            },
+                            overlayContent = {
+                                Box(Modifier.fillMaxSize().testTag("overlay-overshoot-fg")) {
+                                    Text("FgOvershoot")
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+            compose.waitForIdle()
+        }
+    }
+
     private inner class AccessibleOverlay {
         var overlayOpen by mutableStateOf(false)
         var bgRecomposeCount = 0

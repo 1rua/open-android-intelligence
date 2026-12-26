@@ -36,7 +36,25 @@ internal data class DraftSubmission(
     val generationBeforeSubmit: GenerationState? = null,
     val expectedGenerationId: String? = null,
     val recoveryTarget: RecoverySendTarget? = null,
+    /** 点击发送时固化的空白草稿代次；切走后绝不能搭便车复用其他草稿的创建任务。 */
+    val draftSourceEpoch: Long? = null,
+    /** 点击发送时固化的目标文件夹，避免晚到附件借用后续草稿的预选目录。 */
+    val draftTargetFolderId: String? = null,
+    /** 离页失败原稿重试时携带的原创建请求号，用于恢复远端持久化预选。 */
+    val creationClientId: String? = null,
 )
+
+/** 判断该提交是否仍归属于当前页面上下文，防止两份空白草稿互串状态。 */
+internal fun DraftSubmission.ownsActiveContext(activeThreadId: String?, threadEpoch: Long): Boolean =
+    if (conversationId != null) activeThreadId == conversationId
+    else activeThreadId == null && (draftSourceEpoch == null || draftSourceEpoch == threadEpoch)
+
+/** 仅允许当前空白草稿页（或仍在原空白页的语音首发）发起并认领共享的 `bootstrapJob`。 */
+internal fun DraftSubmission.usesCurrentDraftCreation(activeThreadId: String?, threadEpoch: Long): Boolean =
+    conversationId == null && creationClientId == null && activeThreadId == null && (
+        (isolatedThreadEpoch == null && draftSourceEpoch == threadEpoch) ||
+            (voiceAttempt != null && isolatedThreadEpoch == threadEpoch)
+        )
 internal data class FrozenAttachmentSubmission(val submission: DraftSubmission, val attachments: Map<String, AttachmentDraft>) {
     /** 附件回到输入栏供重试或移除时，撤下整条本地占位。 */
     val visibleEntry: TimelineEntry?
@@ -254,7 +272,11 @@ internal fun DraftSubmission.canRetryWith(mode: MessageDeliveryMode, revision: L
 
 internal fun LocalSendAtom.markAttachmentNotSent(): LocalSendAtom? = takeUnless {
     submissionState == LocalSubmissionState.ACCEPTED || isDeleted
-}?.copy(submissionState = LocalSubmissionState.FAILED, submissionErrorCode = "REMOTE_SUBMISSION_NOT_SENT")
+}?.copy(
+    submissionState = LocalSubmissionState.FAILED,
+    submissionErrorCode = "REMOTE_SUBMISSION_NOT_SENT",
+    confirmedNotDelivered = true,
+)
 
 private fun LocalSendAtom.matchesDraftContent(text: String, remoteAttachmentIds: List<String?>): Boolean =
     parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value } == text &&
@@ -276,16 +298,60 @@ internal fun steeringWasNotForwarded(atom: LocalSendAtom?): Boolean =
     atom != null && atom.delivery == com.openandroidintelligence.conversation.ports.MessageDeliveryMode.STEER &&
         atom.submissionState == LocalSubmissionState.FAILED && atom.submissionErrorCode == "STEER_UNAVAILABLE"
 
+/** 分离未派发事实与具体校验/传输原因码，避免非白名单 NOT_SENT 异常被降级为未知结果。 */
+internal data class ResolvedSubmissionFailure(
+    val code: String,
+    val unknown: Boolean,
+    val confirmedNotDelivered: Boolean,
+)
+
+internal fun isConfirmedUnsentFailure(cause: Throwable, code: String): Boolean =
+    (cause as? com.openandroidintelligence.conversation.model.ConfirmedUnsentFailure)?.confirmedNotDelivered == true ||
+        isConfirmedUnsentCode(code)
+
+internal fun resolveSubmissionFailure(
+    cause: Throwable,
+    priorAtom: LocalSendAtom?,
+    recoveringAttachments: Boolean,
+    alreadyUnknown: Boolean,
+    failure: com.openandroidintelligence.conversation.model.ConversationFailure? = null,
+): ResolvedSubmissionFailure {
+    // 附件恢复阶段遭遇 IO 错误时，若重试前已确认未送达，必须保留原失败态、原原因码与未派发事实。
+    val confirmedBeforeRetry = recoveringAttachments && isConfirmedNotDelivered(priorAtom)
+    val causeCode = errorCodeOf(cause)
+    val code = if (confirmedBeforeRetry) priorAtom?.submissionErrorCode ?: causeCode else causeCode
+    val confirmedUnsent = confirmedBeforeRetry || isConfirmedUnsentFailure(cause, code)
+    val unknown = failure == null && !confirmedUnsent &&
+        !isConfirmedDeliveryFailureCode(code) && (alreadyUnknown || cause is java.io.IOException)
+    return ResolvedSubmissionFailure(code = code, unknown = unknown, confirmedNotDelivered = confirmedUnsent)
+}
+
 internal fun isConfirmedNotDelivered(atom: LocalSendAtom?): Boolean {
-    val code = atom?.submissionErrorCode ?: return false
+    if (atom == null) return false
+    if (atom.confirmedNotDelivered) return true
+    val code = atom.submissionErrorCode ?: return false
     if (code.isUploadNotSentCode()) return true
     return atom.submissionState == LocalSubmissionState.FAILED && isConfirmedDeliveryFailureCode(code)
 }
 
 private fun String.isUploadNotSentCode(): Boolean = startsWith("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:")
 
+/** 发送前本地校验失败，确认消息从未向远端派发，重试时无需误查远端状态。 */
+private val PRE_SEND_VALIDATION_ERROR_CODES = setOf(
+    "MESSAGE_TEXT_TOO_LONG",
+    "IMAGE_TOO_LARGE",
+    "IMAGE_FORMAT_UNSUPPORTED",
+    "IMAGE_DIMENSIONS_INVALID",
+    "ATTACHMENT_COUNT_EXCEEDED",
+    "IMAGE_ATTACHMENT_UNSUPPORTED",
+    "STEERING_UNSUPPORTED",
+)
+
 internal fun isConfirmedUnsentCode(code: String): Boolean =
-    code == "REMOTE_SUBMISSION_NOT_SENT" || code.isUploadNotSentCode()
+    code == "REMOTE_SUBMISSION_NOT_SENT" ||
+        code.startsWith("REMOTE_SUBMISSION_NOT_SENT:") ||
+        code.isUploadNotSentCode() ||
+        code in PRE_SEND_VALIDATION_ERROR_CODES
 
 internal fun isConfirmedDeliveryFailureCode(code: String): Boolean =
     isConfirmedUnsentCode(code) || code == "REMOTE_SUBMISSION_REJECTED"

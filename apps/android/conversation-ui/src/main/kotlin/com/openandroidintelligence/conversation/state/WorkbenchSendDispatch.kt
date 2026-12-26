@@ -43,15 +43,13 @@ internal fun WorkbenchSession.publishFrozenDraft(
 ) {
     val timestamp = activeThreadId?.let { atomsFor(it)[frozen.clientMessageId]?.timestamp } ?: System.currentTimeMillis()
     val localEntry = frozen.timelineEntry(timestamp, draftAttachments, attachmentPreviews)
-    val pending = frozen.copy(optimisticEntry = localEntry, generationBeforeSubmit = generation,
-        expectedGenerationId = (repository as? GenerationTracker)?.generationId?.value
-            .takeIf { frozen.delivery == MessageDeliveryMode.STEER })
+    val pending = freezePendingDraft(frozen, localEntry, generation)
     pendingSubmission = pending
     val waiting = draftAttachments.takeIf { it.isNotEmpty() }?.let {
         FrozenAttachmentSubmission(pending, it.associateBy { draft -> draft.id.value })
     }
     if (waiting != null) waitingAttachmentSubmissions[frozen.clientMessageId] = waiting
-    recoveredAttachmentSubmissions.remove(frozen.conversationId)
+    clearRecoveredForFrozenDraft(frozen)
     beginLocalSubmission(frozen.clientMessageId, frozen.conversationId)
     if (frozen.recoveryTarget == null) {
         beginLegacyTurn(activeThreadId)
@@ -60,6 +58,31 @@ internal fun WorkbenchSession.publishFrozenDraft(
     update { it.withFrozenDraft(if (waiting == null) localEntry else waiting.visibleEntry, frozen.recoveryTarget != null) }
     GatewayLog.protocolEvidence("T0.local_bubble", mapOf("clientMessageId" to frozen.clientMessageId,
         "conversationId" to frozen.conversationId))
+}
+
+/** 点击发送时固化空白草稿代次与目标文件夹，避免晚到附件借用后续草稿。 */
+private fun WorkbenchSession.freezePendingDraft(
+    frozen: DraftSubmission, localEntry: TimelineEntry, generation: GenerationState,
+): DraftSubmission {
+    val isNewDraft = frozen.conversationId == null && frozen.isolatedThreadEpoch == null
+    val sourceEpoch = if (isNewDraft && frozen.draftSourceEpoch == null) threadEpoch else frozen.draftSourceEpoch
+    val folderId = if (isNewDraft && frozen.draftTargetFolderId == null) {
+        mutableState.value.draftTargetFolderId ?: mutableState.value.selectedFolderId
+    } else frozen.draftTargetFolderId
+    val expectedGen = (repository as? GenerationTracker)?.generationId?.value
+        .takeIf { frozen.delivery == MessageDeliveryMode.STEER }
+    return frozen.copy(
+        optimisticEntry = localEntry,
+        generationBeforeSubmit = generation,
+        expectedGenerationId = expectedGen,
+        draftSourceEpoch = sourceEpoch,
+        draftTargetFolderId = folderId,
+    )
+}
+
+private fun WorkbenchSession.clearRecoveredForFrozenDraft(frozen: DraftSubmission) {
+    if (frozen.conversationId != null) recoveredAttachmentSubmissions.remove(frozen.conversationId)
+    else recoveredAttachmentSubmissions.entries.removeAll { it.value.clientMessageId == frozen.clientMessageId }
 }
 
 internal suspend fun WorkbenchSession.submitMessageToRepository(

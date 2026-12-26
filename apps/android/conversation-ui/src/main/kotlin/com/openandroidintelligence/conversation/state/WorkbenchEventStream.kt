@@ -48,6 +48,7 @@ private suspend fun WorkbenchSession.retryStream(cause: Throwable): Boolean {
 
 private suspend fun WorkbenchSession.applyWithCommitRetry(event: VerifiedConversationEvent, request: CoroutineScope) {
     var storageFailures = 0
+    var activeFailureToken: Long? = null
     while (request.isActive) {
         val result = timelineLoadResult {
             activeEventApplyCount.update { it + 1 }
@@ -59,22 +60,57 @@ private suspend fun WorkbenchSession.applyWithCommitRetry(event: VerifiedConvers
             // 重试时投影可能已推进，仍须补齐落盘和标记。
             if (storageFailures > 0 && event.eventId !in handledEventIds) commitHandledEvent(event.eventId)
         }
-        val failure = result.exceptionOrNull() ?: break
+        val failure = result.exceptionOrNull()
+        if (failure == null) {
+            // 瞬时落盘重试成功后立即恢复流健康态，并仅撤销本次重试仍持有的那条保存故障提示。
+            if (storageFailures > 0) recoverAfterCommitRetry(activeFailureToken)
+            break
+        }
         storageFailures++
-        reportEventFailure(failure, storageFailures)
+        activeFailureToken = reportEventFailure(failure, storageFailures)
         delay((250L shl (storageFailures - 1)).coerceAtMost(1000L))
     }
 }
 
-private fun WorkbenchSession.reportEventFailure(failure: Throwable, storageFailures: Int) {
+// 仅恢复到真实收集到的流健康态；仅当提示令牌仍归属本次事件重试时才清除 notice，绝不误清其他来源的同码故障。
+private fun WorkbenchSession.recoverAfterCommitRetry(failureToken: Long?) {
+    val authoritativeHealth = observedStreamHealth
+        ?: com.openandroidintelligence.conversation.model.StreamHealth.LIVE.takeIf { streamHealthSource == null }
+    val ownedNotice = failureToken?.let { token ->
+        eventCommitFailureNotice?.takeIf { it.token == token }
+    }
+    var cleared = false
+    mutableState.update { state ->
+        // 每次 CAS 重试都重置判定，防止上一轮命中后残留脏布尔值误清其他来源提示。
+        cleared = ownedNotice != null && state.notice == ownedNotice.notice
+        state.copy(
+            streamHealth = authoritativeHealth ?: state.streamHealth,
+            notice = if (cleared) null else state.notice,
+        )
+    }
+    if (cleared && eventCommitFailureNotice?.token == failureToken) eventCommitFailureNotice = null
+}
+
+private fun WorkbenchSession.reportEventFailure(failure: Throwable, storageFailures: Int): Long? {
     val retryable = failure is java.io.IOException && storageFailures < 4
-    if (failure is java.io.IOException) reportOtherPersistenceFailure(PersistenceFailurePhase.EVENT_COMMIT, failure)
+    val notice = if (failure is java.io.IOException) "LOCAL_SAVE_FAILED:${errorCodeOf(failure)}" else "EVENT_APPLY_FAILED:${errorCodeOf(failure)}"
+    val token = if (failure is java.io.IOException) {
+        if (reportOtherPersistenceFailure(PersistenceFailurePhase.EVENT_COMMIT, failure)) {
+            val nextToken = ++persistenceFailureNoticeToken
+            eventCommitFailureNotice = EventCommitFailureNotice(nextToken, notice)
+            nextToken
+        } else null
+    } else {
+        eventCommitFailureNotice = null
+        null
+    }
     mutableState.update { it.copy(
-        notice = if (failure is java.io.IOException) "LOCAL_SAVE_FAILED:${errorCodeOf(failure)}" else "EVENT_APPLY_FAILED:${errorCodeOf(failure)}",
+        notice = notice,
         streamHealth = if (retryable) com.openandroidintelligence.conversation.model.StreamHealth.RECONNECTING
             else com.openandroidintelligence.conversation.model.StreamHealth.FAILED) }
     // 仅瞬时存储错误保留同一帧；最多四次，退出界面会取消等待。
     if (!retryable) throw failure
+    return token
 }
 
 internal suspend fun WorkbenchSession.commitHandledEvent(eventId: String) {

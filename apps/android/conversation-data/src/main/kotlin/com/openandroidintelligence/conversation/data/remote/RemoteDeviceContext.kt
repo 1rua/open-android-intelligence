@@ -6,10 +6,6 @@ import com.openandroidintelligence.conversation.sanitizer.OaiDeviceContext
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 
-// 固定 ACP 宿主限制每个文本块最多 262144 个字符，每次最多 16 个块。
-private const val ACP_PROMPT_TEXT_LIMIT = 256 * 1024
-private const val ACP_PROMPT_BLOCK_LIMIT = 16
-
 /** 设备来源只随当前原生提交发送，保留 Android 原稿和附件内容。 */
 internal suspend fun RemoteConversationRepository.withDeviceContext(
     message: OutgoingMessage, content: List<JsonValue>,
@@ -17,7 +13,9 @@ internal suspend fun RemoteConversationRepository.withDeviceContext(
     val context = deviceContextFor(message) ?: return content
     val combined = "$context\n\n${message.text}"
     val isAcp = carrier is AcpSessionCarrier
-    if (message.text.isNotEmpty() && (!isAcp || combined.length <= ACP_PROMPT_TEXT_LIMIT)) {
+    // Codex 达到单块上限时省略来源，避免改变用户输入的块顺序。
+    if (carrier is CodexSessionCarrier && combined.length > PROMPT_TEXT_LIMIT) return content
+    if (message.text.isNotEmpty() && (!isAcp || combined.length <= PROMPT_TEXT_LIMIT)) {
         return listOf(obj("type" to "text", "text" to combined)) + content.drop(1)
     }
     // 已满的 ACP 请求保留正文与独立附件块，避免新增信息令整条消息被拒绝。
@@ -27,7 +25,9 @@ internal suspend fun RemoteConversationRepository.withDeviceContext(
 
 internal suspend fun RemoteConversationRepository.deviceContextFor(message: OutgoingMessage): String? {
     val nameProvider = deviceNameProvider ?: return null
-    if (message.command != null || message.text.trimStart().startsWith("/")) return null
+    // 保持宿主要求的行首触发符，手输命令可能没有单独的命令元数据。
+    val text = message.text.trimStart()
+    if (message.command != null || text.startsWith("/") || text.startsWith("$")) return null
     return deviceContext(nameProvider(), connectionScope.clientDeviceId)
 }
 

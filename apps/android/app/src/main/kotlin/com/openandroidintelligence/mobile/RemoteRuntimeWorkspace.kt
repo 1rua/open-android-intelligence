@@ -133,7 +133,9 @@ internal fun RemoteRuntime.createPrimaryController(
     swappable: SwappableWorkspaceHandles,
     initialOnline: Boolean,
     capabilities: Set<SessionCapability>? = null,
+    startDraft: Boolean = false,
 ) = workspaceControllerFactory.create(
+    startDraft = startDraft,
     ownedScope = preparation.ownedScope,
     repo = swappable.repository,
     catalogRepo = swappable.catalog,

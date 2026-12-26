@@ -27,6 +27,14 @@ internal fun RemoteTimelineProjection.projectCodexTurnPlan(params: JsonValue, so
     params.array("plan")?.let { quickControl.codexTasks(it, source.quickControlReplay) }
 }
 
+/** 与时间线共用会话和可见性校验，仅用实时通知刷新载体快照。 */
+internal fun codexLivePermission(frame: JsonValue, thread: String): String? {
+    if (frame.text("method") != "thread/settings/updated") return null
+    val params = frame.at("params") ?: return null
+    if (!matchesTimelineNativeSession(params, thread) || RemoteBodyVisibility.isHidden(params)) return null
+    return codexPermissionPreset(params)
+}
+
 internal fun RemoteTimelineProjection.projectCodexThreadSettings(params: JsonValue, source: Source) {
     if (!allowsCodexQuickControl(params, source)) return
     codexPermissionPreset(params)?.let { quickControl.codexPermission(it, source.quickControlReplay) }

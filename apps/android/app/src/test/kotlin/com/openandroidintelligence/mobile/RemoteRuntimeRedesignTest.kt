@@ -17,6 +17,7 @@ import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.TARGET
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.TEST_TIMEOUT
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.agent
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.local
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.obj
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CancellationException
@@ -43,6 +44,34 @@ import org.robolectric.shadows.ShadowLog
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class RemoteRuntimeRedesignTest : RemoteRuntimeRedesignTestSupport() {
+    @Test fun `工作台热切换仓储在当前草稿创建时仍把独立请求转交给在线会话`() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        connection.chatReply = { method, _ ->
+            when {
+                method != "session/create" -> null
+                started.complete(Unit) -> {
+                    release.await()
+                    obj("sessionId" to "active")
+                }
+                else -> obj("sessionId" to "isolated")
+            }
+        }
+        openPrimary()
+        val repo = requireNotNull(runtime.hotRepository)
+        val scope = requireNotNull(runtime.controller.value).localConversationScope
+        val active = async { repo.createConversation(scope, "active-request") }
+        try {
+            withTimeout(TEST_TIMEOUT) { started.await() }
+            val isolated = withTimeout(TEST_TIMEOUT) { repo.createIsolatedConversation(scope, "late-attachment") }
+            assertEquals(local("isolated"), isolated.id.value)
+            release.complete(Unit)
+            assertEquals(local("active"), withTimeout(TEST_TIMEOUT) { active.await() }.id.value)
+        } finally {
+            release.complete(Unit)
+        }
+    }
+
     @Test
     fun 通知不得从其他端点借用同名会话标题() = runBlocking {
         openPrimary()

@@ -38,7 +38,7 @@ internal fun RemoteTimelineProjection.bindUserRequest(itemId: String, clientId: 
 internal fun RemoteTimelineProjection.userEchoAccepted(id: String, clientId: ClientMessageId, time: Long) =
     VerifiedConversationEvent.MessageAccepted("user-accepted:${clientId.value}", time, id, clientId.value, ConversationId(sessionId))
 
-internal fun RemoteTimelineProjection.nextAcpId(prefix: String): String = "$prefix:$acpProjectionId:${++liveSequence}"
+internal fun RemoteTimelineProjection.nextAcpId(prefix: String): String = "$prefix:$projectionId:${++liveSequence}"
 
 internal fun RemoteTimelineProjection.currentAcpMessage(source: Source) =
     if (source.historical) historicalAcpMessage else liveAcpMessage
@@ -141,6 +141,13 @@ internal fun RemoteTimelineProjection.flushBeforeLiveAcpUpdate(): List<VerifiedC
 internal fun RemoteTimelineProjection.ensureAcpLiveGeneration(): String {
     val active = generationId
     if (active != null && terminal(active) == null) return active
+    // 首帧可能是用户输入。分配新轮次时同时丢弃前一轮的提交引用和已冻结执行段。
+    if (active != null) {
+        submittedGenerationId = null
+        liveAcpMessage = null
+        generationState = GenerationState.RUNNING
+    }
+    recordAcpBoundary()
     return nextAcpId("acp-turn").also { generationId = it }
 }
 

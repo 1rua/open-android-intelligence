@@ -14,6 +14,140 @@ import org.junit.Test
 class WorkbenchEventCommitRecoveryTest {
     @Test fun normalFlushKeepsReceivingTheNextTerminalEvent() = runTest { scenario(false) }
     @Test fun oneFlushFailureCannotPermanentlyStopReceivingCriticalEvents() = runTest { scenario(true) }
+    @Test fun transientFlushFailureRecoversStreamHealthAndClearsLocalSaveNotice() = runTest {
+        val host = Host()
+        val storage = Storage()
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val controller = WorkbenchController(backgroundScope, host, object : AgentCommandCatalogRepository {
+            override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("synthetic"), emptyList())
+        }, { ConversationScope("profile", "gateway", "account", "install") }, supportsConversationManagement = true,
+            persistence = storage, mediaDispatcher = dispatcher, persistenceDispatcher = dispatcher,
+            replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false))
+        try {
+            runCurrent(); controller.openThread("chat"); runCurrent()
+            storage.failNextFlush = true
+            host.events.emit(event("retry-ok", 1)); runCurrent()
+            assertEquals(StreamHealth.RECONNECTING, controller.state.value.streamHealth)
+            assertTrue(controller.state.value.notice.orEmpty().startsWith("LOCAL_SAVE_FAILED:"))
+            advanceTimeBy(251); runCurrent()
+            assertEquals("瞬时落盘重试成功后必须立即恢复健康态", StreamHealth.LIVE, controller.state.value.streamHealth)
+            assertNull("瞬时落盘重试成功后必须清除 LOCAL_SAVE_FAILED 提示", controller.state.value.notice)
+        } finally { controller.close() }
+    }
+    @Test fun transientFlushFailureRestoresAuthoritativeHealthWithoutOverwritingOtherNotice() = runTest {
+        val host = Host()
+        val healthFlow = MutableStateFlow(StreamHealth.RECONNECTING)
+        val failureFlow = MutableStateFlow<String?>("REMOTE_TEMP")
+        val source = object : StreamHealthSource {
+            override val streamHealth = healthFlow
+            override val streamFailure = failureFlow
+        }
+        val storage = Storage()
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val controller = WorkbenchController(backgroundScope, host, object : AgentCommandCatalogRepository {
+            override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("synthetic"), emptyList())
+        }, { ConversationScope("profile", "gateway", "account", "install") }, supportsConversationManagement = true,
+            streamHealthSource = source, persistence = storage, mediaDispatcher = dispatcher, persistenceDispatcher = dispatcher,
+            replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false))
+        try {
+            runCurrent(); controller.openThread("chat"); runCurrent()
+            storage.failNextFlush = true
+            host.events.emit(event("retry-auth", 1)); runCurrent()
+            // 模拟重试期间外部来源仍停留在非 IDLE 权威状态，且存在非本地保存类提示
+            failureFlow.value = "UPSTREAM_BUSY"
+            advanceTimeBy(251); runCurrent()
+            assertEquals("必须恢复为仓储权威健康态而非伪造 LIVE", StreamHealth.RECONNECTING, controller.state.value.streamHealth)
+            assertEquals("非 LOCAL_SAVE_FAILED 提示不得被误清", "EVENTS_FAILED:UPSTREAM_BUSY", controller.state.value.notice)
+        } finally { controller.close() }
+    }
+    @Test fun transientFlushFailureHonorsColdIdleAndUnknownStreamHealthWithoutFabricatingLive() = runTest {
+        verifyColdHealthRecovery(StreamHealth.IDLE, expectedHealth = StreamHealth.IDLE)
+        verifyColdHealthRecovery(StreamHealth.CONNECTING, expectedHealth = StreamHealth.CONNECTING)
+        verifyColdHealthRecovery(StreamHealth.FAILED, expectedHealth = StreamHealth.FAILED)
+        verifyColdHealthRecovery(emitted = null, expectedHealth = StreamHealth.RECONNECTING)
+    }
+    @Test fun eventCommitRetryRecoveryDoesNotClearInterleavedAttachmentOrCreationFailureWithSameCode() = runTest {
+        verifyInterleavedFailureSurvivesEventRecovery(interleavedType = "attachment")
+        verifyInterleavedFailureSurvivesEventRecovery(interleavedType = "creation")
+    }
+    private suspend fun TestScope.verifyInterleavedFailureSurvivesEventRecovery(interleavedType: String) {
+        val host = Host(acceptSends = true)
+        val storage = Storage()
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val coordinator = FailingReleaseAttachmentCoordinator()
+        val controller = WorkbenchController(backgroundScope, host, object : AgentCommandCatalogRepository {
+            override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("synthetic"), emptyList())
+        }, { ConversationScope("profile", "gateway", "account", "install") },
+            attachmentCoordinator = coordinator,
+            supportsConversationManagement = true,
+            persistence = storage, mediaDispatcher = dispatcher, persistenceDispatcher = dispatcher,
+            replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false))
+        try {
+            runCurrent(); controller.openThread("chat"); runCurrent()
+            if (interleavedType == "attachment") {
+                controller.addAttachment(
+                    LocalAttachmentSelection("a.png", "image/png", AttachmentContentSource { java.io.ByteArrayInputStream(byteArrayOf(1)) }),
+                )
+                runCurrent()
+                controller.editDraft("发附件触发释放失败")
+            }
+            // 事件写盘失败并进入 250ms 重试等待（使用统一错误码 SHARED_SAVE_ERROR）。
+            storage.flushErrorMessage = "SHARED_SAVE_ERROR"
+            storage.failNextFlush = true
+            host.events.emit(event("retry-$interleavedType", 1)); runCurrent()
+            assertEquals("LOCAL_SAVE_FAILED:SHARED_SAVE_ERROR", controller.state.value.notice)
+
+            // 在 250ms 重试等待期间注入另一来源的同错误码 LOCAL_SAVE_FAILED 故障。
+            if (interleavedType == "attachment") {
+                coordinator.failRelease = IOException("SHARED_SAVE_ERROR")
+                controller.sendDraft(); runCurrent()
+            } else {
+                // 在创建请求返回前切走会话，避免 createThread 自动 openThread 清掉 CREATION_FLUSH 故障提示。
+                host.onCreateSucceeded = {
+                    controller.openThread("other")
+                    storage.failNextFlush = true
+                }
+                controller.createThread(); runCurrent()
+            }
+            assertEquals("LOCAL_SAVE_FAILED:SHARED_SAVE_ERROR", controller.state.value.notice)
+
+            // 放行事件落盘重试成功，绝不能清掉仍未恢复的另一来源故障。
+            advanceTimeBy(251); runCurrent()
+            assertEquals(
+                "事件重试成功不得清掉同错误码的 $interleavedType 保存故障",
+                "LOCAL_SAVE_FAILED:SHARED_SAVE_ERROR",
+                controller.state.value.notice,
+            )
+        } finally { controller.close() }
+    }
+    private suspend fun TestScope.verifyColdHealthRecovery(emitted: StreamHealth?, expectedHealth: StreamHealth) {
+        val host = Host()
+        // 使用冷 Flow（非 StateFlow），模拟 RemoteConversationRepository 的真实健康态流。
+        val coldHealth = flow<StreamHealth> {
+            if (emitted != null) emit(emitted)
+            awaitCancellation()
+        }
+        val source = object : StreamHealthSource {
+            override val streamHealth = coldHealth
+        }
+        val storage = Storage()
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val controller = WorkbenchController(backgroundScope, host, object : AgentCommandCatalogRepository {
+            override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("synthetic"), emptyList())
+        }, { ConversationScope("profile", "gateway", "account", "install") }, supportsConversationManagement = true,
+            streamHealthSource = source, persistence = storage, mediaDispatcher = dispatcher, persistenceDispatcher = dispatcher,
+            replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false))
+        try {
+            runCurrent(); controller.openThread("chat"); runCurrent()
+            storage.failNextFlush = true
+            host.events.emit(event("retry-cold-${emitted?.name ?: "null"}", 1)); runCurrent()
+            assertEquals(StreamHealth.RECONNECTING, controller.state.value.streamHealth)
+            advanceTimeBy(251); runCurrent()
+            assertEquals("emitted=$emitted 不得被伪造为 LIVE", expectedHealth, controller.state.value.streamHealth)
+            assertNotEquals("未知或非 LIVE 健康态恢复后不得冒充 LIVE", if (emitted == StreamHealth.LIVE) null else StreamHealth.LIVE, controller.state.value.streamHealth)
+            assertNull("瞬时落盘重试成功后仍须清除 LOCAL_SAVE_FAILED 提示", controller.state.value.notice)
+        } finally { controller.close() }
+    }
     private suspend fun TestScope.scenario(injectFailure:Boolean) {
         val host=Host()
         val storage=Storage()
@@ -90,6 +224,7 @@ class WorkbenchEventCommitRecoveryTest {
         var checkpoint:WorkbenchCheckpoint?=null
         var failNextFlush=false
         var flushFailures=0
+        var flushErrorMessage="SYNTHETIC_LOCAL_FLUSH_FAILED"
         var checkpointFailures=0
         var rejectEvent:String?=null
         var logicFailure=false
@@ -109,16 +244,40 @@ class WorkbenchEventCommitRecoveryTest {
             save(checkpoint)
         }
         override suspend fun saveSendAtomsDurably(conversationId:String,atoms:List<LocalSendAtom>)=saveSendAtoms(conversationId,atoms)
-        override suspend fun flush(){if(failNextFlush){failNextFlush=false;flushFailures++;throw IOException("SYNTHETIC_LOCAL_FLUSH_FAILED")}}
+        override suspend fun flush(){if(failNextFlush){failNextFlush=false;flushFailures++;throw IOException(flushErrorMessage)}}
         override suspend fun closeStore()=Unit
     }
-    private class Host:ConversationRepository {
+    private class FailingReleaseAttachmentCoordinator : AttachmentDraftCoordinator {
+        var failRelease: Throwable? = null
+        private val state = MutableStateFlow(AttachmentDraftState(AttachmentDraftId("att_1"), AttachmentState.VERIFIED, progress = 1f))
+        override suspend fun prepare(selection: LocalAttachmentSelection) = AttachmentDraft(
+            id = state.value.draftId, filename = selection.filename, mediaType = selection.mediaType,
+            sizeBytes = 1L, sha256 = "sha256:" + "0".repeat(64), state = AttachmentState.VERIFIED,
+        )
+        override suspend fun armSubmission(draftId: String, revision: Long) = PendingSubmissionIntent(
+            SubmitIntentId("intent_$draftId"), ClientMessageId("client_$draftId"), revision, "",
+        )
+        override suspend fun cancelSubmission(intentId: String) = CancelSubmissionResult(true)
+        override fun observe(draftId: String): Flow<AttachmentDraftState> = state
+        override fun retry(draftId: String) = Unit
+        override suspend fun discard(draftId: String) = Unit
+        override suspend fun releaseAfterSubmit(draftId: String) { failRelease?.let { failRelease = null; throw it } }
+        override fun remoteAttachmentId(draftId: String) = "remote_$draftId"
+    }
+    private class Host(private val acceptSends: Boolean = false):ConversationRepository {
         val events=MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity=16)
-        override suspend fun listConversations(scope:ConversationScope,page:PageRequest)=ConversationPage(listOf(ConversationSummary(ConversationId("chat"),"chat",1)),null)
+        var onCreateSucceeded: (() -> Unit)? = null
+        override suspend fun listConversations(scope:ConversationScope,page:PageRequest)=ConversationPage(
+            listOf(ConversationSummary(ConversationId("chat"),"chat",1), ConversationSummary(ConversationId("other"),"other",2)), null)
+        override suspend fun readOrganization() = ConversationOrganization()
         override suspend fun timeline(conversationId:String,page:PageRequest)=TimelinePage(emptyList(),null)
         override fun observeEvents(scope:ConversationScope)=events
-        override suspend fun createConversation(scope:ConversationScope,clientConversationId:String):Conversation=error("synthetic read only")
-        override suspend fun submitMessage(message:OutgoingMessage):MessageAcceptance=error("synthetic read only")
+        override suspend fun createConversation(scope:ConversationScope,clientConversationId:String):Conversation {
+            if(!acceptSends) error("synthetic read only")
+            onCreateSucceeded?.let { callback -> onCreateSucceeded = null; callback() }
+            return Conversation(ConversationId("created"),"created",2)
+        }
+        override suspend fun submitMessage(message:OutgoingMessage)=if(acceptSends) MessageAcceptance("srv_${message.clientMessageId.value}",message.clientMessageId.value) else error("synthetic read only")
         override suspend fun submitBatch(batch:MessageBatch):BatchAcceptance=error("synthetic read only")
         override suspend fun cancelGeneration(generationId:String,requestId:String)=CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
     }

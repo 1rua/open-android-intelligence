@@ -61,17 +61,17 @@ class AcpAntigravityPromptTransferTest {
         val failure = assertFailsWith<RemoteSessionException> { submitPrompt(factory, channel, imagePrompt) }
         assertEquals(RemoteDeliveryOutcome.UNKNOWN, failure.deliveryOutcome)
         assertEquals("TRANSFER_NOT_FOUND", failure.failure?.code)
-        assertReconnectedHistoryNotReturned(factory, channel)
+        assertReconnectedEmptyHistory(factory, channel)
     }
 
-    @Test fun `直接请求遇到同码仍按直接拒绝处理且空历史可重试`() = runTest {
+    @Test fun `直接请求遇到同码仍按拒绝处理且允许空历史`() = runTest {
         val factory = AcpSessionCarrier.Factory()
         val channel = HistoryChannel(SESSION, createdSession = NEW_SESSION, promptResult = { throw transferNotFound() }) { emptyHistory }
         val content = listOf(obj("type" to "text", "text" to "发送提示。"))
         val failure = assertFailsWith<RemoteRpcException> { submitPrompt(factory, channel, content) }
         assertEquals(RemoteDeliveryOutcome.REJECTED, failure.deliveryOutcome)
         assertEquals("TRANSFER_NOT_FOUND", failure.code)
-        assertReconnectedHistoryNotReturned(factory, channel)
+        assertReconnectedEmptyHistory(factory, channel)
     }
 
     @Test fun `本机同码错误不证明分片提交未受理`() = runTest {
@@ -80,7 +80,7 @@ class AcpAntigravityPromptTransferTest {
         val channel = HistoryChannel(SESSION, createdSession = NEW_SESSION, promptCommitError = rejection) { emptyHistory }
         val failure = assertFailsWith<RemoteRpcException> { submitPrompt(factory, channel, imagePrompt) }
         assertEquals(RemoteDeliveryOutcome.REJECTED, failure.deliveryOutcome)
-        assertReconnectedHistoryNotReturned(factory, channel)
+        assertReconnectedEmptyHistory(factory, channel)
     }
 
     private suspend fun submitPrompt(factory: AcpSessionCarrier.Factory, channel: HistoryChannel, content: List<JsonValue>) {
@@ -89,10 +89,10 @@ class AcpAntigravityPromptTransferTest {
         carrier.prompt(created, "prompt", content)
     }
 
-    private suspend fun TestScope.assertReconnectedHistoryNotReturned(factory: AcpSessionCarrier.Factory, channel: HistoryChannel) {
+    private suspend fun TestScope.assertReconnectedEmptyHistory(factory: AcpSessionCarrier.Factory, channel: HistoryChannel) {
         withReconnectedRepository(factory, channel) { repository, id ->
-            val failure = assertFailsWith<RemoteSessionException> { repository.timeline(id, PageRequest()) }
-            assertEquals("REMOTE_HISTORY_NOT_RETURNED", failure.code)
+            val page = repository.timeline(id, PageRequest())
+            assertTrue(page.hasCompleteHistory && page.messages.isEmpty())
         }
     }
 

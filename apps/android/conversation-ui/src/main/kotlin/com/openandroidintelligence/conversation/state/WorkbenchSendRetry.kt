@@ -63,9 +63,15 @@ private class OrdinaryRecovery(private val session: WorkbenchSession, private va
     }
 
     private suspend fun queryOutcome(): TimelineMessage? = with(session) {
+        // 已确认本地前置校验或派发前拦截未送达时直接跳过远端查询，避免缺少查询端口时退化为结果未知。
+        if (isConfirmedNotDelivered(atom)) {
+            hydrateSendAtoms(threadId, refresh = true)
+            querying = false
+            return@with null
+        }
         val query = repository as? com.openandroidintelligence.conversation.ports.MessageOutcomeQuery
             ?: throw java.io.IOException("MESSAGE_QUERY_UNAVAILABLE")
-        val known = if (isConfirmedNotDelivered(atom)) null else query.queryMessage(threadId, atom.clientMessageId)
+        val known = query.queryMessage(threadId, atom.clientMessageId)
         hydrateSendAtoms(threadId,refresh=true)
         querying = false
         known
@@ -144,37 +150,41 @@ private class OrdinaryRecovery(private val session: WorkbenchSession, private va
             .map { it.id.value }.plus(retried.localDraftIds).distinct().forEach { releaseSubmittedAttachment(threadId,it) }
     }
 
-    private fun outcomeUncertain(cause: Throwable, code: String) =
-        !isConfirmedDeliveryFailureCode(code) && (querying || remotelyAccepted || cause is java.io.IOException)
-
     private suspend fun recordFailure(cause: Throwable) = with(session) {
         // 恢复附件尚未返回时，原 prompt 未发送的事实不能被这次附件错误覆盖。
-        val confirmedBeforeRetry = recoveringAttachments && isConfirmedNotDelivered(atom)
-        val code = if (confirmedBeforeRetry) requireNotNull(atom.submissionErrorCode) else errorCodeOf(cause)
-        val unknown = outcomeUncertain(cause, code)
-        changeSendAtom(threadId, atom.clientMessageId.value) { old -> old?.takeIf { it.submissionState != LocalSubmissionState.ACCEPTED }?.copy(
-            submissionState = if (unknown) LocalSubmissionState.OUTCOME_UNKNOWN else LocalSubmissionState.FAILED,
-            submissionErrorCode = code) }
-        if (activeThreadId == threadId) update { it.copy(
-            notice = "${if (unknown) "SEND_OUTCOME_UNKNOWN" else "SEND_FAILED"}:$code",
-            generation = if (unknown) GenerationState.OUTCOME_UNKNOWN else GenerationState.IDLE,
-            timeline = Loadable.Ready(renderTimeline(it.pendingBatch))) }
+        val prior = if (recoveringAttachments) atom else (atomsFor(threadId)[clientId] ?: atom)
+        val resolved = resolveSubmissionFailure(cause, prior, recoveringAttachments, querying || remotelyAccepted)
+        changeSendAtom(threadId, atom.clientMessageId.value) { old ->
+            old?.takeIf { it.submissionState != LocalSubmissionState.ACCEPTED }?.copy(
+                submissionState = if (resolved.unknown) LocalSubmissionState.OUTCOME_UNKNOWN else LocalSubmissionState.FAILED,
+                submissionErrorCode = resolved.code,
+                confirmedNotDelivered = !resolved.unknown && resolved.confirmedNotDelivered,
+            )
+        }
+        if (activeThreadId == threadId) update {
+            it.copy(
+                notice = "${if (resolved.unknown) "SEND_OUTCOME_UNKNOWN" else "SEND_FAILED"}:${resolved.code}",
+                generation = if (resolved.unknown) GenerationState.OUTCOME_UNKNOWN else GenerationState.IDLE,
+                timeline = Loadable.Ready(renderTimeline(it.pendingBatch)),
+            )
+        }
     }
 }
 
 internal suspend fun WorkbenchSession.recoverBatch(threadId: String, messages: List<OutgoingMessage>, frozenId: String?) {
+    val live = messages.filterNot { atomsFor(threadId)[it.clientMessageId.value]?.isDeleted == true }
+    val needsQuery = live.any { !isConfirmedNotDelivered(atomsFor(threadId)[it.clientMessageId.value]) }
     val query = repository as? com.openandroidintelligence.conversation.ports.MessageOutcomeQuery
-    if (query == null) {
+    if (needsQuery && query == null) {
         if (activeThreadId == threadId) update { it.copy(notice = "SEND_OUTCOME_UNKNOWN:MESSAGE_QUERY_UNAVAILABLE") }
         finishBatch(threadId, messages)
         return
     }
     try {
         timelineLoadResult {
-            val live = messages.filterNot { atomsFor(threadId)[it.clientMessageId.value]?.isDeleted == true }
             val known = live.map { message ->
                 val atom = atomsFor(threadId)[message.clientMessageId.value]
-                if (isConfirmedNotDelivered(atom)) null else query.queryMessage(threadId, message.clientMessageId)
+                if (isConfirmedNotDelivered(atom)) null else requireNotNull(query).queryMessage(threadId, message.clientMessageId)
             }
             hydrateSendAtoms(threadId, refresh = true)
             settleRecoveredBatch(threadId, messages, frozenId, live, known)

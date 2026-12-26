@@ -30,10 +30,19 @@ class RemoteConversationRepository(
     internal val deviceNameProvider: (suspend () -> String)? = null,
     internal val commitEvent: (suspend (VerifiedConversationEvent, Boolean) -> Unit)? = null,
     internal val readPriorStreams: (suspend (String) -> List<TimelineMessage>)? = null,
+    internal val hasMirroredHistory: suspend (String) -> Boolean = { false },
+    internal val isImageAttachment: (String) -> Boolean = { false },
+    metadataCache: WorkspaceMetadataCache = WorkspaceMetadataCache(),
+    internal val canPrewarmDraft: () -> Boolean = { true },
+    internal val draftSettings: RemoteDraftSettings = RemoteDraftSettings(),
+    internal val onDraftApplied: (String, RemoteModelSelection?, SessionPermissionState?) -> Unit = { _, _, _ -> },
 ) : ConversationRepository, GenerationTracker, EventCommitBarrier, StreamHealthSource, MessageOutcomeQuery {
     internal val connectionScope = carrier.channel.scope
     internal val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
     internal val scope = CoroutineScope(parentScope.coroutineContext + lifetime)
+    val metadata = metadataCache.bind(workspace.endpoint.key, connectionScope)
+    internal val firstSessionPage = MutableStateFlow<RemoteSessionPage?>(null)
+    internal val freshlyCreatedSessions = ConcurrentHashMap.newKeySet<String>()
     internal val projections = ConcurrentHashMap<String, RemoteTimelineProjection>()
     private val stopRequests = RemoteStopRequests(carrier, scope, ::isCurrent, ::activeConversationChanged) { fetchReconciliationSnapshot(it) }
     internal var codexArchiveEvidence: (suspend (String, Set<String>) -> CodexArchiveEvidence)? = null
@@ -45,7 +54,6 @@ class RemoteConversationRepository(
     internal fun nextStatusRevision(): Long =
         allocateProjectionRevision?.invoke()?.plus(2L) ?: fallbackStatusRevision.incrementAndGet()
 
-    internal val batchMembers = ConcurrentHashMap<String, List<ClientMessageId>>()
     internal val models = ConcurrentHashMap<String, RemoteModelSelection>()
 
     internal class CodexCatalogSnapshot(val request: Long, val catalog: RemoteModelCatalog)
@@ -68,31 +76,22 @@ class RemoteConversationRepository(
 
     private val commandCreations = mutableSetOf<CommandCreation>()
     private val commandAnnouncements: Flow<RemoteCommandAnnouncement>?
-    val commandCatalog: AgentCommandCatalogRepository = object : AgentCommandCatalogRepository {
-        override suspend fun get(gatewayId: String, languageCode: String): AgentCommandCatalog =
-            get(gatewayId, languageCode, activeConversationId())
+    internal val commands = RemoteRepositoryCommands(this, activeConversationId, announcedCommands, ::ownsCommandSession)
+    val commandCatalog: AgentCommandCatalogRepository get() = commands
 
-        override suspend fun get(gatewayId: String, languageCode: String, conversationId: String?): AgentCommandCatalog {
-            current()
-            val nativeId = conversationId?.let(RemoteLocalIds::decode)
-            val fetched = carrier.commands(nativeId)
-            current()
-            return conversationId?.let { announcedCommands.value[it] } ?: fetched ?: RemoteCommandCatalog.empty
-        }
-
-        override fun observe(gatewayId: String, conversationId: String?): Flow<AgentCommandCatalog> =
-            if (conversationId == null) emptyFlow()
-            else announcedCommands.mapNotNull { it[conversationId] }.distinctUntilChanged()
-    }
+    /** 镜像恢复可能早于列表返回。查询、观察和实时公告均接受当前工作台或助理已选中的会话。 */
+    private fun ownsCommandSession(id: String) =
+        rows.containsKey(id) || id == activeConversationId() || surfaces.any { it.isSelected(id) }
 
     private fun acceptCommandAnnouncement(announcement: RemoteCommandAnnouncement) = synchronized(commandLock) {
-        if (!isCurrent()) return@synchronized
+        if (!isCurrent() || announcement.catalog.commands.isEmpty()) return@synchronized
         val id = runCatching { RemoteLocalIds.encode(announcement.sessionId) }.getOrElse { failure ->
             if (failure !is IllegalArgumentException) throw failure
             return@synchronized
         }
-        if (rows.containsKey(id)) {
+        if (ownsCommandSession(id)) {
             announcedCommands.value += id to announcement.catalog
+            commands.rememberAcpCommands(id)
         } else {
             // 尚未确认的会话只能进入正在创建的请求，不能被目录读取或观察到。
             commandCreations.forEach { it.candidates[id] = announcement.catalog }
@@ -103,22 +102,23 @@ class RemoteConversationRepository(
     internal val inFlightEventBarriers = MutableStateFlow(0)
     internal val eventSubscribers = RemoteConversationEventSubscribers(scope, connectionScope.generation, inFlightEventBarriers)
     internal val sharedStreamHealth = MutableStateFlow(StreamHealth.IDLE)
+    internal val sessionFollowHealth = MutableStateFlow<Map<String, StreamHealth>>(emptyMap())
     internal val streamFailures = ConcurrentHashMap<String, ConversationStreamFailure>()
+    internal val sessionNotices = ConcurrentHashMap<String, ConversationStreamFailure>()
     internal val sharedEventFailures = ConcurrentHashMap<String, ConversationStreamFailure>()
     internal val questionControlFailures = ConcurrentHashMap<String, ConversationStreamFailure>()
     private val activeStreamFailure = MutableStateFlow<ConversationStreamFailure?>(null)
+    private val activeHealthSession = MutableStateFlow<String?>(null)
 
     override val streamFailureDetail: Flow<ConversationStreamFailure?> = activeStreamFailure
 
-    override val streamHealth: Flow<StreamHealth> = streamHealthFor(activeStreamFailure)
+    override val streamHealth: Flow<StreamHealth> = streamHealthFor(activeHealthSession)
 
     internal val generation = RemoteGenerationState()
     private val surfaces = CopyOnWriteArrayList<Surface>()
 
     override val generationSnapshot: StateFlow<GenerationSnapshot> = generation.snapshot
-
     override val generationId: StateFlow<String?> = generation.generationId
-
     override val generationState: StateFlow<GenerationState> = generation.generationState
 
     internal val approvals = RemoteApprovalInbox(clock)
@@ -186,10 +186,16 @@ class RemoteConversationRepository(
     fun authoritativeTurnFileChanges(conversationId: String): Map<String, TurnFileChangeSummary> =
         projections[conversationId]?.let { target -> synchronized(target) { target.authoritativeTurnFileChanges() } }.orEmpty()
 
-    /** 断流失败按当前会话发布，业务提示走原有诊断流。 */
-    private fun streamHealthFor(failure: Flow<ConversationStreamFailure?>): Flow<StreamHealth> =
-        combine(sharedStreamHealth, failure) { shared, detail ->
-            if (detail != null && !detail.sessionNotice) StreamHealth.FAILED else shared
+    /** 当前界面只合并所选会话的订阅状态。 */
+    private fun streamHealthFor(selected: Flow<String?>): Flow<StreamHealth> =
+        combine(sharedStreamHealth, sessionFollowHealth, selected) { shared, sessions, id ->
+            val session = id?.let(sessions::get)
+            when {
+                shared == StreamHealth.FAILED || shared == StreamHealth.RECONNECTING -> shared
+                session != null -> session
+                id != null && streamFailures[id]?.sessionNotice == false -> StreamHealth.FAILED
+                else -> shared
+            }
         }.distinctUntilChanged()
 
     private fun snapshotFor(id: String?): GenerationSnapshot {
@@ -198,8 +204,7 @@ class RemoteConversationRepository(
     }
 
     private fun streamFailureFor(id: String): ConversationStreamFailure? {
-        val failure = streamFailures[id]
-        return failure?.takeUnless { it.sessionNotice } ?: sharedEventFailures[id] ?: questionControlFailures[id] ?: failure
+        return streamFailures[id] ?: sharedEventFailures[id] ?: questionControlFailures[id] ?: sessionNotices[id]
     }
 
     internal fun updateSharedFailure(
@@ -216,11 +221,17 @@ class RemoteConversationRepository(
     }
 
     fun activeConversationChanged() {
+        var selected: String? = null
         generation.publish {
             val id = activeConversationId()
+            if (activeHealthSession.value != id) {
+                activeHealthSession.value = id
+                selected = id
+            }
             activeStreamFailure.value = id?.let(::streamFailureFor)
             snapshotFor(id)
         }
+        selected?.let(follows::selected)
         surfaces.forEach(Surface::activeConversationChanged)
     }
 
@@ -245,23 +256,37 @@ class RemoteConversationRepository(
         @Volatile private var closed = false
         private val generation = RemoteGenerationState()
         private val activeStreamFailure = MutableStateFlow<ConversationStreamFailure?>(null)
+        private val activeHealthSession = MutableStateFlow<String?>(null)
         override val streamFailureDetail: Flow<ConversationStreamFailure?> = activeStreamFailure.asStateFlow()
-        override val streamHealth: Flow<StreamHealth> = repository.streamHealthFor(activeStreamFailure)
+        override val streamHealth: Flow<StreamHealth> = repository.streamHealthFor(activeHealthSession)
         override val generationSnapshot = generation.snapshot
         override val generationId = generation.generationId
         override val generationState = generation.generationState
         val capabilities get() = repository.carrier.capabilities
+        internal fun isSelected(id: String) = !closed && activeThread() == id
 
         val commandCatalog: AgentCommandCatalogRepository = object : AgentCommandCatalogRepository by repository.commandCatalog {
             override suspend fun get(gatewayId: String, languageCode: String): AgentCommandCatalog =
                 repository.commandCatalog.get(gatewayId, languageCode, activeThread())
         }
 
-        fun activeConversationChanged() = generation.publish {
-            val id = activeThread()
-            activeStreamFailure.value = id?.let(repository::streamFailureFor)
-            repository.snapshotFor(id)
+        fun activeConversationChanged() {
+            var selected: String? = null
+            generation.publish {
+                val id = activeThread()
+                if (activeHealthSession.value != id) {
+                    activeHealthSession.value = id
+                    selected = id
+                }
+                activeStreamFailure.value = id?.let(repository::streamFailureFor)
+                repository.snapshotFor(id)
+            }
+            selected?.let(repository.follows::selected)
         }
+
+        // 助理与主工作台共享存储，但不能消费主工作台的草稿预选。
+        override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
+            repository.createNativeConversation(null)
 
         override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance =
             repository.submitMessage(activeThread() ?: throw RemoteSessionException("CONVERSATION_REQUIRED"), message)
@@ -297,12 +322,19 @@ class RemoteConversationRepository(
         synchronized(commandLock) {
             current()
             result.items.forEach { rows[RemoteLocalIds.encode(it.id)] = it }
+            if (page.cursor == null) firstSessionPage.value = result
         }
         result.items.forEach { mediaSource?.confirmSession(it.id) }
         return result.toConversationPage()
     }
 
-    override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation {
+    override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation =
+        reserveDraftCreation().createConversation(scope, clientConversationId) {}
+
+    override suspend fun createIsolatedConversation(scope: ConversationScope, clientConversationId: String): Conversation =
+        createFromSavedSelection(clientConversationId)
+
+    internal suspend fun createNativeConversation(selection: DraftSelection?, onCreated: () -> Unit = {}): Conversation {
         current()
         val creation = commandAnnouncements?.let {
             synchronized(commandLock) {
@@ -312,13 +344,18 @@ class RemoteConversationRepository(
         }
         try {
             val created = carrier.create(workspace)
+            onCreated()
             val localId = RemoteLocalIds.encode(created.id)
+            current()
+            draftSettings.bind(localId, selection)
             synchronized(commandLock) {
                 current()
                 // 把会话确证和候选提升放在同一处，后到的已确证公告可直接覆盖。
                 rows[localId] = created
+                freshlyCreatedSessions.add(localId)
                 if (localId !in announcedCommands.value) creation?.candidates?.get(localId)?.let { catalog ->
                     announcedCommands.value += localId to catalog
+                    commands.rememberAcpCommands(localId)
                 }
             }
             mediaSource?.confirmSession(created.id)
@@ -357,18 +394,19 @@ class RemoteConversationRepository(
     override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance =
         submitMessage(activeConversationId() ?: throw RemoteSessionException("CONVERSATION_REQUIRED"), message)
 
-    override suspend fun submitMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance = submitMessageInternal(conversationId, message)
+    override suspend fun submitMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance =
+        submitMessageInternal(conversationId, RemoteSubmission(message))
 
     override suspend fun submitBatch(batch: MessageBatch): BatchAcceptance =
         submitBatch(batch.clientConversationId ?: activeConversationId() ?: throw RemoteSessionException("CONVERSATION_REQUIRED"), batch)
 
     override suspend fun submitBatch(conversationId: String, batch: MessageBatch): BatchAcceptance {
         if (batch.messages.isEmpty()) throw RemoteSessionException("INVALID_MESSAGE")
+        validateBatch(batch)
         val first = batch.messages.first()
         val combined = first.copy(text = batch.messages.joinToString("\n") { it.text },
             attachmentIds = batch.messages.flatMap { it.attachmentIds })
-        batchMembers[first.clientMessageId.value] = batch.messages.map { it.clientMessageId }
-        val result = submitMessage(conversationId, combined)
+        val result = submitMessageInternal(conversationId, RemoteSubmission(combined, batch.messages.toList()))
         return BatchAcceptance(batch.batchId, batch.messages.associate { it.clientMessageId.value to result.messageId }, result.generationId, result.authoritative)
     }
 
@@ -383,26 +421,8 @@ class RemoteConversationRepository(
 
     override suspend fun retryAllPendingDeliveries() { held.keys.toList().forEach { retryPendingDeliveries(it) } }
 
-    override suspend fun steerMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance {
-        current()
-        if (SessionCapability.STEER !in carrier.capabilities || message.attachmentIds.isNotEmpty()) throw RemoteSessionException("STEERING_UNSUPPORTED")
-        val target = projection(conversationId)
-        val generation = target.steerGeneration() ?: throw RemoteSessionException("NO_RUNNING_GENERATION")
-        val text = deviceContextFor(message)?.let { "$it\n\n${message.text}" } ?: message.text
-        current()
-        // 读取设备名、等待切换模型和上传分块都不持锁。直到实际发送时仍要核对原轮次。
-        val dispatch = RemoteSteerDispatch(target) { isCurrent() && target.steerGeneration() == generation }
-        dispatch.requireCurrent()
-        withContext(dispatch) {
-            carrier.steer(RemoteLocalIds.decode(conversationId), generation, message.clientMessageId.value, text)
-        }
-        current()
-        return MessageAcceptance(message.clientMessageId.value, message.clientMessageId.value, generation, MessageDeliveryMode.STEER, false)
-    }
-
-    private fun RemoteTimelineProjection.steerGeneration(): String? = synchronized(this) {
-        generationId?.takeIf { terminal(it) == null && generationState.holdsRemoteQueue }
-    }
+    override suspend fun steerMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance =
+        steerMessageInternal(conversationId, RemoteSubmission(message))
 
     override suspend fun cancelGeneration(generationId: String, requestId: String): CancelGenerationResult {
         val id = activeConversationId() ?: return CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
@@ -443,9 +463,14 @@ class RemoteConversationRepository(
 
     override suspend fun setArchived(conversationId: String, archived: Boolean) { current(); carrier.archive(RemoteLocalIds.decode(conversationId), archived); current() }
 
-    suspend fun modelCatalog(sessionId: String): RemoteModelCatalog = modelCatalogInternal(sessionId)
+    suspend fun modelCatalog(sessionId: String): RemoteModelCatalog =
+        modelCatalogInternal(sessionId).also(metadata::rememberModels)
 
-    suspend fun selectModel(sessionId: String, selection: RemoteModelSelection): RemoteModelSelection = selectModelInternal(sessionId, selection)
+    suspend fun selectModel(sessionId: String, selection: RemoteModelSelection): RemoteModelSelection =
+        draftSettings.change(sessionId, { choice, confirmed ->
+            // Codex 在 turn/start 才写入，手动改选也要保留到该轮受理。
+            choice.copy(model = confirmed.takeIf { carrier is CodexSessionCarrier })
+        }) { selectModelInternal(sessionId, selection).also(metadata::rememberModel) }
 
     suspend fun close() {
         generation.close()
@@ -454,16 +479,20 @@ class RemoteConversationRepository(
         eventSubscribers.close()
         lifetime.cancelAndJoin()
         streamFailures.clear()
+        sessionNotices.clear()
+        sessionFollowHealth.value = emptyMap()
         sharedEventFailures.clear()
         questionControlFailures.clear()
         synchronized(commandLock) {
             commandCreations.clear()
+            commands.clear()
             announcedCommands.value = emptyMap()
         }
         sharedStreamHealth.value = StreamHealth.IDLE
         approvals.clear()
         questions.close()
         pending.clear()
+        freshlyCreatedSessions.clear()
         acceptedUserMessages.clear()
         sessionLocks.clear()
         deliveryLocks.clear()

@@ -236,6 +236,20 @@ class ProgressiveHistoryMirrorTest {
         }
     }
 
+    @Test fun `Antigravity 空白预取不能覆盖已经保存的对话`() = runBlocking {
+        val summary = ConversationSummary(ConversationId(SESSION), "会话", 42)
+        withMirror("antigravity-empty") { mirror ->
+            val blank = TimelinePage(emptyList(), null)
+            assertTrue(mirror.commitPrefetchedRecent(summary, blank, "antigravity") { true })
+            assertFalse(mirror.progressiveHistory.hasSavedHistory(SESSION))
+            assertTrue(mirror.commitPrefetchedRecent(summary.copy(updatedAt = 43), recentPage()) { true })
+            assertTrue(mirror.progressiveHistory.hasSavedHistory(SESSION))
+            assertFalse(mirror.commitPrefetchedRecent(summary.copy(updatedAt = 44), blank, "antigravity") { true })
+            assertFalse(mirror.isPrefetchCurrent(SESSION, 44))
+            assertEquals(listOf("recent-question", "recent-reply"), mirror.loadRecentTimeline(SESSION)!!.ids())
+        }
+    }
+
     @Test fun prefetchFreshnessAndSummaryRollBackWithTheWindow() = runBlocking {
         val summary = ConversationSummary(ConversationId(SESSION), "Cached session", 42)
         withMirror("prefetch-atomic") { mirror ->

@@ -2,6 +2,11 @@ package com.openandroidintelligence.conversation.model
 
 import java.io.IOException
 
+/** 明确标识一次发送在进入远端派发前已确认未发出，避免上层靠错误码字符串猜测。 */
+interface ConfirmedUnsentFailure {
+    val confirmedNotDelivered: Boolean
+}
+
 /** 来源取自实际失败的边界，不能从远端文案或状态码推断。 */
 enum class ConversationFailureOrigin { REMOTE, LOCAL_TRANSPORT, LOCAL, UNKNOWN }
 

@@ -189,7 +189,7 @@ internal fun RemoteTimelineProjection.publishStandaloneToolRow(
     val id = standaloneToolRowId(step.stepId, toolTurn, rows, ::matchesTurnIdentity)
     val row = standaloneToolTimelineRow(
         id, step, rows[id], ConversationId(sessionId), source.time, nextRevision(), resolvedTurn, nativeTurn,
-    )
+    ).copy(localOrderSource = orderSource(source, rows[id]))
     rows[id] = row
     rowHistorical[id] = source.historical
     rowOrderSequences[id] = requireNotNull(row.orderSequence)
@@ -199,3 +199,84 @@ internal fun RemoteTimelineProjection.publishStandaloneToolRow(
     val eventId = if (source.historical) "history-tool:${step.stepId}:$revision" else "$id:$revision"
     return VerifiedConversationEvent.TimelineUpsert(source.id(eventId), source.time, revision, row)
 }
+
+/** 先在完整页内核对调用归属。一个编号出现在多轮时，不凭它迁移任一临时轮次。 */
+internal fun RemoteTimelineProjection.bindAcpToolTurns(records: List<JsonValue>) {
+    val calls = records.mapNotNull { it.archivedAcpCall() }.groupBy({ it.first }, { it.second })
+    if (calls.isEmpty()) return
+    val users = records.acpArchiveUsers()
+    val targets = calls.keys.groupBy { provisionalToolTurn(it) }
+    val unique = targets.mapNotNull { (from, ids) ->
+        val turn = ids.flatMap { calls.getValue(it) }.distinct().singleOrNull()
+        if (from != null && turn != null) from to turn else null
+    }
+    for ((to, origins) in unique.groupBy({ it.second }, { it.first })) {
+        val from = origins.singleOrNull() ?: continue
+        if (consistentAcpUser(from, users[to])) bindAcpToolTurn(from, to)
+    }
+}
+
+private fun RemoteTimelineProjection.bindAcpToolTurn(from: String, to: String) {
+    if (from == to || to in historicalTurnAliases.values) return
+    // 运行中仍由请求身份接收停止和终态。收口后反转显示别名，归档序号接管整轮。
+    if (generationId == from && terminal(from) == null) {
+        historicalTurnAliases.putIfAbsent(to, from)
+        return
+    }
+    if (historicalTurnAliases[to] == from) historicalTurnAliases.remove(to)
+    if (to !in historicalTurnAliases) historicalTurnAliases.putIfAbsent(from, to)
+}
+
+private fun List<JsonValue>.acpArchiveUsers(): Map<String, List<JsonValue>> {
+    var current: String? = null
+    val users = mutableMapOf<String, MutableList<JsonValue>>()
+    for (record in this) {
+        val event = record.historyEvent()
+        val turn = event.at("data")?.let(::explicitTurn)
+        when (event.text("type")) {
+            "turn/start" -> current = turn
+            "turn/end" -> current = null
+            "user/message" -> users.getOrPut(turn ?: current ?: continue, ::mutableListOf).add(record)
+        }
+    }
+    return users
+}
+
+private fun RemoteTimelineProjection.consistentAcpUser(from: String, records: List<JsonValue>?): Boolean {
+    if (records == null) return true
+    val echoes = rows.values.filter { it.sender == "user" && it.historySequence == null && it.generationId == from }
+    if (echoes.isEmpty()) return true
+    val live = echoes.singleOrNull() ?: return false
+    val saved = records.singleOrNull() ?: return false
+    return saved.matchesAcpPrompt(live)
+}
+
+private fun JsonValue.matchesAcpPrompt(live: TimelineMessage): Boolean {
+    val event = historyEvent()
+    val data = event.at("data") ?: return false
+    val message = data.at("message") ?: data
+    val blocks = visibleArchiveUserBlocks(event, data, message) ?: return false
+    val requests = acpArchiveRequests()
+    if (requests.any { it != live.clientMessageId?.value }) return false
+    if (requests.isEmpty() && live.sentAfterSequence?.let { (event.number("seq") ?: -1) <= it } == true) return false
+    return blocks.matchAcpBody(live)
+}
+
+private fun RemoteTimelineProjection.provisionalToolTurn(call: String): String? {
+    val local = toolOwnerMessageId.uniqueOwner(call)?.let(rows::get) ?: return null
+    return local.generationId?.takeIf { local.hasTemporaryTurn() && local.isAcpToolOwner() }
+}
+
+private fun JsonValue.archivedAcpCall(): Pair<String, String>? {
+    val event = historyEvent()
+    if (event.text("type") != "tool/call") return null
+    val data = event.at("data") ?: return null
+    if (listOf(this, event, data).any { RemoteBodyVisibility.isHidden(it) } || isHiddenProtocolToolPayload(data)) return null
+    val turn = explicitTurn(data) ?: return null
+    val call = extractToolCallId(data) ?: return null
+    return call to turn
+}
+
+// 带过程正文的聚合行须按全轮内容核对，不能在首个工具出现时抢占后续播报的位置。
+internal fun TimelineMessage.isAcpToolOwner() = localPlaceholder && id.startsWith("remote-acp-stream:") &&
+    state in setOf("CONFIRMED", "STREAMING") && parts.isEmpty() && !hasReasoningSteps && hasExecutionSteps && failure == null

@@ -34,6 +34,8 @@ import com.openandroidintelligence.ui.resources.R as UiR
 internal const val PRESET_READ_ONLY = "read-only"
 internal const val PRESET_WORKSPACE_WRITE = "workspace-write"
 internal const val PRESET_DANGER_FULL_ACCESS = "danger-full-access"
+internal const val PRESET_AUTO = "auto"
+internal const val PRESET_CUSTOM = "custom"
 
 /** 判断权限预设值是否属于高风险完全访问模式。 */
 internal fun isHighRiskPermissionPreset(preset: String?): Boolean =
@@ -46,18 +48,21 @@ internal fun permissionPresetPillLabel(permission: SessionPermissionState): Stri
     if (value.isNullOrEmpty()) {
         return stringResource(UiR.string.conv_quick_control_permission_default_label)
     }
-    val matchedOption = permission.options.firstOrNull { it.value == value }
+    // 匹配后端目录时忽略首尾空白，避免原生模式名称丢失。
+    val matchedOption = permission.options.firstOrNull { it.value.trim() == value }
     return permissionPresetDisplayName(value, matchedOption?.name)
 }
 
-/** 将标准权限预设键映射为本地化展示名称。 */
+/** 将标准权限预设键映射为本地化展示名称，未知原生模式按后端名称或键值原样展示。 */
 @Composable
 internal fun permissionPresetDisplayName(value: String, fallbackName: String? = null): String =
     when (value.trim().lowercase()) {
         PRESET_READ_ONLY -> stringResource(UiR.string.conv_quick_control_permission_preset_readonly)
         PRESET_WORKSPACE_WRITE -> stringResource(UiR.string.conv_quick_control_permission_preset_workspace)
         PRESET_DANGER_FULL_ACCESS -> stringResource(UiR.string.conv_quick_control_permission_preset_full)
-        else -> fallbackName?.takeIf { it.isNotBlank() } ?: value
+        PRESET_AUTO -> stringResource(UiR.string.conv_quick_control_permission_preset_auto)
+        PRESET_CUSTOM -> stringResource(UiR.string.conv_quick_control_permission_preset_custom)
+        else -> fallbackName?.takeIf { it.isNotBlank() } ?: value.trim()
     }
 
 /** 获取权限选项的说明文案，优先使用后端返回说明，缺省回退内置预设描述。 */
@@ -68,6 +73,8 @@ internal fun permissionPresetDescription(option: PermissionPresetOption): String
         PRESET_READ_ONLY -> stringResource(UiR.string.conv_quick_control_permission_preset_readonly_desc)
         PRESET_WORKSPACE_WRITE -> stringResource(UiR.string.conv_quick_control_permission_preset_workspace_desc)
         PRESET_DANGER_FULL_ACCESS -> stringResource(UiR.string.conv_quick_control_permission_preset_full_desc)
+        PRESET_AUTO -> stringResource(UiR.string.conv_quick_control_permission_preset_auto_desc)
+        PRESET_CUSTOM -> stringResource(UiR.string.conv_quick_control_permission_preset_custom_desc)
         else -> null
     }
 }

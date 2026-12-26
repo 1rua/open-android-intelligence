@@ -156,6 +156,7 @@ internal class RemoteTimelineProjection(internal val sessionId: String, internal
         fun putIfAbsent(id: String, value: T) { if (get(id) == null) set(id, value) }
         fun getValue(id: String): T = requireNotNull(get(id))
         fun remove(id: String): T? = byCall[id]?.let { it.remove(key(it)) }
+        fun uniqueOwner(id: String): T? = byCall[id]?.values?.singleOrNull()
         fun currentValues(): List<T> = byCall.values.mapNotNull { it[if (toolTurn == null) null else key(it)] }
         fun removeValues(value: T) { byCall.values.forEach { it.values.removeAll { stored -> stored == value } } }
         fun replaceValues(transform: (T) -> T) { byCall.values.forEach { it.replaceAll { _, value -> transform(value) } } }
@@ -177,7 +178,8 @@ internal class RemoteTimelineProjection(internal val sessionId: String, internal
 
     internal fun canonicalTimelineTurn(turn: String?): String? = canonicalHistoricalTurnId(turn)?.let(::resolveGeneration)
 
-    internal fun verifyArchiveTurns(history: RemoteHistoryPage) {
+    internal fun verifyArchiveTurns(history: RemoteHistoryPage, recent: Boolean) {
+        if (recent && history.origin == RemoteHistoryOrigin.ACP_SESSION_HISTORY) return bindAcpToolTurns(history.records)
         if (history.origin != RemoteHistoryOrigin.CODEX_SESSION_HISTORY) return
         for ((number, native) in history.records.codexHistoryTurnAliases()) {
             if (historicalTurnAliases.entries.any { (other, id) -> other != number && id == native }) continue
@@ -185,19 +187,32 @@ internal class RemoteTimelineProjection(internal val sessionId: String, internal
         }
     }
 
-    internal fun observeArchivedUserEcho(record: JsonValue) {
-        if (backend != "codex") return
+    internal fun observeArchivedUserEcho(record: JsonValue, recent: Boolean) {
         val event = record.historyEvent()
         val data = event.at("data") ?: return
         val turn = canonicalTimelineTurn(data.let(::explicitTurn) ?: historicalTurnId) ?: return
         when (event.text("type")) {
             "turn/start" -> userEchoes.openCodexTurn(turn, historical = true)
-            "user/message" -> {
-                val message = data.at("message") ?: data
-                val item = message.nonBlankText("id") ?: return
-                val blocks = record.visibleArchiveUserBlocks(event, data, message)
-                userEchoes.observeCodex(turn, item, blocks, historical = true)
-            }
+            "user/message" -> observeArchiveInput(record, event, data, turn, recent)
+        }
+    }
+
+    private fun observeArchiveInput(record: JsonValue, event: JsonValue, data: JsonValue, turn: String, recent: Boolean) {
+        val message = data.at("message") ?: data
+        val item = message.nonBlankText("id") ?: return
+        val blocks = record.visibleArchiveUserBlocks(event, data, message)
+        if (backend == "codex") userEchoes.observeCodex(turn, item, blocks, historical = true)
+        else if (backend != "harness") {
+            userEchoes.observeAcpArchive(item, record, blocks, recent, item in rows)
+            if (blocks != null) observeAcpUser(record, turn, item, blocks)
+        }
+    }
+
+    private fun observeAcpUser(record: JsonValue, turn: String, item: String, blocks: List<JsonValue>) {
+        // 无媒体读取代次时同 ID 实时行会阻止历史正文重写，单独补齐已核验的归档位置。
+        val live = rows[item] ?: return
+        if (userEchoes.matchesExistingAcp(live, blocks) && matchesTurnIdentity(live.generationId, turn)) {
+            rows[item] = archiveTimelineFacts(live, record).copy(localPlaceholder = false)
         }
     }
 
@@ -210,8 +225,13 @@ internal class RemoteTimelineProjection(internal val sessionId: String, internal
     }
 
     /** 仅随历史页交付撤回，镜像在同一事务内替换。只读状态核对不改变本机可见消息。 */
-    internal fun acpHistoryRetractions(pageIds: Set<String>, idle: Boolean): Map<String, Long> =
-        priorStreams.coveredBy(rows, pageIds, idle).associate { it.id to nextRevision() }
+    internal fun acpHistoryRetractions(pageIds: Set<String>, idle: Boolean, recent: Boolean): Map<String, Long> =
+        priorStreams.coveredBy(this, pageIds, idle, recent).associate { it.id to nextRevision() }
+
+    internal var acpSentAfter: Long? = null
+    internal fun recordAcpBoundary() {
+        if (backend != "harness" && backend != "codex") acpSentAfter = priorStreams.archiveTail
+    }
 
     internal var historicalTurnId: String? = null
     internal var lastHistoricalNumberedTurn: Long? = null
@@ -235,7 +255,7 @@ internal class RemoteTimelineProjection(internal val sessionId: String, internal
     internal val acpUserContent = mutableMapOf<String, MutableList<JsonValue>>()
     internal val acpDeviceFragments = AcpDeviceFragments(::canonicalTimelineTurn)
     internal var liveSequence = 0L
-    internal val acpProjectionId by lazy { UUID.randomUUID().toString() }
+    internal val projectionId by lazy { UUID.randomUUID().toString() }
 
     fun freezeDecisionBoundary(occurredAt: Long, observedTurn: String? = generationId): RemoteDecisionBoundary {
         if (backend == "harness" || backend == "codex") return freezeNativeDecisionBoundary(occurredAt, observedTurn)
@@ -280,6 +300,7 @@ internal class RemoteTimelineProjection(internal val sessionId: String, internal
     }
 
     fun beginTurn(localRequestId: String) {
+        recordAcpBoundary()
         generationAliases.putIfAbsent(localRequestId, localRequestId)
         submittedGenerationId = localRequestId
         generationId = localRequestId

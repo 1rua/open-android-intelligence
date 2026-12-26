@@ -12,6 +12,7 @@ internal data class RemoteTimelineSource(
     val catchUpReplay: Boolean = false,
     val projectQuickControl: Boolean = true,
     val historySequence: Long? = null,
+    val localOrderSource: String? = null,
     val literalDevicePrefix: Boolean = false,
 ) {
     val quickControlReplay: Boolean get() = historical || catchUpReplay

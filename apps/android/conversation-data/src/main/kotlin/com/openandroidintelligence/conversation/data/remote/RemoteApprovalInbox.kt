@@ -11,6 +11,8 @@ import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.asChoice
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
+import com.openandroidintelligence.gateway.remote.question.RemoteQuestionUpdate
+import com.openandroidintelligence.gateway.remote.question.isStructuredQuestionMethod
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
@@ -18,6 +20,8 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 
 /** 只有实时请求能创建答复权限。历史记录与不同远端身份的同名句柄都不能复用此权限。 */
 internal class RemoteApprovalInbox(private val clock: () -> Long) {
@@ -99,7 +103,7 @@ internal class RemoteApprovalInbox(private val clock: () -> Long) {
     ): List<VerifiedConversationEvent> {
         val method = value.text("method")
         // 问答需要答案内容。当前答复接口的二选一对问答都会结算为取消。
-        if (method == "cursor/ask_question") return emptyList()
+        if (isStructuredQuestionMethod(method)) return emptyList()
         val request = when {
             type == "approval/asked" -> body
             method in approvalMethods -> value.at("params") ?: return emptyList()
@@ -278,4 +282,12 @@ internal class RemoteApprovalInbox(private val clock: () -> Long) {
         val approvalMethods = setOf("item/commandExecution/requestApproval", "item/fileChange/requestApproval",
             "session/request_permission", "cursor/create_plan")
     }
+}
+
+/** 结构化问题独占该帧，不向审批或正文投影转交原请求。 */
+internal fun Flow<RemoteFollowFrame>.withQuestions(
+    enabled: Boolean, accept: (JsonValue) -> RemoteQuestionUpdate.Present?,
+): Flow<RemoteFollowFrame> = if (!enabled) this else map { frame ->
+    val question = accept(frame.value) ?: return@map frame
+    RemoteFollowFrame(JsonValue.JNull, questionUpdate = question)
 }

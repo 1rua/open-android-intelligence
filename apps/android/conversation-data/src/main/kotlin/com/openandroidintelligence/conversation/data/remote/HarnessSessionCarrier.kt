@@ -14,6 +14,8 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
@@ -36,9 +38,9 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         SessionCapability.CREATE, SessionCapability.SEND, SessionCapability.STREAM, SessionCapability.CANCEL,
         SessionCapability.STEER, SessionCapability.APPROVAL, SessionCapability.MODEL_SELECTION,
         SessionCapability.EFFORT_SELECTION, SessionCapability.RENAME, SessionCapability.SESSION_TASKS,
-        SessionCapability.BACKGROUND_JOBS, SessionCapability.AGENT_TEAMS, SessionCapability.PERMISSION_PRESETS) else emptySet()
-
-    override val supportsAgentQuestions: Boolean get() = "harness.remote.v3" in channel.capabilities
+        SessionCapability.BACKGROUND_JOBS, SessionCapability.AGENT_TEAMS, SessionCapability.PERMISSION_PRESETS,
+        SessionCapability.AGENT_QUESTIONS, SessionCapability.COMMANDS,
+        SessionCapability.SLASH_COMMANDS, SessionCapability.SKILL_COMMANDS) else emptySet()
 
     private suspend fun invoke(endpoint: String, args: JsonValue.JObject = obj()): JsonValue =
         wire.call(obj("endpoint" to endpoint, "payload" to obj("args" to args))).unwrapResult().unwrapResult()
@@ -106,8 +108,33 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     private fun followAt(address: JsonValue.JObject): Flow<JsonValue> =
         stream("session/follow", obj("request" to obj("address" to address, "assistantStream" to true)))
 
-    override suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot {
+    @Volatile private var hostImageLimits: RemoteImageLimits? = null
+    private val imageLimitsLock = Mutex()
+
+    /** 图片限额是宿主启动常量，在新连接的载体上重新读取。 */
+    internal suspend fun loadImageLimits(sessionId: String): RemoteImageLimits {
+        hostImageLimits?.let { return it }
+        return imageLimitsLock.withLock {
+            hostImageLimits?.let { return@withLock it }
+            requestProjections(sessionId)
+            cachedImageLimits()
+        }
+    }
+
+    internal fun cachedImageLimits(): RemoteImageLimits =
+        hostImageLimits ?: RemoteImageLimits()
+
+    private suspend fun requestProjections(sessionId: String): JsonValue {
         val projection = invoke("session/projections", obj("request" to obj("sessionId" to sessionId)))
+        val values = projection.at("values") as? JsonValue.JObject ?: return projection
+        val limits = values.at("imageLimits")
+        // 迁移期间的缓存投影可能省略宿主限额，等待下一次完整投影。
+        if (limits != null || projection.text("kind") != "cached") hostImageLimits = parseImageLimits(limits)
+        return projection
+    }
+
+    override suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot {
+        val projection = requestProjections(sessionId)
         val snapshot = parseHarnessQuickControl(projection.at("values"))
         val permission = snapshot.permission?.let { current ->
             // 内嵌会话目录优先，补查期间到达的控制更新不能被全局目录覆盖。
@@ -126,7 +153,7 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         else permissionOptionsBySession.putIfAbsent(sessionId, options) ?: options
     }
 
-    private suspend fun fetchPermissionOptions(): List<PermissionPresetOption> =
+    internal suspend fun fetchPermissionOptions(): List<PermissionPresetOption> =
         optionalHarnessEndpoint { parseHarnessPermissionOptions(invoke("permissionPresets/catalog")) }.orEmpty()
 
     override fun observeQuickControl(sessionId: String): Flow<RemoteQuickControlUpdate> = flow {
@@ -135,6 +162,7 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
                 "baseline" -> {
                     val values = frame.at("value")?.at("projections")?.at(sessionId)?.at("values") as? JsonValue.JObject
                         ?: return@collect
+                    values.at("imageLimits")?.let { hostImageLimits = parseImageLimits(it) }
                     val snapshot = parseHarnessQuickControl(values)
                     emit(RemoteQuickControlUpdate.SnapshotUpdated(snapshot.copy(
                         agentTeam = enrichTeam(sessionId, snapshot.agentTeam, cachedSessionRows),
@@ -159,6 +187,10 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     private fun quickControlUpdate(sessionId: String, key: String?, value: JsonValue?): RemoteQuickControlUpdate? {
         if (value == null) return null
         return when (key) {
+            "imageLimits" -> {
+                hostImageLimits = parseImageLimits(value)
+                null
+            }
             "todos" -> RemoteQuickControlUpdate.TasksUpdated(parseHarnessTaskItems(value))
             "agentTeam" -> RemoteQuickControlUpdate.AgentTeamUpdated(enrichTeam(sessionId, parseHarnessAgentTeam(value), cachedSessionRows))
             "permissions" -> RemoteQuickControlUpdate.PermissionUpdated(retainPermissionOptions(sessionId, parseHarnessPermission(value)))
@@ -239,7 +271,10 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
             else -> throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
         }
         val permission = readQuickControlSnapshot(sessionId).permission ?: SessionPermissionState(supported = true)
-        return permission.copy(currentPreset = permission.currentPreset ?: preset)
+        // 命令执行成功只表示已处理，优先采用投影回读，再看明确的当前值。
+        val confirmed = permission.currentPreset ?: result.nonBlankText("currentValue") ?: result.nonBlankText("permissionPreset")
+            ?: throw RemoteSessionException("REMOTE_PERMISSION_NOT_CONFIRMED")
+        return permission.copy(currentPreset = confirmed)
     }
 
     private fun retainPermissionOptions(sessionId: String, permission: SessionPermissionState?): SessionPermissionState? {
@@ -306,19 +341,18 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
 
     override suspend fun commands(sessionId: String?): AgentCommandCatalog {
         if (sessionId == null || "harness.remote.v3" !in channel.capabilities) return RemoteCommandCatalog.empty
-        val value = try {
-            invoke("commands/list", obj("agentId" to sessionId))
-        } catch (cause: RemoteRpcException) {
-            if (cause.code == "METHOD_NOT_FOUND" || cause.code == "METHOD_NOT_ALLOWED") return RemoteCommandCatalog.empty
-            throw cause
-        } catch (cause: RemoteSessionException) {
-            return when (cause.code) {
-                "METHOD_NOT_FOUND", "gateway/invocation-unavailable", "gateway/method-unavailable" ->
-                    RemoteCommandCatalog.empty
-                else -> throw cause
+        return coroutineScope {
+            val commands = async {
+                RemoteCommandCatalog.optional {
+                    RemoteCommandCatalog.decode(invoke("commands/list", obj("agentId" to sessionId)))
+                }
             }
+            // 两个入口参数不同，旧宿主可能只支持其中一个。
+            val skills = RemoteCommandCatalog.optional {
+                RemoteCommandCatalog.decodeSkills(invoke("skills/list", obj("request" to obj("sessionId" to sessionId))))
+            }
+            RemoteCommandCatalog.merge(commands.await(), skills)
         }
-        return RemoteCommandCatalog.decode(value)
     }
 
     override suspend fun steer(sessionId: String, generationId: String, requestId: String, text: String): JsonValue {
@@ -339,21 +373,11 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     override suspend fun respond(sessionId: String, handle: String, allow: Boolean): JsonValue =
         throw RemoteSessionException("REMOTE_APPROVAL_SOURCE_REQUIRED")
 
-    override suspend fun models(sessionId: String): RemoteModelCatalog {
+    internal suspend fun modelDirectory(): RemoteModelCatalog {
         val directory = invoke("session/modelCatalog")
         val defaultSelection = directory.at("default").harnessSelectionOrNull()
             ?: throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
         val catalog = parseModelCatalog(directory)
-        modelWrites[sessionId]?.join()
-        val projection = invoke("session/projections", obj("request" to obj("sessionId" to sessionId)))
-        val selection = projection.takeUnless { it == JsonValue.JNull }?.let {
-            val values = it.at("values")?.objectValue() ?: throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
-            values.at("modelSelection")
-        }
-        val current = selection?.at("next").harnessSelectionOrNull()
-            ?: selection?.at("lastUsed").harnessSelectionOrNull()
-            ?: selection.harnessSelectionOrNull()
-            ?: defaultSelection
         val repeatedNames = catalog.models.groupingBy { it.displayName }.eachCount()
         val options = catalog.models.map { option ->
             if (repeatedNames.getValue(option.displayName) == 1) option else {
@@ -361,7 +385,22 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
                 option.copy(displayName = "${option.displayName} (${key.providerId}/${key.modelId})")
             }
         }
-        return catalog.copy(models = options, selected = current)
+        return catalog.copy(models = options, selected = defaultSelection)
+    }
+
+    override suspend fun models(sessionId: String): RemoteModelCatalog {
+        val catalog = modelDirectory()
+        modelWrites[sessionId]?.join()
+        val projection = requestProjections(sessionId)
+        val selection = projection.takeUnless { it == JsonValue.JNull }?.let {
+            val values = it.at("values")?.objectValue() ?: throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
+            values.at("modelSelection")
+        }
+        val current = selection?.at("next").harnessSelectionOrNull()
+            ?: selection?.at("lastUsed").harnessSelectionOrNull()
+            ?: selection.harnessSelectionOrNull()
+            ?: catalog.selected
+        return catalog.copy(selected = current)
     }
 
     override suspend fun selectModel(sessionId: String, selection: RemoteModelSelection): RemoteModelSelection {
@@ -400,6 +439,7 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     }
 }
 
+// 与上游 sessionSelectPermission 一致，只接受单个合法参数。
 private val harnessPresetId = Regex("[a-z0-9]+(?:-[a-z0-9]+)*")
 private val unavailableHarnessEndpoints = setOf(
     "METHOD_NOT_FOUND", "METHOD_NOT_ALLOWED",
@@ -416,29 +456,6 @@ internal fun sessionHistoryPage(result: JsonValue): RemoteHistoryPage {
     } else null
     val activeTurnId = result.text("activeTurnId")?.takeIf { it.isNotBlank() }
     return RemoteHistoryPage(records, next, cursor, activeTurnId, activityKnown = true)
-}
-
-internal fun parseSelection(value: JsonValue): RemoteModelSelection = RemoteModelSelection(
-    ModelKey(value.requiredText("model"), value.text("provider")), value.text("reasoningEffort"))
-
-private fun JsonValue?.harnessSelectionOrNull(): RemoteModelSelection? {
-    val provider = this?.text("provider")?.takeIf { it.isNotBlank() } ?: return null
-    val model = text("model")?.takeIf { it.isNotBlank() } ?: return null
-    return RemoteModelSelection(ModelKey(model, provider), text("reasoningEffort"))
-}
-
-internal fun parseModelCatalog(value: JsonValue): RemoteModelCatalog {
-    val efforts = linkedMapOf<ModelKey, List<ReasoningEffortOption>>()
-    val models = value.requiredArray("groups").flatMap { group ->
-        group.requiredArray("models").map { model ->
-            val key = ModelKey(model.requiredText("id"), group.requiredText("id"))
-            efforts[key] = model.at("reasoning")?.array("efforts")?.map { effort ->
-                ReasoningEffortOption(effort.requiredText("id"), effort.text("name") ?: effort.requiredText("id"))
-            }.orEmpty()
-            SessionModelOption(key, model.text("name") ?: key.modelId, group.nonBlankText("name"))
-        }
-    }
-    return RemoteModelCatalog(models, efforts, (value.at("current") ?: value.at("default"))?.let(::parseSelection))
 }
 
 /** 直传与大帧使用相同的封套。显式空值也占用 value 字段，不能与分片同时出现。 */

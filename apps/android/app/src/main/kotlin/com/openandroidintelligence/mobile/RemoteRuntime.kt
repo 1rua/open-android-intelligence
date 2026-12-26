@@ -77,10 +77,22 @@ class RemoteRuntime(
     private val foregroundBootstrap by lazy { bootstrapColdStartCacheFirst() }
 
     internal val preferences = context.getSharedPreferences("remote-workspace-selection-v1", Context.MODE_PRIVATE)
+    @Volatile internal var draftModelWarm: Job? = null
+    internal val workspaceMetadata = WorkspaceMetadataCache()
+    internal val pendingDrafts = java.util.concurrent.ConcurrentHashMap<AssistantWorkspaceIdentity, RemoteDraftSettings>()
     internal val workspaceCatalogCache = RemoteWorkspaceCatalogCache(preferences, ::profileId, ::endpointId)
     internal val acpCarrierFactory = AcpSessionCarrier.Factory()
     internal val workspaceControllerFactory = RemoteWorkspaceControllerFactory(
         context, localDocumentKeyProvider, { repository?.carrier?.capabilities.orEmpty() }, ::onWorkspaceThreadChanged,
+        enterDraft = { active, discardPrevious ->
+            if (activeThreadRef === active) (repository?.metadata ?: cachedDraftMetadata())?.enterDraft(discardPrevious)
+        },
+        reserveCreation = { active, ownsDraft ->
+            repository?.takeIf { activeThreadRef === active && hotRepository?.isOnline == true }
+                ?.reserveDraftCreation(onSelectionChanged = { refreshDraftSelection(active) }) {
+                    activeThreadRef === active && ownsDraft()
+                }
+        },
     )
     internal val cachedWorkspacesByAgent = LinkedHashMap<AgentKey, List<RemoteWorkspace>>()
 
@@ -122,6 +134,8 @@ class RemoteRuntime(
     internal val quickControl = RemoteQuickControlRuntime(
         scope = scope,
         currentThread = { activeThreadRef?.get() },
+        isDraft = { controller.value?.state?.value?.isDraftSession == true },
+        cachedDraft = ::cachedDraftMetadata,
         onlineRepository = {
             repository?.takeIf { hotRepository?.isOnline == true && it.carrier.channel === channel && !hasPendingNetworkLoss() }
         },
@@ -354,15 +368,15 @@ class RemoteRuntime(
      * - 同一 Agent 下切换：严禁断开/重建底层连接或认证会话，复用现有通道与 Carrier，仅切换工作区上下文；
      * - 跨 Agent 切换：在锁内委托给 [selectAgentLocked]。
      */
-    fun selectWorkspace(workspace: RemoteWorkspace, initialThreadId: String? = null): Job =
+    fun selectWorkspace(workspace: RemoteWorkspace, initialThreadId: String? = null, startDraft: Boolean = false): Job =
         launchWorkspaceSelection { ticket, lossEpochAtStart ->
-            selectWorkspaceLocked(workspace, initialThreadId, ticket, lossEpochAtStart)
+            selectWorkspaceLocked(workspace, initialThreadId, ticket, lossEpochAtStart, startDraft)
         }
 
     /** 自动拉取当前 Agent 下的工作区与会话列表。 */
     fun hydrateWorkspaces(force: Boolean = false): Job = workspaceHydration.hydrate(force)
 
-    /** 在指定工作区下创建新会话（跨工作区时先轻量切换再新建）。 */
+    /** 在目标工作区打开本地草稿，首发前不创建远端会话。 */
     fun createSessionInWorkspace(workspace: RemoteWorkspace): Job = runtimeCreateSessionInWorkspace(workspace)
 
     /** 离线态点击「离线模式 / 重试」：全程停留在会话页就地重连，严禁销毁控制器或跳回登录页。 */

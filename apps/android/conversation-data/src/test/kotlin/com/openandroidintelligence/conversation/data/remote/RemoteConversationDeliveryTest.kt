@@ -120,7 +120,12 @@ class RemoteConversationDeliveryTest : RemoteRepositoryFixture() {
         val observed = mutableListOf<VerifiedConversationEvent>()
         val repo = RemoteConversationRepository(carrier, workspace, backgroundScope, { local }, onEvent = { _, event -> observed += event })
         repo.submitMessage(local, OutgoingMessage(ClientMessageId("first"), "一")); runCurrent()
-        repo.submitMessage(local, OutgoingMessage(ClientMessageId("second"), "二")); runCurrent()
+        val second = repo.submitMessage(local, OutgoingMessage(ClientMessageId("second"), "二"))
+        assertEquals(MessageDeliveryMode.QUEUE, second.delivery)
+        carrier.frames.emit(obj("method" to "turn/completed", "params" to obj("threadId" to "hermes:相同/session", "turn" to obj("id" to "turn-first", "status" to "completed"))))
+        runCurrent()
+        assertEquals(2, carrier.prompts.size)
+        // 第二条真正派发后重放旧轮次终态，仍只能结算第一条。
         carrier.frames.emit(obj("method" to "turn/started", "params" to obj("threadId" to "hermes:相同/session", "turn" to obj("id" to "turn-second"))))
         carrier.frames.emit(obj("method" to "turn/completed", "params" to obj("threadId" to "hermes:相同/session", "turn" to obj("id" to "turn-first", "status" to "completed"))))
         runCurrent()

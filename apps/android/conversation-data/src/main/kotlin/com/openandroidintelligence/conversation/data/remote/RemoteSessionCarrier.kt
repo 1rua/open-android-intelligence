@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.gateway.remote.question.RemoteQuestionUpdate
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
+import com.openandroidintelligence.conversation.model.ConfirmedUnsentFailure
 import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.PageRequest
@@ -33,7 +34,7 @@ interface RemoteSessionCarrier {
     val backend: String
     val capabilities: Set<SessionCapability>
     /** 只有已接通结构化提问的载体才进入问答状态流。 */
-    val supportsAgentQuestions: Boolean get() = false
+    val supportsAgentQuestions: Boolean get() = SessionCapability.AGENT_QUESTIONS in capabilities
     fun questionRemovals(onReady: () -> Unit): Flow<RemoteQuestionUpdate.Ended>? = null
     /** 全连接的控制帧由仓储共享。打开单个会话时单独请求其历史快照。 */
     fun questionControlFrames(): Flow<JsonValue>? = null
@@ -153,7 +154,9 @@ class RemoteSessionException(
     val code: String,
     val failure: ConversationFailure? = null,
     val deliveryOutcome: RemoteDeliveryOutcome? = null,
-) : IllegalStateException(code)
+) : IllegalStateException(code), ConfirmedUnsentFailure {
+    override val confirmedNotDelivered: Boolean get() = deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT
+}
 
 internal fun obj(vararg pairs: Pair<String, Any?>): JsonValue.JObject = Json.of(linkedMapOf(*pairs)) as JsonValue.JObject
 internal fun JsonValue.objectValue(): JsonValue.JObject = this as? JsonValue.JObject

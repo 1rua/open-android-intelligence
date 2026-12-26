@@ -1,0 +1,267 @@
+package com.openandroidintelligence.mobile
+
+import android.app.Application
+import android.os.Looper
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Text
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.conversation.model.CatalogVersion
+import com.openandroidintelligence.conversation.model.ConversationId
+import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
+import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
+import com.openandroidintelligence.conversation.ports.BatchAcceptance
+import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
+import com.openandroidintelligence.conversation.ports.CancelGenerationResult
+import com.openandroidintelligence.conversation.ports.Conversation
+import com.openandroidintelligence.conversation.ports.ConversationPage
+import com.openandroidintelligence.conversation.ports.ConversationRepository
+import com.openandroidintelligence.conversation.ports.ConversationScope
+import com.openandroidintelligence.conversation.ports.MessageAcceptance
+import com.openandroidintelligence.conversation.ports.MessageBatch
+import com.openandroidintelligence.conversation.ports.OutgoingMessage
+import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.conversation.ports.TimelinePage
+import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
+import com.openandroidintelligence.conversation.workbench.WorkbenchScreen
+import com.openandroidintelligence.ui.resources.R as UiR
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.emptyFlow
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+
+/**
+ * 验证打开设置页时主线程不被通知 IPC、抽屉双协程竞态与 Play 变体冷加载阻塞。
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class, qualifiers = "w411dp-h900dp-160dpi")
+class SettingsMainThreadPerformanceTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private val testScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    @After
+    fun tearDown() {
+        testScope.cancel()
+    }
+
+    private val context get() = ApplicationProvider.getApplicationContext<Application>()
+
+    @Test
+    fun refreshReplyNotificationPermissionRunsOffCallingMainThread() {
+        val environment = nativeTestSettings()
+        Shadows.shadowOf(context).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        val notifications = ReplyNotificationSettings(context)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val callerThread = Thread.currentThread()
+        val refreshThread = AtomicReference<Thread?>()
+        val ranSynchronously = AtomicBoolean(false)
+
+        val local = LocalSettingsRuntime(
+            replyNotifications = notifications,
+            refreshNotifications = {
+                refreshThread.set(Thread.currentThread())
+                if (Thread.currentThread() === callerThread) {
+                    ranSynchronously.set(true)
+                }
+                entered.countDown()
+                release.await(2, TimeUnit.SECONDS)
+            },
+            reloadMessageProcessing = {},
+            refreshThreads = {},
+        )
+        val viewModel = SettingsViewModel(environment, local, externalScope = testScope)
+
+        Shadows.shadowOf(context).denyPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        viewModel.refreshReplyNotificationPermission()
+        assertFalse("刷新通知权限不得在主线程同步执行", ranSynchronously.get())
+        release.countDown()
+
+        assertTrue("刷新通知权限应在后台 IO 线程完成", entered.await(3, TimeUnit.SECONDS))
+        assertTrue("刷新回调必须运行在非主线程", refreshThread.get() !== callerThread)
+        assertTrue("刷新回调不得运行在 Android Main Looper 线程", refreshThread.get() !== Looper.getMainLooper().thread)
+
+        // 等待后台线程完成并驱动 Main Looper 消费 combine().stateIn(Dispatchers.Main.immediate) 更新
+        val deadline = System.currentTimeMillis() + 3000L
+        while (viewModel.uiState.value.isNotificationsGranted && System.currentTimeMillis() < deadline) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(10)
+        }
+        assertFalse("异步刷新后应更新权限状态为未授权", viewModel.uiState.value.isNotificationsGranted)
+        assertTrue("系统拒绝权限不应清空用户偏好开关", notifications.enabled.value)
+    }
+
+    @Test
+    fun drawerSettingsClickClosesDrawerWithSingleSnapAndNoCloseAnimationRace() {
+        val settingsOpenState = mutableStateOf(false)
+        mountDrawerSettingsWorkbench(settingsOpenState)
+
+        val openMenuDesc = context.getString(UiR.string.conv_workbench_cd_open_drawer)
+        compose.onNodeWithContentDescription(openMenuDesc).performClick()
+        compose.waitForIdle()
+        val openDrawerRight = compose.onNodeWithTag("workbench-drawer", useUnmergedTree = true)
+            .fetchSemanticsNode().boundsInRoot.right
+        assertTrue("点击设置前抽屉必须处于展开态: right=$openDrawerRight", openDrawerRight > 100f)
+
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithText(context.getString(UiR.string.conv_drawer_nav_settings)).performClick()
+        assertDrawerSnappedWithoutMidCloseAnimation(openDrawerRight)
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        assertTrue("点击设置按钮后应打开设置覆盖层", settingsOpenState.value)
+    }
+
+    private fun mountDrawerSettingsWorkbench(settingsOpenState: MutableState<Boolean>) {
+        val controller = WorkbenchController(
+            testScope,
+            EmptyGateway(),
+            object : AgentCommandCatalogRepository {
+                override suspend fun get(gatewayId: String, languageCode: String) =
+                    AgentCommandCatalog(CatalogVersion("test"), emptyList())
+            },
+            { ConversationScope("profile", "gateway", "account", "installation") },
+        )
+        compose.setContent {
+            OpenAndroidIntelligenceTheme(reduceMotion = false) {
+                Box(Modifier.size(411.dp, 900.dp)) {
+                    WorkbenchScreen(
+                        controller = controller,
+                        gatewayLabel = "https://gateway.example.com",
+                        onOpenSettings = { settingsOpenState.value = true },
+                        onLogout = {},
+                        onPickCamera = {},
+                        onPickGallery = {},
+                        onPickDocument = {},
+                        onVoiceInput = {},
+                        settingsOpen = settingsOpenState.value,
+                        onSettingsOpenChange = { settingsOpenState.value = it },
+                        settingsPanel = { Text("SettingsPanelPlaceholder") },
+                    )
+                }
+            }
+        }
+    }
+
+    private fun assertDrawerSnappedWithoutMidCloseAnimation(openDrawerRight: Float) {
+        val fullWidthPx = with(compose.density) { 411.dp.toPx() }
+        val closedParallaxUpperBound = fullWidthPx * 0.32f
+        val openTolerance = openDrawerRight - 1f
+        var sawMidCloseDrawerFrame = false
+        var sawClosedDrawerFrame = false
+        var midFrameDetail = ""
+        repeat(6) { frame ->
+            compose.mainClock.advanceTimeByFrame()
+            compose.mainClock.advanceTimeBy(16)
+            val node = compose.onAllNodes(hasTestTag("workbench-drawer"), useUnmergedTree = true)
+                .fetchSemanticsNodes().firstOrNull()
+            val right = node?.boundsInRoot?.right
+            if (right == null || right <= closedParallaxUpperBound) {
+                sawClosedDrawerFrame = true
+            } else if (right < openTolerance) {
+                // 若 close() 动画竞争性启动，右缘会在收起过程中停留在视差上限与展开位之间。
+                sawMidCloseDrawerFrame = true
+                midFrameDetail = "frame=$frame, bounds=${node.boundsInRoot}, openRight=$openDrawerRight"
+            }
+        }
+        assertTrue("点击设置按钮后抽屉应在初始帧内收起", sawClosedDrawerFrame)
+        assertFalse("点击抽屉设置按钮不应触发竞争性 close() 动画中间帧: $midFrameDetail", sawMidCloseDrawerFrame)
+    }
+
+    @Test
+    fun settingsOverviewRendersCategorySymbolsCleanly() {
+        val environment = nativeTestSettings()
+        compose.setContent {
+            OpenAndroidIntelligenceTheme(reduceMotion = false) {
+                Box(Modifier.size(411.dp, 900.dp)) {
+                    SettingsScreen(
+                        environment = environment,
+                        onBack = {},
+                        presentation = SettingsPresentation.SCREEN,
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+        val appearanceLabel = context.getString(UiR.string.settings_title_appearance)
+        compose.onNodeWithText(appearanceLabel).assertExists()
+    }
+
+    @Test
+    fun playVariantPrewarmsPhoneSettingsInBackgroundWithoutBlockingCaller() {
+        val callerThread = Thread.currentThread()
+        val warmed = CountDownLatch(1)
+        val warmupThread = AtomicReference<Thread?>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            prewarmPhoneSettingsForVariant(
+                scope = scope,
+                allowPhoneControl = false,
+                warmUp = {
+                    warmupThread.set(Thread.currentThread())
+                    warmed.countDown()
+                },
+            )
+            assertTrue("Play 变体应异步预热 PhoneSettings", warmed.await(3, TimeUnit.SECONDS))
+            assertTrue("Play 变体预热必须运行在后台线程", warmupThread.get() !== callerThread)
+
+            var fullWarmed = false
+            prewarmPhoneSettingsForVariant(
+                scope = scope,
+                allowPhoneControl = true,
+                warmUp = { fullWarmed = true },
+            )
+            Thread.sleep(50)
+            assertEquals("Full 变体无需重复触发 Play 专用预热", false, fullWarmed)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    private class EmptyGateway : ConversationRepository {
+        override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
+            ConversationPage(emptyList(), null)
+
+        override suspend fun timeline(conversationId: String, page: PageRequest) =
+            TimelinePage(emptyList(), null)
+
+        override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
+            Conversation(ConversationId("test"), "测试", 0)
+
+        override suspend fun submitMessage(message: OutgoingMessage) =
+            MessageAcceptance("test", message.clientMessageId.value)
+
+        override suspend fun submitBatch(batch: MessageBatch) = BatchAcceptance(batch.batchId)
+        override fun observeEvents(scope: ConversationScope) = emptyFlow<VerifiedConversationEvent>()
+        override suspend fun cancelGeneration(generationId: String, requestId: String) =
+            CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
+    }
+}

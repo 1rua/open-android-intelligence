@@ -4,6 +4,8 @@ import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
+import com.openandroidintelligence.conversation.workbench.activeCommandToken
+import com.openandroidintelligence.conversation.workbench.normalizeCommandPrefix
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 
 internal fun WorkbenchSession.submittedAttachmentIds(): Set<String> = submissionAttachmentIds(
@@ -19,13 +21,26 @@ internal fun WorkbenchSession.rememberComposerDraft() {
 internal fun WorkbenchSession.editDraft(text: String) {
     if (closed) { retiredDraftEditing?.invoke(text); return }
     val previous = mutableState.value
-    val opensCommands = text.startsWith("/") && (!previous.draft.startsWith("/") ||
-        previous.catalog is Loadable.Idle || (text != previous.draft && (previous.catalog as? Loadable.Failed)?.retryable == true))
+    val opensCommands = shouldRefreshCatalogForDraft(previous.draft, text, previous.catalog)
     cancelUnfrozenSubmission()
     draftRevision++
     userDraftUpdate = true
     try { update { it.copy(draft = text) } } finally { userDraftUpdate = false }
     if (opensCommands) loadCatalog()
+}
+
+private fun shouldRefreshCatalogForDraft(
+    previousDraft: String,
+    nextDraft: String,
+    catalog: Loadable<*>,
+): Boolean {
+    val current = activeCommandToken(nextDraft) ?: return false
+    val previous = activeCommandToken(previousDraft)
+    val enteredCommand = previous == null ||
+        previous.kind != current.kind ||
+        previous.startIndex != current.startIndex
+    val retryableFailure = nextDraft != previousDraft && (catalog as? Loadable.Failed)?.retryable == true
+    return enteredCommand || catalog is Loadable.Idle || retryableFailure
 }
 
 internal fun WorkbenchSession.editDraft(text: String, expectedEpoch: Long) {
@@ -155,11 +170,19 @@ private fun WorkbenchSession.canReuseFailedDraft(submission: DraftSubmission, mo
     submission.canRetryWith(mode, draftRevision, submission.conversationId?.let { atomsFor(it)[submission.clientMessageId] })
 
 internal fun WorkbenchSession.selectCommand(command: String) {
-    val withSlash = if (command.startsWith("/")) command else "/$command"
-    update {
-        val rest = if (it.draft.contains(' ')) it.draft.substringAfter(' ') else ""
-        val newDraft = if (rest.isEmpty()) "$withSlash " else "$withSlash $rest"
-        it.copy(draft = newDraft)
+    val normalized = normalizeCommandPrefix(command)
+    update { state ->
+        val token = activeCommandToken(state.draft)
+        val newDraft = if (token != null) {
+            // 斜杠命令与技能触发词均按原区间替换，保留已有空白分隔符（换行/制表符/空格）及全部后文。
+            val before = state.draft.substring(0, token.startIndex)
+            val after = state.draft.substring(token.endIndex)
+            if (after.isEmpty()) "$before$normalized " else "$before$normalized$after"
+        } else {
+            val rest = if (state.draft.contains(' ')) state.draft.substringAfter(' ') else ""
+            if (rest.isEmpty()) "$normalized " else "$normalized $rest"
+        }
+        state.copy(draft = newDraft)
     }
 }
 

@@ -143,44 +143,71 @@ class PredictiveOverlayBackController internal constructor(
         reboundJob?.cancel()
         reboundJob = null
         if (open) {
-            overlayMounted = true
-            if (openProgress.value == 0f || reduced) {
-                resetExitDirection()
-            }
-            if (openProgress.value < 1f) {
-                val spec = if (reduced) {
-                    MotionSpecs.reducedFade<Float>()
-                } else {
-                    MotionSpecs.modalEnter(
-                        reduced = false,
-                        visibilityThreshold = AppTransitions.ScaleVisibilityThreshold,
-                    )
-                }
-                openProgress.animateTo(
-                    targetValue = 1f,
-                    animationSpec = spec,
-                )
-                openProgress.snapTo(1f)
-            }
-            resetExitDirection()
+            animateToOpenState(reduced)
         } else {
-            if (overlayMounted && openProgress.value > 0f) {
-                val spec = if (reduced) {
-                    MotionSpecs.reducedFade<Float>()
-                } else {
-                    MotionSpecs.modalExit(
-                        reduced = false,
-                        visibilityThreshold = AppTransitions.ScaleVisibilityThreshold,
-                    )
-                }
-                openProgress.animateTo(
-                    targetValue = 0f,
-                    animationSpec = spec,
-                )
-                openProgress.snapTo(0f)
-            }
-            overlayMounted = false
+            animateToClosedState(reduced)
+        }
+    }
+
+    private suspend fun animateToOpenState(reduced: Boolean) {
+        val coldMount = !overlayMounted
+        overlayMounted = true
+        if (openProgress.value == 0f || reduced) {
             resetExitDirection()
+        }
+        if (openProgress.value < 1f) {
+            if (!awaitColdMountFrameIfNeeded(coldMount, reduced)) {
+                resetEmptyColdMountIfClosed()
+                return
+            }
+            val spec = if (reduced) {
+                MotionSpecs.reducedFade<Float>()
+            } else {
+                MotionSpecs.modalEnter(
+                    reduced = false,
+                    visibilityThreshold = AppTransitions.ScaleVisibilityThreshold,
+                )
+            }
+            openProgress.animateTo(targetValue = 1f, animationSpec = spec)
+            openProgress.snapTo(1f)
+        }
+        resetExitDirection()
+    }
+
+    private suspend fun animateToClosedState(reduced: Boolean) {
+        if (overlayMounted && openProgress.value > 0f) {
+            val spec = if (reduced) {
+                MotionSpecs.reducedFade<Float>()
+            } else {
+                MotionSpecs.modalExit(
+                    reduced = false,
+                    visibilityThreshold = AppTransitions.ScaleVisibilityThreshold,
+                )
+            }
+            openProgress.animateTo(targetValue = 0f, animationSpec = spec)
+            openProgress.snapTo(0f)
+        }
+        overlayMounted = false
+        resetExitDirection()
+    }
+
+    private suspend fun awaitColdMountFrameIfNeeded(coldMount: Boolean, reduced: Boolean): Boolean {
+        if (!coldMount || reduced) return true
+        val syncToken = gestureToken
+        // 冷挂载设置树时先等待一帧完成建树测量，防止首帧耗时吃掉弹簧前半程。
+        try {
+            withFrameNanos { }
+        } catch (cancelled: CancellationException) {
+            resetEmptyColdMountIfClosed()
+            throw cancelled
+        }
+        return gestureToken == syncToken && latestOpenState
+    }
+
+    // 首帧期间状态已回退且进度仍为 0 时卸载空覆盖层，避免残留不可见挂载节点。
+    private fun resetEmptyColdMountIfClosed() {
+        if (!latestOpenState && openProgress.value == 0f) {
+            overlayMounted = false
         }
     }
 

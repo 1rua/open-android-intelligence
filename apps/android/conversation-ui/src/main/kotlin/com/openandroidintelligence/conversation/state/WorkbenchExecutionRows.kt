@@ -291,13 +291,15 @@ private class ExecutionRows(
         ),
     )
 
-    // 先按宿主顺序，缺失时仅助手消息优先采用实际到达顺序。
+    // 先按宿主顺序；零时间戳归档行尊重主干顺序，不被先到达的实时到达序反超倒挂。
     private fun isAfter(existing: TimelineEntry, step: NativeExecutionStep, stepArrival: Long?): Boolean {
         val bySequence = later(existing.orderSequence, step.orderSequence)
         if (bySequence != null) return bySequence
+        if (existing.timestamp <= 0L && existing.historySequence != null) return false
         val byArrival = later(session.mirroredArrivalOrder[threadId to existing.key], stepArrival)
         if (!existing.isUser && step.orderSequence == null && byArrival != null) return byArrival
-        return later(existing.timestamp.takeIf { it > 0 }, step.occurredAt?.takeIf { it > 0 }) ?: (byArrival == true)
+        return later(existing.timestamp.takeIf { it > 0 }, step.occurredAt?.takeIf { it > 0 })
+            ?: (!existing.isUser && byArrival == true)
     }
 
     private fun later(value: Long?, baseline: Long?): Boolean? =

@@ -2,9 +2,11 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.MessagePart
+import com.openandroidintelligence.conversation.model.userEchoText
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.security.MessageDigest
 import java.util.Base64
@@ -23,6 +25,11 @@ internal class RemoteUserEchoes(private val backend: String) {
         val first: String? get() = users.keys.firstOrNull()
     }
     private val dispatched = linkedMapOf<String, Dispatch>()
+    private val acpArchiveRequests = mutableMapOf<String, Set<String>>()
+    private val archiveFingerprints = mutableMapOf<String, String>()
+    private val olderUsers = mutableSetOf<String>()
+    // 受理后只保留原文摘要及附件指纹，用于归档回显核对。
+    private val acceptedAcp = mutableMapOf<String, String>()
     private val liveCodexPositions = mutableMapOf<String, Position>()
     private val historyCodexPositions = mutableMapOf<String, Position>()
 
@@ -49,10 +56,42 @@ internal class RemoteUserEchoes(private val backend: String) {
         position.users[id] = CodexUser(blocks?.let(EchoContent::from), canLinkLocalBody)
     }
 
-    fun observeAcp(turn: String?, id: String, blocks: List<JsonValue>) {
-        if (turn == null) return
-        val request = dispatched[turn] ?: dispatched.values.singleOrNull { it.nativeTurn == turn } ?: return
+    fun matchesExistingAcp(row: TimelineMessage, blocks: List<JsonValue>): Boolean =
+        row.id.startsWith("remote-acp-user:") && row.clientMessageId != null &&
+            blocks.matchAcpBody(row)
+
+    fun observeAcpArchive(id: String, record: JsonValue, blocks: List<JsonValue>?, recent: Boolean, known: Boolean) {
+        // 陌生号和同一帧内互相冲突的编号也必须保留，不将它们提升为本机身份。
+        val requests = record.acpArchiveRequests()
+        if (requests.isNotEmpty()) acpArchiveRequests[id] = requests
+        archiveFingerprints.remove(id)
+        if (requests.singleOrNull() in acceptedAcp && blocks != null) {
+            EchoContent.from(blocks)?.let { archiveFingerprints[id] = it.fingerprint() }
+        }
+        if (recent) olderUsers.remove(id) else if (!known) olderUsers.add(id)
+    }
+
+    fun archiveRequests(id: String): Set<String> = acpArchiveRequests[id].orEmpty()
+
+    fun olderOnly(id: String) = id in olderUsers
+
+    /** 归档元数据只有与本会话已受理的原稿一致时才能补写本机身份。 */
+    fun archivedClient(row: TimelineMessage): ClientMessageId? {
+        val request = row.archiveRequestIds.singleOrNull() ?: return null
+        val sent = acceptedAcp[request] ?: return null
+        if (archiveFingerprints[row.id] != sent) return null
+        val visible = row.parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value }
+        val attachments = row.parts.filterIsInstance<MessagePart.Attachment>().map { it.sha256 ?: return null }
+        if (EchoContent(visible.userEchoText(), attachments).fingerprint() != sent) return null
+        return ClientMessageId(request)
+    }
+
+    fun observeAcp(turn: String?, id: String, blocks: List<JsonValue>): Boolean {
+        if (turn == null) return false
+        val request = dispatched[turn] ?: dispatched.values.singleOrNull { it.nativeTurn == turn } ?: return false
         request.acpUsers[id] = EchoContent.from(blocks)
+        // 此处只判断是否需要分段。正式关联仍须等待本机请求的受理凭据。
+        return request.matchAcp() != null
     }
 
     fun accept(request: String, nativeTurn: String, explicitItem: String?, ended: Boolean): Pair<String, ClientMessageId>? {
@@ -64,6 +103,7 @@ internal class RemoteUserEchoes(private val backend: String) {
         }
         if (backend == "codex") return null
         // ACP 的分片编号用于聚合消息。收到本机请求回执后才能使用该窗口的完整正文。
+        dispatch.content?.let { acceptedAcp[dispatch.clientId.value] = it.fingerprint() }
         val matched = dispatch.matchAcp()
         // 回执可能赶在最后一段用户回显之前，只将未匹配请求保留到本轮终态。
         if (ended || matched != null) discard(request)
@@ -121,11 +161,28 @@ internal class RemoteUserEchoes(private val backend: String) {
     private fun codexPositions(historical: Boolean) = if (historical) historyCodexPositions else liveCodexPositions
 }
 
+internal fun JsonValue.acpArchiveRequests(): Set<String> {
+    val event = historyEvent()
+    val data = event.at("data") ?: return emptySet()
+    val message = data.at("message") ?: data
+    val keys = listOfNotNull(this, event, data, message, message.at("source"))
+        .mapNotNull { it.at("_meta")?.nonBlankText("openandroidintelligence/clientRequestId") }
+    return keys.toSet()
+}
+
+internal fun List<JsonValue>.matchAcpBody(row: TimelineMessage): Boolean {
+    val content = EchoContent.from(this) ?: return false
+    val attachments = row.parts.filterIsInstance<MessagePart.Attachment>().map { it.sha256 }
+    return content.matchesVisibleBody(row) && attachments == content.attachments
+}
+
 private data class EchoContent(val text: String, val attachments: List<String>) {
+    fun fingerprint(): String = Json.sha256(Json.of(listOf(text, attachments)))
+
     fun matchesVisibleBody(row: TimelineMessage): Boolean {
         if (row.sender != "user" || row.isDeleted) return false
         val visibleText = row.parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value }
-        return visibleText == text
+        return visibleText.userEchoText() == text
     }
 
     companion object {
@@ -141,7 +198,7 @@ private data class EchoContent(val text: String, val attachments: List<String>) 
                     else -> return null
                 }
             }
-            return EchoContent(ContextInjectionFilter.sanitizeText(text.toString(), ContextInjectionFilter.SenderRole.USER), attachments)
+            return EchoContent(ContextInjectionFilter.sanitizeText(text.toString().userEchoText(), ContextInjectionFilter.SenderRole.USER), attachments)
         }
     }
 }

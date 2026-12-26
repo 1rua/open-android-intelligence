@@ -108,7 +108,7 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     val retractions = linkedMapOf<String, Long>()
     val firstPage = requestCursor == null
     val archiveCompletion = codexArchivePagination.completion(history, requestCursor)
-    verifyArchiveTurns(history)
+    verifyArchiveTurns(history, firstPage)
     val croppedReplacements = replayCroppedHarnessArchives(history, mediaRead)
     val replacements = replayHistoryRecords(history, mediaRead, firstPage, archiveEvidence, archiveCompletion, acceptedPageIds, retractions)
     // 同一次首屏校验约束轮次对账与空闲发布。
@@ -128,7 +128,7 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     retractions.putAll(harnessReplyAttempts.retractionsFor(pageIds))
     val matchedEchoes = matchCodexUserEcho()
     if (history.origin == RemoteHistoryOrigin.ACP_SESSION_HISTORY) {
-        retractions.putAll(acpHistoryRetractions(pageIds, idle = history.windowActivity == false))
+        retractions.putAll(acpHistoryRetractions(pageIds, idle = history.windowActivity == false, recent = firstPage))
     }
     val visibleRows = visibleHistoryRows(retractions)
     return ReplayedRemoteTimeline(
@@ -185,7 +185,7 @@ private fun RemoteTimelineProjection.replayHistoryRecords(
         val replay: (JsonValue) -> List<VerifiedConversationEvent> = { value ->
             accept(value, history = true, historyRead = mediaRead, historyOrigin = history.origin, projectQuickControl = firstPage)
         }
-        if (history.origin == RemoteHistoryOrigin.CODEX_SESSION_HISTORY) observeArchivedUserEcho(record)
+        if (history.origin != RemoteHistoryOrigin.DEFAULT) observeArchivedUserEcho(record, firstPage)
         val events = if (id == null) replay(record) else {
             replayCodexArchiveFallback(
                 id, record, history.codexArchiveFallbackRecords[index], mediaRead, archiveEvidence, retractions, archiveCompletion, replay,
@@ -367,9 +367,11 @@ private fun RemoteTimelineProjection.durableMessageIds(record: JsonValue): List<
     val event = record.at("event") ?: record
     val data = event.at("data") ?: return emptyList()
     val type = event.text("type")
-    if (type != "tool/call" && type != "tool/result") {
+    if (type == "user/message" || type == "assistant/message") {
         return listOfNotNull((data.at("message") ?: data).nonBlankText("id"))
     }
+    // 标题、会话和步骤记录中的 id 不是消息身份，不能将同名旧气泡纳入当前页。
+    if (type != "tool/call" && type != "tool/result") return emptyList()
     val turn = data.nonBlankText("turnId") ?: data.number("turn")?.toString()
     return extractToolCallIdsForDurableEvent(type, data).mapNotNull { callId -> ownerMessageIdForTool(callId, turn) }
 }

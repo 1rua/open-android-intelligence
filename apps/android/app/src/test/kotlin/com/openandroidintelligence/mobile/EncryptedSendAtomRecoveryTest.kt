@@ -22,6 +22,53 @@ import kotlin.time.Duration
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 internal class EncryptedSendAtomRecoveryTest : EncryptedSendAtomFixture() {
+    @Test fun `未派发事实和具体错误码独立持久化且受理后迟到的失败不能恢复重发许可`() = runBlocking {
+        val errors = mapOf("first" to "MESSAGE_TEXT_TOO_LONG", "second" to "REMOTE_TRANSFER_TOO_LARGE")
+        val failed = errors.map { (id, code) ->
+            atom(id, "test").copy(submissionState = LocalSubmissionState.FAILED,
+                submissionErrorCode = code, confirmedNotDelivered = true)
+        }
+        val first = EncryptedConversationMirror(context, accountScope, key)
+        // 同时覆盖合并已有记录和首次写入失败记录。
+        first.saveSendAtoms("conv_a", listOf(atom("first", "test")))
+        first.saveSendAtoms("conv_a", failed)
+        first.closeStore()
+
+        val reopened = EncryptedConversationMirror(context, accountScope, key)
+        val saved = reopened.loadSendAtoms("conv_a")
+        assertEquals(errors, saved.associate { it.clientMessageId.value to it.submissionErrorCode })
+        assertTrue(saved.all { it.submissionState == LocalSubmissionState.FAILED && it.confirmedNotDelivered })
+        val accepted = listOf(saved.first().accepted("server1"), saved.last().identified("server2"))
+        assertTrue(accepted.none { it.confirmedNotDelivered })
+        reopened.saveSendAtoms("conv_a", accepted)
+        reopened.saveSendAtoms("conv_a", failed)
+        reopened.closeStore()
+
+        val final = EncryptedConversationMirror(context, accountScope, key)
+        val restored = final.loadSendAtoms("conv_a")
+        assertEquals(2, restored.size)
+        assertTrue(restored.all { it.submissionState == LocalSubmissionState.ACCEPTED })
+        assertTrue(restored.none { it.confirmedNotDelivered || it.submissionErrorCode != null })
+        final.closeStore()
+    }
+
+    @Test fun `旧版加密记录缺少未派发字段时不能根据校验码推断可重发`() = runBlocking {
+        val original = EncryptedConversationMirror(context, accountScope, key)
+        val legacy = mapOf(
+            "conversationId" to "conv_a", "clientMessageId" to "legacy", "timestamp" to 1L,
+            "parts" to listOf(mapOf("type" to "text", "text" to "test")),
+            "submissionState" to "FAILED", "submissionErrorCode" to "MESSAGE_TEXT_TOO_LONG",
+        )
+        original.documents.write("send-atoms:conv_a", original.encode(mapOf("version" to 1, "atoms" to listOf(legacy))))
+        original.closeStore()
+
+        val reopened = EncryptedConversationMirror(context, accountScope, key)
+        val restored = reopened.loadSendAtoms("conv_a").single()
+        assertEquals("MESSAGE_TEXT_TOO_LONG", restored.submissionErrorCode)
+        assertFalse(restored.confirmedNotDelivered)
+        reopened.closeStore()
+    }
+
     @Test fun controllerKeepsBothSendsAcrossThreadSwitchAndEncryptedMirrorReopenWithEmptyHostHistory() = runBlocking {
         val mirror = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
         val host = Host()

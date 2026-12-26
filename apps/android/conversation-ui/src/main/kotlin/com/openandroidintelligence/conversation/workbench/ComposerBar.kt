@@ -114,33 +114,26 @@ fun ComposerBar(
     modelSelector: ComposerModelSelectorState? = null,
     localSendRecoveryActive: Boolean = false,
     recoveryContent: (@Composable () -> Unit)? = null,
+    steeringSupported: Boolean = true,
 ) {
-    val running = generation == GenerationState.RUNNING || generation == GenerationState.QUEUED
-    val hasPendingAttachments = attachments.isNotEmpty()
-    val showBusyDeliveryChoice = !localSendRecoveryActive && running && (draft.isNotBlank() || hasPendingAttachments)
-    var deliveryMode by remember(editorKey, running) { mutableStateOf(MessageDeliveryMode.STEER) }
+    val policy = resolveBusyDeliveryPolicy(generation, draft, attachments.isNotEmpty(), localSendRecoveryActive, steeringSupported)
+    var selectedMode by remember(editorKey, policy.running) {
+        mutableStateOf(if (policy.canSteer) MessageDeliveryMode.STEER else MessageDeliveryMode.QUEUE)
+    }
+    val effectiveDeliveryMode = if (policy.canSteer) selectedMode else MessageDeliveryMode.QUEUE
     var showAttachmentsSheet by remember(editorKey, LocalWorkbenchNavigationRevision.current) { mutableStateOf(false) }
 
     UnifiedComposer(
         state = UnifiedComposerState(
-            draft = draft,
-            draftEpoch = draftEpoch,
-            editorKey = editorKey,
-            placeholder = stringResource(UiR.string.conv_composer_hint),
-            enabled = true,
-            maxLines = 4,
-            hasAttachments = attachments.isNotEmpty(),
-            hasPendingAttachments = hasPendingAttachments,
-            generation = generation,
-            canSend = canSend,
-            voiceEnabled = voiceInputEnabled,
-            supportsBusyDelivery = true,
-            showBusyDeliveryChoice = showBusyDeliveryChoice,
-            recording = recording,
-            modelSelector = modelSelector,
+            draft = draft, draftEpoch = draftEpoch, editorKey = editorKey,
+            placeholder = stringResource(UiR.string.conv_composer_hint), enabled = true, maxLines = 4,
+            hasAttachments = attachments.isNotEmpty(), hasPendingAttachments = attachments.isNotEmpty(),
+            generation = generation, canSend = canSend, voiceEnabled = voiceInputEnabled,
+            supportsBusyDelivery = true, showBusyDeliveryChoice = policy.showChoice,
+            recording = recording, modelSelector = modelSelector,
         ),
         callbacks = buildComposerBarCallbacks(
-            onDraftChange, onDraftEdit, onSubmitDraft, showBusyDeliveryChoice, deliveryMode,
+            onDraftChange, onDraftEdit, onSubmitDraft, policy.showChoice, effectiveDeliveryMode,
             onSend, onQueue, onSteer, onStop, { showAttachmentsSheet = true }, onVoiceInput,
             onCancelRecording, onFinishRecording, onPasteImages,
         ),
@@ -150,12 +143,13 @@ fun ComposerBar(
             recoveryContent?.invoke()
             ComposerBarTopSlot(
                 pendingDeliveries, onRetryPendingDelivery, attachments,
-                onRemoveAttachment, onRetryAttachment, showBusyDeliveryChoice, deliveryMode,
-                onSelectDeliveryMode = { deliveryMode = it },
+                onRemoveAttachment, onRetryAttachment, policy.showChoice, effectiveDeliveryMode,
+                onSelectDeliveryMode = { mode -> selectedMode = if (policy.canSteer) mode else MessageDeliveryMode.QUEUE },
+                canSteer = policy.canSteer, steerBlockedByAttachments = policy.steerBlockedByAttachments,
             )
         },
         bottomSlot = {
-            LocalContext.current.generationLabel(generation)?.let { label -> ComposerGenerationStatus(label = label, generation = generation) }
+            LocalContext.current.generationLabel(generation)?.let { ComposerGenerationStatus(label = it, generation = generation) }
         },
     )
 
@@ -165,6 +159,30 @@ fun ComposerBar(
             onPick = { source -> dispatchAttachmentSourcePick(source, onPickCamera, onPickGallery, onPickDocument) },
         )
     }
+}
+
+private data class BusyDeliveryPolicy(
+    val running: Boolean,
+    val canSteer: Boolean,
+    val showChoice: Boolean,
+    val steerBlockedByAttachments: Boolean,
+)
+
+/** 后端不支持引导或草稿包含附件时均不可引导，必须强制走排队。 */
+private fun resolveBusyDeliveryPolicy(
+    generation: GenerationState,
+    draft: String,
+    hasPendingAttachments: Boolean,
+    localSendRecoveryActive: Boolean,
+    steeringSupported: Boolean,
+): BusyDeliveryPolicy {
+    val running = generation == GenerationState.RUNNING || generation == GenerationState.QUEUED
+    return BusyDeliveryPolicy(
+        running = running,
+        canSteer = steeringSupported && !hasPendingAttachments,
+        showChoice = !localSendRecoveryActive && running && (draft.isNotBlank() || hasPendingAttachments),
+        steerBlockedByAttachments = steeringSupported && hasPendingAttachments,
+    )
 }
 
 private fun buildComposerBarCallbacks(
@@ -249,6 +267,8 @@ private fun ComposerBarTopSlot(
     showBusyDeliveryChoice: Boolean,
     deliveryMode: MessageDeliveryMode,
     onSelectDeliveryMode: (MessageDeliveryMode) -> Unit,
+    canSteer: Boolean,
+    steerBlockedByAttachments: Boolean,
 ) {
     val reduced = LocalMotionPolicy.current.isReduced
     PendingDeliveryStrip(deliveries = pendingDeliveries, onRetry = onRetryPendingDelivery)
@@ -265,7 +285,12 @@ private fun ComposerBarTopSlot(
         )
     }
     if (showBusyDeliveryChoice) {
-        BusyDeliveryChoice(selectedMode = deliveryMode, onSelect = onSelectDeliveryMode)
+        BusyDeliveryChoice(
+            selectedMode = deliveryMode,
+            onSelect = onSelectDeliveryMode,
+            canSteer = canSteer,
+            steerBlockedByAttachments = steerBlockedByAttachments,
+        )
     }
 }
 

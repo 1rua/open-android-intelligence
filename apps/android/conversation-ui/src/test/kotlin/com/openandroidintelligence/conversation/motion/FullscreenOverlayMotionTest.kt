@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
+import androidx.compose.runtime.MonotonicFrameClock
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -26,7 +27,15 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlin.coroutines.resume
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -270,6 +279,40 @@ class FullscreenOverlayMotionTest : SharedTransitionsAndPredictiveBackFixture() 
         compose.waitForIdle()
         triggerDraw()
         assertTrue("预测返回露出底层后应恢复背景绘制: settled=$settledBgDraws, afterDrag=${scene.bgDrawCount}", scene.bgDrawCount > settledBgDraws)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun coldMountClosingWhileAwaitingFirstFrameResetsOverlayMounted() = runTest {
+        verifyColdMountAbort(cancelInsteadOfResume = false)
+        verifyColdMountAbort(cancelInsteadOfResume = true)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun kotlinx.coroutines.test.TestScope.verifyColdMountAbort(cancelInsteadOfResume: Boolean) {
+        val controller = PredictiveOverlayBackController(initialOpen = false)
+        var frameCallback: ((Long) -> Unit)? = null
+        val clock = object : MonotonicFrameClock {
+            override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R =
+                suspendCancellableCoroutine { cont ->
+                    frameCallback = { nanos -> cont.resume(onFrame(nanos)) }
+                }
+        }
+        val openJob = launch(clock) { controller.syncOpenState(open = true, reduced = false) }
+        runCurrent()
+        assertTrue("等待冷挂载首帧时应已挂载", controller.overlayMounted)
+        assertEquals(0f, controller.openProgress.value, 0.001f)
+        assertNotNull(frameCallback)
+
+        // 首帧返回或取消前状态已翻转为关闭，模拟冷挂载首帧期间状态回退。
+        controller.latestOpenState = false
+        if (cancelInsteadOfResume) openJob.cancel() else frameCallback!!.invoke(16_000_000L)
+        runCurrent()
+        openJob.join()
+        assertFalse(
+            "冷挂载首帧期间提前退出且进度为 0 时必须复位 overlayMounted (cancel=$cancelInsteadOfResume)",
+            controller.overlayMounted,
+        )
     }
 
     private inner class OverlayDrawProbe {

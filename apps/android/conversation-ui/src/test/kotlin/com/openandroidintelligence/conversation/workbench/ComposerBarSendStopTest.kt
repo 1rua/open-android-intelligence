@@ -204,7 +204,7 @@ class ComposerBarSendStopTest {
         assertEquals(0, stops)
     }
 
-    @Test fun queuedGenerationWithAttachmentKeepsBothModesSelectableAndWaitsForSend() {
+    @Test fun queuedGenerationWithAttachmentKeepsOnlyQueueSelectableAndWaitsForSend() {
         var sends = 0
         var stops = 0
         render(
@@ -216,8 +216,9 @@ class ComposerBarSendStopTest {
         )
 
         compose.onNodeWithContentDescription("发送").assertIsEnabled()
-        compose.onNodeWithContentDescription("引导当前任务").assertIsEnabled()
-        compose.onNodeWithContentDescription("排队等待当前任务完成").assertIsEnabled().performClick()
+        // 带附件时不可引导，仅展示并选中排队选项。
+        compose.onNodeWithContentDescription("引导当前任务").assertDoesNotExist()
+        compose.onNodeWithContentDescription("排队等待当前任务完成").assertIsEnabled().assertIsSelected().performClick()
         assertEquals(0, sends)
         compose.onNodeWithContentDescription("发送").performClick()
 

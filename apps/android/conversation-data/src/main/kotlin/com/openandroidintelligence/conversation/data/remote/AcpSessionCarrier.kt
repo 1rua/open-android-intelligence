@@ -1,37 +1,30 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
-import com.openandroidintelligence.gateway.remote.question.CursorQuestionAdapter
+import com.openandroidintelligence.gateway.remote.question.AcpQuestionAdapter
 import com.openandroidintelligence.gateway.remote.question.RemoteQuestionUpdate
-import com.openandroidintelligence.gateway.remote.question.cursorQuestionRemoval
+import com.openandroidintelligence.gateway.remote.question.acpQuestionRemoval
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.channelFlow
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.onCompletion
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-private const val ACP_SELECT_PERMISSION = "dsh/selectPermission"
 private const val ACP_SESSION_LIST_MAX = 100
 private const val ACP_SESSION_OFFSET_MAX = 100_000
 private val unavailableAcpMethods = setOf("METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND")
@@ -58,42 +51,48 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
 
     private val wire = RemoteCarrierWire(channel, "agent.acp")
     private var antigravityHistory = if (backend == "antigravity") AcpAntigravityHistory() else null
-    private class SessionPreparation(var loaded: Boolean = false) {
+    private class SessionPreparation {
         val mutex = Mutex()
-    }
-    private data class NegotiatedMethods(val loadSession: Boolean, val selectPermission: Boolean)
-    private data class PermissionPreset(val value: String, val order: Long)
-    private data class PermissionEvidence(
-        val methods: NegotiatedMethods? = null,
-        val methodRejected: Boolean = false,
-        val sessions: Map<String, PermissionPreset> = emptyMap(),
-    )
+        private val revision = AtomicLong()
+        @Volatile private var loadedRevision = -1L
 
+        fun invalidate() { revision.incrementAndGet() }
+        fun created() { loadedRevision = revision.get() }
+
+        suspend fun ensureLoaded(load: suspend () -> Unit) = mutex.withLock {
+            val requested = revision.get()
+            if (loadedRevision != requested) {
+                load()
+                // 加载期间若订阅结束，旧响应不能替代新订阅的首次加载。
+                loadedRevision = requested
+            }
+        }
+    }
     private val sessionPreparations = ConcurrentHashMap<String, SessionPreparation>()
+    private val commandCatalogs = ConcurrentHashMap<String, AcpCommandCatalog>()
     private val capabilityMutex = Mutex()
-    private val permissionOrder = AtomicLong()
-    // 同一个快照保存会话证据和永久拒绝标记，防止迟到的响应恢复权限入口。
-    private val permissionEvidence = MutableStateFlow(PermissionEvidence())
+    private val permissions = AcpModeControl(backend) { method, params -> call(method, params) }
 
     private val baseCapabilities: Set<SessionCapability> = buildSet {
         if ("agent.acp.v1" in channel.capabilities && "agent.acp.$backend.v1" in channel.capabilities) {
             addAll(setOf(SessionCapability.LIST, SessionCapability.HISTORY, SessionCapability.CREATE,
                 SessionCapability.SEND, SessionCapability.STREAM, SessionCapability.CANCEL, SessionCapability.APPROVAL,
                 SessionCapability.MODEL_SELECTION, SessionCapability.EFFORT_SELECTION, SessionCapability.SESSION_TASKS))
+            addAll(setOf(SessionCapability.AGENT_QUESTIONS, SessionCapability.COMMANDS,
+                SessionCapability.SLASH_COMMANDS, SessionCapability.SKILL_COMMANDS))
             if (backend == "opencode" && "agent.acp.opencode.archive.v1" in channel.capabilities) add(SessionCapability.ARCHIVE)
         }
     }
     override val capabilities: Set<SessionCapability>
-        get() = if (permissionEvidence.value.canSelectPermission()) {
-            baseCapabilities + SessionCapability.PERMISSION_PRESETS
-        } else baseCapabilities
+        get() = permissions.capabilities(baseCapabilities)
 
     private suspend fun call(
         method: String, params: JsonValue.JObject, transfer: Boolean = false, beforeDispatch: (suspend () -> Unit)? = null,
     ): JsonValue {
         val timeout = when (method) {
             "session/prompt" -> 10 * 60_000L
-            "session/load", "dsh/sessionHistory" -> 150_000L
+            "session/load", "dsh/sessionHistory", "dsh/sessionModels", "dsh/sessionCommands", ACP_SESSION_MODES -> 150_000L
+            ACP_SELECT_PERMISSION, "dsh/selectModel", ACP_SET_MODE, "session/fork" -> 270_000L
             else -> 30_000L
         }
         return wire.call(obj("method" to method, "params" to params), transfer, timeout, beforeDispatch)
@@ -117,9 +116,12 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     }
 
     override suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest): RemoteSessionPage {
+        val limit = page.limit.coerceIn(1, ACP_SESSION_LIST_MAX)
+        // 声明会话工具的宿主支持偏移续页，旧宿主只接受首屏。
+        if ("agent.acp.session.tools.v1" in channel.capabilities) return prefetchDirectoryPage(workspace, page.cursor, limit)
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
-        val result = call("dsh/sessionList", obj("path" to workspace.path, "backend" to backend))
-        return RemoteSessionPage(result.requiredArray("items").map(::sessionRow))
+        val result = requestSessionList(workspace, limit, null)
+        return RemoteSessionPage(result.rowsFor(workspace).map(::sessionRow))
     }
 
     /** 历史预取按固定 Host 支持的最大目录范围读取会话。 */
@@ -137,6 +139,10 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     private suspend fun workspaceSessionList(workspace: RemoteWorkspace, limit: Int, offset: Int? = null): JsonValue {
         requireWorkspaceConnection(workspace)
         check(workspace.path.isNotBlank() && workspace.endpoint.key.workspaceId == workspace.path) { "REMOTE_WORKSPACE_MISMATCH" }
+        return requestSessionList(workspace, limit, offset)
+    }
+
+    private suspend fun requestSessionList(workspace: RemoteWorkspace, limit: Int, offset: Int?): JsonValue {
         val args = obj("path" to workspace.path, "backend" to backend, "limit" to limit, "prewarm" to false)
         val params = offset?.let { JsonValue.JObject(args.fields + obj("offset" to it).fields) } ?: args
         return call("dsh/sessionList", params)
@@ -154,10 +160,11 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
 
     override suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow {
         requireWorkspaceConnection(workspace)
+        val order = permissions.beginRead()
         val result = call("session/new", obj("cwd" to workspace.path, "backend" to backend, "mcpServers" to emptyList<Any>()))
         val sessionId = result.requiredText("sessionId")
-        sessionPreparations[sessionId] = SessionPreparation(loaded = true)
-        antigravityHistory?.recordCreation(sessionId)
+        permissions.snapshot(sessionId, result, order)
+        sessionPreparations.computeIfAbsent(sessionId) { SessionPreparation() }.created()
         return RemoteSessionRow(sessionId, "", 0, 0)
     }
 
@@ -170,124 +177,99 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
 
     override suspend fun history(sessionId: String, page: PageRequest): RemoteHistoryPage {
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
-        val readOrder = permissionOrder.incrementAndGet()
-        val receipt = antigravityHistory?.creationReceipt(sessionId)
+        val readOrder = permissions.beginRead()
+        val catalog = catalog(sessionId)
+        val commandOrder = catalog.beginRead()
         val result = call("dsh/sessionHistory", obj("sessionId" to sessionId, "backend" to backend), transfer = true)
         val records = result.requiredArray("events")
         if (antigravityHistory != null || backend == "pi") {
             GatewayLog.protocolEvidence("acp.history.received", mapOf("backend" to backend, "eventCount" to records.size))
         }
-        val history = antigravityHistory?.page(sessionId, receipt, records) ?: RemoteHistoryPage(
+        val history = antigravityHistory?.page(sessionId, records) ?: RemoteHistoryPage(
             if (backend == "pi") records.withPiHistorySources(sessionId) else records,
             activityKnown = false,
             origin = RemoteHistoryOrigin.ACP_SESSION_HISTORY,
         )
-        result.nonBlankText("permissionPreset")?.let { recordPermissionPreset(sessionId, it, readOrder) }
+        permissions.snapshot(sessionId, result, readOrder)
+        catalog.recordHistory(commandOrder, result)
         return history.copy(windowActivity = result.flag("running"))
     }
 
     override suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot =
         SessionQuickControlSnapshot(permission = readPermissionState(sessionId))
 
+    internal suspend fun defaultPermissionOptions(): SessionPermissionState? {
+        if (baseCapabilities.isEmpty()) return null
+        val methods = negotiateMethods()
+        return if (methods.selectPermission) standardPermissionState() else null
+    }
+
     private suspend fun readPermissionState(sessionId: String): SessionPermissionState {
         if (baseCapabilities.isEmpty()) return unsupportedAcpPermission
         negotiateMethods()
-        return permissionEvidence.value.permissionFor(sessionId)
+        return permissions.read(sessionId)
     }
 
-    override fun observeQuickControl(sessionId: String): Flow<RemoteQuickControlUpdate> = permissionEvidence
-        .map { RemoteQuickControlUpdate.PermissionUpdated(it.permissionFor(sessionId)) }
-        .distinctUntilChanged()
+    override fun observeQuickControl(sessionId: String): Flow<RemoteQuickControlUpdate> = permissions.observe(sessionId)
 
     override suspend fun selectPermissionPreset(sessionId: String, preset: String): SessionPermissionState {
-        if (!readPermissionState(sessionId).supported) return unsupportedAcpPermission
-        val result = try {
-            call(ACP_SELECT_PERMISSION, obj("sessionId" to sessionId, "backend" to backend, "preset" to preset))
-        } catch (failure: RemoteRpcException) {
-            if (!failure.isUnavailableAcpMethod()) throw failure
-            return disablePermissionPresets()
-        } catch (failure: RemoteSessionException) {
-            if (!failure.isUnavailableAcpMethod()) throw failure
-            return disablePermissionPresets()
-        }
-        val confirmed = result.nonBlankText("preset") ?: preset
-        return recordPermissionPreset(sessionId, confirmed, permissionOrder.incrementAndGet()).permissionFor(sessionId)
+        if (baseCapabilities.isEmpty()) return unsupportedAcpPermission
+        val methods = negotiateMethods()
+        if (!methods.canSelect) return unsupportedAcpPermission
+        // 复用发送路径的单次加载。已声明的方法即使本次被拒，也允许后续重试。
+        preparePrompt(sessionId)
+        return permissions.select(sessionId, preset, methods)
     }
-
-    private fun disablePermissionPresets(): SessionPermissionState {
-        permissionEvidence.update { it.copy(methodRejected = true, sessions = emptyMap()) }
-        return unsupportedAcpPermission
-    }
-
-    private fun PermissionEvidence.canSelectPermission(): Boolean =
-        baseCapabilities.isNotEmpty() && methods?.selectPermission == true && !methodRejected
-
-    private fun PermissionEvidence.permissionFor(sessionId: String): SessionPermissionState =
-        if (canSelectPermission()) standardPermissionState(sessions[sessionId]?.value) else unsupportedAcpPermission
-
-    private fun recordPermissionPreset(sessionId: String, preset: String, order: Long): PermissionEvidence =
-        permissionEvidence.updateAndGet { current ->
-            val previous = current.sessions[sessionId]
-            if (current.methodRejected || (previous != null && previous.order >= order)) current
-            else current.copy(sessions = current.sessions + (sessionId to PermissionPreset(preset, order)))
-        }
 
     override fun follow(sessionId: String): Flow<JsonValue> = wire.stream(
-        { id -> obj("streamId" to id, "sessionId" to sessionId) }, acceptsSessionId = sessionId)
-        .onCompletion { sessionPreparations.remove(sessionId) }
+        { id -> obj("streamId" to id, "sessionId" to sessionId) },
+        decoder = permissionFrameDecoder { permissions.accept(sessionId, it) },
+        acceptsSessionId = sessionId,
+    ).onCompletion { sessionPreparations[sessionId]?.invalidate() }
 
-    override val supportsAgentQuestions: Boolean get() = backend == "cursor" &&
-        "agent.acp.v1" in channel.capabilities && "agent.acp.cursor.v1" in channel.capabilities
-
-    override fun followWithApprovalSource(sessionId: String, questionControls: Flow<JsonValue>?): Flow<RemoteFollowFrame> {
-        if (!supportsAgentQuestions) return super.followWithApprovalSource(sessionId, questionControls)
-        return flow {
-            val approvalSource = RemoteApprovalSource { handle, allow -> respond(sessionId, handle, allow) }
-            val questions = CursorQuestionAdapter(sessionId, channel)
-            try {
-                follow(sessionId).collect { frame ->
-                    val question = questions.acceptLive(frame)
-                    if (question != null) emit(RemoteFollowFrame(JsonValue.JNull, questionUpdate = question))
-                    else emit(RemoteFollowFrame(frame, approvalSource))
-                }
-            } finally {
-                approvalSource.close()
-            }
-        }
-    }
+    override fun followWithApprovalSource(sessionId: String, questionControls: Flow<JsonValue>?): Flow<RemoteFollowFrame> =
+        super.followWithApprovalSource(sessionId, questionControls)
+            .withQuestions(supportsAgentQuestions, AcpQuestionAdapter(backend, sessionId, channel)::acceptLive)
 
     override fun questionRemovals(onReady: () -> Unit): Flow<RemoteQuestionUpdate.Ended>? {
         if (!supportsAgentQuestions || "attention.inbox.v1" !in channel.capabilities) return null
-        val rpc = channel
+        val locks = questionConnectionLocks(channel)
         return channelFlow {
-            questionConnectionLocks(rpc).cursorAttention.withLock {
-                val events = Channel<JsonValue>(Channel.BUFFERED)
-                val listener = launch(start = CoroutineStart.UNDISPATCHED) {
-                    try {
-                        rpc.events.collect { event ->
-                            if (event.event == "attention.follow.event") events.send(event.data)
-                        }
-                    } finally {
-                        events.close()
-                    }
+            suspend fun subscribe() = collectAttention(locks, onReady) { send(it) }
+            if (backend == "cursor") locks.cursorHandoff.withLock { subscribe() } else subscribe()
+        }
+    }
+
+    private suspend fun collectAttention(
+        locks: QuestionConnectionLocks, onReady: () -> Unit, publish: suspend (RemoteQuestionUpdate.Ended) -> Unit,
+    ) = coroutineScope {
+        val rpc = channel
+        val events = Channel<JsonValue>(Channel.BUFFERED)
+        val listener = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                rpc.events.catch { failure ->
+                    // 辅助订阅的缺口仅终止移除通知，正文流独立上报自己的连接故障。
+                    if (failure !is RemoteRpcException) throw failure
+                    GatewayLog.protocolEvidence("question.attention", mapOf("code" to "QUESTION_ATTENTION_INTERRUPTED"))
+                }.collect { event ->
+                    if (event.event == "attention.follow.event") events.send(event.data)
                 }
-                try {
-                    remoteOperation {
-                        val baseline = rpc.invoke("attention.follow", obj("enabled" to true), timeoutMs = 5_000)
-                        val initial = baseline.number("revision") ?: return@withLock
-                        onReady()
-                        collectRemovals(events, initial) { send(it) }
-                    }.onFailure {
-                        GatewayLog.protocolEvidence("question.attention", mapOf("code" to "QUESTION_ATTENTION_UNAVAILABLE"))
-                    }
-                } finally {
-                    onReady()
-                    listener.cancel()
-                    withContext(NonCancellable) {
-                        runCatching { rpc.invoke("attention.unfollow", obj(), timeoutMs = 5_000) }
-                    }
-                }
+            } finally {
+                events.close()
             }
+        }
+        try {
+            remoteOperation {
+                locks.withAcpAttention(rpc) { initial ->
+                    onReady()
+                    collectRemovals(events, initial, publish)
+                }
+            }.onFailure {
+                GatewayLog.protocolEvidence("question.attention", mapOf("code" to "QUESTION_ATTENTION_UNAVAILABLE"))
+            }
+        } finally {
+            onReady()
+            listener.cancel()
         }
     }
 
@@ -299,7 +281,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
             val next = event.number("revision") ?: continue
             if (next < revision) continue
             revision = next
-            cursorQuestionRemoval(event)?.let { publish(it) }
+            acpQuestionRemoval(backend, event)?.let { publish(it) }
         }
     }
 
@@ -308,27 +290,32 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     /** 历史由独立读取器提供，发送前要确认当前 ACP 进程也加载过此会话。 */
     private suspend fun preparePrompt(sessionId: String) {
         val preparation = sessionPreparations.computeIfAbsent(sessionId) { SessionPreparation() }
-        preparation.mutex.withLock {
-            if (preparation.loaded || !negotiateMethods().loadSession) return
+        preparation.ensureLoaded {
+            if (!negotiateMethods().loadSession) return@ensureLoaded
+            val order = permissions.beginRead()
             val result = call("session/load", obj("sessionId" to sessionId, "backend" to backend)).objectValue()
             val returnedId = result.at("sessionId")
-            if (returnedId != null && returnedId != JsonValue.JString(sessionId)) {
+            if (returnedId != null && returnedId != JsonValue.JNull && returnedId != JsonValue.JString(sessionId)) {
                 throw RemoteSessionException("ACP_INVALID_SESSION")
             }
-            preparation.loaded = true
+            // 明确拒绝加载时不记为已加载，后续写入必须重新准备。
+            permissions.snapshot(sessionId, result.checkedPermissionReply(sessionId), order)
         }
     }
 
-    private suspend fun negotiateMethods(): NegotiatedMethods = capabilityMutex.withLock {
-        permissionEvidence.value.methods?.let { return@withLock it }
+    private suspend fun negotiateMethods(): AcpMethods = capabilityMutex.withLock {
+        permissions.methods?.let { return@withLock it }
         val capabilities = readInitializeCapabilities()
         val methods = capabilities?.array("methods")?.mapNotNull(JsonValue::stringValue)?.toSet()
-        // 老 Host 只声明 loadSession 时仍可加载会话；权限切换须有方法声明。
-        val negotiated = NegotiatedMethods(
-            loadSession = capabilities?.flag("loadSession") == true && (methods == null || "session/load" in methods),
+        // 老 Host 只声明布尔标记也能加载。提供方法清单时，尊重显式禁用。
+        val load = capabilities?.flag("loadSession")
+        val negotiated = AcpMethods(
+            loadSession = if (methods == null) load == true else load != false && "session/load" in methods,
             selectPermission = methods?.contains(ACP_SELECT_PERMISSION) == true,
+            sessionModes = methods?.contains(ACP_SESSION_MODES) == true,
+            setMode = methods?.contains(ACP_SET_MODE) == true,
         )
-        permissionEvidence.update { it.copy(methods = negotiated) }
+        permissions.negotiate(negotiated)
         negotiated
     }
 
@@ -348,6 +335,23 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     private fun RemoteSessionException.isUnavailableAcpMethod(): Boolean =
         code in unavailableAcpMethods || failure?.code in unavailableAcpMethods
 
+    private fun catalog(sessionId: String) = commandCatalogs.computeIfAbsent(sessionId) { AcpCommandCatalog() }
+
+    internal fun cachedCommands(sessionId: String) = commandCatalogs[sessionId]?.snapshots?.value
+
+    internal fun observeCommands(sessionId: String): Flow<AgentCommandCatalog> = catalog(sessionId).snapshots
+
+    override suspend fun commands(sessionId: String?): AgentCommandCatalog {
+        if (sessionId == null || SessionCapability.COMMANDS !in capabilities) return RemoteCommandCatalog.empty
+        val catalog = catalog(sessionId)
+        val order = catalog.beginRead()
+        val queried = RemoteCommandCatalog.optional {
+            val response = call("dsh/sessionCommands", obj("sessionId" to sessionId, "backend" to backend))
+            RemoteCommandCatalog.decode(RemoteCommandCatalog.checkedReply(response))
+        }
+        return catalog.recordQuery(order, queried)
+    }
+
     override fun commandAnnouncements(workspace: RemoteWorkspace): Flow<RemoteCommandAnnouncement> {
         requireWorkspaceConnection(workspace)
         return channel.events.catch { cause ->
@@ -363,6 +367,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     }
 
     private fun decodeAnnouncement(params: JsonValue, data: JsonValue): RemoteCommandAnnouncement? {
+        if (params.at("backend") != null && params.text("backend") != backend) return null
         val sessionId = params.text("sessionId")?.takeIf { it.isNotEmpty() } ?: return null
         val streamId = data.text("streamId")?.takeIf { it.isNotEmpty() } ?: return null
         // 显式订阅 ID 不携带会话标识，公告以帧内的会话为准。
@@ -382,20 +387,28 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     }
 
     override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue =
-        sendPrompt(sessionId, content)
+        sendPrompt(sessionId, requestId, content)
 
     override suspend fun dispatchPrompt(
         sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?,
         beforeDispatch: suspend () -> Unit,
-    ): JsonValue = sendPrompt(sessionId, content, beforeDispatch)
+    ): JsonValue = sendPrompt(sessionId, requestId, content, beforeDispatch)
 
-    private suspend fun sendPrompt(sessionId: String, content: List<JsonValue>, beforeDispatch: (suspend () -> Unit)? = null): JsonValue {
-        val params = obj("sessionId" to sessionId, "backend" to backend, "prompt" to content)
-        val transfer = content.any { it.text("type") == "image" }
-        val history = antigravityHistory ?: return call("session/prompt", params, transfer, beforeDispatch)
-        return history.trackPromptDispatch(sessionId, beforeDispatch) { onDispatch ->
-            call("session/prompt", params, transfer, onDispatch)
+    private suspend fun sendPrompt(
+        sessionId: String, requestId: String, content: List<JsonValue>, beforeDispatch: (suspend () -> Unit)? = null,
+    ): JsonValue {
+        validateAcpPrompt(content)
+        if (requestId.isBlank() || requestId.length > 128 || requestId.any { it in "\r\n\u0000" }) {
+            throw unsentPromptError("INVALID_MESSAGE")
         }
+        val meta = obj("openandroidintelligence/clientRequestId" to requestId)
+        val params = obj("sessionId" to sessionId, "backend" to backend, "prompt" to content, "_meta" to meta)
+        val transfer = content.any { it.text("type") == "image" }
+        val result = call("session/prompt", params, transfer, beforeDispatch)
+        if (result.flag("accepted") == true || result.flag("accepted") == null && result.nonBlankText("stopReason") != null) {
+            antigravityHistory?.recordAcceptedPrompt(sessionId)
+        }
+        return result
     }
 
     // 宿主按会话绑定选择后端，固定协议的停止参数只接收原生会话 ID。

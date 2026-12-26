@@ -195,6 +195,7 @@ class CrossAgentTimelineContractTest(private val backend: String) {
             controller.editDraft("question")
             controller.sendDraft()
             withTimeout(5000) { rpc.sent.await() }
+            if (rpc.folded) assertTrue(!rpc.requestId.isNullOrBlank())
             assertEquals(listOf("old", "question"), controller.state.value.rows().filter { it.isUser }.map { it.text })
             rpc.emitTurn()
             withTimeout(5000) {
@@ -215,7 +216,16 @@ class CrossAgentTimelineContractTest(private val backend: String) {
         latest: List<String>,
         complete: List<String>,
         plain: Boolean,
-    ): List<TimelineSnapshot> = open(rpc) { controller, _ ->
+    ): List<TimelineSnapshot> = open(rpc) { controller, repository ->
+        if (backend == "antigravity" || backend == "pi") {
+            val rows = repository.readRecentHistory(local).messages
+            val user = rows.single { it.sender == "user" && it.id.endsWith(":5") }
+            assertEquals("$backend-history:history:5", user.id)
+            assertTrue(user.clientMessageId != null)
+            assertEquals(2, rows.count { it.sender == "user" })
+            assertEquals(if (plain) 0 else 2, rows.sumOf { it.executionSteps.size })
+            assertTrue(rows.none { it.endsExecutionSegment })
+        }
         val first = if (rpc != null) Stage.ARCHIVE else Stage.OFFLINE_SECOND
         val paged = if (rpc != null) Stage.ARCHIVE_PAGED else Stage.OFFLINE_PAGED
         val opened = controller.capture(first, latest)

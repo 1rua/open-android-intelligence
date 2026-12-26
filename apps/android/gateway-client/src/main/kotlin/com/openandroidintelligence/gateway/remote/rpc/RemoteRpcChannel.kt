@@ -1,5 +1,6 @@
 package com.openandroidintelligence.gateway.remote.rpc
 
+import com.openandroidintelligence.conversation.model.ConfirmedUnsentFailure
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.UUID
 import kotlinx.coroutines.flow.Flow
@@ -71,4 +72,6 @@ class RemoteRpcException(
     val diagnostic: RemoteRpcDiagnostic? = null,
     /** 本地 HTTP 传输超时标记，用于诊断并保留原有业务错误码。 */
     val localTransportTimedOut: Boolean = false,
-) : IllegalStateException(code)
+) : IllegalStateException(code), ConfirmedUnsentFailure {
+    override val confirmedNotDelivered: Boolean get() = deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT
+}

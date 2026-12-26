@@ -27,13 +27,22 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 
 private const val ATTACHMENT_MESSAGE_NOT_SENT = "REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:"
 private const val SUBMISSION_NOT_SENT = "REMOTE_SUBMISSION_NOT_SENT"
-private const val QUEUE_DISPATCH_DEFERRED = "REMOTE_QUEUE_DISPATCH_DEFERRED"
+internal const val QUEUE_DISPATCH_DEFERRED = "REMOTE_QUEUE_DISPATCH_DEFERRED"
+
+private val validationErrors = setOf(
+    "IMAGE_FORMAT_UNSUPPORTED", "IMAGE_TOO_LARGE", "IMAGE_DIMENSIONS_INVALID",
+    "ATTACHMENT_COUNT_EXCEEDED", "MESSAGE_TEXT_TOO_LONG", "IMAGE_ATTACHMENT_UNSUPPORTED",
+)
+
+// 数据层只依赖暂存接口。加密存储的损坏异常也通过既有稳定错误码交付。
+private val attachmentStateErrors = setOf("ENCRYPTED_ATTACHMENT_CORRUPTED", "REMOTE_ATTACHMENT_SCOPE_CHANGED")
 
 /** 普通文本保留订阅失败的原始诊断，队列和附件需要确认尚未派发。 */
 internal suspend fun OutgoingMessage.ensureSubmissionFollow(ensureFollow: suspend () -> Unit) {
@@ -55,8 +64,15 @@ internal suspend fun OutgoingMessage.ensureSubmissionFollow(ensureFollow: suspen
 }
 
 /** 上传结果可能未知，但消息尚未派发，保留旧错误码供原上传重试。 */
-internal fun Exception.asUnsentAttachmentMessage(): RemoteSessionException =
-    asUnsentSubmission("$ATTACHMENT_MESSAGE_NOT_SENT$message")
+internal fun Exception.asUnsentAttachmentMessage(): RemoteSessionException {
+    val code = message
+    if (code != null && code in validationErrors) return unsentPromptError(code).apply { initCause(this@asUnsentAttachmentMessage) }
+    if (code != null && code in attachmentStateErrors) {
+        return RemoteSessionException("$ATTACHMENT_MESSAGE_NOT_SENT$code", ConversationFailure(ConversationFailureOrigin.LOCAL, code),
+            RemoteDeliveryOutcome.NOT_SENT).apply { initCause(this@asUnsentAttachmentMessage) }
+    }
+    return asUnsentSubmission("$ATTACHMENT_MESSAGE_NOT_SENT$code")
+}
 
 private fun Exception.asUnsentSubmission(code: String) = RemoteSessionException(
     code, (this as? ConversationFailureException)?.failure ?: conversationFailure(), RemoteDeliveryOutcome.NOT_SENT,
@@ -82,29 +98,69 @@ private val subscriptionDiagnosticCode = Regex("[A-Za-z0-9_/-]{1,80}")
 private fun RemoteSessionException.isUnsentSubscription(): Boolean =
     deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT && code == SUBMISSION_NOT_SENT
 
+/** 远端只收到一次合并提交，本机队列和回执始终对应各自的原稿。 */
+internal data class RemoteSubmission(val message: OutgoingMessage, val drafts: List<OutgoingMessage> = listOf(message)) {
+    val key get() = message.clientMessageId.value
+}
+
 /** 队首原地保留。一次只允许一个尝试，直到派发、明确失败或主动取消。 */
 internal class RemoteDeliveryQueue {
-    private val messages = linkedMapOf<String, OutgoingMessage>()
+    private var messages = linkedMapOf<String, RemoteSubmission>()
     private var head: QueuedSubmission? = null
+    private var preparingDirect: Pair<String, Deferred<MessageAcceptance>>? = null
+    private var delayToken: Any? = null
+    private var busyRetries = 0
 
     @Synchronized
-    fun reserve(): QueuedSubmission? {
-        if (head != null) return null
-        return messages.values.firstOrNull()?.let { QueuedSubmission(it, this).also { reserved -> head = reserved } }
+    fun pauseBusy(): Pair<Any, Long> {
+        val token = Any()
+        delayToken = token
+        busyRetries = (busyRetries + 1).coerceAtMost(6)
+        return token to (1_000L shl (busyRetries - 1))
     }
 
     @Synchronized
-    fun hasMessages(): Boolean = messages.isNotEmpty()
+    fun resumeBusy(token: Any? = null): Boolean {
+        if (token != null && token !== delayToken) return false
+        if (token == null) busyRetries = 0
+        delayToken = null
+        return true
+    }
+
+    /** 首条消息读取附件期间还没有轮次，先占住本会话的发送位置。 */
+    @Synchronized
+    fun beginDirect(key: String, receipt: Deferred<MessageAcceptance>): Boolean {
+        if (preparingDirect != null || messages.isNotEmpty()) return false
+        preparingDirect = key to receipt
+        return true
+    }
 
     @Synchronized
-    fun canReserve(): Boolean = head == null && messages.isNotEmpty()
+    fun endDirect() { preparingDirect = null }
 
     @Synchronized
-    fun enqueue(message: OutgoingMessage): MessageAcceptance {
-        val key = message.clientMessageId.value
-        if (head?.message?.clientMessageId != message.clientMessageId) {
-            messages[key] = message.copy(delivery = MessageDeliveryMode.NORMAL)
-        }
+    fun existingReceipt(key: String): Deferred<MessageAcceptance>? {
+        preparingDirect?.takeIf { it.first == key }?.let { return it.second }
+        if (key !in messages) return null
+        return CompletableDeferred(MessageAcceptance(key, key, delivery = MessageDeliveryMode.QUEUE, authoritative = false))
+    }
+
+    @Synchronized
+    fun reserve(): QueuedSubmission? {
+        if (!canReserve()) return null
+        val entry = messages.values.first()
+        return QueuedSubmission(entry, this).also { head = it }
+    }
+
+    @Synchronized
+    fun canReserve(): Boolean = preparingDirect == null && head == null && delayToken == null && messages.isNotEmpty()
+
+    @Synchronized
+    fun enqueue(submission: RemoteSubmission, first: Boolean): MessageAcceptance {
+        val key = submission.key
+        val entry = submission.copy(message = submission.message.copy(delivery = MessageDeliveryMode.NORMAL))
+        if (first) messages = linkedMapOf(key to entry).also { it.putAll(messages) }
+        else messages.putIfAbsent(key, entry)
         return MessageAcceptance(key, key, delivery = MessageDeliveryMode.QUEUE, authoritative = false)
     }
 
@@ -112,7 +168,7 @@ internal class RemoteDeliveryQueue {
     fun pending(conversationId: String): List<PendingDelivery> {
         // 对外沿用等待列表的语义，准备中的队首暂不展示。暂停派发会恢复原队首。
         val preparing = head?.takeIf { it.isPreparing }?.message?.clientMessageId
-        return messages.values.filter { it.clientMessageId != preparing }.map {
+        return messages.values.filter { it.message.clientMessageId != preparing }.flatMap { it.drafts }.map {
             PendingDelivery(it.clientMessageId, ConversationId(conversationId), it.text, it.attachmentIds.size, PendingDeliveryState.QUEUED)
         }
     }
@@ -126,8 +182,11 @@ internal class RemoteDeliveryQueue {
 }
 
 /** 队首复用普通发送入口，通过本次预留确认是否已派发。 */
-internal class QueuedSubmission(val message: OutgoingMessage, private val queue: RemoteDeliveryQueue) : AbstractCoroutineContextElement(Key) {
+internal class QueuedSubmission(
+    val submission: RemoteSubmission, private val queue: RemoteDeliveryQueue,
+) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<QueuedSubmission>
+    val message get() = submission.message
 
     @Volatile
     var isPreparing = false
@@ -164,7 +223,7 @@ internal suspend fun drainRemoteDeliveryQueue(
             if (failure.isQueueDispatchDeferred()) continue
             if (!failure.isUnsentAttachment()) throw failure
             head.consume()
-            reject(UnsentQueuedAttachment(conversationId, head.message, failure))
+            head.submission.drafts.forEach { reject(UnsentQueuedAttachment(conversationId, it, failure)) }
         } finally {
             if (!handedOff) head.release()
         }
@@ -172,22 +231,32 @@ internal suspend fun drainRemoteDeliveryQueue(
 }
 
 private fun RemoteSessionException.isUnsentAttachment(): Boolean =
-    deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT && code.startsWith(ATTACHMENT_MESSAGE_NOT_SENT)
+    deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT && (code.startsWith(ATTACHMENT_MESSAGE_NOT_SENT) || code in validationErrors)
 
 internal suspend fun OutgoingMessage.prepareRemoteContent(load: suspend (String) -> List<JsonValue>): List<JsonValue> = buildList {
     if (text.isNotEmpty()) add(obj("type" to "text", "text" to text))
     attachmentIds.forEach { draftId ->
-        try {
-            addAll(load(draftId))
-        } catch (failure: RemoteSessionException) {
-            throw failure.asUnsentAttachmentMessage()
-        } catch (failure: RemoteRpcException) {
-            throw failure.asUnsentAttachmentMessage()
-        } catch (failure: IOException) {
-            throw failure.asUnsentAttachmentMessage()
-        }
+        addAll(prepareAttachment { load(draftId) })
     }
     if (isEmpty()) throw RemoteSessionException("INVALID_MESSAGE")
+}
+
+/** 限额查询和附件读取都在提示词派发前，二者失败均不能挂住队首。 */
+internal suspend fun <T> prepareAttachment(load: suspend () -> T): T = try {
+    load()
+} catch (failure: RemoteSessionException) {
+    throw failure.asUnsentAttachmentMessage()
+} catch (failure: RemoteRpcException) {
+    throw failure.asUnsentAttachmentMessage()
+} catch (failure: RemoteProtocolException) {
+    throw failure.asUnsentAttachmentMessage()
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (failure: IllegalStateException) {
+    if (failure.message !in attachmentStateErrors) throw failure
+    throw failure.asUnsentAttachmentMessage()
+} catch (failure: IOException) {
+    throw failure.asUnsentAttachmentMessage()
 }
 
 internal class UnsentQueuedAttachment(
@@ -198,7 +267,7 @@ internal class UnsentQueuedAttachment(
     fun toEvent(occurredAt: Long) = VerifiedConversationEvent.PendingDeliveryUpdated(
         "queue-attachment-not-sent:${message.clientMessageId.value}:${UUID.randomUUID()}", occurredAt,
         PendingDelivery(message.clientMessageId, ConversationId(conversationId), message.text, message.attachmentIds.size,
-            PendingDeliveryState.FAILED, SUBMISSION_NOT_SENT, failure = failure.failure),
+            PendingDeliveryState.FAILED, SUBMISSION_NOT_SENT, failure = failure.failure ?: failure.conversationFailure()),
     )
 }
 
@@ -211,43 +280,41 @@ internal fun OutgoingMessage.queueAdmission(conversationId: String, occurredAt: 
 internal enum class IdentityResolution { PROMPT_FINISHED, TURN_ENDED }
 
 internal class PendingTurn(
-    val message: OutgoingMessage,
-    val members: List<ClientMessageId>,
+    val submission: RemoteSubmission,
     val requestGeneration: String,
     val identityReady: CompletableDeferred<IdentityResolution>,
     var awaitingDispatch: Boolean,
     val attemptId: String,
     val queuedHead: QueuedSubmission?,
 ) {
+    val message get() = submission.message
+    val members = submission.drafts.map { it.clientMessageId }
     var generation = requestGeneration
+    // 只在正文尚未提交时使用，和取消操作一起在会话锁下登记。
+    var preparation: Job? = null
     var cancelledBeforeDispatch = false
     // 已退出活跃跟踪，只保留对原轮次迟到终态的关联。
     var awaitingTerminalEvidence = false
-    val waitingForQueueDispatch get() = queuedHead != null && awaitingDispatch
 
     fun provisionalAcceptance() = MessageAcceptance(message.clientMessageId.value, message.clientMessageId.value,
         requestGeneration, message.delivery, authoritative = false)
 
-    fun consumeQueueHead(batchMembers: MutableMap<String, List<ClientMessageId>>) {
-        val head = queuedHead ?: return
-        if (awaitingDispatch) batchMembers.remove(message.clientMessageId.value, members)
-        head.consume()
-    }
+    fun consumeQueueHead() { queuedHead?.consume() }
 
-    fun canOwn(ended: RemoteFollowTurnEnd): Boolean = !waitingForQueueDispatch &&
+    fun canOwn(ended: RemoteFollowTurnEnd): Boolean = !awaitingDispatch &&
         (generation == ended.generationId || requestGeneration == ended.submittedGenerationId)
 
     fun ownsQueuedDispatch(target: RemoteTimelineProjection): Boolean =
         target.generationId == requestGeneration && target.generationState == GenerationState.QUEUED
 
-    fun shouldDefer(target: RemoteTimelineProjection, cause: Exception): Boolean = waitingForQueueDispatch &&
+    fun shouldDefer(target: RemoteTimelineProjection, cause: Exception): Boolean = awaitingDispatch &&
         (cause.isQueueDispatchDeferred() || !synchronized(target) { ownsQueuedDispatch(target) })
 
     fun blocksTerminal(target: RemoteTimelineProjection, generationId: String, harness: Boolean): Boolean =
-        !waitingForQueueDispatch && (!harness || target.mayOwnTerminal(generation, requestGeneration, generationId))
+        !awaitingDispatch && (!harness || target.mayOwnTerminal(generation, requestGeneration, generationId))
 
     fun settleReceipt(target: RemoteTimelineProjection, rejected: PendingTurn?): RemoteTimelineProjection.TerminalReceipt? {
-        if (waitingForQueueDispatch && !cancelledBeforeDispatch && this !== rejected) return null
+        if (awaitingDispatch && !cancelledBeforeDispatch && this !== rejected) return null
         return target.terminal(generation)
     }
 
@@ -255,13 +322,13 @@ internal class PendingTurn(
 }
 
 internal fun RemoteTimelineProjection.stageRemoteTurn(
-    message: OutgoingMessage, members: List<ClientMessageId>, lifetime: Job, needsPreparation: Boolean, head: QueuedSubmission?,
+    submission: RemoteSubmission, lifetime: Job, needsPreparation: Boolean, head: QueuedSubmission?,
 ): PendingTurn {
-    val request = "request:${message.clientMessageId.value}"
+    val request = "request:${submission.key}"
     val attempt = UUID.randomUUID().toString()
     // 明确未送达的提交沿用原消息身份，已绑定或结束的轮次需要新身份。
     val generation = if (resolveGeneration(request) != request || terminal(request) != null) "$request:$attempt" else request
-    return PendingTurn(message, members, generation, CompletableDeferred(lifetime), needsPreparation || head != null, attempt, head)
+    return PendingTurn(submission, generation, CompletableDeferred(lifetime), needsPreparation || head != null, attempt, head)
 }
 
 /** 未交给传输的预备轮次只撤销自身，不能结算新到的远端轮次。 */
@@ -298,7 +365,7 @@ internal suspend fun PendingTurn.runPrompt(
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: IllegalStateException) {
-        fail(failure)
+        fail(if (failure.message in attachmentStateErrors) failure.asUnsentAttachmentMessage() else failure)
     } catch (failure: IllegalArgumentException) {
         fail(failure)
     } catch (failure: IOException) {
@@ -318,8 +385,7 @@ internal suspend fun RemoteSessionCarrier.dispatchSubmission(
     val client = turn.message.clientMessageId.value
     val queued = turn.queuedHead != null
     // Harness 和 Codex 在 prompt 内仍有挂起准备，由载体在实际派发前复核。
-    val preparesInPrompt = this is HarnessSessionCarrier || this is CodexSessionCarrier
-    if (preparing || this is CodexSessionCarrier || (queued && preparesInPrompt)) {
+    if (preparing) {
         return dispatchPrompt(sessionId, client, content, model, beforeDispatch)
     }
     if (queued || backend == "codex") beforeDispatch()
@@ -395,9 +461,10 @@ private fun RemoteRpcException.promptDeliveryOutcome(): RemoteDeliveryOutcome? =
     deliveryOutcome.takeIf { origin == RemoteRpcFailureOrigin.REMOTE || it != RemoteDeliveryOutcome.REJECTED }
 
 /** 已进入传输且没有明确回执时保留原消息身份。 */
-internal fun PendingTurn.deliveryFailures(id: String, failure: RemotePromptFailure, generationId: String, time: Long) = members.map { member ->
+internal fun PendingTurn.deliveryFailures(id: String, failure: RemotePromptFailure, generationId: String, time: Long) = submission.drafts.map { draft ->
+    val member = draft.clientMessageId
     val phase = if (failure.rejected) "rejected" else "unknown"
     val state = if (failure.rejected) PendingDeliveryState.FAILED else PendingDeliveryState.OUTCOME_UNKNOWN
     VerifiedConversationEvent.PendingDeliveryUpdated(eventId(phase, member), time,
-        PendingDelivery(member, ConversationId(id), message.text, message.attachmentIds.size, state, failure.code, generationId, failure.detail))
+        PendingDelivery(member, ConversationId(id), draft.text, draft.attachmentIds.size, state, failure.code, generationId, failure.detail))
 }

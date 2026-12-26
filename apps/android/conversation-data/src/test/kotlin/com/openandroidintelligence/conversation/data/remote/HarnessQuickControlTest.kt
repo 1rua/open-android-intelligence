@@ -68,7 +68,7 @@ class HarnessQuickControlTest {
             assertEquals(obj(), args)
             frames
         })
-        val plan = listOf(PermissionPresetOption("plan", "Plan"))
+        val plan = listOf(PermissionPresetOption("plan", "Plan"), PermissionPresetOption("custom", "Custom"))
         assertEquals(listOf(
             RemoteQuickControlUpdate.SnapshotUpdated(SessionQuickControlSnapshot(
                 tasks = listOf(SessionTaskItem("0:核对配置", "核对配置", SessionTaskStatus.PENDING, "high")),
@@ -84,9 +84,10 @@ class HarnessQuickControlTest {
         ), HarnessSessionCarrier(channel).observeQuickControl("s1").toList())
     }
 
-    @Test fun `权限目录按需补齐新版投影并过滤自定义选项`() = runTest {
+    @Test fun `权限目录与内联投影均保留自动审批和所有自定义选项`() = runTest {
         val hostOptions = listOf(obj("value" to "plan", "name" to "Plan", "description" to "Read only"),
-            obj("value" to "custom", "name" to "Custom"))
+            obj("value" to "auto", "name" to "Auto"), obj("value" to "custom", "name" to "Custom"),
+            obj("value" to "remote", "name" to "Remote", "description" to "Remote policy"))
         var inline = false
         val calls = mutableListOf<String>()
         val carrier = HarnessSessionCarrier(Channel(call = { endpoint, args ->
@@ -106,7 +107,10 @@ class HarnessQuickControlTest {
                 else -> error("意外的调用 $endpoint")
             }
         }))
-        val expected = SessionPermissionState("plan", listOf(PermissionPresetOption("plan", "Plan", "Read only")), supported = true)
+        val expected = SessionPermissionState("plan", listOf(
+            PermissionPresetOption("plan", "Plan", "Read only"), PermissionPresetOption("auto", "Auto"),
+            PermissionPresetOption("custom", "Custom"), PermissionPresetOption("remote", "Remote", "Remote policy"),
+        ), supported = true)
         assertEquals(expected, carrier.readQuickControlSnapshot("s1").permission)
         // 重读同一会话时即使投影仍只有当前模式，也应复用已取得的目录。
         assertEquals(expected, carrier.readQuickControlSnapshot("s1").permission)
@@ -150,7 +154,9 @@ class HarnessQuickControlTest {
         val options = listOf(PermissionPresetOption("plan", "Plan"))
         assertEquals(SessionPermissionState("read-only", options, supported = true), carrier.selectPermissionPreset("s1", "plan"))
         confirmed = null
-        assertEquals(SessionPermissionState("plan", options, supported = true), carrier.selectPermissionPreset("s1", "plan"))
+        assertEquals("REMOTE_PERMISSION_NOT_CONFIRMED", assertFailsWith<RemoteSessionException> {
+            carrier.selectPermissionPreset("s1", "plan")
+        }.code)
     }
 
     @Test fun `权限命令返回业务拒绝时不报告切换成功`() = runTest {

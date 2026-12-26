@@ -42,7 +42,7 @@ internal fun workbenchAcceptsExecutionRevision(
 internal fun workbenchExecutionPromptConflicts(previous: String?, incoming: String?): Boolean =
     previous != null && !incoming.isNullOrBlank() && previous != incoming
 
-/** 无可用消息锚点时保留独立工具轮，跨轮只能用时间寻找下一条用户分界。 */
+/** 无可用消息锚点时保留独立工具轮，优先按轮次归属与顺序号插入，再回退到时间边界。 */
 internal fun WorkbenchHistoryWindow.insertStandaloneExecution(
     entries: MutableList<TimelineEntry>,
     identity: Pair<String, String>,
@@ -59,8 +59,48 @@ internal fun WorkbenchHistoryWindow.insertStandaloneExecution(
     val timestamp = first.occurredAt?.takeIf { it > 0L } ?: facts.occurredAt
     val key = "execution-fact:$generationId:${first.stepId}"
     val row = buildEntry(key, generationId, ordered, facts, timestamp, terminal, null)
-    val nextTurn = entries.indexOfFirst { it.isUser && timestamp > 0L && it.timestamp > timestamp }
-    entries.add(if (nextTurn >= 0) nextTurn else entries.size, row)
+    entries.add(standaloneInsertionIndex(entries, generationId, first.orderSequence, timestamp), row)
+}
+
+private fun standaloneInsertionIndex(
+    entries: List<TimelineEntry>,
+    generationId: String,
+    stepOrderSequence: Long?,
+    timestamp: Long,
+): Int {
+    val turnStart = entries.indexOfFirst { it.generationId == generationId }
+    if (turnStart >= 0) return indexWithinTurn(entries, turnStart, generationId, stepOrderSequence)
+    indexByOrderSequence(entries, stepOrderSequence)?.let { return it }
+    return indexByTimestampOrLiveBoundary(entries, timestamp)
+}
+
+private fun indexByOrderSequence(entries: List<TimelineEntry>, stepOrderSequence: Long?): Int? {
+    if (stepOrderSequence == null) return null
+    return entries.indexOfFirst { it.orderSequence != null && it.orderSequence > stepOrderSequence }.takeIf { it >= 0 }
+}
+
+private fun indexByTimestampOrLiveBoundary(entries: List<TimelineEntry>, timestamp: Long): Int {
+    if (timestamp > 0L) {
+        return entries.indexOfFirst { it.isUser && it.timestamp > timestamp }.takeIf { it >= 0 } ?: entries.size
+    }
+    // 零时间戳归档工具没有显式锚点时，不越过后续带墙钟时间的实时用户行。
+    return entries.indexOfFirst { it.isUser && it.timestamp > 0L && it.historySequence == null }
+        .takeIf { it >= 0 } ?: entries.size
+}
+
+private fun indexWithinTurn(
+    entries: List<TimelineEntry>,
+    turnStart: Int,
+    generationId: String,
+    stepOrderSequence: Long?,
+): Int {
+    val turnEnd = ((turnStart + 1) until entries.size)
+        .firstOrNull { entries[it].isUser && entries[it].generationId != generationId } ?: entries.size
+    if (stepOrderSequence == null) return turnEnd
+    return (turnStart until turnEnd).firstOrNull { idx ->
+        val seq = entries[idx].orderSequence
+        seq != null && seq > stepOrderSequence
+    } ?: turnEnd
 }
 
 /** 原生工具是独立的展示事实，版本号与正文版本各自维护。 */
