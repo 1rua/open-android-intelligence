@@ -147,13 +147,12 @@ private fun WorkbenchSession.buildCheckpoint(): WorkbenchCheckpoint {
         draftExplicit=deferred?.draftExplicit ?: true,draftVersion=ui.draftVersion,
         composerDrafts=composerDrafts.values.toList(),
         pendingSubmissions=savedPendingSubmissions(),
-        localRecoveryDrafts = localSendRecovery.savedDrafts(scopeFactory()))
+        localRecoveryDrafts = localSendRecovery.savedDrafts(scopeFactory()),
+        failedDraftCreations = savedFailedDraftCreations())
 }
 
 private fun WorkbenchSession.savedPendingSubmissions(): List<SavedSubmission> =
-    (waitingAttachmentSubmissions.values.map { it.submission } +
-        recoveredAttachmentSubmissions.values +
-        failedDraftCreations.values.map { it.submission })
+    (waitingAttachmentSubmissions.values.map { it.submission } + recoveredAttachmentSubmissions.values)
         .distinctBy { it.clientMessageId }.mapNotNull(DraftSubmission::toSavedSubmission)
 
 private fun WorkbenchSession.retainedDeferredDraft(ui: WorkbenchUiState): WorkbenchCheckpoint? =

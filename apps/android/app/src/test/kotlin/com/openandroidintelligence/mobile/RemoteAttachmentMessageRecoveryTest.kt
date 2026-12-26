@@ -58,6 +58,161 @@ class RemoteAttachmentMessageRecoveryTest {
         override suspend fun close() = Unit
     }
 
+    @Test fun `真实ACP仓储下超长文本与超限图片经加密镜像重开后再试仍保持FAILED与未派发事实`() = runTest {
+        val scenario = AcpValidationScenario(this)
+        val (textClient, imgClient) = scenario.submitOversizedPairAndRetry()
+        scenario.reopenAndVerify(textClient, imgClient)
+    }
+
+    private inner class AcpValidationScenario(private val test: TestScope) {
+        private val context = ApplicationProvider.getApplicationContext<Application>()
+        private val scope = ConversationScope("acp_unsent_validation", "endpoint", "account", "install")
+        private val key = object : AesGcmKeyProvider {
+            override fun getOrCreate() = SecretKeySpec(ByteArray(32) { 75 }, "AES")
+            override fun delete() = Unit
+        }
+        private val sessionId = "acp-session"
+        private val local = RemoteLocalIds.encode(sessionId)
+        private val promptCalls = mutableListOf<String>()
+        private val dispatcher = UnconfinedTestDispatcher(test.testScheduler)
+        private val acpChannel = object : RemoteRpcChannel {
+            override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "acp-c", 1)
+            override val capabilities = setOf("agent.acp.v1", "agent.acp.hermes.v1")
+            override val events = MutableSharedFlow<RemoteRpcEvent>()
+            override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
+                val acpMethod = JsonFields.string(params, "method")
+                if (acpMethod == "session/prompt") promptCalls += requestId
+                return when (acpMethod) {
+                    "session/list" -> obj("items" to listOf(obj("sessionId" to sessionId, "title" to "ACP", "updatedAt" to 1L)))
+                    "session/load" -> obj("sessionId" to sessionId)
+                    else -> obj()
+                }
+            }
+            override suspend fun close() = Unit
+        }
+        private val endpoint = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(acpChannel.scope.origin), "account", "host", BackendId("hermes"), "ws")
+        private val oversizedBase64 = java.util.Base64.getEncoder().encodeToString(ByteArray(8 * 1024 * 1024 + 1))
+        private val repository = RemoteConversationRepository(
+            carrier = AcpSessionCarrier(acpChannel, "hermes"),
+            workspace = RemoteWorkspace(AgentEndpoint(endpoint, "工作区"), "/ws"),
+            parentScope = test.backgroundScope,
+            activeConversationId = { local },
+            attachmentContent = { _, _ -> listOf(obj("type" to "image", "mimeType" to "image/png", "data" to oversizedBase64)) },
+        )
+        private val hugeDraft = AttachmentDraft(AttachmentDraftId("img_huge"), "huge.png", "image/png",
+            sizeBytes = 8L * 1024 * 1024 + 1, sha256 = "sha256:" + "a".repeat(64), state = AttachmentState.VERIFIED)
+        private val coord = object : AttachmentDraftCoordinator {
+            private val state = MutableStateFlow(AttachmentDraftState(hugeDraft.id, AttachmentState.VERIFIED, progress = 1f))
+            override suspend fun prepare(selection: LocalAttachmentSelection) = hugeDraft
+            override suspend fun armSubmission(draftId: String, revision: Long) = PendingSubmissionIntent(
+                SubmitIntentId("i_$draftId"), ClientMessageId("c_$draftId"), revision, "")
+            override suspend fun cancelSubmission(intentId: String) = CancelSubmissionResult(true)
+            override fun observe(draftId: String): Flow<AttachmentDraftState> = state
+            override fun retry(draftId: String) = Unit
+            override suspend fun discard(draftId: String) = Unit
+            override suspend fun releaseAfterSubmit(draftId: String) = Unit
+            override fun remoteAttachmentId(draftId: String) = "remote_$draftId"
+            override fun restoredDrafts() = listOf(hugeDraft)
+            override suspend fun archiveSubmitted(conversationId: String, draftId: String, media: HistoricalMediaPort) = Unit
+            override suspend fun retrySubmittedSource(conversationId: String, draftId: String, media: HistoricalMediaPort) = hugeDraft
+        }
+
+        private fun openController(mirror: EncryptedConversationMirror) = WorkbenchController(
+            test, repository, object : AgentCommandCatalogRepository {
+                override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("v1"), emptyList())
+            }, { scope }, attachmentCoordinator = coord, persistence = mirror, persistenceDispatcher = dispatcher,
+            media = EncryptedHistoryMediaCache(context, scope, keyProvider = key),
+            replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false),
+        )
+
+        suspend fun submitOversizedPairAndRetry(): Pair<String, String> {
+            val mirror = EncryptedConversationMirror(context, scope, key, dispatcher)
+            val ctrl = openController(mirror)
+            try {
+                test.runCurrent(); ctrl.openThread(local); test.runCurrent()
+                ctrl.editDraft("a".repeat(262_145))
+                val textClient = requireNotNull(ctrl.enqueueDraft())
+                test.runCurrent()
+                ctrl.editDraft("")
+                ctrl.addAttachment(LocalAttachmentSelection("huge.png", "image/png", AttachmentContentSource { ByteArrayInputStream(byteArrayOf(1)) }))
+                test.runCurrent()
+                val imgClient = requireNotNull(ctrl.enqueueDraft())
+                test.runCurrent()
+                ctrl.retryPendingSubmissions()
+                test.advanceTimeBy(1_000L); test.runCurrent()
+                ctrl.closeAndAwait()
+                return textClient to imgClient
+            } finally {
+                mirror.closeStore()
+            }
+        }
+
+        suspend fun reopenAndVerify(textClient: String, imgClient: String) {
+            val mirror = EncryptedConversationMirror(context, scope, key, dispatcher)
+            val ctrl = openController(mirror)
+            try {
+                test.runCurrent(); ctrl.openThread(local); test.runCurrent()
+                ctrl.retryPendingSubmissions()
+                test.advanceTimeBy(1_000L); test.runCurrent()
+                val atoms = mirror.loadSendAtoms(local).associateBy { it.clientMessageId.value }
+                val textAtom = atoms.getValue(textClient)
+                val imgAtom = atoms.getValue(imgClient)
+                assertEquals(LocalSubmissionState.FAILED, textAtom.submissionState)
+                assertEquals("MESSAGE_TEXT_TOO_LONG", textAtom.submissionErrorCode)
+                assertTrue(textAtom.confirmedNotDelivered)
+                assertEquals(LocalSubmissionState.FAILED, imgAtom.submissionState)
+                assertEquals("IMAGE_TOO_LARGE", imgAtom.submissionErrorCode)
+                assertTrue(imgAtom.confirmedNotDelivered)
+                assertFalse(ctrl.state.value.hasUnknownSubmissionOutcome)
+                assertTrue("校验未通过的提交不得发出任何 session/prompt", promptCalls.isEmpty())
+                ctrl.closeAndAwait()
+            } finally {
+                repository.close()
+                mirror.closeStore()
+            }
+        }
+    }
+
+    @Test fun `多条失败原稿经真实加密镜像saveCheckpoint和load重开后全部保留且兼容旧快照`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val scope = ConversationScope("failed_draft_mirror_roundtrip", "endpoint", "account", "install")
+        val key = object : AesGcmKeyProvider {
+            override fun getOrCreate() = SecretKeySpec(ByteArray(32) { 76 }, "AES")
+            override fun delete() = Unit
+        }
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val failedA = SavedFailedDraftCreation(
+            submission = SavedSubmission("原稿甲", listOf("att_a"), 1L, null, "cm_a"),
+            attachments = listOf(AttachmentDraft(AttachmentDraftId("att_a"), "a.png", "image/png", 9L, "sha256:" + "1".repeat(64), AttachmentState.VERIFIED)),
+            errorCode = "RPC_TIMEOUT", targetFolderId = "work", creationClientId = "cconv_old_a",
+        )
+        val failedB = SavedFailedDraftCreation(
+            submission = SavedSubmission("原稿乙", emptyList(), 2L, null, "cm_b"),
+            attachments = emptyList(), errorCode = "CREATE_REJECTED", targetFolderId = "home", creationClientId = "cconv_old_b",
+        )
+        val mirror1 = EncryptedConversationMirror(context, scope, key, dispatcher)
+        mirror1.saveCheckpoint(WorkbenchCheckpoint(emptyList(), null, "", emptyList(), emptyMap(), "", 0L,
+            emptyList(), null, emptySet(), emptySet(), failedDraftCreations = listOf(failedA, failedB)))
+        mirror1.closeStore()
+
+        val mirror2 = EncryptedConversationMirror(context, scope, key, dispatcher)
+        val loaded = requireNotNull(mirror2.load())
+        assertEquals(listOf(failedA, failedB), loaded.failedDraftCreations)
+        assertTrue(loaded.pendingSubmissions.isEmpty())
+
+        // 旧检查点缺少 failedDraftCreations 字段时须向后兼容为空列表。
+        val legacyDoc = Json.canonical(Json.of(mapOf("version" to 3, "threads" to emptyList<Any>(), "threadId" to null,
+            "title" to "", "messages" to emptyList<Any>(), "revisions" to emptyMap<String, Any>(), "draft" to "",
+            "draftRevision" to 0L, "attachments" to emptyList<Any>(), "submission" to null, "renamed" to emptyList<Any>(),
+            "events" to emptyList<Any>(), "batches" to emptyList<Any>()))).toByteArray()
+        mirror2.documents.write("workbench", legacyDoc)
+        mirror2.closeStore()
+
+        val mirror3 = EncryptedConversationMirror(context, scope, key, dispatcher)
+        assertTrue(requireNotNull(mirror3.load()).failedDraftCreations.isEmpty())
+        mirror3.closeStore()
+    }
+
     private suspend fun assertUnsentUpload(repository: RemoteConversationRepository, thread: String, message: OutgoingMessage): String {
         val failure = try {
             repository.submitMessage(thread, message)

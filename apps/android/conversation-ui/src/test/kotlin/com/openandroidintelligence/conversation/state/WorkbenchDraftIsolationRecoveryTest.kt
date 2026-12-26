@@ -86,7 +86,9 @@ class WorkbenchDraftIsolationRecoveryTest {
             runCurrent()
 
             // 必须创建两个独立会话，甲乙各自发进自己的会话且互不串扰。
-            assertEquals("甲乙两份草稿必须创建两个独立会话", 2, repo.creations.distinct().size)
+            assertEquals("甲乙两份草稿必须创建两个独立会话", 2, (repo.creations + repo.isolatedCreations).distinct().size)
+            assertEquals("乙走共享草稿创建", 1, repo.creations.size)
+            assertEquals("甲必须走独立建会话接口", 1, repo.isolatedCreations.size)
             assertEquals("必须恰好发送两条消息", 2, repo.sentMessages.size)
             val sentA = repo.sentMessages.single { it.second.clientMessageId.value == clientA }
             val sentB = repo.sentMessages.single { it.second.clientMessageId.value == clientB }
@@ -133,12 +135,19 @@ class WorkbenchDraftIsolationRecoveryTest {
             assertEquals("会话乙正在编辑的草稿", controller.state.value.draft)
             assertTrue(controller.state.value.notice.orEmpty().startsWith("CONVERSATION_CREATE_FAILED:"))
 
-            // 甲的原稿必须被持久化保存，且回到新建页后可见可恢复。
+            // 甲的原稿必须独立落盘到 failedDraftCreations，不再混入 pendingSubmissions。
             assertTrue(
-                "切走后被拒的纯文字首发原稿必须保存于待提交记录中",
-                store.checkpoint?.pendingSubmissions?.any {
-                    it.clientMessageId == clientA && it.text == "草稿甲重要正文" && it.conversationId == null
+                "切走后被拒的纯文字首发原稿必须保存于 failedDraftCreations 中",
+                store.checkpoint?.failedDraftCreations?.any {
+                    it.submission.clientMessageId == clientA &&
+                        it.submission.text == "草稿甲重要正文" &&
+                        it.submission.conversationId == null &&
+                        it.creationClientId == repo.creations.single()
                 } == true,
+            )
+            assertFalse(
+                "failedDraftCreations 不得混入 pendingSubmissions 避免重启互覆",
+                store.checkpoint?.pendingSubmissions?.any { it.clientMessageId == clientA } == true,
             )
             controller.startDraftThread()
             runCurrent()
@@ -238,6 +247,63 @@ class WorkbenchDraftIsolationRecoveryTest {
         }
     }
 
+    @Test
+    fun `多条切走失败草稿独立落盘重启后全部保留且重试沿用原创建号调用独立创建`() = runTest {
+        val repo = LazyCreationRepo()
+        val store = MemoryStore()
+        val first = newController(repo, upload = null, store = store)
+        val capturedA: Pair<String, String>
+        val capturedB: Pair<String, String>
+        try {
+            runCurrent()
+            capturedA = captureFailedDraft(first, repo, "work", "失败原稿甲")
+            capturedB = captureFailedDraft(first, repo, "home", "失败原稿乙")
+        } finally {
+            first.close()
+        }
+        val (clientA, creationA) = capturedA
+        val (clientB, creationB) = capturedB
+        assertEquals(2, store.checkpoint?.failedDraftCreations?.size)
+        assertTrue(store.checkpoint?.pendingSubmissions.orEmpty().none { it.conversationId == null })
+
+        val restarted = newController(repo, upload = null, store = store)
+        try {
+            runCurrent()
+            assertEquals(listOf(clientA, clientB), restarted.state.value.failedDraftCreations.map { it.clientMessageId })
+            restarted.editDraft("当前新建页草稿")
+            runCurrent()
+            restarted.retryFailedDraftCreation(clientA)
+            runCurrent()
+            assertEquals("当前新建页草稿", restarted.state.value.draft)
+            assertEquals(listOf(creationA), repo.isolatedCreations)
+            assertEquals(listOf(clientB), restarted.state.value.failedDraftCreations.map { it.clientMessageId })
+            assertEquals(listOf(creationB), store.checkpoint?.failedDraftCreations?.mapNotNull { it.creationClientId })
+        } finally {
+            restarted.close()
+        }
+    }
+
+    private fun TestScope.captureFailedDraft(
+        controller: WorkbenchController,
+        repo: LazyCreationRepo,
+        folderId: String,
+        text: String,
+    ): Pair<String, String> {
+        val gate = CompletableDeferred<Unit>()
+        repo.pauseNextCreate = gate
+        repo.failNextCreate = true
+        controller.startDraftThread(folderId)
+        controller.editDraft(text)
+        val clientId = requireNotNull(controller.enqueueDraft())
+        runCurrent()
+        val creationId = repo.creations.last()
+        controller.openThread("conv_existing")
+        runCurrent()
+        gate.complete(Unit)
+        runCurrent()
+        return clientId to creationId
+    }
+
     private fun sampleSelection() = LocalAttachmentSelection(
         filename = "draft-a.png",
         mediaType = "image/png",
@@ -303,6 +369,7 @@ class WorkbenchDraftIsolationRecoveryTest {
 
     private class LazyCreationRepo : ConversationRepository {
         val creations = mutableListOf<String>()
+        val isolatedCreations = mutableListOf<String>()
         val sentMessages = mutableListOf<Pair<String, OutgoingMessage>>()
         var pauseNextCreate: CompletableDeferred<Unit>? = null
         var failNextCreate = false
@@ -318,7 +385,15 @@ class WorkbenchDraftIsolationRecoveryTest {
 
         override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation {
             creations += clientConversationId
-            val index = creations.size
+            return finishCreation(creations.size + isolatedCreations.size)
+        }
+
+        override suspend fun createIsolatedConversation(scope: ConversationScope, clientConversationId: String): Conversation {
+            isolatedCreations += clientConversationId
+            return finishCreation(creations.size + isolatedCreations.size)
+        }
+
+        private suspend fun finishCreation(index: Int): Conversation {
             val gate = pauseNextCreate
             pauseNextCreate = null
             gate?.await()

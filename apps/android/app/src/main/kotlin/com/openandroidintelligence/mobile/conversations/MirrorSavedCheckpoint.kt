@@ -76,6 +76,7 @@ internal fun EncryptedConversationMirror.writeCheckpoint(checkpoint: WorkbenchCh
             "text" to draft.text,"revision" to draft.revision,"explicit" to draft.explicit,"attachments" to draft.attachments.map(::encodeCheckpointAttachment)) },
         "pendingSubmissions" to checkpoint.pendingSubmissions.map(::encodeSavedSubmission),
         "localRecoveryDrafts" to checkpoint.localRecoveryDrafts.map(::encodeLocalRecoveryDraft),
+        "failedDraftCreations" to checkpoint.failedDraftCreations.map(::encodeFailedDraftCreation),
         "attachments" to checkpoint.attachments.map(::encodeCheckpointAttachment),"renamed" to checkpoint.renamedThreads.toList(),
         "events" to checkpoint.eventIds.toList(),"batches" to checkpoint.batches.map { b -> mapOf("batchId" to b.batchId,"conversationId" to b.conversationId,"sealed" to b.sealed,"members" to b.messages.map { cleanOutgoing(b.conversationId,it) }.map { m -> mapOf("id" to m.clientMessageId.value,"text" to m.text,"attachmentIds" to m.attachmentIds,"command" to m.command?.let { parts(listOf(it)).single() }) }) },"submission" to s?.let(::encodeSavedSubmission))))
 }

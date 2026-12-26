@@ -54,6 +54,7 @@
     <string name="conv_composer_delivery_failed">发送失败</string>
     <string name="conv_composer_delivery_unknown">发送结果未知，不会自动重发</string>
     <string name="conv_composer_delivery_retry">重试</string>
+    <string name="conv_composer_delivery_restore">取回</string>
     <string name="conv_composer_batch_empty_msg">（空消息）</string>
     <string name="conv_composer_batch_waiting">%1$d 条 · 等待合并</string>
     <string name="conv_attachment_sheet_title">添加到当前对话</string>

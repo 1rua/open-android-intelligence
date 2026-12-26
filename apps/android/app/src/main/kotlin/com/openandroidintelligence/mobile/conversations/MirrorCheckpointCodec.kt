@@ -37,6 +37,7 @@ internal fun decodeWorkbenchCheckpoint(
         composerDrafts = JsonFields.objects(doc, "composerDrafts").map(::decodeDraft),
         pendingSubmissions = JsonFields.objects(doc, "pendingSubmissions").map(::decodeSubmission),
         localRecoveryDrafts = JsonFields.objects(doc, "localRecoveryDrafts").map(::decodeLocalRecoveryDraft),
+        failedDraftCreations = JsonFields.objects(doc, "failedDraftCreations").map(::decodeFailedDraftCreation),
     )
 }
 
@@ -60,6 +61,14 @@ internal fun encodeLocalRecoveryDraft(draft: SavedLocalRecoveryDraft) = mapOf("c
     "clientMessageId" to draft.clientMessageId, "text" to draft.text, "revision" to draft.revision,
     "attachments" to draft.attachments.map(::encodeCheckpointAttachment))
 
+internal fun encodeFailedDraftCreation(item: SavedFailedDraftCreation) = mapOf(
+    "submission" to encodeSavedSubmission(item.submission),
+    "attachments" to item.attachments.map(::encodeCheckpointAttachment),
+    "errorCode" to item.errorCode,
+    "targetFolderId" to item.targetFolderId,
+    "creationClientId" to item.creationClientId,
+)
+
 internal fun encodeCheckpointAttachment(a: AttachmentDraft) = mapOf("id" to a.id.value, "name" to a.filename, "mediaType" to a.mediaType,
     "size" to a.sizeBytes, "sha256" to a.sha256, "state" to a.state.name)
 
@@ -73,6 +82,15 @@ private fun decodeSubmission(doc: JsonValue.JObject) = SavedSubmission(
 private fun decodeLocalRecoveryDraft(doc: JsonValue.JObject) = SavedLocalRecoveryDraft(
     required(doc, "conversationId"), required(doc, "clientMessageId"), required(doc, "text"),
     JsonFields.long(doc, "revision") ?: 0L, JsonFields.objects(doc, "attachments").map(::decodeCheckpointAttachment),
+)
+
+private fun decodeFailedDraftCreation(doc: JsonValue.JObject) = SavedFailedDraftCreation(
+    submission = JsonFields.obj(JsonFields.field(doc, "submission"))?.let(::decodeSubmission)
+        ?: error("MIRROR_CORRUPTED"),
+    attachments = JsonFields.objects(doc, "attachments").map(::decodeCheckpointAttachment),
+    errorCode = required(doc, "errorCode"),
+    targetFolderId = JsonFields.string(doc, "targetFolderId"),
+    creationClientId = JsonFields.string(doc, "creationClientId"),
 )
 
 private fun decodeBatch(doc: JsonValue.JObject) = SavedBatch(

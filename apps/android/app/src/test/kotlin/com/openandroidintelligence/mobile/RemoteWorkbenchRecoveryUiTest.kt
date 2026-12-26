@@ -5,15 +5,25 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.test.*
-import com.openandroidintelligence.conversation.remote.BackendId
-import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
-import com.openandroidintelligence.conversation.state.Loadable
+import com.openandroidintelligence.conversation.data.remote.*
+import com.openandroidintelligence.conversation.model.*
+import com.openandroidintelligence.conversation.ports.*
+import com.openandroidintelligence.conversation.remote.*
+import com.openandroidintelligence.conversation.state.*
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.conversation.workbench.WorkspaceConversationBrowser
+import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
+import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.remote.runtime.RemoteDataConnectionClosure
+import com.openandroidintelligence.gateway.schema.*
+import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
 import com.openandroidintelligence.ui.resources.R as UiR
+import java.io.ByteArrayInputStream
 import java.time.Duration
+import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.test.*
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -116,6 +126,215 @@ class RemoteWorkbenchRecoveryUiTest : RemoteWorkspaceUiFixture() {
         } finally {
             gate.complete(Unit)
             account.beforeConnect = {}
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun `真实仓储下甲带准备中附件切走且乙暂停创建时甲走独立建会话不偷乙预选`() = runTest {
+        val harness = RealHarnessHarness(this, "iso_late_attachment")
+        val upload = MutableStateFlow(AttachmentDraftState(AttachmentDraftId("img_late"), AttachmentState.LOCAL_PREPARING))
+        val coord = object : AttachmentDraftCoordinator {
+            val draft = AttachmentDraft(AttachmentDraftId("img_late"), "a.png", "image/png", 3L,
+                "sha256:" + "0".repeat(64), AttachmentState.LOCAL_PREPARING)
+            override suspend fun prepare(selection: LocalAttachmentSelection) = draft
+            override suspend fun armSubmission(draftId: String, revision: Long) = PendingSubmissionIntent(
+                SubmitIntentId("i_$draftId"), ClientMessageId("c_$draftId"), revision, "")
+            override suspend fun cancelSubmission(intentId: String) = CancelSubmissionResult(true)
+            override fun observe(draftId: String): Flow<AttachmentDraftState> = upload
+            override fun retry(draftId: String) = Unit
+            override suspend fun discard(draftId: String) = Unit
+            override suspend fun releaseAfterSubmit(draftId: String) = Unit
+            override fun remoteAttachmentId(draftId: String) = "remote_$draftId"
+        }
+        val controller = harness.newController(coord)
+        try {
+            runCurrent()
+            controller.startDraftThread()
+            controller.addAttachment(LocalAttachmentSelection("a.png", "image/png", AttachmentContentSource { ByteArrayInputStream(byteArrayOf(1, 2, 3)) }))
+            runCurrent()
+            controller.editDraft("甲带图")
+            val clientA = requireNotNull(controller.enqueueDraft())
+            runCurrent()
+            assertEquals(0, harness.createdSessions.size)
+
+            // 切走新建乙，选择 workspace-write，并暂停乙的 session/create。
+            val secondGate = CompletableDeferred<Unit>()
+            harness.pauseNextCreate = secondGate
+            controller.startDraftThread()
+            harness.selectDraftPermission("workspace-write")
+            controller.editDraft("乙文字")
+            val clientB = requireNotNull(controller.enqueueDraft())
+            runCurrent()
+            assertEquals("乙创建未触发，state=${controller.state.value.notice} composer=${controller.state.value.composer} perm=${harness.repository.metadata.draftPermission}", 1, harness.createCalls.get())
+
+            // 乙创建仍挂起时，甲图片校验完成：甲必须走 createIsolatedConversation 独立建会话且不得偷乙预选。
+            upload.value = AttachmentDraftState(AttachmentDraftId("img_late"), AttachmentState.VERIFIED, progress = 1f)
+            runCurrent()
+            val sessionA = harness.createdSessions.first { it != harness.pausedSessionId }
+            assertTrue("乙暂停期间甲应已独立建成会话", harness.createdSessions.size >= 1)
+            assertTrue("甲不得偷走乙的权限预选", harness.permissionCommands.none { it.first == sessionA })
+
+            secondGate.complete(Unit)
+            runCurrent()
+            val sessionB = harness.pausedSessionId!!
+            assertTrue(harness.permissionCommands.any { it == (sessionB to "/permission workspace-write") })
+            assertEquals(2, harness.prompts.size)
+            assertTrue(harness.prompts.any { it.first == sessionA && it.second == clientA })
+            assertTrue(harness.prompts.any { it.first == sessionB && it.second == clientB })
+            controller.closeAndAwait()
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun `真实仓储下甲选readOnly首发后切走遇RPC_TIMEOUT乙改选后重试甲仍先发readOnly`() = runTest {
+        val harness = RealHarnessHarness(this, "readonly_timeout_retry")
+        val controller = harness.newController(null)
+        try {
+            runCurrent()
+            val gate = CompletableDeferred<Unit>()
+            harness.pauseNextCreate = gate
+            harness.failNextCreate = RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN)
+            controller.startDraftThread()
+            harness.selectDraftPermission("read-only")
+            controller.editDraft("甲只读首发")
+            val clientA = requireNotNull(controller.enqueueDraft())
+            runCurrent()
+
+            // 切走新建乙并选择其他权限，再放行甲遭遇 RPC_TIMEOUT。
+            controller.startDraftThread()
+            harness.selectDraftPermission("workspace-write")
+            controller.editDraft("乙草稿内容")
+            gate.complete(Unit)
+            runCurrent()
+
+            val failed = controller.state.value.failedDraftCreations.single()
+            assertEquals(clientA, failed.clientMessageId)
+            val savedFailed = harness.mirror.load()!!.failedDraftCreations.single()
+            assertNotNull("必须保留甲的原创建号", savedFailed.creationClientId)
+            assertEquals("乙的预选不得被甲覆盖", "workspace-write", harness.repository.metadata.draftPermission?.currentPreset)
+
+            // 重试甲时须沿用原创建号，在真实仓储中恢复 read-only 并先发 /permission read-only。
+            controller.retryFailedDraftCreation(clientA)
+            runCurrent()
+            assertEquals("乙草稿内容", controller.state.value.draft)
+            assertEquals("workspace-write", harness.repository.metadata.draftPermission?.currentPreset)
+            val sessionA = harness.createdSessions.single()
+            val permIndex = harness.events.indexOfFirst { it == "perm:$sessionA:/permission read-only" }
+            val promptIndex = harness.events.indexOfFirst { it == "prompt:$sessionA:$clientA" }
+            assertTrue("重试甲必须先发 /permission read-only，实际事件：${harness.events}", permIndex in 0 until promptIndex)
+            controller.closeAndAwait()
+        } finally {
+            harness.close()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private inner class RealHarnessHarness(private val test: TestScope, profile: String) {
+        private val scope = ConversationScope(profile, "endpoint", "account", "install")
+        private val key = object : AesGcmKeyProvider {
+            override fun getOrCreate() = SecretKeySpec(ByteArray(32) { 77 }, "AES")
+            override fun delete() = Unit
+        }
+        val events = mutableListOf<String>()
+        val createdSessions = mutableListOf<String>()
+        val permissionCommands = mutableListOf<Pair<String, String>>()
+        val prompts = mutableListOf<Pair<String, String>>()
+        val createCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        var pausedSessionId: String? = null
+        var pauseNextCreate: CompletableDeferred<Unit>? = null
+        var failNextCreate: Throwable? = null
+        val savedSelections = mutableMapOf<String, RemoteDraftSettings.Selection>()
+        val draftSettings = RemoteDraftSettings(object : RemoteDraftSettings.Storage {
+            override suspend fun load() = savedSelections.toMap()
+            override suspend fun save(records: Map<String, RemoteDraftSettings.Selection>) {
+                savedSelections.clear(); savedSelections.putAll(records)
+            }
+        })
+        private val channel = object : RemoteRpcChannel {
+            override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "h-conn-$profile", 1)
+            override val capabilities = setOf("harness.remote.v3")
+            override val events = emptyFlow<RemoteRpcEvent>()
+            override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
+                if (method != "harness.remote.call") return Json.of(emptyMap<String, Any>())
+                val endpoint = JsonFields.string(params, "endpoint")
+                val args = JsonFields.obj(JsonFields.field(JsonFields.obj(JsonFields.field(params, "payload")), "args"))
+                return Json.of(mapOf("ok" to true, "value" to handleHarness(endpoint, args)))
+            }
+            private suspend fun handleHarness(endpoint: String?, args: JsonValue.JObject?): Any = when (endpoint) {
+                "session/list" -> mapOf("items" to emptyList<Any>())
+                "session/create" -> {
+                    val idx = createCalls.incrementAndGet()
+                    val sid = "hs-$idx"
+                    val gate = pauseNextCreate.also { pauseNextCreate = null }
+                    if (gate != null) { pausedSessionId = sid; gate.await() }
+                    failNextCreate?.let { failNextCreate = null; throw it }
+                    createdSessions += sid
+                    mapOf("sessionId" to sid, "title" to "会话$idx", "createdAt" to idx.toLong(), "updatedAt" to idx.toLong())
+                }
+                "commands/execute" -> {
+                    val sid = JsonFields.string(args, "agentId")!!
+                    val line = JsonFields.string(args, "line")!!
+                    permissionCommands += sid to line
+                    this@RealHarnessHarness.events += "perm:$sid:$line"
+                    mapOf("result" to mapOf("kind" to "success", "currentValue" to line.removePrefix("/permission ")))
+                }
+                "session/projections" -> mapOf("kind" to "sequenced", "asOfSeq" to 1, "values" to emptyMap<String, Any>())
+                "session/prompt" -> {
+                    val req = JsonFields.obj(JsonFields.field(args, "request"))
+                    val sid = JsonFields.string(req, "sessionId")!!
+                    val rid = JsonFields.string(req, "requestId")!!
+                    prompts += sid to rid
+                    this@RealHarnessHarness.events += "prompt:$sid:$rid"
+                    mapOf("accepted" to true)
+                }
+                else -> emptyMap<String, Any>()
+            }
+            override suspend fun close() = Unit
+        }
+        val carrier = HarnessSessionCarrier(channel)
+        private val ep = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin), "account", "host", BackendId("harness"), "ws")
+        val repository = RemoteConversationRepository(
+            carrier = carrier,
+            workspace = RemoteWorkspace(AgentEndpoint(ep, "工作区"), "/ws"),
+            parentScope = test.backgroundScope,
+            activeConversationId = { null },
+            attachmentContent = { _, _ -> listOf(Json.of(mapOf("type" to "text", "text" to "[img]")) as JsonValue.JObject) },
+            draftSettings = draftSettings,
+        )
+        val mirror = EncryptedConversationMirror(context, scope, key, UnconfinedTestDispatcher(test.testScheduler))
+
+        init {
+            repository.metadata.rememberPermission(
+                SessionPermissionState(
+                    options = listOf(PermissionPresetOption("read-only", "只读"), PermissionPresetOption("workspace-write", "读写")),
+                    supported = true,
+                ),
+            )
+        }
+
+        fun selectDraftPermission(preset: String) = repository.metadata.selectDraftPermission(preset)
+
+        fun newController(coord: AttachmentDraftCoordinator?): WorkbenchController {
+            val wrapped = object : ConversationRepository by repository, GenerationTracker by repository,
+                EventCommitBarrier by repository, MessageOutcomeQuery by repository, DraftCreationSource {
+                override fun enterDraft(discardPrevious: Boolean) = repository.metadata.enterDraft(discardPrevious)
+                override fun reserveDraftCreation(stillOwnsDraft: () -> Boolean) =
+                    repository.reserveDraftCreation(stillOwnsDraft = stillOwnsDraft)
+            }
+            val dispatcher = UnconfinedTestDispatcher(test.testScheduler)
+            return WorkbenchController(test, wrapped, object : AgentCommandCatalogRepository {
+                override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("v1"), emptyList())
+            }, { scope }, attachmentCoordinator = coord, persistence = mirror, persistenceDispatcher = dispatcher,
+                lazyDraftCreation = true, restoreLastThread = false, replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false))
+        }
+
+        suspend fun close() {
+            repository.close()
+            mirror.closeStore()
         }
     }
 }

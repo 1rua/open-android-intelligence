@@ -82,22 +82,14 @@ private class SubmissionAttempt(
     private val sourceEpoch = session.threadEpoch
     // 在派发协程与首发建会话协程排队前先捕获当前目录版本，防止 bindFirstMessage 重置目录为 Loading。
     private val initialCommand = resolveSubmittedCommand(submission.text, session.mutableState.value.catalog)
-    // 在派发协程排队前固定本次首发；已切离原草稿的晚到附件只能独立创建，不能复用另一份草稿的 bootstrapJob。
-    private val creation = when {
-        submission.conversationId != null || submission.isolatedThreadEpoch != null -> null
-        session.lazyDraftCreation && submission.usesCurrentDraftCreation(session.activeThreadId, session.threadEpoch) ->
-            session.bootstrapConversationForFirstMessage(
-                optimisticEntry = submission.optimisticEntry,
-                sourceEpoch = requireNotNull(submission.draftSourceEpoch),
-                targetFolderId = submission.draftTargetFolderId,
-            )
-        submission.draftSourceEpoch != null && submission.draftSourceEpoch != session.threadEpoch ->
-            session.createIsolatedConversationAsync(submission.draftTargetFolderId)
-        else -> null
-    }
+    // 在派发协程排队前固定本次首发与创建请求号容器；离页重试与晚到附件走独立创建。
+    private val creationAttemptRef = CreationAttemptRef()
+    private val creation = resolveSubmissionCreation(session, submission, creationAttemptRef)
     private var localEntryKey = submission.optimisticEntry?.key
     private var sendTarget = submission.conversationId
     private var draftWasCleared = submission.optimisticEntry != null
+    private var recoveringAttachments = false
+    private var confirmedUnsentBeforeRetry: LocalSendAtom? = null
 
     suspend fun dispatch() = with(session) {
         try {
@@ -159,13 +151,15 @@ private class SubmissionAttempt(
     private suspend fun resolveUnboundTarget(): String = with(session) {
         if (submission.usesCurrentDraftCreation(activeThreadId, threadEpoch)) {
             bootstrapConversationForFirstMessage(
-                submission.optimisticEntry,
-                sourceEpoch = submission.draftSourceEpoch ?: threadEpoch,
-                targetFolderId = submission.draftTargetFolderId,
+                submission.optimisticEntry, sourceEpoch = submission.draftSourceEpoch ?: threadEpoch,
+                targetFolderId = submission.draftTargetFolderId, attemptRef = creationAttemptRef,
             ).await().getOrThrow()
         } else {
-            // 已切离原空白页或无创建归属的提交走专属独立创建，不能借用当前会话或他人创建意图。
-            createGatewayConversation(folderId = submission.draftTargetFolderId, isolated = true).id.value.also { refreshThreads() }
+            // 已切离原空白页、携带原创建号或无创建归属的提交走专属独立创建，不能借用他人创建意图。
+            createGatewayConversation(
+                folderId = submission.draftTargetFolderId, isolated = true,
+                creationClientId = submission.creationClientId, attemptRef = creationAttemptRef,
+            ).id.value.also { refreshThreads() }
         }
     }
 
@@ -306,7 +300,10 @@ private class SubmissionAttempt(
         if (wasDeleted(target, clientId)) return@with null
         val accepted = atomsFor(target)[clientId]?.takeIf { it.submissionState == LocalSubmissionState.ACCEPTED }
         val message = if (known == null && accepted?.messageId == null) {
+            confirmedUnsentBeforeRetry = previous.takeIf(::isConfirmedNotDelivered)
+            recoveringAttachments = true
             remoteIds = retrySubmittedAttachments(target, previous).remoteIds
+            recoveringAttachments = false
             original.copy(attachmentIds = remoteIds)
         } else original
         val latest = atomsFor(target)[clientId]
@@ -424,12 +421,13 @@ private class SubmissionAttempt(
         }
     }
 
-    // 两份空白草稿的会话标识同为 null；切走后首发创建失败须按提交身份保留原稿，绝不污染当前输入框。
+    // 两份空白草稿的会话标识同为 null；切走后首发创建失败须按提交身份保留原稿与原创建号并立即落盘。
     private fun reportInactiveCreation(cause: Throwable): Boolean = with(session) {
         if (sendTarget != null || submission.conversationId != null) return false
         if (submission.ownsActiveContext(activeThreadId, threadEpoch) && threadEpoch == sourceEpoch) return false
-        saveFailedDraftCreation(submission, drafts, cause)
+        saveFailedDraftCreation(submission, drafts, cause, submission.creationClientId ?: creationAttemptRef.attempt?.clientId)
         update { it.copy(notice = it.notice ?: "CONVERSATION_CREATE_FAILED:${errorCodeOf(cause)}") }
+        persistCheckpoint()
         true
     }
 
@@ -442,27 +440,25 @@ private class SubmissionAttempt(
         val ownsTarget = ownsFailureTarget()
         if (ownsTarget) failedSubmission = submission.copy(conversationId = sendTarget ?: submission.conversationId)
         val failure = (cause as? ConversationFailureException)?.failure
-        val code = errorCodeOf(cause)
-        val unknown = canHaveUnknownOutcome(failure, code) && outcomeUncertain(cause)
-        persistFailureAtom(code, failure, unknown)
-        if (restoreRecoveryBeforeDispatch(submission, unknown)) return@with
+        val prior = confirmedUnsentBeforeRetry ?: sendTarget?.let { atomsFor(it)[submission.clientMessageId] }
+        val alreadyUnknown = sendTarget?.let { atomsFor(it)[submission.clientMessageId]?.submissionState == LocalSubmissionState.OUTCOME_UNKNOWN } == true
+        val resolved = resolveSubmissionFailure(cause, prior, recoveringAttachments, alreadyUnknown, failure)
+        persistFailureAtom(resolved, failure)
+        if (restoreRecoveryBeforeDispatch(submission, resolved.unknown)) return@with
         if (!ownsTarget) { restoreInactiveFailedDraft(sendTarget, submission, drafts); return@with }
-        publishFailure(failure, unknown, code)
+        publishFailure(failure, resolved.unknown, resolved.code)
     }
 
-    private suspend fun persistFailureAtom(code: String, failure: ConversationFailure?, unknown: Boolean) = with(session) {
+    private suspend fun persistFailureAtom(resolved: ResolvedSubmissionFailure, failure: ConversationFailure?) = with(session) {
         val target = sendTarget ?: return@with
         changeSendAtom(target, submission.clientMessageId) { old ->
             old?.takeIf { it.submissionState != LocalSubmissionState.ACCEPTED }?.copy(
-                submissionState = if (unknown) LocalSubmissionState.OUTCOME_UNKNOWN else LocalSubmissionState.FAILED,
-                submissionErrorCode = code,
-                failure = failure,
+                submissionState = if (resolved.unknown) LocalSubmissionState.OUTCOME_UNKNOWN else LocalSubmissionState.FAILED,
+                submissionErrorCode = resolved.code, failure = failure,
+                confirmedNotDelivered = !resolved.unknown && resolved.confirmedNotDelivered,
             )
         }
     }
-
-    private fun outcomeUncertain(cause: Throwable): Boolean = cause is java.io.IOException ||
-        sendTarget?.let { session.atomsFor(it)[submission.clientMessageId]?.submissionState == LocalSubmissionState.OUTCOME_UNKNOWN } == true
 
     private fun publishFailure(failure: ConversationFailure?, unknown: Boolean, code: String) = with(session) {
         val target = sendTarget

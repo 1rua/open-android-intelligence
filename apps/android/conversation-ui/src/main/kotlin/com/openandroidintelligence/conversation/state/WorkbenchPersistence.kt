@@ -47,6 +47,15 @@ data class SavedConversationCreation(val clientId: String, val folderId: String?
     /** 旧 checkpoint 缺少发送事实时保守恢复；只有明确保存 false 才允许首次发送。 */
     val mayHaveBeenSent: Boolean = true)
 
+/** 切走后首发创建失败而保留的未送达原稿快照，独立落盘避免多条 null 会话互覆。 */
+data class SavedFailedDraftCreation(
+    val submission: SavedSubmission,
+    val attachments: List<AttachmentDraft> = emptyList(),
+    val errorCode: String,
+    val targetFolderId: String? = null,
+    val creationClientId: String? = null,
+)
+
 /** Durable state never contains preview/screenshot bytes and never implies permission to send. */
 data class WorkbenchCheckpoint(
     val threads: List<ConversationSummary>, val threadId: String?, val title: String,
@@ -72,6 +81,8 @@ data class WorkbenchCheckpoint(
     /** 读取时由当前会话的完整镜像确定，草稿检查点本身不能证明历史完整。 */
     val hasCompleteHistory: Boolean = false,
     val localRecoveryDrafts: List<SavedLocalRecoveryDraft> = emptyList(),
+    /** 独立保存切走后失败的多条首发原稿，向后兼容旧检查点缺省空列表。 */
+    val failedDraftCreations: List<SavedFailedDraftCreation> = emptyList(),
 )
 
 interface WorkbenchPersistence {

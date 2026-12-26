@@ -150,21 +150,24 @@ private class OrdinaryRecovery(private val session: WorkbenchSession, private va
             .map { it.id.value }.plus(retried.localDraftIds).distinct().forEach { releaseSubmittedAttachment(threadId,it) }
     }
 
-    private fun outcomeUncertain(cause: Throwable, code: String) =
-        !isConfirmedDeliveryFailureCode(code) && (querying || remotelyAccepted || cause is java.io.IOException)
-
     private suspend fun recordFailure(cause: Throwable) = with(session) {
         // 恢复附件尚未返回时，原 prompt 未发送的事实不能被这次附件错误覆盖。
-        val confirmedBeforeRetry = recoveringAttachments && isConfirmedNotDelivered(atom)
-        val code = if (confirmedBeforeRetry) requireNotNull(atom.submissionErrorCode) else errorCodeOf(cause)
-        val unknown = outcomeUncertain(cause, code)
-        changeSendAtom(threadId, atom.clientMessageId.value) { old -> old?.takeIf { it.submissionState != LocalSubmissionState.ACCEPTED }?.copy(
-            submissionState = if (unknown) LocalSubmissionState.OUTCOME_UNKNOWN else LocalSubmissionState.FAILED,
-            submissionErrorCode = code) }
-        if (activeThreadId == threadId) update { it.copy(
-            notice = "${if (unknown) "SEND_OUTCOME_UNKNOWN" else "SEND_FAILED"}:$code",
-            generation = if (unknown) GenerationState.OUTCOME_UNKNOWN else GenerationState.IDLE,
-            timeline = Loadable.Ready(renderTimeline(it.pendingBatch))) }
+        val prior = if (recoveringAttachments) atom else (atomsFor(threadId)[clientId] ?: atom)
+        val resolved = resolveSubmissionFailure(cause, prior, recoveringAttachments, querying || remotelyAccepted)
+        changeSendAtom(threadId, atom.clientMessageId.value) { old ->
+            old?.takeIf { it.submissionState != LocalSubmissionState.ACCEPTED }?.copy(
+                submissionState = if (resolved.unknown) LocalSubmissionState.OUTCOME_UNKNOWN else LocalSubmissionState.FAILED,
+                submissionErrorCode = resolved.code,
+                confirmedNotDelivered = !resolved.unknown && resolved.confirmedNotDelivered,
+            )
+        }
+        if (activeThreadId == threadId) update {
+            it.copy(
+                notice = "${if (resolved.unknown) "SEND_OUTCOME_UNKNOWN" else "SEND_FAILED"}:${resolved.code}",
+                generation = if (resolved.unknown) GenerationState.OUTCOME_UNKNOWN else GenerationState.IDLE,
+                timeline = Loadable.Ready(renderTimeline(it.pendingBatch)),
+            )
+        }
     }
 }
 
