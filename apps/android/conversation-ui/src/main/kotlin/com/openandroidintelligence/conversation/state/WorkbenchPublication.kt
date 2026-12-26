@@ -47,6 +47,7 @@ private fun WorkbenchSession.stateForPublication(current: WorkbenchUiState, cand
         hasRecoverableSubmissions = recoverable,
         hasUnknownSubmissionOutcome = unknownOutcome,
         recoveryFailures = localSendRecovery.failures(scopeFactory(), transformed.activeThreadId),
+        failedDraftCreations = failedDraftCreationSummaries(transformed.activeThreadId),
         generationSnapshot = transformed.generationSnapshot?.takeIf { it.conversationId == transformed.activeThreadId },
         busyThreadIds = stableBusyThreadIds,
     )
@@ -98,6 +99,7 @@ private fun WorkbenchSession.rememberOpeningPresentation(state: WorkbenchUiState
 
 internal fun WorkbenchSession.hasRecoverableSubmissions(threadId: String?): Boolean =
     recoveredAttachmentSubmissions.containsKey(threadId) ||
+        (threadId == null && failedDraftCreations.isNotEmpty()) ||
         waitingAttachmentSubmissions.values.any { it.submission.conversationId == threadId } ||
         frozenBatches.values.any { it.conversationId == threadId } ||
         collectingUnits.values.any { it.first == threadId } ||

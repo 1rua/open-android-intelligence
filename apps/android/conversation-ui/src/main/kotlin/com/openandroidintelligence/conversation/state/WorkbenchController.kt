@@ -342,6 +342,12 @@ class WorkbenchController(
 
     fun retryLocalRecoveryDraft(clientId: String) = session.retryLocalRecoveryDraft(clientId)
 
+    /** 仅在空的新建页将指定未送达首发原稿取回输入框，不覆盖任何已有草稿。 */
+    fun restoreFailedDraftCreation(clientId: String): Boolean = session.restoreFailedDraftCreation(clientId)
+
+    /** 按原提交身份与目标文件夹独立重试失败的首发原稿。 */
+    fun retryFailedDraftCreation(clientId: String) = session.retryFailedDraftCreation(clientId)
+
     /** 用户确认恢复当前会话，保留原身份、内容及批次归属。 */
     fun retryPendingSubmissions() = session.retryPendingSubmissions()
 

@@ -1,6 +1,7 @@
 package com.openandroidintelligence.mobile
 
 import android.app.Application
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Looper
@@ -12,7 +13,10 @@ import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.mobile.assistant.AssistantAttachmentDraftCoordinator
+import com.openandroidintelligence.ui.resources.R as UiR
 import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.emptyFlow
@@ -309,6 +313,78 @@ class ConversationAttachmentPickersTest {
             assertFalse(pending.deliverTo(main) { received++; true })
             assertEquals(1, received)
         } finally { main.close(); job.cancel() }
+    }
+
+    @Test fun corruptImageInEnglishLocaleShowsFormatPromptAndContinuesWithFollowingValidImage() {
+        val englishContext = context.createConfigurationContext(
+            Configuration(context.resources.configuration).apply { setLocale(Locale.ENGLISH) },
+        )
+        val badUri = Uri.parse("content://picker/english/bad.png")
+        val goodUri = Uri.parse("content://picker/english/good.png")
+        val validPng = java.util.Base64.getDecoder().decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        )
+        listOf(badUri to ("bad.png" to "not-an-image".toByteArray()), goodUri to ("good.png" to validPng)).forEach { (uri, item) ->
+            shadowOf(context.contentResolver).registerInputStreamSupplier(uri) { ByteArrayInputStream(item.second) }
+            shadowOf(context.contentResolver).setCursor(uri, object : BaseCursor() {
+                override fun moveToFirst() = true
+                override fun getColumnIndex(columnName: String) = if (columnName == OpenableColumns.DISPLAY_NAME) 0 else -1
+                override fun getString(columnIndex: Int) = item.first
+                override fun close() = Unit
+            })
+        }
+        val prepared = CopyOnWriteArrayList<String>()
+        withControllers(attachments = attachments { selection -> prepared += selection.filename }) { main, _, _ ->
+            main.openThread("thread-a")
+            val pickers = ConversationAttachmentPickerState().apply { controller = main }
+            val store = ViewModelStore().apply { put("pickers", pickers) }
+            try {
+                ShadowToast.reset()
+                pickers.prepareUris(pickers.currentTarget(), englishContext, listOf(badUri, goodUri))
+                val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+                while (main.state.value.attachments.size < 1 && System.nanoTime() < deadline) {
+                    shadowOf(Looper.getMainLooper()).idle()
+                    Thread.sleep(5)
+                }
+                assertEquals(listOf("good.png"), prepared.toList())
+                assertEquals(1, main.state.value.attachments.size)
+                assertEquals(
+                    englishContext.getString(UiR.string.conv_state_image_format_unsupported),
+                    ShadowToast.getTextOfLatestToast(),
+                )
+            } finally { store.clear() }
+        }
+    }
+
+    @Test fun validationCodesAndUnreadableFilesShowLocalizedEnglishMessages() {
+        val englishContext = context.createConfigurationContext(
+            Configuration(context.resources.configuration).apply { setLocale(Locale.ENGLISH) },
+        )
+        val cases = listOf(
+            IOException("IMAGE_TOO_LARGE") to UiR.string.conv_state_image_too_large,
+            IOException("IMAGE_DIMENSIONS_INVALID") to UiR.string.conv_state_image_dimensions_invalid,
+            IOException("IMAGE_ATTACHMENT_UNSUPPORTED") to UiR.string.conv_state_image_attachment_unsupported,
+            IOException("ATTACHMENT_COUNT_EXCEEDED") to UiR.string.conv_state_attachment_count_exceeded,
+            IllegalStateException("wrapper", IOException("IMAGE_FORMAT_UNSUPPORTED")) to UiR.string.conv_state_image_format_unsupported,
+            SecurityException("Grant expired") to UiR.string.conv_picker_read_failed,
+        )
+        withControllers { main, _, _ ->
+            main.openThread("thread-a")
+            val pickers = ConversationAttachmentPickerState().apply { controller = main }
+            val store = ViewModelStore().apply { put("pickers", pickers) }
+            try {
+                for ((error, expectedRes) in cases) {
+                    ShadowToast.reset()
+                    pickers.prepare(pickers.currentTarget(), englishContext) { throw error }
+                    val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+                    while (ShadowToast.getTextOfLatestToast() == null && System.nanoTime() < deadline) {
+                        shadowOf(Looper.getMainLooper()).idle()
+                        Thread.sleep(5)
+                    }
+                    assertEquals(englishContext.getString(expectedRes), ShadowToast.getTextOfLatestToast())
+                }
+            } finally { store.clear() }
+        }
     }
 
     private fun attachments(onPrepare: suspend (LocalAttachmentSelection) -> Unit) = object : AttachmentDraftCoordinator {

@@ -410,6 +410,31 @@ class ReplyNotificationsTest {
         assertEquals(1, posts.size)
     }
 
+    @Test
+    @Config(sdk = [36], shadows = [LiveUpdateNotificationManagerShadow::class])
+    fun outOfOrderPermissionSnapshotCannotOverwriteNewerCheckOrCancelLiveUpdates() {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            android.app.NotificationChannel(LIVE_UPDATE_CHANNEL_ID, "Live", NotificationManager.IMPORTANCE_LOW),
+        )
+        manager.notify(
+            "agent-live-keep",
+            0,
+            android.app.Notification.Builder(context, LIVE_UPDATE_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_agent_reply)
+                .setContentTitle("Running")
+                .build(),
+        )
+        val settings = ReplyNotificationSettings(context)
+        val staleGeneration = settings.beginPermissionCheck()
+        val newerGeneration = settings.beginPermissionCheck()
+        assertTrue(settings.applyPermissionSnapshot(newerGeneration, ReplyNotificationSettings.PermissionSnapshot(true, true)))
+        assertFalse(settings.applyPermissionSnapshot(staleGeneration, ReplyNotificationSettings.PermissionSnapshot(false, false)))
+        assertTrue(settings.allowed.value)
+        assertTrue(settings.liveUpdatesAllowed.value)
+        assertTrue(manager.activeNotifications.any { it.tag == "agent-live-keep" })
+    }
+
     private fun observer(post: (ReplyNotificationTarget, String) -> Unit = { target, generation -> posts += target to generation }) = ReplyCompletionObserver(
         context.getSharedPreferences("completion-test", Context.MODE_PRIVATE), "profile-a", "account-a", post, { clock },
     )

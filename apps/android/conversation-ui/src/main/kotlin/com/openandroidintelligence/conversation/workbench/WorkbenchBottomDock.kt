@@ -1,20 +1,35 @@
 package com.openandroidintelligence.conversation.workbench
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
+import com.openandroidintelligence.conversation.state.FailedDraftCreationSummary
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.theme.Dimensions
+import com.openandroidintelligence.ui.resources.R as UiR
 
 /** 主工作台底部输入坞：按垂直顺序承载订阅失败、审批退化提示、快捷控制栏与输入栏。 */
 @Composable
@@ -103,6 +118,13 @@ private fun WorkbenchDockComposer(
         steeringSupported = state.steeringSupported,
         recoveryContent = {
             DeliveryRows(state.recoveryFailures, controller::retryLocalRecoveryDraft, canRetry = state.canRetryLocalRecovery)
+            if (state.activeThreadId == null && state.failedDraftCreations.isNotEmpty()) {
+                FailedDraftCreationRows(
+                    items = state.failedDraftCreations,
+                    canRetry = state.canRetryLocalRecovery,
+                    onRetry = controller::retryFailedDraftCreation,
+                )
+            }
         },
         modifier = Modifier.padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceSmall),
     )
@@ -120,4 +142,65 @@ private fun handleWorkbenchDraftEdit(
     val reopen = commandPopupDismissed && shouldResetCommandDismissal(current.draft, newDraft)
     if (reopen) onCommandPopupDismissedChange(false)
     controller.editDraft(newDraft, expectedEpoch)
+}
+
+@Composable
+private fun FailedDraftCreationRows(
+    items: List<FailedDraftCreationSummary>,
+    canRetry: Boolean,
+    onRetry: (String) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceTiny),
+        verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
+    ) {
+        items.forEach { item ->
+            FailedDraftCreationRow(item = item, canRetry = canRetry, onRetry = { onRetry(item.clientMessageId) })
+        }
+    }
+}
+
+@Composable
+private fun FailedDraftCreationRow(
+    item: FailedDraftCreationSummary,
+    canRetry: Boolean,
+    onRetry: () -> Unit,
+) {
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Schedule,
+                contentDescription = null,
+                modifier = Modifier.size(Dimensions.SmallIcon),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.text.ifBlank {
+                        stringResource(UiR.string.conv_composer_delivery_attachments, item.attachmentCount)
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = stringResource(UiR.string.conv_composer_delivery_failed),
+                    style = MaterialTheme.typography.labelSmall,
+                )
+            }
+            TextButton(onClick = onRetry, enabled = canRetry) {
+                Text(stringResource(UiR.string.conv_composer_delivery_retry))
+            }
+        }
+    }
 }

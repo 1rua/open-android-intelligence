@@ -82,6 +82,15 @@ data class TimelineEntry(
             timelineSteps.any { it is com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ThinkingStep }
 }
 
+/** 切走后首发创建被拒而按提交身份保留的未送达原稿摘要。 */
+data class FailedDraftCreationSummary(
+    val clientMessageId: String,
+    val text: String,
+    val attachmentCount: Int,
+    val errorCode: String,
+    val targetFolderId: String? = null,
+)
+
 data class WorkbenchUiState(
     val threads: Loadable<List<ConversationSummary>> = Loadable.Idle,
     val timeline: Loadable<List<TimelineEntry>> = Loadable.Idle,
@@ -133,6 +142,8 @@ data class WorkbenchUiState(
     /** 当前网络故障仍处于允许本地暂存的时间内。 */
     val localSendRecoveryActive: Boolean = false,
     val recoveryFailures: List<com.openandroidintelligence.conversation.ports.PendingDelivery> = emptyList(),
+    /** 仅在新建页/空白草稿页展示的可恢复未送达首发原稿。 */
+    val failedDraftCreations: List<FailedDraftCreationSummary> = emptyList(),
     val hasRecoverableSubmissions: Boolean = false,
     /** 未确认的发送结果单独保留，不阻止用户继续发送新消息。 */
     val hasUnknownSubmissionOutcome: Boolean = false,

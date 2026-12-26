@@ -21,6 +21,7 @@ import com.openandroidintelligence.conversation.ports.LocalAttachmentSelection
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.workbench.PastedImageContent
 import com.openandroidintelligence.mobile.util.ContentResolverExtensions
+import com.openandroidintelligence.ui.resources.R as UiR
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.FilterInputStream
@@ -98,20 +99,43 @@ internal class ConversationAttachmentPickerState : ViewModel() {
                     notice(context, "每条消息最多添加 $MAX_COMPOSER_ATTACHMENTS 个附件，请先移除附件或发送后再添加")
                     break
                 }
-                try {
-                    val attachment = withContext(Dispatchers.IO) { selection() }
-                    if (accepts(target)) target.controller.addAttachment(attachment)
-                    else {
-                        notice(context, "对话已切换，剩余附件未加入")
-                        break
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    notice(context, "附件无法读取，请重新选择或分享")
+                val attachment = resolveAttachmentOrNotify(context, selection) ?: continue
+                if (accepts(target)) target.controller.addAttachment(attachment)
+                else {
+                    notice(context, "对话已切换，剩余附件未加入")
+                    break
                 }
             }
         }
+    }
+
+    private suspend fun resolveAttachmentOrNotify(
+        context: Context,
+        selection: () -> LocalAttachmentSelection,
+    ): LocalAttachmentSelection? = try {
+        withContext(Dispatchers.IO) { selection() }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: IOException) {
+        notifyAttachmentFailure(context, failure)
+        null
+    } catch (failure: SecurityException) {
+        notifyAttachmentFailure(context, failure)
+        null
+    } catch (failure: IllegalArgumentException) {
+        notifyAttachmentFailure(context, failure)
+        null
+    } catch (failure: IllegalStateException) {
+        notifyAttachmentFailure(context, failure)
+        null
+    } catch (failure: UnsupportedOperationException) {
+        notifyAttachmentFailure(context, failure)
+        null
+    }
+
+    private fun notifyAttachmentFailure(context: Context, failure: Throwable) {
+        // 选图校验失败复用本地化提示资源，普通读取失败回退到通用读错文案。
+        notice(context, context.getString(attachmentSelectionErrorRes(failure)))
     }
 }
 
@@ -225,4 +249,24 @@ private fun boundedCameraPreview(source: Bitmap): ByteArray? {
 
 private fun notice(context: Context, message: String) {
     Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+}
+
+internal fun attachmentSelectionErrorRes(failure: Throwable): Int {
+    // 沿异常链查找选图校验码，避免外层包装掩盖格式、尺寸或数量提示。
+    val messages = generateSequence(failure) { it.cause }.mapNotNull { it.message }
+    for (message in messages) {
+        val resource = attachmentValidationErrorRes(message)
+        if (resource != null) return resource
+    }
+    return UiR.string.conv_picker_read_failed
+}
+
+private fun attachmentValidationErrorRes(value: String): Int? = when {
+    value.contains("IMAGE_FORMAT_UNSUPPORTED") -> UiR.string.conv_state_image_format_unsupported
+    value.contains("IMAGE_TOO_LARGE") -> UiR.string.conv_state_image_too_large
+    value.contains("IMAGE_DIMENSIONS_INVALID") -> UiR.string.conv_state_image_dimensions_invalid
+    value.contains("ATTACHMENT_COUNT_EXCEEDED") -> UiR.string.conv_state_attachment_count_exceeded
+    value.contains("MESSAGE_TEXT_TOO_LONG") -> UiR.string.conv_state_message_text_too_long
+    value.contains("IMAGE_ATTACHMENT_UNSUPPORTED") -> UiR.string.conv_state_image_attachment_unsupported
+    else -> null
 }

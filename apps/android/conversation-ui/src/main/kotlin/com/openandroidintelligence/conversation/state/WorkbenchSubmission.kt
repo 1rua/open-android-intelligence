@@ -48,11 +48,12 @@ internal fun WorkbenchSession.submitVerifiedSubmission(submission: DraftSubmissi
         rememberVerifiedAttachmentSubmission(submission)
     val recoveryRevision = releaseRecoveryDraft(submission)
     waitingAttachmentSubmissions.remove(submission.clientMessageId)
-    if (activeThreadId == submission.conversationId) failedSubmission = submission
+    val ownsActive = submission.ownsActiveContext(activeThreadId, threadEpoch)
+    if (ownsActive) failedSubmission = submission
     if (pendingSubmission?.clientMessageId == submission.clientMessageId) pendingSubmission = null
     beginVerifiedSubmission(submission)
     update { it.copy(
-        composer = if (activeThreadId == submission.conversationId) ComposerState.SUBMITTING else it.composer,
+        composer = if (ownsActive) ComposerState.SUBMITTING else it.composer,
         inFlightAttachmentIds = it.inFlightAttachmentIds + submission.attachmentIds,
     ) }
     val attempt = SubmissionAttempt(this, submission, drafts, remoteIds, recoveryRevision)
@@ -81,10 +82,19 @@ private class SubmissionAttempt(
     private val sourceEpoch = session.threadEpoch
     // 在派发协程与首发建会话协程排队前先捕获当前目录版本，防止 bindFirstMessage 重置目录为 Loading。
     private val initialCommand = resolveSubmittedCommand(submission.text, session.mutableState.value.catalog)
-    // 在派发协程排队前固定本次首发，连续点击新建也不能复用下一份草稿的创建任务。
-    private val creation = if (session.lazyDraftCreation && submission.conversationId == null &&
-        submission.isolatedThreadEpoch == null && session.activeThreadId == null
-    ) session.bootstrapConversationForFirstMessage(submission.optimisticEntry) else null
+    // 在派发协程排队前固定本次首发；已切离原草稿的晚到附件只能独立创建，不能复用另一份草稿的 bootstrapJob。
+    private val creation = when {
+        submission.conversationId != null || submission.isolatedThreadEpoch != null -> null
+        session.lazyDraftCreation && submission.usesCurrentDraftCreation(session.activeThreadId, session.threadEpoch) ->
+            session.bootstrapConversationForFirstMessage(
+                optimisticEntry = submission.optimisticEntry,
+                sourceEpoch = requireNotNull(submission.draftSourceEpoch),
+                targetFolderId = submission.draftTargetFolderId,
+            )
+        submission.draftSourceEpoch != null && submission.draftSourceEpoch != session.threadEpoch ->
+            session.createIsolatedConversationAsync(submission.draftTargetFolderId)
+        else -> null
+    }
     private var localEntryKey = submission.optimisticEntry?.key
     private var sendTarget = submission.conversationId
     private var draftWasCleared = submission.optimisticEntry != null
@@ -141,14 +151,22 @@ private class SubmissionAttempt(
     }
 
     private suspend fun resolveTarget(): String = with(session) {
-        val target = submission.conversationId ?: creation?.await()?.getOrThrow() ?: if (activeThreadId == null) {
-            bootstrapConversationForFirstMessage(submission.optimisticEntry).await().getOrThrow()
-        } else {
-            // 空白页的已确认输入拥有独立创建意图，不能借用后来选择的会话。
-            createGatewayConversation().id.value.also { refreshThreads() }
-        }
+        val target = submission.conversationId ?: creation?.await()?.getOrThrow() ?: resolveUnboundTarget()
         sendTarget = target
         target
+    }
+
+    private suspend fun resolveUnboundTarget(): String = with(session) {
+        if (submission.usesCurrentDraftCreation(activeThreadId, threadEpoch)) {
+            bootstrapConversationForFirstMessage(
+                submission.optimisticEntry,
+                sourceEpoch = submission.draftSourceEpoch ?: threadEpoch,
+                targetFolderId = submission.draftTargetFolderId,
+            ).await().getOrThrow()
+        } else {
+            // 已切离原空白页或无创建归属的提交走专属独立创建，不能借用当前会话或他人创建意图。
+            createGatewayConversation(folderId = submission.draftTargetFolderId, isolated = true).id.value.also { refreshThreads() }
+        }
     }
 
     private suspend fun prepareTarget(target: String): Boolean = with(session) {
@@ -406,27 +424,41 @@ private class SubmissionAttempt(
         }
     }
 
-    // 两份空白草稿的会话标识同为 null。旧创建失败只通知，不能回填新输入框或认领其重试。
+    // 两份空白草稿的会话标识同为 null；切走后首发创建失败须按提交身份保留原稿，绝不污染当前输入框。
     private fun reportInactiveCreation(cause: Throwable): Boolean = with(session) {
-        if (creation == null || sendTarget != null || threadEpoch == sourceEpoch) return false
+        if (sendTarget != null || submission.conversationId != null) return false
+        if (submission.ownsActiveContext(activeThreadId, threadEpoch) && threadEpoch == sourceEpoch) return false
+        saveFailedDraftCreation(submission, drafts, cause)
         update { it.copy(notice = it.notice ?: "CONVERSATION_CREATE_FAILED:${errorCodeOf(cause)}") }
         true
     }
 
+    private fun ownsFailureTarget(): Boolean = with(session) {
+        if (sendTarget != null) activeThreadId == sendTarget else submission.ownsActiveContext(activeThreadId, threadEpoch)
+    }
+
     private suspend fun recordFailure(cause: Throwable) = with(session) {
         if (reportInactiveCreation(cause)) return@with
-        if (activeThreadId == sendTarget) failedSubmission = submission.copy(conversationId = sendTarget ?: submission.conversationId)
+        val ownsTarget = ownsFailureTarget()
+        if (ownsTarget) failedSubmission = submission.copy(conversationId = sendTarget ?: submission.conversationId)
         val failure = (cause as? ConversationFailureException)?.failure
         val code = errorCodeOf(cause)
         val unknown = canHaveUnknownOutcome(failure, code) && outcomeUncertain(cause)
-        sendTarget?.let { target -> changeSendAtom(target, submission.clientMessageId) { old ->
+        persistFailureAtom(code, failure, unknown)
+        if (restoreRecoveryBeforeDispatch(submission, unknown)) return@with
+        if (!ownsTarget) { restoreInactiveFailedDraft(sendTarget, submission, drafts); return@with }
+        publishFailure(failure, unknown, code)
+    }
+
+    private suspend fun persistFailureAtom(code: String, failure: ConversationFailure?, unknown: Boolean) = with(session) {
+        val target = sendTarget ?: return@with
+        changeSendAtom(target, submission.clientMessageId) { old ->
             old?.takeIf { it.submissionState != LocalSubmissionState.ACCEPTED }?.copy(
                 submissionState = if (unknown) LocalSubmissionState.OUTCOME_UNKNOWN else LocalSubmissionState.FAILED,
-                submissionErrorCode = code, failure = failure)
-        } }
-        if (restoreRecoveryBeforeDispatch(submission, unknown)) return@with
-        if (activeThreadId != sendTarget) { restoreInactiveFailedDraft(sendTarget, submission, drafts); return@with }
-        publishFailure(failure, unknown, code)
+                submissionErrorCode = code,
+                failure = failure,
+            )
+        }
     }
 
     private fun outcomeUncertain(cause: Throwable): Boolean = cause is java.io.IOException ||

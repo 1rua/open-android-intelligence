@@ -4,7 +4,6 @@ import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
-import com.openandroidintelligence.conversation.workbench.CommandTriggerKind
 import com.openandroidintelligence.conversation.workbench.activeCommandToken
 import com.openandroidintelligence.conversation.workbench.normalizeCommandPrefix
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
@@ -174,8 +173,8 @@ internal fun WorkbenchSession.selectCommand(command: String) {
     val normalized = normalizeCommandPrefix(command)
     update { state ->
         val token = activeCommandToken(state.draft)
-        val newDraft = if (token?.kind == CommandTriggerKind.SKILL) {
-            // 技能触发词仅在原位置替换，保留前文及已有斜杠指令。
+        val newDraft = if (token != null) {
+            // 斜杠命令与技能触发词均按原区间替换，保留已有空白分隔符（换行/制表符/空格）及全部后文。
             val before = state.draft.substring(0, token.startIndex)
             val after = state.draft.substring(token.endIndex)
             if (after.isEmpty()) "$before$normalized " else "$before$normalized$after"
