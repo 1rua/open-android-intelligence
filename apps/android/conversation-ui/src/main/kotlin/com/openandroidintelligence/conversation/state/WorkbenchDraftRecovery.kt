@@ -11,6 +11,7 @@ internal data class FailedDraftCreation(
     val attachments: List<AttachmentDraft>,
     val errorCode: String,
     val creationClientId: String? = null,
+    val retrying: Boolean = false,
 )
 
 internal fun WorkbenchSession.savedFailedDraftCreations(): List<SavedFailedDraftCreation> =
@@ -66,15 +67,23 @@ internal fun WorkbenchSession.failedDraftCreationSummaries(activeThreadId: Strin
             attachmentCount = failed.attachments.size,
             errorCode = failed.errorCode,
             targetFolderId = failed.submission.draftTargetFolderId,
+            retrying = failed.retrying,
         )
     }
 }
 
-/** 仅当停留在空的新建页时取回指定原稿至输入框，绝不覆盖任何已有草稿或附件。 */
+/** 判断当前空白草稿页是否有进行中的建会话、待提交或待上传任务，防止取回旧稿串入其会话。 */
+internal fun WorkbenchSession.isActiveDraftCreationBusy(threadId: String?): Boolean {
+    if (threadId != null) return false
+    return creationBlocksActiveThread() ||
+        (bootstrapJob?.isActive == true && bootstrapJobEpoch == threadEpoch) ||
+        pendingSubmission?.ownsActiveContext(null, threadEpoch) == true ||
+        waitingAttachmentSubmissions.values.any { it.submission.ownsActiveContext(null, threadEpoch) }
+}
+
+/** 仅当停留在空且空闲的新建页时取回指定原稿至输入框，绝不覆盖草稿或串入在建会话。 */
 internal fun WorkbenchSession.restoreFailedDraftCreation(clientId: String): Boolean {
-    if (closed || activeThreadId != null) return false
-    val current = mutableState.value
-    if (current.draft.isNotEmpty() || current.editableAttachments.isNotEmpty()) return false
+    if (!canRestoreFailedDraftCreation(clientId)) return false
     val failed = failedDraftCreations.remove(clientId) ?: return false
     draftRevision++
     val restoredSubmission = failed.submission.copy(
@@ -99,17 +108,47 @@ internal fun WorkbenchSession.restoreFailedDraftCreation(clientId: String): Bool
     return true
 }
 
-/** 按原提交身份、原创建号与目标文件夹独立重试失败的首发原稿，绝不干扰当前新草稿预选与锁。 */
+private fun WorkbenchSession.canRestoreFailedDraftCreation(clientId: String): Boolean {
+    if (closed || activeThreadId != null) return false
+    val current = mutableState.value
+    val isEmptyDraft = current.draft.isEmpty() && current.editableAttachments.isEmpty() && !current.managingThreads
+    val isIdleDraft = current.composer == ComposerState.EDITING && !isActiveDraftCreationBusy(activeThreadId)
+    return isEmptyDraft && isIdleDraft && failedDraftCreations[clientId]?.retrying != true
+}
+
+/** 按原提交身份、原创建号与目标文件夹独立重试失败原稿；落盘前保留记录防止重启丢稿。 */
 internal fun WorkbenchSession.retryFailedDraftCreation(clientId: String) {
     if (!canRetryFailedDraftCreation()) return
-    val failed = failedDraftCreations.remove(clientId) ?: return
+    val failed = failedDraftCreations[clientId] ?: return
+    if (failed.retrying) return
+    failedDraftCreations[clientId] = failed.copy(retrying = true)
     val submission = failed.submission.copy(
         conversationId = null,
         draftSourceEpoch = -1L,
         creationClientId = failed.creationClientId,
     )
+    update { it }
     dispatchRetriedFailedDraft(submission, failed.attachments.associateBy { it.id.value })
-    persistCheckpoint()
+}
+
+/** 新会话下的正式发送记录已持久落盘或已确认删除后，才移除对应的失败首发恢复记录。 */
+internal fun WorkbenchSession.confirmFailedDraftCreationPersisted(clientId: String) {
+    if (failedDraftCreations.remove(clientId) != null) update { it }
+}
+
+/** 重试失败时解除重试中状态、保留原稿与原创建号并刷新错误码。 */
+internal fun WorkbenchSession.handleRetriedFailedDraftFailure(clientId: String, cause: Throwable) {
+    val existing = failedDraftCreations[clientId] ?: return
+    failedDraftCreations[clientId] = existing.copy(retrying = false, errorCode = errorCodeOf(cause))
+    update { it }
+}
+
+/** 取消或提前退出派发时解除重试中标记，避免条目永久锁定。 */
+internal fun WorkbenchSession.clearFailedDraftCreationRetrying(clientId: String) {
+    val existing = failedDraftCreations[clientId] ?: return
+    if (!existing.retrying) return
+    failedDraftCreations[clientId] = existing.copy(retrying = false)
+    update { it }
 }
 
 private fun WorkbenchSession.canRetryFailedDraftCreation(): Boolean =
@@ -121,7 +160,9 @@ private fun WorkbenchSession.dispatchRetriedFailedDraft(
     draftMap: Map<String, AttachmentDraft>,
 ) {
     if (draftMap.isEmpty() || draftMap.values.all { it.state == AttachmentState.VERIFIED }) {
-        submitVerifiedSubmission(submission, draftMap)
+        if (submitVerifiedSubmission(submission, draftMap) == null) {
+            clearFailedDraftCreationRetrying(submission.clientMessageId)
+        }
         return
     }
     waitingAttachmentSubmissions[submission.clientMessageId] = FrozenAttachmentSubmission(submission, draftMap)

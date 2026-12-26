@@ -130,10 +130,49 @@ class WorkbenchStreamHealthNoticeTest {
         } finally { controller.close() }
     }
 
+    @Test
+    fun retryPendingDeliveryFailureDoesNotKillStreamHealthOrDetailListeners() = runTest {
+        val failures = listOf(
+            IllegalStateException("REMOTE_SUBMISSION_NOT_SENT"),
+            java.io.IOException("STREAM_OPEN_FAILED"),
+        )
+        failures.forEach { failure ->
+            val health = MutableStateFlow(StreamHealth.CONNECTING)
+            val detail = MutableStateFlow<ConversationStreamFailure?>(null)
+            val dispatcher = UnconfinedTestDispatcher(testScheduler)
+            var retries = 0
+            val controller = createController(health, detail, dispatcher) {
+                retries++
+                throw failure
+            }
+            try {
+                runCurrent(); controller.openThread("chat"); runCurrent()
+                health.value = StreamHealth.LIVE
+                runCurrent()
+                assertEquals(1, retries)
+                assertEquals(StreamHealth.LIVE, controller.state.value.streamHealth)
+
+                val expectedDetail = ConversationStreamFailure(
+                    conversationId = "chat",
+                    failure = ConversationFailure(ConversationFailureOrigin.LOCAL_TRANSPORT, message = "连接中断"),
+                    sessionNotice = false,
+                    canRetry = true,
+                )
+                health.value = StreamHealth.FAILED
+                detail.value = expectedDetail
+                runCurrent()
+                assertEquals("重试开流失败后健康监听必须仍能收到 FAILED", StreamHealth.FAILED, controller.state.value.streamHealth)
+                assertEquals("重试开流失败后错误详情监听必须仍能收到推送", expectedDetail, controller.state.value.streamFailureDetail)
+                assertEquals(STREAM_FAILED_NOTICE, controller.state.value.notice)
+            } finally { controller.close() }
+        }
+    }
+
     private fun kotlinx.coroutines.test.TestScope.createController(
         health: MutableStateFlow<StreamHealth>,
         detail: MutableStateFlow<ConversationStreamFailure?>,
         dispatcher: kotlinx.coroutines.CoroutineDispatcher,
+        onRetryAllPendingDeliveries: suspend () -> Unit = {},
     ): WorkbenchController = WorkbenchController(
         scope = backgroundScope,
         repository = object : ConversationRepository {
@@ -147,6 +186,7 @@ class WorkbenchStreamHealthNoticeTest {
             override suspend fun submitBatch(batch: MessageBatch): BatchAcceptance = error("只读测试夹具")
             override suspend fun cancelGeneration(generationId: String, requestId: String) =
                 CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
+            override suspend fun retryAllPendingDeliveries() = onRetryAllPendingDeliveries()
         },
         catalogRepository = object : AgentCommandCatalogRepository {
             override suspend fun get(gatewayId: String, languageCode: String) =

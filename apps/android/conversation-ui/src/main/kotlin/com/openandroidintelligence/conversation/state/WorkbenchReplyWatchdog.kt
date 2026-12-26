@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -54,7 +55,7 @@ private suspend fun WorkbenchSession.applyStreamHealthUpdate(health: com.openand
     if (previous == live && health != live) activeThreadId?.let(::reloadTimeline)
     if (health == live && previous != health) {
         refreshThreads()
-        repository.retryAllPendingDeliveries()
+        retryPendingDeliveriesSafely()
     }
     if (health == com.openandroidintelligence.conversation.model.StreamHealth.FAILED) {
         update { state ->
@@ -64,6 +65,15 @@ private suspend fun WorkbenchSession.applyStreamHealthUpdate(health: com.openand
                 notice = state.notice?.takeIf { notice -> notice.startsWith("EVENTS_FAILED:NATIVE_EVENT_SYNC_FAILED:") }
                     ?: STREAM_FAILED_NOTICE,
             )
+        }
+    }
+}
+
+/** 在独立协程触发待投递重试，防止单会话开流失败中断工作台健康监听。 */
+private fun WorkbenchSession.retryPendingDeliveriesSafely() {
+    workScope.launch {
+        timelineLoadResult { repository.retryAllPendingDeliveries() }.onFailure { failure ->
+            GatewayLog.w("OaiWatchdog", "retryAllPendingDeliveries failed code=${errorCodeOf(failure)}")
         }
     }
 }

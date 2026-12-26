@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.state.FailedDraftCreationSummary
@@ -122,8 +123,8 @@ private fun WorkbenchDockComposer(
                 FailedDraftCreationRows(
                     items = state.failedDraftCreations,
                     canRetry = state.canRetryLocalRecovery,
-                    // 仅允许在空白新建页取回原稿，避免误覆盖正在编辑的草稿或附件。
-                    canRestore = state.draft.isEmpty() && state.editableAttachments.isEmpty() && !state.managingThreads,
+                    // 仅允许在空白且空闲的新建页取回原稿，避免覆盖草稿或串入正在创建的会话。
+                    canRestore = state.canRestoreFailedDraft(),
                     onRestore = controller::restoreFailedDraftCreation,
                     onRetry = controller::retryFailedDraftCreation,
                 )
@@ -132,6 +133,10 @@ private fun WorkbenchDockComposer(
         modifier = Modifier.padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceSmall),
     )
 }
+
+private fun com.openandroidintelligence.conversation.state.WorkbenchUiState.canRestoreFailedDraft(): Boolean =
+    draft.isEmpty() && editableAttachments.isEmpty() && !managingThreads &&
+        composer == ComposerState.EDITING && !creatingThread && !activeDraftBusy
 
 private fun handleWorkbenchDraftEdit(
     controller: WorkbenchController,
@@ -207,14 +212,17 @@ private fun FailedDraftCreationRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = stringResource(UiR.string.conv_composer_delivery_failed),
+                    text = stringResource(
+                        if (item.retrying) UiR.string.conv_composer_delivery_sending
+                        else UiR.string.conv_composer_delivery_failed,
+                    ),
                     style = MaterialTheme.typography.labelSmall,
                 )
             }
-            TextButton(onClick = onRestore, enabled = canRestore) {
+            TextButton(onClick = onRestore, enabled = canRestore && !item.retrying) {
                 Text(stringResource(UiR.string.conv_composer_delivery_restore))
             }
-            TextButton(onClick = onRetry, enabled = canRetry) {
+            TextButton(onClick = onRetry, enabled = canRetry && !item.retrying) {
                 Text(stringResource(UiR.string.conv_composer_delivery_retry))
             }
         }
