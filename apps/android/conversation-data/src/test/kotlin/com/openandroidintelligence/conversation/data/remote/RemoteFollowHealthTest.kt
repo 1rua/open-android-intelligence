@@ -182,8 +182,21 @@ class RemoteFollowHealthTest : RemoteRepositoryFixture() {
             }
             notice()
             assertNotNull(repo.streamFailureDetail.first())
-            host.onRead = { notice() }
-            repo.readRecentHistory(a)
+            // 历史读取在后台执行，先停在宿主回包前，再由测试线程投递并处理同码的新提示。
+            val reading = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            host.onRead = {
+                reading.complete(Unit)
+                release.await()
+            }
+            val retry = async { repo.readRecentHistory(a) }
+            try {
+                reading.await()
+                notice()
+            } finally {
+                release.complete(Unit)
+            }
+            retry.await()
             assertNotNull(repo.streamFailureDetail.first())
             host.onRead = {}
             repo.readRecentHistory(a)
