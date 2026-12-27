@@ -112,7 +112,7 @@ private class OrdinaryRecovery(private val session: WorkbenchSession, private va
         if (activeThreadId == threadId) generationFactRevision++
         persistDispatchBoundary(threadId, listOf(atom.clientMessageId))
         val acceptance = submitMessageToRepository(threadId,
-            OutgoingMessage(atom.clientMessageId, text, attachmentIds, delivery = atom.delivery))
+            OutgoingMessage(atom.clientMessageId, text, attachmentIds, command = atom.command, delivery = atom.delivery))
         if (acceptance.delivery == com.openandroidintelligence.conversation.ports.MessageDeliveryMode.QUEUE) {
             applyQueueAdmissionReceipt(PendingDelivery(atom.clientMessageId, ConversationId(threadId), text,
                 attachmentIds.size, PendingDeliveryState.QUEUED))

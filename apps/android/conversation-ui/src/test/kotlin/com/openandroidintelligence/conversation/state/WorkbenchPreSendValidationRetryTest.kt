@@ -9,9 +9,11 @@ import com.openandroidintelligence.conversation.model.ConfirmedUnsentFailure
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.LocalSubmissionState
+import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.SubmitIntentId
 import com.openandroidintelligence.conversation.ports.HistoricalMediaMetadata
 import com.openandroidintelligence.conversation.ports.HistoricalMediaPort
+import com.openandroidintelligence.conversation.ports.AgentCommand
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
 import com.openandroidintelligence.conversation.ports.AttachmentContentSource
@@ -195,6 +197,41 @@ class WorkbenchPreSendValidationRetryTest {
     }
 
     @Test
+    fun `未派发的句中技能重试保留点选身份和原文手输同文仍是普通消息`() = runTest {
+        for (selected in listOf(true, false)) {
+            val repo = ValidationFailingRepo("INVALID_MESSAGE", throwAsIo = false, confirmedUnsent = true)
+            val store = AtomStore()
+            val controller = newController(repo, store, coordinator = null)
+            try {
+                runCurrent()
+                controller.openThread("conv_val")
+                runCurrent()
+                controller.editDraft("请用 \$tdd")
+                runCurrent()
+                if (selected) controller.selectCommand("\$tdd")
+                controller.editDraft("请用 \$tdd")
+                controller.sendDraft()
+                runCurrent()
+                val first = repo.submitted.single()
+                val expected = if (selected) MessagePart.Command("\$tdd", CatalogVersion("v1")) else null
+                assertEquals(expected, first.command)
+                assertTrue(store.atoms.getValue("conv_val").single().confirmedNotDelivered)
+
+                controller.retryPendingSubmissions()
+                runCurrent()
+                val retry = repo.submitted.last()
+                assertEquals(2, repo.submitted.size)
+                assertEquals(first.clientMessageId, retry.clientMessageId)
+                assertEquals("请用 \$tdd", retry.text)
+                assertEquals(expected, retry.command)
+                assertEquals(0, repo.queryCalls)
+            } finally {
+                controller.close()
+            }
+        }
+    }
+
+    @Test
     fun `非白名单ConfirmedUnsentFailure独立记录未派发事实且重试不误查远端`() = runTest {
         val codes = listOf(
             "REMOTE_TRANSFER_TOO_LARGE",
@@ -310,7 +347,7 @@ class WorkbenchPreSendValidationRetryTest {
         repository = repo,
         catalogRepository = object : AgentCommandCatalogRepository {
             override suspend fun get(gatewayId: String, languageCode: String) =
-                AgentCommandCatalog(CatalogVersion("v1"), emptyList())
+                AgentCommandCatalog(CatalogVersion("v1"), listOf(AgentCommand("\$tdd", "测试")))
         },
         scopeFactory = { ConversationScope("p", "g", "a", "i") },
         attachmentCoordinator = coordinator,
@@ -399,6 +436,7 @@ class WorkbenchPreSendValidationRetryTest {
         private val throwAsIo: Boolean,
         private val confirmedUnsent: Boolean = false,
     ) : ConversationRepository, MessageOutcomeQuery {
+        val submitted = mutableListOf<OutgoingMessage>()
         var submitCalls = 0
         var queryCalls = 0
 
@@ -416,6 +454,7 @@ class WorkbenchPreSendValidationRetryTest {
 
         override suspend fun submitMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance {
             submitCalls++
+            submitted += message
             if (confirmedUnsent) throw ConfirmedUnsentException(errorCode)
             if (throwAsIo) throw IOException(errorCode)
             error(errorCode)

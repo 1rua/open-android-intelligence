@@ -200,7 +200,7 @@ private class SubmissionAttempt(
             previous ?: LocalSendAtom(
                 conversationId = ConversationId(target), clientMessageId = message.clientMessageId,
                 parts = parts(message, attachments), timestamp = entry.timestamp, delivery = submission.delivery,
-                bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION,
+                bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION, command = message.command,
             )
         }
         flushPendingPersistence()
@@ -286,7 +286,7 @@ private class SubmissionAttempt(
         hydrateSendAtoms(target, refresh = true)
         if (known?.isDeleted == true) changeSendAtom(target, clientId) { old ->
             // 删除不覆盖已绑定的远端身份。
-            old?.identified(known.id)?.copy(parts = emptyList(), snapshotDeleted = true)
+            old?.identified(known.id)?.copy(parts = emptyList(), command = null, snapshotDeleted = true)
         }
         if (wasDeleted(target, clientId)) return@with null
         val accepted = atomsFor(target)[clientId]?.takeIf { it.submissionState == LocalSubmissionState.ACCEPTED }

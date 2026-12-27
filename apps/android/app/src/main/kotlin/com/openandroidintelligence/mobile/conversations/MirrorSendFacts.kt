@@ -26,6 +26,7 @@ internal fun mergeMirrorSendAtom(existing: LocalSendAtom, incoming: LocalSendAto
         batchId = incoming.batchId ?: existing.batchId,
         timestamp = existing.timestamp.takeIf { it > 0L } ?: incoming.timestamp,
         parts = if (deleted) emptyList() else mirrorSendParts(existing, content),
+        command = content.command.takeUnless { deleted },
         bodyOrigin = content.bodyOrigin,
         generationId = incoming.generationId ?: existing.generationId,
         sentAfterSequence = existing.sentAfterSequence ?: incoming.sentAfterSequence,

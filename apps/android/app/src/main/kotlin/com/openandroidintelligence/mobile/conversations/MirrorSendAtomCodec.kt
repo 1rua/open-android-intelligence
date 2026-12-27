@@ -19,7 +19,8 @@ internal fun encodeSendAtom(a: LocalSendAtom): Map<String,Any?> = mapOf("convers
     "confirmedNotDelivered" to a.submissionState.retainUnsentEvidence(a.confirmedNotDelivered),
     "contentRevision" to a.contentRevision,"tombstoneRevision" to a.tombstoneRevision,"snapshotDeleted" to a.snapshotDeleted,
     "delivery" to a.delivery.wireValue,"bodyOrigin" to a.bodyOrigin.name,"failure" to a.failure?.let(::encodeFailure),
-    "generationId" to a.generationId, "sentAfterSequence" to a.sentAfterSequence)
+    "generationId" to a.generationId, "sentAfterSequence" to a.sentAfterSequence,
+    "command" to a.command?.takeUnless { a.isDeleted }?.let { parts(listOf(it)).single() })
 
 internal fun decodeSendAtom(o: JsonValue.JObject): LocalSendAtom {
     val submission = LocalSubmissionState.valueOf(str(o, "submissionState"))
@@ -47,6 +48,7 @@ internal fun decodeSendAtom(o: JsonValue.JObject): LocalSendAtom {
         failure = decodeFailure(o),
         generationId = JsonFields.string(o, "generationId"),
         sentAfterSequence = JsonFields.long(o, "sentAfterSequence"),
+        command = decodeSavedCommand(o),
     )
 }
 

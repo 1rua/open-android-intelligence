@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.state
 
+import com.openandroidintelligence.conversation.batch.DebouncePolicy
 import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.AttachmentState
@@ -7,7 +8,9 @@ import com.openandroidintelligence.conversation.model.CatalogVersion
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.LocalSendAtom
+import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.SubmitIntentId
+import com.openandroidintelligence.conversation.ports.AgentCommand
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
 import com.openandroidintelligence.conversation.ports.AttachmentContentSource
@@ -46,6 +49,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.time.Duration.Companion.seconds
 
 /** 覆盖 Issue #376 晚到附件草稿隔离与切走后首发创建被拒的原稿保存/取回回归测试。 */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -247,6 +251,25 @@ class WorkbenchDraftIsolationRecoveryTest {
         }
     }
 
+    @Test fun `切走失败的句中技能重启后保留原目录版本并直接发送`() = runTest {
+        val repo = LazyCreationRepo()
+        val store = MemoryStore()
+        val clientId = newController(repo, null, store).use { first ->
+            runCurrent()
+            captureFailedDraft(first, repo, "work", "请用 \$tdd", command = "\$tdd").first
+        }
+        newController(repo, null, store, catalogVersion = "v2").use { restarted ->
+            runCurrent()
+            restarted.updateDebouncePolicy(DebouncePolicy(delay = 5.seconds))
+            restarted.retryFailedDraftCreation(clientId)
+            runCurrent()
+            val sent = repo.sentMessages.single().second
+            assertEquals(clientId, sent.clientMessageId.value)
+            assertEquals("请用 \$tdd ", sent.text)
+            assertEquals(MessagePart.Command("\$tdd", CatalogVersion("v1")), sent.command)
+        }
+    }
+
     @Test
     fun `多条切走失败草稿独立落盘重启后全部保留且重试沿用原创建号调用独立创建`() = runTest {
         val repo = LazyCreationRepo()
@@ -330,12 +353,15 @@ class WorkbenchDraftIsolationRecoveryTest {
         repo: LazyCreationRepo,
         folderId: String,
         text: String,
+        command: String? = null,
     ): Pair<String, String> {
         val gate = CompletableDeferred<Unit>()
         repo.pauseNextCreate = gate
         repo.failNextCreate = true
         controller.startDraftThread(folderId)
         controller.editDraft(text)
+        if (command != null) runCurrent()
+        command?.let(controller::selectCommand)
         val clientId = requireNotNull(controller.enqueueDraft())
         runCurrent()
         val creationId = repo.creations.last()
@@ -356,13 +382,15 @@ class WorkbenchDraftIsolationRecoveryTest {
         repo: LazyCreationRepo,
         upload: MutableStateFlow<AttachmentDraftState>?,
         store: MemoryStore? = null,
+        catalogVersion: String = "v1",
     ) = WorkbenchController(
         scope = workbenchTestScope(),
         repository = repo,
         catalogRepository = object : AgentCommandCatalogRepository {
             override suspend fun get(gatewayId: String, languageCode: String) =
-                AgentCommandCatalog(CatalogVersion("v1"), emptyList())
+                AgentCommandCatalog(CatalogVersion(catalogVersion), listOf(AgentCommand("\$tdd", "测试")))
         },
+        supportsMessageBatches = true,
         scopeFactory = { ConversationScope("p", "g", "a", "i") },
         attachmentCoordinator = upload?.let(::PreparedAttachmentCoordinator),
         persistence = store,

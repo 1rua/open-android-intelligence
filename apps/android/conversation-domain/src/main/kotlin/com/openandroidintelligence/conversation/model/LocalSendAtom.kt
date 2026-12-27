@@ -37,6 +37,8 @@ data class LocalSendAtom(
     val sentAfterSequence: Long? = null,
     /** 本次提交已确认未派发。旧记录缺少证据时不得推断可以重发。 */
     val confirmedNotDelivered: Boolean = false,
+    /** 原提交的命令身份独立于正文，重试时沿用首次派发的词元和目录版本。 */
+    val command: MessagePart.Command? = null,
 ) {
     val isDeleted: Boolean get() = snapshotDeleted || tombstoneRevision != null
 
@@ -85,7 +87,7 @@ data class LocalSendAtom(
     /** 明确关联的 Remote 回声只传递身份。非 Remote 的单条修订仍支持显式编辑。 */
     fun reconcileTimelineBody(row: TimelineMessage, revision: Long? = row.contentRevision): LocalSendAtom {
         if (!matchesTimelineIdentity(row) || snapshotDeleted) return this
-        if (row.isDeleted) return identified(row.id, row.batchId ?: batchId).copy(parts = emptyList(), snapshotDeleted = true)
+        if (row.isDeleted) return identified(row.id, row.batchId ?: batchId).copy(parts = emptyList(), command = null, snapshotDeleted = true)
         if (row.localPlaceholder || blocksTimelineBody(revision)) return this
         val updated = identified(row.id, row.batchId ?: batchId)
         if (keepsTimelineBody(row) || hasCurrentContentRevision(revision)) return updated
@@ -112,6 +114,7 @@ data class LocalSendAtom(
         val unchangedLegacyBody = hasUnchangedLegacyBody(row, projected)
         return updated.copy(
             parts = if (unchangedLegacyBody) parts else projected.parts,
+            command = command.takeIf { unchangedLegacyBody },
             bodyOrigin = if (unchangedLegacyBody) bodyOrigin else projected.bodyOrigin,
             contentRevision = revision ?: contentRevision,
             tombstoneRevision = null,
@@ -135,7 +138,7 @@ fun reconcileSnapshotDeletions(remote: List<TimelineMessage>, atoms: List<LocalS
     atoms.map { atom ->
         val deleted = findMatchingRemoteRow(remote, atom)?.takeIf { it.isDeleted }
         if (deleted == null) atom else atom.identified(deleted.id, deleted.batchId ?: atom.batchId)
-            .copy(parts = emptyList(), snapshotDeleted = true)
+            .copy(parts = emptyList(), command = null, snapshotDeleted = true)
     }
 
 private fun TimelineMessage.isInAtomScope(atom: LocalSendAtom): Boolean {
