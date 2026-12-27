@@ -9,7 +9,7 @@ import kotlinx.coroutines.test.*
 import org.junit.Assert.*
 import org.junit.Test
 
-/** 真实 WorkbenchController，存储只在 flush 注入一次失败，后续立刻恢复正常。 */
+/** 通过真实工作台验证事件刷新和快照保存各自的故障恢复。 */
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchEventCommitRecoveryTest {
     @Test fun normalFlushKeepsReceivingTheNextTerminalEvent() = runTest { scenario(false) }
@@ -35,28 +35,74 @@ class WorkbenchEventCommitRecoveryTest {
         } finally { controller.close() }
     }
     @Test fun transientFlushFailureRecoversAfterSubscriptionRestartOnForeground() = runTest {
-        val host = Host()
-        val source = object : StreamHealthSource {
-            override val streamHealth = MutableStateFlow(StreamHealth.LIVE)
-        }
-        val storage = Storage()
+        verifyCommitRecovery(checkpoint = false, restart = true)
+    }
+    @Test fun transientCheckpointWriteFailureRecoversWithoutNewHealthEmission() = runTest {
+        verifyCommitRecovery(checkpoint = true, restart = false)
+    }
+    @Test fun transientCheckpointWriteFailureRecoversAfterSubscriptionRestart() = runTest {
+        verifyCommitRecovery(checkpoint = true, restart = true)
+    }
+    private fun TestScope.recoveryController(host: Host, storage: Storage): WorkbenchController {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
-        val controller = WorkbenchController(backgroundScope, host, object : AgentCommandCatalogRepository {
+        return WorkbenchController(backgroundScope, host, object : AgentCommandCatalogRepository {
             override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("synthetic"), emptyList())
         }, { ConversationScope("profile", "gateway", "account", "install") }, supportsConversationManagement = true,
-            streamHealthSource = source, persistence = storage, mediaDispatcher = dispatcher, persistenceDispatcher = dispatcher,
+            streamHealthSource = object : StreamHealthSource {
+                override val streamHealth = MutableStateFlow(StreamHealth.LIVE)
+            }, persistence = storage, mediaDispatcher = dispatcher, persistenceDispatcher = dispatcher,
             replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false))
+    }
+    @Test fun `回前台补写创建回执不得再次跳转会话`() = runTest {
+        val host = Host()
+        val storage = Storage()
+        val controller = recoveryController(host, storage)
         try {
             runCurrent(); controller.openThread("chat"); runCurrent()
             storage.failNextFlush = true
+            host.events.emit(VerifiedConversationEvent.CommandResult("created", 1, "/new",
+                CommandOutcome.CREATED_CONVERSATION, null, null, ConversationId("other")))
+            runCurrent()
+            assertEquals(1, storage.flushFailures)
+            assertEquals("other", controller.state.value.activeThreadId)
+            controller.openThread("chat"); runCurrent()
+            controller.onForegrounded(); runCurrent()
+            assertTrue("created" in checkNotNull(storage.checkpoint).eventIds)
+            assertEquals("chat", controller.state.value.activeThreadId)
+        } finally { controller.close() }
+    }
+    private suspend fun TestScope.verifyCommitRecovery(checkpoint: Boolean, restart: Boolean) {
+        val host = Host()
+        val storage = Storage()
+        val controller = recoveryController(host, storage)
+        try {
+            runCurrent(); controller.openThread("chat"); runCurrent()
+            if (checkpoint) storage.rejectEvent = "restart-ok" else storage.failNextFlush = true
             host.events.emit(event("restart-ok", 1)); runCurrent()
+            assertEquals(if (checkpoint) 1 else 0, storage.checkpointFailures)
+            // flush 失败发生在快照写完后，快照本身失败时才应缺少该编号。
+            assertEquals(!checkpoint, "restart-ok" in checkNotNull(storage.checkpoint).eventIds)
             assertEquals(StreamHealth.RECONNECTING, controller.state.value.streamHealth)
             assertTrue(controller.state.value.notice.orEmpty().startsWith("LOCAL_SAVE_FAILED:"))
-            // 在 250ms 退避期间重建事件订阅，模拟切回前台后新订阅重放同一事件并落盘成功。
-            controller.onForegrounded(); runCurrent()
-            host.events.emit(event("restart-ok", 1)); runCurrent()
-            assertEquals("新订阅落盘成功后必须恢复 LIVE 健康态", StreamHealth.LIVE, controller.state.value.streamHealth)
-            assertNull("新订阅落盘成功后必须清除本次 LOCAL_SAVE_FAILED 提示", controller.state.value.notice)
+            storage.rejectEvent = null
+            // 真实订阅重建不会补发旧事件，健康流也没有新值。
+            if (restart) {
+                if (checkpoint) storage.hold = CompletableDeferred()
+                controller.onForegrounded(); runCurrent()
+                assertEquals(1, host.events.subscriptionCount.value)
+                host.events.emit(if (checkpoint) event("next", 2) else event("restart-ok", 1))
+                if (checkpoint) {
+                    // 新订阅已收到下一帧，此时再次回到前台不能丢掉等待补写的帧。
+                    runCurrent()
+                    controller.onForegrounded(); runCurrent()
+                }
+                storage.hold?.complete(Unit)
+            } else advanceTimeBy(250)
+            runCurrent()
+            assertTrue("restart-ok" in checkNotNull(storage.checkpoint).eventIds)
+            if (checkpoint && restart) assertTrue("next" in checkNotNull(storage.checkpoint).eventIds)
+            assertEquals(StreamHealth.LIVE, controller.state.value.streamHealth)
+            assertNull(controller.state.value.notice)
         } finally { controller.close() }
     }
     @Test fun transientFlushFailureRestoresAuthoritativeHealthWithoutOverwritingOtherNotice() = runTest {
@@ -252,6 +298,7 @@ class WorkbenchEventCommitRecoveryTest {
         var flushErrorMessage="SYNTHETIC_LOCAL_FLUSH_FAILED"
         var checkpointFailures=0
         var rejectEvent:String?=null
+        var hold: CompletableDeferred<Unit>? = null
         var logicFailure=false
         private val atoms=mutableMapOf<String,List<LocalSendAtom>>()
         override fun load()=checkpoint
@@ -261,6 +308,7 @@ class WorkbenchEventCommitRecoveryTest {
         override suspend fun loadTimeline(conversationId:String):TimelinePage?=null
         override suspend fun loadKnownMediaMessages()=emptyList<TimelineMessage>()
         override suspend fun saveCheckpoint(checkpoint:WorkbenchCheckpoint){
+            if ("restart-ok" in checkpoint.eventIds) hold?.await()
             if(rejectEvent?.let {it in checkpoint.eventIds}==true){
                 checkpointFailures++
                 if(logicFailure)throw IllegalStateException("SYNTHETIC_LOGIC_FAILURE")
