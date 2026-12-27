@@ -93,10 +93,12 @@ class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcC
     }
 
     /** 和预选修改、换页及创建共用同一份原子状态，正在创建的预选只能由原请求释放。 */
-    internal fun takeDraft(clientId: String): DraftSelection? {
+    internal fun takeDraft(clientId: String, requireOwner: Boolean): DraftSelection? {
         while (true) {
             val selection = draft.value
-            if (selection.creating || selection.creationId?.let { it != clientId } == true) return null
+            // 已确认创建的会话只接受原页改选，取回旧稿不消费另一页的预选。
+            val mustMatch = requireOwner || selection.creationId != null
+            if (selection.creating || (mustMatch && selection.creationId != clientId)) return null
             val cleared = DraftSelection(revision = selection.revision + 1)
             if (draft.compareAndSet(selection, cleared)) return selection
         }
