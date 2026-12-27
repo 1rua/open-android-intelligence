@@ -288,7 +288,7 @@ class RemoteConversationRepository(
         override fun captureDraftCreationSettings(clientConversationId: String) = Unit
 
         override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
-            repository.createNativeConversation(null)
+            repository.createNativeConversation()
 
         override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance =
             repository.submitMessage(activeThread() ?: throw RemoteSessionException("CONVERSATION_REQUIRED"), message)
@@ -340,7 +340,9 @@ class RemoteConversationRepository(
     override suspend fun createIsolatedConversation(scope: ConversationScope, clientConversationId: String): Conversation =
         createFromSavedSelection(clientConversationId)
 
-    internal suspend fun createNativeConversation(selection: DraftSelection?, onCreated: () -> Unit = {}): Conversation {
+    internal suspend fun createNativeConversation(
+        recovered: RemoteSessionRow? = null, onCreated: (RemoteSessionRow) -> Unit = {},
+    ): Conversation {
         current()
         val creation = commandAnnouncements?.let {
             synchronized(commandLock) {
@@ -349,23 +351,21 @@ class RemoteConversationRepository(
             }
         }
         try {
-            val created = carrier.create(workspace)
-            onCreated()
+            val created = recovered ?: carrier.create(workspace)
+            onCreated(created)
             val localId = RemoteLocalIds.encode(created.id)
-            current()
-            draftSettings.bind(localId, selection)
             synchronized(commandLock) {
                 current()
                 // 把会话确证和候选提升放在同一处，后到的已确证公告可直接覆盖。
-                rows[localId] = created
-                freshlyCreatedSessions.add(localId)
+                rows.putIfAbsent(localId, created)
+                if (recovered == null) freshlyCreatedSessions.add(localId) else freshlyCreatedSessions.remove(localId)
                 if (localId !in announcedCommands.value) creation?.candidates?.get(localId)?.let { catalog ->
                     announcedCommands.value += localId to catalog
                     commands.rememberAcpCommands(localId)
                 }
             }
             mediaSource?.confirmSession(created.id)
-            return Conversation(ConversationId(localId), ContextInjectionFilter.sanitizeTitleText(created.title), created.createdAt)
+            return checkNotNull(readConversation(localId))
         } finally {
             if (creation != null) synchronized(commandLock) { commandCreations.remove(creation) }
         }
