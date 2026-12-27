@@ -3,6 +3,11 @@ set -euo pipefail
 
 toolchains=${OAI_TOOLCHAINS_ROOT:-"$PWD/.toolchains"}
 [[ "$toolchains" = /* ]] || toolchains="$PWD/$toolchains"
+local_tools=$toolchains
+# 关联工作树与模拟器验收共用工具目录和 Gradle 锁，显式指定的目录优先。
+if [[ -z ${OAI_TOOLCHAINS_ROOT:-} && -f .git ]] && command -v python3 >/dev/null; then
+  toolchains=$(python3 tools/e2e/core/project_paths.py)
+fi
 
 # 显式配置的相对路径以仓库根目录为基准，进入 Android 子目录后仍然有效。
 for toolchain_var in JAVA_HOME ANDROID_HOME ANDROID_SDK_ROOT; do
@@ -14,7 +19,7 @@ done
 
 # 仅复用已安装的环境，开发者显式选择的 JDK、SDK 和 Gradle 缓存优先。
 if [[ -z ${JAVA_HOME:-} ]]; then
-  for jdk in "$toolchains"/jdk-21-extract/*; do
+  for jdk in "$local_tools"/jdk-21-extract/* "$toolchains"/jdk-21-extract/*; do
     if [[ -x "$jdk/bin/javac" ]]; then
       export JAVA_HOME="$jdk"
       break
@@ -24,11 +29,14 @@ fi
 if [[ -z ${ANDROID_HOME:-} && -z ${ANDROID_SDK_ROOT:-} && -d "$toolchains/android-sdk" ]]; then
   export ANDROID_HOME="$toolchains/android-sdk"
 fi
-if [[ -f .nvmrc ]]; then
-  node_bin="$toolchains/node-v$(<.nvmrc)-linux-x64/bin"
-  if [[ -x "$node_bin/node" && "$(uname -sm)" = "Linux x86_64" ]]; then
-    export PATH="$node_bin:$PATH"
-  fi
+if [[ -f .nvmrc && "$(uname -sm)" = "Linux x86_64" ]]; then
+  for root in "$local_tools" "$toolchains"; do
+    node_bin="$root/node-v$(<.nvmrc)-linux-x64/bin"
+    if [[ -x "$node_bin/node" ]]; then
+      export PATH="$node_bin:$PATH"
+      break
+    fi
+  done
 fi
 
 show_development_status() {
