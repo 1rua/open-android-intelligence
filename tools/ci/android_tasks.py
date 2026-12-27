@@ -53,6 +53,7 @@ ALWAYS_TASKS = ["noVpnSurfaceCheck", ":app:compileFullDebugKotlin"]
 CONVERSATION_REGRESSION_TESTS = (
     "CrossAgentTimelineContractTest", "MirrorStreamingPersistenceTest", "ProgressiveHistoryMirrorTest",
     "RemoteAttachmentMessageRecoveryTest", "RemoteRuntimeRedesignQuickControlTest", "RemoteWorkbenchRecoveryUiTest",
+    "RemoteConnectionRetryTest",
 )
 
 # Tests that assert Play-variant policy and cross-variant UI behaviour.

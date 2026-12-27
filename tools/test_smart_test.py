@@ -347,6 +347,8 @@ def test_pr_combines_full_and_targeted_play_but_keeps_fast_and_release_costs():
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteQuickControlRuntime.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteRuntimeWorkspaceSelection.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteWorkspaceControllerFactory.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteRuntimeRecovery.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteWorkbenchRootBindings.kt",
     "app/src/test/kotlin/com/openandroidintelligence/mobile/CrossAgentTimelineContractTest.kt",
     "app/src/test/kotlin/com/openandroidintelligence/mobile/MirrorStreamingPersistenceTest.kt",
 ])
@@ -368,6 +370,7 @@ def test_conversation_changes_run_daily_full_app_regressions(impact, tmp_path, p
         "--tests=CrossAgentTimelineContractTest", "--tests=MirrorStreamingPersistenceTest",
         "--tests=ProgressiveHistoryMirrorTest", "--tests=RemoteAttachmentMessageRecoveryTest",
         "--tests=RemoteRuntimeRedesignQuickControlTest", "--tests=RemoteWorkbenchRecoveryUiTest",
+        "--tests=RemoteConnectionRetryTest",
     }
 
 
@@ -414,6 +417,15 @@ def test_daily_conversation_regressions_share_full_run_with_phone_and_backup(imp
     ]:
         assert full.count(f"--tests={name}") == 1
     assert [arg for arg in play if arg.startswith("--tests=")] == tasks.play_args(["backup"], targeted=True)[1:]
+
+
+def test_daily_app_selection_follows_registered_class_even_without_test_suffix(impact, tmp_path, monkeypatch):
+    path = "apps/android/app/src/test/kotlin/Workbench.kt"
+    (tmp_path / path).parent.mkdir(parents=True)
+    (tmp_path / path).write_text("class WorkbenchScenarios {}\nclass Helper {}", encoding="utf-8")
+    monkeypatch.setattr(impact, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(impact.impact_android, "read_regression_sections", lambda: {"core": ["WorkbenchScenarios"]})
+    assert impact.classify([("A", path)])["app_tests"] == ["WorkbenchScenarios"]
 
 
 def test_daily_conversation_planner_rejects_unregistered_regression(tasks, monkeypatch, tmp_path):

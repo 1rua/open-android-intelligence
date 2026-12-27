@@ -155,6 +155,9 @@ def _mark_android_app(
 
 
 def _add_app_source_sections(rest: str, sections: set[str]) -> None:
+    # 工作台装配、离线恢复和权限控制都由 App 根包接入对话模块。
+    if Path(rest).stem.startswith(("RemoteWorkbench", "RemoteWorkspace", "RemoteQuickControl", "RemoteRuntime")):
+        sections.add("conversations")
     if "/onboarding/" in rest or "/updates/" in rest:
         sections.add("settings")
     if any(part in rest for part in ("/phone/", "/screen/", "/notifications/")):
@@ -163,19 +166,20 @@ def _add_app_source_sections(rest: str, sections: set[str]) -> None:
         sections.add("settings")
 
 
-def app_test_classes(path: str, repository: Path) -> set[str]:
+def app_test_classes(path: str, repository: Path, registered: set[str]) -> set[str]:
     """同一文件可声明多个测试类，删除的旧路径不能再产生 Gradle 过滤条件。"""
     try:
         source = (repository / path).read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return set()
-    return set(re.findall(r"^\s*(?:(?:internal|abstract|open)\s+)*class\s+(\w+Test)\b", source, re.MULTILINE))
+    classes = re.findall(r"^\s*(?:(?:internal|abstract|open|public)\s+)*class\s+(\w+)\b", source, re.MULTILINE)
+    return {name for name in classes if name in registered or name.endswith("Test")}
 
 
 def app_test_sections(path: str, repository: Path) -> set[str]:
     """测试改动按共享清单归组，未知类、辅助文件和已删除路径覆盖全部组。"""
     owners = {name: section for section, names in read_regression_sections().items() for name in names}
-    names = app_test_classes(path, repository)
+    names = app_test_classes(path, repository, set(owners))
     if not names or names - owners.keys():
         return set(ALL_APP_SECTIONS)
     return {owners[name] for name in names}
@@ -183,19 +187,17 @@ def app_test_sections(path: str, repository: Path) -> set[str]:
 
 def changed_app_tests(paths: list[str], repository: Path) -> list[str]:
     """只输出源码中仍存在的测试类名，路径和辅助文件不直接传给工作流。"""
+    registered = {name for names in read_regression_sections().values() for name in names}
     return sorted({
         name for path in paths if path.startswith("apps/android/app/src/test/") and path.endswith(".kt")
-        for name in app_test_classes(path, repository)
+        for name in app_test_classes(path, repository, registered)
     })
 
 
 def touches_conversation_regression(paths: list[str]) -> bool:
-    """工作台装配和权限入口也要走真实仓储回归，完整回归的清单归属不变。"""
+    """日常 PR 单改核心组的流式用例时补跑对话检查，保留完整回归的清单归属。"""
     return any(
-        (path.startswith("apps/android/app/src/test/") and Path(path).stem in CONVERSATION_REGRESSION_TESTS)
-        or (path.startswith("apps/android/app/src/main/") and path.endswith((
-            "/RemoteQuickControlRuntime.kt", "/RemoteRuntimeWorkspaceSelection.kt", "/RemoteWorkspaceControllerFactory.kt",
-        )))
+        path.startswith("apps/android/app/src/test/") and Path(path).stem in CONVERSATION_REGRESSION_TESTS
         for path in paths
     )
 
