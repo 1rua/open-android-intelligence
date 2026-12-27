@@ -157,7 +157,10 @@ def _mark_android_app(
 def _add_app_source_sections(rest: str, sections: set[str]) -> None:
     # 工作台装配、离线恢复和权限控制都由 App 根包接入对话模块。
     name = Path(rest).stem
-    if name.startswith(("RemoteWorkbench", "RemoteWorkspace", "RemoteQuickControl", "RemoteRuntime")) or name in {
+    if name.startswith((
+        "RemoteWorkbench", "RemoteWorkspace", "RemoteQuickControl", "RemoteRuntime",
+        "RemoteHistory", "RemoteDraft", "RemoteTimeline", "RemoteSessionCarrier",
+    )) or name in {
         "RemoteNetworkContinuity", "RemoteConnectionModels", "RemoteClientActivity",
     }:
         sections.add("conversations")

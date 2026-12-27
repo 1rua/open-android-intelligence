@@ -345,6 +345,9 @@ def test_pr_combines_full_and_targeted_play_but_keeps_fast_and_release_costs():
     "conversation-data/src/main/kotlin/com/openandroidintelligence/conversation/data/remote/RemoteTimelineProjection.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/conversations/MirrorEventProjection.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteQuickControlRuntime.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteHistoryPrefetch.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteSessionCarrierAssembly.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteTimelineNotificationFence.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteRuntimeWorkspaceSelection.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteWorkspaceControllerFactory.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteRuntimeRecovery.kt",
@@ -382,6 +385,13 @@ def test_conversation_changes_run_daily_full_app_regressions(impact, tmp_path, p
     else:
         assert not play
         assert set(names) == expected
+
+
+def test_draft_recovery_removal_keeps_conversation_checks(impact, tasks):
+    # 删除或改名也需选测，不能依赖当前分支上仍有对应文件。
+    removed = "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteDraftRecovery.kt"
+    sections = impact.classify([("D", removed)])["app_sections"]
+    assert "--tests=RemoteWorkbenchRecoveryUiTest" in tasks.app_compile_args(sorted(sections))
 
 
 @pytest.mark.parametrize("renamed", [False, True])
