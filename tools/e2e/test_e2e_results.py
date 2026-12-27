@@ -109,6 +109,12 @@ def test_quality_cache_does_not_hide_shared_toolchains(tmp_path: Path, monkeypat
     monkeypatch.delenv("OAI_TOOLCHAINS_ROOT", raising=False)
 
     assert resolve_toolchains_root(feature) == main / ".toolchains"
+    node = feature / ".toolchains/node-v24.18.0-linux-x64/bin/node"
+    node.parent.mkdir(parents=True)
+    node.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    node.chmod(0o700)
+    assert resolve_toolchains_root(feature) == main / ".toolchains"
+    assert auth_env._resolve_node_binary(feature) == str(node)
 
 def _passing_scenario(ctx: E2ERuntimeContext) -> None:
     ctx.evidence.record_assertion("测试场景已执行", passed=True)

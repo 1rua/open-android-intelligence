@@ -120,6 +120,12 @@ class DeveloperToolsTest(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines(), [str(shared / "jdk-21-extract/local"), str(shared / "android-sdk")])
         if shutil.which("flock"):
             self.assertTrue((shared / "android-gradle-validation.lock").exists())
+            (self.repo / ".toolchains/android-sdk").symlink_to(shared / "android-sdk")
+            self.command(*run, check=True)
+            self.assertFalse((self.repo / ".toolchains/android-gradle-validation.lock").exists())
+        # 工作树内的开发依赖应继续生效，主仓库可能只准备了 Android SDK。
+        self.install(".toolchains/code-quality/venv/bin/python", 'if [ "$1" = "-c" ]; then exit 0; fi\nexit 72')
+        self.assertEqual(self.command("bash", "tools/run-smart-test.sh", "fast").returncode, 72)
         self.env["OAI_TOOLCHAINS_ROOT"] = "指定目录"
         self.install("指定目录/android-sdk/platform-tools/adb", "exit 0")
         self.assertEqual(self.command(*run, check=True).stdout.splitlines(), ["", str(self.repo / "指定目录/android-sdk")])

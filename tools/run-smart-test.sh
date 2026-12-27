@@ -26,8 +26,13 @@ if [[ -z ${JAVA_HOME:-} ]]; then
     fi
   done
 fi
-if [[ -z ${ANDROID_HOME:-} && -z ${ANDROID_SDK_ROOT:-} && -d "$toolchains/android-sdk" ]]; then
-  export ANDROID_HOME="$toolchains/android-sdk"
+if [[ -z ${ANDROID_HOME:-} && -z ${ANDROID_SDK_ROOT:-} ]]; then
+  for root in "$local_tools" "$toolchains"; do
+    if [[ -d "$root/android-sdk" ]]; then
+      export ANDROID_HOME="$root/android-sdk"
+      break
+    fi
+  done
 fi
 if [[ -f .nvmrc && "$(uname -sm)" = "Linux x86_64" ]]; then
   for root in "$local_tools" "$toolchains"; do
@@ -108,8 +113,12 @@ if [[ $level = gradle ]]; then
   exec ./gradlew "$@"
 fi
 
-python="$toolchains/code-quality/venv/bin/python"
-if [[ ! -x "$python" ]] || ! "$python" -c 'import pytest, yaml' 2>/dev/null; then
-  python=python3
-fi
+python=python3
+for root in "$local_tools" "$toolchains"; do
+  candidate="$root/code-quality/venv/bin/python"
+  if [[ -x "$candidate" ]] && "$candidate" -c 'import pytest, yaml' 2>/dev/null; then
+    python=$candidate
+    break
+  fi
+done
 exec "$python" tools/smart-test.py --level "$level" "$@"

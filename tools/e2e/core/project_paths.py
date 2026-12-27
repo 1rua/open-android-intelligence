@@ -40,7 +40,7 @@ def resolve_main_repo_root(repo_root: Path | None = None) -> Path | None:
         return None
 
 
-def resolve_toolchains_root(repo_root: Path | None = None) -> Path:
+def resolve_toolchains_root(repo_root: Path | None = None, component: str = "android-sdk") -> Path:
     """按环境变量 -> 当前工作区 -> 主仓库共有目录顺序解析 `.toolchains` 根目录。"""
     root = (repo_root or resolve_repo_root()).resolve()
 
@@ -53,7 +53,7 @@ def resolve_toolchains_root(repo_root: Path | None = None) -> Path:
 
     local_tc = root / ".toolchains"
     # 工作树可能只装了 Node、静态检查工具或留有上次的锁文件。
-    if (local_tc / "android-sdk").is_dir():
+    if (local_tc / component).exists():
         return local_tc
 
     main_root = resolve_main_repo_root(root)
@@ -66,4 +66,6 @@ def resolve_toolchains_root(repo_root: Path | None = None) -> Path:
 
 
 if __name__ == "__main__":
-    print(resolve_toolchains_root(Path.cwd()))
+    # 关联树可各自安装 SDK，但默认仍经同一把锁验证。显式工具目录由调用方处理。
+    main = resolve_main_repo_root(Path.cwd())
+    print(main / ".toolchains" if main else Path.cwd() / ".toolchains")
