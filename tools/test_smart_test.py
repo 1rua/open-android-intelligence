@@ -348,6 +348,9 @@ def test_pr_combines_full_and_targeted_play_but_keeps_fast_and_release_costs():
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteRuntimeWorkspaceSelection.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteWorkspaceControllerFactory.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteRuntimeRecovery.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteNetworkContinuity.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteConnectionModels.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteClientActivity.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteWorkbenchRootBindings.kt",
     "app/src/test/kotlin/com/openandroidintelligence/mobile/CrossAgentTimelineContractTest.kt",
     "app/src/test/kotlin/com/openandroidintelligence/mobile/MirrorStreamingPersistenceTest.kt",
@@ -361,17 +364,24 @@ def test_conversation_changes_run_daily_full_app_regressions(impact, tmp_path, p
     assert flags["runs_android_app_compile"] == "true"
     assert flags["runs_android_app"] == flags["runs_android_play"] == "false"
 
-    command, = run_app_lane(tmp_path, flags)
+    command, *play = run_app_lane(tmp_path, flags)
 
     assert [arg for arg in command if arg.startswith(":")] == [":app:testFullDebugUnitTest"]
     names = [arg for arg in command if arg.startswith("--tests=")]
     assert len(names) == len(set(names))
-    assert set(names) == {
+    expected = {
         "--tests=CrossAgentTimelineContractTest", "--tests=MirrorStreamingPersistenceTest",
         "--tests=ProgressiveHistoryMirrorTest", "--tests=RemoteAttachmentMessageRecoveryTest",
         "--tests=RemoteRuntimeRedesignQuickControlTest", "--tests=RemoteWorkbenchRecoveryUiTest",
-        "--tests=RemoteConnectionRetryTest",
+        "--tests=RemoteConnectionRetryTest", "--tests=RemoteNetworkContinuityTest",
     }
+    if path.endswith("/RemoteClientActivity.kt"):
+        assert flags["app_checks"] == "standby"
+        assert len(play) == 1 and "--tests=RemoteRuntimePhoneTest" in play[0]
+        assert expected <= set(names)
+    else:
+        assert not play
+        assert set(names) == expected
 
 
 @pytest.mark.parametrize("renamed", [False, True])

@@ -146,10 +146,9 @@ def build_isolated(device: StreamingDevice, directory: Path) -> None:
         "-Poai.streamingAcceptance=true", "-Poai.isolatedStreamingBuild=true",
         ":app:assembleFullDebug", ":app:assembleFullDebugAndroidTest",
     ]
-    env = dict(os.environ, OAI_TOOLCHAINS_ROOT=str(device.toolchains_root))
     with (directory / "build.log").open("x", encoding="utf-8") as log:
-        # 只透传共享锁状态，其他构建输出留在本轮日志。
-        with subprocess.Popen(command, cwd=device.repo_root, stdout=log, stderr=subprocess.PIPE, env=env,
+        # 继承用户的工具目录配置，让构建入口统一选择共享锁。只透传锁状态。
+        with subprocess.Popen(command, cwd=device.repo_root, stdout=log, stderr=subprocess.PIPE,
                               text=True, encoding="utf-8", errors="replace") as build:
             for line in build.stderr:
                 log.write(line)

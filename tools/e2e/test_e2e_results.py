@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import runpy
+import shutil
 import signal
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools.e2e import core
+from tools.e2e import core, streaming
 from tools.e2e import run as cli
 from tools.e2e.core import (
     AdbAndroidDriver,
@@ -115,6 +116,20 @@ def test_quality_cache_does_not_hide_shared_toolchains(tmp_path: Path, monkeypat
     node.chmod(0o700)
     assert resolve_toolchains_root(feature) == main / ".toolchains"
     assert auth_env._resolve_node_binary(feature) == str(node)
+
+    # 流式构建不得把自动发现的 SDK 当作显式锁目录。
+    if shutil.which("flock"):
+        (feature / ".toolchains/android-sdk").symlink_to(main / ".toolchains/android-sdk")
+        for path in ("tools/run-smart-test.sh", "tools/e2e/core/project_paths.py"):
+            (feature / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(Path(__file__).resolve().parents[2] / path, feature / path)
+        wrapper = feature / "apps/android/gradlew"
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        wrapper.chmod(0o700)
+        streaming.build_isolated(streaming.StreamingDevice(repo_root=feature), feature)
+        assert (main / ".toolchains/android-gradle-validation.lock").exists()
+        assert not (feature / ".toolchains/android-gradle-validation.lock").exists()
 
 def _passing_scenario(ctx: E2ERuntimeContext) -> None:
     ctx.evidence.record_assertion("测试场景已执行", passed=True)
