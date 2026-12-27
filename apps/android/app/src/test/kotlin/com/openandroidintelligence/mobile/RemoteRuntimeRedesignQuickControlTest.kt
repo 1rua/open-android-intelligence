@@ -110,13 +110,13 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         controller.editDraft("仍在输入的草稿")
         assertEquals(initial, runtime.quickControlState.value)
 
-        val control = channel.awaitStream("session/control")
-        channel.emitFrame(control, obj("type" to "baseline", "value" to obj("projections" to obj(
+        channel.awaitStream("session/control")
+        channel.emitHarnessControl(obj("type" to "baseline", "value" to obj("projections" to obj(
             MAIN_SESSION to obj("values" to obj("todos" to todos("实时基线"))),
         ))))
         awaitQuick { it.snapshot.tasks.singleOrNull()?.content == "实时基线" }
 
-        channel.emitFrame(control, obj("type" to "projection", "sessionId" to MAIN_SESSION, "changes" to listOf(
+        channel.emitHarnessControl(obj("type" to "projection", "sessionId" to MAIN_SESSION, "changes" to listOf(
             obj("key" to "todos", "val" to todos("开始检查", "in_progress")),
             obj("key" to "permissions", "val" to obj("currentValue" to "danger-full-access")),
         )))
@@ -136,7 +136,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
     @Test fun `权限切换中收到新目录再收到仅模式推送时无目录的成功回执保留新选项`() = runBlocking {
         openPrimary()
         val channel = connection.channel(PRIMARY)
-        val control = channel.awaitStream("session/control")
+        channel.awaitStream("session/control")
         awaitQuick { it.snapshot.permission?.options?.size == 2 }
         val waiting = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
@@ -156,9 +156,9 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
             withTimeout(TEST_TIMEOUT) { waiting.await() }
             val options = listOf("read-only", "danger-full-access", "workspace-write")
             val directory = obj("currentValue" to "workspace-write", "options" to options.map { obj("value" to it) })
-            channel.emitFrame(control, obj("type" to "projection", "sessionId" to MAIN_SESSION,
+            channel.emitHarnessControl(obj("type" to "projection", "sessionId" to MAIN_SESSION,
                 "key" to "permissions", "value" to directory))
-            channel.emitFrame(control, obj("type" to "projection", "sessionId" to MAIN_SESSION, "changes" to listOf(
+            channel.emitHarnessControl(obj("type" to "projection", "sessionId" to MAIN_SESSION, "changes" to listOf(
                 obj("key" to "permissions", "val" to obj("currentValue" to "read-only")),
                 obj("key" to "todos", "val" to todos("received")),
             )))
@@ -178,6 +178,12 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
     @Test fun `首次进入会话时稍后返回的权限目录也能显示全部选项`(): Unit = runBlocking {
         val catalogRequested = CompletableDeferred<Unit>()
         val releaseCatalog = CompletableDeferred<Unit>()
+        // 问答和权限面板均订阅控制流。每条流都要收到目录返回前的同一条模式更新。
+        connection.harnessControlBaseline = {
+            catalogRequested.await()
+            obj("type" to "projection", "sessionId" to MAIN_SESSION,
+                "key" to "permissions", "value" to obj("currentValue" to "workspace-write"))
+        }
         connection.harnessPermissionProjection = { obj("currentValue" to "read-only") }
         connection.harnessPermissionCatalog = {
             catalogRequested.complete(Unit)
@@ -192,10 +198,6 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         val channel = connection.channel(PRIMARY)
         try {
             withTimeout(TEST_TIMEOUT) { catalogRequested.await() }
-            // 控制流的新值早于主动读取的旧快照和目录到达。
-            val control = channel.awaitStream("session/control")
-            channel.emitFrame(control, obj("type" to "projection", "sessionId" to MAIN_SESSION,
-                "key" to "permissions", "value" to obj("currentValue" to "workspace-write")))
             val current = awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
             assertTrue(current.snapshot.permission?.options.orEmpty().isEmpty())
         } finally {
