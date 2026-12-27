@@ -8,7 +8,7 @@ import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** 每个账号只保持一个事件订阅，交接期间依靠事件身份去重。 */
@@ -25,16 +26,27 @@ internal fun WorkbenchSession.observeThreadEvents(windingDown: Job? = null) {
     if (windingDown == null && eventJob?.isActive == true) return
     eventJob = workScope.launch {
         windingDown?.let { replaced ->
-            withTimeoutOrNull(HANDOVER_TIMEOUT_MILLIS) { replaced.cancelAndJoin() }
+            retryDelivery.withLock { replaced.cancel() }
+            withTimeoutOrNull(HANDOVER_TIMEOUT_MILLIS) { replaced.join() }
         }
         if (!isActive) return@launch
+        // 立刻登记新订阅，旧帧在本机补交完毕后才处理新帧，避免退避期间丢事件。
+        val retry = pendingEventCommit.value?.let { pending ->
+            async { applyWithCommitRetry(pending.event, this) }
+        }
         repository.observeEvents(scopeFactory())
             .retryWhen { cause, _ -> retryStream(cause) }
             .catch { cause ->
                 // 会话失效后等待用户重连。
                 if (!remoteObservationExpired(cause)) throw cause
             }
-            .collect { event -> applyWithCommitRetry(event, this) }
+            .collect { event ->
+                // 再次回前台时，先交付已经从新订阅读出的帧，避免取消等待导致静默丢失。
+                if (retry != null && !retry.isCompleted) retryDelivery.withLock {
+                    retry.await()
+                    applyWithCommitRetry(event, this)
+                } else applyWithCommitRetry(event, this)
+            }
     }
 }
 
@@ -47,95 +59,78 @@ private suspend fun WorkbenchSession.retryStream(cause: Throwable): Boolean {
 }
 
 private suspend fun WorkbenchSession.applyWithCommitRetry(event: VerifiedConversationEvent, request: CoroutineScope) {
-    val inherited = eventCommitFailureNotice?.takeIf { it.eventId == event.eventId }
-    var storageFailures = inherited?.failures ?: 0
-    var activeFailureToken: Long? = inherited?.token
+    var pending = pendingEventCommit.value?.takeIf { it.event.eventId == event.eventId }
+    var storageFailures = pending?.failures ?: 0
     while (request.isActive) {
-        val alreadyHandledBefore = eventAlreadyHandled(event)
         val result = timelineLoadResult {
-            applyEventAttempt(event, storageFailures)
+            applyEventAttempt(event, pending?.commitOnly == true)
         }
         val failure = result.exceptionOrNull()
         if (failure == null) {
-            val committed = !alreadyHandledBefore && event.eventId in handledEventIds
-            // 瞬时落盘重试或订阅重建后确认落盘成功，立即恢复权威流健康态并仅撤销仍归属本故障的提示。
-            commitRecoveryToken(event.eventId, storageFailures, activeFailureToken, committed)?.let(::recoverAfterCommitRetry)
+            pending?.let(::recoverAfterCommitRetry)
             break
         }
         storageFailures++
-        activeFailureToken = reportEventFailure(event.eventId, failure, storageFailures)
+        pending = reportEventFailure(event, failure, storageFailures)
         delay((250L shl (storageFailures - 1)).coerceAtMost(1000L))
     }
 }
 
-private suspend fun WorkbenchSession.applyEventAttempt(event: VerifiedConversationEvent, storageFailures: Int) {
+private suspend fun WorkbenchSession.applyEventAttempt(event: VerifiedConversationEvent, commitOnly: Boolean) {
     activeEventApplyCount.update { it + 1 }
     try {
-        applyConversationEvent(event)
+        // 已经导航或更新过时间线的帧只补交存储，避免覆盖重试期间用户主动做的选择。
+        if (commitOnly) commitHandledEvent(event.eventId) else applyConversationEvent(event)
     } finally {
         activeEventApplyCount.update { (it - 1).coerceAtLeast(0) }
     }
-    // 重试时投影可能已推进，仍须补齐落盘和标记。
-    if (storageFailures > 0 && event.eventId !in handledEventIds) commitHandledEvent(event.eventId)
-}
-
-private fun WorkbenchSession.commitRecoveryToken(
-    eventId: String,
-    storageFailures: Int,
-    activeToken: Long?,
-    committed: Boolean,
-): Long? {
-    val pending = eventCommitFailureNotice
-    if (storageFailures > 0) return activeToken ?: pending?.token
-    return pending?.takeIf { committed || it.eventId == eventId }?.token
 }
 
 // 仅恢复到真实收集到的流健康态；仅当提示令牌仍归属本次事件重试时才清除 notice，绝不误清其他来源的同码故障。
-private fun WorkbenchSession.recoverAfterCommitRetry(failureToken: Long?) {
-    val authoritativeHealth = observedStreamHealth
-        ?: com.openandroidintelligence.conversation.model.StreamHealth.LIVE.takeIf { streamHealthSource == null }
-    val ownedNotice = failureToken?.let { token ->
-        eventCommitFailureNotice?.takeIf { it.token == token }
-    }
-    var cleared = false
+private fun WorkbenchSession.recoverAfterCommitRetry(failure: PendingEventCommit) {
     mutableState.update { state ->
-        // 每次 CAS 重试都重置判定，防止上一轮命中后残留脏布尔值误清其他来源提示。
-        cleared = ownedNotice != null && state.notice == ownedNotice.notice
+        // 并发刷新触发重试时，重新读取健康态和提示归属。
+        if (pendingEventCommit.value !== failure) return@update state
+        val authoritativeHealth = observedStreamHealth
+            ?: com.openandroidintelligence.conversation.model.StreamHealth.LIVE.takeIf { streamHealthSource == null }
         state.copy(
             streamHealth = authoritativeHealth ?: state.streamHealth,
-            notice = if (cleared) null else state.notice,
+            notice = state.notice?.takeUnless { it == failure.notice },
         )
     }
-    if (cleared && eventCommitFailureNotice?.token == failureToken) eventCommitFailureNotice = null
+    pendingEventCommit.compareAndSet(failure, null)
 }
 
-private fun WorkbenchSession.reportEventFailure(eventId: String, failure: Throwable, storageFailures: Int): Long? {
+private fun WorkbenchSession.reportEventFailure(
+    event: VerifiedConversationEvent, error: Throwable, storageFailures: Int,
+): PendingEventCommit {
+    val failure = (error as? EventCommitFailure)?.original ?: error
     val retryable = failure is java.io.IOException && storageFailures < 4
     val notice = if (failure is java.io.IOException) "LOCAL_SAVE_FAILED:${errorCodeOf(failure)}" else "EVENT_APPLY_FAILED:${errorCodeOf(failure)}"
-    val token = if (retryable) {
-        if (reportOtherPersistenceFailure(PersistenceFailurePhase.EVENT_COMMIT, failure)) {
-            val nextToken = ++persistenceFailureNoticeToken
-            eventCommitFailureNotice = EventCommitFailureNotice(nextToken, notice, eventId, storageFailures)
-            nextToken
-        } else null
-    } else {
-        eventCommitFailureNotice = null
-        null
-    }
+    val retry = if (retryable) {
+        // 同一次快照错误会被事件循环再次捕获。快照自行撤销提示，事件仍须接续重试。
+        val owned = reportOtherPersistenceFailure(PersistenceFailurePhase.EVENT_COMMIT, failure)
+        PendingEventCommit(notice.takeIf { owned }, event, storageFailures, error is EventCommitFailure)
+    } else null
+    pendingEventCommit.value = retry
     mutableState.update { it.copy(
         notice = notice,
         streamHealth = if (retryable) com.openandroidintelligence.conversation.model.StreamHealth.RECONNECTING
             else com.openandroidintelligence.conversation.model.StreamHealth.FAILED) }
     // 仅瞬时存储错误保留同一帧；最多四次，退出界面会取消等待。
-    if (!retryable) throw failure
-    return token
+    return retry ?: throw failure
 }
+
+/** 只有事件已应用、最终提交失败时才跳过重放。保留原异常用于识别快照错误。 */
+private class EventCommitFailure(val original: java.io.IOException) : Exception(original)
 
 internal suspend fun WorkbenchSession.commitHandledEvent(eventId: String) {
     if (eventId.isNotBlank()) committingEventIds.add(eventId)
     try {
         flushPendingPersistence()
         markEventHandled(eventId)
+    } catch (failure: java.io.IOException) {
+        throw EventCommitFailure(failure)
     } finally {
         committingEventIds.remove(eventId)
     }

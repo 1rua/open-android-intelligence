@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.AttachmentDraft
+import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.currentCoroutineContext
@@ -17,12 +18,12 @@ internal data class CheckpointFailureNotice(
     val failure: Throwable,
 )
 
-/** 事件写盘重试持有的独立故障令牌；跨订阅交接保留事件身份与失败次数，异源故障会立刻使其失效。 */
-internal data class EventCommitFailureNotice(
-    val token: Long,
-    val notice: String,
-    val eventId: String = "",
-    val failures: Int = 1,
+/** 事件重试跨订阅保留。提示由快照或其他写入负责时，事件只恢复健康态。 */
+internal class PendingEventCommit(
+    @Volatile var notice: String?,
+    val event: VerifiedConversationEvent,
+    val failures: Int,
+    val commitOnly: Boolean,
 )
 
 internal enum class PersistenceFailurePhase { CHECKPOINT_WRITE, CREATION_FLUSH, ATTACHMENT_ARCHIVE, EVENT_COMMIT }
@@ -54,11 +55,11 @@ private fun WorkbenchSession.originatedFromCheckpoint(failure: Throwable, origin
     return false
 }
 
-/** 同源 checkpoint 转抛保留令牌；真正异源错误即使文案相同也接管通知并使旧事件令牌失效。 */
+/** 同源快照错误保留原提示归属。其他错误接管通知，无需取消正在进行的事件重试。 */
 internal fun WorkbenchSession.reportOtherPersistenceFailure(phase: PersistenceFailurePhase, failure: Throwable): Boolean {
     if (checkpointFailureNotice?.let { originatedFromCheckpoint(failure, it.failure) } == true) return false
     checkpointFailureNotice = null
-    eventCommitFailureNotice = null
+    pendingEventCommit.value?.notice = null
     recordPersistenceFailure(phase, failure)
     return true
 }
@@ -102,7 +103,7 @@ private suspend fun WorkbenchSession.writeCheckpoint(store: WorkbenchPersistence
 
 private fun WorkbenchSession.recordCheckpointWriteFailure(failure: Throwable, attempt: Long, checkpoint: WorkbenchCheckpoint?) {
     checkpointFailure = failure
-    eventCommitFailureNotice = null
+    pendingEventCommit.value?.notice = null
     recordPersistenceFailure(PersistenceFailurePhase.CHECKPOINT_WRITE, failure)
     val notice = "LOCAL_SAVE_FAILED:${errorCodeOf(failure)}"
     checkpointFailureNotice = CheckpointFailureNotice(notice, attempt, checkpoint?.draftVersion ?: 0L, failure)

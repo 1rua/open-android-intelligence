@@ -210,9 +210,10 @@ internal class WorkbenchSession(
     /** 每次真实 checkpoint 写入都有独立代次，不能用草稿版本代替事件/队列快照身份。 */
     var checkpointAttempt = 0L
     var checkpointFailureNotice: CheckpointFailureNotice? = null
-    /** 事件提交重试的独立故障令牌，避免重试成功后清掉其他来源的同码保存失败。 */
-    var persistenceFailureNoticeToken = 0L
-    var eventCommitFailureNotice: EventCommitFailureNotice? = null
+    /** 按重试对象的身份交接，旧订阅不能清掉新订阅的故障。 */
+    val pendingEventCommit = MutableStateFlow<PendingEventCommit?>(null)
+    /** 订阅交接时已收取的下一帧没有重放保证。仅在补写期间保护这一帧。 */
+    val retryDelivery = Mutex()
 
     val persistenceFailureDiagnostics = mutableMapOf<PersistenceFailurePhase, String>()
 
