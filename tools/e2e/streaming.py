@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from tools.e2e.core import DEFAULT_APP_PACKAGE, AdbAndroidDriver, E2EDeviceError, EvidenceRecorder
+from tools.e2e.core.project_paths import resolve_toolchains_root
 from tools.kotlin_lex import mask_kotlin_non_code
 
 STREAMING = "streaming_reply"
@@ -164,7 +165,9 @@ def verify_pair(device: StreamingDevice) -> None:
     analyzer = device.sdk / "cmdline-tools/latest/bin/apkanalyzer"
     env = os.environ.copy()
     if not env.get("JAVA_HOME"):
-        for java in sorted(device.toolchains_root.glob("jdk-21-extract/*/bin/java")):
+        # SDK 与 JDK 可以分别装在主仓库和关联工作树。
+        pattern = "jdk-21-extract/*/bin/java"
+        for java in sorted(resolve_toolchains_root(device.repo_root, pattern).glob(pattern)):
             if os.access(java, os.X_OK):
                 env["JAVA_HOME"] = str(java.parents[1])
                 break

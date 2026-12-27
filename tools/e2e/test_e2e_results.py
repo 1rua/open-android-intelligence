@@ -94,7 +94,6 @@ def device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _SnapshotDevice:
     return driver
 
 
-
 def test_quality_cache_does_not_hide_shared_toolchains(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     main = tmp_path / "main"
     feature = tmp_path / "feature"
@@ -112,24 +111,42 @@ def test_quality_cache_does_not_hide_shared_toolchains(tmp_path: Path, monkeypat
     assert resolve_toolchains_root(feature) == main / ".toolchains"
     node = feature / ".toolchains/node-v24.18.0-linux-x64/bin/node"
     node.parent.mkdir(parents=True)
-    node.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    node.chmod(0o700)
+    node.touch(mode=0o700)
     assert resolve_toolchains_root(feature) == main / ".toolchains"
     assert auth_env._resolve_node_binary(feature) == str(node)
+    _check_streaming_tools(main, feature, monkeypatch)
+
+
+def _check_streaming_tools(main: Path, feature: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # SDK 来自主仓库时，验包也要复用工作树里单独安装的 JDK。
+    java = feature / ".toolchains/jdk-21-extract/local/bin/java"
+    java.parent.mkdir(parents=True)
+    java.touch(mode=0o700)
+    sdk = main / ".toolchains/android-sdk"
+    analyzer = sdk / "cmdline-tools/latest/bin/apkanalyzer"
+    analyzer.parent.mkdir(parents=True)
+    analyzer.write_text('#!/bin/sh\nprintf "%s" "$JAVA_HOME" > java-home\necho "<manifest/>"\n', encoding="utf-8")
+    analyzer.chmod(0o700)
+    monkeypatch.delenv("JAVA_HOME", raising=False)
+    monkeypatch.setenv("ANDROID_HOME", str(sdk))
+    with pytest.raises(ValueError, match="构建产物"):
+        streaming.verify_pair(streaming.StreamingDevice(repo_root=feature))
+    assert (feature / "java-home").read_text() == str(java.parents[1])
 
     # 流式构建不得把自动发现的 SDK 当作显式锁目录。
     if shutil.which("flock"):
-        (feature / ".toolchains/android-sdk").symlink_to(main / ".toolchains/android-sdk")
+        monkeypatch.delenv("ANDROID_HOME", raising=False)
+        (feature / ".toolchains/android-sdk").symlink_to(sdk)
         for path in ("tools/run-smart-test.sh", "tools/e2e/core/project_paths.py"):
             (feature / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(Path(__file__).resolve().parents[2] / path, feature / path)
         wrapper = feature / "apps/android/gradlew"
         wrapper.parent.mkdir(parents=True)
-        wrapper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        wrapper.chmod(0o700)
+        wrapper.symlink_to(shutil.which("true"))
         streaming.build_isolated(streaming.StreamingDevice(repo_root=feature), feature)
         assert (main / ".toolchains/android-gradle-validation.lock").exists()
         assert not (feature / ".toolchains/android-gradle-validation.lock").exists()
+
 
 def _passing_scenario(ctx: E2ERuntimeContext) -> None:
     ctx.evidence.record_assertion("测试场景已执行", passed=True)

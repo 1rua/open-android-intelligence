@@ -53,7 +53,7 @@ def resolve_toolchains_root(repo_root: Path | None = None, component: str = "and
 
     local_tc = root / ".toolchains"
     # 工作树可能只装了 Node、静态检查工具或留有上次的锁文件。
-    if (local_tc / component).exists():
+    if any(os.access(path, os.X_OK) for path in local_tc.glob(component)):
         return local_tc
 
     main_root = resolve_main_repo_root(root)
