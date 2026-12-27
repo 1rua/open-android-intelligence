@@ -82,6 +82,7 @@ jobs:
       app_regressions_allowed: ${{ steps.impact.outputs.app_regressions_allowed }}
       app_sections: ${{ steps.impact.outputs.app_sections }}
       app_checks: ${{ steps.impact.outputs.app_checks }}
+      app_tests: ${{ steps.impact.outputs.app_tests }}
       full_required: ${{ steps.impact.outputs.full_required }}
     steps:
       - uses: actions/checkout@v7
@@ -560,6 +561,7 @@ jobs:
       - uses: ./.github/actions/android-lane
         with:
           lane: app-compile
+          app-tests: ${{ needs.changes.outputs.app_tests }}
           app-sections: ${{ needs.changes.outputs.app_sections }}
           app-checks: ${{ needs.changes.outputs.app_checks }}
           test-parallel-forks: '2'

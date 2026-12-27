@@ -198,6 +198,7 @@ def _apply_app_regression_gate(
     app_impacted = any(lanes[lane] for lane in APP_REGRESSION_LANES)
     result["app_impacted"] = app_impacted
     result["app_regressions_allowed"] = bool(allow_app_regressions)
+    result["app_tests"] = [] if allow_app_regressions else impact_android.changed_app_tests(result["paths"], REPO_ROOT)
     if not allow_app_regressions:
         for lane in APP_REGRESSION_LANES:
             lanes[lane] = False
@@ -379,6 +380,7 @@ def to_github_output(result: dict[str, object]) -> str:
     assert isinstance(sections, set)
     lines.append("app_sections=" + ",".join(sorted(sections)))
     lines.append("app_checks=" + ",".join(result["app_checks"]))
+    lines.append("app_tests=" + ",".join(result["app_tests"]))
     lines.append(
         f"runs_android_preflight={'true' if result.get('android_preflight') else 'false'}"
     )

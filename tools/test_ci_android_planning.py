@@ -120,9 +120,12 @@ def test_each_changed_app_test_selects_its_manifest_section(impact, tasks, statu
         relative = path.relative_to(REPO_ROOT).as_posix()
         result = impact.classify([(status, relative)])
         assert result["lanes"]["fast"] is True, relative
+        daily = tasks.app_compile_args(sorted(result["app_sections"]), result["app_checks"], result["app_tests"])
         for name in names:
             if owners[name] not in result["app_sections"]:
                 failures.append(f"{relative}: {name} 未选中 {owners[name]}")
+            if daily.count(f"--tests={name}") != 1:
+                failures.append(f"{relative} 的 {name} 必须在日常 Full 测试中执行一次")
     assert not failures, "\n".join(failures)
 
 

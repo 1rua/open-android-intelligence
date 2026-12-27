@@ -344,6 +344,9 @@ def test_pr_combines_full_and_targeted_play_but_keeps_fast_and_release_costs():
     "conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/WorkbenchTimelinePane.kt",
     "conversation-data/src/main/kotlin/com/openandroidintelligence/conversation/data/remote/RemoteTimelineProjection.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/conversations/MirrorEventProjection.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteQuickControlRuntime.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteRuntimeWorkspaceSelection.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteWorkspaceControllerFactory.kt",
     "app/src/test/kotlin/com/openandroidintelligence/mobile/CrossAgentTimelineContractTest.kt",
     "app/src/test/kotlin/com/openandroidintelligence/mobile/MirrorStreamingPersistenceTest.kt",
 ])
@@ -359,10 +362,36 @@ def test_conversation_changes_run_daily_full_app_regressions(impact, tmp_path, p
     command, = run_app_lane(tmp_path, flags)
 
     assert [arg for arg in command if arg.startswith(":")] == [":app:testFullDebugUnitTest"]
-    assert [arg for arg in command if arg.startswith("--tests=")] == [
-        "--tests=CrossAgentTimelineContractTest",
-        "--tests=MirrorStreamingPersistenceTest",
-    ]
+    names = [arg for arg in command if arg.startswith("--tests=")]
+    assert len(names) == len(set(names))
+    assert set(names) == {
+        "--tests=CrossAgentTimelineContractTest", "--tests=MirrorStreamingPersistenceTest",
+        "--tests=ProgressiveHistoryMirrorTest", "--tests=RemoteAttachmentMessageRecoveryTest",
+        "--tests=RemoteRuntimeRedesignQuickControlTest", "--tests=RemoteWorkbenchRecoveryUiTest",
+    }
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_daily_app_lane_runs_changed_classes_after_edit_or_rename(impact, tmp_path, monkeypatch, renamed):
+    # 复现工作台和设置回归都在 core，旧日常通道只编译测试源码的情况。
+    root = "apps/android/app/src/test/kotlin/com/openandroidintelligence/mobile/"
+    combined = root + "CombinedTest.kt"
+    source = tmp_path / combined
+    source.parent.mkdir(parents=True)
+    source.write_text("class ReplyNotificationsTest {}\ninternal class SettingsViewModelTest {}\n", encoding="utf-8")
+    monkeypatch.setattr(impact, "REPO_ROOT", tmp_path)
+    changes = [("D", root + "OldTest.kt"), ("A", combined)] if renamed else [("M", combined)]
+    plan = impact.classify(changes)
+    if not renamed:
+        assert plan["app_sections"] == {"core"}
+    flags = dict(line.split("=", 1) for line in impact.to_github_output(plan).splitlines())
+
+    full, = run_app_lane(tmp_path, flags)
+
+    assert full[0] == ":app:testFullDebugUnitTest"
+    assert full.count("--tests=ReplyNotificationsTest") == full.count("--tests=SettingsViewModelTest") == 1
+    assert "--tests=OldTest" not in full
+    assert "--tests=AppScreenshotTest" not in full
 
 
 def test_daily_conversation_regressions_share_full_run_with_phone_and_backup(impact, tasks, tmp_path):

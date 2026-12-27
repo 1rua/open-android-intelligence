@@ -163,35 +163,39 @@ def _add_app_source_sections(rest: str, sections: set[str]) -> None:
         sections.add("settings")
 
 
-def app_test_sections(path: str, repository: Path) -> set[str]:
-    """测试改动按共享清单归组；新类、辅助文件和无法确认的路径覆盖全部组。"""
-    owners = {
-        name: section
-        for section, names in read_regression_sections().items()
-        for name in names
-    }
-
+def app_test_classes(path: str, repository: Path) -> set[str]:
+    """同一文件可声明多个测试类，删除的旧路径不能再产生 Gradle 过滤条件。"""
     try:
         source = (repository / path).read_text(encoding="utf-8")
     except (OSError, UnicodeError):
-        # 删除后仅凭文件名无法还原文件内的其他类，必须覆盖所有可能的所属组。
-        return set(ALL_APP_SECTIONS)
-    else:
-        # 一个 Kotlin 文件可以有多个测试类，必须合并它们各自的所属组。
-        names = set(re.findall(
-            r"^\s*(?:(?:internal|abstract|open)\s+)*class\s+(\w+Test)\b",
-            source,
-            re.MULTILINE,
-        )) or {Path(path).stem}
-    if names - owners.keys():
+        return set()
+    return set(re.findall(r"^\s*(?:(?:internal|abstract|open)\s+)*class\s+(\w+Test)\b", source, re.MULTILINE))
+
+
+def app_test_sections(path: str, repository: Path) -> set[str]:
+    """测试改动按共享清单归组，未知类、辅助文件和已删除路径覆盖全部组。"""
+    owners = {name: section for section, names in read_regression_sections().items() for name in names}
+    names = app_test_classes(path, repository)
+    if not names or names - owners.keys():
         return set(ALL_APP_SECTIONS)
     return {owners[name] for name in names}
 
 
+def changed_app_tests(paths: list[str], repository: Path) -> list[str]:
+    """只输出源码中仍存在的测试类名，路径和辅助文件不直接传给工作流。"""
+    return sorted({
+        name for path in paths if path.startswith("apps/android/app/src/test/") and path.endswith(".kt")
+        for name in app_test_classes(path, repository)
+    })
+
+
 def touches_conversation_regression(paths: list[str]) -> bool:
-    """日常 PR 单改核心组的流式用例时补跑对话检查，保留完整回归的清单归属。"""
+    """工作台装配和权限入口也要走真实仓储回归，完整回归的清单归属不变。"""
     return any(
-        path.startswith("apps/android/app/src/test/") and Path(path).stem in CONVERSATION_REGRESSION_TESTS
+        (path.startswith("apps/android/app/src/test/") and Path(path).stem in CONVERSATION_REGRESSION_TESTS)
+        or (path.startswith("apps/android/app/src/main/") and path.endswith((
+            "/RemoteQuickControlRuntime.kt", "/RemoteRuntimeWorkspaceSelection.kt", "/RemoteWorkspaceControllerFactory.kt",
+        )))
         for path in paths
     )
 

@@ -13,6 +13,10 @@ inputs:
       变更涉及的 App 分组。日常 PR 按需运行手机组和关键对话回归，完整 App 通道始终包含 core。
     required: false
     default: ''
+  app-tests:
+    description: 日常 PR 新增或修改的 App 单测类名。
+    required: false
+    default: ''
   app-checks:
     description: 逗号分隔的变体行为检查分组。
     required: false
@@ -105,7 +109,7 @@ runs:
     - name: Cache Robolectric runtime jars
       if: >-
         inputs.lane != 'app-compile' || contains(inputs.app-sections, 'phone') ||
-        contains(inputs.app-sections, 'conversations') || inputs.app-checks != ''
+        contains(inputs.app-sections, 'conversations') || inputs.app-checks != '' || inputs.app-tests != ''
       uses: actions/cache@v4
       with:
         path: |
@@ -132,6 +136,7 @@ runs:
         OAI_TEST_PARALLEL_FORKS: ${{ inputs.test-parallel-forks }}
         OAI_APP_SECTIONS: ${{ inputs.app-sections }}
         OAI_APP_CHECKS: ${{ inputs.app-checks }}
+        OAI_APP_TESTS: ${{ inputs.app-tests }}
         OAI_APP_JVM_MODE: ${{ inputs.app-jvm-mode }}
         OAI_APP_TEST_SEED: ${{ inputs.app-test-seed }}
         OAI_APP_JIT: ${{ inputs.app-jit }}
@@ -153,6 +158,7 @@ runs:
             ;;
           app-compile)
             planner=(python3 ../../tools/ci/android_tasks.py --group app-compile --sections "$OAI_APP_SECTIONS")
+            planner+=(--changed-tests "$OAI_APP_TESTS")
             ;;
           play)
             planner=(python3 ../../tools/ci/android_tasks.py --group play)
