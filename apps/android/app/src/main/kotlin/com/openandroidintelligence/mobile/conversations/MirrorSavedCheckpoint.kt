@@ -42,6 +42,9 @@ private fun EncryptedConversationMirror.sanitize(checkpoint: WorkbenchCheckpoint
         composerDrafts=checkpoint.composerDrafts.filterNot { it.threadId?.let(::isConversationDeleted) == true },
         pendingSubmissions=checkpoint.pendingSubmissions.filterNot { it.conversationId?.let(::isConversationDeleted) == true },
         localRecoveryDrafts=checkpoint.localRecoveryDrafts.filterNot { isConversationDeleted(it.conversationId) },
+        failedDraftCreations=checkpoint.failedDraftCreations.filterNot {
+            it.submission.conversationId?.let(::isConversationDeleted) == true || isDeletedSubmission(it.submission)
+        },
         batches=checkpoint.batches.filterNot { isConversationDeleted(it.conversationId) },
         cancellations=checkpoint.cancellations.filterNot { isConversationDeleted(it.conversationId) },
         messageGenerations=checkpoint.messageGenerations.filterNot { isConversationDeleted(it.conversationId) },
@@ -183,7 +186,8 @@ private fun checkpointOriginals(checkpoint: WorkbenchCheckpoint): List<LocalSend
             val id = item.conversationId ?: return@forEach
             add(LocalSendAtom(ConversationId(id), ClientMessageId(item.clientMessageId), savedParts(item.text, item.attachmentIds),
                 0L, submissionState = LocalSubmissionState.OUTCOME_UNKNOWN, delivery = item.delivery,
-                bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION))
+                bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION,
+                command = item.selectedCommand?.toCommandPart(item.text, Loadable.Loading)))
         }
         checkpoint.batches.forEach { batch -> batch.messages.forEach { member ->
             add(LocalSendAtom(ConversationId(batch.conversationId), member.clientMessageId,
@@ -221,6 +225,7 @@ private fun restoreUnverifiedAtom(existing: LocalSendAtom, original: LocalSendAt
     val originalAttachments = original.parts.filterIsInstance<MessagePart.Attachment>()
     return existing.copy(
         parts = originalText + archivedAttachments.ifEmpty { originalAttachments },
+        command = original.command,
         contentRevision = -1L,
         bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION,
     )

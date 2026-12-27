@@ -56,11 +56,16 @@ private fun decodeRevisions(doc: JsonValue.JObject) = JsonFields.obj(JsonFields.
 internal fun encodeSavedSubmission(item: SavedSubmission) = mapOf("text" to item.text,
     "ids" to item.attachmentIds, "revision" to item.revision, "conversationId" to item.conversationId,
     "clientMessageId" to item.clientMessageId, "delivery" to item.delivery.wireValue, "generationId" to item.generationId,
-    "creationClientId" to item.creationClientId)
+    "creationClientId" to item.creationClientId, "selectedCommand" to item.selectedCommand?.let(::encodeSelectedCommand))
+
+private fun encodeSelectedCommand(selected: SelectedDraftCommand) = mapOf(
+    "token" to selected.token, "startIndex" to selected.startIndex, "catalogVersion" to selected.catalogVersion?.value,
+)
 
 internal fun encodeLocalRecoveryDraft(draft: SavedLocalRecoveryDraft) = mapOf("conversationId" to draft.conversationId,
     "clientMessageId" to draft.clientMessageId, "text" to draft.text, "revision" to draft.revision,
-    "attachments" to draft.attachments.map(::encodeCheckpointAttachment))
+    "attachments" to draft.attachments.map(::encodeCheckpointAttachment),
+    "selectedCommand" to draft.selectedCommand?.let(::encodeSelectedCommand))
 
 internal fun encodeFailedDraftCreation(item: SavedFailedDraftCreation) = mapOf(
     "submission" to encodeSavedSubmission(item.submission),
@@ -78,12 +83,21 @@ private fun decodeSubmission(doc: JsonValue.JObject) = SavedSubmission(
     JsonFields.string(doc, "conversationId"), required(doc, "clientMessageId"),
     MessageDeliveryMode.entries.firstOrNull { it.wireValue == JsonFields.string(doc, "delivery") } ?: MessageDeliveryMode.NORMAL,
     JsonFields.string(doc, "generationId"),
-    JsonFields.string(doc, "creationClientId"),
+    JsonFields.string(doc, "creationClientId"), decodeSelectedCommand(doc),
 )
+
+private fun decodeSelectedCommand(doc: JsonValue.JObject): SelectedDraftCommand? {
+    val selected = JsonFields.obj(JsonFields.field(doc, "selectedCommand")) ?: return null
+    val token = JsonFields.string(selected, "token") ?: return null
+    val start = JsonFields.int(selected, "startIndex") ?: return null
+    val version = JsonFields.string(selected, "catalogVersion")?.let(::CatalogVersion)
+    return SelectedDraftCommand(token, start, version).takeIf { it.isValidBoundary(required(doc, "text")) }
+}
 
 private fun decodeLocalRecoveryDraft(doc: JsonValue.JObject) = SavedLocalRecoveryDraft(
     required(doc, "conversationId"), required(doc, "clientMessageId"), required(doc, "text"),
     JsonFields.long(doc, "revision") ?: 0L, JsonFields.objects(doc, "attachments").map(::decodeCheckpointAttachment),
+    decodeSelectedCommand(doc),
 )
 
 private fun decodeFailedDraftCreation(doc: JsonValue.JObject) = SavedFailedDraftCreation(
@@ -100,12 +114,13 @@ private fun decodeBatch(doc: JsonValue.JObject) = SavedBatch(
     JsonFields.bool(doc, "sealed") != false,
 )
 
-private fun decodeBatchMember(doc: JsonValue.JObject): OutgoingMessage {
-    val command = JsonFields.obj(JsonFields.field(doc, "command"))?.let {
-        MessagePart.Command(required(it, "text"), JsonFields.string(it, "catalogVersion")?.let(::CatalogVersion))
-    }
-    return OutgoingMessage(ClientMessageId(required(doc, "id")), required(doc, "text"), JsonFields.strings(doc, "attachmentIds"), command)
+internal fun decodeSavedCommand(doc: JsonValue.JObject) = JsonFields.obj(JsonFields.field(doc, "command"))?.let {
+    MessagePart.Command(required(it, "text"), JsonFields.string(it, "catalogVersion")?.let(::CatalogVersion))
 }
+
+private fun decodeBatchMember(doc: JsonValue.JObject) = OutgoingMessage(
+    ClientMessageId(required(doc, "id")), required(doc, "text"), JsonFields.strings(doc, "attachmentIds"), decodeSavedCommand(doc),
+)
 
 private fun decodeCreation(doc: JsonValue.JObject) = SavedConversationCreation(
     required(doc, "clientId"), JsonFields.string(doc, "folderId"), JsonFields.bool(doc, "mayHaveBeenSent") != false,

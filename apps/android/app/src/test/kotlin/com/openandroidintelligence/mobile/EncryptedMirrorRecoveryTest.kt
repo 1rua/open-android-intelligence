@@ -43,11 +43,41 @@ class EncryptedMirrorRecoveryTest {
             legacyScope.profileId, legacyScope.gatewayId, legacyScope.accountId, legacyScope.installId)))
         val payload = mapOf("version" to 3, "threads" to emptyList<Any>(), "title" to "", "messages" to emptyList<Any>(),
             "revisions" to emptyMap<String, Long>(), "draft" to "旧草稿", "draftRevision" to 1,
+            "submission" to mapOf("text" to "请用 \$tdd", "clientMessageId" to "legacy-message"),
             "pendingConversationCreation" to mapOf("clientId" to "legacy-client", "folderId" to "work"))
         EncryptedDocuments(context, documentScope, key).write("workbench", Json.canonical(Json.of(payload)).toByteArray())
         val legacy = EncryptedConversationMirror(context, legacyScope, key).load()!!
         assertEquals(SavedConversationCreation("legacy-client", "work", true), legacy.pendingConversationCreation)
         assertEquals("旧草稿", legacy.draft)
+        assertNull(requireNotNull(legacy.submission).selectedCommand)
+    }
+
+    @Test fun `加密镜像重开后保留点选技能及原目录版本并清除已删除消息的命令`() {
+        val owner = scope.copy(profileId = "inline_skill_retry")
+        val mirror = EncryptedConversationMirror(context, owner, key)
+        val text = "请用 \$tdd "
+        val selected = SelectedDraftCommand("\$tdd", 3, CatalogVersion("v1"))
+        val saved = SavedSubmission(text, emptyList(), 1L, null, "cm_draft", selectedCommand = selected)
+        val recovery = SavedLocalRecoveryDraft("conv_a", "cm_recovery", text, 2L, emptyList(), selected)
+        val failed = SavedFailedDraftCreation(saved, errorCode = "CREATE_REJECTED")
+        val checkpoint = WorkbenchCheckpoint(emptyList(), null, "", emptyList(), emptyMap(), "", 1L,
+            emptyList(), saved, emptySet(), emptySet(), localRecoveryDrafts = listOf(recovery),
+            failedDraftCreations = listOf(failed))
+        val atom = LocalSendAtom(ConversationId("conv_a"), ClientMessageId("cm_retry"), listOf(MessagePart.Text(text)),
+            3L, submissionState = LocalSubmissionState.FAILED, command = MessagePart.Command("\$tdd", CatalogVersion("v1")))
+        mirror.save(checkpoint)
+        mirror.saveSendAtoms("conv_a", listOf(atom))
+
+        val reopened = EncryptedConversationMirror(context, owner, key)
+        val restored = requireNotNull(reopened.load())
+        assertEquals(saved, restored.submission)
+        assertEquals(listOf(recovery), restored.localRecoveryDrafts)
+        assertEquals(listOf(failed), restored.failedDraftCreations)
+        val restoredAtom = reopened.loadSendAtoms("conv_a").single()
+        assertEquals(atom.command, restoredAtom.command)
+        assertEquals(atom.parts, restoredAtom.parts)
+        reopened.saveSendAtoms("conv_a", listOf(restoredAtom.copy(parts = emptyList(), snapshotDeleted = true)))
+        assertNull(reopened.loadSendAtoms("conv_a").single().command)
     }
 
     @Test fun `加密镜像重开后独立保留恢复期原稿及附件顺序`() {
@@ -174,8 +204,10 @@ class EncryptedMirrorRecoveryTest {
         val thread=ConversationSummary(ConversationId("conv_deleted"),"Deleted",1)
         val row=TimelineMessage("old_message","user",listOf(MessagePart.Text("private deleted body")),1,
             conversationId=thread.id,clientMessageId=ClientMessageId("old_client"),contentRevision=1)
+        val bound = SavedSubmission("old", emptyList(), 1, thread.id.value, "old_client")
         val checkpoint=WorkbenchCheckpoint(listOf(thread),thread.id.value,thread.title,listOf(row),mapOf(row.id to 1),"keep draft",1,
-            emptyList(),SavedSubmission("old",emptyList(),1,thread.id.value,"old_client"),emptySet(),emptySet())
+            emptyList(), bound, emptySet(), emptySet(),
+            failedDraftCreations = listOf(SavedFailedDraftCreation(bound, errorCode = "LOCAL_SAVE_FAILED")))
         mirror.save(checkpoint)
         mirror.saveTimeline(thread.id.value,TimelinePage(listOf(row),null,1))
         mirror.saveSendAtoms(thread.id.value,listOf(LocalSendAtom(thread.id,ClientMessageId("old_client"),row.parts,1)))
@@ -194,6 +226,7 @@ class EncryptedMirrorRecoveryTest {
         assertNull(reopened.timeline(thread.id.value))
         assertTrue(reopened.loadSendAtoms(thread.id.value).isEmpty())
         assertNull(reopened.load()?.submission)
+        assertTrue(reopened.load()!!.failedDraftCreations.isEmpty())
         reopened.wipe()
     }
     @Test fun acknowledgedArchiveCannotBeUndoneByAnOlderCheckpointOrAnInflightList() {

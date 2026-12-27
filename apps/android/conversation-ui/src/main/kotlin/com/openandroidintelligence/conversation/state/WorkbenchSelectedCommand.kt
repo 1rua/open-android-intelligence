@@ -5,7 +5,7 @@ import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 
 /** 用户从命令/技能目录显式点选并仍保留在草稿中的触发词元快照。 */
-internal data class SelectedDraftCommand(
+data class SelectedDraftCommand(
     val token: String,
     val startIndex: Int,
     val catalogVersion: CatalogVersion?,
@@ -28,8 +28,9 @@ internal data class SelectedDraftCommand(
 
     /** 确认词元原文与前后空白边界仍然完整，避免 `price$100` 或改写词元误触发技能身份。 */
     fun isValidBoundary(text: String): Boolean {
+        if (startIndex !in 0..(text.length - token.length)) return false
         val end = startIndex + token.length
-        if (startIndex < 0 || end > text.length || text.substring(startIndex, end) != token) return false
+        if (text.substring(startIndex, end) != token) return false
         val beforeOk = startIndex == 0 || text[startIndex - 1].isWhitespace()
         val afterOk = end == text.length || text[end].isWhitespace()
         return beforeOk && afterOk

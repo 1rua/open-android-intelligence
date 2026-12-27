@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.AttachmentState
+import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import java.io.IOException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -95,6 +96,24 @@ class WorkbenchLocalSendRecoveryTest {
         assertEquals("只归原会话的消息", fixture.host.requests.single().text)
         assertEquals(listOf("remote_$attachment"), fixture.host.requests.single().attachmentIds)
         assertEquals("原会话下一条草稿", fixture.state.draft)
+    }
+
+    @Test fun `短时断网暂存的句中技能重启重试仍带点选身份`() = runTest {
+        val offline = openAttachmentWorkbench()
+        val controller = offline.workbench
+        controller.setRemoteConversationOnline(false, localSendRecoveryMillis = 5_000L)
+        controller.editDraft("请用 \$tdd")
+        controller.selectCommand("\$tdd")
+        val clientId = requireNotNull(controller.enqueueDraft())
+        controller.editDraft("下一份草稿")
+        runCurrent()
+
+        val restarted = openAttachmentWorkbench(checkpoint = offline.persistence.load())
+        restarted.workbench.retryLocalRecoveryDraft(clientId)
+        runCurrent()
+        val sent = restarted.host.requests.single()
+        assertEquals("请用 \$tdd ", sent.text)
+        assertEquals(MessagePart.Command("\$tdd"), sent.command)
     }
 
     @Test fun `进程重启只恢复未发原稿并等用户再次确认`() = runTest {

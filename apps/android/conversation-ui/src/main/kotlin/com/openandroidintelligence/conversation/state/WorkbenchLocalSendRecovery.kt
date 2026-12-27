@@ -37,7 +37,7 @@ internal class WorkbenchLocalSendRecovery(private val clock: () -> Long) {
 
     fun keep(scope: ConversationScope, submission: DraftSubmission, attachments: List<AttachmentDraft>) {
         val saved = SavedLocalRecoveryDraft(requireNotNull(submission.conversationId), submission.clientMessageId,
-            submission.text, submission.revision, attachments)
+            submission.text, submission.revision, attachments, submission.selectedCommand)
         drafts[submission.clientMessageId] = FrozenRecoveryDraft(scope, saved, failed = false)
         clientId = submission.clientMessageId
     }
@@ -84,7 +84,8 @@ internal class WorkbenchLocalSendRecovery(private val clock: () -> Long) {
 internal data class FrozenRecoveryDraft(val scope: ConversationScope, val saved: SavedLocalRecoveryDraft, val failed: Boolean)
 
 internal fun SavedLocalRecoveryDraft.submission() =
-    DraftSubmission(text, attachments.map { it.id.value }, revision, conversationId, clientMessageId)
+    DraftSubmission(text, attachments.map { it.id.value }, revision, conversationId, clientMessageId,
+        selectedCommand = selectedCommand)
 
 /** 回连后仍可能在订阅或附件准备阶段过期。等仓储登记真实轮次后再显示排队。 */
 internal fun DraftSubmission.keepsGenerationWhilePreparing(current: GenerationState): Boolean =
