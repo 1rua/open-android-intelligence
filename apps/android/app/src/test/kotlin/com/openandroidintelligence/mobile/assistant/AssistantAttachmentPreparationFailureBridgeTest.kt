@@ -59,6 +59,7 @@ class AssistantAttachmentPreparationFailureBridgeTest {
             }
             val keptId = awaitWaitingSend(failure, "两张相册图片一起发送")
             assertRejectedDraft(keptId, "两张相册图片一起发送", "附件未能加入草稿，请重新选择")
+            awaitHistory(local(MAIN_SESSION))
             send("send") { putString("sendRequestId", "retry-edited-draft") }
             await { state.sendReceipt?.requestId == "retry-edited-draft" }
             assertTrue(state.sendReceipt?.clientMessageId != null)
@@ -155,9 +156,7 @@ class AssistantAttachmentPreparationFailureBridgeTest {
                 failure.release.complete(Unit)
                 await { "failed-screen" in results && controller.isAssistantHandoffReady() }
                 assertNull(results.getValue("failed-screen").draftId)
-                // 切换目标和恢复历史分别完成。保持两次导入交错，只在发送前等新会话允许提交。
-                await { controller.state.value.let { it.activeThreadId == next && it.historyHydrated } }
-                assertAcceptedDraft("send-new-thread", "新对话的草稿", keptId)
+                assertAcceptedDraft("send-new-thread", "新对话的草稿", keptId, next)
             } finally {
                 failure.release.complete(Unit)
             }
@@ -169,7 +168,15 @@ class AssistantAttachmentPreparationFailureBridgeTest {
         await { failure.entered.isCompleted && controller.pendingAttachmentImportCount == 0 }
     }
 
-    private suspend fun AssistantScreenImportBridgeFixture.Bridge.assertAcceptedDraft(id: String, text: String, keptId: String) {
+    // 附件处理和本地历史恢复各自完成。保留导入交错，只在预期成功的点击前等目标会话就绪。
+    private suspend fun AssistantScreenImportBridgeFixture.Bridge.awaitHistory(target: String) {
+        await { controller.state.value.let { it.activeThreadId == target && it.historyHydrated } }
+    }
+
+    private suspend fun AssistantScreenImportBridgeFixture.Bridge.assertAcceptedDraft(
+        id: String, text: String, keptId: String, target: String = local(MAIN_SESSION),
+    ) {
+        awaitHistory(target)
         send("send") {
             putString("text", text)
             putString("sendRequestId", id)

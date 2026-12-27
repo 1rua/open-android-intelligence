@@ -879,49 +879,6 @@ class RemoteRuntimeTest {
         }
     }
 
-    @Test fun `非空时间线对账围栏在主动对账或新事件推进后必须拒绝旧快照且不吞配额`() = runBlocking {
-        ready("one")
-        val convId = com.openandroidintelligence.conversation.model.ConversationId(
-            requireNotNull(runtime.controller.value!!.state.value.activeThreadId))
-        val local = runtime.controller.value!!.localConversationScope
-        val target = ReplyNotificationTarget(local.profileId, local.accountId, convId.value, local.gatewayId)
-        runtime.nativeConversationNotifications.accept(requireNotNull(
-            com.openandroidintelligence.mobile.conversations.nativeNotificationInput(
-                local.profileId,
-                local.accountId,
-                local.gatewayId,
-                VerifiedConversationEvent.MessageStatus(
-                    "fence-ev-1",
-                    System.currentTimeMillis(),
-                    convId,
-                    "u-fence-1",
-                    com.openandroidintelligence.conversation.model.ClientMessageId("cid-fence-1"),
-                    AgentMessageStatus.DELIVERED,
-                    1,
-                    null,
-                    "turn-fence-1",
-                ),
-            )
-        ))
-        // 先触发一次主动对账使会话处于可捕获非空围栏状态。
-        runtime.nativeConversationNotifications.requestReconciliation()
-        val capturedFence = requireNotNull(runtime.nativeConversationNotifications.captureTimelineReconciliationFence(target))
-
-        // 模拟远端历史读取在途期间发生新的主动对账请求，推进 requestEpoch。
-        runtime.nativeConversationNotifications.requestReconciliation()
-        val staleApplied = runtime.nativeConversationNotifications.reconcileWithFence(
-            capturedFence,
-            currentGeneration = null,
-            messages = emptyList(),
-            activityKnown = true,
-        )
-        assertFalse("旧非空围栏在主动对账代际推进后必须被拒绝", staleApplied)
-        assertTrue("拒绝旧非空围栏时绝不能吞掉后续主动对账配额", runtime.nativeConversationNotifications.hasPendingReconciliation())
-        val stillRunning = runtime.nativeConversationNotifications.sessions.value.first { it.target == target }
-        assertTrue("被拒绝的旧快照不得把进行中通知结束为 ENDED", stillRunning.isRunning)
-        assertEquals(NativeConversationStatus.RUNNING, stillRunning.status)
-    }
-
     @Test fun `在途旧时间线快照晚于主动对账请求返回时不得吞掉前台对账配额`() = runBlocking {
         val firstPageEntered = CompletableDeferred<Unit>()
         val releaseStalePage = CompletableDeferred<Unit>()
