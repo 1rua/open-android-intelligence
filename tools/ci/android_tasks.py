@@ -49,8 +49,12 @@ MODULE_TASKS = {
 # distribution policy and the forbidden-surface gate that every variant shares.
 ALWAYS_TASKS = ["noVpnSurfaceCheck", ":app:compileFullDebugKotlin"]
 
-# 日常对话变更验证跨后端时间线和流式回复落库。
-CONVERSATION_REGRESSION_TESTS = ("CrossAgentTimelineContractTest", "MirrorStreamingPersistenceTest")
+# 同时验证归档重开、附件提交、草稿恢复和权限写入，覆盖工作台到仓储的交互。
+CONVERSATION_REGRESSION_TESTS = (
+    "CrossAgentTimelineContractTest", "MirrorStreamingPersistenceTest", "ProgressiveHistoryMirrorTest",
+    "RemoteAttachmentMessageRecoveryTest", "RemoteRuntimeRedesignQuickControlTest", "RemoteWorkbenchRecoveryUiTest",
+    "RemoteConnectionRetryTest", "RemoteNetworkContinuityTest",
+)
 
 # Tests that assert Play-variant policy and cross-variant UI behaviour.
 PLAY_TESTS = [
@@ -249,21 +253,24 @@ def app_variant_tasks() -> list[str]:
     return [":app:testFullDebugUnitTest", ":app:testPlayDebugUnitTest"]
 
 
-def app_compile_args(sections: list[str] | None = None, checks: list[str] | None = None) -> list[str]:
+def app_compile_args(
+    sections: list[str] | None = None, checks: list[str] | None = None, changed_tests: list[str] | None = None,
+) -> list[str]:
     """测试任务已编译主代码及测试源码，只有无定向用例时才单独编译。"""
     sections = sections or []
     names = variant_names(checks, full=True)
     if "conversations" in sections:
-        missing = set(CONVERSATION_REGRESSION_TESTS) - set(read_regression_manifest())
-        if missing:
-            raise SystemExit(f"对话回归测试未登记到回归清单 {sorted(missing)}")
         names.extend(CONVERSATION_REGRESSION_TESTS)
     if "phone" in sections:
         phone = read_regression_sections()["phone"]
         if not phone:
             raise SystemExit("缺少手机回归测试")
         names.extend(phone)
+    names.extend(changed_tests or [])
     if names:
+        missing = set(names) - set(read_regression_manifest())
+        if missing:
+            raise SystemExit(f"请在 apps/android/ci/app-regression.txt 登记测试类 {sorted(missing)}")
         return [":app:testFullDebugUnitTest", *(f"--tests={name}" for name in dict.fromkeys(names))]
     return [":app:compileFullDebugKotlin", ":app:compileFullDebugUnitTestKotlin"]
 
@@ -319,6 +326,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--checks", default="", help="逗号分隔的 Android 变体行为检查分组")
+    parser.add_argument("--changed-tests", default="", help="日常 PR 新增或修改的 App 测试类")
     parser.add_argument("--lane", default=None,
                         help="single lane name for --group modules (CI job granularity)")
     parser.add_argument("--impact", default=None, help="impact JSON path for --group modules")
@@ -341,7 +349,7 @@ def selected_arguments(args: argparse.Namespace) -> list[str]:
     if args.group == "app-pr":
         return pr_args_for_sections(sections, jvm_reuse=args.jvm_reuse, seed=args.seed, checks=checks)
     if args.group == "app-compile":
-        return app_compile_args(sections, checks)
+        return app_compile_args(sections, checks, _group_names(args.changed_tests))
     if args.group == "phone":
         return phone_args()
     if args.group in ("play", "play-checks"):

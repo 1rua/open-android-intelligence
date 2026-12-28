@@ -47,8 +47,8 @@ class IsolatedAuthEndpoint:
 
 def _resolve_node_binary(repo_root: Path) -> str:
     """优先使用仓库固定的 Node 24.18.0，其次回退到系统 PATH 中的 node。"""
-    toolchains = resolve_toolchains_root(repo_root)
-    fixed_node = toolchains / "node-v24.18.0-linux-x64" / "bin" / "node"
+    binary = "node-v24.18.0-linux-x64/bin/node"
+    fixed_node = resolve_toolchains_root(repo_root, binary) / binary
     if fixed_node.is_file() and os.access(fixed_node, os.X_OK):
         return str(fixed_node)
     path_node = shutil.which("node")

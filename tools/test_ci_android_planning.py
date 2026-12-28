@@ -99,7 +99,7 @@ def test_production_source_selects_its_real_app_regressions(
         assert f"--tests={name}" in arguments, (path, name)
 
 
-@pytest.mark.parametrize("status", ["A", "M", "D"])
+@pytest.mark.parametrize("status", ["A", "M"])
 def test_each_changed_app_test_selects_its_manifest_section(impact, tasks, status):
     """登记进清单还不够：单独修改任何测试文件都必须实际选中它。"""
     owners = {
@@ -120,9 +120,12 @@ def test_each_changed_app_test_selects_its_manifest_section(impact, tasks, statu
         relative = path.relative_to(REPO_ROOT).as_posix()
         result = impact.classify([(status, relative)])
         assert result["lanes"]["fast"] is True, relative
+        daily = tasks.app_compile_args(sorted(result["app_sections"]), result["app_checks"], result["app_tests"])
         for name in names:
             if owners[name] not in result["app_sections"]:
                 failures.append(f"{relative}: {name} 未选中 {owners[name]}")
+            if daily.count(f"--tests={name}") != 1:
+                failures.append(f"{relative} 的 {name} 必须在日常 Full 测试中执行一次")
     assert not failures, "\n".join(failures)
 
 
@@ -147,6 +150,7 @@ def test_missing_app_test_source_does_not_guess_its_only_class(impact, tmp_path,
 
     result = impact.classify([("D", path)])
 
+    assert not result["app_tests"]
     assert result["lanes"]["fast"] is True
     assert result["app_sections"] == set(impact.APP_SECTIONS)
 

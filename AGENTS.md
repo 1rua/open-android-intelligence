@@ -6,3 +6,8 @@
 - 按职责拆分，修复历史问题前先用公开入口验证已有行为和副作用。只替换不可控的外部边界，按契约判断结果。业务分支、中文标识和字符串上方写简短中文注释。
 - 只捕获能处理的错误，保留取消信号，失败须可见。未接入数据时明确呈现。保留已有能力、交互和文案，未经确认不增加限制或默认行为。Android 文案使用[字符串资源](apps/android/ui-resources/src/main/res/values/)，原交互回归通过后再报告保留。
 - 架构和跨端行为以[项目说明](PROJECT.md)和[现行契约](docs/contracts/)为准。长期需求变更原地更新[活文档](docs/README.md)，评审结论放 PR，进度放 Issue 或会话。手机验收从[真机抽查](tools/remote/README.md#真机抽查)进入。
+
+| 验收规则 | 自动检查 |
+| --- | --- |
+| 新增或修改 App 单测时，在[回归清单](apps/android/ci/app-regression.txt)登记测试类并核对日常 PR 实际执行的用例 | [选测覆盖](tools/test_ci_android_planning.py)和[工作流参数](tools/test_smart_test.py) |
+| 新工作树用 `npm run agent:status` 核对工具链，Android 验证共用同一把锁 | [工作树与锁测试](tools/test_developer_quality.py) |
