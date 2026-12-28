@@ -12,9 +12,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertThrows
+import org.junit.Assert.*
 import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -92,7 +90,8 @@ class RemoteCommandCatalogTest {
         assertEquals("/second", second.commandCatalog.get("second", "zh-CN", secondId).commands.single().command)
         val flat = obj("sessionId" to "session-2", "sessionUpdate" to "available_commands_update",
             "availableCommands" to listOf(obj("name" to "flat")))
-        channel.events.emit(RemoteRpcEvent("agent.acp.frame", obj("streamId" to "session:session-2", "frame" to obj("method" to "session/update", "params" to flat))))
+        val frame = obj("method" to "session/update", "params" to flat)
+        channel.events.emit(RemoteRpcEvent("agent.acp.frame", obj("streamId" to "session:session-2", "frame" to frame)))
         runCurrent()
         assertEquals("/flat", second.commandCatalog.get("second", "zh-CN", secondId).commands.single().command)
         first.close()
