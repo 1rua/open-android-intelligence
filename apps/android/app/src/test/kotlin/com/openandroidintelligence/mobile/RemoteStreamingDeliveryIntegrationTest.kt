@@ -1,6 +1,7 @@
 package com.openandroidintelligence.mobile
 
 import android.app.Application
+import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
@@ -31,6 +32,41 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 class RemoteStreamingDeliveryIntegrationTest : RemoteSessionDeliveryTestSupport() {
+    @Test fun `另一个窗口仍在处理上一帧时当前工作台也能结束思考`() = runBlocking {
+        val main = ready()
+        val observer = requireNotNull(runtime.hotRepository)
+        val release = CompletableDeferred<Unit>()
+        val readyToObserve = CompletableDeferred<Unit>()
+        val receiving = CompletableDeferred<Unit>()
+        val consumer = launch(start = CoroutineStart.UNDISPATCHED) {
+            observer.observeEvents(main.localConversationScope).collect { event ->
+                val upsert = event as? VerifiedConversationEvent.TimelineUpsert ?: return@collect
+                if (upsert.message.id == "subscription-ready") readyToObserve.complete(Unit)
+                if (upsert.message.id == "live-reply") {
+                    receiving.complete(Unit)
+                    release.await()
+                }
+            }
+        }
+        try {
+            confirmSubscription(readyToObserve)
+            connection.rpc.frame("turn/started", obj("turn" to obj("id" to "live-turn")))
+            emitReplyDelta("完整的前段")
+            withTimeout(5_000) { receiving.await() }
+            awaitReply(main, "完整的前段")
+            assertEquals(GenerationState.RUNNING, main.state.value.generation)
+
+            completeReply("完整的前段与末段")
+            connection.rpc.frame("turn/completed", obj("turn" to obj("id" to "live-turn", "status" to "completed")))
+            awaitReply(main, "完整的前段与末段")
+            withTimeout(5_000) { main.state.first { it.generation == GenerationState.COMPLETED } }
+            assertEquals("live-turn", rows(main).single { it.key == "live-reply" }.generationId)
+        } finally {
+            release.complete(Unit)
+            consumer.cancelAndJoin()
+        }
+    }
+
     @Test fun `慢订阅者仍能顺序看到终态前的连续正文`() = runBlocking {
         val main = ready()
         val mirror = EncryptedConversationMirror(context, main.localConversationScope, key)

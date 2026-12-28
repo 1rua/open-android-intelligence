@@ -272,6 +272,9 @@ internal suspend fun RemoteConversationRepository.settleFollowTurnEnd(id: String
     val event = terminal.toRemoteTurnEvent(id) ?: return
     if (publishedTurnTerminals.add(id to terminal.generationId)) {
         acceptRepositoryEvent(event, checkpoint = false)
+        // 电脑发起的轮次没有本机发送回执。让每个窗口按正文之后的顺序收到终态，避免等待其他窗口消费。
+        current()
+        eventSubscribers.publish(event)
     }
 }
 
