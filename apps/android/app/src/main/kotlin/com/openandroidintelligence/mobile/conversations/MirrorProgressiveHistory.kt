@@ -2,6 +2,7 @@ package com.openandroidintelligence.mobile.conversations
 
 import android.util.Log
 import com.openandroidintelligence.conversation.model.ConversationId
+import com.openandroidintelligence.conversation.model.LocalSubmissionState
 import com.openandroidintelligence.conversation.ports.ConversationSummary
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
@@ -112,11 +113,34 @@ internal class MirrorProgressiveHistory(
     private fun isWindowCurrent(id: String, updatedAt: Long): Boolean = updatedAt > 0L &&
         windows.read(id)?.cachedUpdatedAt?.let { it >= updatedAt } == true
 
+    /** 已归档、已接收的消息才证明远端非空。未派发的本机草稿不能锁死新会话。 */
+    suspend fun hasSavedHistory(id: String): Boolean = withContext(ioDispatcher) {
+        mirror.readWindow(id) { hasSavedHistory(id, windows.load(id)) } ?: false
+    }
+
+    private fun hasSavedHistory(id: String, window: MirrorHistoryWindow?): Boolean {
+        if (mirror.loadSendAtoms(id).any { !it.isDeleted && it.submissionState == LocalSubmissionState.ACCEPTED }) return true
+        if (mirror.legacySent(id).any { !it.isDeleted }) return true
+        if (window == null) return false
+        val known = window.liveIds.asSequence() + window.coveredIds.asReversed() + window.cachedOlderSegments.asSequence().flatten()
+        return known.any { key ->
+            val row = documents.readTimelineRow(id, key) ?: return@any false
+            !row.isDeleted && !mirror.isTombstoned(id, key) && !mirror.isProjectionRetracted(id, row)
+        }
+    }
+
     /** 写入最近页、目录摘要及更新时间在同一个加密事务中完成。 */
     suspend fun commitPrefetchedRecent(
-        summary: ConversationSummary, page: TimelinePage, stillCurrent: () -> Boolean,
+        summary: ConversationSummary, page: TimelinePage, backend: String?, stillCurrent: () -> Boolean,
     ): Boolean = try {
-        writeWindow(stillCurrent) { savePrefetchedWindow(summary, page) }
+        writeWindow(stillCurrent) {
+            // 与写入共用一个事务，避免预取期间新落盘的消息被空页冲掉。
+            val id = summary.id.value
+            if (backend == "antigravity" && page.messages.isEmpty() && hasSavedHistory(id, windows.load(id))) {
+                return@writeWindow false
+            }
+            savePrefetchedWindow(summary, page)
+        }
     } catch (aborted: MirrorHistoryWriteAborted) {
         Log.d("ConversationMirror", aborted.message.orEmpty())
         false

@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.AgentQuestionAction
 import com.openandroidintelligence.conversation.model.AgentQuestionAnswer
+import com.openandroidintelligence.conversation.model.AgentQuestionState
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.ApprovalOutcome
 import com.openandroidintelligence.conversation.model.GenerationState
@@ -33,6 +34,51 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AcpDecisionTimelineRepositoryTest {
+    @Test fun `Hermes 首帧问答建立的临时轮次由首次有效的显式终态结算`() = runTest {
+        withRepository("hermes") { repository, host, events ->
+            host.complete("previous")
+            runCurrent()
+            host.request("session/ask_question", "pending", "question" to "继续吗？")
+            runCurrent()
+            val card = repository.observeAgentQuestions(localThread).first().single()
+            assertEquals(AgentQuestionState.PENDING, card.state)
+            assertEquals(GenerationState.RUNNING, repository.generationState.value)
+            // 旧终态重放不能关闭新题，当前宿主轮次没有客户端请求编号。
+            host.complete("previous", listOf(obj("method" to "session/update", "params" to obj(
+                "sessionId" to nativeThread, "update" to obj("sessionUpdate" to "agent_message_chunk",
+                    "content" to obj("type" to "text", "text" to "previous"))))))
+            runCurrent()
+            assertEquals(GenerationState.RUNNING, repository.generationState.value)
+            assertEquals(card, repository.observeAgentQuestions(localThread).first().single())
+            assertTrue(events.none { it is VerifiedConversationEvent.TimelineUpsert })
+            host.complete("host-turn")
+            runCurrent()
+            assertEquals(GenerationState.COMPLETED, repository.generationState.value)
+            val closed = repository.observeAgentQuestions(localThread).first().single()
+            assertEquals(card.id, closed.id)
+            assertEquals(AgentQuestionState.CLOSED, closed.state)
+            assertTrue(!closed.canSubmit && !closed.canCancel)
+        }
+    }
+
+    @Test fun `动态 ACP 在首帧提问时接管轮次且不会生成二元审批`() = runTest {
+        withRepository("custom-acp") { repository, host, events ->
+            host.request("session/ask_question", "choice", "questions" to listOf(
+                obj("id" to "target", "question" to "选择目标", "multiSelect" to true,
+                    "options" to listOf(obj("id" to "a", "label" to "A"), obj("id" to "b", "label" to "B"))),
+            ))
+            runCurrent()
+            val card = repository.observeAgentQuestions(localThread).first().single()
+            assertTrue(events.none { it is VerifiedConversationEvent.ApprovalRequested })
+            assertEquals(GenerationState.RUNNING, repository.generationState.value)
+            val answer = AgentQuestionAction.Answer(listOf(AgentQuestionAnswer("target", listOf("b", "a"))))
+            assertTrue(repository.submitQuestionAction(localThread, card.id, answer))
+            assertEquals(obj("requestHandle" to "choice", "decision" to "allow-once",
+                "result" to obj("answers" to listOf(obj("id" to "target", "selected" to listOf("B", "A"))))),
+                host.response)
+        }
+    }
+
     @Test fun `Cursor 问题位于同一轮次的两次工具调用之间且保留迟到的结果`() = runTest {
         withRepository("cursor") { repository, host, events ->
             host.toolCall("before")
@@ -160,12 +206,13 @@ class AcpDecisionTimelineRepositoryTest {
         override val capabilities = setOf("agent.acp.v1", "agent.acp.$backend.v1")
         override val events = MutableSharedFlow<RemoteRpcEvent>()
         private lateinit var streamId: String
+        var response: JsonValue? = null
 
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue =
             when (method) {
                 "agent.acp.stream.open" -> obj().also { streamId = params.requiredText("streamId") }
                 "agent.acp.transfer.commit" -> obj("kind" to "inline", "response" to obj("events" to emptyList<JsonValue>()))
-                "agent.acp.respond" -> obj("resolved" to true)
+                "agent.acp.respond" -> obj("resolved" to true).also { response = params }
                 else -> obj()
             }
 
@@ -180,6 +227,10 @@ class AcpDecisionTimelineRepositoryTest {
 
         suspend fun complete() =
             frame("session/update", "update" to obj("sessionUpdate" to "prompt_completed", "stopReason" to "end_turn"))
+
+        suspend fun complete(turn: String, catchUp: List<JsonValue> = emptyList()) =
+            frame("session/update", "update" to obj("sessionUpdate" to "prompt_completed",
+                "turnId" to turn, "stopReason" to "end_turn", "catchUp" to catchUp))
 
         suspend fun finishTool(id: String) = update("tool_call_update", id, "completed",
             "content" to listOf(obj("type" to "content", "content" to obj("type" to "text", "text" to "已读取"))))

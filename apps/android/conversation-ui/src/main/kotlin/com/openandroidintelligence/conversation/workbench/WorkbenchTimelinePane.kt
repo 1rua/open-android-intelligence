@@ -250,7 +250,7 @@ private fun WorkbenchMainBodyBox(
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
         contentAlignment = Alignment.TopCenter,
     ) {
-        val isCommandPopupVisible = !commandPopupDismissed && config.state.draft.startsWith("/")
+        val isCommandPopupVisible = !commandPopupDismissed && hasActiveCommandQuery(config.state.draft)
         if (isCommandPopupVisible && !config.drawer.isOpen && config.sidebarPanel != SidebarPanel.SETTINGS) {
             BackHandler { onCommandPopupDismissedChange(true) }
         }
@@ -294,13 +294,12 @@ private fun WorkbenchTimelineArea(config: WorkbenchMainPaneConfig, modifier: Mod
     val state = config.state
     val handles = config.handles
     val visibleTimeline = visibleWorkbenchTimeline(state, handles)
-    val showWelcome = visibleTimeline !is Loadable.Ready &&
-        (state.timeline == Loadable.Empty || (state.activeThreadId == null && state.timeline == Loadable.Idle))
+    val showWelcome = shouldShowWelcome(state, visibleTimeline)
     Box(modifier) {
         if (showWelcome) {
             Column(Modifier.fillMaxSize()) {
                 ConversationWelcome(
-                    onCreate = if (state.activeThreadId == null) config.controller::createThread else null,
+                    onCreate = welcomeCreateAction(state, config.controller),
                     catalog = state.catalog,
                     onSelectCommand = config.controller::selectCommand,
                     modifier = Modifier.weight(1f),
@@ -330,6 +329,13 @@ private fun WorkbenchTimelineArea(config: WorkbenchMainPaneConfig, modifier: Mod
         )
     }
 }
+
+private fun shouldShowWelcome(state: WorkbenchUiState, visibleTimeline: Loadable<List<TimelineEntry>>): Boolean =
+    visibleTimeline !is Loadable.Ready &&
+        (state.timeline == Loadable.Empty || (state.activeThreadId == null && state.timeline == Loadable.Idle))
+
+private fun welcomeCreateAction(state: WorkbenchUiState, controller: WorkbenchController): (() -> Unit)? =
+    if (state.activeThreadId == null && !state.isDraftSession) controller::createThread else null
 
 private fun visibleWorkbenchTimeline(state: WorkbenchUiState, handles: WorkbenchTimelineHandles): Loadable<List<TimelineEntry>> {
     val displayed = state.displayedTimeline

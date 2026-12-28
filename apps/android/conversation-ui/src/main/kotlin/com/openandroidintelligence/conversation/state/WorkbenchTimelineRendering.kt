@@ -159,22 +159,22 @@ private fun WorkbenchSession.visibleEntries(
 
 private fun WorkbenchSession.recoveredRows(
     submissionClients: Set<String>?, mirroredClientIds: Set<String>, settledAndDeletedClientIds: Set<String>,
-): List<TimelineEntry> {
-    return recoveredAttachmentSubmissions[activeThreadId]?.takeIf {
-        submissionClients == null || it.clientMessageId in submissionClients
-    }?.let { submission ->
-        if (submission.clientMessageId in mirroredClientIds || submission.clientMessageId in settledAndDeletedClientIds) emptyList()
-        else listOf(TimelineEntry("local_${submission.clientMessageId}","user",
-            submission.text,
-            true,0L,true,null,
-            clientMessageId=ClientMessageId(submission.clientMessageId),localPlaceholder=true,
-            attachments=submission.attachmentIds.map { id ->
-                val draft=attachmentCoordinator?.restoredDrafts()?.firstOrNull { it.id.value == id }
-                com.openandroidintelligence.conversation.model.TimelineAttachment(id,draft?.filename.orEmpty(),
-                    draft?.mediaType.orEmpty(),previewBytes=attachmentPreviews[id])
-            }))
-    }.orEmpty()
-}
+): List<TimelineEntry> = recoveredSubmissionsFor(activeThreadId)
+    .filter { submission ->
+        (submissionClients == null || submission.clientMessageId in submissionClients) &&
+            submission.clientMessageId !in mirroredClientIds &&
+            submission.clientMessageId !in settledAndDeletedClientIds
+    }
+    .map { submission ->
+        TimelineEntry("local_${submission.clientMessageId}", "user",
+            submission.text, true, 0L, true, null,
+            clientMessageId = ClientMessageId(submission.clientMessageId), localPlaceholder = true,
+            attachments = submission.attachmentIds.map { id ->
+                val draft = attachmentCoordinator?.restoredDrafts()?.firstOrNull { it.id.value == id }
+                com.openandroidintelligence.conversation.model.TimelineAttachment(id, draft?.filename.orEmpty(),
+                    draft?.mediaType.orEmpty(), previewBytes = attachmentPreviews[id])
+            })
+    }
 
 private fun WorkbenchSession.remainingSubmissions(
     pendingBatch: List<TimelineEntry>, mergedMessages: List<TimelineMessage>,

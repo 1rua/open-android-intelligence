@@ -164,12 +164,20 @@ internal class NativeConversationNotifications(
     }
 
     /** 授权或偏好恢复时只恢复运行中的任务。 */
-    @Synchronized fun refreshActive() {
-        pending.values.forEach(Job::cancel)
-        pending.clear()
-        pendingRevisions.clear()
-        _sessions.value.filter { it.isRunning && it.target.profileId == activeProfile && it.target.accountId == activeAccount }.forEach {
-            publishNow(it, false)
+    fun refreshActive() {
+        val active = synchronized(this) {
+            pending.values.forEach(Job::cancel)
+            pending.clear()
+            pendingRevisions.clear()
+            _sessions.value.filter { it.isRunning && it.target.profileId == activeProfile && it.target.accountId == activeAccount }
+                .onEach { lastPublished[it.target] = now() }
+        }
+        // 系统发布可能长时间挂起，不持有会话锁。期间退出、删除或收到终态时以最新状态为准。
+        for (session in active) {
+            if (_sessions.value.none { it === session }) continue
+            publish(session, false)
+            val latest = _sessions.value.firstOrNull { it.target == session.target }
+            if (latest == null) cancel(session.target) else if (latest !== session) publish(latest, false)
         }
     }
 

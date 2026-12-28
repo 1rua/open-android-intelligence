@@ -13,8 +13,11 @@ import com.openandroidintelligence.mobile.conversations.OfflineMirrorRepository
 import com.openandroidintelligence.mobile.storage.EncryptedDocuments
 import java.io.File
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -197,6 +200,42 @@ class ConversationFailureMirrorTest {
             runCurrent()
             assertNull(hot.streamFailureDetail.first())
         } finally {
+            mirror.closeStore()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `热切换仓库在工作台处理事件前不得确认交付`() = runTest {
+        val mirror = open()
+        val hot = HotSwappableConversationRepository(OfflineMirrorRepository(mirror), backgroundScope)
+        val approval = VerifiedConversationEvent.ApprovalTextFallback(
+            "approval", 1L, conversation, ApprovalId("pending"), "pwd", "查看当前目录",
+        )
+        val received = CompletableDeferred<VerifiedConversationEvent>()
+        val finish = CompletableDeferred<Unit>()
+        val collector = backgroundScope.launch {
+            hot.observeEvents(scope).collect { event ->
+                received.complete(event)
+                finish.await()
+            }
+        }
+        try {
+            hot.attachOnline(MirroredConversationRepository(
+                FailureHost(events = listOf(approval)), mirror, eventCommitsByDelegate = true,
+            ))
+            runCurrent()
+            assertTrue("已连接的工作台应收到宿主审批", received.isCompleted)
+            assertEquals(approval, received.await())
+
+            val committed = backgroundScope.launch { hot.awaitPendingEventCommits() }
+            runCurrent()
+            assertFalse("工作台仍在处理，仓库不能提前确认交付", committed.isCompleted)
+            finish.complete(Unit)
+            runCurrent()
+            assertTrue(committed.isCompleted)
+        } finally {
+            collector.cancelAndJoin()
+            hot.detachOnline()
             mirror.closeStore()
         }
     }

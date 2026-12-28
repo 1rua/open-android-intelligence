@@ -4,6 +4,8 @@ import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
+import com.openandroidintelligence.conversation.workbench.activeCommandToken
+import com.openandroidintelligence.conversation.workbench.normalizeCommandPrefix
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 
 internal fun WorkbenchSession.submittedAttachmentIds(): Set<String> = submissionAttachmentIds(
@@ -19,13 +21,27 @@ internal fun WorkbenchSession.rememberComposerDraft() {
 internal fun WorkbenchSession.editDraft(text: String) {
     if (closed) { retiredDraftEditing?.invoke(text); return }
     val previous = mutableState.value
-    val opensCommands = text.startsWith("/") && (!previous.draft.startsWith("/") ||
-        previous.catalog is Loadable.Idle || (text != previous.draft && (previous.catalog as? Loadable.Failed)?.retryable == true))
+    val opensCommands = shouldRefreshCatalogForDraft(previous.draft, text, previous.catalog)
     cancelUnfrozenSubmission()
+    updateSelectedCommandAfterEdit(previous.draft, text)
     draftRevision++
     userDraftUpdate = true
     try { update { it.copy(draft = text) } } finally { userDraftUpdate = false }
     if (opensCommands) loadCatalog()
+}
+
+private fun shouldRefreshCatalogForDraft(
+    previousDraft: String,
+    nextDraft: String,
+    catalog: Loadable<*>,
+): Boolean {
+    val current = activeCommandToken(nextDraft) ?: return false
+    val previous = activeCommandToken(previousDraft)
+    val enteredCommand = previous == null ||
+        previous.kind != current.kind ||
+        previous.startIndex != current.startIndex
+    val retryableFailure = nextDraft != previousDraft && (catalog as? Loadable.Failed)?.retryable == true
+    return enteredCommand || catalog is Loadable.Idle || retryableFailure
 }
 
 internal fun WorkbenchSession.editDraft(text: String, expectedEpoch: Long) {
@@ -67,8 +83,20 @@ internal fun WorkbenchSession.cancelPendingSubmission(cancelled: DraftSubmission
     if (cancelled?.recoveryTarget != null) { cancelLocalRecoveryDraft(); return }
     cancelled?.let { removePendingSubmission(it.clientMessageId) }
     if (pendingSubmission?.clientMessageId == cancelled?.clientMessageId) pendingSubmission = null
-    if (mutableState.value.composer == ComposerState.WAITING_ATTACHMENTS)
+    if (mutableState.value.composer == ComposerState.WAITING_ATTACHMENTS) {
+        if (cancelled != null && returnsToOriginalDraft(cancelled)) restoreWithdrawnDraft(cancelled)
         update { it.cancelWaitingDraft(cancelled, pendingSubmission != null, draftRevision, ::renderPendingTimeline) }
+    }
+}
+
+// 同页撤回尚未校验的首发时，随正文保留原创建号。切页或已编辑的新消息不承接。
+private fun WorkbenchSession.returnsToOriginalDraft(cancelled: DraftSubmission) =
+    cancelled.creationClientId != null && activeThreadId == null && cancelled.draftSourceEpoch == threadEpoch &&
+        pendingSubmission == null && mutableState.value.draft.isEmpty() && draftRevision == cancelled.revision
+
+private fun WorkbenchSession.restoreWithdrawnDraft(cancelled: DraftSubmission) {
+    failedSubmission = cancelled
+    cancelled.selectedCommand?.let { selectedDraftCommands[null] = it }
 }
 
 private fun WorkbenchSession.renderPendingTimeline(pending: List<TimelineEntry>) = renderTimeline(pending)
@@ -76,7 +104,7 @@ private fun WorkbenchSession.renderPendingTimeline(pending: List<TimelineEntry>)
 private fun WorkbenchSession.removePendingSubmission(clientId: String) {
     activeWork.cancelPending(clientId)
     waitingAttachmentSubmissions.remove(clientId)
-    recoveredAttachmentSubmissions.entries.removeAll { (_, saved) -> saved.clientMessageId == clientId }
+    recoveredAttachmentSubmissions.remove(clientId)
 }
 
 internal fun WorkbenchSession.sendDraft() = sendDraft(MessageDeliveryMode.NORMAL)
@@ -136,15 +164,23 @@ private fun WorkbenchSession.selectDraftSubmission(
     text: String, attachments: List<AttachmentDraft>, delivery: MessageDeliveryMode,
 ): DraftSubmission {
     val ids = attachments.map { it.id.value }
-    val previous = failedSubmission?.takeIf {
-        it.text == text && it.attachmentIds == ids && it.conversationId == activeThreadId
+    val failed = failedSubmission?.takeIf { it.ownsActiveContext(activeThreadId, threadEpoch) }
+    val previous = failed?.takeIf { it.text == text && it.attachmentIds == ids }
+    val selected = selectedDraftCommands[activeThreadId]
+    if (previous != null && canReuseFailedDraft(previous, delivery)) {
+        return previous.copy(revision = draftRevision, delivery = delivery, selectedCommand = previous.selectedCommand ?: selected)
     }
-    if (previous != null && canReuseFailedDraft(previous, delivery)) return previous.copy(revision = draftRevision, delivery = delivery)
     val recovered = activeThreadId?.let(::recoverableOrdinaryAtoms).orEmpty()
         .matchFailedAttachmentDraft(delivery, text, ids, attachmentCoordinator)
     return if (recovered != null) {
-        DraftSubmission(text, ids, draftRevision, activeThreadId, recovered.clientMessageId.value, delivery = delivery)
-    } else DraftSubmission(text, ids, draftRevision, activeThreadId, delivery = delivery)
+        DraftSubmission(text, ids, draftRevision, activeThreadId, recovered.clientMessageId.value,
+            delivery = delivery, selectedCommand = selected)
+    } else {
+        // 正文或附件变更需要新消息号。同页尚未绑定的草稿仍凭原创建号找回回执和预选。
+        val creationId = failed?.creationClientId.takeIf { activeThreadId == null }
+        DraftSubmission(text, ids, draftRevision, activeThreadId, delivery = delivery,
+            selectedCommand = selected, creationClientId = creationId)
+    }
 }
 
 private fun WorkbenchSession.isNewRecoveryDraft(submission: DraftSubmission): Boolean =
@@ -155,11 +191,24 @@ private fun WorkbenchSession.canReuseFailedDraft(submission: DraftSubmission, mo
     submission.canRetryWith(mode, draftRevision, submission.conversationId?.let { atomsFor(it)[submission.clientMessageId] })
 
 internal fun WorkbenchSession.selectCommand(command: String) {
-    val withSlash = if (command.startsWith("/")) command else "/$command"
-    update {
-        val rest = if (it.draft.contains(' ')) it.draft.substringAfter(' ') else ""
-        val newDraft = if (rest.isEmpty()) "$withSlash " else "$withSlash $rest"
-        it.copy(draft = newDraft)
+    val normalized = normalizeCommandPrefix(command)
+    update { state ->
+        val token = activeCommandToken(state.draft)
+        val startIndex: Int
+        val newDraft = if (token != null) {
+            // 斜杠命令与技能触发词均按原区间替换，保留已有空白分隔符（换行/制表符/空格）及全部后文。
+            val before = state.draft.substring(0, token.startIndex)
+            val after = state.draft.substring(token.endIndex)
+            startIndex = token.startIndex
+            if (after.isEmpty()) "$before$normalized " else "$before$normalized$after"
+        } else {
+            val rest = if (state.draft.contains(' ')) state.draft.substringAfter(' ') else ""
+            startIndex = 0
+            if (rest.isEmpty()) "$normalized " else "$normalized $rest"
+        }
+        val version = (state.catalog as? Loadable.Ready)?.value?.version
+        selectedDraftCommands[activeThreadId] = SelectedDraftCommand(normalized, startIndex, version)
+        state.copy(draft = newDraft)
     }
 }
 

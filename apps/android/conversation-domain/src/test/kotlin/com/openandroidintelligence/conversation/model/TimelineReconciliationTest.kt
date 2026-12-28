@@ -39,6 +39,109 @@ class TimelineReconciliationTest {
         assertEquals(correction, correction.retainingReplyEvidence(completed))
     }
 
+    @Test fun `归档序号优先于墙钟且实时增量跟在该轮最后一行`() {
+        val start = reply("start", "a", 4).copy(historySequence = 1, timestamp = 0)
+        val tail = reply("tail", "a", 5).copy(historySequence = 4, timestamp = 300)
+        val next = reply("next", "b", 6).copy(historySequence = 7, timestamp = 10)
+        val live = reply("live", "a", 1)
+        val fresh = reply("fresh", "c", 2)
+        val mixed = listOf(next, fresh, tail, live, start)
+        val ordered = mixed.inTimelineOrder()
+        assertEquals(listOf(start, tail, live, next, fresh), ordered)
+        assertEquals(ordered, ordered.inTimelineOrder())
+        val later = fresh.copy(id = "later", timestamp = 3, orderSequence = 1)
+        val same = fresh.copy(id = "same", orderSequence = 3)
+        assertEquals(listOf(fresh, same, later), listOf(later, same, fresh).inTimelineOrder())
+    }
+
+    @Test fun `模拟宿主仅归档回复时本机时钟领先的提问仍排在回复前`() {
+        val sent = atom("cm_e2e").copy(generationId = "turn-1", parts = listOf(MessagePart.Text("Hello OAI E2E")))
+        val answer = reply("E2E_PONG: <device_context>...</device_context>\n\nHello OAI E2E", "turn-1", 3).copy(
+            id = "assistant-e2e-session-1-1", historySequence = 3, localPlaceholder = false,
+        )
+        val ordered = mergeLocalSendAtoms(listOf(answer), listOf(sent))
+        assertEquals(listOf("cm_e2e", answer.id), ordered.map { it.id })
+        assertEquals(ordered, ordered.inTimelineOrder())
+    }
+
+    @Test fun `归档缺少到达序号或仅有占位序号时带序号的提问排在本轮开头`() {
+        val previous = reply("previous", "old", 1).saved(1, "old")
+        val prompt = archivedUser(2).copy(sender = "human", historySequence = null, orderSequence = 2)
+        val progress = reply("progress", "saved", 1).copy(historySequence = 3)
+        val answer = reply("answer", "saved", 4).saved(4).copy(orderSequence = null)
+        val ordered = listOf(answer, prompt, previous, progress).inTimelineOrder()
+        assertEquals(listOf(previous, prompt, progress, answer), ordered)
+        assertEquals(ordered, ordered.inTimelineOrder())
+    }
+
+    @Test fun `已有归档提问时按到达序插入引导且无序号引导留在轮尾`() {
+        val prompt = archivedUser(1).copy(sender = "client", orderSequence = 1)
+        val answer = reply("answer", "saved", 3).saved(3)
+        val steer = archivedUser(2).copy(historySequence = null, orderSequence = 2)
+        val tail = archivedUser(4).copy(historySequence = null)
+        val ordered = listOf(tail, answer, steer, prompt).inTimelineOrder()
+        assertEquals(listOf(prompt, steer, answer, tail), ordered)
+        assertEquals(ordered, ordered.inTimelineOrder())
+    }
+
+    @Test fun `同轮两次本地发送只把首次提问放到归档回复之前`() {
+        val prompt = archivedUser(1).copy(historySequence = null, timestamp = 100)
+        val steer = archivedUser(3).copy(historySequence = null, timestamp = 101)
+        val answer = reply("answer", "saved", 2).saved(2)
+        val ordered = listOf(steer, answer, prompt).inTimelineOrder()
+        assertEquals(listOf(prompt, answer, steer), ordered)
+        assertEquals(ordered, ordered.inTimelineOrder())
+    }
+
+    @Test fun `已知归档进展先于用户引导时不能把引导当作首问`() {
+        val progress = reply("progress", "saved", 1).saved(1)
+        val steer = archivedUser(2).copy(historySequence = null, orderSequence = 2)
+        val answer = reply("answer", "saved", 3).saved(3)
+        val ordered = listOf(answer, steer, progress).inTimelineOrder()
+        assertEquals(listOf(progress, steer, answer), ordered)
+        assertEquals(ordered, ordered.inTimelineOrder())
+    }
+
+    @Test fun `共享归档间隙先接上轮尾行再放本轮提问和实时进展`() {
+        val previous = reply("previous", "old", 1).saved(1, "old")
+        val tail = reply("tail", "old", 2).copy(timestamp = 300)
+        val prompt = archivedUser(2).copy(historySequence = null, timestamp = 100)
+        val progress = reply("progress", "saved", 3)
+        val answer = reply("answer", "saved", 4).saved(4)
+        val ordered = listOf(previous, tail, prompt, progress, answer).inTimelineOrder()
+        assertEquals(listOf(previous, tail, prompt, progress, answer), ordered)
+        assertEquals(ordered, ordered.inTimelineOrder())
+    }
+
+    @Test fun `同轮按序交换实时行后同一时间的无序号行不再漂移`() {
+        val answer = reply("answer", "live", 3).copy(timestamp = 1, localPlaceholder = false)
+        val note = reply("note", "live", 1).copy(orderSequence = null)
+        val prompt = archivedUser(1, "live").copy(historySequence = null, orderSequence = 1)
+        val ordered = listOf(answer, note, prompt).inTimelineOrder()
+        assertEquals(ordered, ordered.inTimelineOrder())
+    }
+
+    @Test fun `同轮同序同时间的提问移至归档前后其余实时行顺序稳定`() {
+        val note = reply("note", "saved", 2).copy(orderSequence = null)
+        val progress = reply("progress", "saved", 2).copy(orderSequence = 0)
+        val steer = archivedUser(2).copy(historySequence = null, timestamp = 1, orderSequence = 1, localPlaceholder = true)
+        val prompt = archivedUser(1).copy(historySequence = null, timestamp = 2, orderSequence = 0)
+        val answer = reply("answer", "saved", 1).copy(historySequence = 2)
+        val ordered = listOf(note, progress, steer, prompt, answer).inTimelineOrder()
+        assertEquals(listOf(prompt, answer), ordered.take(2))
+        assertEquals(ordered, ordered.inTimelineOrder())
+    }
+
+    @Test fun `空白轮次不能认领归档位置且同时间不同轮次保留输入顺序`() {
+        val first = reply("first", "z", 1)
+        val second = reply("second", "a", 1)
+        val unknown = archivedUser(2, "").copy(historySequence = null)
+        val history = reply("archive", "", 3).saved(3, "")
+        val ordered = listOf(first, second, unknown, history).inTimelineOrder()
+        assertEquals(listOf(history, first, second, unknown), ordered)
+        assertEquals(ordered, ordered.inTimelineOrder())
+    }
+
     @Test fun `旧轮补页不能越过已有归档行拆散同轮实时增量`() {
         val first = reply("first", "current", 1).copy(historySequence = 10)
         val tail = reply("tail", "current", 2)
@@ -120,6 +223,95 @@ class TimelineReconciliationTest {
         assertEquals(ReplyPhase.UNKNOWN, rows.last().replyPhase)
         assertEquals(tools.map { it.stepId }, rows.last().executionSteps.map { it.stepId })
         assertEquals(7, rows.last().executionSteps.count { it.output == "ok" })
+    }
+
+    @Test fun `已绑定临时回显的发送记录在发送窗口内只认领一次归档原文`() {
+        val echo = "remote-acp-user:message:u"
+        val sent = atom("a").copy(generationId = "request:a", messageId = echo, sentAfterSequence = 3)
+        val prior = archivedUser(1, "old").copy(id = "pi-history:chat:1")
+        val user = archivedUser(4, "2").copy(id = "pi-history:chat:4")
+        val live = user.copy(id = echo, generationId = sent.generationId, clientMessageId = sent.clientMessageId,
+            historySequence = null, localPlaceholder = true)
+        val rows = mergeLocalSendAtoms(listOf(prior, live, user), listOf(sent))
+        assertEquals(listOf(prior.id, user.id), rows.map { it.id })
+        assertEquals(sent.clientMessageId, rows.last().clientMessageId)
+        assertEquals(echo, sent.reconcileTimelineBody(rows.last()).messageId)
+        assertEquals(rows, mergeLocalSendAtoms(rows + live, listOf(sent)))
+        val other = user.copy(id = "pi-history:chat:6", generationId = "3", historySequence = 6L)
+        assertEquals(3, mergeLocalSendAtoms(listOf(live, user, other), listOf(sent)).size)
+    }
+
+    @Test fun `旧 ACP 回执没有发送边界时用用户来源和完整回复核验唯一归档`() {
+        val echo = "remote-acp-user:message:u"
+        val sent = atom("a").copy(generationId = "request:a", messageId = echo, sentAfterSequence = null)
+        val prefix = """<oai-device-context>{"deviceId":"p","deviceName":"m","source":"oai-android"}</oai-device-context>"""
+        val user = archivedUser(2).copy(id = "antigravity-history:chat:2",
+            parts = listOf(MessagePart.Text(prefix), MessagePart.Text("Question")))
+        val live = reply("answer", "request:a", 2).copy(id = "remote-acp-stream:reply")
+        val rows = mergeLocalSendAtoms(listOf(live, user, live.saved(3)), listOf(sent))
+        assertEquals(listOf(user.id, live.id), rows.map { it.id })
+        assertEquals(sent.parts, rows.first().parts)
+        assertEquals(listOf(2L, 3L), rows.map { it.historySequence })
+        assertEquals(1, rows.map { it.generationId }.distinct().size)
+        val conflict = user.copy(clientMessageId = ClientMessageId("foreign"))
+        val separate = mergeLocalSendAtoms(listOf(live, conflict, live.saved(3)), listOf(sent))
+        assertEquals(2, separate.count { it.sender == "user" })
+    }
+
+    @Test fun `已认领归档用户的旧连接仍能按原始轮次保留缺失的思考与过程分界`() {
+        val sent = atom("sent").copy(generationId = "request:sent", messageId = "remote-acp-user:message:u")
+        val user = archivedUser(2, "1").copy(id = "claude-history:chat:2", clientMessageId = sent.clientMessageId)
+        val thought = MessageReasoning("t", "inspect", 0, true)
+        val live = reply("progressanswer", "request:sent", 1).copy(
+            id = "remote-acp-stream:live", reasoning = listOf(thought), executionSteps = listOf(read),
+            timelineSteps = listOf(ExecutionTimelineStep.ToolCallStep(read, 8, 0)))
+        val archive = listOf(user, reply("progress", "1", 3).saved(3, "1"),
+            reply("tool", "1", 4).copy(parts = emptyList(), executionSteps = listOf(read.copy(output = "result"))).saved(4, "1"),
+            reply("answer", "1", 5).saved(5, "1").copy(replyPhase = ReplyPhase.FINAL))
+        val rows = mergeLocalSendAtoms(archive + live, listOf(sent))
+        assertEquals(listOf(user.id, live.id), rows.map { it.id })
+        assertEquals(listOf(thought), rows.last().reasoning)
+        assertEquals("result", rows.last().executionSteps.single().output)
+        assertEquals(8, rows.last().timelineSteps.single().bodyOffset)
+    }
+
+    @Test fun `无请求号的同轮临时回显也只跟唯一已派发原稿合并`() {
+        val sent = atom("a").copy(generationId = "request:a")
+        val echo = archivedUser(2, "request:a").copy(id = "remote-acp-user:echo", historySequence = null,
+            localPlaceholder = true)
+        val archive = archivedUser(3, "1").copy(id = "antigravity-history:chat:3")
+        val rows = mergeLocalSendAtoms(listOf(echo, archive), listOf(sent))
+        assertEquals(listOf(archive.id), rows.map { it.id })
+        assertEquals(sent.clientMessageId, rows.single().clientMessageId)
+        val another = echo.copy(generationId = "request:other")
+        assertEquals(2, mergeLocalSendAtoms(listOf(another, archive), listOf(sent)).size)
+        val queued = sent.copy(status = AgentMessageStatus.QUEUED)
+        assertEquals(3, mergeLocalSendAtoms(listOf(echo, archive), listOf(queued)).size)
+    }
+
+    @Test fun `冲突归档请求号和仅翻页所见的旧输入不能按内容认领或替换当前轮`() {
+        val atom = atom("sent").copy(generationId = "request:sent")
+        val prompt = archivedUser(2).copy(id = "pi-history:thread:2")
+        val live = reply("answer", "request:sent", 1)
+        for (foreign in listOf(prompt.copy(archiveRequestIds = setOf("other")),
+            prompt.copy(archiveRequestIds = setOf("sent", "other")), prompt.copy(olderHistoryOnly = true))) {
+            val merged = mergeLocalSendAtoms(listOf(foreign, live.saved(3), live), listOf(atom))
+            assertEquals(2, merged.count { it.sender == "user" })
+            assertEquals(2, merged.count { it.sender == "assistant" })
+            assertEquals(null, merged.single { it.id == foreign.id }.clientMessageId)
+            assertEquals(merged, mergeLocalSendAtoms(merged, listOf(atom)))
+        }
+    }
+
+    @Test fun `本地接收序只在同一来源内可比且重复排序稳定`() {
+        val answer = reply("answer", "turn", 1).copy(localPlaceholder = false, localOrderSource = "live")
+        val question = archivedUser(5, "turn").copy(orderSequence = 5)
+        val progress = reply("progress", "turn", 6).saved(6, "turn")
+        val sorted = listOf(answer, question, progress).inTimelineOrder()
+        assertEquals(listOf(question, progress, answer), sorted)
+        assertEquals(sorted, sorted.inTimelineOrder())
+        val sameSource = progress.copy(localOrderSource = "live")
+        assertEquals(listOf(answer, sameSource), listOf(sameSource, answer).inTimelineOrder())
     }
 
     private fun atom(turn: String) = LocalSendAtom(

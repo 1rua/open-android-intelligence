@@ -78,6 +78,29 @@ class AssistantQuestionProtocolTest {
         assertTrue(insufficient.truncated)
     }
 
+    @Test fun `敏感问答保留isSecret标记且已答同步帧不回传明文`() {
+        val secretCard = card.copy(
+            id = AgentQuestionId("secret-q"),
+            form = AgentQuestionForm("密钥", listOf(AgentQuestionItem("key", "API Key", allowsCustom = true, isSecret = true))),
+            state = AgentQuestionState.ANSWERED,
+            canSubmit = false,
+            answers = listOf(AgentQuestionAnswer("key", customText = "sk-top-secret")),
+        )
+        val encoded = encodeState(AssistantStateDto(activeThread = "thread", agentQuestions = listOf(secretCard, card)))
+        assertFalse("已答同步帧绝不得出现敏感明文", encoded.contains("sk-top-secret"))
+        val decoded = decodeState(encoded)!!.agentQuestions
+        val decodedSecret = decoded.first { it.id.value == "secret-q" }
+        assertTrue(decodedSecret.form.questions.single().isSecret)
+        assertEquals("••••", decodedSecret.answers.single().customText)
+        assertFalse(decoded.first { it.id.value == "question" }.form.questions.single().isSecret)
+
+        // 旧消息缺少 isSecret 字段时反序列化默认 false。
+        val legacyJson = JSONObject(encoded).apply {
+            getJSONArray("agentQuestions").getJSONObject(0).getJSONObject("form").getJSONArray("questions").getJSONObject(0).remove("isSecret")
+        }
+        assertFalse(decodeState(legacyJson.toString())!!.agentQuestions.first().form.questions.single().isSecret)
+    }
+
     private val card = AgentQuestionCard(
         AgentQuestionId("question"), "thread", AgentQuestionForm("配置\n详情", listOf(AgentQuestionItem(
             "multi", "请选择语言", "语言", "选项包含附加说明", listOf(

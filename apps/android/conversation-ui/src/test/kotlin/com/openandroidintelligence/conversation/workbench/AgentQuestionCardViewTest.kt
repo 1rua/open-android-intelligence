@@ -19,6 +19,7 @@ import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -152,6 +153,95 @@ class AgentQuestionCardViewTest {
         compose.runOnIdle { current = offer.copy(state = AgentQuestionState.CANCELLED) }
         cancel.assertDoesNotExist()
         status.assertTextContains("已取消")
+    }
+
+    @Test fun `单选自定义答案在连接不支持卡片回答时禁用并保留草稿与取消入口`() {
+        val offer = card(
+            AgentQuestionItem(
+                id = "choice",
+                prompt = "请选择目标环境",
+                options = listOf(AgentQuestionOption("staging", "预发布")),
+            ),
+        ).copy(canCancel = true)
+        var current by mutableStateOf(offer)
+        val actions = mutableListOf<AgentQuestionAction>()
+        render({ current }) { _, _, action -> actions += action }
+
+        compose.onNodeWithTag(AgentQuestionCardTags.customChoice("choice")).performScrollTo().performClick()
+        val input = compose.onNodeWithTag(AgentQuestionCardTags.customInput("choice"))
+        input.performScrollTo().performTextInput("沙箱集群")
+        compose.onNodeWithTag(AgentQuestionCardTags.SUBMIT).assertIsEnabled()
+
+        // 模拟旧 Host 拒收自定义答案并回传不支持标志。
+        compose.runOnIdle { current = offer.copy(replyUnsupported = true) }
+        compose.onNodeWithTag(AgentQuestionCardTags.STATUS).assertTextContains("当前连接不支持通过卡片回答")
+        compose.onNodeWithTag(AgentQuestionCardTags.SUBMIT).assertDoesNotExist()
+        compose.onNodeWithText("预发布").assertIsNotEnabled()
+        input.assertIsNotEnabled().assertTextContains("沙箱集群")
+        compose.onNodeWithTag(AgentQuestionCardTags.CANCEL).performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(listOf(AgentQuestionAction.Cancel), actions) }
+    }
+
+    @Test fun `多选带自定义输入在连接不支持卡片回答时全部禁用且隐藏提交按钮`() {
+        val offer = card(
+            AgentQuestionItem(
+                id = "multi",
+                prompt = "需要包含哪些检查？",
+                options = listOf(AgentQuestionOption("lint", "静态检查")),
+                multiple = true,
+            ),
+        ).copy(replyUnsupported = true, canCancel = false)
+        render({ offer }) { _, _, _ -> }
+
+        compose.onNodeWithTag(AgentQuestionCardTags.STATUS).assertTextContains("当前连接不支持通过卡片回答")
+        compose.onNodeWithTag(AgentQuestionCardTags.SUBMIT).assertDoesNotExist()
+        compose.onNodeWithTag(AgentQuestionCardTags.CANCEL).assertDoesNotExist()
+        compose.onNodeWithText("静态检查").assertIsNotEnabled()
+        compose.onNodeWithTag(AgentQuestionCardTags.customInput("multi")).assertIsNotEnabled()
+    }
+
+    @Test fun `敏感问答遮蔽输入且不写入恢复Bundle并在已答摘要脱敏`() {
+        val secretItem = AgentQuestionItem("token", "请输入访问令牌", isSecret = true)
+        val plainItem = AgentQuestionItem("note", "备注说明", isSecret = false)
+        var current by mutableStateOf(card(secretItem, plainItem).copy(canCancel = true))
+        val restoration = StateRestorationTester(compose)
+        val actions = mutableListOf<AgentQuestionAction>()
+        restoration.setContent {
+            MaterialTheme {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    TimelineDisplayRow(
+                        TimelineDisplayItem.Question(current), onDecide = { _, _ -> },
+                        timing = rememberExecutionTimingStore(threadId = "thread-1"),
+                        questionActionsAvailable = true,
+                        onQuestionAction = { _, _, action -> actions += action },
+                    )
+                }
+            }
+        }
+        val secretInput = compose.onNodeWithTag(AgentQuestionCardTags.customInput("token"))
+        val plainInput = compose.onNodeWithTag(AgentQuestionCardTags.customInput("note"))
+        secretInput.assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
+        plainInput.assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Password))
+        secretInput.performScrollTo().performTextInput("sk-secret-123")
+        plainInput.performScrollTo().performTextInput("普通备注")
+
+        // 模拟重建：非敏感草稿恢复保留，敏感草稿不得写入 Bundle 故恢复后为空。
+        restoration.emulateSavedInstanceStateRestore()
+        plainInput.assertTextContains("普通备注")
+        assertEquals(0, secretInput.fetchSemanticsNode().config.getOrElseNullable(SemanticsProperties.EditableText) { null }?.text?.length ?: 0)
+
+        // 取消按钮仍可随时取消该提问；已答摘要不得回显明文令牌。
+        compose.onNodeWithTag(AgentQuestionCardTags.CANCEL).performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(AgentQuestionAction.Cancel), actions)
+            current = current.copy(
+                state = AgentQuestionState.ANSWERED, canSubmit = false, canCancel = false,
+                answers = listOf(AgentQuestionAnswer("token", customText = "sk-secret-123"), AgentQuestionAnswer("note", customText = "普通备注")),
+            )
+        }
+        compose.onNodeWithText(SECRET_ANSWER_MASK, substring = true).assertExists()
+        compose.onNodeWithText("普通备注", substring = true).assertExists()
+        compose.onNodeWithText("sk-secret-123", substring = true).assertDoesNotExist()
     }
 
     private fun card(vararg items: AgentQuestionItem) = AgentQuestionCard(

@@ -19,6 +19,26 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 internal class EncryptedMirrorProjectionTest : EncryptedSendAtomFixture() {
+    @Test fun `外来请求号和到达序来源经过加密镜像重开后不丢失也不认领本机输入`() = runBlocking {
+        val mirror = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        val foreign = row("pi-history:session:4", "same").copy(historySequence = 4, generationId = "1",
+            bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE, archiveRequestIds = setOf("other"))
+        val live = row("answer", "done").copy(sender = "assistant", bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE,
+            generationId = "1", orderSequence = 1, localOrderSource = "live", sentAfterSequence = 3)
+        mirror.commitTimeline("conv_a", TimelinePage(listOf(foreign, live), null), null)
+        mirror.closeStore()
+        val reopened = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        val rows = requireNotNull(reopened.loadTimeline("conv_a")).messages
+        assertEquals(setOf("other"), rows.single { it.id == foreign.id }.archiveRequestIds)
+        val answer = rows.single { it.id == "answer" }
+        assertEquals("live", answer.localOrderSource)
+        assertEquals(3L, answer.sentAfterSequence)
+        val sent = atom("sent", "same").copy(status = AgentMessageStatus.COMPLETED,
+            generationId = "request:sent", sentAfterSequence = -1)
+        assertEquals(2, mergeLocalSendAtoms(rows, listOf(sent)).count { it.sender == "user" })
+        reopened.closeStore()
+    }
+
     @Test fun unmarkedCachedClientIdsAndRevisionsCannotProveBodyOrigin() = runBlocking {
         val original = "  <system-reminder>用户正在讨论这段标签</system-reminder>  "
         writeVersionOne(listOf(

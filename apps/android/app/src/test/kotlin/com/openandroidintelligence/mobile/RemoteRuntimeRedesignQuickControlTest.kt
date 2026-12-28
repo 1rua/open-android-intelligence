@@ -4,7 +4,11 @@ import android.app.Application
 import com.openandroidintelligence.conversation.remote.SessionTaskStatus
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcDiagnostic
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.ACP_SESSION
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.CHILD_SESSION
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.CHILD_TITLE
@@ -23,6 +27,7 @@ import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.obj
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.text
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.todos
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -37,8 +42,69 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport() {
-    @Test
-    fun `会话快照和控制流同步任务及权限且草稿状态独立`(): Unit = runBlocking {
+    @Test fun `创建超时后编辑原草稿重发仍先确认已展示的只读权限`() = verifyRetry("read-only", "RPC_TIMEOUT")
+    @Test fun `同页创建被拒后改选只读并重发不沿用旧的读写权限`() = verifyRetry("workspace-write", "CREATE_REJECTED")
+
+    private fun verifyRetry(initial: String, error: String) = runBlocking {
+        val failed = CompletableDeferred<Unit>()
+        val sent = CompletableDeferred<Unit>()
+        connection.harnessPermissionProjection = { current -> obj("currentValue" to current, "options" to
+            listOf("read-only", "workspace-write").map { obj("value" to it, "name" to it) }) }
+        connection.chatReply = { method, _ -> when (method) {
+            "session/create" -> {
+                val outcome = if (error == "RPC_TIMEOUT") RemoteDeliveryOutcome.UNKNOWN else RemoteDeliveryOutcome.REJECTED
+                if (failed.complete(Unit)) throw RemoteRpcException(error, outcome)
+                obj("sessionId" to "retry")
+            }
+            "session/prompt" -> obj("accepted" to true).also { sent.complete(Unit) }
+            else -> null
+        } }
+        openPrimary()
+        awaitQuick { it.snapshot.permission?.options?.any { option -> option.value == "read-only" } == true }
+        val controller = requireNotNull(runtime.controller.value)
+        controller.createThread()
+        runtime.selectPermissionPreset(initial).finish()
+        controller.editDraft("retry")
+        controller.sendDraft()
+        withTimeout(TEST_TIMEOUT) { failed.await(); controller.state.first { it.draft == "retry" && !it.creatingThread } }
+        if (initial != "read-only") runtime.selectPermissionPreset("read-only").finish()
+        controller.editDraft("编辑后重发")
+        assertEquals("read-only", runtime.quickControlState.value.snapshot.permission?.currentPreset)
+        controller.sendDraft()
+        withTimeout(TEST_TIMEOUT) { sent.await() }
+        val calls = connection.channel(PRIMARY).calls
+        assertEquals("/permission read-only", calls.single { it.endpoint == "commands/execute" }.args.text("line"))
+        assertTrue(calls.indexOfFirst { it.endpoint == "commands/execute" } < calls.indexOfFirst { it.endpoint == "session/prompt" })
+    }
+
+    @Test fun `按宿主能力动态发现真实后端并排除协议扩展和保留名`(): Unit = runBlocking {
+        val valid = listOf("cursor", "antigravity", "pi", "opencode", "claude", "hermes", "kimi", "New_1", "x".repeat(32))
+        val invalid = listOf("codex", "HARNESS", "acp", "constructor", "toString", "valueOf", "hasOwnProperty",
+            "__proto__", "prototype", "invalid.id", "-agent", "x".repeat(33), "transfer", "workspace-files", "terminal")
+        connection.primaryCapabilities = setOf("agent.acp.v1") + (valid + invalid).map { "agent.acp.$it.v1" }
+        connection.restore()
+        val channel = connection.connect(PRIMARY)
+        assertEquals(valid.toSet(), prefetchCarriers(channel).map { it.backend }.toSet())
+        // 有工作区清单时，必须同时匹配可用标志和后端自己的能力。
+        val listed = object : RemoteRpcChannel by channel {
+            override val workspaceTypes = listOf(
+                obj("id" to "kimi", "available" to true, "capability" to "agent.acp.kimi.v1"),
+                obj("id" to "pi", "available" to false, "capability" to "agent.acp.pi.v1"),
+                obj("id" to "cursor", "available" to true, "capability" to "agent.acp.pi.v1"),
+            )
+        }
+        assertEquals(listOf("kimi"), prefetchCarriers(listed).map { it.backend })
+        val noTransport = object : RemoteRpcChannel by channel {
+            override val capabilities = setOf("agent.acp.kimi.v1")
+        }
+        assertTrue(prefetchCarriers(noTransport).isEmpty())
+    }
+
+    private suspend fun FakeChannel.emitHarnessControl(frame: com.openandroidintelligence.gateway.schema.JsonValue) {
+        awaitControls().forEach { emitFrame(it, frame) }
+    }
+
+    @Test fun `会话快照和控制流同步任务及权限且草稿状态独立`(): Unit = runBlocking {
         openPrimary()
         val channel = connection.channel(PRIMARY)
         val controller = requireNotNull(runtime.controller.value)
@@ -49,13 +115,12 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         controller.editDraft("仍在输入的草稿")
         assertEquals(initial, runtime.quickControlState.value)
 
-        val control = channel.awaitStream("session/control")
-        channel.emitFrame(control, obj("type" to "baseline", "value" to obj("projections" to obj(
+        channel.emitHarnessControl(obj("type" to "baseline", "value" to obj("projections" to obj(
             MAIN_SESSION to obj("values" to obj("todos" to todos("实时基线"))),
         ))))
         awaitQuick { it.snapshot.tasks.singleOrNull()?.content == "实时基线" }
 
-        channel.emitFrame(control, obj("type" to "projection", "sessionId" to MAIN_SESSION, "changes" to listOf(
+        channel.emitHarnessControl(obj("type" to "projection", "sessionId" to MAIN_SESSION, "changes" to listOf(
             obj("key" to "todos", "val" to todos("开始检查", "in_progress")),
             obj("key" to "permissions", "val" to obj("currentValue" to "danger-full-access")),
         )))
@@ -72,10 +137,56 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
             channel.calls.single { it.endpoint == "commands/execute" }.args)
     }
 
-    @Test
-    fun `首次进入会话时稍后返回的权限目录也能显示全部选项`(): Unit = runBlocking {
+    @Test fun `权限切换中收到新目录再收到仅模式推送时无目录的成功回执保留新选项`() = runBlocking {
+        openPrimary()
+        val channel = connection.channel(PRIMARY)
+        awaitQuick { it.snapshot.permission?.options?.size == 2 }
+        val waiting = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        connection.chatReply = { method, _ ->
+            when (method) {
+                "commands/execute" -> {
+                    waiting.complete(Unit)
+                    release.await()
+                    obj("result" to obj("kind" to "success", "currentValue" to "danger-full-access"))
+                }
+                "session/projections" -> obj("values" to obj())
+                else -> null
+            }
+        }
+        val request = runtime.selectPermissionPreset("danger-full-access")
+        try {
+            withTimeout(TEST_TIMEOUT) { waiting.await() }
+            val options = listOf("read-only", "danger-full-access", "workspace-write")
+            val directory = obj("currentValue" to "workspace-write", "options" to options.map { obj("value" to it) })
+            channel.emitHarnessControl(obj("type" to "projection", "sessionId" to MAIN_SESSION,
+                "key" to "permissions", "value" to directory))
+            channel.emitHarnessControl(obj("type" to "projection", "sessionId" to MAIN_SESSION, "changes" to listOf(
+                obj("key" to "permissions", "val" to obj("currentValue" to "read-only")),
+                obj("key" to "todos", "val" to todos("received")),
+            )))
+            val pending = awaitQuick { it.snapshot.tasks.singleOrNull()?.content == "received" }
+            assertTrue(pending.snapshot.permission?.busy == true)
+            assertEquals("workspace-write", pending.snapshot.permission?.currentPreset)
+            release.complete(Unit)
+            request.finish()
+            val result = runtime.quickControlState.value.snapshot.permission
+            assertEquals("danger-full-access", result?.currentPreset)
+            assertEquals(options, result?.options?.map { it.value })
+        } finally {
+            release.complete(Unit)
+        }
+    }
+
+    @Test fun `首次进入会话时稍后返回的权限目录也能显示全部选项`(): Unit = runBlocking {
         val catalogRequested = CompletableDeferred<Unit>()
         val releaseCatalog = CompletableDeferred<Unit>()
+        // 问答和权限面板均订阅控制流。每条流都要收到目录返回前的同一条模式更新。
+        connection.harnessControlBaseline = {
+            catalogRequested.await()
+            obj("type" to "projection", "sessionId" to MAIN_SESSION,
+                "key" to "permissions", "value" to obj("currentValue" to "workspace-write"))
+        }
         connection.harnessPermissionProjection = { obj("currentValue" to "read-only") }
         connection.harnessPermissionCatalog = {
             catalogRequested.complete(Unit)
@@ -90,10 +201,6 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         val channel = connection.channel(PRIMARY)
         try {
             withTimeout(TEST_TIMEOUT) { catalogRequested.await() }
-            // 控制流的新值早于主动读取的旧快照和目录到达。
-            val control = channel.awaitStream("session/control")
-            channel.emitFrame(control, obj("type" to "projection", "sessionId" to MAIN_SESSION,
-                "key" to "permissions", "value" to obj("currentValue" to "workspace-write")))
             val current = awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
             assertTrue(current.snapshot.permission?.options.orEmpty().isEmpty())
         } finally {
@@ -107,8 +214,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         assertTrue(channel.calls.none { it.endpoint == "commands/execute" })
     }
 
-    @Test
-    fun `初始已知当前权限但首次读目录暂不可用时主动补查`(): Unit = runBlocking {
+    @Test fun `初始已知当前权限但首次读目录暂不可用时主动补查`(): Unit = runBlocking {
         var attempts = 0
         connection.harnessPermissionProjection = { obj("currentValue" to it) }
         connection.harnessPermissionCatalog = {
@@ -122,8 +228,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         assertTrue(connection.channel(PRIMARY).calls.none { it.endpoint == "commands/execute" })
     }
 
-    @Test
-    fun `切换失败保留等待期间补齐的目录与已确认模式`(): Unit = runBlocking {
+    @Test fun `切换失败保留等待期间补齐的目录与已确认模式`(): Unit = runBlocking {
         val releaseCatalog = CompletableDeferred<Unit>()
         val selecting = CompletableDeferred<Unit>()
         val reject = CompletableDeferred<Unit>()
@@ -140,7 +245,6 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         openPrimary()
         val channel = connection.channel(PRIMARY)
         try {
-            channel.awaitStream("session/control")
             channel.emitHarnessControl(obj("type" to "projection", "sessionId" to MAIN_SESSION,
                 "key" to "permissions", "value" to obj("currentValue" to "workspace-write")))
             awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
@@ -155,14 +259,21 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
             assertEquals("workspace-write", permission?.currentPreset)
             assertEquals(false, permission?.busy)
             assertEquals("COMMAND_FAILED", permission?.error)
+            // 回读推送可能在失败回调之后才被界面接收，错误保留到用户重试。
+            channel.emitHarnessControl(obj("type" to "projection", "sessionId" to MAIN_SESSION,
+                "key" to "permissions", "value" to obj("currentValue" to "read-only")))
+            val latest = awaitQuick { it.snapshot.permission?.currentPreset == "read-only" }
+            assertEquals("COMMAND_FAILED", latest.snapshot.permission?.error)
+            connection.harnessPresetHook = {}
+            runtime.selectPermissionPreset("workspace-write").finish()
+            assertNull(runtime.quickControlState.value.snapshot.permission?.error)
         } finally {
             releaseCatalog.complete(Unit)
             reject.complete(Unit)
         }
     }
 
-    @Test
-    fun `迁移提示未报告权限时由后续控制流补齐目录且实时模式继续更新`(): Unit = runBlocking {
+    @Test fun `迁移提示未报告权限时由后续控制流补齐目录且实时模式继续更新`(): Unit = runBlocking {
         val baselineReady = CompletableDeferred<Unit>()
         val catalogStarted = CompletableDeferred<Unit>()
         val releaseCatalog = CompletableDeferred<Unit>()
@@ -211,12 +322,11 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         assertTrue(channel.calls.none { it.endpoint == "commands/execute" })
     }
 
-    @Test
-    fun `团队切换和子会话预览独立于主会话 切线程释放旧订阅`(): Unit = runBlocking {
+    @Test fun `团队切换和子会话预览独立于主会话 切线程释放旧订阅`(): Unit = runBlocking {
         openPrimary()
         val channel = connection.channel(PRIMARY)
         val controller = requireNotNull(runtime.controller.value)
-        val oldControl = channel.awaitStream("session/control")
+        val controls = channel.awaitControls()
         val oldJobs = channel.awaitStream("job/list")
         val previousTeam = awaitQuick { it.snapshot.agentTeam?.enabled == false }.snapshot.agentTeam
         assertEquals(true, previousTeam?.canToggle)
@@ -230,7 +340,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
 
         controller.openThread(local(NEXT_SESSION))
         awaitQuick { it.conversationId == local(NEXT_SESSION) && it.snapshot.tasks.singleOrNull()?.content == "新会话待办" }
-        channel.awaitClosed(oldControl)
+        val oldControl = (controls - channel.awaitControls(controls).toSet()).first()
         channel.awaitClosed(oldJobs)
         channel.emitFrame(oldControl, obj("type" to "projection", "sessionId" to MAIN_SESSION, "key" to "todos", "value" to todos("旧会话迟到待办")))
         channel.emitFrame(oldJobs, jobRows(job(JOB_ID, MAIN_SESSION)))
@@ -249,8 +359,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         assertEquals(SessionQuickControlState(), runtime.quickControlState.value)
     }
 
-    @Test
-    fun `ACP 协商后展示权限入口 历史回填预设且宿主拒绝后隐藏`(): Unit = runBlocking {
+    @Test fun `ACP 协商后展示权限入口 历史回填预设且宿主拒绝后可重试`(): Unit = runBlocking {
         connection.primaryCapabilities = setOf("agent.acp.v1", "agent.acp.pi.v1")
         val historyRequested = CompletableDeferred<Unit>()
         val releaseHistory = CompletableDeferred<Unit>()
@@ -271,17 +380,28 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         awaitQuick { state -> state.snapshot.permission?.let { it.supported && it.currentPreset == "read-only" } == true }
         runtime.selectPermissionPreset("workspace-write").finish()
         awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
-        connection.acpPresetHook = { throw RemoteRpcException("METHOD_NOT_ALLOWED") }
+        connection.acpPresetHook = {
+            throw RemoteRpcException("METHOD_NOT_ALLOWED", origin = RemoteRpcFailureOrigin.REMOTE,
+                diagnostic = RemoteRpcDiagnostic("METHOD_NOT_ALLOWED", obj("message" to "Stop the ACP reply before changing its mode.")))
+        }
         runtime.selectPermissionPreset("danger-full-access").finish()
-        awaitQuick { it.snapshot.permission?.supported == false }
-        runtime.selectPermissionPreset("workspace-write").finish()
-        assertEquals(2, channel.calls.count { it.endpoint == "dsh/selectPermission" })
+        val denied = requireNotNull(runtime.quickControlState.value.snapshot.permission)
+        assertTrue(denied.supported)
+        assertEquals("workspace-write", denied.currentPreset)
+        assertTrue(requireNotNull(denied.error).contains("METHOD_NOT_ALLOWED"))
+        assertTrue(requireNotNull(denied.error).contains("Stop the ACP reply before changing its mode."))
+        connection.acpPresetHook = {}
+        runtime.selectPermissionPreset("danger-full-access").finish()
+        val retried = runtime.quickControlState.value
+        assertEquals("danger-full-access", retried.snapshot.permission?.currentPreset)
+        assertNull(retried.snapshot.permission?.error)
+        assertEquals(3, channel.calls.count { it.endpoint == "dsh/selectPermission" })
     }
 
-    @Test
-    fun `Codex 投影更新任务及只读团队且权限切换忙碌时保留已确认值`(): Unit = runBlocking {
+    @Test fun `Codex 投影更新任务及只读团队且权限切换忙碌时保留已确认值`(): Unit = runBlocking {
         openPrimary(backend = "codex", session = CODEX_SESSION)
-        awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
+        val initial = awaitQuick { it.snapshot.permission?.supported == true }
+        assertNull(initial.snapshot.permission?.currentPreset)
         val channel = connection.channel(PRIMARY)
         verifyCodexQuickControlProjection(channel)
 
@@ -292,12 +412,18 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         connection.codexPresetHook = {
             presetEntered.complete(Unit)
             rejectPreset.await()
-            throw RemoteRpcException("CODEX_THREAD_BUSY")
+            throw RemoteRpcException("CODEX_THREAD_BUSY", origin = RemoteRpcFailureOrigin.REMOTE,
+                diagnostic = RemoteRpcDiagnostic("CODEX_THREAD_BUSY", obj("message" to "Thread owned by another client")))
         }
         val request = runtime.selectPermissionPreset("danger-full-access")
         try {
             withTimeout(TEST_TIMEOUT) { presetEntered.await() }
-            val pending = runtime.quickControlState.value
+            val follow = channel.awaitStream("codex.app") { it.args.text("threadId") == CODEX_SESSION }
+            channel.emitFrame(follow, codexFrame("thread/settings/updated", "permissionPreset" to "danger-full-access"))
+            channel.emitFrame(follow, codexFrame("thread/settings/updated", "permissionPreset" to "read-only"))
+            // 用同一订阅的下一帧确认两条设置通知都已交付。
+            channel.emitFrame(follow, codexFrame("turn/plan/updated", "plan" to listOf(obj("step" to "收到推送"))))
+            val pending = awaitQuick { it.snapshot.tasks.singleOrNull()?.content == "收到推送" }
             assertEquals("workspace-write", pending.snapshot.permission?.currentPreset)
             assertEquals(true, pending.snapshot.permission?.busy)
             assertNull(pending.permissionError)
@@ -306,10 +432,11 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         }
         request.finish()
         val failed = runtime.quickControlState.value
-        assertEquals("CODEX_THREAD_BUSY", failed.permissionError)
-        assertEquals("CODEX_THREAD_BUSY", failed.snapshot.permission?.error)
+        assertTrue(requireNotNull(failed.permissionError).contains("CODEX_THREAD_BUSY"))
+        assertTrue(requireNotNull(failed.permissionError).contains("Thread owned by another client"))
+        assertEquals(failed.permissionError, failed.snapshot.permission?.error)
         assertEquals(false, failed.snapshot.permission?.busy)
-        assertEquals("workspace-write", failed.snapshot.permission?.currentPreset)
+        assertEquals("read-only", failed.snapshot.permission?.currentPreset)
         assertEquals(listOf("workspace-write", "danger-full-access"),
             channel.calls.filter { it.endpoint == "thread/resume" }.map { call ->
                 assertEquals(CODEX_SESSION, call.args.text("threadId"))
@@ -349,7 +476,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         channel.emitFrame(follow, codexFrame("thread/settings/updated", "approvalPolicy" to "never"))
         channel.emitFrame(follow, codexFrame("turn/plan/updated", "plan" to listOf(obj("step" to "运行检查", "status" to "inProgress"))))
         val plan = awaitQuick { it.snapshot.tasks.singleOrNull()?.content == "运行检查" }
-        assertEquals("workspace-write", plan.snapshot.permission?.currentPreset)
+        assertNull(plan.snapshot.permission?.currentPreset)
         channel.emitFrame(follow, codexFrame("thread/settings/updated", "approvalPolicy" to "never",
             "sandboxPolicy" to obj("type" to "dangerFullAccess")))
         channel.emitFrame(follow, codexFrame("item/started", "turnId" to "turn-1", "item" to obj(

@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.AttachmentDraft
+import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.currentCoroutineContext
@@ -15,6 +16,14 @@ internal data class CheckpointFailureNotice(
     val attempt: Long,
     val draftVersion: Long,
     val failure: Throwable,
+)
+
+/** 事件重试跨订阅保留。提示由快照或其他写入负责时，事件只恢复健康态。 */
+internal class PendingEventCommit(
+    @Volatile var notice: String?,
+    val event: VerifiedConversationEvent,
+    val failures: Int,
+    val commitOnly: Boolean,
 )
 
 internal enum class PersistenceFailurePhase { CHECKPOINT_WRITE, CREATION_FLUSH, ATTACHMENT_ARCHIVE, EVENT_COMMIT }
@@ -46,11 +55,13 @@ private fun WorkbenchSession.originatedFromCheckpoint(failure: Throwable, origin
     return false
 }
 
-/** 同源 checkpoint 转抛保留令牌；真正异源错误即使文案相同也接管通知。 */
-internal fun WorkbenchSession.reportOtherPersistenceFailure(phase: PersistenceFailurePhase, failure: Throwable) {
-    if (checkpointFailureNotice?.let { originatedFromCheckpoint(failure, it.failure) } == true) return
+/** 同源快照错误保留原提示归属。其他错误接管通知，无需取消正在进行的事件重试。 */
+internal fun WorkbenchSession.reportOtherPersistenceFailure(phase: PersistenceFailurePhase, failure: Throwable): Boolean {
+    if (checkpointFailureNotice?.let { originatedFromCheckpoint(failure, it.failure) } == true) return false
     checkpointFailureNotice = null
+    pendingEventCommit.value?.notice = null
     recordPersistenceFailure(phase, failure)
+    return true
 }
 
 internal fun WorkbenchSession.persistCheckpoint() {
@@ -81,17 +92,24 @@ internal fun WorkbenchSession.persistCheckpoint() {
 }
 
 private fun WorkbenchSession.checkpointAlreadyRequested(checkpoint: WorkbenchCheckpoint): Boolean =
-    if (checkpointJob?.isActive == true) checkpoint == pendingCheckpoint
+    if (pendingDraftWrites.isNotEmpty()) false
+    else if (checkpointJob?.isActive == true) checkpoint == pendingCheckpoint
     else checkpoint == savedCheckpoint && checkpointFailure == null
 
-private suspend fun WorkbenchSession.writeCheckpoint(store: WorkbenchPersistence, checkpoint: WorkbenchCheckpoint) =
+private suspend fun WorkbenchSession.writeCheckpoint(store: WorkbenchPersistence, checkpoint: WorkbenchCheckpoint) {
+    // 失败时保留保存操作，不得产生只有创建号、没有原权限的可恢复提交。
+    val selections = pendingDraftWrites.entries.map { it.key to it.value }
     withContext(persistenceDispatcher) {
+        selections.forEach { (_, save) -> save() }
         val durable = store as? AwaitableWorkbenchPersistence
         if (durable != null) durable.saveCheckpoint(checkpoint) else store.save(checkpoint)
     }
+    selections.forEach { (id, save) -> pendingDraftWrites.remove(id, save) }
+}
 
 private fun WorkbenchSession.recordCheckpointWriteFailure(failure: Throwable, attempt: Long, checkpoint: WorkbenchCheckpoint?) {
     checkpointFailure = failure
+    pendingEventCommit.value?.notice = null
     recordPersistenceFailure(PersistenceFailurePhase.CHECKPOINT_WRITE, failure)
     val notice = "LOCAL_SAVE_FAILED:${errorCodeOf(failure)}"
     checkpointFailureNotice = CheckpointFailureNotice(notice, attempt, checkpoint?.draftVersion ?: 0L, failure)
@@ -138,7 +156,8 @@ private fun WorkbenchSession.buildCheckpoint(): WorkbenchCheckpoint {
         draftExplicit=deferred?.draftExplicit ?: true,draftVersion=ui.draftVersion,
         composerDrafts=composerDrafts.values.toList(),
         pendingSubmissions=savedPendingSubmissions(),
-        localRecoveryDrafts = localSendRecovery.savedDrafts(scopeFactory()))
+        localRecoveryDrafts = localSendRecovery.savedDrafts(scopeFactory()),
+        failedDraftCreations = savedFailedDraftCreations())
 }
 
 private fun WorkbenchSession.savedPendingSubmissions(): List<SavedSubmission> =
@@ -149,7 +168,8 @@ private fun WorkbenchSession.retainedDeferredDraft(ui: WorkbenchUiState): Workbe
     deferredThreadCheckpoint?.takeIf { canKeepDeferredDraft(ui, it) }.also { deferredThreadCheckpoint = it }
 
 private fun WorkbenchSession.canKeepDeferredDraft(ui: WorkbenchUiState, checkpoint: WorkbenchCheckpoint): Boolean =
-    activeThreadId == null && ui.draft.isEmpty() && ui.attachments.isEmpty() && checkpoint.threadId !in deletedThreads
+    !ui.isDraftSession && activeThreadId == null && ui.draft.isEmpty() && ui.attachments.isEmpty() &&
+        checkpoint.threadId !in deletedThreads
 
 private fun WorkbenchSession.checkpointAttachments(attachments: List<AttachmentDraft>, pending: DraftSubmission?): List<AttachmentDraft> =
     if (pending?.voiceAttempt == null) attachments else attachments.withoutAttachmentIds(pending.attachmentIds)

@@ -9,10 +9,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import com.openandroidintelligence.conversation.components.readableFailure
 import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.ports.AgentMessageErrorCode
@@ -63,6 +65,7 @@ internal fun ConversationFailureRow(
     modifier: Modifier = Modifier,
     legacyCode: AgentMessageErrorCode? = null,
     subscription: Boolean = false,
+    sessionNotice: Boolean = false,
     onRetry: (() -> Unit)? = null,
 ) {
     val fields = remember(failure) {
@@ -72,7 +75,10 @@ internal fun ConversationFailureRow(
     val code = failure?.code?.takeIf { it.isNotBlank() && it !in fields }
     val fullText = remember(fields, code) { (fields + listOfNotNull(code)).joinToString("\n\n") }
     val fallback = conversationFailureFallback(failure, legacyCode, subscription)
-    val preview = fields.firstOrNull() ?: fallback
+    val context = LocalContext.current
+    // 会话级业务拒绝没有正文时优先映射稳定错误码，避免误显示为订阅中断。
+    val preview = fields.firstOrNull()
+        ?: if (sessionNotice && code != null) context.readableFailure(code, fallback) else fallback
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     var detailsOpen by rememberSaveable(key) { mutableStateOf(false) }
@@ -82,35 +88,60 @@ internal fun ConversationFailureRow(
         scope.launch { clipboard.setClipEntry(ClipData.newPlainText(copyLabel, copyText).toClipEntry()) }
     }
     MessageRowLayout(isUser = false, modifier = modifier.testTag("conversation-failure:$key")) {
-        Text(
-            text = preview,
-            color = MaterialTheme.colorScheme.error,
-            style = MaterialTheme.typography.bodySmall,
-            maxLines = 3,
-            overflow = TextOverflow.Ellipsis,
-        )
-        if (failure?.origin == ConversationFailureOrigin.LOCAL_TRANSPORT && fields.isNotEmpty()) {
-            Text(fallback, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
-        }
-        if (fullText.isNotBlank() || onRetry != null) {
-            Row {
-                if (onRetry != null) {
-                    TextButton(shapes = ButtonDefaults.shapes(), onClick = onRetry) { Text(stringResource(UiR.string.common_action_retry)) }
-                }
-                if (fullText.isNotBlank()) {
-                    TextButton(shapes = ButtonDefaults.shapes(), onClick = { detailsOpen = true }) { Text(stringResource(UiR.string.conv_failure_details)) }
-                    TextButton(shapes = ButtonDefaults.shapes(), onClick = copy) { Text(copyLabel) }
-                }
-            }
-        }
+        ConversationFailureBody(preview, failure, fallback, code, sessionNotice)
+        ConversationFailureActions(fullText.isNotBlank(), copyLabel, onRetry, { detailsOpen = true }, copy)
     }
     if (detailsOpen) {
-        ConversationFailureDetailsDialog(
-            copyText = copyText,
-            copyLabel = copyLabel,
-            onCopy = copy,
-            onDismiss = { detailsOpen = false },
+        ConversationFailureDetailsDialog(copyText, copyLabel, copy) { detailsOpen = false }
+    }
+}
+
+@Composable
+private fun ConversationFailureBody(
+    preview: String,
+    failure: ConversationFailure?,
+    fallback: String,
+    code: String?,
+    sessionNotice: Boolean,
+) {
+    Text(
+        text = preview,
+        color = MaterialTheme.colorScheme.error,
+        style = MaterialTheme.typography.bodySmall,
+        maxLines = 3,
+        overflow = TextOverflow.Ellipsis,
+    )
+    if (sessionNotice && code != null) {
+        Text(
+            text = code,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = AppTextStyles.MonoSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
+    }
+    if (failure?.origin == ConversationFailureOrigin.LOCAL_TRANSPORT && preview != fallback) {
+        Text(fallback, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+    }
+}
+
+@Composable
+private fun ConversationFailureActions(
+    hasDetails: Boolean,
+    copyLabel: String,
+    onRetry: (() -> Unit)?,
+    onOpenDetails: () -> Unit,
+    onCopy: () -> Unit,
+) {
+    if (!hasDetails && onRetry == null) return
+    Row {
+        if (onRetry != null) {
+            TextButton(shapes = ButtonDefaults.shapes(), onClick = onRetry) { Text(stringResource(UiR.string.common_action_retry)) }
+        }
+        if (hasDetails) {
+            TextButton(shapes = ButtonDefaults.shapes(), onClick = onOpenDetails) { Text(stringResource(UiR.string.conv_failure_details)) }
+            TextButton(shapes = ButtonDefaults.shapes(), onClick = onCopy) { Text(copyLabel) }
+        }
     }
 }
 

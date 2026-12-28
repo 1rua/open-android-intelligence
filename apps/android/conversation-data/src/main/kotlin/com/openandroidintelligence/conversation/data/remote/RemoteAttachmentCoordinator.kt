@@ -74,6 +74,7 @@ class RemoteAttachmentCoordinator(
             }
         }
     }
+    fun isImage(draftId: String): Boolean = drafts[draftId]?.mediaType?.startsWith("image/", ignoreCase = true) == true
     override fun restoredDrafts() = drafts.values.toList()
     private fun persist() = synchronized(shared) { recovery.save(drafts.values.filter { it.id.value !in ephemeral || uploads.containsKey(it.id.value) }.mapNotNull { draft ->
         content[draft.id.value]?.let { RecoveredAttachmentDraft(draft, it, null, remoteUpload = uploads[draft.id.value]) }
@@ -157,7 +158,7 @@ class RemoteAttachmentCoordinator(
         current()
         val draft = drafts[draftId] ?: throw RemoteSessionException("ATTACHMENT_NOT_FOUND")
         val staged = content[draftId] ?: throw RemoteSessionException("ATTACHMENT_NOT_FOUND")
-        if (draft.mediaType.startsWith("image/", ignoreCase = true)) return inlineImage(staged, draft)
+        if (isImage(draftId)) return inlineImage(staged, draft, RemoteLocalIds.decode(localConversationId))
         if ("workspace.upload.v1" !in carrier.channel.capabilities) throw RemoteSessionException("WORKSPACE_UPLOAD_UNSUPPORTED")
         val publicSession = publicSessionId(carrier.backend, RemoteLocalIds.decode(localConversationId))
         val prior = uploads[draftId]
@@ -165,24 +166,33 @@ class RemoteAttachmentCoordinator(
         return upload(localConversationId, draftId, publicSession, draft, staged)
     }
 
-    private suspend fun inlineImage(staged: StagedAttachmentContent, draft: AttachmentDraft): List<JsonValue> {
-        val bytes = withContext(Dispatchers.IO) { staging.openStream(staged.id).use { it.readBytes() } }
-        try {
-            val base64 = Base64.getEncoder().encodeToString(bytes)
-            return listOf(
-                obj(
-                    "type" to "image",
-                    "mimeType" to draft.mediaType,
-                    "mediaType" to draft.mediaType,
-                    "data" to base64,
-                    "source" to obj(
-                        "type" to "base64",
-                        "media_type" to draft.mediaType,
-                        "data" to base64,
-                    ),
-                ),
-            )
-        } finally { bytes.fill(0) }
+    private suspend fun inlineImage(
+        staged: StagedAttachmentContent, draft: AttachmentDraft, sessionId: String,
+    ): List<JsonValue> {
+        val limits = if (carrier is HarnessSessionCarrier) carrier.loadImageLimits(sessionId) else carrier.imageLimits()
+        current()
+        return withContext(Dispatchers.IO) {
+            val image = try {
+                prepareRemoteImage(limits) { staging.openStream(staged.id) }
+            } catch (failure: java.io.IOException) {
+                val code = failure.message?.takeIf { it.startsWith("IMAGE_") } ?: "ATTACHMENT_READ_FAILED"
+                throw unsentPromptError(code).apply { initCause(failure) }
+            }
+            try {
+                currentCoroutineContext().ensureActive()
+                val original = image.original
+                val sources = when (carrier) {
+                    is AcpSessionCarrier, is HarnessSessionCarrier, is CodexSessionCarrier -> currentCoroutineContext()[RemotePromptImages]
+                    else -> null
+                }
+                val data = sources?.register(image.bytes, limits) {
+                    current()
+                    if (original) staging.openStream(staged.id)
+                    else prepareRemoteImage(limits) { staging.openStream(staged.id) }.bytes.inputStream()
+                } ?: Base64.getEncoder().encodeToString(image.bytes)
+                listOf(carrier.imagePayload(data, image.mediaType, draft.filename))
+            } finally { image.bytes.fill(0) }
+        }
     }
 
     private suspend fun resumeUpload(

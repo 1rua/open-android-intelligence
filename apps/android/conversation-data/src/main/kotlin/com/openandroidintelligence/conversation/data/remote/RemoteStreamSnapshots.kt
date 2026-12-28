@@ -22,7 +22,9 @@ internal fun RemoteTimelineProjection.accept(
     val wrappedEvent = value.at("event")
     if (type == "event" || wrappedEvent != null) return acceptDurableEvent(value, wrappedEvent, source, historyOrigin)
     val method = value.text("method") ?: return emptyList()
-    return acceptNativeFrame(value, method, source)
+    // 原生实时帧没有跨连接可比的宿主序号。即使稍后补齐归档，也保留本次订阅的来源。
+    val native = if (history) source else source.copy(localOrderSource = projectionId)
+    return acceptNativeFrame(value, method, native)
 }
 
 private fun RemoteTimelineProjection.acceptSnapshot(value: JsonValue, receivedAt: Long, source: Source): List<VerifiedConversationEvent> {
@@ -152,7 +154,8 @@ private fun RemoteTimelineProjection.recordHistoryToolOrder(
     if (!source.historical || event.text("type") !in DURABLE_TOOL_CALL_TYPES) return projected
     val upsert = projected as? VerifiedConversationEvent.TimelineUpsert ?: return projected
     val row = upsert.message
-    if (row.historySequence != null || !row.id.startsWith("history-tool:")) return projected
+    if (row.historySequence != null) return projected
+    if (!row.id.startsWith("history-tool:") && !row.isAcpToolOwner()) return projected
     val ordered = row.copy(historySequence = source.historySequence)
     rows[row.id] = ordered
     return upsert.copy(message = ordered)

@@ -10,20 +10,31 @@ data class SavedBatch(val batchId:String,val conversationId:String,val messages:
 data class SavedSubmission(val text: String, val attachmentIds: List<String>, val revision: Long,
     val conversationId: String?, val clientMessageId: String,
     val delivery: com.openandroidintelligence.conversation.ports.MessageDeliveryMode = com.openandroidintelligence.conversation.ports.MessageDeliveryMode.NORMAL,
-    val generationId: String? = null)
+    val generationId: String? = null,
+    /** 首发新建被拒或待校验期间保留的原创建请求号，重启重发时用于承接原草稿预选。 */
+    val creationClientId: String? = null,
+    val selectedCommand: SelectedDraftCommand? = null)
 
 /** 本地等待结束后，仅由用户主动重试的正文和有序附件。 */
 data class SavedLocalRecoveryDraft(
     val conversationId: String, val clientMessageId: String, val text: String, val revision: Long,
     val attachments: List<AttachmentDraft>,
+    val selectedCommand: SelectedDraftCommand? = null,
 )
 
 internal fun DraftSubmission.toSavedSubmission(): SavedSubmission? = takeIf { it.recoveryTarget == null }?.let {
-    SavedSubmission(it.text, it.attachmentIds, it.revision, it.conversationId, it.clientMessageId, it.delivery, it.expectedGenerationId)
+    SavedSubmission(
+        it.text, it.attachmentIds, it.revision, it.conversationId, it.clientMessageId,
+        it.delivery, it.expectedGenerationId, it.creationClientId, it.selectedCommand,
+    )
 }
 
 internal fun SavedSubmission.toDraftSubmission(): DraftSubmission =
-    DraftSubmission(text, attachmentIds, revision, conversationId, clientMessageId, delivery = delivery, expectedGenerationId = generationId)
+    DraftSubmission(
+        text, attachmentIds, revision, conversationId, clientMessageId,
+        delivery = delivery, expectedGenerationId = generationId, creationClientId = creationClientId,
+        selectedCommand = selectedCommand,
+    )
 
 data class SavedComposerDraft(val threadId: String?, val text: String, val revision: Long,
     val attachments: List<AttachmentDraft>, val explicit: Boolean = true)
@@ -46,6 +57,15 @@ data class SavedFolderAssignment(val conversationId: String, val folderId: Strin
 data class SavedConversationCreation(val clientId: String, val folderId: String?,
     /** 旧 checkpoint 缺少发送事实时保守恢复；只有明确保存 false 才允许首次发送。 */
     val mayHaveBeenSent: Boolean = true)
+
+/** 切走后首发创建失败而保留的未送达原稿快照，独立落盘避免多条 null 会话互覆。 */
+data class SavedFailedDraftCreation(
+    val submission: SavedSubmission,
+    val attachments: List<AttachmentDraft> = emptyList(),
+    val errorCode: String,
+    val targetFolderId: String? = null,
+    val creationClientId: String? = null,
+)
 
 /** Durable state never contains preview/screenshot bytes and never implies permission to send. */
 data class WorkbenchCheckpoint(
@@ -72,6 +92,8 @@ data class WorkbenchCheckpoint(
     /** 读取时由当前会话的完整镜像确定，草稿检查点本身不能证明历史完整。 */
     val hasCompleteHistory: Boolean = false,
     val localRecoveryDrafts: List<SavedLocalRecoveryDraft> = emptyList(),
+    /** 独立保存切走后失败的多条首发原稿，向后兼容旧检查点缺省空列表。 */
+    val failedDraftCreations: List<SavedFailedDraftCreation> = emptyList(),
 )
 
 interface WorkbenchPersistence {

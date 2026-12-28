@@ -56,10 +56,11 @@ class RemoteUnknownWireRecoveryTest {
                 reopened.queryMessage(local, original)
             }.message)
             assertEquals(1, channel.executions)
-            // 当前公开 Codex/ACP prompt 均没有客户端请求身份字段，不能伪造其幂等能力。
+            // ACP 的请求标识用于关联回显，回执丢失后仍不能据此再次派发。
             val promptParams = channel.prompts.single().at("params")
             assertNull(promptParams?.text("clientRequestId"))
-            if (backend != "codex") assertNull(promptParams?.at("_meta"))
+            if (backend == "codex") assertNull(promptParams?.at("_meta"))
+            else assertEquals("original-request", promptParams?.at("_meta")?.text("openandroidintelligence/clientRequestId"))
             reopened.close()
         }
     }

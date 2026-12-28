@@ -112,7 +112,7 @@ internal fun WorkbenchSession.recoverableOrdinaryAtoms(threadId: String): List<L
 
 internal fun WorkbenchSession.retryPendingSubmissions() {
     if (!mutableState.value.isOnline || !mutableState.value.historyHydrated) return
-    val current = activeThreadId ?: run { resumeFrozenUpload(null); return }
+    val current = activeThreadId ?: run { resumeUntrackedUpload(null, emptyList()); return }
     reconcileDeletedRecoveryUnits(current)
     val ready=frozenBatches.values.filter { it.conversationId == current }
     val unsealed=collectingUnits.values.filter { it.first == current }.groupBy { it.first }
@@ -129,17 +129,19 @@ internal fun WorkbenchSession.retryPendingSubmissions() {
     }
 }
 
-private fun WorkbenchSession.resumeUntrackedUpload(threadId: String, ordinary: List<LocalSendAtom>) {
-    val clientId = recoveredAttachmentSubmissions[threadId]?.clientMessageId ?: return
-    if (ordinary.none { it.clientMessageId.value == clientId }) resumeFrozenUpload(threadId)
+private fun WorkbenchSession.resumeUntrackedUpload(threadId: String?, ordinary: List<LocalSendAtom>) {
+    val trackedIds = ordinary.map { it.clientMessageId.value }.toSet()
+    recoveredSubmissionsFor(threadId)
+        .filterNot { it.clientMessageId in trackedIds }
+        .forEach(::resumeFrozenUpload)
 }
 
 private suspend fun WorkbenchSession.resumePendingBatch(id: String, units: List<Pair<String, OutgoingMessage>>) {
     if (batcher.hasPending(id)) batcher.flush(id) else recoverBatch(id, units.map { it.second }, null)
 }
 
-private fun WorkbenchSession.resumeFrozenUpload(threadId: String?) {
-    val frozen = recoveredAttachmentSubmissions[threadId] ?: return
+private fun WorkbenchSession.resumeFrozenUpload(frozen: DraftSubmission) {
+    val threadId = frozen.conversationId
     val restored = attachmentCoordinator?.restoredDrafts().orEmpty().associateBy { it.id.value }
     val saved = composerDrafts[threadId]?.attachments.orEmpty().associateBy { it.id.value }
     val drafts = frozen.attachmentIds.mapNotNull { id -> (restored[id] ?: saved[id])?.let { id to it } }.toMap()

@@ -26,7 +26,12 @@ internal fun WorkbenchSession.startWorkbench() {
 
 private fun WorkbenchSession.restoreCheckpoint(saved: WorkbenchCheckpoint) {
     saved.composerDrafts.forEach { composerDrafts[it.threadId] = it }
-    saved.pendingSubmissions.forEach { recoveredAttachmentSubmissions[it.conversationId] = it.toDraftSubmission() }
+    saved.pendingSubmissions.forEach { rememberRecoveredSubmission(it.toDraftSubmission()) }
+    val restoredDrafts = attachmentCoordinator?.restoredDrafts().orEmpty().associateBy { it.id }
+    saved.failedDraftCreations.forEach { savedFailed ->
+        val restored = savedFailed.toFailedDraftCreation(restoredDrafts)
+        failedDraftCreations[restored.submission.clientMessageId] = restored
+    }
     val restoreComposer = restoreLastThread || saved.threadId == null
     if (!restoreLastThread && saved.threadId != null) deferredThreadCheckpoint = saved
     restoreConversationFacts(saved)
@@ -106,9 +111,20 @@ private fun WorkbenchSession.restoreSelectedThread(saved: WorkbenchCheckpoint, r
     handledEventIds.addAll(saved.eventIds)
     userRenamedThreads.addAll(saved.renamedThreads)
     draftRevision = if (restoreComposer) saved.draftRevision else 0
-    failedSubmission = saved.submission?.toDraftSubmission() ?: recoveredAttachmentSubmissions[activeThreadId]
+    failedSubmission = restoredComposerOwner(saved)
     saved.threadId?.let(::reconcileDeletedRecoveryUnits)
     return openedSavedThread
+}
+
+private fun WorkbenchSession.restoredComposerOwner(saved: WorkbenchCheckpoint): DraftSubmission? {
+    val submitted = saved.submission?.toDraftSubmission()
+    if (activeThreadId != null) return submitted ?: recoveredSubmissionFor(activeThreadId)
+    if (saved.threadId != null) return submitted?.takeIf { it.conversationId != null }
+    // 已尝试创建的原稿可能移除了全部图片。只用精确的创建意图认领，不能按空白页共用。
+    val attempt = saved.pendingConversationCreation
+    if (attempt != null && submitted?.creationClientId == attempt.clientId) return submitted
+    if (submitted != null && submitted.clientMessageId !in recoveredAttachmentSubmissions) return submitted
+    return recoveredComposerSubmission(saved.composerDrafts.firstOrNull { it.threadId == null }?.attachments ?: saved.attachments)
 }
 
 private fun WorkbenchSession.publishRestoredState(
@@ -133,6 +149,7 @@ private fun WorkbenchSession.publishRestoredState(
         historyHydrated = !openedSavedThread || sendAtomPersistence == null || openingHistoryEpoch != threadEpoch,
         timeline = restoredTimeline(showRestoredHistory, restoredRows),
         composer = if (restoreComposer && displayedSubmission != null) ComposerState.FAILED else ComposerState.EDITING,
+        failedDraftCreations = failedDraftCreationSummaries(activeThreadId),
         hasRecoverableSubmissions = hasSavedSubmissions(),
         notice = recoveryNotice(restoreComposer, displayedSubmission, displayedOutcomeUnknown),
     )
@@ -174,7 +191,8 @@ private fun WorkbenchSession.restoredBatch(saved: WorkbenchCheckpoint) =
 private fun WorkbenchSession.hasSavedBatch(): Boolean = frozenBatches.values.any { it.conversationId == activeThreadId } ||
     collectingUnits.values.any { it.first == activeThreadId }
 
-private fun WorkbenchSession.hasSavedSubmissions(): Boolean = recoveredAttachmentSubmissions.containsKey(activeThreadId) ||
+private fun WorkbenchSession.hasSavedSubmissions(): Boolean = hasRecoveredSubmission(activeThreadId) ||
+    (activeThreadId == null && failedDraftCreations.isNotEmpty()) ||
     hasSavedBatch() || activeThreadId?.let { recoverableOrdinaryAtoms(it).isNotEmpty() } == true
 
 internal fun WorkbenchSession.recoveryNotice(restore: Boolean, displayed: DraftSubmission?, unknown: Boolean): String? = when {

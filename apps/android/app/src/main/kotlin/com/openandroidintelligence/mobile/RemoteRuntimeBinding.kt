@@ -54,6 +54,10 @@ internal fun RemoteRuntime.buildOnlineWorkspaceBinding(
         ownedScope,
         local.activeThread::get,
         realAttachments::promptContent,
+        metadataCache = workspaceMetadata,
+        canPrewarmDraft = { isLocalDraft(local) },
+        draftSettings = draftSettingsFor(target, local),
+        onDraftApplied = draftConfirmation(local, target),
         mediaSource = mediaSource,
         onEvent = { key, event ->
             nativeNotificationInput(local.scope.profileId, local.scope.accountId, endpointId(key), event)?.let {
@@ -68,8 +72,28 @@ internal fun RemoteRuntime.buildOnlineWorkspaceBinding(
         // 一个工作区只提交一次，落盘后再通知各界面。独立生成终态不改动消息游标。
         commitEvent = local::commitWorkspaceEvent,
         readPriorStreams = local.mirror::readPriorStreams,
+        hasMirroredHistory = local.mirror.progressiveHistory::hasSavedHistory,
+        isImageAttachment = realAttachments::isImage,
     ).apply { bindCodexArchiveEvidence(local.mirror::readCodexArchiveEvidence) }
     return OnlineWorkspaceBinding(mediaSource, realAttachments, repo, attachmentDraftState)
+}
+
+private fun RemoteRuntime.isLocalDraft(local: LocalWorkspaceHandles) =
+    activeThreadRef === local.activeThread && controller.value?.state?.value?.isDraftSession == true
+
+private fun RemoteRuntime.draftSettingsFor(target: WorkspaceConnection, local: LocalWorkspaceHandles) =
+    pendingDrafts.computeIfAbsent(target.assistantIdentity()) {
+        RemoteDraftSettings(RemoteDraftRecovery(context, local.scope, target, localDocumentKeyProvider))
+    }
+
+private fun RemoteRuntime.draftConfirmation(
+    local: LocalWorkspaceHandles,
+    target: WorkspaceConnection,
+): (String, RemoteModelSelection?, SessionPermissionState?) -> Unit = { id, model, permission ->
+    if (activeThreadRef === local.activeThread && channel === target.channel) {
+        if (model != null) confirmDraftModel(local.activeThread, id, model)
+        if (permission != null) quickControl.confirmDraftPermission(target.carrier, id, permission)
+    }
 }
 
 internal suspend fun LocalWorkspaceHandles.commitWorkspaceEvent(event: VerifiedConversationEvent, checkpoint: Boolean) {

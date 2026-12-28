@@ -38,7 +38,10 @@ internal class CodexHistoryChannel(generation: Long = 1L, private val history: s
 
     override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue =
         when (method) {
-            "codex.app.stream.open" -> obj().also { streamId = params.requiredText("streamId") }
+            "codex.app.stream.open" -> obj().also {
+                assertEquals(CODEX_HISTORY_TEST_THREAD, params.text("threadId"))
+                streamId = params.requiredText("streamId")
+            }
             "codex.app.stream.close", "codex.app.transfer.open", "codex.app.transfer.close" -> obj()
             "codex.app.transfer.chunk" -> {
                 request = RemoteWireJson.decode(Base64.getDecoder().decode(params.requiredText("data")))

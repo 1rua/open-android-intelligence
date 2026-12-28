@@ -70,6 +70,8 @@ data class TimelineEntry(
         com.openandroidintelligence.conversation.model.ReplyPhase.UNKNOWN,
     val historySequence: Long? = null,
     val endsExecutionSegment: Boolean = false,
+    /** 临时用户回显所处归档边界：若归档用户行序号不大于此值，则为新一轮提问，禁止误合并。 */
+    val sentAfterSequence: Long? = null,
 ) {
     /** 是否包含原生或统一时间线中的工具调用步骤。 */
     val hasExecutionSteps: Boolean
@@ -81,6 +83,16 @@ data class TimelineEntry(
         get() = reasoning.isNotEmpty() ||
             timelineSteps.any { it is com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ThinkingStep }
 }
+
+/** 切走后首发创建被拒而按提交身份保留的未送达原稿摘要。 */
+data class FailedDraftCreationSummary(
+    val clientMessageId: String,
+    val text: String,
+    val attachmentCount: Int,
+    val errorCode: String,
+    val targetFolderId: String? = null,
+    val retrying: Boolean = false,
+)
 
 data class WorkbenchUiState(
     val threads: Loadable<List<ConversationSummary>> = Loadable.Idle,
@@ -108,6 +120,10 @@ data class WorkbenchUiState(
     val creatingThread: Boolean = false,
     /** 发起创建会话请求时的源会话 ID（若存在）。 */
     val creationSourceThreadId: String? = null,
+    /** 当前处于零延迟本地空白草稿页，尚未在服务端创建真实会话。 */
+    val isDraftSession: Boolean = false,
+    /** 进入草稿页时锁定的目标文件夹，首条消息原子创建后归类到该目录。 */
+    val draftTargetFolderId: String? = null,
     /** 入站回复流通道是否存活；通道断开时用于向界面解释无响应原因。 */
     val streamHealth: com.openandroidintelligence.conversation.model.StreamHealth =
         com.openandroidintelligence.conversation.model.StreamHealth.IDLE,
@@ -124,9 +140,15 @@ data class WorkbenchUiState(
     val isOnline: Boolean = true,
     /** Agent 在线与支持发送分别呈现，缺少发送能力不能冒充离线。 */
     val sendSupported: Boolean = true,
+    /** 当前会话是否支持运行中实时引导；不支持时仅允许排队等待本轮结束。 */
+    val steeringSupported: Boolean = true,
     /** 当前网络故障仍处于允许本地暂存的时间内。 */
     val localSendRecoveryActive: Boolean = false,
     val recoveryFailures: List<com.openandroidintelligence.conversation.ports.PendingDelivery> = emptyList(),
+    /** 仅在新建页/空白草稿页展示的可恢复未送达首发原稿。 */
+    val failedDraftCreations: List<FailedDraftCreationSummary> = emptyList(),
+    /** 当前空白草稿页是否仍有进行中的创建或待发送任务（用于禁取回防串会话）。 */
+    val activeDraftBusy: Boolean = false,
     val hasRecoverableSubmissions: Boolean = false,
     /** 未确认的发送结果单独保留，不阻止用户继续发送新消息。 */
     val hasUnknownSubmissionOutcome: Boolean = false,

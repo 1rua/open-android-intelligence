@@ -35,6 +35,10 @@ data class LocalSendAtom(
     val generationId: String? = null,
     /** 首次提交前已核验的会话归档尾序，空历史为 -1，旧记录未知为 null。 */
     val sentAfterSequence: Long? = null,
+    /** 本次提交已确认未派发。旧记录缺少证据时不得推断可以重发。 */
+    val confirmedNotDelivered: Boolean = false,
+    /** 原提交的命令身份独立于正文，重试时沿用首次派发的词元和目录版本。 */
+    val command: MessagePart.Command? = null,
 ) {
     val isDeleted: Boolean get() = snapshotDeleted || tombstoneRevision != null
 
@@ -43,7 +47,7 @@ data class LocalSendAtom(
         check(messageId == null || messageId == serverId) { "MESSAGE_ID_CONFLICT" }
         return copy(messageId = serverId, batchId = serverBatchId,
             submissionState = LocalSubmissionState.ACCEPTED, status = status ?: AgentMessageStatus.QUEUED,
-            submissionErrorCode = null)
+            submissionErrorCode = null, confirmedNotDelivered = false)
     }
 
     /**
@@ -62,20 +66,28 @@ data class LocalSendAtom(
             submissionState = LocalSubmissionState.ACCEPTED,
             status = status ?: AgentMessageStatus.QUEUED,
             submissionErrorCode = null,
+            confirmedNotDelivered = false,
         )
     }
 
     private fun hasProvisionalIdentity(): Boolean = messageId == null || messageId == clientMessageId.value ||
         (delivery == MessageDeliveryMode.STEER && isLegacySyntheticSteerId(messageId, clientMessageId))
 
-    fun matchesTimelineIdentity(row: TimelineMessage): Boolean = row.isInAtomScope(this) &&
-        (row.clientMessageId == null || row.clientMessageId == clientMessageId) &&
-        (row.id == messageId || (hasProvisionalIdentity() && !row.localPlaceholder && row.clientMessageId == clientMessageId))
+    // 旧回执的临时编号仍供投递状态查找，归档仅接管展示身份。
+    internal val hasAcpEcho get() = messageId?.startsWith("remote-acp-user:") == true
+
+    fun matchesTimelineIdentity(row: TimelineMessage): Boolean {
+        if (!row.isInAtomScope(this) || row.clientMessageId?.let { it != clientMessageId } == true) return false
+        if (row.id == messageId) return true
+        if (row.clientMessageId != clientMessageId) return false
+        if (hasAcpEcho) return !row.localPlaceholder && row.historySequence != null
+        return hasProvisionalIdentity() && (!row.localPlaceholder || row.isAcpUserEcho())
+    }
 
     /** 明确关联的 Remote 回声只传递身份。非 Remote 的单条修订仍支持显式编辑。 */
     fun reconcileTimelineBody(row: TimelineMessage, revision: Long? = row.contentRevision): LocalSendAtom {
         if (!matchesTimelineIdentity(row) || snapshotDeleted) return this
-        if (row.isDeleted) return identified(row.id, row.batchId ?: batchId).copy(parts = emptyList(), snapshotDeleted = true)
+        if (row.isDeleted) return identified(row.id, row.batchId ?: batchId).copy(parts = emptyList(), command = null, snapshotDeleted = true)
         if (row.localPlaceholder || blocksTimelineBody(revision)) return this
         val updated = identified(row.id, row.batchId ?: batchId)
         if (keepsTimelineBody(row) || hasCurrentContentRevision(revision)) return updated
@@ -102,6 +114,7 @@ data class LocalSendAtom(
         val unchangedLegacyBody = hasUnchangedLegacyBody(row, projected)
         return updated.copy(
             parts = if (unchangedLegacyBody) parts else projected.parts,
+            command = command.takeIf { unchangedLegacyBody },
             bodyOrigin = if (unchangedLegacyBody) bodyOrigin else projected.bodyOrigin,
             contentRevision = revision ?: contentRevision,
             tombstoneRevision = null,
@@ -125,11 +138,12 @@ fun reconcileSnapshotDeletions(remote: List<TimelineMessage>, atoms: List<LocalS
     atoms.map { atom ->
         val deleted = findMatchingRemoteRow(remote, atom)?.takeIf { it.isDeleted }
         if (deleted == null) atom else atom.identified(deleted.id, deleted.batchId ?: atom.batchId)
-            .copy(parts = emptyList(), snapshotDeleted = true)
+            .copy(parts = emptyList(), command = null, snapshotDeleted = true)
     }
 
 private fun TimelineMessage.isInAtomScope(atom: LocalSendAtom): Boolean {
-    return ContextInjectionFilter.classifySender(sender) == ContextInjectionFilter.SenderRole.USER &&
+    return !conflictsWithRequest(atom.clientMessageId) &&
+        ContextInjectionFilter.classifySender(sender) == ContextInjectionFilter.SenderRole.USER &&
         (conversationId == null || conversationId == atom.conversationId) &&
         (isDeleted || !ContextInjectionFilter.isNonConversationalMessage(sender, isMeta, visibility, messageType))
 }
@@ -172,7 +186,7 @@ private fun MutableMap<String, TimelineMessage>.mergeSendAtom(atom: LocalSendAto
 
 /** 本地投递终态不能作为取得权威消息编号的证据。 */
 private fun LocalSendAtom.isTimelinePlaceholder(syntheticSteer: Boolean, idConflict: Boolean): Boolean =
-    messageId == null || messageId == clientMessageId.value || syntheticSteer || idConflict
+    messageId == null || messageId == clientMessageId.value || hasAcpEcho || syntheticSteer || idConflict
 
 private fun LocalSendAtom.toMergedTimelineMessage(
     id: String, matching: TimelineMessage?, isPlaceholder: Boolean,
@@ -196,6 +210,10 @@ private fun LocalSendAtom.toMergedTimelineMessage(
         historySequence = matching?.historySequence,
         localSubmissionFailure = submissionErrorCode.takeIf { submissionState == LocalSubmissionState.FAILED },
         contentRevision = contentRevision.takeIf { it >= 0L } ?: matching?.contentRevision,
+        archiveRequestIds = matching?.archiveRequestIds.orEmpty(),
+        olderHistoryOnly = matching?.olderHistoryOnly == true,
+        sentAfterSequence = matching?.sentAfterSequence ?: sentAfterSequence,
+        localOrderSource = matching?.localOrderSource,
         orderSequence = matching?.orderSequence,
     )
 }

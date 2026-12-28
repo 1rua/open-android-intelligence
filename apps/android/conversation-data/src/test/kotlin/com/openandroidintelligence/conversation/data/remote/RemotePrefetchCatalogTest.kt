@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
@@ -11,6 +12,25 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class RemotePrefetchCatalogTest {
+    @Test fun `ACP 前台列表关闭宿主预热并把页大小限制在协议范围内`() = runTest {
+        val host = CatalogHost(paged = true)
+        val carrier = AcpSessionCarrier(host, "pi")
+        val workspace = carrier.workspaces().single()
+        listOf(0, 23, 101).forEach { carrier.sessions(workspace, PageRequest(limit = it)) }
+        assertEquals(listOf(1, 23, 100), host.limits)
+    }
+
+    @Test fun `ACP 前台按已协商的偏移参数继续读取剩余会话`() = runTest {
+        val host = CatalogHost(paged = true)
+        val carrier = AcpSessionCarrier(host, "pi")
+        val workspace = carrier.workspaces().single()
+        val first = carrier.sessions(workspace, PageRequest(limit = 100))
+        assertEquals("100", first.nextCursor)
+        val next = carrier.sessions(workspace, PageRequest(first.nextCursor, 100))
+        assertEquals("session-119", next.items.last().id)
+        assertNull(next.nextCursor)
+    }
+
     @Test fun `ACP 目录根据已宣告的协议能力续读超过百条的工作区`() = runTest {
         val host = CatalogHost(paged = true)
         val catalog = RemotePrefetchCatalog(AcpSessionCarrier(host, "pi"))
@@ -44,6 +64,7 @@ class RemotePrefetchCatalogTest {
             if (paged) setOf("agent.acp.session.tools.v1") else emptySet()
         override val events = emptyFlow<RemoteRpcEvent>()
         val offsets = mutableListOf<Long?>()
+        val limits = mutableListOf<Int>()
 
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
             assertEquals("agent.acp.call", method)
@@ -64,6 +85,7 @@ class RemotePrefetchCatalogTest {
             val offset = args.number("offset").also { offsets.add(it) }
             val start = offset?.toInt() ?: 0
             val limit = requireNotNull(args.number("limit")).toInt()
+            limits += limit
             val end = (start + limit).coerceAtMost(120)
             val entries = (start until end).map {
                 obj("conversationId" to "session-$it", "updatedAt" to 1_800_000_000_000L - it,

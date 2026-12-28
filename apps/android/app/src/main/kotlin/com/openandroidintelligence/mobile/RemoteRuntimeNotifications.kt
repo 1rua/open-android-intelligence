@@ -116,6 +116,7 @@ internal suspend fun RemoteRuntime.reconcileActiveNotifications(repo: RemoteConv
             Unit
         }) {
             val snapshot = repo.fetchReconciliationSnapshot(request.session.target.conversationId)
+            if (!canReconcile(repo, key)) return
             nativeConversationNotifications.reconcile(
                 request,
                 snapshot.activeGenerationId?.let { it to "running" },
@@ -127,7 +128,8 @@ internal suspend fun RemoteRuntime.reconcileActiveNotifications(repo: RemoteConv
 }
 
 private fun RemoteRuntime.canReconcile(repo: RemoteConversationRepository, key: EndpointKey) =
-    networkConnected && repository === repo && repo.workspace.endpoint.key == key
+    networkConnected && repository === repo && repo.workspace.endpoint.key == key &&
+        (workspaceContext.value.activeWorkspace ?: key) == key
 
 internal fun RemoteRuntime.runtimeOnAppStarting() {
     historyPrefetch?.appVisible = true
@@ -162,6 +164,20 @@ internal fun RemoteRuntime.hasForegroundConversationWork() = remotePhone?.hasAct
 internal fun RemoteRuntime.openPrefetchMirror(workspace: RemoteWorkspace) =
     EncryptedConversationMirror(context, conversationScope(workspace.endpoint.key), localDocumentKeyProvider)
 
+/** 在触发生命周期回调时分配代次，与设置页共用权限快照的先后顺序。 */
+internal fun RemoteRuntime.refreshRuntimeNotifications() {
+    val generation = replyNotifications.beginPermissionCheck()
+    notificationRefreshGeneration.updateAndGet { maxOf(it, generation) }
+    scope.launch(Dispatchers.IO) {
+        fun current() = isActive && notificationRefreshGeneration.get() == generation
+        if (!current()) return@launch
+        val snapshot = replyNotifications.readPermissionSnapshot()
+        val applied = replyNotifications.applyPermissionSnapshot(generation, snapshot, ::current)
+        // 系统查询和清理通知期间可能再次切换前后台，迟到结果不得刷新活跃通知。
+        if (applied && current()) nativeConversationNotifications.refreshActive()
+    }
+}
+
 internal fun RemoteRuntime.runtimeOnAppForegrounded() {
     AndroidConnectionTrace.lifecycle(Lifecycle.APP_FOREGROUND, channel?.scope?.generation ?: 0)
     onAppStarting()
@@ -172,13 +188,16 @@ internal fun RemoteRuntime.runtimeOnAppForegrounded() {
     synchronized(backgroundOwnership) { foreground = true }
     remotePhone?.visibilityChanged(true)
     requestImmediateDataReconnect(ReconnectReason.APP_FOREGROUND)
-    replyNotifications.refreshPermission()
-    nativeConversationNotifications.refreshActive()
+    refreshRuntimeNotifications()
     refreshBackgroundWork(foregrounded = true)
-    val currentRepo = repository
-    val currentSelected = workspaceContext.value.activeWorkspace ?: currentRepo?.workspace?.endpoint?.key
-    if (networkConnected && currentRepo != null && currentSelected != null && nativeConversationNotifications.hasPendingReconciliation()) {
-        scope.launch { reconcileActiveNotifications(currentRepo, currentSelected) }
+    val currentRepo = repository ?: return
+    val currentSelected = workspaceContext.value.activeWorkspace ?: currentRepo.workspace.endpoint.key
+    // 即使只是检查待核对状态也可能等待后台通知处理。切换仓储或工作区后放弃旧请求。
+    scope.launch(Dispatchers.IO) {
+        if (!canReconcile(currentRepo, currentSelected)) return@launch
+        if (nativeConversationNotifications.hasPendingReconciliation()) {
+            reconcileActiveNotifications(currentRepo, currentSelected)
+        }
     }
 }
 
@@ -189,6 +208,5 @@ internal fun RemoteRuntime.runtimeOnAppBackgrounded() {
     synchronized(backgroundOwnership) { foreground = false }
     remotePhone?.visibilityChanged(false)
     clientActivity.idle()
-    replyNotifications.refreshPermission()
-    nativeConversationNotifications.refreshActive()
+    refreshRuntimeNotifications()
 }

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
@@ -37,6 +38,9 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import com.openandroidintelligence.conversation.model.AgentQuestionAction
 import com.openandroidintelligence.conversation.model.AgentQuestionAnswer
@@ -61,6 +65,9 @@ internal object AgentQuestionCardTags {
     fun customChoice(questionId: String) = "agent_question_custom_choice:$questionId"
     fun customInput(questionId: String) = "agent_question_custom_input:$questionId"
 }
+
+/** 敏感答案仅用掩码呈现，绝不回显明文或写入可恢复 Bundle。 */
+internal const val SECRET_ANSWER_MASK = "••••"
 
 /** 草稿跟随列表项身份，提交、确认或重试过程中保持可恢复。 */
 private val questionDraftSaver = Saver<Map<String, AgentQuestionAnswer>, Bundle>(
@@ -91,8 +98,18 @@ internal fun AgentQuestionCardView(
     modifier: Modifier = Modifier,
 ) {
     val current = questionControls(card, actionsAvailable, onAction != null)
-    var drafts by rememberSaveable(card.conversationId, card.id.value, card.requestedAt, stateSaver = questionDraftSaver) {
+    val secretIds = remember(card.form) {
+        card.form.questions.filter { it.isSecret }.mapTo(hashSetOf()) { it.id }
+    }
+    var savedDrafts by rememberSaveable(card.conversationId, card.id.value, card.requestedAt, stateSaver = questionDraftSaver) {
         mutableStateOf(emptyMap<String, AgentQuestionAnswer>())
+    }
+    // 敏感题目草稿仅保存在纯内存中，禁止写入 Android 可恢复 Bundle。
+    var secretDrafts by remember(card.conversationId, card.id.value, card.requestedAt) {
+        mutableStateOf(emptyMap<String, AgentQuestionAnswer>())
+    }
+    val drafts = remember(savedDrafts, secretDrafts, secretIds) {
+        savedDrafts.filterKeys { it !in secretIds } + secretDrafts
     }
 
     Surface(
@@ -108,7 +125,10 @@ internal fun AgentQuestionCardView(
         ) {
             QuestionHeader(card, current, actionsAvailable)
             if (current.showForm) {
-                QuestionForm(card, drafts, current.editable) { answer -> drafts = drafts + (answer.questionId to answer) }
+                QuestionForm(card, drafts, current.editable) { answer ->
+                    if (answer.questionId in secretIds) secretDrafts = secretDrafts + (answer.questionId to answer)
+                    else savedDrafts = savedDrafts + (answer.questionId to answer)
+                }
             }
             if (current.pending || current.queuedRetry) {
                 QuestionActions(card, drafts, current, onAction)
@@ -205,7 +225,10 @@ private fun AnswerSummary(card: AgentQuestionCard) {
         card.form.questions.mapNotNull { question ->
             val answer = answerById[question.id] ?: return@mapNotNull null
             val optionTitles = question.options.filter { it.id in answer.selectedOptionIds }.map { it.title }
-            (optionTitles + listOfNotNull(answer.customText?.takeUnless(String::isBlank)))
+            val customText = answer.customText?.takeUnless(String::isBlank)?.let {
+                if (question.isSecret) SECRET_ANSWER_MASK else it
+            }
+            (optionTitles + listOfNotNull(customText))
                 .joinToString(" · ").takeUnless(String::isBlank)
         }.joinToString("\n")
     }
@@ -255,15 +278,29 @@ private fun QuestionField(
             QuestionChoices(item, answer, editable, customChoice, onChange)
         }
         if (item.allowsCustom && (!customChoice || answer.customText != null)) {
-            OutlinedTextField(
-                value = answer.customText.orEmpty(),
-                onValueChange = { text -> onChange(answer.copy(customText = text)) },
-                enabled = editable,
-                label = { Text(stringResource(UiR.string.agent_question_custom_answer)) },
-                modifier = Modifier.fillMaxWidth().testTag(AgentQuestionCardTags.customInput(item.id)),
-            )
+            QuestionCustomInput(item, answer, editable, onChange)
         }
     }
+}
+
+@Composable
+private fun QuestionCustomInput(
+    item: AgentQuestionItem,
+    answer: AgentQuestionAnswer,
+    editable: Boolean,
+    onChange: (AgentQuestionAnswer) -> Unit,
+) {
+    OutlinedTextField(
+        value = answer.customText.orEmpty(),
+        onValueChange = { text -> onChange(answer.copy(customText = text)) },
+        enabled = editable,
+        label = { Text(stringResource(UiR.string.agent_question_custom_answer)) },
+        visualTransformation = if (item.isSecret) PasswordVisualTransformation() else VisualTransformation.None,
+        keyboardOptions = if (item.isSecret) {
+            KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password)
+        } else KeyboardOptions.Default,
+        modifier = Modifier.fillMaxWidth().testTag(AgentQuestionCardTags.customInput(item.id)),
+    )
 }
 
 @Composable

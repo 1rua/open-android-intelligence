@@ -5,6 +5,7 @@ import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.ToolCallPairing
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import com.openandroidintelligence.conversation.state.isStaleDuplicateUserEcho
 
 /** 单帧时间线构建阶段预收集的原生步骤索引与临时 generationId 映射。 */
 internal data class TimelineNativeStepIndex(
@@ -49,6 +50,7 @@ internal fun collectTimelineNativeStepIndex(entries: List<TimelineEntry>): Timel
     val identityAliases = mutableMapOf<Pair<String, String>, Pair<String, String>>()
     val canonicalKeysByStepId = mutableMapOf<String, MutableList<Pair<String, String>>>()
     val ephemeralToAuthoritative = mutableMapOf<String, String>()
+    val provisionalByCanonical = mutableMapOf<Pair<String, String>, MutableSet<String>>()
 
     entries.forEachIndexed { index, entry ->
         val generationId = entry.generationId?.takeIf(String::isNotBlank)
@@ -56,7 +58,8 @@ internal fun collectTimelineNativeStepIndex(entries: List<TimelineEntry>): Timel
         entry.allNativeSteps().forEach { rawStep ->
             recordNativeStepSnapshot(
                 entries, index, generationId, rawStep,
-                latestNativeSteps, nativeStepSources, identityAliases, canonicalKeysByStepId, ephemeralToAuthoritative,
+                latestNativeSteps, nativeStepSources, identityAliases, canonicalKeysByStepId,
+                ephemeralToAuthoritative, provisionalByCanonical,
             )
         }
     }
@@ -73,12 +76,14 @@ private fun recordNativeStepSnapshot(
     identityAliases: MutableMap<Pair<String, String>, Pair<String, String>>,
     canonicalKeysByStepId: MutableMap<String, MutableList<Pair<String, String>>>,
     ephemeralToAuthoritative: MutableMap<String, String>,
+    provisionalByCanonical: MutableMap<Pair<String, String>, MutableSet<String>>,
 ) {
     val cleanStepId = normalizeNativeStepId(rawStep.stepId)
     val step = if (rawStep.stepId == cleanStepId) rawStep else rawStep.copy(stepId = cleanStepId)
     val rawIdentity = generationId to cleanStepId
     val canonical = identityAliases[rawIdentity] ?: resolveCanonicalStepIdentity(
-        entries, entryIndex, generationId, cleanStepId, nativeStepSources, canonicalKeysByStepId, ephemeralToAuthoritative,
+        entries, entryIndex, generationId, cleanStepId, nativeStepSources, canonicalKeysByStepId,
+        ephemeralToAuthoritative, provisionalByCanonical,
     )
     identityAliases[rawIdentity] = canonical
     val previous = latestNativeSteps[canonical]
@@ -99,6 +104,7 @@ private fun resolveCanonicalStepIdentity(
     nativeStepSources: Map<Pair<String, String>, Int>,
     canonicalKeysByStepId: Map<String, List<Pair<String, String>>>,
     ephemeralToAuthoritative: MutableMap<String, String>,
+    provisionalByCanonical: MutableMap<Pair<String, String>, MutableSet<String>>,
 ): Pair<String, String> {
     val existingMatch = canonicalKeysByStepId[cleanStepId]?.lastOrNull { existingKey ->
         val existingIndex = nativeStepSources[existingKey] ?: return@lastOrNull false
@@ -107,27 +113,34 @@ private fun resolveCanonicalStepIdentity(
         anyProvisional && !hasTurnBreakBetween(entries, existingIndex, entryIndex)
     } ?: return generationId to cleanStepId
 
-    recordGenerationAlias(existingMatch.first, generationId, ephemeralToAuthoritative)
+    recordGenerationAlias(existingMatch, generationId, ephemeralToAuthoritative, provisionalByCanonical)
     return existingMatch
 }
 
 private fun recordGenerationAlias(
-    existingGen: String,
+    existingMatch: Pair<String, String>,
     incomingGen: String,
     ephemeralToAuthoritative: MutableMap<String, String>,
+    provisionalByCanonical: MutableMap<Pair<String, String>, MutableSet<String>>,
 ) {
+    val existingGen = existingMatch.first
     val existingProvisional = ToolCallPairing.isProvisionalGenerationId(existingGen)
     val incomingProvisional = ToolCallPairing.isProvisionalGenerationId(incomingGen)
-    if (existingProvisional && !incomingProvisional) {
-        ephemeralToAuthoritative[existingGen] = incomingGen
-    } else if (!existingProvisional && incomingProvisional) {
-        ephemeralToAuthoritative[incomingGen] = existingGen
-    }
+    val provisionals = provisionalByCanonical.getOrPut(existingMatch) { linkedSetOf() }
+    if (existingProvisional) provisionals.add(existingGen)
+    if (incomingProvisional) provisionals.add(incomingGen)
+    // 链式临时轮次（如 request -> acp-turn -> 权威 ID）必须整体收敛到同一权威 generationId。
+    val authoritative = when {
+        !incomingProvisional -> incomingGen
+        !existingProvisional -> existingGen
+        else -> provisionals.firstNotNullOfOrNull { ephemeralToAuthoritative[it] }
+    } ?: return
+    provisionals.forEach { ephemeralToAuthoritative[it] = authoritative }
 }
 
 private fun hasTurnBreakBetween(entries: List<TimelineEntry>, fromIndex: Int, toIndex: Int): Boolean {
     for (idx in (fromIndex + 1) until toIndex) {
-        if (!isExecutionEligible(entries[idx])) return true
+        if (!isExecutionEligible(entries[idx]) && !isStaleDuplicateUserEcho(entries, idx)) return true
     }
     return false
 }

@@ -127,8 +127,10 @@ class RemoteRpcSessionTest {
         wire.closed!!("TRANSPORT_CLOSED"); runCurrent()
         val failure = result.await() as RemoteRpcException
         assertEquals(RemoteDeliveryOutcome.UNKNOWN, failure.deliveryOutcome)
+        assertFalse(failure.confirmedNotDelivered)
         val next = runCatching { channel.invoke("session/prompt", obj(), "next", 1000) }.exceptionOrNull() as RemoteRpcException
         assertEquals(RemoteDeliveryOutcome.NOT_SENT, next.deliveryOutcome); assertEquals(1, wire.writes.size)
+        assertTrue(next.confirmedNotDelivered)
         assertNull(wire.receive); assertTrue(wire.closes > 0)
     }
     @Test fun 明确拒绝与发送后超时分别返回拒绝和未知() = runTest {
@@ -141,6 +143,7 @@ class RemoteRpcSessionTest {
         val failure = rejected.await() as RemoteRpcException
         assertEquals("METHOD_NOT_FOUND", failure.code)
         assertEquals(RemoteDeliveryOutcome.REJECTED, failure.deliveryOutcome)
+        assertFalse(failure.confirmedNotDelivered)
         assertEquals(RemoteRpcFailureOrigin.REMOTE, failure.origin)
         assertEquals("METHOD_NOT_FOUND", failure.diagnostic?.wireCode)
         assertEquals(Json.canonical(obj("code" to "METHOD_NOT_FOUND", "message" to "合成错误原文",

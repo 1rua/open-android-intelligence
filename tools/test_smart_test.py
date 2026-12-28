@@ -346,6 +346,7 @@ def test_pr_combines_full_and_targeted_play_but_keeps_fast_and_release_costs():
     "app/src/main/kotlin/com/openandroidintelligence/mobile/conversations/MirrorEventProjection.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteQuickControlRuntime.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteHistoryPrefetch.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteDraftRecovery.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteSessionCarrierAssembly.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteTimelineNotificationFence.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteRuntimeWorkspaceSelection.kt",
@@ -376,7 +377,7 @@ def test_conversation_changes_run_daily_full_app_regressions(impact, tmp_path, p
         "--tests=CrossAgentTimelineContractTest", "--tests=MirrorStreamingPersistenceTest",
         "--tests=ProgressiveHistoryMirrorTest", "--tests=RemoteAttachmentMessageRecoveryTest",
         "--tests=RemoteRuntimeRedesignQuickControlTest", "--tests=RemoteWorkbenchRecoveryUiTest",
-        "--tests=RemoteConnectionRetryTest", "--tests=RemoteNetworkContinuityTest",
+        "--tests=RemoteConnectionRetryTest", "--tests=RemoteNetworkContinuityTest", "--tests=RemoteDraftSessionTest",
     }
     if path.endswith("/RemoteClientActivity.kt"):
         assert flags["app_checks"] == "standby"

@@ -127,8 +127,18 @@ private fun conversationFailure(value: String): Int? =
         ?: creationFailure(value) ?: requestFailure(value)
 
 private fun serviceFailure(value: String): Int? =
-    protocolFailure(value) ?: attachmentFailure(value) ?: accessFailure(value)
+    inputValidationFailure(value) ?: protocolFailure(value) ?: attachmentFailure(value) ?: accessFailure(value)
         ?: uploadFailure(value) ?: syncFailure(value) ?: transportFailure(value)
+
+private fun inputValidationFailure(value: String): Int? = when {
+    value.contains("IMAGE_FORMAT_UNSUPPORTED") -> UiR.string.conv_state_image_format_unsupported
+    value.contains("IMAGE_TOO_LARGE") -> UiR.string.conv_state_image_too_large
+    value.contains("IMAGE_DIMENSIONS_INVALID") -> UiR.string.conv_state_image_dimensions_invalid
+    value.contains("ATTACHMENT_COUNT_EXCEEDED") -> UiR.string.conv_state_attachment_count_exceeded
+    value.contains("MESSAGE_TEXT_TOO_LONG") -> UiR.string.conv_state_message_text_too_long
+    value.contains("IMAGE_ATTACHMENT_UNSUPPORTED") -> UiR.string.conv_state_image_attachment_unsupported
+    else -> null
+}
 
 private fun String.includesAny(vararg codes: String): Boolean = codes.any { contains(it) }
 
@@ -160,6 +170,7 @@ private fun approvalFailure(value: String): Int? = when {
     value.contains("APPROVAL_EXPIRED") -> UiR.string.conv_state_approval_timeout
     value.contains("APPROVAL_FAILED") -> UiR.string.conv_state_approval_not_delivered
     value.startsWith("STEERED:") -> UiR.string.conv_state_steer_delivered
+    value.contains("STEERING_UNSUPPORTED") -> UiR.string.conv_state_steering_unsupported
     value.startsWith("STEERING_UNAVAILABLE:") -> when {
         value.endsWith(":ATTACHMENTS") -> UiR.string.conv_state_steer_attachments_rejected
         else -> UiR.string.conv_state_steer_failed

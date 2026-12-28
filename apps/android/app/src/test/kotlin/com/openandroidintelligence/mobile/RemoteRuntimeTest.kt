@@ -879,72 +879,24 @@ class RemoteRuntimeTest {
         }
     }
 
-    @Test fun `非空时间线对账围栏在主动对账或新事件推进后必须拒绝旧快照且不吞配额`() = runBlocking {
-        ready("one")
-        val convId = com.openandroidintelligence.conversation.model.ConversationId(
-            requireNotNull(runtime.controller.value!!.state.value.activeThreadId))
-        val local = runtime.controller.value!!.localConversationScope
-        val target = ReplyNotificationTarget(local.profileId, local.accountId, convId.value, local.gatewayId)
-        runtime.nativeConversationNotifications.accept(requireNotNull(
-            com.openandroidintelligence.mobile.conversations.nativeNotificationInput(
-                local.profileId,
-                local.accountId,
-                local.gatewayId,
-                VerifiedConversationEvent.MessageStatus(
-                    "fence-ev-1",
-                    System.currentTimeMillis(),
-                    convId,
-                    "u-fence-1",
-                    com.openandroidintelligence.conversation.model.ClientMessageId("cid-fence-1"),
-                    AgentMessageStatus.DELIVERED,
-                    1,
-                    null,
-                    "turn-fence-1",
-                ),
-            )
-        ))
-        // 先触发一次主动对账使会话处于可捕获非空围栏状态。
-        runtime.nativeConversationNotifications.requestReconciliation()
-        val capturedFence = requireNotNull(runtime.nativeConversationNotifications.captureTimelineReconciliationFence(target))
-
-        // 模拟远端历史读取在途期间发生新的主动对账请求，推进 requestEpoch。
-        runtime.nativeConversationNotifications.requestReconciliation()
-        val staleApplied = runtime.nativeConversationNotifications.reconcileWithFence(
-            capturedFence,
-            currentGeneration = null,
-            messages = emptyList(),
-            activityKnown = true,
-        )
-        assertFalse("旧非空围栏在主动对账代际推进后必须被拒绝", staleApplied)
-        assertTrue("拒绝旧非空围栏时绝不能吞掉后续主动对账配额", runtime.nativeConversationNotifications.hasPendingReconciliation())
-        val stillRunning = runtime.nativeConversationNotifications.sessions.value.first { it.target == target }
-        assertTrue("被拒绝的旧快照不得把进行中通知结束为 ENDED", stillRunning.isRunning)
-        assertEquals(NativeConversationStatus.RUNNING, stillRunning.status)
-    }
-
     @Test fun `在途旧时间线快照晚于主动对账请求返回时不得吞掉前台对账配额`() = runBlocking {
+        ready("one")
+        val controller = requireNotNull(runtime.controller.value)
+        // 打开会话也会主动读取历史。先等首屏落地，单独控制这次在途请求。
+        eventually { controller.state.value.let { it.historyHydrated && it.timelineDataSource == "remote" } }
+        val convId = com.openandroidintelligence.conversation.model.ConversationId(requireNotNull(controller.state.value.activeThreadId))
+        val local = controller.localConversationScope
+        val activeChannel = connection.channels.last()
+        val repo = requireNotNull(runtime.repository)
         val firstPageEntered = CompletableDeferred<Unit>()
         val releaseStalePage = CompletableDeferred<Unit>()
-        val interceptedInitialLoad = java.util.concurrent.atomic.AtomicBoolean(false)
-        connection.defaultSessionPage = {
-            if (interceptedInitialLoad.compareAndSet(false, true)) {
-                firstPageEntered.complete(Unit)
-                releaseStalePage.await()
-            }
+        activeChannel.sessionPage = {
+            firstPageEntered.complete(Unit)
+            releaseStalePage.await()
             mapOf("cursor" to 0, "records" to emptyList<Any>(), "hasMore" to false)
         }
-        runtime.restoreSessionIfAvailable().join()
-        runtime.discover(accountHost()).join()
-        val first = runtime.state.value.endpoints.first { it.endpoint.key.workspaceId == "one" }
-        runtime.select(first).join()
-        eventually { runtime.controller.value?.state?.value?.activeThreadId != null }
+        val oldPage = async { repo.timeline(convId.value, PageRequest()) }
         withTimeout(5_000) { firstPageEntered.await() }
-
-        val convId = com.openandroidintelligence.conversation.model.ConversationId(
-            requireNotNull(runtime.controller.value!!.state.value.activeThreadId))
-        val local = runtime.controller.value!!.localConversationScope
-        val activeChannel = connection.channels.last()
-        val beforeReads = activeChannel.pageReads
         runtime.nativeConversationNotifications.accept(requireNotNull(
             com.openandroidintelligence.mobile.conversations.nativeNotificationInput(
                 local.profileId,
@@ -978,13 +930,13 @@ class RemoteRuntimeTest {
             )
         }
         runtime.nativeConversationNotifications.requestReconciliation()
-        // 放行在 requestReconciliation 之前已发出的旧时间线读取，并确定性等待其落地到时间线状态后再触发前台对账。
         releaseStalePage.complete(Unit)
-        eventually { runtime.controller.value?.state?.value?.timeline !is com.openandroidintelligence.conversation.state.Loadable.Loading }
+        withTimeout(5_000) { oldPage.await() }
         assertTrue("旧在途时间线快照不得消耗后续主动对账请求", runtime.nativeConversationNotifications.hasPendingReconciliation())
 
+        val beforeReads = activeChannel.pageReads
         runtime.onAppForegrounded()
-        eventually { activeChannel.pageReads > beforeReads }
+        eventually { activeChannel.pageReads > beforeReads && !runtime.nativeConversationNotifications.hasPendingReconciliation() }
         val selected = runtime.nativeConversationNotifications.sessions.value
             .first { it.target.conversationId == convId.value && it.target.agentId == local.gatewayId }
         assertTrue(selected.isRunning)

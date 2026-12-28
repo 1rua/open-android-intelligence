@@ -10,6 +10,32 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 internal class NativeNotificationRoundsTest : NativeConversationNotificationFixture() {
+    @Test fun `主动对账或新进展之后旧快照不能消耗下一次对账机会`() {
+        val target = ReplyNotificationTarget("profile", "account", "conversation")
+        accept(status("delivered", 1))
+        coordinator.requestReconciliation()
+        val beforeRequest = requireNotNull(coordinator.captureTimelineReconciliationFence(target))
+        coordinator.requestReconciliation()
+        assertFalse(coordinator.reconcileWithFence(beforeRequest, null, emptyList()))
+        assertTrue(coordinator.hasPendingReconciliation())
+
+        // 只推进会话修订，不再发主动请求。用可控时钟等到下次核对时间。
+        val beforeEvent = requireNotNull(coordinator.captureTimelineReconciliationFence(target))
+        accept(message("conversation.message.delta", "仍在生成", 2))
+        clock += 15_000L
+        assertTrue(coordinator.hasPendingReconciliation())
+        assertFalse(coordinator.reconcileWithFence(beforeEvent, null, emptyList()))
+        assertTrue(coordinator.hasPendingReconciliation())
+        val session = coordinator.sessions.value.single()
+        assertTrue(session.isRunning)
+        assertEquals(NativeConversationStatus.RUNNING, session.status)
+
+        // 同期有效快照可以领取机会，旧快照的拒绝不应影响它。
+        val current = requireNotNull(coordinator.captureTimelineReconciliationFence(target))
+        coordinator.reconcileWithFence(current, null, emptyList(), activityKnown = false)
+        assertFalse(coordinator.hasPendingReconciliation())
+    }
+
     @Test fun t3_01_DualEventStandardAndOutOfOrderCompleteCleanlyWithoutStuckRunning() {
         coordinator = coordinator()
         coordinator.bind("profile", "account")

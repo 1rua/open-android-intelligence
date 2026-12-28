@@ -42,6 +42,9 @@ private fun EncryptedConversationMirror.sanitize(checkpoint: WorkbenchCheckpoint
         composerDrafts=checkpoint.composerDrafts.filterNot { it.threadId?.let(::isConversationDeleted) == true },
         pendingSubmissions=checkpoint.pendingSubmissions.filterNot { it.conversationId?.let(::isConversationDeleted) == true },
         localRecoveryDrafts=checkpoint.localRecoveryDrafts.filterNot { isConversationDeleted(it.conversationId) },
+        failedDraftCreations=checkpoint.failedDraftCreations.filterNot {
+            it.submission.conversationId?.let(::isConversationDeleted) == true || isDeletedSubmission(it.submission)
+        },
         batches=checkpoint.batches.filterNot { isConversationDeleted(it.conversationId) },
         cancellations=checkpoint.cancellations.filterNot { isConversationDeleted(it.conversationId) },
         messageGenerations=checkpoint.messageGenerations.filterNot { isConversationDeleted(it.conversationId) },
@@ -76,6 +79,7 @@ internal fun EncryptedConversationMirror.writeCheckpoint(checkpoint: WorkbenchCh
             "text" to draft.text,"revision" to draft.revision,"explicit" to draft.explicit,"attachments" to draft.attachments.map(::encodeCheckpointAttachment)) },
         "pendingSubmissions" to checkpoint.pendingSubmissions.map(::encodeSavedSubmission),
         "localRecoveryDrafts" to checkpoint.localRecoveryDrafts.map(::encodeLocalRecoveryDraft),
+        "failedDraftCreations" to checkpoint.failedDraftCreations.map(::encodeFailedDraftCreation),
         "attachments" to checkpoint.attachments.map(::encodeCheckpointAttachment),"renamed" to checkpoint.renamedThreads.toList(),
         "events" to checkpoint.eventIds.toList(),"batches" to checkpoint.batches.map { b -> mapOf("batchId" to b.batchId,"conversationId" to b.conversationId,"sealed" to b.sealed,"members" to b.messages.map { cleanOutgoing(b.conversationId,it) }.map { m -> mapOf("id" to m.clientMessageId.value,"text" to m.text,"attachmentIds" to m.attachmentIds,"command" to m.command?.let { parts(listOf(it)).single() }) }) },"submission" to s?.let(::encodeSavedSubmission))))
 }
@@ -182,7 +186,8 @@ private fun checkpointOriginals(checkpoint: WorkbenchCheckpoint): List<LocalSend
             val id = item.conversationId ?: return@forEach
             add(LocalSendAtom(ConversationId(id), ClientMessageId(item.clientMessageId), savedParts(item.text, item.attachmentIds),
                 0L, submissionState = LocalSubmissionState.OUTCOME_UNKNOWN, delivery = item.delivery,
-                bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION))
+                bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION,
+                command = item.selectedCommand?.toCommandPart(item.text, Loadable.Loading)))
         }
         checkpoint.batches.forEach { batch -> batch.messages.forEach { member ->
             add(LocalSendAtom(ConversationId(batch.conversationId), member.clientMessageId,
@@ -220,6 +225,7 @@ private fun restoreUnverifiedAtom(existing: LocalSendAtom, original: LocalSendAt
     val originalAttachments = original.parts.filterIsInstance<MessagePart.Attachment>()
     return existing.copy(
         parts = originalText + archivedAttachments.ifEmpty { originalAttachments },
+        command = original.command,
         contentRevision = -1L,
         bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION,
     )

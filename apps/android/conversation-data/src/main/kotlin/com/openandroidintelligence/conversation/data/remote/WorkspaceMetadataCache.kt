@@ -1,0 +1,121 @@
+package com.openandroidintelligence.conversation.data.remote
+
+import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
+import com.openandroidintelligence.conversation.remote.EndpointKey
+import com.openandroidintelligence.conversation.remote.SessionPermissionState
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+
+/** 只在同一条认证连接内复用。退役后旧请求仍持有原条目，不能再写入下一代。 */
+class WorkspaceMetadataCache {
+    private val entries = mutableMapOf<EndpointKey, WorkspaceMetadata>()
+
+    @Synchronized
+    internal fun bind(key: EndpointKey, connection: RemoteRpcConnectionScope): WorkspaceMetadata {
+        val cached = entries[key]
+        if (cached?.connection == connection) return cached
+        return WorkspaceMetadata(connection).also { entries[key] = it }
+    }
+
+    @Synchronized
+    fun existing(key: EndpointKey, connection: RemoteRpcConnectionScope): WorkspaceMetadata? =
+        entries[key]?.takeIf { it.connection == connection }
+
+    @Synchronized
+    fun clear() = entries.clear()
+}
+
+internal data class DraftSelection(
+    val model: RemoteModelSelection? = null,
+    val permission: String? = null,
+    val revision: Long = 0,
+    val creating: Boolean = false,
+    val creationId: String? = null,
+) {
+    val hasChoice get() = model != null || permission != null
+}
+
+/** 工作区只共享目录与显式预选，不共享会话的运行状态、任务或团队。 */
+class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcConnectionScope) {
+    private val commandState = MutableStateFlow<AgentCommandCatalog?>(null)
+    internal val commands = commandState.asStateFlow()
+    val draftCommands: AgentCommandCatalog? get() = commandState.value
+    private val modelState = MutableStateFlow<RemoteModelCatalog?>(null)
+    private val permissionState = MutableStateFlow<SessionPermissionState?>(null)
+    private val draft = MutableStateFlow(DraftSelection())
+
+    internal fun rememberCommands(catalog: AgentCommandCatalog) {
+        if (catalog.commands.isNotEmpty()) commandState.value = catalog
+    }
+
+    internal fun rememberModels(catalog: RemoteModelCatalog) {
+        if (catalog.models.isNotEmpty()) modelState.value = catalog
+    }
+
+    internal fun rememberModel(selection: RemoteModelSelection) {
+        modelState.update { it?.copy(selected = selection) }
+    }
+
+    fun rememberPermission(permission: SessionPermissionState?) {
+        if (permission == null || !permission.supported) return
+        if (permission.options.isEmpty() && permission.currentPreset.isNullOrBlank()) return
+        // 仅显示在已有会话上的当前模式没有写入能力，不得进入草稿预选。
+        val writable = permission.options.filterNot { it.displayOnly }
+        permissionState.value = permission.copy(options = writable, busy = false, error = null)
+    }
+
+    // 已有会话的选择只属于原会话。草稿可复用全部目录，但不能把旧权限伪装成新会话的授权。
+    val draftModels: RemoteModelCatalog?
+        get() = modelState.value?.copy(selected = draft.value.model)
+
+    val draftPermission: SessionPermissionState?
+        get() = draft.value.let { permissionState.value?.copy(currentPreset = it.permission, busy = it.creating) }
+
+    val creatingDraft: Boolean get() = draft.value.creating
+
+    fun selectDraftModel(selection: RemoteModelSelection) {
+        draft.update { if (it.creating) it else it.copy(model = selection) }
+    }
+
+    fun selectDraftPermission(preset: String) {
+        if (draftPermission?.options?.none { it.value == preset } != false) return
+        draft.update { if (it.creating) it else it.copy(permission = preset) }
+    }
+
+    /** 进入草稿时即分代。切回未发送的草稿保留其选项，已派发的旧草稿不得迟到回填。 */
+    fun enterDraft(discardPrevious: Boolean) {
+        draft.update {
+            if (discardPrevious || it.creating) DraftSelection(revision = it.revision + 1)
+            else it.copy(revision = it.revision + 1)
+        }
+    }
+
+    /** 和预选修改、换页及创建共用同一份原子状态，正在创建的预选只能由原请求释放。 */
+    internal fun takeDraft(clientId: String, requireOwner: Boolean): DraftSelection? {
+        while (true) {
+            val selection = draft.value
+            // 已确认创建的会话只接受原页改选，取回旧稿不消费另一页的预选。
+            val mustMatch = requireOwner || selection.creationId != null
+            if (selection.creating || (mustMatch && selection.creationId != clientId)) return null
+            val cleared = DraftSelection(revision = selection.revision + 1)
+            if (draft.compareAndSet(selection, cleared)) return selection
+        }
+    }
+
+    internal fun reserve(): DraftSelection {
+        while (true) {
+            val selection = draft.value
+            check(!selection.creating) { "REMOTE_CREATION_IN_PROGRESS" }
+            val reserved = selection.copy(creating = true, revision = selection.revision + 1)
+            if (draft.compareAndSet(selection, reserved)) return reserved
+        }
+    }
+
+    /** 旧创建结束时只释放自己的选择，下一页已经取得独立的代次。 */
+    internal fun finish(reserved: DraftSelection, restore: DraftSelection?): Boolean {
+        val next = restore?.copy(revision = reserved.revision, creating = false) ?: DraftSelection(revision = reserved.revision)
+        return draft.compareAndSet(reserved, next)
+    }
+}

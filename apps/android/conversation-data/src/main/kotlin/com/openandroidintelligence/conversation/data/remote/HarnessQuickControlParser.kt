@@ -40,7 +40,7 @@ internal fun parseHarnessPermission(value: JsonValue?): SessionPermissionState? 
 
 internal fun parseHarnessPermissionOptions(value: JsonValue): List<PermissionPresetOption> =
     value.array("options").orEmpty().mapNotNull { row ->
-        val id = row.nonBlankText("value")?.takeUnless { it == "custom" } ?: return@mapNotNull null
+        val id = row.nonBlankText("value") ?: return@mapNotNull null
         PermissionPresetOption(id, row.nonBlankText("name") ?: id, row.text("description"))
     }
 

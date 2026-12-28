@@ -43,15 +43,15 @@ internal fun WorkbenchSession.publishFrozenDraft(
 ) {
     val timestamp = activeThreadId?.let { atomsFor(it)[frozen.clientMessageId]?.timestamp } ?: System.currentTimeMillis()
     val localEntry = frozen.timelineEntry(timestamp, draftAttachments, attachmentPreviews)
-    val pending = frozen.copy(optimisticEntry = localEntry, generationBeforeSubmit = generation,
-        expectedGenerationId = (repository as? GenerationTracker)?.generationId?.value
-            .takeIf { frozen.delivery == MessageDeliveryMode.STEER })
+    val pending = freezePendingDraft(frozen, localEntry, generation)
     pendingSubmission = pending
+    // 点击发送即消费本草稿页点选的命令快照，防止下一条普通消息误继承。
+    selectedDraftCommands.remove(activeThreadId)
     val waiting = draftAttachments.takeIf { it.isNotEmpty() }?.let {
         FrozenAttachmentSubmission(pending, it.associateBy { draft -> draft.id.value })
     }
     if (waiting != null) waitingAttachmentSubmissions[frozen.clientMessageId] = waiting
-    recoveredAttachmentSubmissions.remove(frozen.conversationId)
+    clearRecoveredForFrozenDraft(pending)
     beginLocalSubmission(frozen.clientMessageId, frozen.conversationId)
     if (frozen.recoveryTarget == null) {
         beginLegacyTurn(activeThreadId)
@@ -60,6 +60,46 @@ internal fun WorkbenchSession.publishFrozenDraft(
     update { it.withFrozenDraft(if (waiting == null) localEntry else waiting.visibleEntry, frozen.recoveryTarget != null) }
     GatewayLog.protocolEvidence("T0.local_bubble", mapOf("clientMessageId" to frozen.clientMessageId,
         "conversationId" to frozen.conversationId))
+}
+
+/** 点击发送时固化空白草稿代次与目标文件夹，避免晚到附件借用后续草稿。 */
+private fun WorkbenchSession.freezePendingDraft(
+    frozen: DraftSubmission, localEntry: TimelineEntry, generation: GenerationState,
+): DraftSubmission {
+    val isNewDraft = frozen.conversationId == null && frozen.isolatedThreadEpoch == null
+    val sourceEpoch = if (isNewDraft && frozen.draftSourceEpoch == null) threadEpoch else frozen.draftSourceEpoch
+    val folderId = if (isNewDraft && frozen.draftTargetFolderId == null) {
+        mutableState.value.draftTargetFolderId ?: mutableState.value.selectedFolderId
+    } else frozen.draftTargetFolderId
+    val creationId = if (isNewDraft) {
+        val id = frozen.creationClientId ?: newCreationClientId()
+        // 同页首次冻结或明确拒绝后改选重发时同步捕获预选；离页重试（draftSourceEpoch == -1L）绝不碰当前页草稿。
+        if (frozen.draftSourceEpoch != -1L) captureDraftSelection(id)
+        id
+    } else frozen.creationClientId
+    val expectedGen = (repository as? GenerationTracker)?.generationId?.value
+        .takeIf { frozen.delivery == MessageDeliveryMode.STEER }
+    return frozen.copy(
+        optimisticEntry = localEntry,
+        generationBeforeSubmit = generation,
+        expectedGenerationId = expectedGen,
+        draftSourceEpoch = sourceEpoch,
+        draftTargetFolderId = folderId,
+        creationClientId = creationId,
+    )
+}
+
+private fun WorkbenchSession.captureDraftSelection(id: String) {
+    val save = repository.captureDraftCreationSettings(id) ?: return
+    if (persistence != null) pendingDraftWrites[id] = save
+}
+
+private fun WorkbenchSession.clearRecoveredForFrozenDraft(frozen: DraftSubmission) {
+    if (frozen.conversationId != null) removeRecoveredSubmissionsFor(frozen.conversationId)
+    else recoveredAttachmentSubmissions.entries.removeAll { (id, saved) ->
+        id == frozen.clientMessageId || (saved.conversationId == null && frozen.creationClientId != null &&
+            saved.creationClientId == frozen.creationClientId)
+    }
 }
 
 internal suspend fun WorkbenchSession.submitMessageToRepository(
@@ -131,7 +171,9 @@ internal fun WorkbenchSession.canBatchVerifiedSubmission(submission: DraftSubmis
     remoteIds.isEmpty() && submission.recoveryTarget == null
 
 internal fun WorkbenchSession.rememberVerifiedAttachmentSubmission(submission: DraftSubmission) {
-    if (submission.recoveryTarget == null) recoveredAttachmentSubmissions[submission.conversationId] = submission
+    if (submission.recoveryTarget != null) return
+    if (submission.conversationId != null) removeRecoveredSubmissionsFor(submission.conversationId)
+    rememberRecoveredSubmission(submission)
 }
 
 internal fun WorkbenchSession.canSuggestTitleForSubmission(submission: DraftSubmission, threadId: String): Boolean =
@@ -163,7 +205,10 @@ internal fun WorkbenchSession.finishAttachmentSubmission(submission: DraftSubmis
 
 internal fun WorkbenchSession.restoreInactiveFailedDraft(threadId: String?, submission: DraftSubmission, drafts: Map<String, AttachmentDraft>) {
     val restored = failedDraftAttachments(threadId, submission, drafts)
-    if (restored.isNotEmpty()) composerDrafts[threadId] = restoreComposerAttachments(composerDrafts[threadId], threadId, submission, restored)
+    // 仍在失败原稿里的附件已独立保存，不在目标输入框再放一份。
+    if (restored.isNotEmpty() && submission.clientMessageId !in failedDraftCreations) {
+        composerDrafts[threadId] = restoreComposerAttachments(composerDrafts[threadId], threadId, submission, restored)
+    }
     persistCheckpoint()
 }
 

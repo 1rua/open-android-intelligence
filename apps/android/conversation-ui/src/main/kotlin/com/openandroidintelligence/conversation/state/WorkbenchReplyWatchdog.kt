@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -17,7 +18,7 @@ internal fun WorkbenchSession.observeStreamHealth() {
     healthJob?.cancel()
     healthJob = workScope.launch {
         launch {
-            source.streamFailureDetail.collect { detail -> update { it.copy(streamFailureDetail = detail) } }
+            source.streamFailureDetail.collect { detail -> applyStreamFailureDetail(detail) }
         }
         launch {
             source.streamFailure.collect { failure ->
@@ -25,27 +26,54 @@ internal fun WorkbenchSession.observeStreamHealth() {
                 else mutableState.update { state -> state.copy(notice = state.notice?.takeUnless { it.startsWith("EVENTS_FAILED:NATIVE_EVENT_SYNC_FAILED:") }) }
             }
         }
-        source.streamHealth.collect { health ->
-            val previous = mutableState.value.streamHealth
-            update { state -> state.copy(
-                streamHealth = health,
-                notice = state.notice?.takeUnless {
-                    health == com.openandroidintelligence.conversation.model.StreamHealth.LIVE && it == STREAM_FAILED_NOTICE
-                },
-            ) }
-            if (previous == com.openandroidintelligence.conversation.model.StreamHealth.LIVE &&
-                health != com.openandroidintelligence.conversation.model.StreamHealth.LIVE
-            ) {
-                activeThreadId?.let(::reloadTimeline)
-            }
-            if (health == com.openandroidintelligence.conversation.model.StreamHealth.LIVE && previous != health) {
-                refreshThreads()
-                repository.retryAllPendingDeliveries()
-            }
-            if (health == com.openandroidintelligence.conversation.model.StreamHealth.FAILED) {
-                update { it.copy(notice = it.notice?.takeIf { notice -> notice.startsWith("EVENTS_FAILED:NATIVE_EVENT_SYNC_FAILED:") }
-                    ?: STREAM_FAILED_NOTICE) }
-            }
+        source.streamHealth.collect { health -> applyStreamHealthUpdate(health) }
+    }
+}
+
+private fun WorkbenchSession.applyStreamFailureDetail(
+    detail: com.openandroidintelligence.conversation.model.ConversationStreamFailure?,
+) {
+    update { state ->
+        // 若先收到 FAILED 后收到会话级业务拒绝，撤回误报的实时通道断开提示。
+        val notice = if (detail?.sessionNotice == true) {
+            state.notice?.takeUnless { it == STREAM_FAILED_NOTICE }
+        } else state.notice
+        state.copy(streamFailureDetail = detail, notice = notice)
+    }
+}
+
+private suspend fun WorkbenchSession.applyStreamHealthUpdate(health: com.openandroidintelligence.conversation.model.StreamHealth) {
+    observedStreamHealth = health
+    val previous = mutableState.value.streamHealth
+    val live = com.openandroidintelligence.conversation.model.StreamHealth.LIVE
+    update { state ->
+        state.copy(
+            streamHealth = health,
+            notice = state.notice?.takeUnless { health == live && it == STREAM_FAILED_NOTICE },
+        )
+    }
+    if (previous == live && health != live) activeThreadId?.let(::reloadTimeline)
+    if (health == live && previous != health) {
+        refreshThreads()
+        retryPendingDeliveriesSafely()
+    }
+    if (health == com.openandroidintelligence.conversation.model.StreamHealth.FAILED) {
+        update { state ->
+            // 会话级业务拒绝（如 INVALID_MESSAGE）不得误报为实时通道已断开。
+            if (state.streamFailureDetail?.sessionNotice == true) state
+            else state.copy(
+                notice = state.notice?.takeIf { notice -> notice.startsWith("EVENTS_FAILED:NATIVE_EVENT_SYNC_FAILED:") }
+                    ?: STREAM_FAILED_NOTICE,
+            )
+        }
+    }
+}
+
+/** 在独立协程触发待投递重试，防止单会话开流失败中断工作台健康监听。 */
+private fun WorkbenchSession.retryPendingDeliveriesSafely() {
+    workScope.launch {
+        timelineLoadResult { repository.retryAllPendingDeliveries() }.onFailure { failure ->
+            GatewayLog.w("OaiWatchdog", "retryAllPendingDeliveries failed code=${errorCodeOf(failure)}")
         }
     }
 }

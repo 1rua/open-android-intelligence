@@ -84,7 +84,7 @@ internal class RemoteSignalService(
         beforeRequest?.invoke()
         currentCoroutineContext().ensureActive()
         requireCurrent()
-        tunnels.values.toList().forEach { it.fail("CONNECTION_REPLACED", source = TunnelEnd.SELECTION) }
+        tunnelSnapshot().forEach { it.fail("CONNECTION_REPLACED", source = TunnelEnd.SELECTION) }
         val result = synchronized(clientPublication) {
             if (closed) throw RemoteRpcException("CLIENT_CLOSED")
             target = peer
@@ -104,8 +104,13 @@ internal class RemoteSignalService(
             pendingClientSelection = ::selectingClient,
             endTunnel = { id, code -> tunnels[id]?.takeIf { controlAttempt == attempt }?.fail(code, source = TunnelEnd.REMOTE_ERROR) != null })
     }
+    /** 隧道会自行并发退出，不能先按集合大小判定单元素再直接取首项。 */
+    private fun tunnelSnapshot(): List<RemoteSignalTunnel> = buildList {
+        tunnels.values.forEach { add(it) }
+    }
+
     private fun retainAuthorizedTunnels(reason: String): Boolean {
-        val snapshot = synchronized(clientPublication) { tunnels.values.toList() }
+        val snapshot = synchronized(clientPublication) { tunnelSnapshot() }
         val retained = snapshot.filter { it.recoveryTicket() != null }
         if (retained.isEmpty()) return false
         snapshot.filterNot { it in retained }.forEach { it.fail(reason, source = TunnelEnd.CONTROL) }
@@ -239,7 +244,7 @@ internal class RemoteSignalService(
             firstReason
         }
         try {
-            val closing = tunnels.values.toList()
+            val closing = tunnelSnapshot()
             trace.closed(code, closing.size)
             tunnels.clear()
             closeRemoteConnectionResources(

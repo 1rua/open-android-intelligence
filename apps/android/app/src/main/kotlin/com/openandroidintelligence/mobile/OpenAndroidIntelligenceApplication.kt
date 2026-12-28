@@ -150,6 +150,11 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
         }
         PhoneLocalControlUiRegistry.observeEmergencyStop { phoneSettings.revoke() }
         observeRemoteLifecycle()
+        prewarmPhoneSettingsForVariant(
+            scope = remoteScope,
+            allowPhoneControl = BuildConfig.ALLOW_PHONE_CONTROL,
+            warmUp = { phoneSettings.notificationScope.snapshot() },
+        )
     }
 
     private fun observeRemoteLifecycle() {
@@ -199,5 +204,17 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
         runtimeLogStore = store
         AppCrashLogHandler.install(store)
         return process
+    }
+}
+
+/** Play 变体在后台线程异步预热本机设置与通知范围，避免首次打开设置时在主线程触发磁盘读取。 */
+internal fun prewarmPhoneSettingsForVariant(
+    scope: CoroutineScope,
+    allowPhoneControl: Boolean,
+    warmUp: () -> Unit,
+) {
+    if (allowPhoneControl) return
+    scope.launch(Dispatchers.IO) {
+        warmUp()
     }
 }

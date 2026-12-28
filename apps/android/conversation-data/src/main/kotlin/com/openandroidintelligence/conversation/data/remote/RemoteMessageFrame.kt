@@ -114,7 +114,9 @@ internal fun JsonValue.isTimelineToolResult(
         "function_call_output", "functioncalloutput",
     )
 
-internal fun String.isTimelinePlaceholder(): Boolean = startsWith("remote-stream:") || startsWith("remote-stream-segment:") || startsWith("remote-acp-stream:")
+internal fun String.isTimelinePlaceholder(): Boolean =
+    startsWith("remote-stream:") || startsWith("remote-stream-segment:") ||
+        startsWith("remote-acp-stream:") || startsWith("remote-acp-user:")
 
 internal fun TimelineMessage.shouldDropProjectedBody(): Boolean = ContextInjectionFilter.shouldDropMessage(
     text = parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value },

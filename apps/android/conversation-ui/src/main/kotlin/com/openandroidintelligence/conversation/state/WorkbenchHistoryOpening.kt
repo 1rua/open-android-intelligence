@@ -46,7 +46,7 @@ internal fun WorkbenchSession.presentationOf(message: TimelineMessage): StreamPr
         StreamPresentationOrigin.SNAPSHOT, message.contentRevision ?: mirroredRevisions[message.id] ?: 0L,
     )
 
-private fun WorkbenchSession.rememberActiveTimeline() {
+internal fun WorkbenchSession.rememberActiveTimeline() {
     val id = activeThreadId ?: return
     if (unverifiedRecentHistoryEpoch == threadEpoch || historyWindow.isWindowed || !mutableState.value.timeline.isTimelinePublished()) return
     val threadArrivals = mirroredArrivalOrder.entries
@@ -140,6 +140,7 @@ private fun WorkbenchSession.prepareThreadOpening(threadId: String, clickedAt: L
     cancelLocalRecoveryDraft(restoreComposer = false)
     rememberActiveTimeline()
     rememberComposerDraft()
+    preserveInFlightDraftCreation(bootstrapJob?.takeIf { it.isActive && bootstrapJobEpoch == threadEpoch })
     val memory = timelineSnapshots[scopeFactory() to threadId]?.takeIf { it.hydrated }
     val restored = deferredThreadCheckpoint?.takeIf { it.threadId == threadId }
     deferredThreadCheckpoint = null
@@ -178,11 +179,11 @@ private fun WorkbenchSession.prepareOpeningSubmission() {
 }
 
 private fun WorkbenchSession.restoreOpeningDraftState(threadId: String, savedComposer: SavedComposerDraft?, restored: WorkbenchCheckpoint?) {
-    failedSubmission = recoveredAttachmentSubmissions[threadId] ?: failedSubmission?.takeIf { it.conversationId == threadId }
+    failedSubmission = recoveredSubmissionFor(threadId) ?: failedSubmission?.takeIf { it.conversationId == threadId }
     draftRevision = savedComposer?.revision ?: restored?.draftRevision ?: 0L
 }
 
-private fun WorkbenchSession.clearOpeningMirror() {
+internal fun WorkbenchSession.clearOpeningMirror() {
     mirrored.clear(); streamPresentations.clear()
     renderedEntryCache.clear()
     mirroredRevisions.clear()
@@ -224,6 +225,8 @@ private fun WorkbenchSession.publishThreadOpening(
     update {
         it.copy(
             activeThreadId = threadId,
+            isDraftSession = false,
+            draftTargetFolderId = null,
             draftEpoch = it.draftEpoch + 1,
             timelineOpenedAtNs = clickedAt,
             timelineRequestEpoch = threadEpoch,

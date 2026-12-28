@@ -29,6 +29,22 @@ internal suspend fun RemoteConversationRepository.awaitNativeCancellationIdentit
     current()
 }
 
+/** 仅已越过正文派发边界的轮次需要宿主中断。准备中的轮次在会话锁内撤销。 */
+internal suspend fun RemoteConversationRepository.stopGeneration(
+    conversationId: String, generationId: String, stopRequests: RemoteStopRequests,
+): CancelGenerationResult {
+    current()
+    if (SessionCapability.CANCEL !in carrier.capabilities) return CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
+    val target = projection(conversationId)
+    if (cancelUndispatchedTurn(conversationId, generationId, target)) {
+        // 队尾重开订阅也可能被拒绝，复用保留队首和重试提示的异常处理。
+        scheduleDeliveryRetry(conversationId)
+        return CancelGenerationResult(CancelGenerationOutcome.CANCELLED)
+    }
+    if (carrier.backend == "codex") awaitNativeCancellationIdentity(conversationId, generationId, target)
+    return stopRequests.interrupt(conversationId, generationId, target)
+}
+
 internal suspend fun RemoteConversationRepository.cancelUndispatchedTurn(id: String, generationId: String, target: RemoteTimelineProjection): Boolean =
     withSessionLock(id) {
         current()
@@ -37,8 +53,10 @@ internal suspend fun RemoteConversationRepository.cancelUndispatchedTurn(id: Str
         val preparing = synchronized(turns) {
             turns.values.firstOrNull { it.awaitingDispatch && it.generation == active }
         } ?: return@withSessionLock false
-        preparing.cancelledBeforeDispatch = true
-        preparing.consumeQueueHead(batchMembers)
+        synchronized(target) { preparing.cancelledBeforeDispatch = true }
+        // 先消费队首，再取消准备，避免取消回调先释放队首导致后续重发。
+        preparing.consumeQueueHead()
+        preparing.preparation?.cancel()
         preparing.identityReady.complete(IdentityResolution.TURN_ENDED)
         synchronized(target) { target.finishSubmission(active, GenerationState.CANCELLED, null, clock()) }
             .forEach { publish(id, it) }

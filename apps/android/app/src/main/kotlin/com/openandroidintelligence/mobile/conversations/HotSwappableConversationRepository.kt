@@ -5,6 +5,7 @@ import com.openandroidintelligence.conversation.ports.*
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -149,8 +150,15 @@ class HotSwappableConversationRepository(
     override suspend fun listConversations(scope: ConversationScope, page: PageRequest): ConversationPage =
         currentRepo().listConversations(scope, page)
 
+    override fun captureDraftCreationSettings(clientConversationId: String) =
+        onlineDelegate?.captureDraftCreationSettings(clientConversationId)
+
     override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation =
         currentRepo().createConversation(scope, clientConversationId)
+
+    // 直接转交独立请求，避免接口默认实现回到当前草稿的普通创建入口。
+    override suspend fun createIsolatedConversation(scope: ConversationScope, clientConversationId: String): Conversation =
+        currentRepo().createIsolatedConversation(scope, clientConversationId)
 
     override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage =
         currentRepo().timeline(conversationId, page)
@@ -203,10 +211,27 @@ class HotSwappableConversationRepository(
         currentRepo().retryAllPendingDeliveries()
     }
 
-    override fun observeEvents(scope: ConversationScope): Flow<VerifiedConversationEvent> =
-        onlineFlow.flatMapLatest { delegate ->
-            delegate?.observeEvents(scope) ?: emptyFlow()
+    override fun observeEvents(scope: ConversationScope): Flow<VerifiedConversationEvent> = flow {
+        val deliveries: Flow<EventDelivery> = onlineFlow.transformLatest { delegate ->
+            delegate?.observeEvents(scope)?.collect { event ->
+                // 仓库等待工作台处理结束才确认交付。切换在线仓库时，这个等待随旧订阅取消。
+                val delivery = EventDelivery(event)
+                emit(delivery)
+                delivery.consumed.await()
+            }
         }
+        deliveries.buffer(0).collect { delivery ->
+            try {
+                emit(delivery.event)
+            } finally {
+                delivery.consumed.complete(Unit)
+            }
+        }
+    }
+
+    private class EventDelivery(val event: VerifiedConversationEvent) {
+        val consumed = CompletableDeferred<Unit>()
+    }
 
     override suspend fun cancelGeneration(generationId: String, requestId: String): CancelGenerationResult =
         currentRepo().cancelGeneration(generationId, requestId)
