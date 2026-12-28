@@ -197,6 +197,7 @@ private fun RemoteWorkbenchScreenMount(
                 phase = agentConn.phase,
                 sessionReady = bannerState.sessionReady,
             )
+            RemoteWorkbenchDraftPermissionRecovery(runtime, current)
         },
     )
 }

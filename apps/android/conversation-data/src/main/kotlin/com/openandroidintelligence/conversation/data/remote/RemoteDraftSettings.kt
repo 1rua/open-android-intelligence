@@ -1,5 +1,7 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.model.ConversationFailure
+import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.ports.Conversation
 import com.openandroidintelligence.conversation.ports.ConversationCreationDispatch
 import com.openandroidintelligence.conversation.ports.ConversationScope
@@ -203,6 +205,25 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
         }
     }
 
+    internal suspend fun hasPermission(id: String, preset: String): Boolean {
+        val entry = lookup(id, requireBound = true) ?: return false
+        return entry.lock.withLock { entry.selection.permission == preset }
+    }
+
+    /** 仅撤销失败提示对应的原预选。会话切换、重试和改选可能发生在等待写入锁期间。 */
+    internal suspend fun discardPermission(id: String, preset: String, ownsConversation: () -> Boolean): Boolean {
+        val entry = lookup(id, requireBound = true) ?: return false
+        return entry.lock.withLock {
+            journal.withLock discard@{
+                if (pending[id] !== entry || entry.selection.permission != preset || !ownsConversation()) {
+                    return@discard false
+                }
+                commitLocked(id, entry, entry.selection.copy(permission = null))
+                true
+            }
+        }
+    }
+
     internal suspend fun applyBeforePrompt(repo: RemoteConversationRepository, id: String, turn: PendingTurn) {
         remoteOperation {
             try {
@@ -231,7 +252,7 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
             repo.onDraftApplied(id, confirmed, null)
         }
         entry.selection.permission?.let { requested ->
-            val confirmed = repo.writeDraftSetting(id, turn) { repo.confirmPermission(id, requested) }
+            val confirmed = repo.writeDraftSetting(id, turn) { repo.confirmDraftPermission(id, requested) }
             commit(id, entry, entry.selection.copy(permission = null))
             repo.onDraftApplied(id, null, confirmed)
         }
@@ -261,10 +282,34 @@ private suspend fun <T> RemoteConversationRepository.writeDraftSetting(id: Strin
     return withContext(RemoteRpcSendGuard(target) { valid() }) { write() }
 }
 
-private suspend fun RemoteConversationRepository.confirmPermission(id: String, preset: String): SessionPermissionState {
+const val DRAFT_PERMISSION_UNAVAILABLE_CODE = "REMOTE_DRAFT_PERMISSION_UNAVAILABLE"
+
+suspend fun RemoteConversationRepository.hasFailedDraftPermission(id: String, preset: String): Boolean =
+    isCurrent() && draftSettings.hasPermission(id, preset)
+
+suspend fun RemoteConversationRepository.discardFailedDraftPermission(
+    id: String, preset: String, ownsConversation: () -> Boolean,
+): Boolean = draftSettings.discardPermission(id, preset) { isCurrent() && ownsConversation() }
+
+private suspend fun RemoteConversationRepository.confirmDraftPermission(id: String, preset: String): SessionPermissionState =
+    try {
+        confirmPermission(id, preset, draft = true)
+    } catch (failure: RemoteSessionException) {
+        if (failure.code !in setOf("REMOTE_INVALID_PERMISSION_PRESET", "PERMISSION_PRESETS_UNSUPPORTED")) throw failure
+        // 本地标记连同原预选写入未送达回执，重开后仍能辨认可撤销项。
+        val detail = ConversationFailure(ConversationFailureOrigin.LOCAL, DRAFT_PERMISSION_UNAVAILABLE_CODE, details = preset)
+        throw RemoteSessionException(DRAFT_PERMISSION_UNAVAILABLE_CODE, detail, RemoteDeliveryOutcome.NOT_SENT)
+            .apply { initCause(failure) }
+    }
+
+private suspend fun RemoteConversationRepository.confirmPermission(
+    id: String, preset: String, draft: Boolean = false,
+): SessionPermissionState {
     current()
     val confirmed = carrier.selectPermissionPreset(RemoteLocalIds.decode(id), preset)
     current()
+    // 只有载体已明确报告没有目录时才将旧预选标为不可用。其他确认失败仍可原样重试。
+    if (draft && !confirmed.supported && confirmed.error == null) throw RemoteSessionException("PERMISSION_PRESETS_UNSUPPORTED")
     if (!confirmed.supported || confirmed.currentPreset != preset || confirmed.error != null) {
         throw RemoteSessionException("REMOTE_PERMISSION_NOT_CONFIRMED")
     }
