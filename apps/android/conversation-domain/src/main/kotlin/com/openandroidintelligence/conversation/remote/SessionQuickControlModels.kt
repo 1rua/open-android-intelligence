@@ -129,6 +129,8 @@ data class SessionPermissionState(
     val optionsReported: Boolean = options.isNotEmpty(),
     /** 新建草稿暂未收到新会话权限默认时只提示跟随后端默认。 */
     val followBackendDefault: Boolean = false,
+    /** 区分服务端尚未报告当前值和明确清空当前值。 */
+    val currentReported: Boolean = currentPreset != null,
 )
 
 /** 会话快捷控制所需任务、后台任务、Agent 团队与权限状态的聚合快照。 */

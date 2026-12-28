@@ -196,7 +196,8 @@ internal class RemoteQuickControlRuntime(
                 state.copy(snapshot = current.copy(
                     tasks = if (Field.TASKS in seen) current.tasks else initial.tasks,
                     agentTeam = if (Field.TEAM in seen) current.agentTeam else initial.agentTeam,
-                    permission = if (Field.PERMISSION !in seen) initial.permission else current.permission.withMissingOptions(options),
+                    permission = if (Field.PERMISSION !in seen) initial.permission else current.permission
+                        .withMissingOptions(options).retainHarnessCurrent(active.carrier, initial.permission),
                 ))
             }
         }

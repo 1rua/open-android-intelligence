@@ -137,6 +137,32 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
             channel.calls.single { it.endpoint == "commands/execute" }.args)
     }
 
+    @Test fun `先收到纯目录时初始读取补上当前值而不覆盖新选项`() = verifyInitialValue(false)
+    @Test fun `先收到明确清空的当前值时初始读取不能回滚`() = verifyInitialValue(true)
+
+    private fun verifyInitialValue(cleared: Boolean) = runBlocking {
+        val loading = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val actions = listOf(obj("value" to "review"))
+        connection.harnessPermissionProjection = { obj("currentValue" to "review") }
+        connection.harnessPermissionCatalog = {
+            loading.complete(Unit)
+            release.await()
+            obj("options" to listOf(obj("value" to "old")))
+        }
+        connection.harnessControlBaseline = {
+            loading.await()
+            val value = if (cleared) obj("options" to actions, "currentValue" to null) else obj("options" to actions)
+            obj("type" to "projection", "sessionId" to MAIN_SESSION, "key" to "permissions", "value" to value)
+        }
+        openPrimary()
+        try { awaitQuick { it.snapshot.permission?.options?.singleOrNull()?.value == "review" } }
+        finally { release.complete(Unit) }
+        val loaded = awaitQuick { it.snapshot.tasks.singleOrNull()?.content == "初始待办" }.snapshot.permission
+        assertEquals("review", loaded?.options?.singleOrNull()?.value)
+        assertEquals(if (cleared) null else "review", loaded?.currentPreset)
+    }
+
     @Test fun `当前权限已确认时后到的纯目录保留当前值`() = runBlocking {
         openPrimary()
         awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }

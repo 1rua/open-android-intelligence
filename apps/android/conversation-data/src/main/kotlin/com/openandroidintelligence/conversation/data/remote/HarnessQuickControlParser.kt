@@ -40,6 +40,7 @@ internal fun parseHarnessPermission(value: JsonValue?): SessionPermissionState? 
         options = parseHarnessPermissionOptions(row),
         supported = true,
         optionsReported = row.array("options") != null,
+        currentReported = row.at("currentValue") != null,
     )
 }
 

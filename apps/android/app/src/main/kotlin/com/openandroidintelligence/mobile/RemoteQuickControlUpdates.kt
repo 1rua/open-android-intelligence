@@ -66,7 +66,8 @@ internal fun SessionPermissionState?.retainHarnessCurrent(
     carrier: RemoteSessionCarrier, previous: SessionPermissionState?,
 ): SessionPermissionState? {
     if (this == null || carrier !is HarnessSessionCarrier || !supported || !optionsReported) return this
-    return if (currentPreset == null) copy(currentPreset = previous?.currentPreset) else this
+    if (currentReported || currentPreset != null || previous == null) return this
+    return copy(currentPreset = previous.currentPreset, currentReported = previous.currentReported)
 }
 
 internal fun SessionPermissionState?.withMissingOptions(options: List<PermissionPresetOption>): SessionPermissionState? =
