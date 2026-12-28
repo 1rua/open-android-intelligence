@@ -5,6 +5,7 @@ import com.openandroidintelligence.conversation.ports.*
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -211,10 +212,27 @@ class HotSwappableConversationRepository(
         currentRepo().retryAllPendingDeliveries()
     }
 
-    override fun observeEvents(scope: ConversationScope): Flow<VerifiedConversationEvent> =
-        onlineFlow.flatMapLatest { delegate ->
-            delegate?.observeEvents(scope) ?: emptyFlow()
+    override fun observeEvents(scope: ConversationScope): Flow<VerifiedConversationEvent> = flow {
+        val deliveries: Flow<EventDelivery> = onlineFlow.transformLatest { delegate ->
+            delegate?.observeEvents(scope)?.collect { event ->
+                // 仓库等待工作台处理结束才确认交付。切换在线仓库时，这个等待随旧订阅取消。
+                val delivery = EventDelivery(event)
+                emit(delivery)
+                delivery.consumed.await()
+            }
         }
+        deliveries.buffer(0).collect { delivery ->
+            try {
+                emit(delivery.event)
+            } finally {
+                delivery.consumed.complete(Unit)
+            }
+        }
+    }
+
+    private class EventDelivery(val event: VerifiedConversationEvent) {
+        val consumed = CompletableDeferred<Unit>()
+    }
 
     override suspend fun cancelGeneration(generationId: String, requestId: String): CancelGenerationResult =
         currentRepo().cancelGeneration(generationId, requestId)

@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.state
 
+import com.openandroidintelligence.conversation.ports.EventCommitBarrier
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
@@ -19,16 +20,14 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 
 /** 每个账号只保持一个事件订阅，交接期间依靠事件身份去重。 */
 internal fun WorkbenchSession.observeThreadEvents(windingDown: Job? = null) {
     if (closed) return
     if (windingDown == null && eventJob?.isActive == true) return
     eventJob = workScope.launch {
-        windingDown?.let { replaced ->
-            retryDelivery.withLock { replaced.cancel() }
-            withTimeoutOrNull(HANDOVER_TIMEOUT_MILLIS) { replaced.join() }
-        }
+        if (windingDown != null) finishPreviousSubscription(windingDown)
         if (!isActive) return@launch
         // 立刻登记新订阅，旧帧在本机补交完毕后才处理新帧，避免退避期间丢事件。
         val retry = pendingEventCommit.value?.let { pending ->
@@ -48,6 +47,21 @@ internal fun WorkbenchSession.observeThreadEvents(windingDown: Job? = null) {
                 } else applyWithCommitRetry(event, this)
             }
     }
+}
+
+/** 旧订阅补写期间先处理已排队的帧，避免取消时丢掉宿主不会重放的审批。 */
+private suspend fun WorkbenchSession.finishPreviousSubscription(previous: Job) {
+    val finished = try {
+        withTimeoutOrNull(HANDOVER_TIMEOUT_MILLIS) {
+            if (pendingEventCommit.value != null) (repository as? EventCommitBarrier)?.awaitPendingEventCommits()
+            retryDelivery.withLock { previous.cancel() }
+            previous.join()
+        }
+    } finally {
+        previous.cancel()
+    }
+    // 超时时让旧订阅先响应取消并退出队列。
+    if (finished == null) yield()
 }
 
 private suspend fun WorkbenchSession.retryStream(cause: Throwable): Boolean {
