@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import java.io.IOException
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.*
 import org.junit.Assert.*
@@ -43,11 +44,90 @@ class WorkbenchEventCommitRecoveryTest {
     @Test fun transientCheckpointWriteFailureRecoversAfterSubscriptionRestart() = runTest {
         verifyCommitRecovery(checkpoint = true, restart = true)
     }
-    private fun TestScope.recoveryController(host: Host, storage: Storage): WorkbenchController {
+    @Test fun `首次补写等待期间到达的审批在回前台后仍可处理`() = runTest {
+        val host = AcknowledgingHost()
+        val storage = Storage()
+        val controller = recoveryController(host, storage, supportsApprovalCards = true)
+        try {
+            runCurrent()
+            controller.openThread("chat")
+            runCurrent()
+            storage.rejectEvent = "restart-ok"
+            host.publish(event("restart-ok", 1))
+            runCurrent()
+            assertEquals(1, storage.checkpointFailures)
+            assertEquals(StreamHealth.RECONNECTING, controller.state.value.streamHealth)
+            storage.rejectEvent = null
+
+            // 宿主在旧订阅仍处于首次退避时发送审批，新订阅不会重放。
+            val first = approvalRequest("first", 2)
+            val second = approvalRequest("second", 3)
+            host.publish(first)
+            host.publish(second)
+            controller.onForegrounded()
+            runCurrent()
+            advanceTimeBy(250)
+            runCurrent()
+
+            assertEquals(2, host.subscriptions)
+            assertTrue("restart-ok" in checkNotNull(storage.checkpoint).eventIds)
+            val third = approvalRequest("third", 4)
+            host.publish(third)
+            runCurrent()
+            val rows = (controller.state.value.timeline as Loadable.Ready).value
+            assertEquals(listOf(first, second, third).map { ApprovalCardState.Waiting(it.request) },
+                rows.mapNotNull { it.approval })
+        } finally { controller.close() }
+    }
+
+    @Test fun `补写一直阻塞时回前台最多等待两秒再重开订阅`() = runTest {
+        val host = AcknowledgingHost()
+        val storage = Storage()
+        val controller = recoveryController(host, storage)
+        try {
+            runCurrent()
+            controller.openThread("chat")
+            runCurrent()
+            storage.rejectEvent = "restart-ok"
+            host.publish(event("restart-ok", 1))
+            runCurrent()
+            assertEquals(1, storage.checkpointFailures)
+            storage.rejectEvent = null
+            storage.hold = CompletableDeferred()
+
+            controller.onForegrounded()
+            advanceTimeBy(1_999)
+            runCurrent()
+            assertEquals(1, host.subscriptions)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(2, host.subscriptions)
+
+            storage.hold?.complete(Unit)
+            host.publish(event("next", 2))
+            runCurrent()
+            assertTrue(checkNotNull(storage.checkpoint).eventIds.containsAll(listOf("restart-ok", "next")))
+        } finally { controller.close() }
+    }
+
+    private fun approvalRequest(id: String, revision: Long): VerifiedConversationEvent.ApprovalRequested {
+        val chat = ConversationId("chat")
+        val request = ApprovalRequest(
+            ApprovalId(id), chat, "pwd", "查看当前目录",
+            options = listOf(ApprovalOption(ApprovalChoice.ONCE), ApprovalOption(ApprovalChoice.DENY)),
+            timeoutSeconds = 0, requestedAt = revision, expiresAt = Long.MAX_VALUE,
+        )
+        return VerifiedConversationEvent.ApprovalRequested("approval:$id", revision, request, chat)
+    }
+
+    private fun TestScope.recoveryController(
+        host: ConversationRepository, storage: Storage, supportsApprovalCards: Boolean = false,
+    ): WorkbenchController {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         return WorkbenchController(backgroundScope, host, object : AgentCommandCatalogRepository {
             override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("synthetic"), emptyList())
         }, { ConversationScope("profile", "gateway", "account", "install") }, supportsConversationManagement = true,
+            supportsApprovalCards = supportsApprovalCards,
             streamHealthSource = object : StreamHealthSource {
                 override val streamHealth = MutableStateFlow(StreamHealth.LIVE)
             }, persistence = storage, mediaDispatcher = dispatcher, persistenceDispatcher = dispatcher,
@@ -337,6 +417,45 @@ class WorkbenchEventCommitRecoveryTest {
         override suspend fun releaseAfterSubmit(draftId: String) { failRelease?.let { failRelease = null; throw it } }
         override fun remoteAttachmentId(draftId: String) = "remote_$draftId"
     }
+    // 每次订阅只接收当时派发的帧，并在工作台处理完毕或取消后结算在途计数。
+    private class AcknowledgingHost : ConversationRepository by Host(), EventCommitBarrier {
+        private val inFlight = MutableStateFlow(0)
+        private var subscriber: Channel<VerifiedConversationEvent>? = null
+        var subscriptions = 0
+            private set
+
+        override fun observeEvents(scope: ConversationScope): Flow<VerifiedConversationEvent> = flow {
+            check(subscriber == null)
+            val channel = Channel<VerifiedConversationEvent>(capacity = 8, onUndeliveredElement = {
+                inFlight.update { it - 1 }
+            })
+            subscriber = channel
+            subscriptions++
+            try {
+                for (event in channel) {
+                    try {
+                        emit(event)
+                    } finally {
+                        inFlight.update { it - 1 }
+                    }
+                }
+            } finally {
+                subscriber = null
+                channel.cancel()
+            }
+        }
+
+        suspend fun publish(event: VerifiedConversationEvent) {
+            val channel = checkNotNull(subscriber)
+            inFlight.update { it + 1 }
+            channel.send(event)
+        }
+
+        override suspend fun awaitPendingEventCommits() {
+            inFlight.first { it == 0 }
+        }
+    }
+
     private class Host(private val acceptSends: Boolean = false):ConversationRepository {
         val events=MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity=16)
         var onCreateSucceeded: (() -> Unit)? = null
