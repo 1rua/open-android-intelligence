@@ -380,6 +380,11 @@ class HotSwappableCommandCatalogRepository(
         return current.get(gatewayId, languageCode, conversationId)
     }
 
+    override suspend fun forInput(gatewayId: String, languageCode: String, conversationId: String?): AgentCommandCatalog {
+        val current = delegate ?: throw offlineFailureFactory()
+        return current.forInput(gatewayId, languageCode, conversationId)
+    }
+
     override fun observe(gatewayId: String, conversationId: String?): Flow<AgentCommandCatalog> =
         delegateFlow.flatMapLatest { it?.observe(gatewayId, conversationId) ?: emptyFlow() }
 }

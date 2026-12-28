@@ -92,6 +92,7 @@ internal fun RemoteActiveWorkbenchSection(
     workbenchSettingsOpen: Boolean,
     onSettingsOpenChange: (Boolean) -> Unit,
 ) {
+    DraftWorkspaceRecoveryDialog(runtime, current)
     val workbenchThreads by remember(current) {
         current.state.map { it.threads }.distinctUntilChanged()
     }.collectAsState(initial = Loadable.Idle)

@@ -122,7 +122,9 @@ private fun RemoteRuntime.startActiveDraft(key: EndpointKey): Boolean {
 }
 
 /** 切换目录时先挂本机草稿，再在同一控制器上恢复认证和发送能力。 */
-private suspend fun RemoteRuntime.openWorkspaceDraft(account: RemoteActiveAccount, workspace: RemoteWorkspace, ticket: Long) {
+internal suspend fun RemoteRuntime.openWorkspaceDraft(
+    account: RemoteActiveAccount, workspace: RemoteWorkspace, ticket: Long, transfer: RejectedDraft? = null,
+) {
     val key = workspace.endpoint.key
     if (key.accountId != account.accountId || key.origin.value != account.origin) return
     if (startActiveDraft(key)) return
@@ -132,17 +134,19 @@ private suspend fun RemoteRuntime.openWorkspaceDraft(account: RemoteActiveAccoun
             handleInPlaceReconnectFailure(failure, workspace, ticket)
         } else fail(failure)
     }) {
-        activateWorkspaceDraft(account, workspace, ticket)
+        activateWorkspaceDraft(account, workspace, ticket, transfer)
     }
 }
 
-private suspend fun RemoteRuntime.activateWorkspaceDraft(account: RemoteActiveAccount, workspace: RemoteWorkspace, ticket: Long) {
+private suspend fun RemoteRuntime.activateWorkspaceDraft(
+    account: RemoteActiveAccount, workspace: RemoteWorkspace, ticket: Long, transfer: RejectedDraft?,
+) {
     val key = workspace.endpoint.key
     val switchingAgent = AgentKey.fromEndpointKey(key) != agentConnection.value.activeAgent
     val refreshCatalog = switchingAgent || !workspaceContext.value.containsWorkspace(key)
     if (switchingAgent) workspaceHydration.invalidate()?.cancel()
-    installLocalDraft(workspace, ticket)
-    if (switchGeneration.get() != ticket) return
+    installLocalDraft(workspace, ticket, transfer)
+    if (switchGeneration.get() != ticket || workspaceContext.value.activeWorkspace != key) return
     // 离线入口也须确认仍是原账号，不能把本地草稿绑定给新登录。
     val restored = accountRuntime.account.value ?: accountRuntime.restore()
     if (restored != account) throw RemoteRpcException("ACCOUNT_AUTH_REQUIRED")
@@ -154,7 +158,7 @@ private suspend fun RemoteRuntime.activateWorkspaceDraft(account: RemoteActiveAc
 }
 
 /** 先构造本地候选，旧仓储断开后发布。取消时只释放尚未接管的候选。 */
-private suspend fun RemoteRuntime.installLocalDraft(workspace: RemoteWorkspace, ticket: Long) {
+private suspend fun RemoteRuntime.installLocalDraft(workspace: RemoteWorkspace, ticket: Long, transfer: RejectedDraft?) {
     val key = workspace.endpoint.key
     val preparation = RemoteWorkspacePreparation(context, localDocumentKeyProvider, conversationScope(key), scope)
     var published = false
@@ -167,6 +171,8 @@ private suspend fun RemoteRuntime.installLocalDraft(workspace: RemoteWorkspace, 
         }
         currentCoroutineContext().ensureActive()
         if (ticket != switchGeneration.get()) return
+        // 注册目录和打开本地存储期间，用户可能已切页或修改文字。
+        if (transfer != null && !transfer.isCurrent(this)) return
         withContext(NonCancellable) {
             var presented = false
             try {
@@ -176,7 +182,7 @@ private suspend fun RemoteRuntime.installLocalDraft(workspace: RemoteWorkspace, 
                     logRecoverableWorkspaceCleanupFailure("DRAFT_WORKSPACE_CLEANUP_FAILED", failure)
                 }) {
                     retireWorkspaceContextKeepingChannel {
-                        presentWorkspaceDraft(handles, key)
+                        presentWorkspaceDraft(handles, key, transfer)
                         presented = true
                     }
                 }
@@ -204,11 +210,12 @@ private fun RemoteRuntime.rollbackWorkspaceDraft(handles: PreparedWorkspaceHandl
     updateLayerStates(workspaceTransform = { it.copy(activeWorkspace = null, models = null, modelBusy = false) })
 }
 
-private fun RemoteRuntime.presentWorkspaceDraft(handles: PreparedWorkspaceHandles, key: EndpointKey) {
+private fun RemoteRuntime.presentWorkspaceDraft(handles: PreparedWorkspaceHandles, key: EndpointKey, transfer: RejectedDraft?) {
     val cached = channel?.let { workspaceMetadata.existing(key, it.scope) }
     val agent = AgentKey.fromEndpointKey(key)
     cached?.enterDraft(discardPrevious = false)
     handles.controller.startWorkspaceDraft(cached?.draftCommands)
+    transfer?.copyTextTo(handles.controller)
     mutableController.value = handles.controller
     updateLayerStates(
         agentTransform = { it.withDraftAgent(agent) },

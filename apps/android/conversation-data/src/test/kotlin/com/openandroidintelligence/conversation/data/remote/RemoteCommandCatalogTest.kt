@@ -89,6 +89,11 @@ class RemoteCommandCatalogTest {
         runCurrent()
         assertEquals("/single", first.commandCatalog.get("first", "zh-CN", firstId).commands.single().command)
         assertEquals("/second", second.commandCatalog.get("second", "zh-CN", secondId).commands.single().command)
+        val flat = obj("sessionId" to "session-2", "sessionUpdate" to "available_commands_update",
+            "availableCommands" to listOf(obj("name" to "flat")))
+        channel.events.emit(RemoteRpcEvent("agent.acp.frame", obj("streamId" to "session:session-2", "frame" to obj("method" to "session/update", "params" to flat))))
+        runCurrent()
+        assertEquals("/flat", second.commandCatalog.get("second", "zh-CN", secondId).commands.single().command)
         first.close()
         second.close()
     }

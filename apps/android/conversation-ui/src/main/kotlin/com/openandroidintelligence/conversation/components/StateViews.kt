@@ -198,6 +198,10 @@ private fun organizationFailure(value: String): Int? = when {
     else -> null
 }
 
+/** ACP 的目录保护沿用早期错误码，适用于同一 Host 上的各后端。 */
+fun rejectedWorkspacePath(value: String?): Boolean =
+    value?.removePrefix("SEND_FAILED:") in setOf("CURSOR_PATH_NOT_ALLOWED", "WORKSPACE_PATH_DENIED")
+
 private fun creationFailure(value: String): Int? = when {
     value.contains("CONVERSATION_CREATE_NO_RESULT") -> UiR.string.conv_state_create_missing_result
     value.contains("CONVERSATION_CREATE_UNSUPPORTED") -> UiR.string.conv_state_app_create_unsupported
@@ -210,6 +214,7 @@ private fun creationFailure(value: String): Int? = when {
 }
 
 private fun requestFailure(value: String): Int? = when {
+    rejectedWorkspacePath(value) -> UiR.string.conv_workspace_path_denied
     value == com.openandroidintelligence.conversation.state.LOCAL_RECOVERY_SEND_FAILED -> UiR.string.conv_composer_delivery_failed
     value.contains("RENAME") || value.contains("TITLE_UPDATE") -> UiR.string.conv_state_rename_failed
     value.contains("REQUEST_BODY_INVALID") -> UiR.string.conv_state_request_body_invalid

@@ -37,6 +37,17 @@ internal class RemoteRepositoryCommands(
         return merge(conversationId, fetched).also(metadata::rememberCommands)
     }
 
+    override suspend fun forInput(gatewayId: String, languageCode: String, conversationId: String?): AgentCommandCatalog {
+        val first = get(gatewayId, languageCode, conversationId)
+        if (first.commands.isNotEmpty() || conversationId == null || carrier !is AcpSessionCarrier) return first
+        // 只允许加载前台选中的会话。空白草稿、后台预热和列表中的其他行都不能抢占会话所有权。
+        fun selected() = repository.isCurrent() && repository.selectedForCommands(conversationId)
+        if (!selected()) return first
+        val nativeId = RemoteLocalIds.decode(conversationId)
+        if (!carrier.prepareCommands(nativeId, ::selected) || !selected()) return first
+        return get(gatewayId, languageCode, conversationId)
+    }
+
     private suspend fun draftCatalog(): AgentCommandCatalog {
         metadata.commands.value?.let { return it }
         // 工作台异步读取目录。让出点击调用栈，同时将失败交给发起读取的草稿展示和重试。

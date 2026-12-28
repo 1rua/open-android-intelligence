@@ -110,6 +110,13 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         return entries.map(::workspaceFrom)
     }
 
+    /** 只有用户显式提交新目录才允许登记。由 Host 校验、规范化并返回可信工作区。 */
+    suspend fun registerWorkspace(path: String): RemoteWorkspace {
+        require(path.isNotBlank()) { "WORKSPACE_PATH_REQUIRED" }
+        val reply = call("dsh/workspaceCreate", obj("backend" to backend, "path" to path))
+        return workspaceFrom(reply)
+    }
+
     private fun workspaceFrom(row: JsonValue): RemoteWorkspace {
         val path = row.requiredText("path")
         val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin), channel.scope.accountId,
@@ -290,10 +297,22 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override val promptPreparation: suspend (String) -> Unit = ::preparePrompt
 
     /** 历史由独立读取器提供，发送前要确认当前 ACP 进程也加载过此会话。 */
-    private suspend fun preparePrompt(sessionId: String) {
+    private suspend fun preparePrompt(sessionId: String) = loadSelectedSession(sessionId) { true }
+
+    /** 未加载的会话可能只返回空缓存。与发送、权限切换复用加载，拒绝后不尝试派发。 */
+    internal suspend fun prepareCommands(sessionId: String, selected: () -> Boolean): Boolean {
+        val methods = negotiateMethods()
+        if (!methods.loadSession || methods.sessionCommands != true || !selected()) return false
+        loadSelectedSession(sessionId, selected)
+        return true
+    }
+
+    private suspend fun loadSelectedSession(sessionId: String, selected: () -> Boolean) {
         val preparation = sessionPreparations.computeIfAbsent(sessionId) { SessionPreparation() }
         preparation.ensureLoaded {
             if (!negotiateMethods().loadSession) return@ensureLoaded
+            // 等待同一会话的加载锁期间，用户可能切走，不能把跳过加载记成成功。
+            if (!selected()) throw RemoteSessionException("REMOTE_SESSION_CHANGED")
             val order = permissions.beginRead()
             val result = call("session/load", obj("sessionId" to sessionId, "backend" to backend)).objectValue()
             val returnedId = result.at("sessionId")
@@ -383,7 +402,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     }
 
     private fun decodeCommands(params: JsonValue, sessionId: String): RemoteCommandAnnouncement? {
-        val update = params.at("update") ?: return null
+        val update = params.at("update") ?: params
         if (update.text("sessionUpdate") != "available_commands_update") return null
         return try {
             RemoteCommandAnnouncement(sessionId, RemoteCommandCatalog.decode(update))

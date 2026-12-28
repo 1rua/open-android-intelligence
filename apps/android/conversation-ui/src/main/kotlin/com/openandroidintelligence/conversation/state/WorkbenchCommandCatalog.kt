@@ -14,7 +14,7 @@ internal fun WorkbenchSession.onCommandCatalogConnectivityChanged(online: Boolea
     if (online) loadCatalog() else update { it.copy(catalog = Loadable.Idle) }
 }
 
-internal fun WorkbenchSession.loadCatalog(): Unit = synchronized(catalogLock) {
+internal fun WorkbenchSession.loadCatalog(forInput: Boolean = false): Unit = synchronized(catalogLock) {
     if (closed || retiring || !remoteConversationOnline || !canReadConversations()) return
     val current = mutableState.value
     val requested = CatalogTarget(scopeFactory(), current.activeThreadId, current.timelineRequestEpoch)
@@ -31,7 +31,7 @@ internal fun WorkbenchSession.loadCatalog(): Unit = synchronized(catalogLock) {
         publishCommandCatalog(target, Loadable.Loading)
     }
     if (changedTarget) observeCatalogTarget(target)
-    catalogLoadJob = workScope.launch { loadCatalogTarget(target, epoch, eventRevision) }
+    catalogLoadJob = workScope.launch { loadCatalogTarget(target, epoch, eventRevision, forInput) }
 }
 
 private fun WorkbenchSession.observeCatalogTarget(target: CatalogTarget) {
@@ -47,9 +47,14 @@ private fun WorkbenchSession.observeCatalogTarget(target: CatalogTarget) {
     }
 }
 
-private suspend fun WorkbenchSession.loadCatalogTarget(target: CatalogTarget, epoch: Long, eventRevision: Long) {
+private suspend fun WorkbenchSession.loadCatalogTarget(
+    target: CatalogTarget, epoch: Long, eventRevision: Long, forInput: Boolean,
+) {
     if (!synchronized(catalogLock) { isCurrentCatalogTarget(target) }) return
-    val result = timelineLoadResult { catalogRepository.get(target.scope.gatewayId, languageCode, target.conversationId) }
+    val result = timelineLoadResult {
+        if (forInput) catalogRepository.forInput(target.scope.gatewayId, languageCode, target.conversationId)
+        else catalogRepository.get(target.scope.gatewayId, languageCode, target.conversationId)
+    }
     synchronized(catalogLock) {
         if (epoch == catalogRequestEpoch && eventRevision == catalogEventRevision) {
             publishCommandCatalog(target, result.toLoadable { it.commands.isEmpty() })

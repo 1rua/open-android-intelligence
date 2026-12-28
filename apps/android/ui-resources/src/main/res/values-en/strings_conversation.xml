@@ -105,4 +105,11 @@
     <string name="conv_state_image_attachment_unsupported">This agent does not support image attachments. Send text only or switch to an agent that supports images.</string>
     <string name="conv_picker_read_failed">Could not read the attachment. Choose or share it again.</string>
     <string name="conv_composer_delivery_restore">Restore</string>
+    <!-- 电脑端拒绝新会话目录后，由用户指定可用工作区。 -->
+    <string name="conv_workspace_path_denied">The host cannot start a session here. Choose an existing project folder.</string>
+    <string name="conv_workspace_change">Change workspace</string>
+    <string name="conv_workspace_path">Full path to a project folder on the host</string>
+    <string name="conv_workspace_confirm">This registers the folder on the host and copies just the draft text. Check attachments, model and permissions before sending. Nothing is sent automatically.</string>
+    <string name="conv_workspace_use">Use folder</string>
+    <string name="conv_workspace_failed">The host could not open this folder. Check the path and connection.</string>
 </resources>

@@ -695,4 +695,11 @@
     <string name="assistant_bridge_composer_omitted">草稿或附件未完整显示，请打开主应用继续编辑或发送。</string>
     <string name="assistant_bridge_command_too_large">助理暂时无法发送此操作，可打开主应用重试。</string>
     <string name="agent_question_bridge_payload_too_large">这份回答超出助理可发送的大小，可在主应用中回答。</string>
+    <!-- 电脑端拒绝新会话目录后，由用户指定可用工作区。 -->
+    <string name="conv_workspace_path_denied">电脑不允许在此目录新建会话。请选择已有的项目目录。</string>
+    <string name="conv_workspace_change">更换工作区</string>
+    <string name="conv_workspace_path">电脑上的项目目录完整路径</string>
+    <string name="conv_workspace_confirm">将在电脑上登记此目录。只复制草稿文字，附件、模型和权限请重新确认。不会自动发送。</string>
+    <string name="conv_workspace_use">使用此目录</string>
+    <string name="conv_workspace_failed">电脑未接受此目录，请检查路径和连接。</string>
 </resources>

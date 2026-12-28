@@ -209,6 +209,10 @@ interface AgentCommandCatalogRepository {
     suspend fun get(gatewayId: String, languageCode: String, conversationId: String?): AgentCommandCatalog =
         get(gatewayId, languageCode)
 
+    /** 仅在用户输入命令时允许为当前会话按需加载原生目录。 */
+    suspend fun forInput(gatewayId: String, languageCode: String, conversationId: String?): AgentCommandCatalog =
+        get(gatewayId, languageCode, conversationId)
+
     fun observe(gatewayId: String, conversationId: String?): Flow<AgentCommandCatalog> = emptyFlow()
 }
 
