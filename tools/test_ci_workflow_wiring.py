@@ -95,9 +95,12 @@ def test_app_lanes_receive_variant_checks_and_daily_phone_sections():
     action = yaml.safe_load((REPO_ROOT / ".github/actions/android-lane/action.yml").read_text())
     assert "app-checks" in action["inputs"]
     assert jobs["changes"]["outputs"]["app_checks"] == "${{ steps.impact.outputs.app_checks }}"
+    assert jobs["changes"]["outputs"]["app_tests"] == "${{ steps.impact.outputs.app_tests }}"
     for job in ("android-app-compile", "android-app", "android-play"):
         step = next(step for step in jobs[job]["steps"] if step.get("uses") == "./.github/actions/android-lane")
         assert step["with"]["app-checks"] == "${{ needs.changes.outputs.app_checks }}"
+        if job == "android-app-compile":
+            assert step["with"]["app-tests"] == "${{ needs.changes.outputs.app_tests }}"
         if job != "android-play":
             assert step["with"]["app-sections"] == "${{ needs.changes.outputs.app_sections }}"
 

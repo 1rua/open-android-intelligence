@@ -171,7 +171,11 @@ test('命令行从本机 DSH 安装包复用 YAML，无需启动 DSH 或手动�
   writeFileSync(join(cli, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', bin: { dsh: 'lib/bin.js' } }));
   writeFileSync(join(cli, 'lib', 'bin.js'), "throw Error('禁止重启')");
   symlinkSync(join('cli', 'lib', 'bin.js'), join(temp, 'dsh'));
-  cpSync(join('node_modules', 'yaml'), join(cli, 'node_modules', 'yaml'), { recursive: true });
+  const parser = join(cli, 'node_modules', 'yaml');
+  cpSync(join('node_modules', 'yaml'), parser, { recursive: true });
+  // 模拟独立安装的私有解析器，避免副本继承共享挂载盘的可写权限。
+  chmodSync(parser, 0o700);
+  chmodSync(join(parser, 'package.json'), 0o600);
   const command = (...flags) => {
     const script = 'integrations/skills/oai-phone-control/scripts/phone.mjs';
     const result = spawnSync(process.execPath, [script, 'configure', ...flags], {

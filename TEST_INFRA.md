@@ -27,7 +27,7 @@
 ### 2.1 影响分类器：`tools/ci/impact.py`
 `tools/ci/impact.py` 是本地 `smart-test.py` 与 GitHub Actions 工作流共享的唯一调度真相源，将新增、移除、重命名和未提交的文件映射到需要运行的测试组。组名与模块对应关系见 [Android 任务清单](tools/ci/android_tasks.py)。
 
-- 日常 PR 的 `android-app-compile` 按 `app_sections` 选测。命中 `conversations` 时检查跨助手发送回显、归档重开和流式存储，命中 `phone` 时跑整个手机组。`app_checks` 额外标记权限与引导、待命、备份和分发。Full 合并去重，变体检查另跑一次 Play。没有匹配用例时只编译。
+- 日常 PR 的 `android-app-compile` 执行改动文件中已登记的 App 测试类。对话改动加测归档重开、流式存储、附件、草稿恢复和权限，手机改动覆盖整个手机组。Full 合并去重，涉及权限与引导、待命、备份或分发时另跑对应 Play 测试。没有匹配用例时只编译。
 - 本地 PR、发布或全量检查保留各自的原有回归范围，同一变体按类去重。未知路径、缺少有效差异或构建契约改动会扩大范围。具体触发条件见[影响分析](tools/ci/impact.py)和[变体选测](tools/ci/impact_android.py)。
 
 ### 2.2 Android 定向回归
@@ -37,7 +37,7 @@ npm run test:android -- :app:testFullDebugUnitTest --tests=RemoteRuntimePhoneTes
 npm run test:android -- :app:testPlayDebugUnitTest --tests=SettingsBackupAuthorizationRollbackTest
 ```
 
-[本地入口](tools/run-smart-test.sh)优先使用显式配置的 JDK、SDK，缺省时复用 `.toolchains` 下的 JDK 21、Android SDK 及 Linux x64 的固定 Node。可用 `OAI_TOOLCHAINS_ROOT` 指定已有工具链目录。在有 `flock` 的环境中，以上命令和三级验证共用该目录的 Gradle 锁。直接运行 `./gradlew` 不经过这把锁。SDK 36 用例提示 `requires Java 21` 时检查 `JAVA_HOME`。强制重跑多个任务时，逐个任务添加 `--rerun`。
+[本地入口](tools/run-smart-test.sh)优先使用显式配置的 JDK、SDK 和 `OAI_TOOLCHAINS_ROOT`。关联工作树缺少 Android SDK 时，会复用主仓库的工具链和 Gradle 锁，保留工作树已有的 JDK 21 和固定 Node。锁依赖 `flock`。直接运行 `./gradlew` 不经过这把锁。SDK 36 用例提示 `requires Java 21` 时检查 `JAVA_HOME`。强制重跑多个任务时，逐个任务添加 `--rerun`。
 
 共享锁被占用时，终端会先提示等待，再提示开始。每个实际运行的单元测试任务会输出本次成功、失败和跳过数。`UP-TO-DATE` 和 `FROM-CACHE` 表示复用结果，单独记录。定向重跑会替换同一任务的 XML，汇总时请使用当次日志。
 

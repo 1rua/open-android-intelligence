@@ -344,6 +344,18 @@ def test_pr_combines_full_and_targeted_play_but_keeps_fast_and_release_costs():
     "conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/WorkbenchTimelinePane.kt",
     "conversation-data/src/main/kotlin/com/openandroidintelligence/conversation/data/remote/RemoteTimelineProjection.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/conversations/MirrorEventProjection.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteQuickControlRuntime.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteHistoryPrefetch.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteDraftRecovery.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteSessionCarrierAssembly.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteTimelineNotificationFence.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteRuntimeWorkspaceSelection.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteWorkspaceControllerFactory.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteRuntimeRecovery.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteNetworkContinuity.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteConnectionModels.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteClientActivity.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteWorkbenchRootBindings.kt",
     "app/src/test/kotlin/com/openandroidintelligence/mobile/CrossAgentTimelineContractTest.kt",
     "app/src/test/kotlin/com/openandroidintelligence/mobile/MirrorStreamingPersistenceTest.kt",
 ])
@@ -356,13 +368,54 @@ def test_conversation_changes_run_daily_full_app_regressions(impact, tmp_path, p
     assert flags["runs_android_app_compile"] == "true"
     assert flags["runs_android_app"] == flags["runs_android_play"] == "false"
 
-    command, = run_app_lane(tmp_path, flags)
+    command, *play = run_app_lane(tmp_path, flags)
 
     assert [arg for arg in command if arg.startswith(":")] == [":app:testFullDebugUnitTest"]
-    assert [arg for arg in command if arg.startswith("--tests=")] == [
-        "--tests=CrossAgentTimelineContractTest",
-        "--tests=MirrorStreamingPersistenceTest",
-    ]
+    names = [arg for arg in command if arg.startswith("--tests=")]
+    assert len(names) == len(set(names))
+    expected = {
+        "--tests=CrossAgentTimelineContractTest", "--tests=MirrorStreamingPersistenceTest",
+        "--tests=ProgressiveHistoryMirrorTest", "--tests=RemoteAttachmentMessageRecoveryTest",
+        "--tests=RemoteRuntimeRedesignQuickControlTest", "--tests=RemoteWorkbenchRecoveryUiTest",
+        "--tests=RemoteConnectionRetryTest", "--tests=RemoteNetworkContinuityTest", "--tests=RemoteDraftSessionTest",
+    }
+    if path.endswith("/RemoteClientActivity.kt"):
+        assert flags["app_checks"] == "standby"
+        assert len(play) == 1 and "--tests=RemoteRuntimePhoneTest" in play[0]
+        assert expected <= set(names)
+    else:
+        assert not play
+        assert set(names) == expected
+
+
+def test_draft_recovery_removal_keeps_conversation_checks(impact, tasks):
+    # 删除或改名也需选测，不能依赖当前分支上仍有对应文件。
+    removed = "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteDraftRecovery.kt"
+    sections = impact.classify([("D", removed)])["app_sections"]
+    assert "--tests=RemoteWorkbenchRecoveryUiTest" in tasks.app_compile_args(sorted(sections))
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_daily_app_lane_runs_changed_classes_after_edit_or_rename(impact, tmp_path, monkeypatch, renamed):
+    # 复现工作台和设置回归都在 core，旧日常通道只编译测试源码的情况。
+    root = "apps/android/app/src/test/kotlin/com/openandroidintelligence/mobile/"
+    combined = root + "CombinedTest.kt"
+    source = tmp_path / combined
+    source.parent.mkdir(parents=True)
+    source.write_text("class ReplyNotificationsTest {}\ninternal class SettingsViewModelTest {}\n", encoding="utf-8")
+    monkeypatch.setattr(impact, "REPO_ROOT", tmp_path)
+    changes = [("D", root + "OldTest.kt"), ("A", combined)] if renamed else [("M", combined)]
+    plan = impact.classify(changes)
+    if not renamed:
+        assert plan["app_sections"] == {"core"}
+    flags = dict(line.split("=", 1) for line in impact.to_github_output(plan).splitlines())
+
+    full, = run_app_lane(tmp_path, flags)
+
+    assert full[0] == ":app:testFullDebugUnitTest"
+    assert full.count("--tests=ReplyNotificationsTest") == full.count("--tests=SettingsViewModelTest") == 1
+    assert "--tests=OldTest" not in full
+    assert "--tests=AppScreenshotTest" not in full
 
 
 def test_daily_conversation_regressions_share_full_run_with_phone_and_backup(impact, tasks, tmp_path):
@@ -385,6 +438,15 @@ def test_daily_conversation_regressions_share_full_run_with_phone_and_backup(imp
     ]:
         assert full.count(f"--tests={name}") == 1
     assert [arg for arg in play if arg.startswith("--tests=")] == tasks.play_args(["backup"], targeted=True)[1:]
+
+
+def test_daily_app_selection_follows_registered_class_even_without_test_suffix(impact, tmp_path, monkeypatch):
+    path = "apps/android/app/src/test/kotlin/Workbench.kt"
+    (tmp_path / path).parent.mkdir(parents=True)
+    (tmp_path / path).write_text("class WorkbenchScenarios {}\nclass Helper {}", encoding="utf-8")
+    monkeypatch.setattr(impact, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(impact.impact_android, "read_regression_sections", lambda: {"core": ["WorkbenchScenarios"]})
+    assert impact.classify([("A", path)])["app_tests"] == ["WorkbenchScenarios"]
 
 
 def test_daily_conversation_planner_rejects_unregistered_regression(tasks, monkeypatch, tmp_path):

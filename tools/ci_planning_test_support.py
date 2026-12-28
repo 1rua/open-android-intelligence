@@ -51,6 +51,7 @@ def run_app_lane(tmp_path, flags, lane="app-compile", *, failed_task=""):
     step = next(step for step in action["runs"]["steps"] if "./gradlew" in step.get("run", ""))
     inputs = {key: data.get("default", "") for key, data in action["inputs"].items()}
     inputs.update({"app-sections": flags["app_sections"], "app-checks": flags.get("app_checks", "")})
+    inputs["app-tests"] = flags.get("app_tests", "")
     env = dict(os.environ, FAILED_TASK=failed_task)
     for key, value in step["env"].items():
         match = re.fullmatch(r"\$\{\{ inputs\.([\w-]+) }}", value)

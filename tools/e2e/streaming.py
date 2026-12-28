@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from tools.e2e.core import DEFAULT_APP_PACKAGE, AdbAndroidDriver, E2EDeviceError, EvidenceRecorder
+from tools.e2e.core.project_paths import resolve_toolchains_root
 from tools.kotlin_lex import mask_kotlin_non_code
 
 STREAMING = "streaming_reply"
@@ -146,10 +147,9 @@ def build_isolated(device: StreamingDevice, directory: Path) -> None:
         "-Poai.streamingAcceptance=true", "-Poai.isolatedStreamingBuild=true",
         ":app:assembleFullDebug", ":app:assembleFullDebugAndroidTest",
     ]
-    env = dict(os.environ, OAI_TOOLCHAINS_ROOT=str(device.toolchains_root))
     with (directory / "build.log").open("x", encoding="utf-8") as log:
-        # 只透传共享锁状态，其他构建输出留在本轮日志。
-        with subprocess.Popen(command, cwd=device.repo_root, stdout=log, stderr=subprocess.PIPE, env=env,
+        # 继承用户的工具目录配置，让构建入口统一选择共享锁。只透传锁状态。
+        with subprocess.Popen(command, cwd=device.repo_root, stdout=log, stderr=subprocess.PIPE,
                               text=True, encoding="utf-8", errors="replace") as build:
             for line in build.stderr:
                 log.write(line)
@@ -165,7 +165,9 @@ def verify_pair(device: StreamingDevice) -> None:
     analyzer = device.sdk / "cmdline-tools/latest/bin/apkanalyzer"
     env = os.environ.copy()
     if not env.get("JAVA_HOME"):
-        for java in sorted(device.toolchains_root.glob("jdk-21-extract/*/bin/java")):
+        # SDK 与 JDK 可以分别装在主仓库和关联工作树。
+        pattern = "jdk-21-extract/*/bin/java"
+        for java in sorted(resolve_toolchains_root(device.repo_root, pattern).glob(pattern)):
             if os.access(java, os.X_OK):
                 env["JAVA_HOME"] = str(java.parents[1])
                 break

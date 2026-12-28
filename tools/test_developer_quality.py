@@ -13,13 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class DeveloperToolsTest(unittest.TestCase):
     def setUp(self):
-        trash = ROOT / ".worktrees/trash"
-        trash.mkdir(parents=True, exist_ok=True)
-        self.repo = Path(mkdtemp(prefix="developer-", dir=trash))
+        # 钩子用例需要真实切换执行位，工作区所在的共享挂载盘可能强制所有文件可执行。
+        self.repo = Path(mkdtemp(prefix="oai-developer-"))
         self.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         self.command("git", "init", "-q", "--template=", "-b", "dev", check=True)
-        for name in ("Makefile", ".githooks/pre-commit", "tools/run-smart-test.sh"):
+        for name in ("Makefile", ".githooks/pre-commit", "tools/run-smart-test.sh", "tools/e2e/core/project_paths.py"):
             (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, self.repo / name)
         self.command("git", "add", ".", check=True)
@@ -104,6 +103,32 @@ class DeveloperToolsTest(unittest.TestCase):
         self.assertEqual(fallback.returncode, 23, fallback.stderr)
         self.assertEqual(fallback.stdout.splitlines(), [java, "", sdk, *run[-2:]])
         self.assertEqual(fallback.stderr, "")
+
+    def test_linked_worktree_reuses_android_tools_and_lock_after_local_node_setup(self):
+        for name in ("JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "OAI_TOOLCHAINS_ROOT"):
+            self.env.pop(name, None)
+        self.install(".toolchains/jdk-21-extract/local/bin/javac", "exit 0")
+        self.install(".toolchains/android-sdk/platform-tools/adb", "exit 0")
+        self.command("git", "worktree", "add", "--detach", "新工作树", check=True)
+        shared = self.repo / ".toolchains"
+        self.repo /= "新工作树"
+        # 只装过 Node 和静态工具的工作树仍须找到主仓库的 Android 环境。
+        self.install(".toolchains/node-v24.18.0-linux-x64/bin/node", "exit 0")
+        self.install("apps/android/gradlew", 'printf "%s\\n" "$JAVA_HOME" "$ANDROID_HOME"')
+        run = ["bash", "tools/run-smart-test.sh", "gradle", ":app:testFullDebugUnitTest"]
+        result = self.command(*run, check=True)
+        self.assertEqual(result.stdout.splitlines(), [str(shared / "jdk-21-extract/local"), str(shared / "android-sdk")])
+        if shutil.which("flock"):
+            self.assertTrue((shared / "android-gradle-validation.lock").exists())
+            (self.repo / ".toolchains/android-sdk").symlink_to(shared / "android-sdk")
+            self.command(*run, check=True)
+            self.assertFalse((self.repo / ".toolchains/android-gradle-validation.lock").exists())
+        # 工作树内的开发依赖应继续生效，主仓库可能只准备了 Android SDK。
+        self.install(".toolchains/code-quality/venv/bin/python", 'if [ "$1" = "-c" ]; then exit 0; fi\nexit 72')
+        self.assertEqual(self.command("bash", "tools/run-smart-test.sh", "fast").returncode, 72)
+        self.env["OAI_TOOLCHAINS_ROOT"] = "指定目录"
+        self.install("指定目录/android-sdk/platform-tools/adb", "exit 0")
+        self.assertEqual(self.command(*run, check=True).stdout.splitlines(), ["", str(self.repo / "指定目录/android-sdk")])
 
     @unittest.skipUnless(shutil.which("flock"), "本机没有 flock")
     def test_gradle_reports_lock_contention_and_releases_lock_with_daemon_running(self):
