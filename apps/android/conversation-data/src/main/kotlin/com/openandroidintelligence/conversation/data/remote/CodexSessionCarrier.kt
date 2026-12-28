@@ -141,6 +141,12 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
         val readOrder = permissionPresets.beginRead()
         val resumed = call("thread/resume", obj("threadId" to sessionId))
         permissionPresets.recordRead(sessionId, codexPermissionPreset(resumed), readOrder)
+        return startResumedTurn(sessionId, content, model, beforeDispatch)
+    }
+
+    internal suspend fun startResumedTurn(
+        sessionId: String, content: List<JsonValue>, model: RemoteModelSelection?, beforeDispatch: (suspend () -> Unit)?,
+    ): JsonValue {
         val params = listOf("threadId" to sessionId, "input" to content) + listOfNotNull(
             model?.key?.modelId?.let { "model" to it }, model?.effortId?.let { "effort" to it })
         return call("turn/start", obj(*params.toTypedArray()), transfer = content.any { it.text("type") == "image" },

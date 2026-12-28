@@ -152,9 +152,8 @@ private fun WorkbenchSession.selectDraftSubmission(
     text: String, attachments: List<AttachmentDraft>, delivery: MessageDeliveryMode,
 ): DraftSubmission {
     val ids = attachments.map { it.id.value }
-    val previous = failedSubmission?.takeIf {
-        it.text == text && it.attachmentIds == ids && it.conversationId == activeThreadId
-    }
+    val failed = failedSubmission?.takeIf { it.ownsActiveContext(activeThreadId, threadEpoch) }
+    val previous = failed?.takeIf { it.text == text && it.attachmentIds == ids }
     val selected = selectedDraftCommands[activeThreadId]
     if (previous != null && canReuseFailedDraft(previous, delivery)) {
         return previous.copy(revision = draftRevision, delivery = delivery, selectedCommand = previous.selectedCommand ?: selected)
@@ -164,7 +163,12 @@ private fun WorkbenchSession.selectDraftSubmission(
     return if (recovered != null) {
         DraftSubmission(text, ids, draftRevision, activeThreadId, recovered.clientMessageId.value,
             delivery = delivery, selectedCommand = selected)
-    } else DraftSubmission(text, ids, draftRevision, activeThreadId, delivery = delivery, selectedCommand = selected)
+    } else {
+        // 正文或附件变更需要新消息号。同页尚未绑定的草稿仍凭原创建号找回回执和预选。
+        val creationId = failed?.creationClientId.takeIf { activeThreadId == null }
+        DraftSubmission(text, ids, draftRevision, activeThreadId, delivery = delivery,
+            selectedCommand = selected, creationClientId = creationId)
+    }
 }
 
 private fun WorkbenchSession.isNewRecoveryDraft(submission: DraftSubmission): Boolean =

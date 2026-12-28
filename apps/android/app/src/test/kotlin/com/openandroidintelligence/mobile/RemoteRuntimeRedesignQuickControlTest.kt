@@ -42,7 +42,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport() {
-    @Test fun `创建超时后原草稿重发仍先确认已展示的只读权限`() = verifyRetry("read-only", "RPC_TIMEOUT")
+    @Test fun `创建超时后编辑原草稿重发仍先确认已展示的只读权限`() = verifyRetry("read-only", "RPC_TIMEOUT")
     @Test fun `同页创建被拒后改选只读并重发不沿用旧的读写权限`() = verifyRetry("workspace-write", "CREATE_REJECTED")
 
     private fun verifyRetry(initial: String, error: String) = runBlocking {
@@ -68,6 +68,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         controller.sendDraft()
         withTimeout(TEST_TIMEOUT) { failed.await(); controller.state.first { it.draft == "retry" && !it.creatingThread } }
         if (initial != "read-only") runtime.selectPermissionPreset("read-only").finish()
+        controller.editDraft("编辑后重发")
         assertEquals("read-only", runtime.quickControlState.value.snapshot.permission?.currentPreset)
         controller.sendDraft()
         withTimeout(TEST_TIMEOUT) { sent.await() }
@@ -99,6 +100,10 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         assertTrue(prefetchCarriers(noTransport).isEmpty())
     }
 
+    private suspend fun FakeChannel.emitHarnessControl(frame: com.openandroidintelligence.gateway.schema.JsonValue) {
+        awaitControls().forEach { emitFrame(it, frame) }
+    }
+
     @Test fun `会话快照和控制流同步任务及权限且草稿状态独立`(): Unit = runBlocking {
         openPrimary()
         val channel = connection.channel(PRIMARY)
@@ -110,7 +115,6 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         controller.editDraft("仍在输入的草稿")
         assertEquals(initial, runtime.quickControlState.value)
 
-        channel.awaitStream("session/control")
         channel.emitHarnessControl(obj("type" to "baseline", "value" to obj("projections" to obj(
             MAIN_SESSION to obj("values" to obj("todos" to todos("实时基线"))),
         ))))
@@ -136,7 +140,6 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
     @Test fun `权限切换中收到新目录再收到仅模式推送时无目录的成功回执保留新选项`() = runBlocking {
         openPrimary()
         val channel = connection.channel(PRIMARY)
-        channel.awaitStream("session/control")
         awaitQuick { it.snapshot.permission?.options?.size == 2 }
         val waiting = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
@@ -242,7 +245,6 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         openPrimary()
         val channel = connection.channel(PRIMARY)
         try {
-            channel.awaitStream("session/control")
             channel.emitHarnessControl(obj("type" to "projection", "sessionId" to MAIN_SESSION,
                 "key" to "permissions", "value" to obj("currentValue" to "workspace-write")))
             awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
@@ -324,7 +326,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         openPrimary()
         val channel = connection.channel(PRIMARY)
         val controller = requireNotNull(runtime.controller.value)
-        val oldControl = channel.awaitStream("session/control")
+        val controls = channel.awaitControls()
         val oldJobs = channel.awaitStream("job/list")
         val previousTeam = awaitQuick { it.snapshot.agentTeam?.enabled == false }.snapshot.agentTeam
         assertEquals(true, previousTeam?.canToggle)
@@ -338,7 +340,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
 
         controller.openThread(local(NEXT_SESSION))
         awaitQuick { it.conversationId == local(NEXT_SESSION) && it.snapshot.tasks.singleOrNull()?.content == "新会话待办" }
-        channel.awaitClosed(oldControl)
+        val oldControl = (controls - channel.awaitControls(controls).toSet()).first()
         channel.awaitClosed(oldJobs)
         channel.emitFrame(oldControl, obj("type" to "projection", "sessionId" to MAIN_SESSION, "key" to "todos", "value" to todos("旧会话迟到待办")))
         channel.emitFrame(oldJobs, jobRows(job(JOB_ID, MAIN_SESSION)))

@@ -165,8 +165,8 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         assertEquals(created, turn.args.text("threadId"))
         assertEquals("chosen", turn.args.text("model"))
         assertEquals("high", turn.args.text("effort"))
-        val change = calls.single { it.endpoint == "thread/resume" && it.args.text("permissionPreset") == preset }
-        assertEquals(created, change.args.text("threadId"))
+        val change = calls.single { it.endpoint == "thread/resume" && it.args.text("threadId") == created }
+        assertEquals(preset, change.args.text("permissionPreset"))
         assertTrue(calls.indexOf(change) < calls.indexOf(turn))
     }
 

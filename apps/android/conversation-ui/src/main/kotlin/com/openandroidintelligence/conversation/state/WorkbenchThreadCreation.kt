@@ -76,6 +76,12 @@ private fun WorkbenchSession.resolveCreationAttempt(
 }
 
 private fun WorkbenchSession.recordCreatedConversation(attempt: ConversationCreationAttempt, conversation: Conversation) {
+    // 第一次保存会话目录时就让离页原稿指向已确认的会话，避免恢复后再建一次。
+    failedDraftCreations.replaceAll { _, failed ->
+        if (failed.creationClientId == attempt.clientId && failed.submission.conversationId == null) {
+            failed.copy(submission = failed.submission.copy(conversationId = conversation.id.value))
+        } else failed
+    }
     creationsAwaitingCatalog[attempt.scope to conversation.id.value] =
         ConversationSummary(conversation.id, conversation.title, conversation.createdAt)
     if (attempt.folderId != null) {

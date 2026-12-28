@@ -19,7 +19,7 @@ internal fun WorkbenchSession.savedFailedDraftCreations(): List<SavedFailedDraft
     failedDraftCreations.values.mapNotNull { failed ->
         failed.submission.toSavedSubmission()?.let { saved ->
             SavedFailedDraftCreation(
-                submission = saved.copy(conversationId = null, creationClientId = failed.creationClientId),
+                submission = saved.copy(creationClientId = failed.creationClientId),
                 attachments = failed.attachments,
                 errorCode = failed.errorCode,
                 targetFolderId = failed.submission.draftTargetFolderId,
@@ -32,7 +32,6 @@ internal fun SavedFailedDraftCreation.toFailedDraftCreation(
     restoredDrafts: Map<AttachmentDraftId, AttachmentDraft>,
 ): FailedDraftCreation = FailedDraftCreation(
     submission = submission.toDraftSubmission().copy(
-        conversationId = null,
         draftTargetFolderId = targetFolderId,
         creationClientId = creationClientId,
     ),
@@ -96,6 +95,7 @@ internal fun WorkbenchSession.hasRecoveredSubmission(threadId: String?): Boolean
 
 internal fun WorkbenchSession.removeRecoveredSubmissionsFor(threadId: String) {
     recoveredAttachmentSubmissions.entries.removeAll { it.value.conversationId == threadId }
+    if (threadId in deletedThreads) failedDraftCreations.entries.removeAll { it.value.submission.conversationId == threadId }
 }
 
 internal fun WorkbenchSession.rememberRecoveredSubmission(submission: DraftSubmission) {
@@ -129,11 +129,16 @@ internal fun WorkbenchSession.isActiveDraftCreationBusy(threadId: String?): Bool
 /** 仅当停留在空且空闲的新建页时取回指定原稿至输入框，绝不覆盖草稿或串入在建会话。 */
 internal fun WorkbenchSession.restoreFailedDraftCreation(clientId: String): Boolean {
     if (!canRestoreFailedDraftCreation(clientId)) return false
-    val failed = failedDraftCreations.remove(clientId) ?: return false
+    val failed = failedDraftCreations[clientId] ?: return false
+    // 已经拿到会话编号的失败稿只能回到原会话，保留该会话后来另写的内容。
+    failed.submission.conversationId?.let { target ->
+        if (target in deletedThreads || hasSavedDraft(target)) return false
+        openThread(target)
+    }
+    failedDraftCreations.remove(clientId)
     draftRevision++
     val restoredSubmission = failed.submission.copy(
         revision = draftRevision,
-        conversationId = null,
         draftSourceEpoch = threadEpoch,
         creationClientId = failed.creationClientId,
     )
@@ -142,7 +147,7 @@ internal fun WorkbenchSession.restoreFailedDraftCreation(clientId: String): Bool
         state.copy(
             draft = restoredSubmission.text,
             attachments = state.attachments.withRestoredAttachments(failed.attachments),
-            draftTargetFolderId = restoredSubmission.draftTargetFolderId ?: state.draftTargetFolderId,
+            draftTargetFolderId = if (activeThreadId == null) restoredSubmission.draftTargetFolderId ?: state.draftTargetFolderId else null,
             composer = ComposerState.EDITING,
             notice = null,
         )
@@ -151,6 +156,13 @@ internal fun WorkbenchSession.restoreFailedDraftCreation(clientId: String): Bool
         failed.attachments.forEach { observeAttachment(coordinator, it.id.value) }
     }
     return true
+}
+
+private fun WorkbenchSession.hasSavedDraft(target: String): Boolean {
+    val deferred = deferredThreadCheckpoint?.takeIf { it.threadId == target }
+    val saved = composerDrafts[target]
+    return !deferred?.draft.isNullOrEmpty() || !deferred?.attachments.isNullOrEmpty() ||
+        !saved?.text.isNullOrEmpty() || !saved?.attachments.isNullOrEmpty()
 }
 
 private fun WorkbenchSession.canRestoreFailedDraftCreation(clientId: String): Boolean {
@@ -165,12 +177,12 @@ private fun WorkbenchSession.canRestoreFailedDraftCreation(clientId: String): Bo
 internal fun WorkbenchSession.retryFailedDraftCreation(clientId: String) {
     if (!canRetryFailedDraftCreation()) return
     val failed = failedDraftCreations[clientId] ?: return
-    if (failed.retrying) return
-    failedDraftCreations[clientId] = failed.copy(retrying = true)
+    if (failed.retrying || failed.submission.conversationId in deletedThreads) return
+    val creationId = failed.creationClientId ?: newCreationClientId()
+    failedDraftCreations[clientId] = failed.copy(retrying = true, creationClientId = creationId)
     val submission = failed.submission.copy(
-        conversationId = null,
         draftSourceEpoch = -1L,
-        creationClientId = failed.creationClientId,
+        creationClientId = creationId,
     )
     update { it }
     dispatchRetriedFailedDraft(submission, failed.attachments.associateBy { it.id.value })
