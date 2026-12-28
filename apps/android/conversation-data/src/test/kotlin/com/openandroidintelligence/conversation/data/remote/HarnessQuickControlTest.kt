@@ -84,6 +84,24 @@ class HarnessQuickControlTest {
         ), HarnessSessionCarrier(channel).observeQuickControl("s1").toList())
     }
 
+    @Test fun `宿主明确清空目录后旧选项不会再出现或发出权限请求`() = runTest {
+        val frames = listOf(
+            obj("type" to "projection", "sessionId" to "s1", "key" to "permissions",
+                "value" to obj("currentValue" to "edit", "options" to listOf(obj("value" to "edit", "name" to "Edit")))),
+            obj("type" to "projection", "sessionId" to "s1", "key" to "permissions",
+                "value" to obj("options" to emptyList<Any>())),
+            obj("type" to "projection", "sessionId" to "s1", "key" to "permissions",
+                "value" to obj("currentValue" to "edit")),
+        )
+        val carrier = HarnessSessionCarrier(Channel(stream = { _, _ -> frames }))
+        val updates = carrier.observeQuickControl("s1").toList().map { (it as RemoteQuickControlUpdate.PermissionUpdated).permission }
+        assertEquals(listOf("edit"), updates.first()?.options?.map { it.value })
+        assertTrue(updates.drop(1).all { it?.options?.isEmpty() == true })
+        assertTrue(carrier.readPermissionOptions("s1").isEmpty())
+        val blocked = assertFailsWith<RemoteSessionException> { carrier.selectPermissionPreset("s1", "edit") }
+        assertTrue(blocked.confirmedNotDelivered)
+    }
+
     @Test fun `权限目录与内联投影均保留自动审批和所有自定义选项`() = runTest {
         val hostOptions = listOf(obj("value" to "plan", "name" to "Plan", "description" to "Read only"),
             obj("value" to "auto", "name" to "Auto"), obj("value" to "custom", "name" to "Custom"),
@@ -134,25 +152,26 @@ class HarnessQuickControlTest {
 
     @Test fun `权限仅通过官方斜杠命令切换并优先返回宿主回读值`() = runTest {
         var confirmed: String? = "read-only"
-        var commandSucceeded = false
-        val carrier = HarnessSessionCarrier(Channel(call = { endpoint, args -> when (endpoint) {
+        val calls = mutableListOf<String>()
+        val carrier = HarnessSessionCarrier(Channel(call = { endpoint, args ->
+            calls += endpoint
+            when (endpoint) {
             "commands/execute" -> {
                 assertEquals(obj("agentId" to "s1", "line" to "/permission plan", "submittedAttachments" to emptyList<Any>()), args)
-                commandSucceeded = true
                 obj("result" to obj("kind" to "success"))
             }
             "session/projections" -> {
-                assertTrue(commandSucceeded)
-                commandSucceeded = false
                 obj("values" to obj("permissions" to obj("currentValue" to confirmed, "options" to listOf(
                     obj("value" to "plan", "name" to "Plan"),
                 ))))
             }
             "session/list" -> sessionList()
             else -> error("意外的调用 $endpoint")
-        } }))
+            }
+        }))
         val options = listOf(PermissionPresetOption("plan", "Plan"))
         assertEquals(SessionPermissionState("read-only", options, supported = true), carrier.selectPermissionPreset("s1", "plan"))
+        assertEquals(listOf("session/projections", "session/list", "commands/execute", "session/projections", "session/list"), calls)
         confirmed = null
         assertEquals("REMOTE_PERMISSION_NOT_CONFIRMED", assertFailsWith<RemoteSessionException> {
             carrier.selectPermissionPreset("s1", "plan")
@@ -160,10 +179,12 @@ class HarnessQuickControlTest {
     }
 
     @Test fun `权限命令返回业务拒绝时不报告切换成功`() = runTest {
-        val carrier = HarnessSessionCarrier(Channel(call = { endpoint, _ ->
-            assertEquals("commands/execute", endpoint)
-            obj("result" to obj("kind" to "error", "text" to "Permission was denied"))
-        }))
+        val carrier = HarnessSessionCarrier(Channel(call = { endpoint, _ -> when (endpoint) {
+            "session/projections" -> obj("values" to obj("permissions" to obj("options" to listOf(obj("value" to "plan")))))
+            "session/list" -> sessionList()
+            "commands/execute" -> obj("result" to obj("kind" to "error", "text" to "Permission was denied"))
+            else -> error(endpoint)
+        } }))
         val error = assertFailsWith<RemoteSessionException> { carrier.selectPermissionPreset("s1", "plan") }
         assertEquals("COMMAND_FAILED", error.code)
         assertEquals("Permission was denied", error.failure?.rawText)

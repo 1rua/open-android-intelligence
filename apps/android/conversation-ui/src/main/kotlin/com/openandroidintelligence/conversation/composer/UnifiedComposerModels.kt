@@ -42,6 +42,8 @@ data class ComposerModelSelectorState(
     val onSelectEffort: (String) -> Unit,
     val currentModelKey: String? = models.singleOrNull { it.label == currentModelLabel }?.key,
     val currentEffortId: String? = efforts.singleOrNull { it.label == currentEffortLabel }?.id,
+    /** 草稿允许展示待后端决定的默认值。 */
+    val followBackendDefault: Boolean = false,
 )
 
 /** 右侧单一动态主操作按钮的三态。 */

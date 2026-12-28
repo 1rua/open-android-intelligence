@@ -45,7 +45,7 @@ class RemoteDraftCommandFallbackTest : RemoteRepositoryFixture() {
         val repo = RemoteConversationRepository(carrier, host.workspace, backgroundScope, { null })
         try {
             repo.listConversations(scope, PageRequest())
-            carrier.defaultPermissionOptions()
+            carrier.readQuickControlSnapshot("own")
             suspend fun read() = repo.commandCatalog.get("work", "zh-CN", null).commands.map { it.command }
             for (code in listOf("METHOD_NOT_ALLOWED", "RPC_TIMEOUT")) {
                 host.reply = { throw RemoteRpcException(code) }

@@ -35,7 +35,12 @@ internal fun parseHarnessQuickControl(values: JsonValue?): SessionQuickControlSn
 
 internal fun parseHarnessPermission(value: JsonValue?): SessionPermissionState? {
     val row = value as? JsonValue.JObject ?: return null
-    return SessionPermissionState(row.nonBlankText("currentValue"), parseHarnessPermissionOptions(row), supported = true)
+    return SessionPermissionState(
+        currentPreset = row.nonBlankText("currentValue"),
+        options = parseHarnessPermissionOptions(row),
+        supported = true,
+        optionsReported = row.array("options") != null,
+    )
 }
 
 internal fun parseHarnessPermissionOptions(value: JsonValue): List<PermissionPresetOption> =

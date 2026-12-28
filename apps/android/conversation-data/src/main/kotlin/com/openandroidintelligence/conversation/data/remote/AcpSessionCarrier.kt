@@ -94,7 +94,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         val timeout = when (method) {
             "session/prompt" -> 10 * 60_000L
             "session/load", "dsh/sessionHistory", "dsh/sessionModels", ACP_SESSION_COMMANDS, ACP_SESSION_MODES -> 150_000L
-            ACP_SELECT_PERMISSION, "dsh/selectModel", ACP_SET_MODE, "session/fork" -> 270_000L
+            "dsh/selectModel", ACP_SET_MODE, "session/fork" -> 270_000L
             else -> 30_000L
         }
         return wire.call(obj("method" to method, "params" to params), transfer, timeout, beforeDispatch)
@@ -206,12 +206,6 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
 
     override suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot =
         SessionQuickControlSnapshot(permission = readPermissionState(sessionId))
-
-    internal suspend fun defaultPermissionOptions(): SessionPermissionState? {
-        if (baseCapabilities.isEmpty()) return null
-        val methods = negotiateMethods()
-        return if (methods.selectPermission) standardPermissionState() else null
-    }
 
     private suspend fun readPermissionState(sessionId: String): SessionPermissionState {
         if (baseCapabilities.isEmpty()) return unsupportedAcpPermission
@@ -332,7 +326,6 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         val load = capabilities?.flag("loadSession")
         val negotiated = AcpMethods(
             loadSession = if (methods == null) load == true else load != false && "session/load" in methods,
-            selectPermission = methods?.contains(ACP_SELECT_PERMISSION) == true,
             sessionModes = methods?.contains(ACP_SESSION_MODES) == true,
             setMode = methods?.contains(ACP_SET_MODE) == true,
             sessionCommands = methods?.contains(ACP_SESSION_COMMANDS),

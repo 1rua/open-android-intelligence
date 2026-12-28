@@ -228,14 +228,11 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
             }
             // Codex 仅校验模型，直至首个 turn/start 得到受理回执才算写入。
             if (repo.carrier !is CodexSessionCarrier) commit(id, entry, entry.selection.copy(model = null))
-            repo.metadata.rememberModel(confirmed)
             repo.onDraftApplied(id, confirmed, null)
         }
         entry.selection.permission?.let { requested ->
             val confirmed = repo.writeDraftSetting(id, turn) { repo.confirmPermission(id, requested) }
             commit(id, entry, entry.selection.copy(permission = null))
-            // Codex 已在本轮通过带权限的 thread/resume 恢复线程。
-            turn.resumedWithPermission = repo.carrier is CodexSessionCarrier
             repo.onDraftApplied(id, null, confirmed)
         }
     }
@@ -282,20 +279,19 @@ suspend fun RemoteConversationRepository.selectPermissionPreset(id: String, pres
 internal suspend fun RemoteConversationRepository.recentSession(): RemoteSessionRow? =
     firstSessionPage.filterNotNull().first().items.filterNot { it.archived }.maxByOrNull { it.updatedAt }
 
-/** 只借用当前工作区列表确认过的会话，不打开时间线，也不借用其任务状态。 */
+/** 优先读取独立的新会话默认。现有会话只提供草稿可复用的目录。 */
 suspend fun RemoteConversationRepository.prewarmDraftModels() {
-    if (metadata.draftModels != null) return
-    val row = recentSession()
-    current()
-    if (metadata.draftModels != null) return
-    val catalog = when {
-        row != null -> modelCatalogInternal(RemoteLocalIds.encode(row.id))
-        carrier is CodexSessionCarrier -> carrier.modelDirectory()
-        carrier is HarnessSessionCarrier -> carrier.modelDirectory()
-        else -> return
+    if (metadata.hasDraftModelDirectory) return
+    val catalog = when (carrier) {
+        is CodexSessionCarrier -> carrier.modelDirectory()
+        is HarnessSessionCarrier -> carrier.modelDirectory()
+        // 其余后端只提供会话目录。可复用选项，丢弃已有会话的当前模型。
+        else -> metadata.cachedDraftModels ?: recentSession()?.let {
+            modelCatalogInternal(RemoteLocalIds.encode(it.id))
+        }?.copy(selected = null) ?: return
     }
     current()
-    if (metadata.draftModels == null) metadata.rememberModels(catalog)
+    metadata.rememberDraftModels(catalog)
 }
 
 suspend fun RemoteConversationRepository.prewarmDraftPermission() {
@@ -305,9 +301,7 @@ suspend fun RemoteConversationRepository.prewarmDraftPermission() {
     if (metadata.draftPermission != null) return
     val permission = when {
         row != null -> carrier.readQuickControlSnapshot(row.id).permission
-        carrier is CodexSessionCarrier -> codexPermissionState(null)
         carrier is HarnessSessionCarrier -> SessionPermissionState(options = carrier.fetchPermissionOptions(), supported = true)
-        carrier is AcpSessionCarrier -> carrier.defaultPermissionOptions()
         else -> null
     }
     current()

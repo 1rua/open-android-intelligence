@@ -109,9 +109,7 @@ internal fun SessionQuickControlSnapshot.computeVisibility(): QuickControlVisibi
                 team.canToggle
             ),
         permission = perm?.supported == true && (
-            perm.currentPreset != null ||
-                perm.options.isNotEmpty() ||
-                !perm.error.isNullOrBlank()
+            perm.options.isNotEmpty() || !perm.optionsReported && !perm.error.isNullOrBlank()
             ),
     )
 }

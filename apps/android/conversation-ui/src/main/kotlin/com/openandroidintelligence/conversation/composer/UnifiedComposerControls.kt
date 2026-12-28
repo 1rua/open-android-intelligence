@@ -92,6 +92,8 @@ internal fun ComposerCapabilitySelectors(
     }
 
     val interactive = enabled && !selector.busy
+    val effortFallback = if (selector.followBackendDefault) UiR.string.composer_follow_backend_default
+    else UiR.string.composer_effort_selector_default
     Row(
         modifier = Modifier
             .horizontalScroll(rememberScrollState())
@@ -99,25 +101,10 @@ internal fun ComposerCapabilitySelectors(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
     ) {
-        if (selector.models.isNotEmpty()) {
-            val label = selector.currentModelLabel?.takeIf { it.isNotBlank() }
-                ?: stringResource(UiR.string.composer_model_selector_default)
-            ComposerOptionDropdownPill(
-                label = label,
-                contentDescription = stringResource(UiR.string.composer_model_selector_cd, label),
-                options = selector.models,
-                selectedKey = selector.currentModelKey,
-                expanded = modelMenuExpanded,
-                onExpandedChange = { modelMenuExpanded = it },
-                enabled = interactive,
-                busy = selector.busy,
-                onSelect = selector.onSelectModel,
-                pillTestTag = UnifiedComposerTags.MODEL_SELECTOR,
-            )
-        }
+        ComposerModelDropdown(selector, interactive, modelMenuExpanded) { modelMenuExpanded = it }
         if (selector.efforts.isNotEmpty()) {
             val label = selector.currentEffortLabel?.takeIf { it.isNotBlank() }
-                ?: stringResource(UiR.string.composer_effort_selector_default)
+                ?: stringResource(effortFallback)
             ComposerOptionDropdownPill(
                 label = label,
                 contentDescription = stringResource(UiR.string.composer_effort_selector_cd, label),
@@ -133,6 +120,41 @@ internal fun ComposerCapabilitySelectors(
         }
     }
 }
+
+@Composable
+private fun ComposerModelDropdown(
+    selector: ComposerModelSelectorState,
+    interactive: Boolean,
+    modelMenuExpanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+) {
+    if (selector.models.isNotEmpty()) {
+        val label = selector.currentModelLabel?.takeIf { it.isNotBlank() }
+            ?: composerModelFallback(selector.followBackendDefault)
+        ComposerOptionDropdownPill(
+            label = label,
+            contentDescription = stringResource(UiR.string.composer_model_selector_cd, label),
+            options = selector.models,
+            selectedKey = selector.currentModelKey,
+            expanded = modelMenuExpanded,
+            onExpandedChange = onExpandedChange,
+            enabled = interactive,
+            busy = selector.busy,
+            onSelect = selector.onSelectModel,
+            pillTestTag = UnifiedComposerTags.MODEL_SELECTOR,
+        )
+    } else if (selector.followBackendDefault) {
+        Text(
+            selector.currentModelLabel ?: composerModelFallback(selector.followBackendDefault),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.labelMedium,
+        )
+    }
+}
+
+@Composable
+private fun composerModelFallback(followBackendDefault: Boolean): String =
+    stringResource(if (followBackendDefault) UiR.string.composer_follow_backend_default else UiR.string.composer_model_selector_default)
 
 @Composable
 private fun ComposerOptionDropdownPill(

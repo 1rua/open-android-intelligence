@@ -188,7 +188,7 @@ internal class RemoteQuickControlRuntime(
         readQuickControl {
             val initial = active.carrier.readQuickControlSnapshot(active.nativeSessionId)
             // 只有明确不支持或拿到了目录，首次权限读取才算完成。
-            permissionResolved = initial.permission?.let { !it.supported || it.options.isNotEmpty() } == true
+            permissionResolved = initial.permission?.let { !it.supported || it.optionsReported } == true
             update(active) { state ->
                 val seen = active.observedFields
                 val current = state.snapshot
@@ -208,7 +208,7 @@ internal class RemoteQuickControlRuntime(
         // 迁移提示或空投影没有声明权限服务，等到会话实际报告当前模式后再查目录。
         quickControlState.first { state ->
             state.conversationId == active.conversationId && state.snapshot.permission?.let {
-                it.supported && it.currentPreset != null && it.options.isEmpty()
+                it.supported && it.currentPreset != null && !it.optionsReported
             } == true
         }
         if (!synchronized(lock) { ownsBindingLocked(active) }) return@readQuickControl
@@ -288,9 +288,9 @@ internal class RemoteQuickControlRuntime(
     private fun Binding.mergePermission(
         current: SessionPermissionState?, incoming: SessionPermissionState?, fromCarrier: Boolean,
     ): SessionPermissionState? {
-        if (current?.supported == false && (!fromCarrier || incoming?.supported != true)) return current
+        if (current?.supported == false && !fromCarrier && incoming?.supported == true) return current
         if (!accepts(Field.PERMISSION, fromCarrier)) return current
-        val options = pendingServerPermission?.permission?.options?.takeIf { it.isNotEmpty() } ?: current?.options.orEmpty()
+        val options = pendingServerPermission?.permission?.takeIf { it.optionsReported }?.options ?: current?.options.orEmpty()
         val merged = incoming.withMissingOptions(options)
         // 失败回调之后到达的状态只更新服务端事实，错误由下一次主动重试清除。
         if (current?.busy != true) return merged?.copy(error = merged.error ?: current?.error)
@@ -397,7 +397,7 @@ internal class RemoteQuickControlRuntime(
     }
 
     private fun selectBoundPermission(preset: String): Job = launchBound { active ->
-        if (!beginPermissionSelection(active)) return@launchBound
+        if (!beginPermissionSelection(active, preset)) return@launchBound
         var confirmed: SessionPermissionState? = null
         var error: String? = null
         try {
@@ -411,19 +411,21 @@ internal class RemoteQuickControlRuntime(
                 active.pendingServerPermission = null
                 val current = state.snapshot.permission
                 val reported = confirmed ?: if (pending != null) pending.permission else current
-                val options = pending?.permission?.options?.takeIf { it.isNotEmpty() } ?: current?.options.orEmpty()
-                val permission = reported.withMissingOptions(options)
+                val newDirectory = pending?.permission?.takeIf { it.optionsReported }
+                val permission = if (newDirectory != null && reported != null) {
+                    reported.copy(options = newDirectory.options, optionsReported = true)
+                } else reported.withMissingOptions(current?.options.orEmpty())
                 val result = permission?.copy(busy = false, error = error ?: permission.error)
                 state.copy(snapshot = state.snapshot.copy(permission = result), permissionError = error)
             }
         }
     }
 
-    private fun beginPermissionSelection(active: Binding): Boolean = synchronized(lock) {
+    private fun beginPermissionSelection(active: Binding, preset: String): Boolean = synchronized(lock) {
         if (!ownsBindingLocked(active)) return@synchronized false
         val state = mutableState.value
         val current = state.snapshot.permission ?: return@synchronized false
-        if (current.busy || !current.supported) return@synchronized false
+        if (current.busy || !current.supported || current.options.none { it.value == preset && !it.displayOnly }) return@synchronized false
         active.observedFields += Field.PERMISSION
         mutableState.value = state.copy(
             snapshot = state.snapshot.copy(permission = current.copy(busy = true, error = null)), permissionError = null,

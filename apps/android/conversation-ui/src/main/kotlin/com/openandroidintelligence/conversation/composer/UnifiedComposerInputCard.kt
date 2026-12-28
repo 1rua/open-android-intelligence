@@ -139,7 +139,7 @@ private fun UnifiedComposerCardLayout(
     onSubmitDraft: () -> Unit,
 ) {
     val selector = state.modelSelector
-    val hasCapabilities = selector != null && (selector.models.isNotEmpty() || selector.efforts.isNotEmpty())
+    val hasCapabilities = selector != null && (selector.models.isNotEmpty() || selector.efforts.isNotEmpty() || selector.followBackendDefault)
     val primaryTag = appearance.primaryActionTestTag
         ?: if (actionState.primaryMode == UnifiedComposerPrimaryMode.VOICE) "chat-composer-voice" else "chat-composer-send"
 

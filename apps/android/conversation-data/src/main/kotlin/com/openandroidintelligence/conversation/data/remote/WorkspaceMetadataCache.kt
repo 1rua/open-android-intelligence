@@ -43,6 +43,7 @@ class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcC
     internal val commands = commandState.asStateFlow()
     val draftCommands: AgentCommandCatalog? get() = commandState.value
     private val modelState = MutableStateFlow<RemoteModelCatalog?>(null)
+    private val draftModelDirectory = MutableStateFlow<RemoteModelCatalog?>(null)
     private val permissionState = MutableStateFlow<SessionPermissionState?>(null)
     private val draft = MutableStateFlow(DraftSelection())
 
@@ -51,16 +52,24 @@ class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcC
     }
 
     internal fun rememberModels(catalog: RemoteModelCatalog) {
-        if (catalog.models.isNotEmpty()) modelState.value = catalog
+        modelState.value = catalog.copy(selected = null)
     }
 
-    internal fun rememberModel(selection: RemoteModelSelection) {
-        modelState.update { it?.copy(selected = selection) }
+    /** 独立的新会话目录可保留默认值供显示。预选仍只存于草稿。 */
+    internal fun rememberDraftModels(catalog: RemoteModelCatalog) {
+        draftModelDirectory.value = catalog
     }
+
+    internal val cachedDraftModels: RemoteModelCatalog?
+        get() = draftModelDirectory.value ?: modelState.value
+    val hasDraftModelDirectory: Boolean get() = draftModelDirectory.value != null
 
     fun rememberPermission(permission: SessionPermissionState?) {
-        if (permission == null || !permission.supported) return
-        if (permission.options.isEmpty() && permission.currentPreset.isNullOrBlank()) return
+        if (permission == null || !permission.optionsReported) return
+        if (!permission.supported || permission.options.isEmpty()) {
+            permissionState.value = null
+            return
+        }
         // 仅显示在已有会话上的当前模式没有写入能力，不得进入草稿预选。
         val writable = permission.options.filterNot { it.displayOnly }
         permissionState.value = permission.copy(options = writable, busy = false, error = null)
@@ -68,10 +77,13 @@ class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcC
 
     // 已有会话的选择只属于原会话。草稿可复用全部目录，但不能把旧权限伪装成新会话的授权。
     val draftModels: RemoteModelCatalog?
-        get() = modelState.value?.copy(selected = draft.value.model)
+        get() = cachedDraftModels?.let { it.copy(selected = draft.value.model ?: it.selected) }
 
     val draftPermission: SessionPermissionState?
-        get() = draft.value.let { permissionState.value?.copy(currentPreset = it.permission, busy = it.creating) }
+        get() = draft.value.let { selection ->
+            permissionState.value?.copy(currentPreset = selection.permission, busy = selection.creating,
+                followBackendDefault = selection.permission == null)
+        }
 
     val creatingDraft: Boolean get() = draft.value.creating
 

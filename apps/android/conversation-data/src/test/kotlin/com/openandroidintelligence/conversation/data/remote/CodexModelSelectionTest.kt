@@ -1,7 +1,9 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
+import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.AgentEndpoint
 import com.openandroidintelligence.conversation.remote.BackendId
 import com.openandroidintelligence.conversation.remote.EndpointKey
@@ -26,6 +28,23 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CodexModelSelectionTest {
+    @Test fun `草稿展示宿主明确新会话默认值但首发不把默认作为预选写回`() = runTest {
+        val channel = Channel()
+        val repo = repository(channel)
+        try {
+            val scope = ConversationScope("profile", "endpoint", "account", "install")
+            repo.listConversations(scope, PageRequest())
+            repo.prewarmDraftModels()
+            assertEquals(RemoteModelSelection(key(MODEL_B), "high"), repo.metadata.draftModels?.selected)
+            val id = repo.createConversation(scope, "new-draft").id.value
+            val params = send(repo, channel, id)
+            assertNull(params.at("model"))
+            assertNull(params.at("effort"))
+        } finally {
+            repo.close()
+        }
+    }
+
     @Test fun `切换后目录沿用会话选择且回合发送原生模型名与显式强度`() = runTest {
         for ((resume, effort) in listOf(
             obj("thread" to obj("id" to THREAD)) to null,
@@ -56,6 +75,7 @@ class CodexModelSelectionTest {
         val channel = Channel()
         val repo = repository(channel)
         try {
+            assertEquals(listOf("medium", "high"), repo.modelCatalog(LOCAL_THREAD).efforts[key(MODEL_A)]?.map { it.displayName })
             val selection = RemoteModelSelection(key(MODEL_A), "high")
             assertEquals(selection, repo.selectModel(LOCAL_THREAD, selection))
             assertEquals(selection, repo.modelCatalog(LOCAL_THREAD).selected)
@@ -423,7 +443,7 @@ class CodexModelSelectionTest {
             val result = when (nativeMethod) {
                 "model/list" -> obj("data" to buildList {
                     add(model(MODEL_A))
-                    if (offersB) add(model("目录选项-b", MODEL_B, effortsForB))
+                    if (offersB) add(model("目录选项-b", MODEL_B, effortsForB, default = true))
                 })
                 "thread/read" -> {
                     beforeRead()
@@ -432,19 +452,34 @@ class CodexModelSelectionTest {
                 }
                 "thread/resume" -> resumeResult
                 "turn/start" -> obj("turn" to obj("id" to "turn-1", "status" to "inProgress", "items" to emptyList<JsonValue>()))
-                else -> error("未预期的 Codex 请求 $nativeMethod")
+                else -> creationReply(nativeMethod)
             }
             return obj("jsonrpc" to "2.0", "id" to requestId, "result" to result)
+        }
+
+        private fun creationReply(nativeMethod: String): JsonValue {
+            val thread = obj("id" to THREAD, "cwd" to "/fixture", "createdAt" to 1, "updatedAt" to 1)
+            return when (nativeMethod) {
+                "thread/list" -> obj("data" to listOf(thread))
+                "thread/start" -> obj("thread" to thread)
+                else -> error("未预期的 Codex 请求 $nativeMethod")
+            }
         }
 
         fun paramsFor(method: String): List<JsonValue> = calls.filter { it.first == method }.map { it.second }
         override suspend fun close() = Unit
 
-        private fun model(id: String, nativeModel: String? = null, efforts: List<String> = listOf("medium", "high")) = obj(*buildList {
+        private fun model(
+            id: String, nativeModel: String? = null, efforts: List<String> = listOf("medium", "high"), default: Boolean = false,
+        ) = obj(*buildList {
             add("id" to id)
             if (nativeModel != null) add("model" to nativeModel)
             add("displayName" to "展示名称")
-            add("supportedReasoningEfforts" to efforts.map { obj("reasoningEffort" to it) })
+            if (default) {
+                add("isDefault" to true)
+                add("defaultReasoningEffort" to "high")
+            }
+            add("supportedReasoningEfforts" to efforts.map { obj("reasoningEffort" to it, "description" to "Use $it reasoning.") })
         }.toTypedArray())
     }
 

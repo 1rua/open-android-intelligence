@@ -60,4 +60,4 @@ internal fun SessionQuickControlState.finishJobStop(jobId: String, error: String
 }
 
 internal fun SessionPermissionState?.withMissingOptions(options: List<PermissionPresetOption>): SessionPermissionState? =
-    if (this?.supported == true && this.options.isEmpty() && options.isNotEmpty()) copy(options = options) else this
+    if (this?.supported == true && !this.optionsReported && options.isNotEmpty()) copy(options = options, optionsReported = true) else this

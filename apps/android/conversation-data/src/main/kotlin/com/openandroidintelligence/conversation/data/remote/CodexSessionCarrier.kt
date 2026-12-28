@@ -5,16 +5,12 @@ import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.gateway.remote.question.CodexQuestionAdapter
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.concurrent.ConcurrentHashMap
-import java.util.logging.Level
-import java.util.logging.Logger
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
-
-private const val CODEX_THREAD_BUSY = "CODEX_THREAD_BUSY"
-private val codexCarrierLogger = Logger.getLogger("CodexSessionCarrier")
 
 /** Codex App Server 原生 Thread/Turn 通路，不向 Host 请求第二份 Harness。 */
 class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessionCarrier {
@@ -27,7 +23,7 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
             SessionCapability.STREAM, SessionCapability.CANCEL, SessionCapability.STEER, SessionCapability.APPROVAL,
             SessionCapability.MODEL_SELECTION, SessionCapability.EFFORT_SELECTION, SessionCapability.RENAME,
             SessionCapability.ARCHIVE, SessionCapability.UNARCHIVE, SessionCapability.SESSION_TASKS,
-            SessionCapability.AGENT_TEAMS, SessionCapability.PERMISSION_PRESETS, SessionCapability.AGENT_QUESTIONS,
+            SessionCapability.AGENT_TEAMS, SessionCapability.AGENT_QUESTIONS,
             SessionCapability.COMMANDS, SessionCapability.SKILL_COMMANDS) else emptySet()
     private suspend fun call(
         method: String, params: JsonValue.JObject, transfer: Boolean = false,
@@ -144,7 +140,7 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
         return startResumedTurn(sessionId, content, model, beforeDispatch)
     }
 
-    internal suspend fun startResumedTurn(
+    private suspend fun startResumedTurn(
         sessionId: String, content: List<JsonValue>, model: RemoteModelSelection?, beforeDispatch: (suspend () -> Unit)?,
     ): JsonValue {
         val params = listOf("threadId" to sessionId, "input" to content) + listOfNotNull(
@@ -159,23 +155,9 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     override fun observeQuickControl(sessionId: String): Flow<RemoteQuickControlUpdate> =
         permissionPresets.observe(sessionId).map { RemoteQuickControlUpdate.PermissionUpdated(codexPermissionState(it)) }
 
-    override suspend fun selectPermissionPreset(sessionId: String, preset: String): SessionPermissionState {
-        requireCodexPermissionOption(preset)
-        val result = try {
-            call("thread/resume", obj("threadId" to sessionId, "permissionPreset" to preset)).checkedPermissionReply(sessionId)
-        } catch (failure: RemoteRpcException) {
-            if (failure.code != CODEX_THREAD_BUSY && failure.diagnostic?.wireCode != CODEX_THREAD_BUSY) throw failure
-            throw codexThreadBusyFailure(failure)
-        } catch (failure: RemoteSessionException) {
-            if (failure.code == CODEX_THREAD_BUSY || failure.failure?.code != CODEX_THREAD_BUSY) throw failure
-            throw RemoteSessionException(CODEX_THREAD_BUSY, failure.failure, failure.deliveryOutcome)
-        }
-        val returnedId = result.at("thread")?.text("id")
-        if (returnedId != null && returnedId != sessionId) throw RemoteSessionException("REMOTE_INVALID_SESSION")
-        val confirmed = codexPermissionPreset(result) ?: throw RemoteSessionException("REMOTE_PERMISSION_NOT_CONFIRMED")
-        permissionPresets.recordSelection(sessionId, confirmed)
-        return codexPermissionState(confirmed)
-    }
+    // 旧草稿仍可能携带预选。固定 Host 没有权限选项目录，必须在派发前明确拒绝。
+    override suspend fun selectPermissionPreset(sessionId: String, preset: String): SessionPermissionState =
+        throw RemoteSessionException("REMOTE_INVALID_PERMISSION_PRESET", deliveryOutcome = RemoteDeliveryOutcome.NOT_SENT)
 
     override suspend fun steer(sessionId: String, generationId: String, requestId: String, text: String): JsonValue =
         call("turn/steer", obj("threadId" to sessionId, "expectedTurnId" to generationId,
@@ -197,15 +179,23 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
 
     internal suspend fun modelDirectory(): RemoteModelCatalog {
         val efforts = linkedMapOf<ModelKey, List<ReasoningEffortOption>>()
+        var reportedDefault: RemoteModelSelection? = null
         val models = all("model/list", listOf("includeHidden" to false)).filter { it.flag("hidden") != true }.map { value ->
             val key = ModelKey(value.text("model") ?: value.requiredText("id"), "codex")
             efforts[key] = value.requiredArray("supportedReasoningEfforts").map { effort ->
                 val id = effort.requiredText("reasoningEffort")
-                ReasoningEffortOption(id, effort.text("description") ?: id)
+                ReasoningEffortOption(id, id)
+            }
+            // 只有 Host 为新线程明确标记的模型和对应强度才作为草稿默认值。
+            if (value.flag("isDefault") == true) {
+                val effort = value.nonBlankText("defaultReasoningEffort")?.takeIf { id ->
+                    efforts.getValue(key).any { it.id == id }
+                }
+                reportedDefault = RemoteModelSelection(key, effort)
             }
             SessionModelOption(key, value.text("displayName") ?: key.modelId)
         }
-        return RemoteModelCatalog(models, efforts)
+        return RemoteModelCatalog(models, efforts, selected = reportedDefault)
     }
 
     override suspend fun models(sessionId: String): RemoteModelCatalog {
@@ -228,13 +218,6 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     override suspend fun archive(sessionId: String, archived: Boolean) {
         call(if (archived) "thread/archive" else "thread/unarchive", obj("threadId" to sessionId))
     }
-}
-
-private fun codexThreadBusyFailure(failure: RemoteRpcException): RemoteSessionException {
-    codexCarrierLogger.log(Level.FINE, CODEX_THREAD_BUSY, failure)
-    val detail = failure.diagnostic?.let { remoteConversationFailure(it.fields, it.wireCode) }
-        ?: failure.conversationFailure()
-    return RemoteSessionException(CODEX_THREAD_BUSY, detail, failure.deliveryOutcome).apply { initCause(failure) }
 }
 
 internal fun RemoteModelCatalog.availableCodexSelection(selection: RemoteModelSelection): RemoteModelSelection? {

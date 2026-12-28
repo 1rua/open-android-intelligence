@@ -125,6 +125,10 @@ data class SessionPermissionState(
     val busy: Boolean = false,
     val supported: Boolean = false,
     val error: String? = null,
+    /** 区分宿主明确清空目录和只更新当前模式的增量。 */
+    val optionsReported: Boolean = options.isNotEmpty(),
+    /** 新建草稿暂未收到新会话权限默认时只提示跟随后端默认。 */
+    val followBackendDefault: Boolean = false,
 )
 
 /** 会话快捷控制所需任务、后台任务、Agent 团队与权限状态的聚合快照。 */

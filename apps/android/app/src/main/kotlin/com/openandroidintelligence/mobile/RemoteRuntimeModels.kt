@@ -82,7 +82,7 @@ internal fun RemoteRuntime.refreshDraftSelection(active: AtomicReference<String?
 private fun RemoteRuntime.refreshDraftModels(repo: RemoteConversationRepository, sequence: Long): Job {
     val cached = repo.metadata.draftModels
     updateModelWorkspace(repo, null, sequence) { it.copy(models = cached, modelBusy = repo.metadata.creatingDraft) }
-    if (cached != null) return CompletableDeferred(Unit)
+    if (repo.metadata.hasDraftModelDirectory) return CompletableDeferred(Unit)
     val warm = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
         runWorkspaceOperation(onFailure = { failure -> logRemoteRuntimeFailure("DRAFT_MODEL_PREWARM_FAILED", failure) }) {
             repo.prewarmDraftModels()

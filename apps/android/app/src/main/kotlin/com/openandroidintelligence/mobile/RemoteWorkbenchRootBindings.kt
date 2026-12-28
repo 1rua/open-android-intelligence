@@ -1,9 +1,11 @@
 package com.openandroidintelligence.mobile
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import com.openandroidintelligence.conversation.state.WorkbenchController
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import com.openandroidintelligence.conversation.composer.ComposerEffortOption
@@ -26,6 +28,8 @@ import com.openandroidintelligence.conversation.workbench.SessionQuickControlUiS
 import com.openandroidintelligence.conversation.workbench.WorkspaceConversationGroup
 import com.openandroidintelligence.conversation.workbench.WorkspaceMenuState
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 internal data class WorkbenchBannerUiState(
     val offlineBannerVisible: Boolean,
@@ -79,12 +83,16 @@ internal fun rememberQuickControlCallbacks(runtime: RemoteRuntime): SessionQuick
 internal fun rememberComposerModelSelector(
     workspaceCtx: WorkspaceContextState,
     runtime: RemoteRuntime,
-): ComposerModelSelectorState? = remember(workspaceCtx.models, workspaceCtx.modelBusy, runtime) {
-    buildComposerModelSelectorState(
-        catalog = workspaceCtx.models,
-        busy = workspaceCtx.modelBusy,
-        onSelect = { selection -> runtime.selectModel(selection) },
-    )
+    controller: WorkbenchController,
+): ComposerModelSelectorState? {
+    val isDraft by remember(controller) {
+        controller.state.map { it.isDraftSession }.distinctUntilChanged()
+    }.collectAsState(initial = controller.state.value.isDraftSession)
+    return remember(workspaceCtx.models, workspaceCtx.modelBusy, runtime, isDraft) {
+        buildComposerModelSelectorState(workspaceCtx.models, workspaceCtx.modelBusy, isDraft) {
+            runtime.selectModel(it)
+        }
+    }
 }
 
 @Composable
@@ -280,11 +288,11 @@ private fun encodeComposerModelKey(key: ModelKey): String =
 internal fun buildComposerModelSelectorState(
     catalog: RemoteModelCatalog?,
     busy: Boolean,
+    followBackendDefault: Boolean = false,
     onSelect: (RemoteModelSelection) -> Unit,
 ): ComposerModelSelectorState? {
-    if (catalog == null) return null
-    val selected = catalog.selected
-    val modelEntries = catalog.models.map { option -> encodeComposerModelKey(option.key) to option }
+    val selected = catalog?.selected
+    val modelEntries = catalog?.models.orEmpty().map { option -> encodeComposerModelKey(option.key) to option }
     val modelByEncodedKey = modelEntries.toMap()
     val modelOptions = modelEntries.map { (encodedKey, option) ->
         ComposerModelOption(
@@ -294,19 +302,20 @@ internal fun buildComposerModelSelectorState(
             providerName = option.providerName,
         )
     }
-    val activeEfforts = selected?.let { catalog.efforts[it.key].orEmpty() }.orEmpty()
+    val activeEfforts = selected?.let { catalog?.efforts?.get(it.key) }.orEmpty()
     val effortOptions = activeEfforts.map { effort ->
         ComposerEffortOption(id = effort.id, label = effort.displayName.ifBlank { effort.id })
     }
-    if (modelOptions.isEmpty() && effortOptions.isEmpty()) return null
+    if (modelOptions.isEmpty() && effortOptions.isEmpty() && !followBackendDefault) return null
     return ComposerModelSelectorState(
-        currentModelLabel = resolveSelectedModelLabel(catalog, selected),
+        currentModelLabel = catalog?.let { resolveSelectedModelLabel(it, selected) },
         currentModelKey = selected?.key?.let(::encodeComposerModelKey),
         models = modelOptions,
         currentEffortLabel = resolveSelectedEffortLabel(activeEfforts, selected),
         currentEffortId = selected?.effortId,
         efforts = effortOptions,
         busy = busy,
+        followBackendDefault = followBackendDefault,
         onSelectModel = { encodedKey ->
             modelByEncodedKey[encodedKey]?.let { option -> onSelect(RemoteModelSelection(option.key)) }
         },

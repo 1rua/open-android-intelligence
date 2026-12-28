@@ -44,7 +44,7 @@ class HarnessQueuedDispatchTest {
         val host = Host(PauseAt.MODEL)
         val repo = repository(host)
         try {
-            repo.metadata.rememberPermission(standardPermissionState())
+            repo.metadata.rememberPermission(testPermissionCatalog())
             repo.metadata.selectDraftModel(selection)
             repo.metadata.selectDraftPermission("danger-full-access")
             val scope = ConversationScope("profile", "endpoint", "account", "install")

@@ -467,7 +467,7 @@ class RemoteConversationRepository(
         draftSettings.change(sessionId, { choice, confirmed ->
             // Codex 在 turn/start 才写入，手动改选也要保留到该轮受理。
             choice.copy(model = confirmed.takeIf { carrier is CodexSessionCarrier })
-        }) { selectModelInternal(sessionId, selection).also(metadata::rememberModel) }
+        }) { selectModelInternal(sessionId, selection) }
 
     suspend fun close() {
         generation.close()

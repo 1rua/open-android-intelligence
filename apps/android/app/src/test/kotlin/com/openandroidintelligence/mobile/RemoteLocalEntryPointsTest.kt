@@ -137,6 +137,13 @@ class RemoteLocalEntryPointsTest {
         assertNull(buildComposerModelSelectorState(RemoteModelCatalog(emptyList(), emptyMap(), null), false) {})
     }
 
+    @Test fun `草稿没有远端目录时仅显示跟随默认提示`() {
+        val draft = requireNotNull(buildComposerModelSelectorState(null, false, followBackendDefault = true) {})
+        assertTrue(draft.followBackendDefault)
+        assertNull(draft.currentModelLabel)
+        assertTrue(draft.models.isEmpty() && draft.efforts.isEmpty())
+    }
+
     @Test @Config(qualifiers = "w411dp-h891dp-mdpi")
     fun `模型菜单把交错的提供商选项分组并按原身份提交`() {
         val first = ModelKey("shared", "provider-a")

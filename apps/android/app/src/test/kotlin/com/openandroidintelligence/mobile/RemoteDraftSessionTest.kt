@@ -74,7 +74,6 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
             gate.complete(Unit)
         }
     }
-
     @Test fun `工作区草稿发布时通知存储失败不得保留已关闭的控制器且可重试`() = runBlocking {
         openPrimary()
         runtime.hydrateWorkspaces().finish()
@@ -102,7 +101,6 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         assertTrue(state.isOnline && state.isDraftSession)
         assertNull(state.activeThreadId)
     }
-
     @Test fun `DSH 草稿预选后只在新会话首发前写入模型与权限`() = runBlocking {
         verifyFirstMessage("harness", MAIN_SESSION, "session/create", "session/prompt")
         val calls = connection.channel(PRIMARY).calls
@@ -110,7 +108,6 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         assertEquals(created, calls.single { it.endpoint == "commands/execute" }.args.text("agentId"))
         assertEquals("/permission $preset", calls.single { it.endpoint == "commands/execute" }.args.text("line"))
     }
-
     @Test fun `跨 Agent 新建在宿主确认之前显示空白草稿且不恢复上次历史`() = runBlocking {
         openPrimary("codex", CODEX_SESSION)
         val codex = runtime.workspaceContext.value.workspaces.single()
@@ -148,28 +145,23 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
             gate.complete(Unit)
         }
     }
-
-    @Test fun `ACP 草稿复用命令模型权限且首发跳过空历史`() = runBlocking {
+    @Test fun `ACP 草稿复用命令和模型选项且无权限目录时首发跳过空历史`() = runBlocking {
         connection.primaryCapabilities = setOf("agent.acp.v1", "agent.acp.pi.v1")
         verifyFirstMessage("pi", ACP_SESSION, "session/new", "session/prompt")
         val calls = connection.channel(PRIMARY).calls
         assertEquals(created, calls.single { it.endpoint == "dsh/selectModel" }.args.text("sessionId"))
-        assertEquals(created, calls.single { it.endpoint == "dsh/selectPermission" }.args.text("sessionId"))
+        assertTrue(calls.none { it.endpoint in setOf("dsh/selectPermission", "session/set_mode") })
         assertFalse(calls.any { it.endpoint == "session/load" && it.args.text("sessionId") == created })
     }
-
-    @Test fun `Codex 草稿预选写入首轮且权限先于轮次确认`() = runBlocking {
+    @Test fun `Codex 草稿手动预选写入首轮且未声明的权限不派发`() = runBlocking {
         verifyFirstMessage("codex", CODEX_SESSION, "thread/start", "turn/start")
         val calls = connection.channel(PRIMARY).calls
         val turn = calls.single { it.endpoint == "turn/start" }
         assertEquals(created, turn.args.text("threadId"))
         assertEquals("chosen", turn.args.text("model"))
         assertEquals("high", turn.args.text("effort"))
-        val change = calls.single { it.endpoint == "thread/resume" && it.args.text("threadId") == created }
-        assertEquals(preset, change.args.text("permissionPreset"))
-        assertTrue(calls.indexOf(change) < calls.indexOf(turn))
+        assertTrue(calls.none { it.args.text("permissionPreset") != null })
     }
-
     @Test fun `跨工作区新建先显示目标空白页再确认宿主且保留确认期间的输入`() = runBlocking {
         connection.chatReply = { method, args -> reply("harness", method, args) }
         openPrimary()
@@ -211,7 +203,6 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
             gate.complete(Unit)
         }
     }
-
     @Test fun `首发权限被拒后可在原会话重试且不重复创建或绕过权限`() = runBlocking {
         connection.chatReply = { method, args -> reply("harness", method, args) }
         connection.harnessPresetHook = { throw com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException("MODE_REJECTED") }
@@ -239,7 +230,6 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         assertEquals(1, calls.count { it.endpoint == "session/prompt" })
         assertEquals(local(created), controller.state.value.activeThreadId)
     }
-
     @Test fun `连续草稿即使首个创建挂起也分别创建和发送`() = runBlocking { verifyTwoDrafts(false) }
 
     @Test fun `创建时尝试改选权限和模型不能污染下一份草稿`() = runBlocking { verifyTwoDrafts(true) }
@@ -294,11 +284,9 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
             gate.complete(Unit)
         }
     }
-
     @Test fun `上一草稿创建迟到失败不能恢复高权限到下一草稿`() = runBlocking {
         verifyLateCreationFailure(viaExisting = false)
     }
-
     @Test fun `离开已提交的草稿切往已有会话后迟到失败不能恢复高权限`() = runBlocking {
         verifyLateCreationFailure(viaExisting = true)
     }
@@ -344,7 +332,6 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
             gate.complete(Unit)
         }
     }
-
     @Test fun `权限拒绝后重启并重试仍须先确认原会话权限`() = runBlocking {
         connection.chatReply = { method, args -> reply("harness", method, args) }
         connection.harnessPresetHook = { throw RemoteRpcException("MODE_REJECTED") }
@@ -368,14 +355,10 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         assertEquals(1, calls.count { it.endpoint == "session/prompt" })
         assertFalse(calls.any { it.endpoint == "session/create" })
     }
-
-    @Test fun `Codex 恢复线程明确未发送后换连接重试保留模型与推理强度`() = runBlocking {
+    @Test fun `Codex 明确未发送后连回原会话可保留预选和后续手动改选`() = runBlocking {
         verifyCodexRetry(reselect = false)
     }
-
-    @Test fun `Codex 未受理首轮前手动改选的模型在重连后仍然生效`() = runBlocking {
-        verifyCodexRetry(reselect = true)
-    }
+    @Test fun `Codex 未受理首轮前手动改选在重连后生效`() = runBlocking { verifyCodexRetry(reselect = true) }
 
     private suspend fun verifyCodexRetry(reselect: Boolean) {
         connection.chatReply = { method, args ->
@@ -429,7 +412,7 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         connection.chatReply = { method, args -> reply(backend, method, args) }
         openPrimary(backend, session)
         val controller = requireNotNull(runtime.controller.value)
-        awaitQuick { it.snapshot.permission?.options?.isNotEmpty() == true }
+        if (backend == "harness") awaitQuick { it.snapshot.permission?.options?.isNotEmpty() == true }
         runtime.refreshModels().finish()
         runtime.hydrateWorkspaces().finish()
         controller.startThreadRefresh()?.finish() // 等启动时的远端列表同步完成，再统计新建页请求。
@@ -438,27 +421,28 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         }
         val channel = connection.channel(PRIMARY)
         val before = controller.state.value.threads
-        val from = channel.calls.size
+        val beforeDraft = channel.calls.size
         controller.createThread()
         assertTrue(controller.state.value.isDraftSession)
         assertNull(controller.state.value.activeThreadId)
         assertEquals(before, controller.state.value.threads)
         val metadata = runtime.quickControlState.value.snapshot
         assertTrue(metadata.tasks.isEmpty() && metadata.jobs.isEmpty() && metadata.agentTeam == null)
-        assertTrue(metadata.permission?.options?.any { it.value == preset } == true)
+        assertEquals(backend == "harness", metadata.permission?.options?.any { it.value == preset } == true)
         assertNull(metadata.permission?.currentPreset)
-        assertNull(runtime.workspaceContext.value.models?.selected)
+        awaitDraftDefaults(backend)
+        assertTrue(channel.calls.drop(beforeDraft).none { it.endpoint in setOf("session/create", "session/new", "thread/start") })
         val selection = RemoteModelSelection(ModelKey("chosen", backend), "high")
         assertEquals("high", runtime.workspaceContext.value.models?.efforts?.get(selection.key)?.single()?.id)
         runtime.selectModel(selection).finish()
-        runtime.selectPermissionPreset(preset).finish()
+        if (backend == "harness") runtime.selectPermissionPreset(preset).finish()
         assertEquals(selection, runtime.workspaceContext.value.models?.selected)
-        assertEquals(preset, runtime.quickControlState.value.snapshot.permission?.currentPreset)
+        assertEquals(preset.takeIf { backend == "harness" }, runtime.quickControlState.value.snapshot.permission?.currentPreset)
         withTimeout(TEST_TIMEOUT) { controller.state.first { it.catalog is Loadable.Ready } }
         val commands = (controller.state.value.catalog as Loadable.Ready).value.commands.map { it.command }
         assertTrue("\$inspect" in commands)
         if (backend != "codex") assertTrue("/inspect" in commands)
-        assertEquals(emptyList<RpcCall>(), channel.calls.drop(from))
+        val from = channel.calls.size
         controller.editDraft("first")
         controller.sendDraft()
         withTimeout(TEST_TIMEOUT) { sent.await() }
@@ -467,12 +451,27 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         assertEquals(1, calls.count { it == creation })
         assertEquals(1, calls.count { it == prompt })
         assertEquals(emptyList<RpcCall>(), channel.calls.drop(from).filter { it.endpoint in setOf("dsh/sessionHistory", "session/page") })
-        if (backend != "codex") {
-            val writes = if (backend == "pi") listOf("dsh/selectModel", "dsh/selectPermission")
-                else listOf("session/selectModel", "commands/execute")
-            writes.forEach { assertTrue(calls.indexOf(it) in (calls.indexOf(creation) + 1) until calls.indexOf(prompt)) }
-        }
+        verifyDraftWrites(backend, creation, prompt, calls)
     }
+
+    private fun verifyDraftWrites(backend: String, creation: String, prompt: String, calls: List<String>) {
+        val writes = when (backend) {
+            "harness" -> listOf("session/selectModel", "commands/execute")
+            "pi" -> listOf("dsh/selectModel")
+            else -> return
+        }
+        writes.forEach { assertTrue(calls.indexOf(it) in (calls.indexOf(creation) + 1) until calls.indexOf(prompt)) }
+    }
+
+    private suspend fun awaitDraftDefaults(backend: String) {
+        val expected = when (backend) {
+            "harness" -> RemoteModelSelection(ModelKey("base", backend))
+            "codex" -> RemoteModelSelection(ModelKey("changed", backend), "high")
+            else -> null
+        }
+        withTimeout(TEST_TIMEOUT) { runtime.workspaceContext.first { it.models != null && it.models.selected == expected } }
+    }
+
     private fun reply(backend: String, method: String, args: JsonValue.JObject): JsonValue? = when (method) {
         "session/create", "session/new" -> obj("sessionId" to created)
         "thread/start" -> obj("thread" to obj("id" to created, "cwd" to "/codex", "updatedAt" to 1, "createdAt" to 1))
@@ -485,7 +484,8 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
 
     private fun modelReply(backend: String, method: String, args: JsonValue.JObject): JsonValue? = when (method) {
         "model/list" -> obj("data" to listOf("chosen", "changed").map {
-            obj("model" to it, "supportedReasoningEfforts" to listOf(obj("reasoningEffort" to "high")))
+            obj("model" to it, "isDefault" to (it == "changed"), "defaultReasoningEffort" to "high",
+                "supportedReasoningEfforts" to listOf(obj("reasoningEffort" to "high")))
         })
         "session/modelCatalog", "dsh/sessionModels" -> obj("default" to obj("provider" to backend, "model" to "base"),
             "groups" to listOf(obj("id" to backend, "models" to listOf(obj("id" to "base"),

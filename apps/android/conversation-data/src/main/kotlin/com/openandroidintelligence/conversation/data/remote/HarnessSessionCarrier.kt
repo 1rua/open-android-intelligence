@@ -138,8 +138,11 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         val snapshot = parseHarnessQuickControl(projection.at("values"))
         val permission = snapshot.permission?.let { current ->
             // 内嵌会话目录优先，补查期间到达的控制更新不能被全局目录覆盖。
-            if (!current.supported || current.options.isNotEmpty()) retainPermissionOptions(sessionId, current)
-            else current.copy(options = readPermissionOptions(sessionId))
+            if (!current.supported || current.optionsReported) retainPermissionOptions(sessionId, current)
+            else {
+                readPermissionOptions(sessionId)
+                retainPermissionOptions(sessionId, current)
+            }
         }
         val rows = readQuickControlSessionRows()
         return snapshot.copy(permission = permission, agentTeam = enrichTeam(sessionId, snapshot.agentTeam, rows))
@@ -261,6 +264,7 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         if (!harnessPresetId.matches(preset)) {
             throw RemoteSessionException("REMOTE_INVALID_PERMISSION_PRESET", deliveryOutcome = RemoteDeliveryOutcome.NOT_SENT)
         }
+        requirePermissionOption(sessionId, preset)
         val result = invoke("commands/execute", obj("agentId" to sessionId, "line" to "/permission $preset",
             "submittedAttachments" to emptyList<Any>())).at("result")
             ?: throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
@@ -277,13 +281,23 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         return permission.copy(currentPreset = confirmed)
     }
 
+    private suspend fun requirePermissionOption(sessionId: String, preset: String) {
+        val available = permissionOptionsBySession[sessionId]
+            ?: readQuickControlSnapshot(sessionId).permission?.options
+            ?: readPermissionOptions(sessionId)
+        if (available.none { it.value == preset }) {
+            throw RemoteSessionException("REMOTE_INVALID_PERMISSION_PRESET", deliveryOutcome = RemoteDeliveryOutcome.NOT_SENT)
+        }
+    }
+
     private fun retainPermissionOptions(sessionId: String, permission: SessionPermissionState?): SessionPermissionState? {
         if (permission == null) return null
-        if (permission.options.isNotEmpty()) {
+        if (permission.optionsReported) {
             permissionOptionsBySession[sessionId] = permission.options
             return permission
         }
-        return permission.copy(options = permissionOptionsBySession[sessionId].orEmpty())
+        val options = permissionOptionsBySession[sessionId] ?: return permission
+        return permission.copy(options = options, optionsReported = true)
     }
 
     private suspend fun <T> optionalHarnessEndpoint(call: suspend () -> T): T? = try {
@@ -376,7 +390,6 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     internal suspend fun modelDirectory(): RemoteModelCatalog {
         val directory = invoke("session/modelCatalog")
         val defaultSelection = directory.at("default").harnessSelectionOrNull()
-            ?: throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
         val catalog = parseModelCatalog(directory)
         val repeatedNames = catalog.models.groupingBy { it.displayName }.eachCount()
         val options = catalog.models.map { option ->
