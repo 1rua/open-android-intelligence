@@ -101,6 +101,10 @@ internal class AcpModeControl(
         record(id, modes, order)
     }
 
+    /** 空白草稿只借用可选目录，旧会话当前模式不能用于草稿。 */
+    fun draftPermission(modes: JsonValue, methods: AcpMethods): SessionPermissionState =
+        AcpSessionPermission(options = Reported(modes.nativeModes().options)).permission(methods)
+
     fun accept(id: String, frame: JsonValue) {
         if (frame.text("method") != "session/update") return
         val params = frame.at("params") ?: return

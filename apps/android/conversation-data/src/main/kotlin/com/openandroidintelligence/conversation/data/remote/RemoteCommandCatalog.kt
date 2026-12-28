@@ -6,14 +6,6 @@ import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.CommandTrigger
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.JsonValue
-import kotlin.coroutines.AbstractCoroutineContextElement
-import kotlin.coroutines.CoroutineContext
-import kotlinx.coroutines.currentCoroutineContext
-
-/** 草稿没有可回退的会话现场，权限拒绝必须交给工作台重试。 */
-internal class DraftCommandRead : AbstractCoroutineContextElement(Key) {
-    companion object Key : CoroutineContext.Key<DraftCommandRead>
-}
 
 /** 触发符属于命令身份。同名的斜杠命令与技能互不覆盖。 */
 internal object RemoteCommandCatalog {
@@ -65,10 +57,9 @@ internal object RemoteCommandCatalog {
         return body
     }
 
-    /** 旧宿主可单独缺少命令或技能扩展。草稿读取 ACP 会话目录时仍须报告真实拒绝。 */
-    private suspend fun unavailable(method: String, code: String?) = code in missingMethods ||
-        code == "METHOD_NOT_ALLOWED" && (method == "skills/list" || method == "commands/list" ||
-            currentCoroutineContext()[DraftCommandRead] == null)
+    /** 旧宿主可单独缺少命令或技能扩展。已声明的接口由载体直接调用并报告拒绝。 */
+    private fun unavailable(method: String, code: String?) = code in missingMethods ||
+        code == "METHOD_NOT_ALLOWED" && method in setOf("skills/list", "commands/list", ACP_SESSION_COMMANDS)
 
     /** 草稿仅缺失扩展方法时降级，鉴权、传输和目录格式错误继续交给调用方。 */
     suspend fun optional(method: String, read: suspend () -> AgentCommandCatalog): AgentCommandCatalog = try {

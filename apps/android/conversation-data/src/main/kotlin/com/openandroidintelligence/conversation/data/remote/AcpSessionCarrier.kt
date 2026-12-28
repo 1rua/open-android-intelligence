@@ -17,7 +17,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.catch
@@ -209,6 +208,22 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot =
         SessionQuickControlSnapshot(permission = readPermissionState(sessionId))
 
+    /** 隔离历史不会通过宿主的会话控制权限检查，也不会接管现有会话。 */
+    internal suspend fun draftHistoryMetadata(workspace: RemoteWorkspace, sessionId: String): JsonValue {
+        requireWorkspaceConnection(workspace)
+        val params = obj("sessionId" to sessionId, "backend" to backend, "workspacePath" to workspace.path, "maxMessages" to 1)
+        val result = RemoteCommandCatalog.checkedReply(call("dsh/sessionHistory", params,
+            transfer = "agent.acp.transfer.v1" in channel.capabilities))
+        result.requiredArray("events")
+        return obj("commands" to result.at("commands"), "models" to result.at("models"), "modes" to result.at("modes"))
+    }
+
+    internal suspend fun draftHistoryPermission(value: JsonValue): SessionPermissionState? {
+        val modes = value.at("modes")?.takeUnless { it == JsonValue.JNull } ?: return null
+        if (baseCapabilities.isEmpty()) return null
+        return permissions.draftPermission(modes, negotiateMethods())
+    }
+
     private suspend fun readPermissionState(sessionId: String): SessionPermissionState {
         if (baseCapabilities.isEmpty()) return unsupportedAcpPermission
         negotiateMethods()
@@ -361,8 +376,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override suspend fun commands(sessionId: String?): AgentCommandCatalog {
         if (sessionId == null || SessionCapability.COMMANDS !in capabilities) return RemoteCommandCatalog.empty
         val catalog = catalog(sessionId)
-        // 草稿可能先于权限面板读取目录，复用同一次协商，区分接口缺失和真实拒绝。
-        val methods = if (currentCoroutineContext()[DraftCommandRead] != null) negotiateMethods() else permissions.methods
+        val methods = permissions.methods
         if (methods?.sessionCommands == false) return catalog.snapshots.value
         val order = catalog.beginRead()
         suspend fun query(): AgentCommandCatalog {

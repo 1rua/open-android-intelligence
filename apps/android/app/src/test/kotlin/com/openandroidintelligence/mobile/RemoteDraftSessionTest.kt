@@ -431,7 +431,8 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         assertEquals(backend == "harness", metadata.permission?.options?.any { it.value == preset } == true)
         assertNull(metadata.permission?.currentPreset)
         awaitDraftDefaults(backend)
-        assertTrue(channel.calls.drop(beforeDraft).none { it.endpoint in setOf("session/create", "session/new", "thread/start") })
+        assertTrue(channel.calls.drop(beforeDraft).none { it.endpoint in setOf("session/create", "session/new", "thread/start",
+            "dsh/sessionCommands", "dsh/sessionModels", "dsh/sessionModes") })
         val selection = RemoteModelSelection(ModelKey("chosen", backend), "high")
         assertEquals("high", runtime.workspaceContext.value.models?.efforts?.get(selection.key)?.single()?.id)
         runtime.selectModel(selection).finish()
@@ -453,7 +454,6 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         assertEquals(emptyList<RpcCall>(), channel.calls.drop(from).filter { it.endpoint in setOf("dsh/sessionHistory", "session/page") })
         verifyDraftWrites(backend, creation, prompt, calls)
     }
-
     private fun verifyDraftWrites(backend: String, creation: String, prompt: String, calls: List<String>) {
         val writes = when (backend) {
             "harness" -> listOf("session/selectModel", "commands/execute")
@@ -462,7 +462,6 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         }
         writes.forEach { assertTrue(calls.indexOf(it) in (calls.indexOf(creation) + 1) until calls.indexOf(prompt)) }
     }
-
     private suspend fun awaitDraftDefaults(backend: String) {
         val expected = when (backend) {
             "harness" -> RemoteModelSelection(ModelKey("base", backend))
@@ -471,7 +470,6 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         }
         withTimeout(TEST_TIMEOUT) { runtime.workspaceContext.first { it.models != null && it.models.selected == expected } }
     }
-
     private fun reply(backend: String, method: String, args: JsonValue.JObject): JsonValue? = when (method) {
         "session/create", "session/new" -> obj("sessionId" to created)
         "thread/start" -> obj("thread" to obj("id" to created, "cwd" to "/codex", "updatedAt" to 1, "createdAt" to 1))
@@ -481,8 +479,10 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         "dsh/sessionCommands" -> obj("commands" to listOf(obj("name" to "inspect"), obj("name" to "\$inspect")))
         else -> modelReply(backend, method, args)
     }
-
     private fun modelReply(backend: String, method: String, args: JsonValue.JObject): JsonValue? = when (method) {
+        "dsh/sessionHistory" -> if (backend == "pi") obj("events" to emptyList<Any>(),
+            "commands" to listOf(obj("name" to "inspect"), obj("name" to "\$inspect")),
+            "models" to modelReply(backend, "dsh/sessionModels", args)) else null
         "model/list" -> obj("data" to listOf("chosen", "changed").map {
             obj("model" to it, "isDefault" to (it == "changed"), "defaultReasoningEffort" to "high",
                 "supportedReasoningEfforts" to listOf(obj("reasoningEffort" to "high")))

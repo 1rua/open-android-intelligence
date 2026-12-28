@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.AgentEndpoint
+import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
@@ -10,9 +11,44 @@ import kotlin.test.assertFailsWith
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class RemoteDraftCommandFallbackTest : RemoteRepositoryFixture() {
+    @Test fun `ACP 空白草稿从隔离历史取目录且不认领旧会话`() = runTest {
+        val host = AcpHost(listOf("dsh/sessionCommands", "dsh/sessionModes", "session/set_mode"))
+        host.history = {
+            obj("events" to emptyList<JsonValue>(), "commands" to listOf(obj("name" to "inspect")),
+                "models" to obj("current" to obj("provider" to "hermes", "model" to "old"),
+                    "groups" to listOf(obj("id" to "hermes", "models" to listOf(obj("id" to "chosen"))))),
+                "modes" to obj("currentModeId" to "old", "availableModes" to listOf(obj("id" to "review", "name" to "审阅"))))
+        }
+        val repo = RemoteConversationRepository(AcpSessionCarrier(host, "hermes"), host.workspace, backgroundScope, { null })
+        try {
+            repo.listConversations(scope, PageRequest())
+            assertEquals("/inspect", repo.commandCatalog.get("work", "zh-CN", null).commands.single().command)
+            repo.prewarmDraftModels()
+            repo.prewarmDraftPermission()
+            assertEquals(listOf("chosen"), repo.metadata.draftModels?.models?.map { it.key.modelId })
+            assertEquals(listOf("review"), repo.metadata.draftPermission?.options?.map { it.value })
+            assertNull(repo.metadata.draftModels?.selected)
+            assertNull(repo.metadata.draftPermission?.currentPreset)
+            assertEquals(listOf("dsh/sessionList", "dsh/sessionHistory", "initialize"), host.calls)
+            // 显式打开真实会话后，新目录覆盖冷草稿借用的旧目录，当前模型仍不外泄。
+            host.models = {
+                obj("current" to obj("provider" to "hermes", "model" to "fresh"),
+                    "groups" to listOf(obj("id" to "hermes", "models" to listOf(obj("id" to "fresh")))))
+            }
+            repo.modelCatalog(RemoteLocalIds.encode("own"))
+            repo.prewarmDraftModels()
+            assertEquals(listOf("fresh"), repo.metadata.draftModels?.models?.map { it.key.modelId })
+            assertNull(repo.metadata.draftModels?.selected)
+            assertEquals("dsh/sessionModels", host.calls.last())
+        } finally {
+            repo.close()
+        }
+    }
+
     @Test fun `无缓存 Codex 草稿在旧宿主缺少技能扩展时返回空目录`() = runTest {
         for (code in listOf("METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND")) {
             verifyCatalog("codex", "skills/list", code, emptyList())
@@ -26,34 +62,36 @@ class RemoteDraftCommandFallbackTest : RemoteRepositoryFixture() {
         }
     }
 
-    @Test fun `ACP 明确未声明命令方法时空白草稿无需调用旧宿主`() = runTest {
+    @Test fun `ACP 空白草稿首次目录为空时重新打开命令可读到新目录`() = runTest {
         val host = AcpHost(emptyList())
         val carrier = AcpSessionCarrier(host, "hermes")
         val repo = RemoteConversationRepository(carrier, host.workspace, backgroundScope, { null })
         try {
             repo.listConversations(scope, PageRequest())
             assertEquals(emptyList<String>(), repo.commandCatalog.get("work", "zh-CN", null).commands.map { it.command })
-            assertEquals(listOf("dsh/sessionList", "initialize"), host.calls)
+            assertEquals(listOf("dsh/sessionList", "dsh/sessionHistory"), host.calls)
+            host.history = { obj("events" to emptyList<JsonValue>(), "commands" to listOf(obj("name" to "inspect"))) }
+            assertEquals(listOf("/inspect"), repo.commandCatalog.forInput("work", "zh-CN", null).commands.map { it.command })
+            assertEquals(listOf("dsh/sessionList", "dsh/sessionHistory", "dsh/sessionHistory"), host.calls)
         } finally {
             repo.close()
         }
     }
 
-    @Test fun `ACP 已声明命令接口时拒绝超时和格式错误均可见且允许重试`() = runTest {
+    @Test fun `ACP 隔离历史拒绝超时和目录格式错误均可见且允许重试`() = runTest {
         val host = AcpHost(listOf("dsh/sessionCommands"))
         val carrier = AcpSessionCarrier(host, "hermes")
         val repo = RemoteConversationRepository(carrier, host.workspace, backgroundScope, { null })
         try {
             repo.listConversations(scope, PageRequest())
-            carrier.readQuickControlSnapshot("own")
             suspend fun read() = repo.commandCatalog.get("work", "zh-CN", null).commands.map { it.command }
             for (code in listOf("METHOD_NOT_ALLOWED", "RPC_TIMEOUT")) {
-                host.reply = { throw RemoteRpcException(code) }
+                host.history = { throw RemoteRpcException(code) }
                 assertEquals(code, assertFailsWith<RemoteRpcException> { read() }.code)
             }
-            host.reply = { obj("commands" to "invalid") }
+            host.history = { obj("events" to emptyList<JsonValue>(), "commands" to "invalid") }
             assertEquals("REMOTE_INVALID_COMMAND_CATALOG", assertFailsWith<RemoteSessionException> { read() }.code)
-            host.reply = { obj("commands" to listOf(obj("name" to "inspect"))) }
+            host.history = { obj("events" to emptyList<JsonValue>(), "commands" to listOf(obj("name" to "inspect"))) }
             assertEquals(listOf("/inspect"), read())
         } finally {
             repo.close()
@@ -67,6 +105,8 @@ class RemoteDraftCommandFallbackTest : RemoteRepositoryFixture() {
         override val capabilities = setOf("agent.acp.v1", "agent.acp.hermes.v1")
         val calls = mutableListOf<String>()
         var reply: () -> JsonValue = { throw RemoteRpcException("METHOD_NOT_ALLOWED") }
+        var history: () -> JsonValue = { obj("events" to emptyList<JsonValue>()) }
+        var models: () -> JsonValue = { error("空白草稿不能主动查询旧会话模型") }
 
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
             val name = params.requiredText("method")
@@ -75,6 +115,8 @@ class RemoteDraftCommandFallbackTest : RemoteRepositoryFixture() {
                 "dsh/sessionList" -> obj("items" to listOf(obj("conversationId" to "own")))
                 "initialize" -> obj("capabilities" to obj("methods" to methods))
                 "dsh/sessionCommands" -> reply()
+                "dsh/sessionHistory" -> history()
+                "dsh/sessionModels" -> models()
                 else -> error(name)
             }
         }

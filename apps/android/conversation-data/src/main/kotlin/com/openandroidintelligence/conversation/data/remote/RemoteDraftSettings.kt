@@ -11,6 +11,7 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcSendGuard
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -327,6 +328,7 @@ internal suspend fun RemoteConversationRepository.recentSession(): RemoteSession
 /** 优先读取独立的新会话默认。现有会话只提供草稿可复用的目录。 */
 suspend fun RemoteConversationRepository.prewarmDraftModels() {
     if (metadata.hasDraftModelDirectory) return
+    if (carrier is AcpSessionCarrier) return prewarmAcpDraftModels()
     val catalog = when (carrier) {
         is CodexSessionCarrier -> carrier.modelDirectory()
         is HarnessSessionCarrier -> carrier.modelDirectory()
@@ -339,12 +341,24 @@ suspend fun RemoteConversationRepository.prewarmDraftModels() {
     metadata.rememberDraftModels(catalog)
 }
 
+private suspend fun RemoteConversationRepository.prewarmAcpDraftModels() {
+    if (metadata.cachedDraftModels != null) return
+    val catalog = commands.withAcpDraftHistory(recentSession()) { history ->
+        val models = history.at("models") as? JsonValue.JObject ?: return@withAcpDraftHistory null
+        parseModelCatalog(JsonValue.JObject(models.fields - setOf("current", "default")))
+    } ?: return
+    current()
+    // 若真实会话已返回新目录，迟到的隔离历史不能覆盖它。
+    if (metadata.cachedDraftModels == null) metadata.rememberModels(catalog)
+}
+
 suspend fun RemoteConversationRepository.prewarmDraftPermission() {
     if (metadata.draftPermission != null) return
     val row = recentSession()
     current()
     if (metadata.draftPermission != null) return
     val permission = when {
+        carrier is AcpSessionCarrier -> commands.withAcpDraftHistory(row) { carrier.draftHistoryPermission(it) }
         row != null -> carrier.readQuickControlSnapshot(row.id).permission
         carrier is HarnessSessionCarrier -> SessionPermissionState(options = carrier.fetchPermissionOptions(), supported = true)
         else -> null

@@ -310,22 +310,22 @@ class RemoteCommandCatalogTest {
         try {
             host.sessionsByPath["/work"] = listOf("own")
             repo.listConversations(conversationScope, PageRequest())
-            host.onCommands = {
-                assertEquals("own", it.text("sessionId"))
+            host.onDraftHistory = {
+                assertEquals(obj("sessionId" to "own", "workspacePath" to "/work", "backend" to "hermes", "maxMessages" to 1), it)
                 gate.await()
-                obj("commands" to listOf(obj("name" to "inspect"), obj("name" to "\$build")))
+                obj("events" to emptyList<JsonValue>(), "commands" to listOf(obj("name" to "inspect"), obj("name" to "\$build")))
             }
             val observed = async { repo.commandCatalog.observe("work", null).first() }
             val fetched = async { repo.commandCatalog.get("work", "zh-CN", null) }
             runCurrent()
-            assertEquals(listOf("dsh/sessionList", "initialize", "dsh/sessionCommands"), host.calls)
+            assertEquals(listOf("dsh/sessionList", "dsh/sessionHistory"), host.calls)
             assertEquals(false, fetched.isCompleted)
             assertEquals(0L, testScheduler.currentTime)
             gate.complete(Unit)
             assertEquals(observed.await(), fetched.await())
             assertEquals(listOf("/inspect", "\$build"), observed.await().commands.map { it.command })
             assertEquals(observed.await(), repo.commandCatalog.get("work", "zh-CN", null))
-            assertEquals(3, host.calls.size)
+            assertEquals(2, host.calls.size)
         } finally {
             gate.complete(Unit)
             repo.close()
@@ -339,11 +339,11 @@ class RemoteCommandCatalogTest {
             host.sessionsByPath["/work"] = listOf("own")
             repo.listConversations(conversationScope, PageRequest())
             for (code in listOf("RPC_TIMEOUT", "METHOD_NOT_ALLOWED")) {
-                host.onCommands = { throw RemoteRpcException(code) }
+                host.onDraftHistory = { throw RemoteRpcException(code) }
                 val error = runCatching { repo.commandCatalog.get("work", "zh-CN", null) }.exceptionOrNull()
                 assertEquals(code, (error as? RemoteRpcException)?.code)
             }
-            host.onCommands = { obj("commands" to listOf(obj("name" to "inspect"))) }
+            host.onDraftHistory = { obj("events" to emptyList<JsonValue>(), "commands" to listOf(obj("name" to "inspect"))) }
             assertEquals("/inspect", repo.commandCatalog.get("work", "zh-CN", null).commands.single().command)
         } finally {
             repo.close()
@@ -449,10 +449,10 @@ class RemoteCommandCatalogTest {
         val sessionStreams = mutableMapOf<String, String>()
         var onCommands: suspend (JsonValue) -> JsonValue = { throw RemoteRpcException("METHOD_NOT_ALLOWED") }
         var history = obj("events" to emptyList<JsonValue>())
+        var onDraftHistory: suspend (JsonValue) -> JsonValue = { history }
         var codexResult: JsonValue? = null
         var lastCodexParams: JsonValue? = null
         var onNew: suspend (JsonValue) -> JsonValue = { error("未配置会话创建响应") }
-
         suspend fun announce(streamSession: String, frameSession: String, vararg commands: String) =
             announceOnStream("session:$streamSession", frameSession, *commands)
 
@@ -488,13 +488,13 @@ class RemoteCommandCatalogTest {
                 "initialize" -> obj("capabilities" to obj())
                 "session/new" -> onNew(args)
                 "dsh/sessionCommands" -> onCommands(args)
+                "dsh/sessionHistory" -> onDraftHistory(args)
                 "dsh/sessionList" -> obj("items" to sessionsByPath[args.text("path")].orEmpty().map {
                     obj("conversationId" to it)
                 })
                 else -> error("非预期的 ACP 方法")
             }
         }
-
         override suspend fun close() = Unit
     }
 }
