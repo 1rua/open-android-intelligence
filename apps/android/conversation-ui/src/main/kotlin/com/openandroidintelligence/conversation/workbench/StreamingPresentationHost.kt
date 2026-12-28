@@ -115,16 +115,17 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         }
         syncReplyIdentity(incoming, upgraded)
         acceptedReply = incoming
+        val wasReturning = returning
         returning = false
         val state = requireNotNull(engine)
         if (generation.isActiveExecution()) generationOwner = TimelineReplyIdentity(incoming)
-        val streaming = incoming.isStreaming && !isReplyTerminal(incoming, entries, generation)
+        val terminal = incoming.hasConfirmedReplyTerminal(entries, generation, generationOwner)
+        val streaming = incoming.isStreaming && !terminal
         sourceStart = source.start(incoming)
         val advance = state.update(incoming.text, metadata.revision, metadata.origin,
             streaming, now, revealFromOffset = sourceStart, snapshotTextLength = metadata.snapshotTextLength,
             resume = metadata.resumeOffset != null)
-        publish(state, advance)
-        refreshHasPending()
+        publish(state, state.finishLiveReply(advance, terminal, metadata, wasReturning))
         rememberAll(entries)
     }
 
@@ -172,18 +173,6 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
             frame = null
         }
         currentIdentity = identity
-    }
-
-    private fun isReplyTerminal(entry: TimelineEntry, entries: List<TimelineEntry>, generation: GenerationState?): Boolean {
-        if (entry.executionGenerationState?.isTerminal() == true) return true
-        if (entry.generationId != null && entries.any {
-                it.generationId == entry.generationId && it.executionGenerationState?.isTerminal() == true
-            }
-        ) return true
-        // 全局终态只结束此前确实观察到的同一份正在生成的正文。
-        return generation?.isTerminal() == true && generationOwner?.let {
-            it.matchesMessage(entry) || it.isUpgrade(entry)
-        } == true
     }
 
     internal fun advance(now: Long) {

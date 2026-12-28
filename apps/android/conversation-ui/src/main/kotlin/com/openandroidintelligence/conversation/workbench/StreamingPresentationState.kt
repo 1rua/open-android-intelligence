@@ -56,6 +56,13 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         return StreamingRevealAdvance(previous, end, corrected = true)
     }
 
+    /** 宿主已结束本轮，剩余正文立即显示，不为积压的旧字补震。 */
+    internal fun finish(): StreamingRevealAdvance {
+        terminal = true
+        streaming = false
+        return moveToReadOffset(receivedText.length).copy(corrected = true)
+    }
+
     fun update(
         text: String,
         revision: Long,
