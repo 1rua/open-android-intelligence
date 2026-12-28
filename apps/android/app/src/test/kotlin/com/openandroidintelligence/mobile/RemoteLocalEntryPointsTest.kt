@@ -155,7 +155,7 @@ class RemoteLocalEntryPointsTest {
             SessionModelOption(last, "Extra", "提供商甲"),
         )
         val chosen = mutableListOf<RemoteModelSelection>()
-        val selector = buildComposerModelSelectorState(RemoteModelCatalog(models, emptyMap()), false, chosen::add)
+        val selector = buildComposerModelSelectorState(RemoteModelCatalog(models, emptyMap()), false, onSelect = chosen::add)
         openModels(selector)
         val heading = SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
         compose.onNodeWithText("提供商甲").assertIsDisplayed().assert(heading)
@@ -174,7 +174,7 @@ class RemoteLocalEntryPointsTest {
         val models = listOf(SessionModelOption(first, "Shared"), SessionModelOption(second, "Shared"))
         val chosen = mutableListOf<RemoteModelSelection>()
         val catalog = RemoteModelCatalog(models, emptyMap(), RemoteModelSelection(second))
-        openModels(buildComposerModelSelectorState(catalog, false, chosen::add))
+        openModels(buildComposerModelSelectorState(catalog, false, onSelect = chosen::add))
         val entries = compose.onAllNodes(hasText("Shared") and hasAnyAncestor(isPopup()))
         entries[1].assertIsSelected()
         entries[0].assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton))
