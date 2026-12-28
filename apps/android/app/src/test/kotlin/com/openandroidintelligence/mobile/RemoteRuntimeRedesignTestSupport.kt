@@ -112,7 +112,6 @@ abstract class RemoteRuntimeRedesignTestSupport {
             Dispatchers.resetMain()
         }
     }
-
     private fun buildRuntime(coldStart: Boolean = false): RemoteRuntime {
         return RemoteRuntime(
             context = context,
@@ -422,7 +421,8 @@ abstract class RemoteRuntimeRedesignTestSupport {
             owner.chatReply?.invoke(method, args)?.let { return it }
             return when (method) {
                 "project/list" -> obj("data" to listOf(obj("id" to "codex-workspace", "roots" to listOf(obj("path" to "/codex")))))
-                "thread/list" -> obj("data" to listOf(obj("id" to CODEX_SESSION, "name" to "Codex", "cwd" to "/codex", "createdAt" to 1, "updatedAt" to 10)))
+                "thread/list" -> obj("data" to listOf(obj("id" to CODEX_SESSION, "name" to "Codex", "cwd" to "/codex",
+                    "createdAt" to 1, "updatedAt" to 10)).filterNot { JsonFields.bool(args, "archived") == true })
                 "dsh/sessionHistory" -> obj("cursor" to 0, "records" to emptyList<Any>(), "hasMore" to false)
                 "model/list" -> obj("data" to emptyList<Any>())
                 "thread/read" -> obj("thread" to obj("id" to CODEX_SESSION))

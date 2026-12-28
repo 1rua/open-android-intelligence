@@ -388,8 +388,9 @@ internal abstract class RemoteConnectionFixture {
         }
 
         private fun threadList(params: JsonValue.JObject): JsonValue {
+            val nested = JsonFields.obj(JsonFields.field(params, "params"))
+            if (JsonFields.bool(nested, "archived") == true) return Json.of(mapOf("data" to emptyList<Any>()))
             return if (owner.codexThreadPages.isNotEmpty()) {
-                val nested = JsonFields.obj(JsonFields.field(params, "params"))
                 val cursor = nested?.let { JsonFields.string(it, "cursor") }
                 val (items, nextCursor) = owner.codexThreadPages[cursor] ?: (emptyList<Map<String, Any>>() to null)
                 Json.of(

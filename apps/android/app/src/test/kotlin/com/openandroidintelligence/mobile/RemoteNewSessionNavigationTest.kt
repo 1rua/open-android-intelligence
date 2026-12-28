@@ -142,16 +142,23 @@ class RemoteNewSessionNavigationTest {
                 "cursor" to 0, "records" to emptyList<Any>(), "hasMore" to false))
             "codex.app.call" -> when (JsonFields.string(params, "method")) {
                 // 固定上游 Codex 会话可先创建且可用，尚未持久化时 thread/list 仍只有旧目录。
-                "thread/list" -> objectValue("data" to published.map(::thread)).also { calls += "list" }
-                "thread/start" -> {
-                    val id = if (++creations == 1) "new" else "new-$creations"
-                    calls += "create:$id"
-                    createGate?.await()
-                    objectValue("thread" to thread(id))
-                }
+                "thread/list" -> threadList(params)
+                "thread/start" -> createThread()
                 else -> error("夹具未声明的 Codex 调用")
             }
             else -> error("夹具未声明的 RPC 调用")
+        }
+        private suspend fun createThread(): JsonValue {
+            val id = if (++creations == 1) "new" else "new-$creations"
+            calls += "create:$id"
+            createGate?.await()
+            return objectValue("thread" to thread(id))
+        }
+        private fun threadList(params: JsonValue.JObject): JsonValue {
+            val args = JsonFields.obj(JsonFields.field(params, "params"))
+            if (JsonFields.bool(args, "archived") == true) return objectValue("data" to emptyList<Any>())
+            calls += "list"
+            return objectValue("data" to published.map(::thread))
         }
         override suspend fun close() = Unit
         private fun thread(id: String) = objectValue("id" to id, "name" to if (id == "new") "新会话" else "旧会话",

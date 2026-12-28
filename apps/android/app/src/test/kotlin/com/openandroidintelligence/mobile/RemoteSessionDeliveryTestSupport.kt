@@ -361,7 +361,9 @@ abstract class RemoteSessionDeliveryTestSupport {
 
         private fun directory(method: String?, params: JsonValue.JObject?): JsonValue = when (method) {
             "project/list" -> obj("data" to listOf(obj("id" to "workspace", "name" to "工作区", "roots" to listOf(obj("path" to "/workspace")))))
-            "thread/list" -> obj("data" to listOf(obj("id" to native, "name" to "已有会话标题", "cwd" to "/workspace"),
+            // 这两个用来测试实时投递的会话都属于活动目录。
+            "thread/list" -> if (JsonFields.bool(params, "archived") == true) obj("data" to emptyList<Any>())
+            else obj("data" to listOf(obj("id" to native, "name" to "已有会话标题", "cwd" to "/workspace"),
                 obj("id" to "other-thread", "name" to "另一个会话", "cwd" to "/workspace")))
             "thread/start" -> obj("thread" to obj("id" to assistantNative))
             "thread/read", "thread/resume" -> obj("thread" to obj("id" to (JsonFields.string(params, "threadId") ?: native)))

@@ -432,6 +432,8 @@ class RemoteWorkbenchRecoveryUiTest : RemoteWorkspaceUiFixture() {
                     createdSessions += sid
                     mapOf("sessionId" to sid, "title" to "会话$idx", "createdAt" to idx.toLong(), "updatedAt" to idx.toLong())
                 }
+                // 模拟电脑确认新会话的可写目录，重开后仍须从远端核验预选。
+                "permissionPresets/catalog" -> mapOf("options" to listOf(mapOf("value" to "read-only"), mapOf("value" to "workspace-write")))
                 "commands/execute" -> {
                     val sid = JsonFields.string(args, "agentId")!!
                     val line = JsonFields.string(args, "line")!!

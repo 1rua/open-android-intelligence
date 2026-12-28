@@ -408,6 +408,8 @@ class EncryptedRemoteAttachmentRecoveryTest {
                     this@EncryptedDraftHarness.events += "model:$sid:${JsonFields.string(request, "model")}"
                     mapOf("selected" to request)
                 }
+                // 模拟电脑确认新会话的可写目录，重开后仍须从远端核验预选。
+                "permissionPresets/catalog" -> mapOf("options" to listOf(mapOf("value" to "read-only"), mapOf("value" to "workspace-write")))
                 "commands/execute" -> {
                     val sid = JsonFields.string(args, "agentId")!!
                     val line = JsonFields.string(args, "line")!!
