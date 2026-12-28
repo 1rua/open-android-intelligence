@@ -37,6 +37,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
     private var lastFrameNanos: Long? = null
     private var terminal = false
     private val catchUp = ReplyCatchUp()
+    private var previousLiveEnd = 0
     private val boundaries = mutableListOf(0)
     private val sources = ArrayDeque<SourceRange>()
     private data class SourceRange(val start: Int, var end: Int, val live: Boolean)
@@ -93,7 +94,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         // 合并帧中的实时后缀仍按原始来源判断触觉，已读部分只作为起点。
         val startRecovery = resume && !enrolled
         val restoredEnd = restoredBoundary(origin, newerRevision, snapshotTextLength, oldText.length, revealFromOffset, startRecovery)
-        recordArrival(nowNanos, oldText.length, restoredEnd)
+        recordArrival(nowNanos, oldText.length, restoredEnd, origin)
         if (restoredEnd > 0) {
             return receiveRestoredText(origin, restoredEnd, revealFromOffset, nowNanos, startRecovery,
                 isRetiredUpdate(streaming, oldText.length))
@@ -101,10 +102,13 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         return advanceAppend(origin, oldText.length, oldOffset, revealFromOffset, nowNanos)
     }
 
-    private fun recordArrival(now: Long, previousLength: Int, restoredEnd: Int) {
+    private fun recordArrival(now: Long, previousLength: Int, restoredEnd: Int, origin: StreamPresentationOrigin) {
         // 已追上时，新一批从到达时间开始，避免把等待网络的时间算进播放。
         if (revealOffset == previousLength) lastFrameNanos = now
         catchUp.received(now, streaming && restoredEnd == 0)
+        // 下一批已到时，上一批实时正文最迟在下一帧显示完。历史补文仍沿用续读节奏。
+        val liveAppend = streaming && origin == StreamPresentationOrigin.LIVE && restoredEnd == 0
+        previousLiveEnd = if (liveAppend && sources.firstOrNull()?.live == true) boundaries[boundaryFloor(previousLength)] else 0
     }
 
     private fun isRetiredUpdate(live: Boolean, previousLength: Int) = terminal && live && previousLength == revealOffset
@@ -224,7 +228,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         val remaining = boundaryFloor(safeEnd) - startIndex
         if (remaining <= 0) return StreamingRevealAdvance(oldOffset, oldOffset)
         val count = catchUp.next(remaining, previous, nowNanos)
-        return revealTo(boundaries[startIndex + count], oldOffset)
+        return revealTo(maxOf(boundaries[startIndex + count], previousLiveEnd), oldOffset)
     }
 
     private fun revealTo(end: Int, start: Int): StreamingRevealAdvance {
