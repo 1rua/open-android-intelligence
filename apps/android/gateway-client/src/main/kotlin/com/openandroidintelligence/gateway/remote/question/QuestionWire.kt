@@ -5,11 +5,13 @@ import com.openandroidintelligence.conversation.model.AgentQuestionAnswer
 import com.openandroidintelligence.conversation.model.AgentQuestionForm
 import com.openandroidintelligence.conversation.model.AgentQuestionItem
 import com.openandroidintelligence.conversation.model.AgentQuestionOption
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure
 import com.openandroidintelligence.gateway.remote.rpc.remoteOperation
 import com.openandroidintelligence.gateway.remote.runtime.obj
+import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
 
@@ -24,6 +26,19 @@ internal const val CODEX_USER_INPUT = "item/tool/requestUserInput"
 fun isStructuredQuestionMethod(method: String?): Boolean = when (method) {
     "cursor/ask_question", "session/ask_question", "ask_question", "user-questions/request", CODEX_USER_INPUT -> true
     else -> false
+}
+
+/** 工具参数仅供展开记录时查阅。截断或非结构化参数保留原详情，不能生成可提交的请求。 */
+fun readQuestionToolRecord(method: String, arguments: String): AgentQuestionForm? {
+    if (!isStructuredQuestionMethod(method) && method != "request_user_input") return null
+    val body = try {
+        Json.parse(arguments)
+    } catch (failure: IllegalArgumentException) {
+        // 不记录题目、参数或解析器返回的原文。
+        GatewayLog.protocolEvidence("question.record", mapOf("exception" to failure.javaClass.simpleName))
+        return null
+    }
+    return decodeQuestionForm(body, QuestionDialect.ACP)
 }
 
 /** 至少有一个会话标识，且同时携带两个标识时必须一致。 */

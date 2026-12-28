@@ -124,7 +124,7 @@ fun CommandAutocompletePopup(
         is Loadable.Failed -> stringResource(UiR.string.conv_command_menu_catalog_failed, catalogState.code)
         is Loadable.Ready -> null
     }
-    val retryAvailable = (catalogState as? Loadable.Failed)?.retryable == true
+    val retryAvailable = catalogState is Loadable.Empty || (catalogState as? Loadable.Failed)?.retryable == true
     CommandAutocompletePopup(
         commands = commands,
         query = query,

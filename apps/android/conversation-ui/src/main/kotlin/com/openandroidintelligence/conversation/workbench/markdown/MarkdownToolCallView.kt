@@ -32,6 +32,7 @@ import com.openandroidintelligence.conversation.components.rememberExpandChevron
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
+import com.openandroidintelligence.gateway.remote.question.readQuestionToolRecord
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
 import com.openandroidintelligence.ui.resources.R as UiR
@@ -139,6 +140,7 @@ private fun ToolCallDetails(block: TimelineBlock.ToolCallBlock, status: ToolCall
                 ),
             verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
         ) {
+            QuestionToolRecord(block)
             ToolCallCommand(block)
             if (summary != null) {
                 Text(
@@ -149,6 +151,20 @@ private fun ToolCallDetails(block: TimelineBlock.ToolCallBlock, status: ToolCall
             }
             ToolCallOutput(block, status)
         }
+    }
+}
+
+/** 不把工具记录加入待答列表。原生回传仍由同一会话的问答卡片独立处理。 */
+@Composable
+private fun QuestionToolRecord(block: TimelineBlock.ToolCallBlock) {
+    val form = remember(block.toolName, block.command) {
+        readQuestionToolRecord(block.toolName, block.command)
+    } ?: return
+    Text(stringResource(UiR.string.conv_agent_question_record), style = MaterialTheme.typography.labelMedium)
+    for (question in form.questions) {
+        Text(question.prompt, style = MaterialTheme.typography.titleSmall)
+        if (question.multiple) Text(stringResource(UiR.string.conv_agent_question_multiple))
+        for (option in question.options) Text(option.title, style = MaterialTheme.typography.bodyMedium)
     }
 }
 

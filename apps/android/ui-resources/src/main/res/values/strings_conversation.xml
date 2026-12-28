@@ -702,4 +702,8 @@
     <string name="conv_workspace_confirm">将在电脑上登记此目录。只复制草稿文字，附件、模型和权限请重新确认。不会自动发送。</string>
     <string name="conv_workspace_use">使用此目录</string>
     <string name="conv_workspace_failed">电脑未接受此目录，请检查路径和连接。</string>
+    <!-- 远端错误摘要与提问工具的只读记录。 -->
+    <string name="conv_agent_internal_error">电脑端处理失败。请检查助手状态和会话目录，再决定是否重试。</string>
+    <string name="conv_agent_question_record">提问记录 · 仅供查看</string>
+    <string name="conv_agent_question_multiple">可多选</string>
 </resources>

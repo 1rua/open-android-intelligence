@@ -44,6 +44,18 @@ import kotlin.test.assertTrue
 @Config(sdk = [34])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class LiveToolCardTest : ToolCallCardFixture() {
+    @Test fun `原生提问工具记录可查阅题目和选项但不能充当待答请求`() {
+        val args = """{"questions":[{"question":"选哪些","options":["甲","乙"],"is_multi_select":true}]}"""
+        val block = TimelineBlock.ToolCallBlock("ask_question", args)
+        compose.setContent { MaterialTheme { MarkdownToolCallView(block) } }
+        compose.onNodeWithText("[ask_question]").performClick()
+        compose.onNodeWithText("选哪些").assertIsDisplayed()
+        compose.onNodeWithText("甲").assertIsDisplayed()
+        compose.onNodeWithText("乙").assertIsDisplayed()
+        compose.onNodeWithText("可多选").assertIsDisplayed()
+        compose.onNodeWithText("提交回答").assertDoesNotExist()
+    }
+
     private class FakeClock(var now: Long = 0L)
 
     private fun nativeToolEntry(

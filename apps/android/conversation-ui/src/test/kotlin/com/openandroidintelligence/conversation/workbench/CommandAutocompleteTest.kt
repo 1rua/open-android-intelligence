@@ -95,6 +95,17 @@ class CommandAutocompleteTest {
         }
     }
 
+    @Test fun `空目录可主动刷新而不需要删掉斜杠重输`() {
+        var retries = 0
+        compose.setContent {
+            MaterialTheme {
+                CommandAutocompletePopup(Loadable.Empty, "/", {}, onRetry = { retries++ })
+            }
+        }
+        compose.onNodeWithText("重试").performClick()
+        assertEquals(1, retries)
+    }
+
     @Test
     fun failedCatalogShowsFailureAndRetryButtonCallsCallback() {
         var retries = 0

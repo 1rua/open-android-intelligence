@@ -112,4 +112,8 @@
     <string name="conv_workspace_confirm">This registers the folder on the host and copies just the draft text. Check attachments, model and permissions before sending. Nothing is sent automatically.</string>
     <string name="conv_workspace_use">Use folder</string>
     <string name="conv_workspace_failed">The host could not open this folder. Check the path and connection.</string>
+    <!-- 远端错误摘要与提问工具的只读记录。 -->
+    <string name="conv_agent_internal_error">The host could not process the request. Check the agent and session folder before retrying.</string>
+    <string name="conv_agent_question_record">Question history · Read only</string>
+    <string name="conv_agent_question_multiple">Multiple choices allowed</string>
 </resources>
