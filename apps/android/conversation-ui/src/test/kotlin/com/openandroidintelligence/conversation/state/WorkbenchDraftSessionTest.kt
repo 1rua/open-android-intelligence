@@ -311,6 +311,9 @@ class WorkbenchDraftSessionTest {
         assertTrue(controller.state.value.isDraftSession)
         assertEquals("work", controller.state.value.draftTargetFolderId)
         assertEquals("发送失败保留草稿", controller.state.value.draft)
+        // 首发建会话被拒，输入框已恢复，时间线不得再保留等待接收的同一条消息。
+        assertTrue(controller.state.value.pendingBatch.isEmpty())
+        assertTrue(controller.state.value.timeline.let { it == Loadable.Empty || it is Loadable.Ready && it.value.isEmpty() })
         assertTrue(repo.sentMessages.isEmpty())
         controller.close()
     }

@@ -397,3 +397,9 @@ internal fun WorkbenchUiState.cancelWaitingDraft(
         generation = cancelled?.generationBeforeSubmit ?: generation,
     )
 }
+
+internal fun WorkbenchUiState.withoutDraftPlaceholder(key: String?): Loadable<List<TimelineEntry>> {
+    if (activeThreadId != null || timeline !is Loadable.Ready || key == null) return timeline
+    val kept = timeline.value.filterNot { it.localPlaceholder && it.key == key }
+    return if (kept.isEmpty()) Loadable.Empty else Loadable.Ready(kept)
+}
