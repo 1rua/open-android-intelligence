@@ -142,6 +142,19 @@ class StreamingReplyComposeTest {
         assertTrue(next.text.startsWith(caughtUp))
     }
 
+    @Test fun `实时同一条消息停止流式时不再等待下一轮时钟`() {
+        val entries = mutableStateOf(emptyList<TimelineEntry>())
+        compose.mainClock.autoAdvance = false
+        compose.setContent { MaterialTheme { MessageTimeline(entries.value, modifier = Modifier.width(320.dp)) } }
+        compose.mainClock.advanceTimeByFrame()
+        val live = reply("字".repeat(200))
+        compose.runOnIdle { entries.value = listOf(live) }
+        advanceUntilText { it.length in 2 until live.text.length }
+        compose.runOnIdle { entries.value = listOf(live.copy(isStreaming = false)) }
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+        assertEquals(live.text, visibleReplyText())
+    }
+
     @Test fun 首次挂载完整快照直接展示且不产生动态光标() {
         val received = "字".repeat(150)
         val cached = reply(received).copy(presentation = StreamPresentationMetadata(SNAPSHOT, 1))

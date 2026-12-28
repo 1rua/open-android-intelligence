@@ -113,13 +113,13 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
             rememberAll(entries)
             return
         }
+        val terminal = stoppedStreaming(incoming, upgraded, entries, generation)
         syncReplyIdentity(incoming, upgraded)
         acceptedReply = incoming
         val wasReturning = returning
         returning = false
         val state = requireNotNull(engine)
         if (generation.isActiveExecution()) generationOwner = TimelineReplyIdentity(incoming)
-        val terminal = incoming.hasConfirmedReplyTerminal(entries, generation, generationOwner)
         val streaming = incoming.isStreaming && !terminal
         sourceStart = source.start(incoming)
         val advance = state.update(incoming.text, metadata.revision, metadata.origin,
@@ -127,6 +127,15 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
             resume = metadata.resumeOffset != null)
         publish(state, state.finishLiveReply(advance, terminal, metadata, wasReturning))
         rememberAll(entries)
+    }
+
+    // 部分后端只在同一条实时消息上撤下流式标记，并无单独轮次事件。
+    private fun stoppedStreaming(
+        incoming: TimelineEntry, upgraded: Boolean, entries: List<TimelineEntry>, generation: GenerationState?,
+    ): Boolean {
+        if (incoming.hasConfirmedReplyTerminal(entries, generation, generationOwner)) return true
+        return !incoming.isStreaming && acceptedReply?.isStreaming == true &&
+            (upgraded || currentIdentity?.matchesMessage(incoming) == true)
     }
 
     private fun selectIncomingReply(entries: List<TimelineEntry>): Pair<TimelineEntry?, Boolean> {
@@ -394,16 +403,8 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
             entry.text.contains("<think", ignoreCase = true)
         )
 
-    private fun streamingThought(entry: TimelineEntry, entries: List<TimelineEntry>, generation: GenerationState?): Boolean {
-        val scopedTerminal = entry.executionGenerationState?.isTerminal() == true ||
-            entry.generationId?.let { id ->
-                entries.any { it.generationId == id && it.executionGenerationState?.isTerminal() == true }
-            } == true
-        val ownedTerminal = generation?.isTerminal() == true && generationOwner?.let {
-            it.matchesMessage(entry) || it.isUpgrade(entry)
-        } == true
-        return entry.isStreaming && !scopedTerminal && !ownedTerminal
-    }
+    private fun streamingThought(entry: TimelineEntry, entries: List<TimelineEntry>, generation: GenerationState?) =
+        entry.isStreaming && !entry.hasConfirmedReplyTerminal(entries, generation, generationOwner)
 
     private fun updateEntryThoughts(entry: TimelineEntry, entryStreaming: Boolean, activeKeys: MutableSet<String>, now: Long): Boolean {
         var changed = false
