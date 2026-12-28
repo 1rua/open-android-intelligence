@@ -96,6 +96,7 @@ class RemoteCarrierTest {
             "harness.remote.stream.close" -> obj()
             "harness.remote.call" -> {
                 assertEquals("session/list", request.text("endpoint"))
+                assertNull(request.at("archivedFilter"))
                 val session = obj("sessionId" to "named", "title" to hostContext + longTitle)
                 obj("ok" to true, "value" to obj("ok" to true, "value" to obj("items" to listOf(session))))
             }

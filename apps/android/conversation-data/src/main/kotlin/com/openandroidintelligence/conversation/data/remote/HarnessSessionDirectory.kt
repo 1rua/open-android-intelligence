@@ -21,6 +21,20 @@ internal fun List<JsonValue>.workspaceSessions(allowed: Set<String>, archived: S
             )
         }
 
+/** 归档与活动目录各有宿主行数上限。旧宿主只接受不带筛选的请求。 */
+internal suspend fun RemoteCarrierWire.readHarnessSessionDirectory(supportsArchive: Boolean): List<JsonValue> {
+    if (!supportsArchive) return readHarnessSessionList()
+    val active = readHarnessSessionList("active")
+    val archived = readHarnessSessionList("archived")
+    return (active + archived).distinctBy { it.text("sessionId") }
+}
+
+private suspend fun RemoteCarrierWire.readHarnessSessionList(archivedFilter: String? = null): List<JsonValue> {
+    val fields = listOf("endpoint" to "session/list", "payload" to obj("args" to obj("_request" to obj()))) +
+        listOfNotNull(archivedFilter?.let { "archivedFilter" to it })
+    return call(obj(*fields.toTypedArray())).unwrapResult().unwrapResult().requiredArray("items")
+}
+
 internal fun sessionHistoryPage(result: JsonValue): RemoteHistoryPage {
     val records = result.requiredArray("records")
     val cursor = result.number("cursor") ?: throw RemoteSessionException("REMOTE_INVALID_HISTORY")

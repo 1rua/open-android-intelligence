@@ -243,7 +243,12 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     override suspend fun archive(sessionId: String, archived: Boolean) {
         val threadId = nativeThread(sessionId)
         val result = call(if (archived) "thread/archive" else "thread/unarchive", obj("threadId" to threadId)).objectValue()
-        // 归档返回空对象，恢复时必须返回对应的原生线程。
+        // 原生回执容许空对象，但明确拒绝不能视为归档成功。
+        val error = result.at("error")?.takeUnless { it == JsonValue.JNull }
+        if (result.flag("ok") == false || error != null) {
+            val failure = remoteConversationFailure(result, "REMOTE_ARCHIVE_NOT_CONFIRMED")
+            throw RemoteSessionException(failure.code ?: "REMOTE_ARCHIVE_NOT_CONFIRMED", failure, RemoteDeliveryOutcome.REJECTED)
+        }
         if (!archived && result.at("thread")?.text("id") != threadId) {
             throw RemoteSessionException("REMOTE_ARCHIVE_NOT_CONFIRMED")
         }

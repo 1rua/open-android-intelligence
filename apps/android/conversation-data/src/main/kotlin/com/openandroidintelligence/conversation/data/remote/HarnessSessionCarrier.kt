@@ -80,8 +80,8 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     }
 
     private suspend fun refreshSessionRows(): List<JsonValue> = sessionRowsLock.withLock {
-        // 先保存完整目录，主列表过滤不会影响子会话归属和团队运行状态的核对。
-        invoke("session/list", obj("_request" to obj())).requiredArray("items").also { cachedSessionRows = it }
+        // 先保存完整目录，工作区过滤不会影响子会话归属和团队运行状态的核对。
+        wire.readHarnessSessionDirectory(supportsArchive).also { cachedSessionRows = it }
     }
 
     override suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow {

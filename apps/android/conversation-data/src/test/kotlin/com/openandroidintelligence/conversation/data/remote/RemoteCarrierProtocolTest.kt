@@ -63,7 +63,7 @@ class RemoteCarrierProtocolTest {
         val carrier = HarnessSessionCarrier(channel)
         var archivedIds = emptyList<String>()
         channel.result = { method, request ->
-            val response = when (method) {
+            when (method) {
                 "harness.remote.stream.open" -> {
                     assertEquals("workspace/follow", request.text("endpoint"))
                     val workspace = obj("workspaceId" to "work", "path" to "/work", "sessionIds" to listOf("native"))
@@ -88,14 +88,13 @@ class RemoteCarrierProtocolTest {
                             archivedIds = emptyList()
                             obj("archivedSessionIds" to archivedIds)
                         }
-                        "session/list" -> obj("items" to listOf(obj("sessionId" to "native", "title" to "会话")))
+                        "session/list" -> harnessDirectoryPage(request.text("archivedFilter"), "native" in archivedIds)
                         else -> error("意外的宿主请求")
                     }
                     obj("ok" to true, "value" to obj("ok" to true, "value" to value))
                 }
                 else -> error("意外的远程方法")
             }
-            response
         }
         assertTrue(setOf(SessionCapability.ARCHIVE, SessionCapability.UNARCHIVE).all { it in carrier.capabilities })
         carrier.archive("native", true)
@@ -104,9 +103,26 @@ class RemoteCarrierProtocolTest {
         assertTrue(reopened.sessions(workspace, PageRequest()).items.single().archived)
         reopened.archive("native", false)
         assertEquals(false, reopened.sessions(workspace, PageRequest()).items.single().archived)
-        // 缺少确认清单时，即使外层调用成功也不能确认取消归档。
+        assertEquals(listOf("active", "archived", "active", "archived"), channel.calls.mapNotNull { (_, request) ->
+            request.takeIf { it.text("endpoint") == "session/list" }?.requiredText("archivedFilter")
+        })
+    }
+
+    @Test fun `Harness 缺少清单的响应不能确认取消归档`() = runTest {
+        val channel = Channel(setOf("remote.session.list.archive-filter.v1"))
         channel.result = { _, _ -> obj("ok" to true, "value" to obj("ok" to true, "value" to obj())) }
-        assertFailsWith<RemoteSessionException> { reopened.archive("native", false) }
+        assertFailsWith<RemoteSessionException> { HarnessSessionCarrier(channel).archive("native", false) }
+    }
+
+    private fun harnessDirectoryPage(filter: String?, archived: Boolean): JsonValue {
+        val readsArchived = filter == "archived"
+        val items = when {
+            readsArchived == archived -> listOf(obj("sessionId" to "native", "title" to "会话"))
+            // 混合读取先保留活跃根会话，达到宿主预算后归档会话被裁掉。
+            !readsArchived -> List(2_048) { obj("sessionId" to "active-$it") }
+            else -> emptyList()
+        }
+        return obj("items" to items)
     }
 
     @Test fun `Codex 从原生归档目录重新打开只含归档会话的工作区`() = runTest {
@@ -150,6 +166,21 @@ class RemoteCarrierProtocolTest {
         assertTrue(archive.items.single().archived)
         reopened.archive("native", false)
         assertEquals(false, reopened.sessions(reopenedWorkspace, PageRequest()).items.single().archived)
+    }
+
+    @Test fun `Codex 接受原生空归档回执并拒绝失败对象`() = runTest {
+        val channel = Channel()
+        val carrier = CodexSessionCarrier(channel)
+        channel.result = { _, _ -> obj() }
+        carrier.archive("native", true)
+
+        val error = obj("code" to "CODEX_THREAD_BUSY", "message" to "任务仍在执行")
+        for (response in listOf(obj("ok" to false), obj("error" to error))) {
+            channel.result = { _, _ -> response }
+            assertFailsWith<RemoteSessionException> { carrier.archive("native", true) }
+        }
+        channel.result = { _, _ -> obj("thread" to obj("id" to "native"), "error" to error) }
+        assertFailsWith<RemoteSessionException> { carrier.archive("native", false) }
     }
 
     @Test fun `Codex 改名仅在原生线程读回匹配时成功且不会重复写入`() = runTest {
