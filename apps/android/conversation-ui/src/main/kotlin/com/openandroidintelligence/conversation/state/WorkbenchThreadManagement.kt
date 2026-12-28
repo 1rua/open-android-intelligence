@@ -36,13 +36,12 @@ internal fun WorkbenchSession.renameThread(threadId: String, newTitle: String) {
         if (!alreadyUserRenamed) {
             userRenamedThreads.remove(threadId)
         }
-        if (activeThreadId == threadId && mutableState.value.activeThreadTitle == newTitle) {
-            update {
-                it.copy(
-                    activeThreadTitle = previousTitle,
-                    notice = "CONVERSATION_RENAME_FAILED:CONVERSATION_RENAME_REJECTED",
-                )
-            }
+        // 列表可改名非活动会话，宿主拒绝时也要把结果告诉用户。
+        update { state ->
+            val title = if (activeThreadId == threadId && state.activeThreadTitle == newTitle) {
+                previousTitle
+            } else state.activeThreadTitle
+            state.copy(activeThreadTitle = title, notice = "CONVERSATION_RENAME_FAILED:CONVERSATION_RENAME_REJECTED")
         }
     }
 }
@@ -96,7 +95,7 @@ private fun WorkbenchSession.beginManagement(threadId: String? = null, operation
 
 internal fun WorkbenchSession.archiveThread(threadId: String, archived: Boolean = true) = beginManagement(threadId) {
     check(remoteConversationOnline) { "AGENT_OFFLINE" }
-    check(supportsConversationArchive && (archived || supportsConversationUnarchive)) { "CONVERSATION_ARCHIVE_UNSUPPORTED" }
+    check(if (archived) supportsConversationArchive else supportsConversationUnarchive) { "CONVERSATION_ARCHIVE_UNSUPPORTED" }
     repository.setArchived(threadId, archived)
     update { state -> state.copy(threads=(state.threads as? Loadable.Ready)?.let { list ->
         Loadable.Ready(list.value.map { if (it.id.value == threadId) it.copy(archived=archived) else it })

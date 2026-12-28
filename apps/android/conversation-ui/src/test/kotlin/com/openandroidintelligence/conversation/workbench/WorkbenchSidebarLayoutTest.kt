@@ -323,6 +323,13 @@ class WorkbenchSidebarLayoutTest : WorkbenchLayoutRegressionFixture() {
         compose.onNodeWithContentDescription("更多操作").performClick()
         compose.onNodeWithText("重命名对话").assertIsDisplayed().assertIsEnabled()
         compose.onNodeWithText("浮动助理").assertDoesNotExist()
+
+        compose.runOnIdle {
+            controller.updateRemoteCapabilities(online = true, send = true, delete = false,
+                archive = false, rename = false, approvals = false)
+        }
+        compose.onNodeWithText("重命名对话").assertDoesNotExist()
+        compose.onNode(hasText("附件库") and hasAnyAncestor(isPopup())).assertIsDisplayed()
     }
 
     @Test

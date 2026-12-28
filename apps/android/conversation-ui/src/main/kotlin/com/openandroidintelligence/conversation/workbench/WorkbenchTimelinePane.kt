@@ -202,7 +202,9 @@ private fun WorkbenchTopBarColumn(
             streamHealth = config.displayStreamHealth,
             transportRoute = config.transportRoute,
             expanded = config.expanded,
-            canRename = config.state.activeThreadId != null,
+            canRename = if (config.state.conversationRenameSupported && config.state.isOnline) {
+                config.state.activeThreadId != null
+            } else null,
             creatingThread = config.state.creatingThread,
             overflowExpanded = overflowExpanded,
             subtitleInBar = !stackedContext,

@@ -68,8 +68,9 @@ class ConversationBrowserTest {
         compose.onNodeWithText("最近更新").assertIsEnabled()
         compose.onNodeWithText("文件夹与排序保存在本机；长按会话可拖动排序").assertIsDisplayed()
         compose.onNodeWithContentDescription("管理会话 Alpha").performClick()
-        compose.onNodeWithText("删除对话").assertIsNotEnabled()
-        compose.onNodeWithText("当前 Agent 不支持删除对话").assertIsDisplayed()
+        compose.onNodeWithText("删除对话").assertDoesNotExist()
+        compose.onNodeWithText("归档对话").assertDoesNotExist()
+        compose.onNodeWithText("重命名对话").assertDoesNotExist()
         compose.onNodeWithText("移动到文件夹").assertIsEnabled()
         compose.runOnIdle { assertEquals(emptyList<String>(), deleted) }
     }
@@ -383,7 +384,7 @@ class ConversationBrowserTest {
     }
 
     @Test
-    fun unsupportedGatewayDisablesManagementAndNeverInvokesManagementActions() {
+    fun unsupportedGatewayHidesManagementActions() {
         val calls = mutableListOf<String>()
         compose.setContent {
             MaterialTheme {
@@ -411,11 +412,7 @@ class ConversationBrowserTest {
         compose.onNodeWithText("暂不支持会话管理", substring = true).assertDoesNotExist()
         compose.onNodeWithContentDescription("管理文件夹").assertIsNotEnabled()
         compose.onNodeWithText("最近更新").assertIsNotEnabled()
-        compose.onNodeWithContentDescription("管理会话 Old thread").performClick()
-        compose.onNodeWithText("重命名对话").assertIsNotEnabled()
-        compose.onNodeWithText("移动到文件夹").assertIsNotEnabled()
-        compose.onNodeWithText("归档对话").assertIsNotEnabled()
-        compose.onNodeWithText("删除对话").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("管理会话 Old thread").assertDoesNotExist()
 
         compose.runOnIdle { assertEquals(emptyList<String>(), calls) }
     }

@@ -67,7 +67,7 @@ internal fun WorkbenchTopBar(
     streamHealth: StreamHealth,
     transportRoute: RemoteTransportRoute?,
     expanded: Boolean,
-    canRename: Boolean,
+    canRename: Boolean?,
     creatingThread: Boolean,
     overflowExpanded: Boolean,
     subtitleInBar: Boolean,
@@ -124,7 +124,7 @@ private fun WorkbenchNavigationButton(expanded: Boolean, onOpenDrawer: () -> Uni
 
 @Composable
 private fun WorkbenchTopBarActions(
-    canRename: Boolean,
+    canRename: Boolean?,
     creatingThread: Boolean,
     overflowExpanded: Boolean,
     onCreateThread: () -> Unit,
@@ -147,12 +147,14 @@ private fun WorkbenchTopBarActions(
             Icon(Icons.Default.MoreVert, contentDescription = stringResource(UiR.string.conv_workbench_cd_more_actions))
         }
         DropdownMenu(expanded = overflowExpanded, onDismissRequest = { onOverflowExpandedChange(false) }) {
-            DropdownMenuItem(
-                text = { Text(stringResource(UiR.string.conv_workbench_menu_rename)) },
-                enabled = canRename,
-                leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
-                onClick = { onOverflowExpandedChange(false); onRenameThread() },
-            )
+            if (canRename != null) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(UiR.string.conv_workbench_menu_rename)) },
+                    enabled = canRename,
+                    leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                    onClick = { onOverflowExpandedChange(false); onRenameThread() },
+                )
+            }
             DropdownMenuItem(
                 text = { Text(stringResource(UiR.string.conv_workbench_menu_attachment_lib)) },
                 leadingIcon = { Icon(Icons.Default.AttachFile, contentDescription = null) },

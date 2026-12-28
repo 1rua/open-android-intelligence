@@ -9,7 +9,6 @@ import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
-import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CompletableDeferred
@@ -34,13 +33,16 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     private val sessionRowsLock = Mutex()
     @Volatile private var cachedSessionRows: List<JsonValue> = emptyList()
     private val permissionOptionsBySession = ConcurrentHashMap<String, List<PermissionPresetOption>>()
+    private val supportsArchive = "remote.session.list.archive-filter.v1" in channel.capabilities
     override val capabilities: Set<SessionCapability> = if ("harness.remote.v3" in channel.capabilities) setOf(SessionCapability.LIST, SessionCapability.HISTORY,
         SessionCapability.CREATE, SessionCapability.SEND, SessionCapability.STREAM, SessionCapability.CANCEL,
         SessionCapability.STEER, SessionCapability.APPROVAL, SessionCapability.MODEL_SELECTION,
         SessionCapability.EFFORT_SELECTION, SessionCapability.RENAME, SessionCapability.SESSION_TASKS,
         SessionCapability.BACKGROUND_JOBS, SessionCapability.AGENT_TEAMS, SessionCapability.PERMISSION_PRESETS,
         SessionCapability.AGENT_QUESTIONS, SessionCapability.COMMANDS,
-        SessionCapability.SLASH_COMMANDS, SessionCapability.SKILL_COMMANDS) else emptySet()
+        SessionCapability.SLASH_COMMANDS, SessionCapability.SKILL_COMMANDS) +
+        if (supportsArchive) setOf(SessionCapability.ARCHIVE, SessionCapability.UNARCHIVE) else emptySet()
+    else emptySet()
 
     private suspend fun invoke(endpoint: String, args: JsonValue.JObject = obj()): JsonValue =
         wire.call(obj("endpoint" to endpoint, "payload" to obj("args" to args))).unwrapResult().unwrapResult()
@@ -51,14 +53,15 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
             "transferFrames" to negotiated) }, decoder = harnessFrameDecoder(negotiated))
     }
 
-    override suspend fun workspaces(): List<RemoteWorkspace> {
-        val baseline = stream("workspace/follow", obj()).first { it.text("type") == "baseline" }
-        return (baseline.at("value") ?: throw RemoteSessionException("REMOTE_INVALID_WORKSPACE_BASELINE"))
-            .requiredArray("items").map { row ->
-                val id = row.requiredText("workspaceId")
-                RemoteWorkspace(endpoint(id, row.text("title") ?: id), row.requiredText("path"),
-                    row.requiredArray("sessionIds").map { it.stringValue() ?: throw RemoteSessionException("REMOTE_INVALID_WORKSPACE") }.toSet())
-            }
+    override suspend fun workspaces(): List<RemoteWorkspace> = workspaceBaseline().workspaceRows()
+
+    private suspend fun workspaceBaseline(): JsonValue =
+        stream("workspace/follow", obj()).first { it.text("type") == "baseline" }.at("value")
+            ?: throw RemoteSessionException("REMOTE_INVALID_WORKSPACE_BASELINE")
+
+    private fun JsonValue.workspaceRows(): List<RemoteWorkspace> = requiredArray("items").map { row ->
+        val id = row.requiredText("workspaceId")
+        RemoteWorkspace(endpoint(id, row.text("title") ?: id), row.requiredText("path"), row.sessionIds("sessionIds"))
     }
 
     private fun endpoint(id: String, name: String): AgentEndpoint = AgentEndpoint(EndpointKey(
@@ -67,12 +70,12 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
 
     override suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest): RemoteSessionPage {
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
-        val allowed = workspaces().firstOrNull { it.endpoint.key == workspace.endpoint.key }?.sessionIds
+        val baseline = workspaceBaseline()
+        val allowed = baseline.workspaceRows().firstOrNull { it.endpoint.key == workspace.endpoint.key }?.sessionIds
             ?: throw RemoteSessionException("REMOTE_WORKSPACE_NOT_FOUND")
-        val rows = refreshSessionRows()
-            .filter { it.text("sessionId") in allowed && it.text("parentSessionId") == null && it.text("origin") != "subagent" }
-            .map { row -> RemoteSessionRow(row.requiredText("sessionId"), ContextInjectionFilter.sanitizeTitleText(row.text("title")),
-                millis(row, "createdAt"), millis(row, "updatedAt"), row.flag("archived") == true) }
+        // 归档登记属于工作区基线，会话摘要可能只有标题。
+        val archived = if (supportsArchive) baseline.sessionIds("archivedSessionIds") else null
+        val rows = refreshSessionRows().workspaceSessions(allowed, archived)
         return RemoteSessionPage(rows)
     }
 
@@ -447,8 +450,21 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         throw RemoteSessionException("REMOTE_MODEL_NOT_CONFIRMED", failure.conversationFailure(), RemoteDeliveryOutcome.NOT_SENT)
     }
 
+    override suspend fun archive(sessionId: String, archived: Boolean) {
+        if (SessionCapability.ARCHIVE !in capabilities) throw RemoteSessionException("ARCHIVE_UNSUPPORTED")
+        // 保留任务原有状态，归档请求不主动停止正在运行的任务。
+        val result = if (archived) {
+            invoke("workspace/archiveSession", obj("request" to obj("sessionId" to sessionId, "stopActivity" to false)))
+        } else {
+            invoke("workspace/unarchiveSession", obj("request" to obj("sessionId" to sessionId)))
+        }
+        if ((sessionId in result.sessionIds("archivedSessionIds")) != archived) throw RemoteSessionException("REMOTE_ARCHIVE_NOT_CONFIRMED")
+    }
+
     override suspend fun rename(sessionId: String, title: String) {
-        invoke("session/rename", obj("request" to obj("sessionId" to sessionId, "title" to title)))
+        val name = title.trim()
+        val result = invoke("session/rename", obj("request" to obj("sessionId" to sessionId, "title" to name)))
+        if (result.text("title") != name) throw RemoteSessionException("REMOTE_RENAME_NOT_CONFIRMED")
     }
 }
 
@@ -458,18 +474,6 @@ private val unavailableHarnessEndpoints = setOf(
     "METHOD_NOT_FOUND", "METHOD_NOT_ALLOWED",
     "gateway/invocation-unavailable", "gateway/method-unavailable", "gateway/definition-unavailable",
 )
-
-internal fun sessionHistoryPage(result: JsonValue): RemoteHistoryPage {
-    val records = result.requiredArray("records")
-    val cursor = result.number("cursor") ?: throw RemoteSessionException("REMOTE_INVALID_HISTORY")
-    val before = records.mapNotNull { it.at("event")?.number("seq") }.minOrNull()
-    val next = if (result.flag("hasMore") == true) {
-        if (before == null || before <= 0) throw RemoteSessionException("REMOTE_INVALID_HISTORY_CURSOR")
-        Json.canonical(obj("throughSeq" to cursor, "beforeSeq" to before))
-    } else null
-    val activeTurnId = result.text("activeTurnId")?.takeIf { it.isNotBlank() }
-    return RemoteHistoryPage(records, next, cursor, activeTurnId, activityKnown = true)
-}
 
 /** 直传与大帧使用相同的封套。显式空值也占用 value 字段，不能与分片同时出现。 */
 private fun harnessFrameDecoder(negotiated: Boolean) = RemoteStreamFrameDecoder { data, streamId, read, discard ->

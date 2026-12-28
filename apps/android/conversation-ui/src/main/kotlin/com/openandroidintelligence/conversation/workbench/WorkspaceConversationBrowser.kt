@@ -416,16 +416,16 @@ private fun LazyListScope.workspaceThreadRowItems(
         val rowModifier = Modifier
             .animateItem(motion.fadeSpec, if (isDragged) null else motion.placementSpec, motion.fadeSpec)
             .then(config.dragController.rowModifier(workspaceKey, group.isActive, id, itemKey, permissions.canReorder, config.moveUpLabel, config.moveDownLabel))
+        val canArchive = permissions.canArchive(thread)
         WorkspaceThreadRow(
             thread = thread,
             selected = group.isActive && id == config.activeThreadId,
             busy = group.isActive && id in config.capabilities.busyThreadIds,
-            showManageMenu = permissions.showManageMenu,
+            showManageMenu = permissions.canRename || canArchive || permissions.canDelete,
             canReorder = permissions.canReorder,
             canRename = permissions.canRename,
-            canArchive = permissions.canArchive(thread),
+            canArchive = canArchive,
             canDelete = permissions.canDelete,
-            deleteSupported = permissions.deleteSupported,
             relativeTime = relativeThreadTime(thread.updatedAt, config.now),
             onOpen = { openWorkspaceOrActiveThread(group.isActive, workspaceKey, id, config.callbacks.onOpenThread, config.workspaceMenu) },
             onRename = { config.callbacks.onRenameTarget(thread) },
@@ -443,26 +443,22 @@ private fun resolveWorkspaceRowPermissions(
     val cap = config.capabilities
     val showManageMenu = group.isActive && cap.canManage
     return WorkspaceRowPermissions(
-        showManageMenu = showManageMenu,
         canReorder = config.dragController.canReorderGroup(group),
         canRename = showManageMenu && cap.renameSupported,
-        archiveSupported = cap.archiveSupported,
-        unarchiveSupported = cap.unarchiveSupported,
-        deleteSupported = cap.deleteSupported,
+        canArchive = showManageMenu && cap.archiveSupported,
+        canUnarchive = showManageMenu && cap.unarchiveSupported,
+        canDelete = showManageMenu && cap.deleteSupported,
     )
 }
 
 private data class WorkspaceRowPermissions(
-    val showManageMenu: Boolean,
     val canReorder: Boolean,
     val canRename: Boolean,
-    val archiveSupported: Boolean,
-    val unarchiveSupported: Boolean,
-    val deleteSupported: Boolean,
+    val canArchive: Boolean,
+    val canUnarchive: Boolean,
+    val canDelete: Boolean,
 ) {
-    val canDelete: Boolean get() = showManageMenu && deleteSupported
-    fun canArchive(thread: ConversationSummary): Boolean =
-        showManageMenu && archiveSupported && (!thread.archived || unarchiveSupported)
+    fun canArchive(thread: ConversationSummary): Boolean = if (thread.archived) canUnarchive else canArchive
 }
 
 private fun LazyListScope.workspaceEmptyGroupItem(

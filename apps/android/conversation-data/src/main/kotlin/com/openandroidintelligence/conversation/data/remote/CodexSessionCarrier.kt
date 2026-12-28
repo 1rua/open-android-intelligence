@@ -12,6 +12,9 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
+private const val ACTIVE_THREAD_CURSOR = "active:"
+private const val ARCHIVED_THREAD_CURSOR = "archive:"
+
 /** Codex App Server 原生 Thread/Turn 通路，不向 Host 请求第二份 Harness。 */
 class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessionCarrier {
     override val backend = "codex"
@@ -55,7 +58,9 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
             workspace(project.requiredText("id"), project.text("name") ?: path, path)
         }
         if (discovered.isNotEmpty()) return discovered
-        return all("thread/list", listOf("archived" to false)).map { thread ->
+        // 无项目目录的宿主仍可从归档线程发现已经没有活跃会话的工作区。
+        val threads = listOf(false, true).flatMap { archived -> all("thread/list", listOf("archived" to archived)) }
+        return threads.map { thread ->
             val path = thread.requiredText("cwd")
             thread.nonBlankText("id")?.let { workingDirectories[it] = path }
             path
@@ -68,11 +73,21 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
         channel.scope.hostDeviceId, BackendId(backend), id), name, EndpointAvailability.AVAILABLE), path)
 
     override suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest): RemoteSessionPage {
-        val params = listOf("limit" to page.limit.coerceAtMost(100), "cwd" to workspace.path,
-            "sortKey" to "updated_at", "sortDirection" to "desc") + listOfNotNull(page.cursor?.let { "cursor" to it })
+        // 活跃与归档目录有独立游标。活跃目录读完后从归档首屏继续。
+        val cursor = page.cursor
+        val archived = cursor?.startsWith(ARCHIVED_THREAD_CURSOR) == true
+        val prefix = if (archived) ARCHIVED_THREAD_CURSOR else ACTIVE_THREAD_CURSOR
+        if (cursor != null && !cursor.startsWith(prefix)) throw RemoteSessionException("CURSOR_EXPIRED")
+        val nativeCursor = cursor?.removePrefix(prefix)?.takeIf { it.isNotEmpty() }
+        val params = listOf(
+            "limit" to page.limit.coerceAtMost(100), "cwd" to workspace.path,
+            "sortKey" to "updated_at", "sortDirection" to "desc", "archived" to archived,
+        ) + listOfNotNull(nativeCursor?.let { "cursor" to it })
         val result = call("thread/list", obj(*params.toTypedArray()))
-        val items = result.requiredArray("data").map { row(it, workspace.path) }
-        return RemoteSessionPage(items, result.text("nextCursor"))
+        val items = result.requiredArray("data").map { row(it, workspace.path).copy(archived = archived) }
+        val next = result.text("nextCursor")?.takeIf { it.isNotEmpty() }?.let { prefix + it }
+            ?: ARCHIVED_THREAD_CURSOR.takeUnless { archived }
+        return RemoteSessionPage(items, next)
     }
 
     private fun row(value: JsonValue, path: String) = RemoteSessionRow(value.requiredText("id"),
@@ -214,9 +229,24 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
         return selection
     }
 
-    override suspend fun rename(sessionId: String, title: String) { call("thread/name/set", obj("threadId" to sessionId, "name" to title)) }
+    override suspend fun rename(sessionId: String, title: String) {
+        val threadId = nativeThread(sessionId)
+        val name = title.trim()
+        // 原生改名回执为空对象，必须从同一线程读回已保存的名称。
+        call("thread/name/set", obj("threadId" to threadId, "name" to name)).objectValue()
+        val thread = call("thread/read", obj("threadId" to threadId)).at("thread")
+        if (thread?.text("id") != threadId || thread.text("name") != name) {
+            throw RemoteSessionException("REMOTE_RENAME_NOT_CONFIRMED")
+        }
+    }
+
     override suspend fun archive(sessionId: String, archived: Boolean) {
-        call(if (archived) "thread/archive" else "thread/unarchive", obj("threadId" to sessionId))
+        val threadId = nativeThread(sessionId)
+        val result = call(if (archived) "thread/archive" else "thread/unarchive", obj("threadId" to threadId)).objectValue()
+        // 归档返回空对象，恢复时必须返回对应的原生线程。
+        if (!archived && result.at("thread")?.text("id") != threadId) {
+            throw RemoteSessionException("REMOTE_ARCHIVE_NOT_CONFIRMED")
+        }
     }
 }
 

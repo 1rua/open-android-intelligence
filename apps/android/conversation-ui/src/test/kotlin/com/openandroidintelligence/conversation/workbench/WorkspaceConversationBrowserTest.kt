@@ -310,11 +310,13 @@ class WorkspaceConversationBrowserTest : WorkspaceConversationBrowserFixture() {
 
         confirmSortAndDeletion(sortedModes, deletedIds)
 
-        // 禁用删除时给出不支持提示，且始终不存在文件夹入口
+        // 后端不再支持删除时隐藏该操作，仍允许归档和重命名
         deleteSupported = false
         compose.waitForIdle()
         compose.onNodeWithContentDescription("管理会话 工作区一对话").performClick()
-        compose.onNodeWithText("当前 Agent 不支持删除对话").assertIsDisplayed()
+        compose.onNodeWithText("删除对话").assertDoesNotExist()
+        compose.onNodeWithText("归档对话").assertIsEnabled()
+        compose.onNodeWithText("重命名对话").assertIsEnabled()
         compose.onNodeWithContentDescription("管理文件夹").assertDoesNotExist()
         compose.onNodeWithText("新建文件夹").assertDoesNotExist()
         compose.onNodeWithText("移动到文件夹").assertDoesNotExist()

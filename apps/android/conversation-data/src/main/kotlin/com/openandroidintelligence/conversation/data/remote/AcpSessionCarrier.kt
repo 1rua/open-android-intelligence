@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+private const val ACP_SESSION_TOOLS = "agent.acp.session.tools.v1"
 private const val ACP_SESSION_COMMANDS = "dsh/sessionCommands"
 private const val ACP_SESSION_LIST_MAX = 100
 private const val ACP_SESSION_OFFSET_MAX = 100_000
@@ -82,6 +83,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
                 SessionCapability.MODEL_SELECTION, SessionCapability.EFFORT_SELECTION, SessionCapability.SESSION_TASKS))
             addAll(setOf(SessionCapability.AGENT_QUESTIONS, SessionCapability.COMMANDS,
                 SessionCapability.SLASH_COMMANDS, SessionCapability.SKILL_COMMANDS))
+            if (ACP_SESSION_TOOLS in channel.capabilities) add(SessionCapability.RENAME)
             if (backend == "opencode" && "agent.acp.opencode.archive.v1" in channel.capabilities) add(SessionCapability.ARCHIVE)
         }
     }
@@ -127,7 +129,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest): RemoteSessionPage {
         val limit = page.limit.coerceIn(1, ACP_SESSION_LIST_MAX)
         // 声明会话工具的宿主支持偏移续页，旧宿主只接受首屏。
-        if ("agent.acp.session.tools.v1" in channel.capabilities) return prefetchDirectoryPage(workspace, page.cursor, limit)
+        if (ACP_SESSION_TOOLS in channel.capabilities) return prefetchDirectoryPage(workspace, page.cursor, limit)
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
         val result = requestSessionList(workspace, limit, null)
         return RemoteSessionPage(result.rowsFor(workspace).map(::sessionRow))
@@ -447,6 +449,16 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
             listOfNotNull(selection.effortId?.let { "reasoningEffort" to it })).toTypedArray())
         val result = call("dsh/selectModel", params)
         return parseSelection(result.at("selected") ?: throw RemoteSessionException("REMOTE_MODEL_NOT_CONFIRMED"))
+    }
+
+    override suspend fun rename(sessionId: String, title: String) {
+        if (SessionCapability.RENAME !in capabilities) throw RemoteSessionException("RENAME_UNSUPPORTED")
+        val name = title.trim()
+        // 只有宿主确认同一会话及标题，才提交本次改名结果。
+        val result = call("dsh/sessionRename", obj("backend" to backend, "sessionId" to sessionId, "title" to name))
+        if (result.text("sessionId") != sessionId || result.text("title") != name) {
+            throw RemoteSessionException("REMOTE_RENAME_NOT_CONFIRMED")
+        }
     }
 
     override suspend fun archive(sessionId: String, archived: Boolean) {

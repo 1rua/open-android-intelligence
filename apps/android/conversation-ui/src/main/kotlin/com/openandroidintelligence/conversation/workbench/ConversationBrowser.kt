@@ -259,7 +259,6 @@ internal fun ConversationBrowserRow(
     canDelete: Boolean,
     canArchive: Boolean,
     canRename: Boolean,
-    deleteSupported: Boolean,
     onOpen: () -> Unit,
     onRename: () -> Unit,
     onClassify: () -> Unit,
@@ -276,12 +275,9 @@ internal fun ConversationBrowserRow(
         onClick = onOpen, content = { ConversationBrowserRowHeadline(resolveDisplayConversationTitle(thread.title), selected) },
         supportingContent = details.takeIf { it.isNotEmpty() }?.let { { ConversationBrowserRowSupporting(it) } },
         leadingContent = if (canManage) { { ConversationBrowserRowDragIcon() } } else null,
-        trailingContent = {
-            ConversationRowManageMenu(
-                thread, busy, canManage, canRename, canArchive, canDelete, deleteSupported,
-                onRename, onClassify, onArchive, onDelete,
-            )
-        },
+        trailingContent = if (canManage) {
+            { ConversationRowManageMenu(thread, busy, canRename, canArchive, canDelete, onRename, onClassify, onArchive, onDelete) }
+        } else null,
         colors = conversationRowColors(selected),
         modifier = modifier
             .fillMaxWidth()
@@ -307,11 +303,9 @@ private fun buildConversationRowDetails(
 private fun ConversationRowManageMenu(
     thread: ConversationSummary,
     busy: Boolean,
-    canManage: Boolean,
     canRename: Boolean,
     canArchive: Boolean,
     canDelete: Boolean,
-    deleteSupported: Boolean,
     onRename: () -> Unit,
     onClassify: () -> Unit,
     onArchive: () -> Unit,
@@ -328,20 +322,25 @@ private fun ConversationRowManageMenu(
                 )
             }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                DropdownMenuItem(text = { Text("重命名对话") }, enabled = canRename, onClick = { menu = false; onRename() })
-                DropdownMenuItem(text = { Text("移动到文件夹") }, enabled = canManage, onClick = { menu = false; onClassify() })
-                DropdownMenuItem(
-                    text = { Text(if (thread.archived) "取消归档" else "归档对话") },
-                    enabled = canArchive && !busy,
-                    onClick = { menu = false; onArchive() },
-                )
-                DropdownMenuItem(
-                    text = { Text("删除对话", color = MaterialTheme.colorScheme.error) },
-                    enabled = canDelete && !busy,
-                    onClick = { menu = false; onDelete() },
-                )
-                if (!deleteSupported) ManagementHint("当前 Agent 不支持删除对话")
-                if (busy) ManagementHint("任务结束后可归档或删除")
+                if (canRename) {
+                    DropdownMenuItem(text = { Text("重命名对话") }, onClick = { menu = false; onRename() })
+                }
+                DropdownMenuItem(text = { Text("移动到文件夹") }, onClick = { menu = false; onClassify() })
+                if (canArchive) {
+                    DropdownMenuItem(
+                        text = { Text(if (thread.archived) "取消归档" else "归档对话") },
+                        enabled = !busy,
+                        onClick = { menu = false; onArchive() },
+                    )
+                }
+                if (canDelete) {
+                    DropdownMenuItem(
+                        text = { Text("删除对话", color = MaterialTheme.colorScheme.error) },
+                        enabled = !busy,
+                        onClick = { menu = false; onDelete() },
+                    )
+                }
+                if (busy && canArchive && canDelete) ManagementHint("任务结束后可归档或删除")
             }
         }
     }
