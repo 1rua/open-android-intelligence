@@ -4,6 +4,10 @@ import android.app.Application
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.BrightnessAuto
+import androidx.compose.material.icons.outlined.DarkMode
+import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
@@ -37,6 +41,7 @@ import com.openandroidintelligence.conversation.theme.ThemePalette
 import com.openandroidintelligence.mobile.AppearanceSettings
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.SettingsUiState
+import com.openandroidintelligence.mobile.ThemePreference
 import com.openandroidintelligence.mobile.onboarding.screens.AppearanceSetupScreen
 import com.openandroidintelligence.mobile.settings.SettingsPageColumn
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
@@ -339,6 +344,13 @@ class AppearanceSettingsScreenTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun themeModeUsesSunMoonAndSystemIcons() {
+        assertEquals(Icons.Outlined.LightMode, themeSelectionIcon(ThemePreference.LIGHT))
+        assertEquals(Icons.Outlined.DarkMode, themeSelectionIcon(ThemePreference.DARK))
+        assertEquals(Icons.Outlined.BrightnessAuto, themeSelectionIcon(ThemePreference.SYSTEM))
     }
 
     @Test
