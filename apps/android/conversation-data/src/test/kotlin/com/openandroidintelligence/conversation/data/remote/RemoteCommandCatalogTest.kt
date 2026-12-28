@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Test
 
@@ -235,7 +236,7 @@ class RemoteCommandCatalogTest {
         repo.close()
     }
 
-    @Test fun `没有既有会话的 Codex 工作区能读取限定目录的技能模型与权限且不创建线程`() = runTest {
+    @Test fun `没有既有会话的 Codex 工作区只读取限定目录的技能和模型且不创建线程`() = runTest {
         val host = Channel()
         val work = workspace("empty", "codex")
         val repo = RemoteConversationRepository(CodexSessionCarrier(host), work, backgroundScope, { null })
@@ -252,7 +253,7 @@ class RemoteCommandCatalogTest {
             repo.prewarmDraftModels()
             assertEquals("model", repo.metadata.draftModels?.models?.single()?.key?.modelId)
             repo.prewarmDraftPermission()
-            assertEquals(false, repo.metadata.draftPermission?.options?.any { it.value == "read-only" })
+            assertNull(repo.metadata.draftPermission)
             assertEquals(listOf("thread/list", "skills/list", "model/list"), host.calls)
         } finally {
             repo.close()

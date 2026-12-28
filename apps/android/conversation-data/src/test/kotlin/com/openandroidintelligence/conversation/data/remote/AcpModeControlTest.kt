@@ -35,6 +35,37 @@ class AcpModeControlTest : RemoteRepositoryFixture() {
     private val options = listOf(PermissionPresetOption("review", "Review", "Check first", "review"),
         PermissionPresetOption("edit", "Edit", nativeModeId = "edit"))
 
+    @Test fun `新会话先确认草稿选择的原生模式再发送正文且旧会话当前值不继承`() = runTest {
+        val host = Host(listOf("dsh/sessionModes", "session/set_mode", "dsh/selectPermission"))
+        val workspace = RemoteWorkspace(AgentEndpoint(key("work", "antigravity"), "work"), "/work")
+        val repo = RemoteConversationRepository(host.carrier, workspace, backgroundScope, { null })
+        host.respond = { method, params -> when (method) {
+            "dsh/sessionModes" -> obj("currentModeId" to "review", "availableModes" to modes)
+            "session/new" -> obj("sessionId" to session)
+            "session/set_mode" -> {
+                assertEquals(session, params.text("sessionId"))
+                assertEquals("edit", params.text("modeId"))
+                obj("currentModeId" to "edit")
+            }
+            "session/prompt" -> obj("accepted" to true)
+            else -> error(method)
+        } }
+        try {
+            repo.metadata.rememberPermission(host.carrier.readQuickControlSnapshot("old").permission)
+            assertNull(repo.metadata.draftPermission?.currentPreset)
+            assertEquals(true, repo.metadata.draftPermission?.followBackendDefault)
+            repo.metadata.selectDraftPermission("edit")
+            assertEquals(listOf("initialize", "dsh/sessionModes"), host.methods)
+            val id = repo.createConversation(scope, "first").id.value
+            repo.submitMessage(id, OutgoingMessage(ClientMessageId("send"), "text"))
+            runCurrent()
+            assertEquals(listOf("session/new", "dsh/sessionModes", "session/set_mode", "session/prompt"), host.methods.takeLast(4))
+            assertNull(repo.metadata.draftPermission?.currentPreset)
+        } finally {
+            repo.close()
+        }
+    }
+
     @Test fun `首发模型写入挂起期间取消后不再授权或发送正文`() = runTest {
         val host = Host(listOf("session/set_mode"))
         val workspace = RemoteWorkspace(AgentEndpoint(key("work", "antigravity"), "work"), "/work")
