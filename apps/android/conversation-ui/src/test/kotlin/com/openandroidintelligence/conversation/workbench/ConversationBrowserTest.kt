@@ -23,7 +23,7 @@ import org.junit.Rule
 import org.junit.Test
 
 @org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
-@org.robolectric.annotation.Config(sdk = [34], qualifiers = "w411dp-h891dp-420dpi")
+@org.robolectric.annotation.Config(sdk = [34], qualifiers = "zh-rCN-w411dp-h891dp-420dpi")
 // Exercise popup placement and drag hit targets with the native graphics pipeline.
 @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
 class ConversationBrowserTest {
@@ -381,6 +381,27 @@ class ConversationBrowserTest {
         compose.onNodeWithText("归档对话").assertIsNotEnabled()
         compose.onNodeWithText("删除对话").assertIsNotEnabled()
         compose.onNodeWithText("任务结束后可归档或删除").assertIsDisplayed()
+    }
+
+    @Test
+    fun busyThreadWithArchiveOnlyExplainsDisabledActionWithoutSuggestingDelete() {
+        compose.setContent {
+            MaterialTheme {
+                Box(Modifier.size(360.dp, 800.dp)) {
+                    ConversationBrowser(
+                        threads = Loadable.Ready(listOf(thread("busy", "Busy thread", 1))),
+                        activeThreadId = null, onOpenThread = {}, onCreateThread = {}, onRefresh = {},
+                        managementSupported = true, archiveSupported = true, deleteSupported = false,
+                        busyThreadIds = setOf("busy"),
+                    )
+                }
+            }
+        }
+        compose.onNodeWithContentDescription("管理会话 Busy thread").performClick()
+        compose.onNodeWithText("归档对话").assertIsNotEnabled()
+        compose.onNodeWithText("删除对话").assertDoesNotExist()
+        compose.onNodeWithText("任务结束后可归档或删除").assertDoesNotExist()
+        compose.onNodeWithText("任务结束后可操作").assertIsDisplayed()
     }
 
     @Test

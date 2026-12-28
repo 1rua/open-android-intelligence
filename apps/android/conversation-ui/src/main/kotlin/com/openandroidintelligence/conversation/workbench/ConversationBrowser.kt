@@ -340,21 +340,25 @@ private fun ConversationRowManageMenu(
                         onClick = { menu = false; onDelete() },
                     )
                 }
-                if (busy && canArchive && canDelete) ManagementHint("任务结束后可归档或删除")
+                if (busy) ManagementHint(canArchive, canDelete)
             }
         }
     }
 }
 
-    @Composable
-    private fun ManagementHint(message: String) {
-        Text(
-            message,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-        )
-    }
+/** 只为当前菜单中被禁用的操作提示原因。 */
+@Composable
+internal fun ManagementHint(canArchive: Boolean, canDelete: Boolean) {
+    if (!canArchive && !canDelete) return
+    val hint = if (canArchive && canDelete) UiR.string.conv_browser_agent_busy_action_hint
+        else UiR.string.conv_browser_agent_busy_single_action_hint
+    Text(
+        stringResource(hint),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+    )
+}
 
 @Composable
 private fun NameDialog(title: String, label: String, initialValue: String, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {

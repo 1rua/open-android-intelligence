@@ -373,9 +373,7 @@ private fun WorkspaceThreadManageMenu(
                     onClick = { menu = false; onDelete() },
                 )
             }
-            if (busy && canArchive && canDelete) {
-                Text(stringResource(UiR.string.conv_browser_agent_busy_action_hint), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-            }
+            if (busy) ManagementHint(canArchive, canDelete)
         }
     }
 }

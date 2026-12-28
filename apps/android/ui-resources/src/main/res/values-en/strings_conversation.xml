@@ -117,4 +117,6 @@
     <string name="conv_agent_internal_error">The host could not process the request. Check the agent and session folder before retrying.</string>
     <string name="conv_agent_question_record">Question history · Read only</string>
     <string name="conv_agent_question_multiple">Multiple choices allowed</string>
+    <string name="conv_browser_agent_busy_action_hint">You can archive or delete when the task finishes</string>
+    <string name="conv_browser_agent_busy_single_action_hint">Available when the task finishes</string>
 </resources>
