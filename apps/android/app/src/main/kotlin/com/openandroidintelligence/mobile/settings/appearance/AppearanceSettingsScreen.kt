@@ -17,7 +17,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.outlined.BrightnessAuto
+import androidx.compose.material.icons.outlined.DarkMode
+import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.MaterialTheme
@@ -253,10 +255,16 @@ private fun ThemeSelector(
         selected = selected,
         labelOf = { themeLabel(it) },
         onSelect = onSelect,
-        // 复用标准 MD3 弹簧宽度与图标弹入回弹，保留页面背景下的默认按钮对比度。
-        selectionIcon = { Icons.Default.Check },
+        // 按主题模式显示对应图标（跟随系统、浅色太阳、深色月亮），复用标准 MD3 弹簧宽度与图标弹入回弹。
+        selectionIcon = { themeSelectionIcon(it) },
         colors = ToggleButtonDefaults.colors(),
     )
+}
+
+internal fun themeSelectionIcon(option: ThemePreference) = when (option) {
+    ThemePreference.SYSTEM -> Icons.Outlined.BrightnessAuto
+    ThemePreference.LIGHT -> Icons.Outlined.LightMode
+    ThemePreference.DARK -> Icons.Outlined.DarkMode
 }
 
 @Composable

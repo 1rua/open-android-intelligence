@@ -213,9 +213,29 @@ class SettingsMainThreadPerformanceTest {
     }
 
     @Test
-    fun drawerSettingsClickClosesDrawerWithSingleSnapAndNoCloseAnimationRace() {
+    fun drawerSettingsClickAnimatesDrawerClosedWithoutInstantFlash() {
         val settingsOpenState = mutableStateOf(false)
-        mountDrawerSettingsWorkbench(settingsOpenState)
+        mountDrawerSettingsWorkbench(settingsOpenState, reduceMotion = false)
+
+        val openMenuDesc = context.getString(UiR.string.conv_workbench_cd_open_drawer)
+        compose.onNodeWithContentDescription(openMenuDesc).performClick()
+        compose.waitForIdle()
+        val openDrawerRight = compose.onNodeWithTag("workbench-drawer", useUnmergedTree = true)
+            .fetchSemanticsNode().boundsInRoot.right
+        assertTrue("点击设置前抽屉必须处于展开态: right=$openDrawerRight", openDrawerRight > 100f)
+
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithText(context.getString(UiR.string.conv_drawer_nav_settings)).performClick()
+        assertDrawerSlidesClosedSmoothly(openDrawerRight)
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        assertTrue("点击设置按钮后应打开设置覆盖层", settingsOpenState.value)
+    }
+
+    @Test
+    fun drawerSettingsClickSnapsDrawerClosedWhenReduceMotionEnabled() {
+        val settingsOpenState = mutableStateOf(false)
+        mountDrawerSettingsWorkbench(settingsOpenState, reduceMotion = true)
 
         val openMenuDesc = context.getString(UiR.string.conv_workbench_cd_open_drawer)
         compose.onNodeWithContentDescription(openMenuDesc).performClick()
@@ -229,10 +249,13 @@ class SettingsMainThreadPerformanceTest {
         assertDrawerSnappedWithoutMidCloseAnimation(openDrawerRight)
         compose.mainClock.autoAdvance = true
         compose.waitForIdle()
-        assertTrue("点击设置按钮后应打开设置覆盖层", settingsOpenState.value)
+        assertTrue("减少动画模式下点击设置按钮后应打开设置覆盖层", settingsOpenState.value)
     }
 
-    private fun mountDrawerSettingsWorkbench(settingsOpenState: MutableState<Boolean>) {
+    private fun mountDrawerSettingsWorkbench(
+        settingsOpenState: MutableState<Boolean>,
+        reduceMotion: Boolean,
+    ) {
         val controller = WorkbenchController(
             testScope,
             EmptyGateway(),
@@ -243,7 +266,7 @@ class SettingsMainThreadPerformanceTest {
             { ConversationScope("profile", "gateway", "account", "installation") },
         )
         compose.setContent {
-            OpenAndroidIntelligenceTheme(reduceMotion = false) {
+            OpenAndroidIntelligenceTheme(reduceMotion = reduceMotion) {
                 Box(Modifier.size(411.dp, 900.dp)) {
                     WorkbenchScreen(
                         controller = controller,
@@ -263,6 +286,25 @@ class SettingsMainThreadPerformanceTest {
         }
     }
 
+    private fun assertDrawerSlidesClosedSmoothly(openDrawerRight: Float) {
+        val fullWidthPx = with(compose.density) { 411.dp.toPx() }
+        // 全开覆盖层静止时底层背景叠加 28% 视差与 0.96 缩放，关闭态抽屉右缘会落在 32% 屏宽以内。
+        val closedParallaxUpperBound = fullWidthPx * 0.32f
+        val openTolerance = openDrawerRight - 1f
+        val rights = mutableListOf<Float?>()
+        repeat(40) {
+            compose.mainClock.advanceTimeBy(16)
+            val node = compose.onAllNodes(hasTestTag("workbench-drawer"), useUnmergedTree = true)
+                .fetchSemanticsNodes().firstOrNull()
+            rights += node?.boundsInRoot?.right
+        }
+        val midFrames = rights.filterNotNull().filter { it > closedParallaxUpperBound && it < openTolerance }
+        val lastRight = rights.last()
+        assertTrue("正常动态下抽屉应从右往左平滑离场而非瞬间闪没: samples=$rights", midFrames.isNotEmpty())
+        assertTrue("离场动画中抽屉右缘应持续向左收拢: midFrames=$midFrames", midFrames.last() <= midFrames.first())
+        assertTrue("离场动画结束后抽屉应收起: lastRight=$lastRight, samples=$rights", lastRight == null || lastRight <= closedParallaxUpperBound)
+    }
+
     private fun assertDrawerSnappedWithoutMidCloseAnimation(openDrawerRight: Float) {
         val fullWidthPx = with(compose.density) { 411.dp.toPx() }
         val closedParallaxUpperBound = fullWidthPx * 0.32f
@@ -279,13 +321,12 @@ class SettingsMainThreadPerformanceTest {
             if (right == null || right <= closedParallaxUpperBound) {
                 sawClosedDrawerFrame = true
             } else if (right < openTolerance) {
-                // 若 close() 动画竞争性启动，右缘会在收起过程中停留在视差上限与展开位之间。
                 sawMidCloseDrawerFrame = true
                 midFrameDetail = "frame=$frame, bounds=${node.boundsInRoot}, openRight=$openDrawerRight"
             }
         }
-        assertTrue("点击设置按钮后抽屉应在初始帧内收起", sawClosedDrawerFrame)
-        assertFalse("点击抽屉设置按钮不应触发竞争性 close() 动画中间帧: $midFrameDetail", sawMidCloseDrawerFrame)
+        assertTrue("减少动画模式下点击设置按钮后抽屉应在初始帧内收起", sawClosedDrawerFrame)
+        assertFalse("减少动画模式下不应触发抽屉离场动画中间帧: $midFrameDetail", sawMidCloseDrawerFrame)
     }
 
     @Test

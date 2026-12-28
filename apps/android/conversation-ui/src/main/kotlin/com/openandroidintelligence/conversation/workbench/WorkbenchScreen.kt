@@ -372,11 +372,12 @@ private fun ObservePhoneSettingsDrawerClose(
     expanded: Boolean,
     onSettingsFromConversationsChange: (Boolean) -> Unit,
 ) {
-    LaunchedEffect(params.settingsOpen, expanded, params.settingsPanel != null) {
+    LaunchedEffect(params.settingsOpen, expanded, params.settingsPanel != null, params.reduceMotion) {
         if (params.settingsPanel == null) return@LaunchedEffect
         if (!params.settingsOpen && expanded) onSettingsFromConversationsChange(false)
         if (params.settingsOpen && !expanded && (params.drawer.isOpen || params.drawer.isAnimationRunning)) {
-            params.drawer.snapTo(DrawerValue.Closed)
+            // 正常动态下执行与 drawer.open() 相反的右向左离场动画，避免侧栏在设置页滑入前瞬间闪没。
+            if (params.reduceMotion) params.drawer.snapTo(DrawerValue.Closed) else params.drawer.close()
         }
     }
 }
@@ -422,7 +423,7 @@ private fun WorkbenchThreadDrawerSlot(
         onOpenSettings = remember(hasSettingsPanel, scope, drawer) {
             {
                 onSettingsFromConversationsChange(hasSettingsPanel)
-                // 内置设置面板由 ObservePhoneSettingsDrawerClose 统一执行 snapTo(Closed)，避免与 close() 动画产生双协程竞态。
+                // 内置设置面板由 ObservePhoneSettingsDrawerClose 统一收起抽屉，避免与 close() 动画产生双协程竞态。
                 if (!hasSettingsPanel) scope.launch { drawer.close() }
                 currentOnOpenSettings()
             }
