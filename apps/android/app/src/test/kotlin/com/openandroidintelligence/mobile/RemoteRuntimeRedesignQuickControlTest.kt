@@ -356,6 +356,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
     }
 
     @Test fun `ACP 历史补充原生选项且宿主拒绝后可重试`(): Unit = runBlocking {
+        connection.primaryCapabilities = setOf("agent.acp.v1", "agent.acp.pi.v1")
         val historyRequested = CompletableDeferred<Unit>()
         val releaseHistory = CompletableDeferred<Unit>()
         connection.acpHistoryHook = {
