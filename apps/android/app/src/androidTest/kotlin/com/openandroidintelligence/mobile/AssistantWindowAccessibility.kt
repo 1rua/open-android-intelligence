@@ -38,6 +38,7 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
     @Volatile private var assistantWindowId: Int? = null
     private var sampledWindowId: Int? = null
     private var windowSummary = ""
+    private var systemObscuresHost = false
 
     fun checkExpandedConversation() {
         val original = automation.serviceInfo
@@ -81,7 +82,8 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
 
     /** 事件流空闲不代表切换已完成。启动助理前和退出后都核对原宿主与当前可读的焦点窗口。 */
     private fun awaitHostWindow(closingAssistant: Boolean = false) {
-        var deadline = SystemClock.elapsedRealtime() + 5_000
+        val start = SystemClock.elapsedRealtime()
+        var deadline = start + 5_000
         var focused: Boolean
         var canDismiss = closingAssistant
         do {
@@ -89,6 +91,8 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
             focused = hostHasFocus()
             val assistantFocused = isAssistantWindow(windowId)
             if (focused && windowId != null && !assistantFocused) return
+            // 仅在启动前被系统窗口完全遮挡时等它自行退出。总等待有上限，不向系统窗口发送按键。
+            deadline = maxOf(deadline, start + systemWindowGrace(closingAssistant, focused))
             // 系统临时窗口可能短暂抢焦点。仅对本轮已识别且当前聚焦的助理发送一次返回。
             if (canDismiss && !focused && assistantFocused) {
                 assertTrue("应能返回测试窗口", automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
@@ -101,8 +105,12 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
             if (remaining <= 0) break
             SystemClock.sleep(minOf(100L, remaining))
         } while (true)
-        throw AssertionError("测试宿主未取得可读的前台应用窗口，宿主焦点=$focused，$windowSummary")
+        val elapsed = SystemClock.elapsedRealtime() - start
+        throw AssertionError("测试宿主未取得可读的前台应用窗口，等待=${elapsed}ms，上限=${deadline - start}ms，宿主焦点=$focused，$windowSummary")
     }
+
+    private fun systemWindowGrace(closingAssistant: Boolean, focused: Boolean) =
+        if (!closingAssistant && !focused && systemObscuresHost) 15_000L else 0L
 
     private fun focusedApplicationWindowId() = applicationRoots().firstOrNull { it.window?.isFocused == true }?.windowId
 
@@ -128,6 +136,8 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
         val interactive = host.getSystemService(PowerManager::class.java).isInteractive
         val locked = host.getSystemService(KeyguardManager::class.java).isKeyguardLocked
         val registered = automation.serviceInfo.flags and windowFlags == windowFlags
+        systemObscuresHost = interactive && !locked && registered && apps.isEmpty() &&
+            focused?.type == AccessibilityWindowInfo.TYPE_SYSTEM && focused.id == active?.windowId
         windowSummary = "屏幕=$displayId，亮屏=$interactive，锁屏=$locked，窗口标志=$registered，" +
             "应用窗=${apps.size}，可读根=${roots.size}，本包=${own.size}，聚焦窗=${focused?.id}/${focused?.type}，" +
             "活动窗=${active?.windowId}/${active?.window?.type}，助理事件窗=$assistantWindowId"
