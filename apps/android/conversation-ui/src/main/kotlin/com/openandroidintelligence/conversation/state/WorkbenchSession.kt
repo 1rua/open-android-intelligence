@@ -204,6 +204,8 @@ internal class WorkbenchSession(
     var generationJob:Job?=null
 
     var checkpointJob: Job? = null
+    // 保留捕获时的存储归属，换页或断线后仍向原工作区保存。
+    val pendingDraftWrites = java.util.concurrent.ConcurrentHashMap<String, suspend () -> Unit>()
     var pendingCheckpoint: WorkbenchCheckpoint? = null
     var savedCheckpoint: WorkbenchCheckpoint? = null
     var checkpointFailure: Throwable? = null

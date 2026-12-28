@@ -202,7 +202,7 @@ internal fun WorkbenchSession.startDraftThread(folderId: String? = null) {
         selectedDraftCommands.remove(null)
     }
     val savedDraft = composerDrafts[null]
-    failedSubmission = recoveredSubmissionFor(null)
+    failedSubmission = recoveredComposerSubmission(savedDraft?.attachments.orEmpty())
     draftRevision = savedDraft?.revision ?: 0L
     publishDraftSession(targetFolderId, savedDraft)
     attachmentCoordinator?.let { coordinator ->

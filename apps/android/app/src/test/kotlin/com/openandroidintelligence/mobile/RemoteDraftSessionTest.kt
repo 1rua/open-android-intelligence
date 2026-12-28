@@ -429,13 +429,14 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         connection.chatReply = { method, args -> reply(backend, method, args) }
         openPrimary(backend, session)
         val controller = requireNotNull(runtime.controller.value)
-        val channel = connection.channel(PRIMARY)
         awaitQuick { it.snapshot.permission?.options?.isNotEmpty() == true }
         runtime.refreshModels().finish()
         runtime.hydrateWorkspaces().finish()
+        controller.startThreadRefresh()?.finish() // 等启动时的远端列表同步完成，再统计新建页请求。
         withTimeout(TEST_TIMEOUT) {
             controller.state.first { it.historyHydrated && it.timelineDataSource == "remote" && it.catalog is Loadable.Ready && it.threads is Loadable.Ready }
         }
+        val channel = connection.channel(PRIMARY)
         val before = controller.state.value.threads
         val from = channel.calls.size
         controller.createThread()
@@ -472,7 +473,6 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
             writes.forEach { assertTrue(calls.indexOf(it) in (calls.indexOf(creation) + 1) until calls.indexOf(prompt)) }
         }
     }
-
     private fun reply(backend: String, method: String, args: JsonValue.JObject): JsonValue? = when (method) {
         "session/create", "session/new" -> obj("sessionId" to created)
         "thread/start" -> obj("thread" to obj("id" to created, "cwd" to "/codex", "updatedAt" to 1, "createdAt" to 1))

@@ -150,9 +150,8 @@ class HotSwappableConversationRepository(
     override suspend fun listConversations(scope: ConversationScope, page: PageRequest): ConversationPage =
         currentRepo().listConversations(scope, page)
 
-    override fun captureDraftCreationSettings(clientConversationId: String) {
+    override fun captureDraftCreationSettings(clientConversationId: String) =
         onlineDelegate?.captureDraftCreationSettings(clientConversationId)
-    }
 
     override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation =
         currentRepo().createConversation(scope, clientConversationId)

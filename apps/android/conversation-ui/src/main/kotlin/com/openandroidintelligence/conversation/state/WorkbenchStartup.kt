@@ -111,9 +111,20 @@ private fun WorkbenchSession.restoreSelectedThread(saved: WorkbenchCheckpoint, r
     handledEventIds.addAll(saved.eventIds)
     userRenamedThreads.addAll(saved.renamedThreads)
     draftRevision = if (restoreComposer) saved.draftRevision else 0
-    failedSubmission = saved.submission?.toDraftSubmission() ?: recoveredSubmissionFor(activeThreadId)
+    failedSubmission = restoredComposerOwner(saved)
     saved.threadId?.let(::reconcileDeletedRecoveryUnits)
     return openedSavedThread
+}
+
+private fun WorkbenchSession.restoredComposerOwner(saved: WorkbenchCheckpoint): DraftSubmission? {
+    val submitted = saved.submission?.toDraftSubmission()
+    if (activeThreadId != null) return submitted ?: recoveredSubmissionFor(activeThreadId)
+    if (saved.threadId != null) return submitted?.takeIf { it.conversationId != null }
+    // 已尝试创建的原稿可能移除了全部图片。只用精确的创建意图认领，不能按空白页共用。
+    val attempt = saved.pendingConversationCreation
+    if (attempt != null && submitted?.creationClientId == attempt.clientId) return submitted
+    if (submitted != null && submitted.clientMessageId !in recoveredAttachmentSubmissions) return submitted
+    return recoveredComposerSubmission(saved.composerDrafts.firstOrNull { it.threadId == null }?.attachments ?: saved.attachments)
 }
 
 private fun WorkbenchSession.publishRestoredState(

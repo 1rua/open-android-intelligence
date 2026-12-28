@@ -92,14 +92,20 @@ internal fun WorkbenchSession.persistCheckpoint() {
 }
 
 private fun WorkbenchSession.checkpointAlreadyRequested(checkpoint: WorkbenchCheckpoint): Boolean =
-    if (checkpointJob?.isActive == true) checkpoint == pendingCheckpoint
+    if (pendingDraftWrites.isNotEmpty()) false
+    else if (checkpointJob?.isActive == true) checkpoint == pendingCheckpoint
     else checkpoint == savedCheckpoint && checkpointFailure == null
 
-private suspend fun WorkbenchSession.writeCheckpoint(store: WorkbenchPersistence, checkpoint: WorkbenchCheckpoint) =
+private suspend fun WorkbenchSession.writeCheckpoint(store: WorkbenchPersistence, checkpoint: WorkbenchCheckpoint) {
+    // 失败时保留保存操作，不得产生只有创建号、没有原权限的可恢复提交。
+    val selections = pendingDraftWrites.entries.map { it.key to it.value }
     withContext(persistenceDispatcher) {
+        selections.forEach { (_, save) -> save() }
         val durable = store as? AwaitableWorkbenchPersistence
         if (durable != null) durable.saveCheckpoint(checkpoint) else store.save(checkpoint)
     }
+    selections.forEach { (id, save) -> pendingDraftWrites.remove(id, save) }
+}
 
 private fun WorkbenchSession.recordCheckpointWriteFailure(failure: Throwable, attempt: Long, checkpoint: WorkbenchCheckpoint?) {
     checkpointFailure = failure

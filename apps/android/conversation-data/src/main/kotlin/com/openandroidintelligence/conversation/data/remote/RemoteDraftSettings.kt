@@ -42,18 +42,22 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
     private data class Receipt(val row: RemoteSessionRow, val choice: Selection)
     private val receipts = ConcurrentHashMap<String, Receipt>()
     private val creating = ConcurrentHashMap.newKeySet<String>()
-    // 点击回调只移交内存快照。实际创建前在原有写入锁下落盘，避免主线程访问加密存储。
+    // 点击只移交内存快照。工作台保存提交前或实际创建前，先在原有写入锁下保存预选。
     private val captured = mutableMapOf<String, DraftSelection>()
     private var loaded = storage == null
 
     /** 首次提交或改选时才读取加密记录。创建草稿页和切换工作区不做同步读写。 */
-    private suspend fun lookup(id: String, requireBound: Boolean = false): Pending? = journal.withLock {
+    private suspend fun loadLocked() {
         if (!loaded) {
             storage?.let { records ->
                 accessStorage { records.load() }.forEach { (key, choice) -> pending[key] = Pending(choice) }
             }
             loaded = true
         }
+    }
+
+    private suspend fun lookup(id: String, requireBound: Boolean = false): Pending? = journal.withLock {
+        loadLocked()
         // 目录可能先展示会话。等锁或读盘期间回执也可能刚到，需在读出记录时一并核对。
         if (requireBound && receipts.values.any { !it.choice.complete && RemoteLocalIds.encode(it.row.id) == id }) {
             throw RemoteSessionException("LOCAL_SAVE_FAILED")
@@ -62,6 +66,10 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
     }
 
     private suspend fun commit(id: String, entry: Pending, next: Selection, creation: String? = null) = journal.withLock {
+        commitLocked(id, entry, next, creation)
+    }
+
+    private suspend fun commitLocked(id: String, entry: Pending, next: Selection, creation: String? = null) {
         // 只在提交本地快照时互斥，等待一个会话的远端确认不阻塞其他会话。
         if (storage != null) {
             val snapshot = pending.mapValues { it.value.selection }.toMutableMap()
@@ -87,11 +95,30 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
         entry.lock.withLock { commit(id, entry, next, creation) }
     }
 
-    internal fun capture(metadata: WorkspaceMetadata, clientId: String) = synchronized(captured) {
+    internal fun capture(metadata: WorkspaceMetadata, clientId: String): (suspend () -> Unit)? = synchronized(captured) {
         val key = "creation:$clientId"
-        val current = metadata.takeDraft(clientId, requireOwner = receipts.containsKey(key)) ?: return@synchronized
+        val current = metadata.takeDraft(clientId, requireOwner = receipts.containsKey(key)) ?: return@synchronized null
         // 空槽可能只是此前已移交选择，不能把同一创建号的限制抹掉。
         if (current.hasChoice || key !in captured) captured[key] = current.copy(creationId = clientId)
+        if (storage == null || captured[key]?.hasChoice != true) null else suspend { saveCaptured(key) }
+    }
+
+    /** 校验附件期间也能重启。先写原创建号，不消费点击快照，不让后续页面的预选混入。 */
+    private suspend fun saveCaptured(key: String) = try {
+        journal.withLock { saveCapturedLocked(key) }
+    } catch (failure: RemoteSessionException) {
+        // 工作台按磁盘异常重试同一帧。只在保存入口还原真实的读写故障。
+        throw (failure.cause as? java.io.IOException ?: failure)
+    }
+
+    private suspend fun saveCapturedLocked(key: String) {
+        loadLocked()
+        // 若创建已经接管并保存了设置，迟到的工作台快照不能重新写回旧记录。
+        val clicked = snapshot(key) ?: return
+        val prior = pending[key]
+        val choice = creationChoice(key.removePrefix("creation:"), clicked, null, prior?.selection)
+        val next = Selection(choice.model, choice.permission)
+        if (next != prior?.selection) commitLocked(key, prior ?: Pending(next), next)
     }
 
     internal fun snapshot(key: String) = synchronized(captured) { captured[key] }

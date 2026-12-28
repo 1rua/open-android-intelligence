@@ -29,16 +29,18 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
+private fun uploadTestKey(value: Byte) = object : AesGcmKeyProvider {
+    override fun getOrCreate() = SecretKeySpec(ByteArray(32) { value }, "AES")
+    override fun delete() = Unit
+}
+
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 @OptIn(ExperimentalCoroutinesApi::class)
 class EncryptedRemoteAttachmentRecoveryTest {
+    private val context get() = ApplicationProvider.getApplicationContext<Application>()
     @Test fun `原上传身份与未知阶段经过真实加密存储重开仍保持且账号隔离`() {
-        val context = ApplicationProvider.getApplicationContext<Application>()
-        val key = object : AesGcmKeyProvider {
-            override fun getOrCreate() = SecretKeySpec(ByteArray(32) { 73 }, "AES")
-            override fun delete() = Unit
-        }
+        val key = uploadTestKey(73)
         val scope = ConversationScope("remote_upload", "endpoint", "account", "install")
         val upload = RemoteAttachmentUpload("完整授权作用域", "original-session", "original-upload", "connection", 3,
             RemoteAttachmentUploadPhase.COMMIT_UNKNOWN, 3, "hash")
@@ -54,11 +56,7 @@ class EncryptedRemoteAttachmentRecoveryTest {
         assertEquals(confirmed.remoteUpload, EncryptedAttachmentRecovery(context, scope, key).load().single().remoteUpload)
     }
     @Test fun `前置校验失败经加密合并重开后仍保留未发送事实与具体校验码`() = runBlocking {
-        val context = ApplicationProvider.getApplicationContext<Application>()
-        val key = object : AesGcmKeyProvider {
-            override fun getOrCreate() = SecretKeySpec(ByteArray(32) { 74 }, "AES")
-            override fun delete() = Unit
-        }
+        val key = uploadTestKey(74)
         val scope = ConversationScope("remote_validation", "endpoint", "account", "install")
         val first = EncryptedConversationMirror(context, scope, key)
         val atom = LocalSendAtom(ConversationId("session"), ClientMessageId("message"), listOf(MessagePart.Text("test")), 1)
@@ -74,11 +72,7 @@ class EncryptedRemoteAttachmentRecoveryTest {
     }
 
     @Test fun `未知附件未发送事实合并后可重开读取且发送边界空值必须消费旧许可`() = runBlocking {
-        val context = ApplicationProvider.getApplicationContext<Application>()
-        val key = object : AesGcmKeyProvider {
-            override fun getOrCreate() = SecretKeySpec(ByteArray(32) { 75 }, "AES")
-            override fun delete() = Unit
-        }
+        val key = uploadTestKey(75)
         val scope = ConversationScope("remote_unknown_merge", "endpoint", "account", "install")
         val atom = LocalSendAtom(ConversationId("session"), ClientMessageId("message"), listOf(MessagePart.Text("正文")), 1,
             submissionState = LocalSubmissionState.OUTCOME_UNKNOWN,
@@ -206,10 +200,7 @@ class EncryptedRemoteAttachmentRecoveryTest {
 
     @Test fun `双新建页LOCAL_PREPARING图片重开再保存保留两条并可分别恢复提交`() = runTest {
         val harness = EncryptedDraftHarness(this, "r3_3_dual_preparing_images")
-        val uploads = mapOf(
-            "img_a" to MutableStateFlow(AttachmentDraftState(AttachmentDraftId("img_a"), AttachmentState.LOCAL_PREPARING)),
-            "img_b" to MutableStateFlow(AttachmentDraftState(AttachmentDraftId("img_b"), AttachmentState.LOCAL_PREPARING)),
-        )
+        val uploads = listOf("img_a", "img_b").associateWith(::preparingUpload)
         val coord = harness.preparingCoordinator(uploads)
         val mirror1 = harness.openMirror()
         val first = harness.newController(mirror1, coord)
@@ -218,8 +209,8 @@ class EncryptedRemoteAttachmentRecoveryTest {
         val creationIds: List<String>
         try {
             runCurrent()
-            clientA = enqueuePreparingDraft(first, "a.png", "图片甲")
-            clientB = enqueuePreparingDraft(first, "b.png", "图片乙")
+            clientA = enqueuePreparingDraft(first, harness, "图片甲", "read-only", withModel = true)
+            clientB = enqueuePreparingDraft(first, harness, "图片乙", "workspace-write")
             first.flushPendingPersistence()
             val saved1 = requireNotNull(mirror1.load())
             assertEquals(setOf(clientA, clientB), saved1.pendingSubmissions.map { it.clientMessageId }.toSet())
@@ -231,30 +222,132 @@ class EncryptedRemoteAttachmentRecoveryTest {
         }
 
         val mirror2 = harness.openMirror()
-        val restarted = harness.newController(mirror2, coord)
+        // 一并重建远端仓储，排除旧进程仍在内存里保留预选的假阳性。
+        harness.repository.close()
+        val recovered = harness.createRepository()
+        val restarted = harness.newController(mirror2, coord, recovered)
         try {
             runCurrent()
             restarted.flushPendingPersistence()
             val saved2 = requireNotNull(mirror2.load())
             assertEquals(setOf(clientA, clientB), saved2.pendingSubmissions.map { it.clientMessageId }.toSet())
             assertEquals(creationIds.toSet(), saved2.pendingSubmissions.mapNotNull { it.creationClientId }.toSet())
+            assertTrue(harness.createdSessions.isEmpty())
             // 主动恢复并放行两张图片校验，两条须分别创建独立会话并各自发送。
             restarted.retryPendingSubmissions()
-            uploads.getValue("img_a").value = AttachmentDraftState(AttachmentDraftId("img_a"), AttachmentState.VERIFIED, progress = 1f)
-            uploads.getValue("img_b").value = AttachmentDraftState(AttachmentDraftId("img_b"), AttachmentState.VERIFIED, progress = 1f)
+            uploads.forEach { (id, state) -> state.value = AttachmentDraftState(AttachmentDraftId(id), AttachmentState.VERIFIED, progress = 1f) }
             runCurrent()
             assertEquals(2, harness.createdSessions.distinct().size)
             assertEquals(setOf(clientA, clientB), harness.prompts.map { it.second }.toSet())
+            harness.assertSelectionsBeforePrompt(clientA, clientB)
             restarted.closeAndAwait()
         } finally {
             mirror2.closeStore()
+            recovered.close()
+        }
+    }
+
+    @Test fun `预选写入失败时不单独保存可重试的图片提交且恢复后能补写`() = runTest {
+        val harness = EncryptedDraftHarness(this, "pending_settings_failure")
+        val mirror = harness.openMirror()
+        val upload = preparingUpload("a")
+        val controller = harness.newController(mirror, harness.preparingCoordinator(mapOf("a" to upload)))
+        try {
+            harness.rejectSelectionSave = true
+            val client = enqueuePreparingDraft(controller, harness, "待核验", "read-only")
+            runCurrent()
+            assertTrue(controller.state.value.notice?.contains("LOCAL_SAVE_FAILED") == true)
+            // 事件补写也会等待同一笔保存，必须能识别瞬时磁盘故障。
+            val failure = runCatching { controller.flushPendingPersistence() }.exceptionOrNull()
+            assertTrue("保留可重试的磁盘故障", failure is java.io.IOException)
+            assertTrue(harness.savedSelections.isEmpty())
+            assertTrue(mirror.load()?.pendingSubmissions.isNullOrEmpty())
+            assertNull(mirror.load()?.submission)
+            harness.rejectSelectionSave = false
+            controller.flushPendingPersistence()
+            val saved = requireNotNull(mirror.load()).pendingSubmissions.single()
+            assertEquals(client, saved.clientMessageId)
+            assertEquals("read-only", harness.savedSelections["creation:${saved.creationClientId}"]?.permission)
+            assertTrue(harness.createdSessions.isEmpty())
+            // 验图后创建失败，原页编辑正文只换消息号，不丢权限或留下旧的待恢复图片。
+            harness.failNextCreate = RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN)
+            upload.value = upload.value.copy(state = AttachmentState.VERIFIED, progress = 1f)
+            runCurrent()
+            controller.editDraft("核验后改稿")
+            val retry = requireNotNull(controller.enqueueDraft())
+            runCurrent()
+            assertEquals(listOf(saved.creationClientId, saved.creationClientId), harness.createIds)
+            assertEquals(listOf("perm:hs-2:/permission read-only", "prompt:hs-2:$retry"), harness.events)
+            assertTrue(mirror.load()?.pendingSubmissions.isNullOrEmpty())
+        } finally {
+            harness.rejectSelectionSave = false
+            controller.closeAndAwait()
+            mirror.closeStore()
             harness.repository.close()
         }
     }
 
-    private fun TestScope.enqueuePreparingDraft(controller: WorkbenchController, imageName: String, text: String): String {
+    @Test fun `重启后新消息与创建失败后移图的原稿各自保留权限`() = runTest {
+        verifyImageRestart(removeAfterFailure = false)
+        verifyImageRestart(removeAfterFailure = true)
+    }
+
+    private suspend fun TestScope.verifyImageRestart(removeAfterFailure: Boolean) {
+        val harness = EncryptedDraftHarness(this, "separate_recovered_image_$removeAfterFailure")
+        val upload = preparingUpload("a")
+        val coord = harness.preparingCoordinator(mapOf("a" to upload))
+        val original = harness.openMirror()
+        val first = harness.newController(original, coord)
+        val image = enqueuePreparingDraft(first, harness, "原图片", "workspace-write")
+        if (removeAfterFailure) {
+            harness.failNextCreate = RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN)
+            upload.value = upload.value.copy(state = AttachmentState.VERIFIED)
+            runCurrent()
+            first.removeAttachment("a")
+        }
+        first.closeAndAwait()
+        original.closeStore()
+        harness.repository.close()
+
+        val mirror = harness.openMirror()
+        val repo = harness.createRepository()
+        val second = harness.newController(mirror, coord, repo)
+        try {
+            runCurrent()
+            if (removeAfterFailure) {
+                assertTrue(second.state.value.attachments.isEmpty())
+                val retry = requireNotNull(second.enqueueDraft())
+                runCurrent()
+                assertEquals(listOf("perm:hs-2:/permission workspace-write", "prompt:hs-2:$retry"), harness.events)
+                return
+            }
+            second.startDraftThread()
+            second.editDraft("新消息")
+            val text = requireNotNull(second.enqueueDraft())
+            runCurrent()
+            assertEquals(listOf("prompt:hs-1:$text"), harness.events)
+            second.startDraftThread()
+            second.retryPendingSubmissions()
+            upload.value = AttachmentDraftState(AttachmentDraftId("a"), AttachmentState.VERIFIED, progress = 1f)
+            runCurrent()
+            assertEquals(listOf("perm:hs-2:/permission workspace-write", "prompt:hs-2:$image"), harness.events.drop(1))
+        } finally {
+            second.closeAndAwait()
+            mirror.closeStore()
+            repo.close()
+        }
+    }
+
+    private fun preparingUpload(id: String) =
+        MutableStateFlow(AttachmentDraftState(AttachmentDraftId(id), AttachmentState.LOCAL_PREPARING))
+
+    private fun TestScope.enqueuePreparingDraft(
+        controller: WorkbenchController, harness: EncryptedDraftHarness, text: String, preset: String, withModel: Boolean = false,
+    ): String {
         controller.startDraftThread()
-        controller.addAttachment(sampleSelection(imageName))
+        harness.repository.metadata.selectDraftPermission(preset)
+        if (withModel) harness.repository.metadata.selectDraftModel(RemoteModelSelection(ModelKey("chosen", "harness")))
+        controller.addAttachment(sampleSelection("$text.png"))
         runCurrent()
         controller.editDraft(text)
         return requireNotNull(controller.enqueueDraft())
@@ -266,10 +359,7 @@ class EncryptedRemoteAttachmentRecoveryTest {
     private class EncryptedDraftHarness(private val test: TestScope, profile: String) {
         private val context = ApplicationProvider.getApplicationContext<Application>()
         private val scope = ConversationScope(profile, "endpoint", "account", "install")
-        private val key = object : AesGcmKeyProvider {
-            override fun getOrCreate() = SecretKeySpec(ByteArray(32) { 78 }, "AES")
-            override fun delete() = Unit
-        }
+        private val key = uploadTestKey(78)
         val createIds = mutableListOf<String>()
         val createdSessions = mutableListOf<String>()
         val events = mutableListOf<String>()
@@ -277,10 +367,18 @@ class EncryptedRemoteAttachmentRecoveryTest {
         val createCounter = AtomicInteger(0)
         var pauseNextCreate: CompletableDeferred<Unit>? = null
         var failNextCreate: Throwable? = null
-        private val savedSelections = mutableMapOf<String, RemoteDraftSettings.Selection>()
+        fun assertSelectionsBeforePrompt(clientA: String, clientB: String) {
+            val a = prompts.single { it.second == clientA }.first
+            val b = prompts.single { it.second == clientB }.first
+            assertEquals(listOf("model:$a:chosen", "perm:$a:/permission read-only", "prompt:$a:$clientA"), events.filter { ":$a:" in it })
+            assertEquals(listOf("perm:$b:/permission workspace-write", "prompt:$b:$clientB"), events.filter { ":$b:" in it })
+        }
+        var rejectSelectionSave = false
+        val savedSelections = mutableMapOf<String, RemoteDraftSettings.Selection>()
         private val selectionStorage = object : RemoteDraftSettings.Storage {
             override suspend fun load() = savedSelections.toMap()
             override suspend fun save(records: Map<String, RemoteDraftSettings.Selection>) {
+                if (rejectSelectionSave) throw java.io.IOException()
                 savedSelections.clear(); savedSelections.putAll(records)
             }
         }
@@ -303,6 +401,12 @@ class EncryptedRemoteAttachmentRecoveryTest {
                     val sid = "hs-$idx"
                     createdSessions += sid
                     mapOf("sessionId" to sid, "title" to "会话$idx", "createdAt" to idx.toLong(), "updatedAt" to idx.toLong())
+                }
+                "session/selectModel" -> {
+                    val request = JsonFields.obj(JsonFields.field(args, "request"))
+                    val sid = JsonFields.string(request, "sessionId")
+                    this@EncryptedDraftHarness.events += "model:$sid:${JsonFields.string(request, "model")}"
+                    mapOf("selected" to request)
                 }
                 "commands/execute" -> {
                     val sid = JsonFields.string(args, "agentId")!!

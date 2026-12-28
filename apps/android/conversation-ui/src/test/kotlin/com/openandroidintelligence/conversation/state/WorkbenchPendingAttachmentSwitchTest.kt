@@ -26,6 +26,25 @@ class WorkbenchPendingAttachmentSwitchTest {
         verifyFrozenUploadStartsInItsOriginalConversation(true)
     }
 
+    @Test fun `首发移除失败图片后原文重发仍用原创建号`() = runTest {
+        val store = AttachmentStore()
+        val upload = MutableStateFlow(AttachmentDraftState(AttachmentDraftId("photo_a"), AttachmentState.UPLOADING))
+        val controller = attachmentController(RecordingRepository(), upload, store)
+        try {
+            val first = freezeUpload(controller, byteArrayOf(1), "图片原稿", fromBlank = true)
+            val original = requireNotNull(store.saved?.submission?.creationClientId)
+            upload.value = upload.value.copy(state = AttachmentState.TERMINAL_FAILURE)
+            runCurrent()
+            controller.removeAttachment("photo_a")
+            assertEquals("图片原稿", controller.state.value.draft)
+            val retry = requireNotNull(controller.enqueueDraft())
+            assertTrue(first != retry && retry == store.saved?.submission?.clientMessageId)
+            assertEquals(original, store.saved?.submission?.creationClientId)
+        } finally {
+            controller.cancel()
+        }
+    }
+
     @Test fun aReturnedConversationCanStillCancelItsFrozenUpload() = runTest {
         verifyFrozenUploadStartsInItsOriginalConversation(false,cancelAfterReturn=true)
     }

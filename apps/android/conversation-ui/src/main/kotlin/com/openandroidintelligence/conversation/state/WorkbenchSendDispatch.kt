@@ -51,7 +51,7 @@ internal fun WorkbenchSession.publishFrozenDraft(
         FrozenAttachmentSubmission(pending, it.associateBy { draft -> draft.id.value })
     }
     if (waiting != null) waitingAttachmentSubmissions[frozen.clientMessageId] = waiting
-    clearRecoveredForFrozenDraft(frozen)
+    clearRecoveredForFrozenDraft(pending)
     beginLocalSubmission(frozen.clientMessageId, frozen.conversationId)
     if (frozen.recoveryTarget == null) {
         beginLegacyTurn(activeThreadId)
@@ -74,7 +74,7 @@ private fun WorkbenchSession.freezePendingDraft(
     val creationId = if (isNewDraft) {
         val id = frozen.creationClientId ?: newCreationClientId()
         // 同页首次冻结或明确拒绝后改选重发时同步捕获预选；离页重试（draftSourceEpoch == -1L）绝不碰当前页草稿。
-        if (frozen.draftSourceEpoch != -1L) repository.captureDraftCreationSettings(id)
+        if (frozen.draftSourceEpoch != -1L) captureDraftSelection(id)
         id
     } else frozen.creationClientId
     val expectedGen = (repository as? GenerationTracker)?.generationId?.value
@@ -89,9 +89,17 @@ private fun WorkbenchSession.freezePendingDraft(
     )
 }
 
+private fun WorkbenchSession.captureDraftSelection(id: String) {
+    val save = repository.captureDraftCreationSettings(id) ?: return
+    if (persistence != null) pendingDraftWrites[id] = save
+}
+
 private fun WorkbenchSession.clearRecoveredForFrozenDraft(frozen: DraftSubmission) {
     if (frozen.conversationId != null) removeRecoveredSubmissionsFor(frozen.conversationId)
-    else recoveredAttachmentSubmissions.remove(frozen.clientMessageId)
+    else recoveredAttachmentSubmissions.entries.removeAll { (id, saved) ->
+        id == frozen.clientMessageId || (saved.conversationId == null && frozen.creationClientId != null &&
+            saved.creationClientId == frozen.creationClientId)
+    }
 }
 
 internal suspend fun WorkbenchSession.submitMessageToRepository(

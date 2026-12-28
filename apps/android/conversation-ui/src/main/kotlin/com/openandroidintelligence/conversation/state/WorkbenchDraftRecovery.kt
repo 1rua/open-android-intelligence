@@ -90,6 +90,14 @@ internal fun WorkbenchSession.recoveredSubmissionsFor(threadId: String?): List<D
 internal fun WorkbenchSession.recoveredSubmissionFor(threadId: String?): DraftSubmission? =
     recoveredAttachmentSubmissions.values.lastOrNull { it.conversationId == threadId }
 
+/** 空白页只承接输入框中确实回填的失败图片。独立等待校验的提交仍按各自消息号恢复。 */
+internal fun WorkbenchSession.recoveredComposerSubmission(attachments: List<AttachmentDraft>): DraftSubmission? {
+    if (attachments.isEmpty()) return null
+    val ids = attachments.map { it.id.value }
+    return recoveredSubmissionsFor(null).singleOrNull { it.attachmentIds == ids }
+        ?.copy(draftSourceEpoch = threadEpoch)
+}
+
 internal fun WorkbenchSession.hasRecoveredSubmission(threadId: String?): Boolean =
     recoveredAttachmentSubmissions.values.any { it.conversationId == threadId }
 

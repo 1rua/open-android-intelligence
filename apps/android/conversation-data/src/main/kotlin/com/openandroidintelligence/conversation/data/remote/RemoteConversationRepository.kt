@@ -285,7 +285,7 @@ class RemoteConversationRepository(
         }
 
         // 助理与主工作台共享存储，但不能消费主工作台的草稿预选。
-        override fun captureDraftCreationSettings(clientConversationId: String) = Unit
+        override fun captureDraftCreationSettings(clientConversationId: String) = null
 
         override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
             repository.createNativeConversation()
@@ -330,9 +330,8 @@ class RemoteConversationRepository(
         return result.toConversationPage()
     }
 
-    override fun captureDraftCreationSettings(clientConversationId: String) {
-        if (isCurrent()) draftSettings.capture(metadata, clientConversationId)
-    }
+    override fun captureDraftCreationSettings(clientConversationId: String) =
+        if (isCurrent()) draftSettings.capture(metadata, clientConversationId) else null
 
     override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation =
         reserveDraftCreation().createConversation(scope, clientConversationId) {}

@@ -83,8 +83,20 @@ internal fun WorkbenchSession.cancelPendingSubmission(cancelled: DraftSubmission
     if (cancelled?.recoveryTarget != null) { cancelLocalRecoveryDraft(); return }
     cancelled?.let { removePendingSubmission(it.clientMessageId) }
     if (pendingSubmission?.clientMessageId == cancelled?.clientMessageId) pendingSubmission = null
-    if (mutableState.value.composer == ComposerState.WAITING_ATTACHMENTS)
+    if (mutableState.value.composer == ComposerState.WAITING_ATTACHMENTS) {
+        if (cancelled != null && returnsToOriginalDraft(cancelled)) restoreWithdrawnDraft(cancelled)
         update { it.cancelWaitingDraft(cancelled, pendingSubmission != null, draftRevision, ::renderPendingTimeline) }
+    }
+}
+
+// 同页撤回尚未校验的首发时，随正文保留原创建号。切页或已编辑的新消息不承接。
+private fun WorkbenchSession.returnsToOriginalDraft(cancelled: DraftSubmission) =
+    cancelled.creationClientId != null && activeThreadId == null && cancelled.draftSourceEpoch == threadEpoch &&
+        pendingSubmission == null && mutableState.value.draft.isEmpty() && draftRevision == cancelled.revision
+
+private fun WorkbenchSession.restoreWithdrawnDraft(cancelled: DraftSubmission) {
+    failedSubmission = cancelled
+    cancelled.selectedCommand?.let { selectedDraftCommands[null] = it }
 }
 
 private fun WorkbenchSession.renderPendingTimeline(pending: List<TimelineEntry>) = renderTimeline(pending)
