@@ -52,14 +52,22 @@ internal fun decodeQuestionForm(
 private fun decodeOptions(rawOptions: JsonValue?, dialect: QuestionDialect): List<AgentQuestionOption>? {
     if (rawOptions == null || rawOptions == JsonValue.JNull && dialect != QuestionDialect.HARNESS) return emptyList()
     if (rawOptions !is JsonValue.JArray) return null
-    val options = rawOptions.items.map { option ->
-        val wireId = option.text("id")?.takeIf { dialect == QuestionDialect.ACP }
-        val label = option.text("label") ?: wireId ?: return null
-        AgentQuestionOption(wireId ?: label, label, option.text("description"))
-    }
+    val options = rawOptions.items.map { decodeOption(it, dialect) ?: return null }
     if (options.distinctBy { it.id }.size != options.size || options.distinctBy { it.title }.size != options.size) return null
     return options
 }
+
+private fun decodeOption(option: JsonValue, dialect: QuestionDialect): AgentQuestionOption? {
+    val wireId = option.text("id")?.takeIf { dialect == QuestionDialect.ACP }
+    // 部分 ACP 工具直接给字符串数组，选项原文就是回传标签。
+    val plain = (option as? JsonValue.JString)?.value?.takeIf { dialect == QuestionDialect.ACP && it.isNotBlank() }
+    val label = plain ?: option.text("label") ?: wireId ?: return null
+    return AgentQuestionOption(wireId ?: label, label, option.text("description"))
+}
+
+private fun acceptsMultiple(row: JsonValue, dialect: QuestionDialect): Boolean =
+    row.flag("multiSelect") == true || (dialect == QuestionDialect.ACP &&
+        (row.flag("allowMultiple") == true || row.flag("is_multi_select") == true))
 
 private fun questionItem(
     row: JsonValue, id: String, prompt: String, options: List<AgentQuestionOption>, dialect: QuestionDialect,
@@ -74,7 +82,7 @@ private fun questionItem(
         detail = row.text("detail"),
         isSecret = row.flag("isSecret") == true,
         options = options,
-        multiple = row.flag("multiSelect") == true || (dialect == QuestionDialect.ACP && row.flag("allowMultiple") == true),
+        multiple = acceptsMultiple(row, dialect),
         allowsCustom = !fixedChoices && (row.flag("allowsCustom") ?: row.flag("allowCustom") ?: other ?: true),
     )
 }

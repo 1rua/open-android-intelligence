@@ -19,6 +19,26 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CursorQuestionAdapterTest {
+    @Test fun `原生提问保留字符串选项和多选标记并用原句柄提交`() = runTest {
+        val channel = Channel()
+        // 真实工具参数包含字符串数组，传输层的请求句柄须由宿主另行提供。
+        val questions = listOf(obj("question" to "选哪些？", "is_multi_select" to true, "options" to listOf("甲", "乙")))
+        for (backend in listOf("antigravity", "other")) {
+            val adapter = AcpQuestionAdapter(backend, SESSION, channel)
+            val params = obj("sessionId" to SESSION, "backend" to backend, "questions" to questions)
+            assertNull(adapter.acceptLive(obj("method" to "ask_question", "params" to params)))
+            val request = obj("sessionId" to SESSION, "backend" to backend, "requestHandle" to HANDLE, "questions" to questions)
+            val offer = requireNotNull(adapter.acceptLive(obj("method" to "ask_question", "params" to request)))
+            val question = offer.form.questions.single()
+            assertTrue(question.multiple)
+            assertEquals(listOf("甲", "乙"), question.options.map { it.title })
+            val selected = AgentQuestionAnswer(question.id, question.options.map { it.id })
+            assertEquals(RemoteQuestionResult.ANSWERED, requireNotNull(offer.respond)(AgentQuestionAction.Answer(listOf(selected))))
+            assertEquals("agent.acp.respond" to obj("requestHandle" to HANDLE, "decision" to "allow-once",
+                "result" to obj("answers" to listOf(obj("id" to "q-1", "selected" to listOf("甲", "乙"))))), channel.calls.last())
+        }
+    }
+
     @Test fun `ACP 不限后端，各提问入口均保留自定义输入与原始选项身份`() = runTest {
         val methods = listOf("cursor/ask_question", "session/ask_question", "ask_question", "user-questions/request",
             "item/tool/requestUserInput")
