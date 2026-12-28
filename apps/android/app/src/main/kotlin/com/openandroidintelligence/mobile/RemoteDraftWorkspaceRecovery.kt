@@ -14,9 +14,13 @@ import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.conversation.components.rejectedWorkspacePath
 import com.openandroidintelligence.conversation.data.remote.AcpSessionCarrier
 import com.openandroidintelligence.conversation.data.remote.RemoteConversationRepository
+import com.openandroidintelligence.conversation.remote.EndpointKey
+import com.openandroidintelligence.conversation.state.WorkbenchCheckpoint
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.state.WorkbenchUiState
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
+import com.openandroidintelligence.mobile.conversations.loadCheckpoint
 import com.openandroidintelligence.ui.resources.R as UiR
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -47,6 +51,22 @@ internal class RejectedDraft(
             target.editDraftAtVersion(text, state.draftVersion)
         }
     }
+}
+
+private const val DRAFT_CONFLICT = "WORKSPACE_DRAFT_CONFLICT"
+
+/** 在退出原工作区之前检查目标的本地编辑、待确认创建和未发送的手选项。 */
+internal fun RemoteRuntime.checkRecoveryDestination(key: EndpointKey, mirror: EncryptedConversationMirror) {
+    val cached = channel?.let { workspaceMetadata.existing(key, it.scope) }
+    if (cached?.hasReservedDraft == true || mirror.loadCheckpoint(includeTimeline = false)?.hasLocalDraft() == true) {
+        throw RemoteRpcException(DRAFT_CONFLICT)
+    }
+}
+
+private fun WorkbenchCheckpoint.hasLocalDraft(): Boolean {
+    if (pendingConversationCreation != null || submission?.creationClientId != null) return true
+    if (threadId == null && (draft.isNotEmpty() || attachments.isNotEmpty())) return true
+    return composerDrafts.any { it.threadId == null && (it.text.isNotEmpty() || it.attachments.isNotEmpty()) }
 }
 
 internal fun RemoteRuntime.rejectedDraft(controller: WorkbenchController, state: WorkbenchUiState): RejectedDraft? {
@@ -90,13 +110,15 @@ internal fun DraftWorkspaceRecoveryDialog(runtime: RemoteRuntime, current: Workb
     val source = request ?: return
     val scope = rememberCoroutineScope()
     var pending by remember(source) { mutableStateOf(false) }
-    var failed by remember(source) { mutableStateOf(false) }
-    WorkspacePathDialog(source.directory, pending, failed, { request = null }) { path ->
+    var failure by remember(source) { mutableStateOf<Int?>(null) }
+    WorkspacePathDialog(source.directory, pending, failure, { request = null }) { path ->
         pending = true
         scope.launch {
             runtime.reopenDraft(source, path).join()
             if (!source.isCurrent(runtime)) request = null
-            failed = true
+            failure = if (runtime.agentConnection.value.errorCode == DRAFT_CONFLICT) {
+                UiR.string.conv_workspace_draft_conflict
+            } else UiR.string.conv_workspace_failed
             pending = false
         }
     }
@@ -104,7 +126,7 @@ internal fun DraftWorkspaceRecoveryDialog(runtime: RemoteRuntime, current: Workb
 
 @Composable
 private fun WorkspacePathDialog(
-    directory: String, pending: Boolean, failed: Boolean, dismiss: () -> Unit, select: (String) -> Unit,
+    directory: String, pending: Boolean, failure: Int?, dismiss: () -> Unit, select: (String) -> Unit,
 ) {
     var path by remember(directory) { mutableStateOf(directory) }
     AlertDialog(
@@ -115,10 +137,10 @@ private fun WorkspacePathDialog(
                 Text(stringResource(UiR.string.conv_workspace_path_denied))
                 OutlinedTextField(
                     value = path, onValueChange = { path = it }, singleLine = true, enabled = !pending,
-                    modifier = Modifier.fillMaxWidth(), isError = failed,
+                    modifier = Modifier.fillMaxWidth(), isError = failure != null,
                     label = { Text(stringResource(UiR.string.conv_workspace_path)) },
                 )
-                if (failed) Text(stringResource(UiR.string.conv_workspace_failed))
+                if (failure != null) Text(stringResource(failure))
                 Text(stringResource(UiR.string.conv_workspace_confirm))
             }
         },

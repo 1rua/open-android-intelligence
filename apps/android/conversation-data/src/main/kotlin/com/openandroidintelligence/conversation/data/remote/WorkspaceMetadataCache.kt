@@ -87,6 +87,9 @@ class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcC
 
     val creatingDraft: Boolean get() = draft.value.creating
 
+    /** 换目录复制文字之前，目标即使没有内容，也可能保留了独立的授权。 */
+    val hasReservedDraft: Boolean get() = draft.value.let { it.creating || it.hasChoice || it.creationId != null }
+
     fun selectDraftModel(selection: RemoteModelSelection) {
         draft.update { if (it.creating) it else it.copy(model = selection) }
     }

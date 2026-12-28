@@ -164,7 +164,9 @@ private suspend fun RemoteRuntime.installLocalDraft(workspace: RemoteWorkspace, 
     var published = false
     try {
         val handles = withContext(Dispatchers.IO) {
-            val local = preparation.openLocalHandles(preparation.openMirror())
+            val mirror = preparation.openMirror()
+            if (transfer != null) checkRecoveryDestination(key, mirror)
+            val local = preparation.openLocalHandles(mirror)
             val hot = preparation.openSwappableHandles(local, StreamHealth.CONNECTING)
             val controller = createPrimaryController(preparation, local, hot, initialOnline = false, startDraft = true)
             preparation.ready(local, hot, controller)

@@ -1,6 +1,8 @@
 package com.openandroidintelligence.mobile
 
+import com.openandroidintelligence.conversation.data.remote.HarnessSessionCarrier
 import com.openandroidintelligence.conversation.data.remote.RemoteBackgroundJobLogEvent
+import com.openandroidintelligence.conversation.data.remote.RemoteSessionCarrier
 import com.openandroidintelligence.conversation.data.remote.RemoteSessionException
 import com.openandroidintelligence.conversation.remote.BackgroundJobItem
 import com.openandroidintelligence.conversation.remote.BackgroundJobLogState
@@ -57,6 +59,14 @@ internal fun SessionQuickControlState.finishJobStop(jobId: String, error: String
         activeJobLog = log, killingJobIds = killingJobIds - jobId,
         jobErrorsById = errors, jobError = error ?: errors.values.lastOrNull(),
     )
+}
+
+/** Harness 分开发送目录和值。单独刷新目录不撤销已经确认的权限。 */
+internal fun SessionPermissionState?.retainHarnessCurrent(
+    carrier: RemoteSessionCarrier, previous: SessionPermissionState?,
+): SessionPermissionState? {
+    if (this == null || carrier !is HarnessSessionCarrier || !supported || !optionsReported) return this
+    return if (currentPreset == null) copy(currentPreset = previous?.currentPreset) else this
 }
 
 internal fun SessionPermissionState?.withMissingOptions(options: List<PermissionPresetOption>): SessionPermissionState? =

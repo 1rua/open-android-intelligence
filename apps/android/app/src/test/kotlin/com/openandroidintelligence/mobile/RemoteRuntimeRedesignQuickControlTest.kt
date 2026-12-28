@@ -137,6 +137,18 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
             channel.calls.single { it.endpoint == "commands/execute" }.args)
     }
 
+    @Test fun `当前权限已确认时后到的纯目录保留当前值`() = runBlocking {
+        openPrimary()
+        awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
+        val channel = connection.channel(PRIMARY)
+        val directory = obj("options" to listOf(obj("value" to "workspace-write"), obj("value" to "review")))
+        channel.emitHarnessControl(obj("type" to "projection", "sessionId" to MAIN_SESSION, "changes" to listOf(
+            obj("key" to "permissions", "val" to directory),
+        )))
+        val state = awaitQuick { it.snapshot.permission?.options?.any { item -> item.value == "review" } == true }
+        assertEquals("workspace-write", state.snapshot.permission?.currentPreset)
+    }
+
     @Test fun `权限切换中收到新目录再收到仅模式推送时无目录的成功回执保留新选项`() = runBlocking {
         openPrimary()
         val channel = connection.channel(PRIMARY)

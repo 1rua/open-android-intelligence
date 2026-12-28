@@ -2,6 +2,8 @@ package com.openandroidintelligence.mobile
 
 import android.app.Application
 import com.openandroidintelligence.conversation.components.noticeText
+import com.openandroidintelligence.conversation.data.remote.RemoteModelSelection
+import com.openandroidintelligence.conversation.remote.ModelKey
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.Json
@@ -34,7 +36,12 @@ class RemoteDraftWorkspaceRecoveryTest : RemoteRuntimeRedesignTestSupport() {
         else -> throw RemoteRpcException("CURSOR_PATH_NOT_ALLOWED")
     }
 
-    private fun directories() = if (registered.isCompleted) Json.of(listOf(obj("path" to path))) else null
+    private var existing = false
+    private fun directories() = when {
+        existing -> Json.of(listOf(obj("path" to "/pi"), obj("path" to path)))
+        registered.isCompleted -> Json.of(listOf(obj("path" to path)))
+        else -> null
+    }
 
     private fun configureDirectoryHost(beforeRegistration: suspend () -> Unit = {}) {
         connection.primaryCapabilities = setOf("agent.acp.v1", "agent.acp.pi.v1")
@@ -98,6 +105,34 @@ class RemoteDraftWorkspaceRecoveryTest : RemoteRuntimeRedesignTestSupport() {
         job.finish()
         assertSame(controller, runtime.controller.value)
         assertEquals("新的内容", controller.state.value.draft)
+        assertFalse(sent.isCompleted)
+    }
+
+    @Test fun `更换目录不能占用有手选模型的空白草稿`() = verifyExistingDraft(withText = false)
+
+    @Test fun `更换目录不能覆盖已经保存的目标文字`() = verifyExistingDraft(withText = true)
+
+    private fun verifyExistingDraft(withText: Boolean) = runBlocking {
+        existing = true
+        configureDirectoryHost()
+        openPrimary("pi", ACP_SESSION)
+        runtime.hydrateWorkspaces().finish()
+        val workspaces = runtime.workspaceContext.value.workspaces
+        val source = workspaces.single { it.path == "/pi" }
+        val target = workspaces.single { it.path == path }
+        runtime.createSessionInWorkspace(target).finish()
+        assertEquals(path, runtime.workspaceContext.value.activeWorkspace?.workspaceId)
+        if (withText) requireNotNull(runtime.controller.value).editDraft("原有目标草稿")
+        else runtime.selectModel(RemoteModelSelection(ModelKey("chosen", "pi"))).finish()
+        runtime.createSessionInWorkspace(source).finish()
+        val controller = requireNotNull(runtime.controller.value)
+        controller.editDraft(message)
+        controller.sendDraft()
+        val state = withTimeout(TEST_TIMEOUT) { controller.state.first { it.notice?.contains("PATH_NOT_ALLOWED") == true } }
+        runtime.reopenDraft(requireNotNull(runtime.rejectedDraft(controller, state)), path).finish()
+        assertEquals("/pi", runtime.workspaceContext.value.activeWorkspace?.workspaceId)
+        assertEquals(message, controller.state.value.draft)
+        assertEquals("WORKSPACE_DRAFT_CONFLICT", runtime.agentConnection.value.errorCode)
         assertFalse(sent.isCompleted)
     }
 

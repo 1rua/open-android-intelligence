@@ -291,7 +291,7 @@ internal class RemoteQuickControlRuntime(
         if (current?.supported == false && !fromCarrier && incoming?.supported == true) return current
         if (!accepts(Field.PERMISSION, fromCarrier)) return current
         val options = pendingServerPermission?.permission?.takeIf { it.optionsReported }?.options ?: current?.options.orEmpty()
-        val merged = incoming.withMissingOptions(options)
+        val merged = incoming.withMissingOptions(options).retainHarnessCurrent(carrier, pendingServerPermission?.permission ?: current)
         // 失败回调之后到达的状态只更新服务端事实，错误由下一次主动重试清除。
         if (current?.busy != true) return merged?.copy(error = merged.error ?: current?.error)
         pendingServerPermission = RemoteQuickControlUpdate.PermissionUpdated(merged)
