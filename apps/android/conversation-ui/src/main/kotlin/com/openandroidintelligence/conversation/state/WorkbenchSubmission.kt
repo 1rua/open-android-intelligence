@@ -78,6 +78,7 @@ private class SubmissionAttempt(
     private var sendTarget = submission.conversationId
     private var draftWasCleared = submission.optimisticEntry != null
     private var recoveringAttachments = false
+    private var preparingNewMessage = false
     private var confirmedUnsentBeforeRetry: LocalSendAtom? = null
 
     suspend fun dispatch() = with(session) {
@@ -119,9 +120,11 @@ private class SubmissionAttempt(
         if (shouldBatch(command)) {
             collectingUnits[message.clientMessageId.value] = target to message
             persistCheckpoint()
+            preparingNewMessage = false
             batcher.offer(scopeFactory(), target, message)
         } else {
             flushPendingPersistence()
+            preparingNewMessage = false
             val acceptance = submit(target, message, previous) ?: return@with
             if (!applyAcceptance(target, message, entry, attachments, acceptance)) return@with
         }
@@ -197,6 +200,8 @@ private class SubmissionAttempt(
         target: String, entry: TimelineEntry, message: OutgoingMessage, attachments: List<TimelineAttachment>,
     ) = with(session) {
         changeSendAtom(target, message.clientMessageId.value) { previous ->
+            // 只有当前调用新建的消息能证明尚未派发，重试不能覆盖旧消息的未知结果。
+            preparingNewMessage = previous == null
             previous ?: LocalSendAtom(
                 conversationId = ConversationId(target), clientMessageId = message.clientMessageId,
                 parts = parts(message, attachments), timestamp = entry.timestamp, delivery = submission.delivery,
@@ -434,12 +439,19 @@ private class SubmissionAttempt(
         val failure = (cause as? ConversationFailureException)?.failure
         val prior = confirmedUnsentBeforeRetry ?: sendTarget?.let { atomsFor(it)[submission.clientMessageId] }
         val alreadyUnknown = sendTarget?.let { atomsFor(it)[submission.clientMessageId]?.submissionState == LocalSubmissionState.OUTCOME_UNKNOWN } == true
-        val resolved = resolveSubmissionFailure(cause, prior, recoveringAttachments, alreadyUnknown, failure)
+        val resolved = resolveAttemptFailure(cause, prior, alreadyUnknown, failure)
         persistFailureAtom(resolved, failure)
         if (restoreRecoveryBeforeDispatch(submission, resolved.unknown)) return@with
         if (!ownsTarget) { restoreInactiveFailedDraft(sendTarget, submission, drafts); return@with }
         publishFailure(failure, resolved.unknown, resolved.code)
     }
+
+    // 新消息在派发前保存失败可以重试。已有未知回执一律保留原判断。
+    private fun resolveAttemptFailure(
+        cause: Throwable, prior: LocalSendAtom?, alreadyUnknown: Boolean, failure: ConversationFailure?,
+    ) = if (preparingNewMessage && cause is java.io.IOException && !alreadyUnknown) {
+        ResolvedSubmissionFailure(errorCodeOf(cause), unknown = false, confirmedNotDelivered = true)
+    } else resolveSubmissionFailure(cause, prior, recoveringAttachments, alreadyUnknown, failure)
 
     private suspend fun persistFailureAtom(resolved: ResolvedSubmissionFailure, failure: ConversationFailure?) = with(session) {
         val target = sendTarget ?: return@with

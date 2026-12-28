@@ -197,7 +197,10 @@ internal fun WorkbenchSession.finishAttachmentSubmission(submission: DraftSubmis
 
 internal fun WorkbenchSession.restoreInactiveFailedDraft(threadId: String?, submission: DraftSubmission, drafts: Map<String, AttachmentDraft>) {
     val restored = failedDraftAttachments(threadId, submission, drafts)
-    if (restored.isNotEmpty()) composerDrafts[threadId] = restoreComposerAttachments(composerDrafts[threadId], threadId, submission, restored)
+    // 仍在失败原稿里的附件已独立保存，不在目标输入框再放一份。
+    if (restored.isNotEmpty() && submission.clientMessageId !in failedDraftCreations) {
+        composerDrafts[threadId] = restoreComposerAttachments(composerDrafts[threadId], threadId, submission, restored)
+    }
     persistCheckpoint()
 }
 

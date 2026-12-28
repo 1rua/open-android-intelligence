@@ -271,11 +271,11 @@ abstract class RemoteRuntimeRedesignTestSupport {
             events.emit(RemoteRpcEvent("${stream.prefix}.frame", data))
         }
 
-        suspend fun emitHarnessControl(frame: JsonValue) {
-            // Host 的同一控制更新会交付给所有已打开的控制订阅。
-            streams.value.values.filter { it.endpoint == "session/control" }.forEach { emitFrame(it, frame) }
+        // 问答与工作台各占一条控制流。切换会话时等待旧的工作台订阅退出。
+        suspend fun awaitControls(previous: List<OpenStream> = emptyList()) = withTimeout(TEST_TIMEOUT) {
+            streams.first { map -> map.values.count { it.endpoint == "session/control" } >= 2 && previous.count { it.id in map } < 2 }
+                .values.filter { it.endpoint == "session/control" }
         }
-
         suspend fun failStream(stream: OpenStream, code: String) {
             events.emit(RemoteRpcEvent("${stream.prefix}.stream.closed", obj(
                 "streamId" to stream.id, "reason" to "failed", "failure" to obj("code" to code),

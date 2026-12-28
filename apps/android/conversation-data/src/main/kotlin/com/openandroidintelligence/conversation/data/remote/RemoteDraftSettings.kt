@@ -207,6 +207,8 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
         entry.selection.permission?.let { requested ->
             val confirmed = repo.writeDraftSetting(id, turn) { repo.confirmPermission(id, requested) }
             commit(id, entry, entry.selection.copy(permission = null))
+            // Codex 已在本轮通过带权限的 thread/resume 恢复线程。
+            turn.resumedWithPermission = repo.carrier is CodexSessionCarrier
             repo.onDraftApplied(id, null, confirmed)
         }
     }

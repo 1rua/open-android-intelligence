@@ -295,6 +295,8 @@ internal class PendingTurn(
     // 只在正文尚未提交时使用，和取消操作一起在会话锁下登记。
     var preparation: Job? = null
     var cancelledBeforeDispatch = false
+    // 只在本次首发准备期间有效，重试与下一轮各自重新确认线程。
+    var resumedWithPermission = false
     // 已退出活跃跟踪，只保留对原轮次迟到终态的关联。
     var awaitingTerminalEvidence = false
 
@@ -397,6 +399,9 @@ internal suspend fun RemoteSessionCarrier.dispatchSubmission(
 ): JsonValue {
     val client = turn.message.clientMessageId.value
     val queued = turn.queuedHead != null
+    if (this is CodexSessionCarrier && turn.resumedWithPermission) {
+        return startResumedTurn(sessionId, content, model, beforeDispatch)
+    }
     // Harness 和 Codex 在 prompt 内仍有挂起准备，由载体在实际派发前复核。
     if (preparing) {
         return dispatchPrompt(sessionId, client, content, model, beforeDispatch)

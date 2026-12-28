@@ -36,6 +36,30 @@ import org.junit.Test
 /** 覆盖失败首发原稿重试持久化、进程重启不丢稿及新建创建中禁取回回归测试。 */
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchFailedDraftRetryAndGuardTest {
+    @Test
+    fun `同页首发失败后编辑正文只换消息号仍按原创建号恢复`() = runTest {
+        val repo = GatedCreationRepo()
+        val controller = newController(repo, MemoryStore())
+        try {
+            runCurrent()
+            controller.startDraftThread("work")
+            controller.editDraft("原稿")
+            repo.failNextCreate = true
+            val original = requireNotNull(controller.enqueueDraft())
+            runCurrent()
+            val creation = repo.creations.single()
+            assertTrue(repo.sentMessages.isEmpty())
+
+            controller.editDraft("改过的原稿")
+            val edited = requireNotNull(controller.enqueueDraft())
+            runCurrent()
+            assertTrue(edited != original)
+            assertEquals(listOf(creation, creation), repo.creations)
+            assertEquals(edited, repo.sentMessages.single().second.clientMessageId.value)
+        } finally {
+            controller.close()
+        }
+    }
 
     @Test
     fun `纯文字失败草稿点重试在建会话完成前保留记录与原创建号且重启不丢稿`() = runTest {
@@ -184,10 +208,66 @@ class WorkbenchFailedDraftRetryAndGuardTest {
         }
     }
 
+    @Test
+    fun `离页重试已建会话但首条发送记录落盘失败时重启仍只发往原会话`() = verifyBindingAfterRestart(restore = false)
+
+    @Test
+    fun `首条发送记录落盘失败后取回草稿会打开已建会话`() = verifyBindingAfterRestart(restore = true)
+
+    @Test
+    fun `首次保存新会话目录时旧稿已有目标且发送前刷新失败不误报已派发`() =
+        verifyBindingAfterRestart(restore = false, failFlush = true)
+
+    private fun verifyBindingAfterRestart(restore: Boolean, failFlush: Boolean = false) = runTest {
+        val repo = GatedCreationRepo()
+        val store = MemoryStore()
+        val first = newController(repo, store)
+        val client = try {
+            runCurrent()
+            // 文件夹归类也会刷新存储，注入发送前故障时不用文件夹，限定触发位置。
+            val (id, _) = captureFailedDraft(first, repo, if (failFlush) null else "work", "第一次发送")
+            first.startDraftThread()
+            store.failNextAtom = !failFlush
+            store.failFlushAfterAtom = failFlush
+            first.retryFailedDraftCreation(id)
+            runCurrent()
+            assertTrue(repo.sentMessages.isEmpty())
+            assertEquals(id, first.state.value.failedDraftCreations.single().clientMessageId)
+            if (failFlush) {
+                assertFalse(store.failFlushAfterAtom)
+                assertTrue(store.loadSendAtoms("conv_created_1").single().confirmedNotDelivered)
+            }
+            val snapshot = requireNotNull(store.firstCreated)
+            assertEquals("conv_created_1", snapshot.failedDraftCreations.single().submission.conversationId)
+            id
+        } finally {
+            first.close()
+        }
+        val restored = newController(repo, store)
+        try {
+            runCurrent()
+            if (restore) {
+                assertTrue(restored.restoreFailedDraftCreation(client))
+                runCurrent()
+                assertEquals("conv_created_1", restored.state.value.activeThreadId)
+                assertEquals("第一次发送", restored.state.value.draft)
+                restored.sendDraft()
+            } else restored.retryFailedDraftCreation(client)
+            runCurrent()
+            assertEquals(1, repo.isolatedCreations.size)
+            val (thread, message) = repo.sentMessages.single()
+            assertEquals("conv_created_1", thread)
+            assertEquals(client, message.clientMessageId.value)
+            assertTrue(restored.state.value.failedDraftCreations.isEmpty())
+        } finally {
+            restored.close()
+        }
+    }
+
     private fun TestScope.captureFailedDraft(
         controller: WorkbenchController,
         repo: GatedCreationRepo,
-        folderId: String,
+        folderId: String?,
         text: String,
     ): Pair<String, String> {
         val gate = CompletableDeferred<Unit>()
@@ -221,12 +301,35 @@ class WorkbenchFailedDraftRetryAndGuardTest {
         replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false),
     )
 
-    private class MemoryStore(var checkpoint: WorkbenchCheckpoint? = null) : WorkbenchPersistence {
+    private class MemoryStore(var checkpoint: WorkbenchCheckpoint? = null) : AwaitableWorkbenchPersistence {
         private val atoms = mutableMapOf<String, List<LocalSendAtom>>()
+        var firstCreated: WorkbenchCheckpoint? = null
+        var failFlushAfterAtom = false
+        override suspend fun loadTimeline(conversationId: String): TimelinePage? = null
+        override suspend fun loadKnownMediaMessages() = emptyList<com.openandroidintelligence.conversation.ports.TimelineMessage>()
+        override suspend fun saveCheckpoint(checkpoint: WorkbenchCheckpoint) {
+            if (firstCreated == null && checkpoint.threads.any { it.id.value == "conv_created_1" }) firstCreated = checkpoint
+            save(checkpoint)
+        }
+        override suspend fun saveSendAtomsDurably(conversationId: String, atoms: List<LocalSendAtom>) = saveSendAtoms(conversationId, atoms)
+        override suspend fun closeStore() = Unit
+        override suspend fun flush() {
+            if (failFlushAfterAtom && !atoms["conv_created_1"].isNullOrEmpty()) {
+                failFlushAfterAtom = false
+                throw java.io.IOException("模拟首条发送记录写入后的刷新失败")
+            }
+        }
         override fun load() = checkpoint
         override fun save(checkpoint: WorkbenchCheckpoint) { this.checkpoint = checkpoint }
         override fun loadSendAtoms(conversationId: String) = atoms[conversationId].orEmpty()
-        override fun saveSendAtoms(conversationId: String, atoms: List<LocalSendAtom>) { this.atoms[conversationId] = atoms }
+        var failNextAtom = false
+        override fun saveSendAtoms(conversationId: String, atoms: List<LocalSendAtom>) {
+            if (failNextAtom) {
+                failNextAtom = false
+                throw java.io.IOException("模拟首条消息保存失败")
+            }
+            this.atoms[conversationId] = atoms
+        }
     }
 
     private class GatedCreationRepo : ConversationRepository {
