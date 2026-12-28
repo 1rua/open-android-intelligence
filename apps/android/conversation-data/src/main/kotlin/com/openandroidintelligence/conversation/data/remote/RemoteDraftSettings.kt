@@ -345,7 +345,7 @@ private suspend fun RemoteConversationRepository.prewarmAcpDraftModels() {
     if (metadata.cachedDraftModels != null) return
     val catalog = commands.withAcpDraftHistory(recentSession()) { history ->
         val models = history.at("models") as? JsonValue.JObject ?: return@withAcpDraftHistory null
-        parseModelCatalog(JsonValue.JObject(models.fields - setOf("current", "default")))
+        parseModelCatalog(JsonValue.JObject(models.fields.filterNot { (name, _) -> name in setOf("current", "default") }))
     } ?: return
     current()
     // 若真实会话已返回新目录，迟到的隔离历史不能覆盖它。

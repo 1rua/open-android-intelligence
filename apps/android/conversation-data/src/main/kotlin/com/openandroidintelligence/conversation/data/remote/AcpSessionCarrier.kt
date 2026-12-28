@@ -26,7 +26,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 private const val ACP_SESSION_TOOLS = "agent.acp.session.tools.v1"
-private const val ACP_SESSION_COMMANDS = "dsh/sessionCommands"
+internal const val ACP_SESSION_COMMANDS = "dsh/sessionCommands"
 private const val ACP_SESSION_LIST_MAX = 100
 private const val ACP_SESSION_OFFSET_MAX = 100_000
 private val unavailableAcpMethods = setOf("METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND")
