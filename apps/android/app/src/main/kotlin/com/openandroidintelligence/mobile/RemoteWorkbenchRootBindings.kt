@@ -5,7 +5,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import com.openandroidintelligence.conversation.state.WorkbenchController
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import com.openandroidintelligence.conversation.composer.ComposerEffortOption
@@ -19,6 +18,7 @@ import com.openandroidintelligence.conversation.ports.ConversationSummary
 import com.openandroidintelligence.conversation.remote.EndpointAvailability
 import com.openandroidintelligence.conversation.remote.ModelKey
 import com.openandroidintelligence.conversation.state.Loadable
+import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.workbench.DrawerAgentMenuState
 import com.openandroidintelligence.conversation.workbench.DrawerAgentOption
 import com.openandroidintelligence.conversation.workbench.DrawerHostMenuState
@@ -27,9 +27,9 @@ import com.openandroidintelligence.conversation.workbench.SessionQuickControlCal
 import com.openandroidintelligence.conversation.workbench.SessionQuickControlUiState
 import com.openandroidintelligence.conversation.workbench.WorkspaceConversationGroup
 import com.openandroidintelligence.conversation.workbench.WorkspaceMenuState
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 internal data class WorkbenchBannerUiState(
     val offlineBannerVisible: Boolean,
