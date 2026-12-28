@@ -86,6 +86,9 @@ private fun RemoteRuntime.refreshDraftModels(repo: RemoteConversationRepository,
     val warm = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
         runWorkspaceOperation(onFailure = { failure -> logRemoteRuntimeFailure("DRAFT_MODEL_PREWARM_FAILED", failure) }) {
             repo.prewarmDraftModels()
+            if (repo.carrier is AcpSessionCarrier && repo.metadata.draftModels?.models.isNullOrEmpty()) {
+                repo.metadata.awaitAvailableModels()
+            }
             if (showingDraft(repo)) updateModelWorkspace(repo, null, sequence) {
                 it.copy(models = repo.metadata.draftModels, modelBusy = repo.metadata.creatingDraft)
             }

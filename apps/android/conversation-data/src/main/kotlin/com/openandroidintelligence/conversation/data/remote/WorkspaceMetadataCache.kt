@@ -6,6 +6,7 @@ import com.openandroidintelligence.conversation.remote.SessionPermissionState
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 
 /** 只在同一条认证连接内复用。退役后旧请求仍持有原条目，不能再写入下一代。 */
@@ -53,6 +54,17 @@ class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcC
 
     internal fun rememberModels(catalog: RemoteModelCatalog) {
         modelState.value = catalog.copy(selected = null)
+    }
+
+    /** 隔离历史只填补空目录，不能用迟到的旧会话覆盖已刷新的模型。 */
+    internal fun fillDraftModels(catalog: RemoteModelCatalog) {
+        if (catalog.models.isEmpty()) return
+        modelState.update { current -> current?.takeIf { it.models.isNotEmpty() } ?: catalog.copy(selected = null) }
+    }
+
+    /** 同页重试命令可能补回之前缺失的模型。换页时由草稿预热任务取消等待。 */
+    suspend fun awaitAvailableModels() {
+        modelState.first { !it?.models.isNullOrEmpty() }
     }
 
     /** 独立的新会话目录可保留默认值供显示。预选仍只存于草稿。 */

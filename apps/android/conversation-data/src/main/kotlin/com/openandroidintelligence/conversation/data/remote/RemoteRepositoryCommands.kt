@@ -30,6 +30,7 @@ internal class RemoteRepositoryCommands(
     private val draftHistoryLock = Mutex()
     private var draftHistory: Pair<String, JsonValue>? = null
     private var emptyDraftCommandRow: String? = null
+    private var emptyDraftModelRow: String? = null
 
     override suspend fun get(gatewayId: String, languageCode: String) =
         get(gatewayId, languageCode, activeConversationId())
@@ -80,20 +81,48 @@ internal class RemoteRepositoryCommands(
             val commands = history.at("commands")
             val catalog = if (commands == null || commands == JsonValue.JNull) RemoteCommandCatalog.empty
                 else RemoteCommandCatalog.decode(history)
+            if (emptyDraftCommandRow == row?.id && row != null) refreshMissingModels(history)
             emptyDraftCommandRow = row?.id?.takeIf { catalog.commands.isEmpty() }
             catalog
         } ?: RemoteCommandCatalog.empty
 
-    /** 同一工作区的三个草稿控件共用隔离历史响应。命令首次为空时，下次读取仍可重试。 */
+    internal suspend fun readAcpDraftModels(row: RemoteSessionRow?) {
+        withAcpDraftHistory(row, refreshEmptyModels = true) { history ->
+            fillMissingModels(history)
+            emptyDraftModelRow = row?.id?.takeIf { metadata.cachedDraftModels?.models.isNullOrEmpty() }
+        }
+    }
+
+    private fun fillMissingModels(history: JsonValue) {
+        if (!metadata.cachedDraftModels?.models.isNullOrEmpty()) return
+        val models = history.at("models") as? JsonValue.JObject ?: return
+        val directory = models.fields.filterNot { (name, _) -> name == "current" || name == "default" }
+        metadata.fillDraftModels(parseModelCatalog(JsonValue.JObject(directory)))
+    }
+
+    private fun refreshMissingModels(history: JsonValue) {
+        try {
+            fillMissingModels(history)
+        } catch (failure: RemoteSessionException) {
+            // 附带的模型格式错误不能挡住有效命令，模型面板仍可独立重试。
+            GatewayLog.protocolEvidence("draft.models", mapOf("code" to failure.code))
+        }
+    }
+
+    private fun shouldRefreshHistory(id: String, commands: Boolean, models: Boolean) =
+        (commands && emptyDraftCommandRow == id) || (models && emptyDraftModelRow == id)
+
+    /** 同一工作区的三个草稿控件共用隔离历史响应。目录首次为空时，下次读取仍可重试。 */
     internal suspend fun <T> withAcpDraftHistory(
-        row: RemoteSessionRow?, refreshEmptyCommands: Boolean = false, read: suspend (JsonValue) -> T,
+        row: RemoteSessionRow?, refreshEmptyCommands: Boolean = false, refreshEmptyModels: Boolean = false,
+        read: suspend (JsonValue) -> T,
     ): T? {
         val acp = carrier as? AcpSessionCarrier ?: return null
         if (row == null) return null
         return draftHistoryLock.withLock {
             repository.current()
             if (!repository.canPrewarmDraft() || !contains(RemoteLocalIds.encode(row.id))) return@withLock null
-            val refresh = refreshEmptyCommands && emptyDraftCommandRow == row.id
+            val refresh = shouldRefreshHistory(row.id, refreshEmptyCommands, refreshEmptyModels)
             val history = draftHistory?.takeIf { it.first == row.id && !refresh }?.second
                 ?: acp.draftHistoryMetadata(repository.workspace, row.id)
             repository.current()

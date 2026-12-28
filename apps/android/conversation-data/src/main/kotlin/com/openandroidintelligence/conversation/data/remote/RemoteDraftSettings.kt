@@ -11,7 +11,6 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcSendGuard
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
-import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -342,14 +341,8 @@ suspend fun RemoteConversationRepository.prewarmDraftModels() {
 }
 
 private suspend fun RemoteConversationRepository.prewarmAcpDraftModels() {
-    if (metadata.cachedDraftModels != null) return
-    val catalog = commands.withAcpDraftHistory(recentSession()) { history ->
-        val models = history.at("models") as? JsonValue.JObject ?: return@withAcpDraftHistory null
-        parseModelCatalog(JsonValue.JObject(models.fields.filterNot { (name, _) -> name in setOf("current", "default") }))
-    } ?: return
-    current()
-    // 若真实会话已返回新目录，迟到的隔离历史不能覆盖它。
-    if (metadata.cachedDraftModels == null) metadata.rememberModels(catalog)
+    if (!metadata.cachedDraftModels?.models.isNullOrEmpty()) return
+    commands.readAcpDraftModels(recentSession())
 }
 
 suspend fun RemoteConversationRepository.prewarmDraftPermission() {

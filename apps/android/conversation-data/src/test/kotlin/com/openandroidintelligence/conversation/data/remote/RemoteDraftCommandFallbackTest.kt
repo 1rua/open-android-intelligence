@@ -62,6 +62,29 @@ class RemoteDraftCommandFallbackTest : RemoteRepositoryFixture() {
         }
     }
 
+    @Test fun `ACP 草稿目录首次为空时命令重试补上新出现的模型并忽略历史当前值`() = runTest {
+        val host = AcpHost(emptyList())
+        host.history = { obj("events" to emptyList<JsonValue>(), "models" to obj("groups" to emptyList<JsonValue>())) }
+        val repo = RemoteConversationRepository(AcpSessionCarrier(host, "hermes"), host.workspace, backgroundScope, { null })
+        try {
+            repo.listConversations(scope, PageRequest())
+            repo.prewarmDraftModels()
+            assertEquals(emptyList<String>(), repo.metadata.draftModels?.models.orEmpty().map { it.key.modelId })
+            repo.commandCatalog.get("work", "zh-CN", null)
+            host.history = {
+                obj("events" to emptyList<JsonValue>(), "commands" to listOf(obj("name" to "inspect")),
+                    "models" to obj("current" to obj("provider" to "hermes", "model" to "old"),
+                        "groups" to listOf(obj("id" to "hermes", "models" to listOf(obj("id" to "fresh"))))))
+            }
+            repo.commandCatalog.forInput("work", "zh-CN", null)
+            assertEquals(listOf("fresh"), repo.metadata.draftModels?.models?.map { it.key.modelId })
+            assertNull(repo.metadata.draftModels?.selected)
+            assertEquals(listOf("dsh/sessionList", "dsh/sessionHistory", "dsh/sessionHistory"), host.calls)
+        } finally {
+            repo.close()
+        }
+    }
+
     @Test fun `ACP 空白草稿首次目录为空时重新打开命令可读到新目录`() = runTest {
         val host = AcpHost(emptyList())
         val carrier = AcpSessionCarrier(host, "hermes")
