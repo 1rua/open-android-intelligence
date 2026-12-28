@@ -213,6 +213,8 @@ class RemoteRuntime(
     @Volatile internal var surfaceRepository: RemoteConversationRepository? = null
 
     internal val modelSequence = AtomicLong()
+    // 在状态锁内记录仍在等待回执的手动模型请求。
+    internal var pendingModelSelectionSequence: Long? = null
     internal val mutableAssistantVersion = MutableStateFlow(0L)
     val assistantWorkspaceVersion = mutableAssistantVersion.asStateFlow()
 

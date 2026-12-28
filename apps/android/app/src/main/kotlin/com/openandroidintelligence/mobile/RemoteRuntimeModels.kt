@@ -39,8 +39,13 @@ private val RemoteConversationRepository.isNativeHarness: Boolean
 internal fun RemoteRuntime.modelThreadId(repo: RemoteConversationRepository): String? =
     if (repository === repo) activeThreadRef?.get() else null
 
-private fun RemoteRuntime.beginModelRequest(repo: RemoteConversationRepository, id: String?): Long? = synchronized(stateLock) {
-    if (repository !== repo || modelThreadId(repo) != id) null else modelSequence.incrementAndGet()
+private fun RemoteRuntime.beginModelRequest(
+    repo: RemoteConversationRepository, id: String?, manualSelection: Boolean = false,
+): Long? = synchronized(stateLock) {
+    if (repository !== repo || modelThreadId(repo) != id) return@synchronized null
+    modelSequence.incrementAndGet().also { sequence ->
+        if (manualSelection) pendingModelSelectionSequence = sequence
+    }
 }
 
 private fun RemoteRuntime.ownsModelRequest(repo: RemoteConversationRepository, id: String?, sequence: Long): Boolean =
@@ -98,9 +103,11 @@ private fun RemoteRuntime.refreshDraftModels(repo: RemoteConversationRepository,
 internal fun RemoteRuntime.confirmDraftModel(active: AtomicReference<String?>, id: String, model: RemoteModelSelection) {
     updateLayerStates(workspaceTransform = { state ->
         if (activeThreadRef !== active || active.get() != id) state else {
-            modelSequence.incrementAndGet()
+            // 晚到的预选回执只更新当前已确认模型，正在等待的手动点选仍可发布成功或失败。
+            val selecting = pendingModelSelectionSequence == modelSequence.get()
+            if (!selecting) modelSequence.incrementAndGet()
             val models = state.models ?: repository?.metadata?.draftModels
-            state.copy(models = models?.copy(selected = model), modelBusy = false)
+            state.copy(models = models?.copy(selected = model), modelBusy = selecting && state.modelBusy)
         }
     })
 }
@@ -151,32 +158,33 @@ internal fun RemoteRuntime.runtimeSelectModel(selection: RemoteModelSelection): 
 
 private fun RemoteRuntime.selectThreadModel(repo: RemoteConversationRepository, selection: RemoteModelSelection): Job {
     val id = modelThreadId(repo) ?: return CompletableDeferred(Unit)
-    val sequence = beginModelRequest(repo, id) ?: return CompletableDeferred(Unit)
+    val sequence = beginModelRequest(repo, id, manualSelection = true) ?: return CompletableDeferred(Unit)
     val start = if (repo.isNativeHarness) CoroutineStart.UNDISPATCHED else CoroutineStart.DEFAULT
     return scope.launch(start = start) {
         if (!ownsModelRequest(repo, id, sequence)) return@launch
         updateModelWorkspace(repo, id, sequence) { it.copy(modelBusy = true) }
-        try {
-            runWorkspaceOperation(onFailure = { failure ->
-                modelSelectionFailed(repo, id, sequence, failure)
-            }) {
-                val confirmed = repo.selectModel(id, selection)
-                updateModelWorkspace(repo, id, sequence) { it.copy(models = it.models?.copy(selected = confirmed)) }
-            }
-        } finally {
-            finishModelRequest(repo, id, sequence)
+        runWorkspaceOperation(onFailure = { failure ->
+            modelSelectionFailed(repo, id, sequence, failure)
+        }) {
+            val confirmed = repo.selectModel(id, selection)
+            updateModelWorkspace(repo, id, sequence) { it.copy(models = it.models?.copy(selected = confirmed)) }
         }
+    }.also { request ->
+        // 尚未开始就被取消的点选也要清除等待状态。
+        request.invokeOnCompletion { finishModelRequest(repo, id, sequence) }
     }
 }
 
 private fun RemoteRuntime.modelSelectionFailed(repo: RemoteConversationRepository, id: String, sequence: Long, failure: Throwable) {
-    if (!ownsModelRequest(repo, id, sequence)) return
-    if (!repo.isNativeHarness) return fail(failure)
+    // 在发布错误的同一把锁内核对请求归属，避免旧请求的错误出现在新会话。
     updateLayerStates(agentTransform = {
         if (ownsModelRequest(repo, id, sequence)) it.copy(errorCode = errorCodeOf(failure)) else it
     })
 }
 
 private fun RemoteRuntime.finishModelRequest(repo: RemoteConversationRepository, id: String, sequence: Long) {
-    updateModelWorkspace(repo, id, sequence) { it.copy(modelBusy = false) }
+    updateModelWorkspace(repo, id, sequence) {
+        if (pendingModelSelectionSequence == sequence) pendingModelSelectionSequence = null
+        it.copy(modelBusy = false)
+    }
 }
