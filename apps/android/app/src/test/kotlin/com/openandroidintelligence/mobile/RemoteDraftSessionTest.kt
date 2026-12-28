@@ -407,7 +407,6 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         controller.retryPendingSubmissions()
         withTimeout(TEST_TIMEOUT) { sent.await() }
     }
-
     private suspend fun verifyFirstMessage(backend: String, session: String, creation: String, prompt: String) {
         connection.chatReply = { method, args -> reply(backend, method, args) }
         openPrimary(backend, session)
@@ -431,8 +430,8 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         assertEquals(backend == "harness", metadata.permission?.options?.any { it.value == preset } == true)
         assertNull(metadata.permission?.currentPreset)
         awaitDraftDefaults(backend)
-        assertTrue(channel.calls.drop(beforeDraft).none { it.endpoint in setOf("session/create", "session/new", "thread/start",
-            "dsh/sessionCommands", "dsh/sessionModels", "dsh/sessionModes") })
+        val controlReads = setOf("dsh/sessionCommands", "dsh/sessionModels", "dsh/sessionModes")
+        assertTrue(channel.calls.drop(beforeDraft).none { it.endpoint in setOf("session/create", "session/new", "thread/start") + controlReads })
         val selection = RemoteModelSelection(ModelKey("chosen", backend), "high")
         assertEquals("high", runtime.workspaceContext.value.models?.efforts?.get(selection.key)?.single()?.id)
         runtime.selectModel(selection).finish()
@@ -441,17 +440,19 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         assertEquals(preset.takeIf { backend == "harness" }, runtime.quickControlState.value.snapshot.permission?.currentPreset)
         withTimeout(TEST_TIMEOUT) { controller.state.first { it.catalog is Loadable.Ready } }
         val commands = (controller.state.value.catalog as Loadable.Ready).value.commands.map { it.command }
-        assertTrue("\$inspect" in commands)
-        if (backend != "codex") assertTrue("/inspect" in commands)
+        assertTrue(commands.containsAll(if (backend == "codex") listOf("\$inspect") else listOf("\$inspect", "/inspect")))
         val from = channel.calls.size
         controller.editDraft("first")
         controller.sendDraft()
         withTimeout(TEST_TIMEOUT) { sent.await() }
         val calls = channel.calls.drop(from).map { it.endpoint }
         assertEquals(local(created), controller.state.value.activeThreadId)
-        assertEquals(1, calls.count { it == creation })
-        assertEquals(1, calls.count { it == prompt })
-        assertEquals(emptyList<RpcCall>(), channel.calls.drop(from).filter { it.endpoint in setOf("dsh/sessionHistory", "session/page") })
+        assertEquals(listOf(creation, prompt), calls.filter { it in setOf(creation, prompt) })
+        assertTrue(channel.calls.drop(from).filter { it.args.text("sessionId") == session }.none { it.endpoint in controlReads })
+        val history = channel.calls.drop(beforeDraft).filter { it.endpoint in setOf("dsh/sessionHistory", "session/page") }
+        val allowed = listOf(emptyList(), if (backend == "pi") listOf(RpcCall("dsh/sessionHistory",
+            obj("sessionId" to session, "backend" to "pi", "workspacePath" to "/pi", "maxMessages" to 1))) else emptyList())
+        assertTrue(history.toString(), history in allowed)
         verifyDraftWrites(backend, creation, prompt, calls)
     }
     private fun verifyDraftWrites(backend: String, creation: String, prompt: String, calls: List<String>) {
@@ -481,8 +482,7 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
     }
     private fun modelReply(backend: String, method: String, args: JsonValue.JObject): JsonValue? = when (method) {
         "dsh/sessionHistory" -> if (backend == "pi") obj("events" to emptyList<Any>(),
-            "commands" to listOf(obj("name" to "inspect"), obj("name" to "\$inspect")),
-            "models" to modelReply(backend, "dsh/sessionModels", args)) else null
+            "commands" to listOf(obj("name" to "inspect"), obj("name" to "\$inspect")), "models" to modelReply(backend, "dsh/sessionModels", args)) else null
         "model/list" -> obj("data" to listOf("chosen", "changed").map {
             obj("model" to it, "isDefault" to (it == "changed"), "defaultReasoningEffort" to "high",
                 "supportedReasoningEfforts" to listOf(obj("reasoningEffort" to "high")))

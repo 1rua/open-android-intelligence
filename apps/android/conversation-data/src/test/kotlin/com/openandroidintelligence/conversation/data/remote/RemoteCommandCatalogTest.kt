@@ -311,7 +311,7 @@ class RemoteCommandCatalogTest {
             host.sessionsByPath["/work"] = listOf("own")
             repo.listConversations(conversationScope, PageRequest())
             host.onDraftHistory = {
-                assertEquals(obj("sessionId" to "own", "workspacePath" to "/work", "backend" to "hermes", "maxMessages" to 1), it)
+                assertEquals(obj("sessionId" to "own", "workspacePath" to "/work", "backend" to "hermes", "maxMessages" to 1).fields.toMap(), (it as JsonValue.JObject).fields.toMap())
                 gate.await()
                 obj("events" to emptyList<JsonValue>(), "commands" to listOf(obj("name" to "inspect"), obj("name" to "\$build")))
             }
