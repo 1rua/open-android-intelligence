@@ -100,3 +100,29 @@ def test_older_reply_cannot_jump_to_the_bottom_when_history_pages_move():
     assert ordered_turn([row("OK9", 70), *current], "问10", "OK10", replies)
     with pytest.raises(AssertionError, match="上一轮"):
         ordered_turn([row("OK3", 70), *current], "问10", "OK10", replies)
+
+
+def test_recording_rotates_before_emulator_deadline_and_checks_every_segment(tmp_path, monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    from tools.e2e.real_agent import RealDevice
+
+    now = [0.0]
+    device = RealDevice("emulator-example")
+    calls = []
+    device.recording_command = lambda *args: calls.append(args)
+    device.ui = SimpleNamespace(dump_hierarchy=lambda **kwargs: "<hierarchy/>")
+    monkeypatch.setattr("shutil.which", lambda command: command)
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    checked = []
+    monkeypatch.setattr("tools.e2e.streaming.subprocess.run", lambda args, **kwargs:
+                        checked.append(args[-1]) or SimpleNamespace(stdout="2", returncode=0))
+    first = tmp_path / "screen.webm"
+    with device.recording(first):
+        for now[0] in (4, 130, 140, 270):
+            device.dump_semantics()
+    assert [c[0] for c in calls] == ["start", "stop"] * 3
+    names = [c[-1] for c in calls if c[0] == "start"]
+    assert names[0] == str(first) and len(set(names)) == 3
+    assert checked == names

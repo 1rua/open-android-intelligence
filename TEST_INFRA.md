@@ -94,7 +94,7 @@ node tools/e2e/verify_agent_history.mjs pi build/reports/e2e/pi
 node tools/e2e/verify_agent_history.mjs antigravity build/reports/e2e/agy
 ```
 
-每个场景使用独立报告目录。核对 `report.html`、`report.json`、`apk.sha256` 和截图。录屏按轮次单独保存。测试服务中输入 `q` 退出。报告可能含本机助手列表、工作区名称与模型配置，外发前应脱敏，账号配置文件不可公开。
+每个场景使用独立报告目录。核对 `report.html`、`report.json`、`apk.sha256` 和截图。录屏按轮次单独保存，长轮次在采集界面时每约 120 秒换段并逐段检查视频帧。单次回复最长等 10 分钟，等待时不重复发送。测试服务中输入 `q` 退出。报告可能含本机助手列表、工作区名称与模型配置，外发前应脱敏，账号配置文件不可公开。
 
 ## 3. 核心专项质量门禁
 

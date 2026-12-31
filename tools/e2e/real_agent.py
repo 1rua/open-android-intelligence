@@ -21,7 +21,7 @@ from tools.e2e.core import (
 )
 from tools.e2e.core.layout_pruner import prune_layout_xml
 from tools.e2e.pages import ChatScreen, HomeScreen, OnboardingScreen
-from tools.e2e.streaming import StreamingDevice, verify_recording
+from tools.e2e.real_recording import RealRecordingDevice
 
 
 def real_endpoint():
@@ -212,7 +212,8 @@ class RealChat(ChatScreen):
         offset = self.events.stat().st_size
         self.send_message(prompt)
         self.ctx.driver.hide_keyboard()
-        self.assert_visible(BySemantics(text=answer), "收到本轮助手回复", timeout=105)
+        # 与真实 ACP 请求的 10 分钟期限一致。等待期间不重新点击发送。
+        self.assert_visible(BySemantics(text=answer), "收到本轮助手回复", timeout=600)
         self.ctx.wait.wait_for_predicate(
             "电脑记录本轮正常结束", lambda _: self.confirm_prompt(offset), timeout=20,
         )
@@ -274,7 +275,7 @@ class RealChat(ChatScreen):
         raise AssertionError("未找到本次发送的会话，禁止打开其他记录")
 
 
-class RealDevice(StreamingDevice):
+class RealDevice(RealRecordingDevice):
     """同一场景复用界面采集连接，保持语义定位和连续两次稳定才操作。"""
 
     def verify_package(self):
@@ -310,6 +311,7 @@ class RealDevice(StreamingDevice):
             self._run(["shell", "wm", "dismiss-keyguard"])
 
     def dump_semantics(self):
+        self.rotate_recording()
         return prune_layout_xml(self.ui.dump_hierarchy(root_in_active=True))
 
 
@@ -468,8 +470,6 @@ def exercise_agent(driver, args, evidence, report_dir, scenario_name, video):
         with driver.recording(video):
             chat.prepare()
             exercise_chat(chat, args, scenario_name)
-        if video:
-            verify_recording(video)
         repeat_checks(chat, args, scenario_name, video)
     finally:
         driver.remove_reverse_tcp(port)
@@ -488,8 +488,6 @@ def repeat_checks(chat, args, scenario_name, video):
                 background_cycle(chat, True)
             else:
                 next_turn(chat, index + 1 == args.rounds)
-        if segment:
-            verify_recording(segment)
 
 
 def next_turn(chat, last):
