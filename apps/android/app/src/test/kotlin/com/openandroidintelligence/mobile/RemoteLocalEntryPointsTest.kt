@@ -137,6 +137,13 @@ class RemoteLocalEntryPointsTest {
         assertNull(buildComposerModelSelectorState(RemoteModelCatalog(emptyList(), emptyMap(), null), false) {})
     }
 
+    @Test fun `草稿没有远端目录时仅显示跟随默认提示`() {
+        val draft = requireNotNull(buildComposerModelSelectorState(null, false, followBackendDefault = true) {})
+        assertTrue(draft.followBackendDefault)
+        assertNull(draft.currentModelLabel)
+        assertTrue(draft.models.isEmpty() && draft.efforts.isEmpty())
+    }
+
     @Test @Config(qualifiers = "w411dp-h891dp-mdpi")
     fun `模型菜单把交错的提供商选项分组并按原身份提交`() {
         val first = ModelKey("shared", "provider-a")
@@ -148,7 +155,7 @@ class RemoteLocalEntryPointsTest {
             SessionModelOption(last, "Extra", "提供商甲"),
         )
         val chosen = mutableListOf<RemoteModelSelection>()
-        val selector = buildComposerModelSelectorState(RemoteModelCatalog(models, emptyMap()), false, chosen::add)
+        val selector = buildComposerModelSelectorState(RemoteModelCatalog(models, emptyMap()), false, onSelect = chosen::add)
         openModels(selector)
         val heading = SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
         compose.onNodeWithText("提供商甲").assertIsDisplayed().assert(heading)
@@ -167,7 +174,7 @@ class RemoteLocalEntryPointsTest {
         val models = listOf(SessionModelOption(first, "Shared"), SessionModelOption(second, "Shared"))
         val chosen = mutableListOf<RemoteModelSelection>()
         val catalog = RemoteModelCatalog(models, emptyMap(), RemoteModelSelection(second))
-        openModels(buildComposerModelSelectorState(catalog, false, chosen::add))
+        openModels(buildComposerModelSelectorState(catalog, false, onSelect = chosen::add))
         val entries = compose.onAllNodes(hasText("Shared") and hasAnyAncestor(isPopup()))
         entries[1].assertIsSelected()
         entries[0].assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton))

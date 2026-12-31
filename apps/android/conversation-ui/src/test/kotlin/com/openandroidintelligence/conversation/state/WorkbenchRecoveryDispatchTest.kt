@@ -337,6 +337,7 @@ class WorkbenchRecoveryDispatchTest {
         val resume = CompletableDeferred<Unit>()
         var stream: CompletableDeferred<Unit>? = null
         var reply: CompletableDeferred<Unit>? = null
+        private var title: String? = null
         val prompts = mutableListOf<String>()
         val images = mutableListOf<String>()
         val chunking = CompletableDeferred<Unit>()
@@ -374,7 +375,8 @@ class WorkbenchRecoveryDispatchTest {
             val body = JsonFields.obj(JsonFields.field(params, "params"))
             assertEquals(threadId, JsonFields.string(body, "threadId"))
             return when (val action = JsonFields.string(params, "method")) {
-                "thread/name/set" -> JsonValue.JObject(emptyList())
+                "thread/name/set" -> JsonValue.JObject(emptyList()).also { title = JsonFields.string(body, "name") }
+                "thread/read" -> Json.of(mapOf("thread" to mapOf("id" to threadId, "name" to title)))
                 "thread/resume" -> {
                     resuming.complete(Unit)
                     resume.await()

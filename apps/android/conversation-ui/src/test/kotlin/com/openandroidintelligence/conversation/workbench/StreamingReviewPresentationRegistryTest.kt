@@ -165,6 +165,20 @@ class StreamingReviewPresentationRegistryTest {
         assertFalse(registry.hasPending)
     }
 
+    @Test fun 重开时首次收到历史前缀和实时结尾的合并终态仍从已读位置续读() {
+        val seen = "已读"
+        val archive = seen + "历史部分".repeat(20)
+        val entry = reply(archive + "结尾").copy(
+            isStreaming = false, executionGenerationState = GenerationState.COMPLETED,
+            presentation = StreamPresentationMetadata(LIVE, 2, snapshotTextLength = archive.length, resumeOffset = seen.length),
+        )
+        val registry = StreamingPresentationRegistry(listOf(entry))
+        registry.prepare(listOf(entry), true)
+        registry.accept(listOf(entry), true, 0, GenerationState.COMPLETED)
+        assertEquals(seen, registry.frameFor(entry)?.text)
+        assertTrue(registry.hasPending)
+    }
+
     @Test fun 最近阅读记录不在历史页且没有可比较序号时仍直接展示历史() {
         val previous = ReplyReadingMark("missing", null, null, 50, "previous-digest")
         val reading = TimelineReadingPlayback(ConversationReadingProgress(listOf(previous))) { _, _ -> }

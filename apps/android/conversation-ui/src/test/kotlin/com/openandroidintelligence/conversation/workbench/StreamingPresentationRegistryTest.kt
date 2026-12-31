@@ -50,8 +50,11 @@ class StreamingPresentationRegistryTest {
         registry.prepare(archive, true)
         assertEquals(seen, registry.frameFor(answer)?.text)
         registry.accept(archive, true, 49_000_000)
-        val shown = requireNotNull(registry.frameFor(answer)).text
-        assertTrue(shown.startsWith(seen) && answer.text.startsWith(shown))
+        val shown = requireNotNull(registry.frameFor(answer))
+        assertEquals(answer.text, shown.text)
+        assertFalse(shown.active)
+        assertFalse(shown.hapticEligible)
+        assertFalse(registry.hasPending)
         registry.advance(220_000_000)
         assertEquals(answer.text, registry.frameFor(answer)?.text)
     }
@@ -96,7 +99,8 @@ class StreamingPresentationRegistryTest {
         registry.prepare(listOf(host), true)
         assertEquals(seen, registry.frameFor(host)?.text)
         registry.accept(listOf(host), true, 49_000_000)
-        assertEquals(seen, registry.frameFor(host)?.text)
+        // 提交前沿用临时正文，实时归档到达后本帧显示完整终答。
+        assertEquals(host.text, registry.frameFor(host)?.text)
         registry.advance(220_000_000)
         assertEquals(host.text, registry.frameFor(host)?.text)
     }
@@ -147,7 +151,9 @@ class StreamingPresentationRegistryTest {
         assertNull("同一轮较早的独立正文仍保持原样", registry.frameFor(prior))
         assertEquals(seen, registry.frameFor(archived)?.text)
         registry.accept(end, true, 49_000_000)
-        assertEquals(seen, registry.frameFor(archived)?.text)
+        assertEquals(archived.text, registry.frameFor(archived)?.text)
+        assertNull(registry.frameFor(prior))
+        assertFalse(registry.hasPending)
     }
 
     @Test fun 重开后实时事件先于历史返回仍从上次已显示的位置继续() {
@@ -415,8 +421,8 @@ class StreamingPresentationRegistryTest {
         registry.prepare(listOf(confirmed), true)
         assertEquals(before, registry.frameFor(confirmed))
         registry.accept(listOf(confirmed), true, 35_000_000)
-        assertEquals(before?.text, registry.frameFor(confirmed)?.text)
-        assertTrue(registry.hasPending)
+        assertEquals(confirmed.text, registry.frameFor(confirmed)?.text)
+        assertFalse(registry.hasPending)
     }
 
     @Test fun 两个真实消息即使generation和正文相同也不继承进度() {

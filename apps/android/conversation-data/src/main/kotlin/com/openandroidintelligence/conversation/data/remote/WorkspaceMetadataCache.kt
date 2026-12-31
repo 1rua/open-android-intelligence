@@ -6,6 +6,7 @@ import com.openandroidintelligence.conversation.remote.SessionPermissionState
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 
 /** 只在同一条认证连接内复用。退役后旧请求仍持有原条目，不能再写入下一代。 */
@@ -28,13 +29,12 @@ class WorkspaceMetadataCache {
 }
 
 internal data class DraftSelection(
-    val model: RemoteModelSelection? = null,
-    val permission: String? = null,
+    val settings: RemoteDraftSettings.Selection = RemoteDraftSettings.Selection(null, null),
     val revision: Long = 0,
     val creating: Boolean = false,
     val creationId: String? = null,
 ) {
-    val hasChoice get() = model != null || permission != null
+    val hasChoice get() = !settings.complete
 }
 
 /** 工作区只共享目录与显式预选，不共享会话的运行状态、任务或团队。 */
@@ -43,6 +43,7 @@ class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcC
     internal val commands = commandState.asStateFlow()
     val draftCommands: AgentCommandCatalog? get() = commandState.value
     private val modelState = MutableStateFlow<RemoteModelCatalog?>(null)
+    private val draftModelDirectory = MutableStateFlow<RemoteModelCatalog?>(null)
     private val permissionState = MutableStateFlow<SessionPermissionState?>(null)
     private val draft = MutableStateFlow(DraftSelection())
 
@@ -51,16 +52,35 @@ class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcC
     }
 
     internal fun rememberModels(catalog: RemoteModelCatalog) {
-        if (catalog.models.isNotEmpty()) modelState.value = catalog
+        modelState.value = catalog.copy(selected = null)
     }
 
-    internal fun rememberModel(selection: RemoteModelSelection) {
-        modelState.update { it?.copy(selected = selection) }
+    /** 隔离历史只填补空目录，不能用迟到的旧会话覆盖已刷新的模型。 */
+    internal fun fillDraftModels(catalog: RemoteModelCatalog) {
+        if (catalog.models.isEmpty()) return
+        modelState.update { current -> current?.takeIf { it.models.isNotEmpty() } ?: catalog.copy(selected = null) }
     }
+
+    /** 同页重试命令可能补回之前缺失的模型。换页时由草稿预热任务取消等待。 */
+    suspend fun awaitAvailableModels() {
+        modelState.first { !it?.models.isNullOrEmpty() }
+    }
+
+    /** 独立的新会话目录可保留默认值供显示。预选仍只存于草稿。 */
+    internal fun rememberDraftModels(catalog: RemoteModelCatalog) {
+        draftModelDirectory.value = catalog
+    }
+
+    internal val cachedDraftModels: RemoteModelCatalog?
+        get() = draftModelDirectory.value ?: modelState.value
+    val hasDraftModelDirectory: Boolean get() = draftModelDirectory.value != null
 
     fun rememberPermission(permission: SessionPermissionState?) {
-        if (permission == null || !permission.supported) return
-        if (permission.options.isEmpty() && permission.currentPreset.isNullOrBlank()) return
+        if (permission == null || !permission.optionsReported) return
+        if (!permission.supported || permission.options.isEmpty()) {
+            permissionState.value = null
+            return
+        }
         // 仅显示在已有会话上的当前模式没有写入能力，不得进入草稿预选。
         val writable = permission.options.filterNot { it.displayOnly }
         permissionState.value = permission.copy(options = writable, busy = false, error = null)
@@ -68,20 +88,30 @@ class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcC
 
     // 已有会话的选择只属于原会话。草稿可复用全部目录，但不能把旧权限伪装成新会话的授权。
     val draftModels: RemoteModelCatalog?
-        get() = modelState.value?.copy(selected = draft.value.model)
+        get() = cachedDraftModels?.let { it.copy(selected = draft.value.settings.model ?: it.selected) }
 
     val draftPermission: SessionPermissionState?
-        get() = draft.value.let { permissionState.value?.copy(currentPreset = it.permission, busy = it.creating) }
+        get() = draft.value.let { selection ->
+            // 旧宿主预设等待确认，不能把同名原生权限显示为已选中。
+            val choice = selection.settings
+            permissionState.value?.copy(currentPreset = choice.permission.takeUnless { choice.legacyAcpPreset },
+                busy = selection.creating, followBackendDefault = choice.permission == null)
+        }
 
     val creatingDraft: Boolean get() = draft.value.creating
 
+    /** 换目录复制文字之前，目标即使没有内容，也可能保留了独立的授权。 */
+    val hasReservedDraft: Boolean get() = draft.value.let { it.creating || it.hasChoice || it.creationId != null }
+
     fun selectDraftModel(selection: RemoteModelSelection) {
-        draft.update { if (it.creating) it else it.copy(model = selection) }
+        draft.update { if (it.creating) it else it.copy(settings = it.settings.copy(model = selection)) }
     }
 
     fun selectDraftPermission(preset: String) {
         if (draftPermission?.options?.none { it.value == preset } != false) return
-        draft.update { if (it.creating) it else it.copy(permission = preset) }
+        draft.update {
+            if (it.creating) it else it.copy(settings = RemoteDraftSettings.Selection(it.settings.model, preset))
+        }
     }
 
     /** 进入草稿时即分代。切回未发送的草稿保留其选项，已派发的旧草稿不得迟到回填。 */

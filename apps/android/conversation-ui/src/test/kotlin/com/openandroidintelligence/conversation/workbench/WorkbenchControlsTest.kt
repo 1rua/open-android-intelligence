@@ -48,7 +48,7 @@ class WorkbenchControlsTest {
         compose.setContent {
             MaterialTheme {
                 WorkbenchTopBar(
-                    "主题", "服务", StreamHealth.LIVE, null, false, true, busy.value,
+                    "主题", "服务", StreamHealth.LIVE, null, false, RenameAction.ENABLED, busy.value,
                     false, true, {}, { calls++ }, {}, {}, {}, {},
                 )
             }

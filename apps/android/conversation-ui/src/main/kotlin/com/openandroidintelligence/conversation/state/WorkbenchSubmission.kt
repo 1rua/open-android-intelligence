@@ -473,9 +473,12 @@ private class SubmissionAttempt(
                 attachments = state.attachments.withRestoredAttachments(failedDraftAttachments(target, submission, drafts)),
                 notice = if (failure == null) "${if (unknown) "SEND_OUTCOME_UNKNOWN" else "SEND_FAILED"}:$code" else null,
                 generation = generationAfterSubmissionFailure(state.generation, unknown),
-                timeline = if (target != null && state.activeThreadId == target) {
-                    Loadable.Ready(renderTimeline(remaining))
-                } else state.timeline,
+                timeline = when {
+                    target != null && state.activeThreadId == target -> Loadable.Ready(renderTimeline(remaining))
+                    // 建会话已明确失败，还没有远端消息。只撤下这次点击的占位，不影响并行等待的附件。
+                    target == null && !unknown -> state.withoutDraftPlaceholder(localEntryKey)
+                    else -> state.timeline
+                },
                 pendingBatch = remaining,
                 draft = if (canRestoreText(state)) submission.text else state.draft,
             )

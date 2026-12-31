@@ -27,7 +27,7 @@ internal fun WorkbenchSession.editDraft(text: String) {
     draftRevision++
     userDraftUpdate = true
     try { update { it.copy(draft = text) } } finally { userDraftUpdate = false }
-    if (opensCommands) loadCatalog()
+    if (opensCommands) loadCatalog(forInput = true)
 }
 
 private fun shouldRefreshCatalogForDraft(

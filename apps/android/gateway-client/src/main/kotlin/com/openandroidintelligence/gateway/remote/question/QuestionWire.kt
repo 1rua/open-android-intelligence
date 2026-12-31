@@ -5,11 +5,13 @@ import com.openandroidintelligence.conversation.model.AgentQuestionAnswer
 import com.openandroidintelligence.conversation.model.AgentQuestionForm
 import com.openandroidintelligence.conversation.model.AgentQuestionItem
 import com.openandroidintelligence.conversation.model.AgentQuestionOption
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.recordRemoteFailure
 import com.openandroidintelligence.gateway.remote.rpc.remoteOperation
 import com.openandroidintelligence.gateway.remote.runtime.obj
+import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
 
@@ -24,6 +26,19 @@ internal const val CODEX_USER_INPUT = "item/tool/requestUserInput"
 fun isStructuredQuestionMethod(method: String?): Boolean = when (method) {
     "cursor/ask_question", "session/ask_question", "ask_question", "user-questions/request", CODEX_USER_INPUT -> true
     else -> false
+}
+
+/** 工具参数仅供展开记录时查阅。截断或非结构化参数保留原详情，不能生成可提交的请求。 */
+fun readQuestionToolRecord(method: String, arguments: String): AgentQuestionForm? {
+    if (!isStructuredQuestionMethod(method) && method != "request_user_input") return null
+    val body = try {
+        Json.parse(arguments)
+    } catch (failure: IllegalArgumentException) {
+        // 不记录题目、参数或解析器返回的原文。
+        GatewayLog.protocolEvidence("question.record", mapOf("exception" to failure.javaClass.simpleName))
+        return null
+    }
+    return decodeQuestionForm(body, QuestionDialect.ACP)
 }
 
 /** 至少有一个会话标识，且同时携带两个标识时必须一致。 */
@@ -52,14 +67,22 @@ internal fun decodeQuestionForm(
 private fun decodeOptions(rawOptions: JsonValue?, dialect: QuestionDialect): List<AgentQuestionOption>? {
     if (rawOptions == null || rawOptions == JsonValue.JNull && dialect != QuestionDialect.HARNESS) return emptyList()
     if (rawOptions !is JsonValue.JArray) return null
-    val options = rawOptions.items.map { option ->
-        val wireId = option.text("id")?.takeIf { dialect == QuestionDialect.ACP }
-        val label = option.text("label") ?: wireId ?: return null
-        AgentQuestionOption(wireId ?: label, label, option.text("description"))
-    }
+    val options = rawOptions.items.map { decodeOption(it, dialect) ?: return null }
     if (options.distinctBy { it.id }.size != options.size || options.distinctBy { it.title }.size != options.size) return null
     return options
 }
+
+private fun decodeOption(option: JsonValue, dialect: QuestionDialect): AgentQuestionOption? {
+    val wireId = option.text("id")?.takeIf { dialect == QuestionDialect.ACP }
+    // 部分 ACP 工具直接给字符串数组，选项原文就是回传标签。
+    val plain = (option as? JsonValue.JString)?.value?.takeIf { dialect == QuestionDialect.ACP && it.isNotBlank() }
+    val label = plain ?: option.text("label") ?: wireId ?: return null
+    return AgentQuestionOption(wireId ?: label, label, option.text("description"))
+}
+
+private fun acceptsMultiple(row: JsonValue, dialect: QuestionDialect): Boolean =
+    row.flag("multiSelect") == true || (dialect == QuestionDialect.ACP &&
+        (row.flag("allowMultiple") == true || row.flag("is_multi_select") == true))
 
 private fun questionItem(
     row: JsonValue, id: String, prompt: String, options: List<AgentQuestionOption>, dialect: QuestionDialect,
@@ -74,7 +97,7 @@ private fun questionItem(
         detail = row.text("detail"),
         isSecret = row.flag("isSecret") == true,
         options = options,
-        multiple = row.flag("multiSelect") == true || (dialect == QuestionDialect.ACP && row.flag("allowMultiple") == true),
+        multiple = acceptsMultiple(row, dialect),
         allowsCustom = !fixedChoices && (row.flag("allowsCustom") ?: row.flag("allowCustom") ?: other ?: true),
     )
 }

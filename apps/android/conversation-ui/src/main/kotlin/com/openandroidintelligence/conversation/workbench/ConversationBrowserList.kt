@@ -182,6 +182,10 @@ fun ConversationBrowser(
     var query by browser.query
     val filter = browser.filter.value ?: selectedFolderId?.let { FOLDER_PREFIX + it } ?: ALL_THREADS
     val dialogs = remember { ConversationBrowserDialogState() }
+    // 远端改名失效时保留本机文件夹和搜索状态。
+    LaunchedEffect(managementSupported, online, renameSupported) {
+        if (!managementSupported || !online || !renameSupported) dialogs.renameThread = null
+    }
     val drag = remember(browser.scroll) { ConversationDragState(browser.scroll) }
     val folderId = filter.takeIf { it.startsWith(FOLDER_PREFIX) }?.removePrefix(FOLDER_PREFIX)
     val selectedFolder = organization.folders.firstOrNull { it.folderId == folderId }
@@ -306,9 +310,9 @@ private fun ConversationBrowserConfiguredRow(
         thread = thread, selected = id == config.activeThreadId,
         folder = config.organization.folders.firstOrNull { it.folderId == config.organization.assignments[id] }?.name,
         busy = id in config.busyThreadIds, canManage = config.canManage,
-        canDelete = config.canManage && config.deleteSupported,
-        canArchive = config.canManage && config.archiveSupported && (!thread.archived || config.unarchiveSupported),
-        canRename = config.canManage && config.renameSupported, deleteSupported = config.deleteSupported,
+        canDelete = config.deleteSupported,
+        canArchive = if (thread.archived) config.unarchiveSupported else config.archiveSupported,
+        canRename = config.renameSupported,
         onOpen = { config.onOpenThread(id) }, onRename = { dialogs.renameThread = thread },
         onClassify = { dialogs.classifyThread = thread }, onArchive = { config.actions.archive(id, !thread.archived) },
         onDelete = { dialogs.deleteThread = thread }, entranceIndex = index, entranceVisible = rowsRevealed,

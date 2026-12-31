@@ -80,8 +80,9 @@ class RemoteConversationRepository(
     val commandCatalog: AgentCommandCatalogRepository get() = commands
 
     /** 镜像恢复可能早于列表返回。查询、观察和实时公告均接受当前工作台或助理已选中的会话。 */
-    private fun ownsCommandSession(id: String) =
-        rows.containsKey(id) || id == activeConversationId() || surfaces.any { it.isSelected(id) }
+    internal fun selectedForCommands(id: String) = id == activeConversationId() || surfaces.any { it.isSelected(id) }
+
+    private fun ownsCommandSession(id: String) = rows.containsKey(id) || selectedForCommands(id)
 
     private fun acceptCommandAnnouncement(announcement: RemoteCommandAnnouncement) = synchronized(commandLock) {
         if (!isCurrent() || announcement.catalog.commands.isEmpty()) return@synchronized
@@ -466,7 +467,7 @@ class RemoteConversationRepository(
         draftSettings.change(sessionId, { choice, confirmed ->
             // Codex 在 turn/start 才写入，手动改选也要保留到该轮受理。
             choice.copy(model = confirmed.takeIf { carrier is CodexSessionCarrier })
-        }) { selectModelInternal(sessionId, selection).also(metadata::rememberModel) }
+        }) { selectModelInternal(sessionId, selection) }
 
     suspend fun close() {
         generation.close()

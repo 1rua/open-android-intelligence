@@ -283,7 +283,7 @@ class SessionQuickControlBarTest {
             callbacks = SessionQuickControlCallbacks(onSelectPermissionPreset = { selectedPresets += it }),
         )
 
-        compose.onNodeWithText("标准模式").assertIsDisplayed()
+        compose.onNodeWithText("Standard").assertIsDisplayed()
         compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertHeightIsAtLeast(48.dp).performClick()
         compose.waitForIdle()
 
@@ -305,26 +305,46 @@ class SessionQuickControlBarTest {
     }
 
     @Test
-    fun 权限目录晚到时已经打开的菜单立即显示宿主选项() {
+    fun 权限目录到达后才显示入口且显式空目录清除入口() {
         val complete = samplePermissionState()
-        var permission by mutableStateOf(complete.copy(options = emptyList()))
+        var permission by mutableStateOf(complete.copy(options = emptyList(), optionsReported = false))
         val selectedPresets = mutableListOf<String>()
         mountQuickControl(
             stateProvider = { SessionQuickControlUiState(SessionQuickControlSnapshot(permission = permission)) },
             callbacks = SessionQuickControlCallbacks(onSelectPermissionPreset = { selectedPresets += it }),
         )
 
-        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).performClick()
-        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("workspace-write")).assertIsSelected()
-        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("danger-full-access")).assertDoesNotExist()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertDoesNotExist()
 
         compose.runOnIdle { permission = complete }
 
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).performClick()
         compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_SHEET).assertIsDisplayed()
         compose.onNodeWithTag(SessionQuickControlTags.permissionOption("read-only")).assertIsDisplayed()
         compose.onNodeWithTag(SessionQuickControlTags.permissionOption("danger-full-access")).assertIsDisplayed()
         compose.onNodeWithTag(SessionQuickControlTags.permissionOption("workspace-write")).assertIsSelected()
         assertTrue(selectedPresets.isEmpty())
+        compose.runOnIdle { permission = complete.copy(options = emptyList()) }
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertDoesNotExist()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_SHEET).assertDoesNotExist()
+    }
+
+    @Test fun 权限目录明确撤回后隐藏入口并保留本次切换失败原因() {
+        val failed = samplePermissionState().copy(options = emptyList(), optionsReported = true, error = "PERMISSION_DENIED")
+        mountQuickControl(
+            stateProvider = { SessionQuickControlUiState(SessionQuickControlSnapshot(permission = failed)) },
+        )
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertDoesNotExist()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_SHEET).assertDoesNotExist()
+        compose.onNodeWithText("PERMISSION_DENIED").assertIsDisplayed()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_ERROR_DISMISS).performClick()
+        compose.onNodeWithText("PERMISSION_DENIED").assertDoesNotExist()
+    }
+
+    @Test fun 权限整项撤销也能看到本次操作失败且不提供选项() {
+        mountQuickControl(stateProvider = { SessionQuickControlUiState(permissionError = "MODE_REJECTED") })
+        compose.onNodeWithText("MODE_REJECTED").assertIsDisplayed()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertDoesNotExist()
     }
 
     @Test
@@ -341,7 +361,7 @@ class SessionQuickControlBarTest {
             stateProvider = { SessionQuickControlUiState(SessionQuickControlSnapshot(permission = permission)) },
         )
 
-        compose.onNodeWithText("替我审批").assertIsDisplayed()
+        compose.onNodeWithText("auto").assertIsDisplayed()
         compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).performClick()
         compose.waitForIdle()
         compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_SHEET).assertIsDisplayed()

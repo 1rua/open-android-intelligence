@@ -2,35 +2,31 @@ package com.openandroidintelligence.conversation.data.remote
 
 import android.util.Log
 import com.openandroidintelligence.conversation.ports.PageRequest
-import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 
 /** 复用各载体的目录形状，Harness 的全局会话列表在一批内只读取一次。 */
 class RemotePrefetchCatalog(private val carrier: RemoteSessionCarrier) {
+    private var harnessDirectory: HarnessWorkspaceDirectory? = null
     private var harnessRows: Map<String, RemoteSessionRow>? = null
 
-    suspend fun workspaces(): List<RemoteWorkspace> = carrier.workspaces()
+    suspend fun workspaces(): List<RemoteWorkspace> = when (carrier) {
+        is HarnessSessionCarrier -> directory(carrier).workspaces
+        else -> carrier.workspaces()
+    }
 
     suspend fun sessions(workspace: RemoteWorkspace, cursor: String?): RemoteSessionPage = when (carrier) {
-        is HarnessSessionCarrier -> harnessSessions(workspace, cursor)
+        is HarnessSessionCarrier -> harnessSessions(carrier, workspace, cursor)
         is AcpSessionCarrier -> acpSessions(carrier, workspace, cursor)
         else -> carrier.sessions(workspace, PageRequest(cursor, PAGE_SIZE))
     }
 
-    private suspend fun harnessSessions(workspace: RemoteWorkspace, cursor: String?): RemoteSessionPage {
-        val members = workspace.sessionIds ?: throw RemoteSessionException("REMOTE_WORKSPACE_NOT_FOUND")
-        val rows = harnessRows ?: readHarnessRows().also { harnessRows = it }
-        return RemoteSessionPage(members.mapNotNull(rows::get).sortedByDescending(RemoteSessionRow::updatedAt)).slice(cursor)
-    }
+    private suspend fun directory(carrier: HarnessSessionCarrier): HarnessWorkspaceDirectory =
+        harnessDirectory ?: carrier.workspaceDirectory().also { harnessDirectory = it }
 
-    private suspend fun readHarnessRows(): Map<String, RemoteSessionRow> {
-        val wire = RemoteCarrierWire(carrier.channel, "harness.remote")
-        val request = obj("endpoint" to "session/list", "payload" to obj("args" to obj("_request" to obj())))
-        val rows = wire.call(request).unwrapResult().unwrapResult().requiredArray("items")
-        return rows.filter { it.text("parentSessionId") == null && it.text("origin") != "subagent" }.associate { row ->
-            val id = row.requiredText("sessionId")
-            id to RemoteSessionRow(id, ContextInjectionFilter.sanitizeTitleText(row.text("title")),
-                millis(row, "createdAt"), millis(row, "updatedAt"), row.flag("archived") == true)
-        }
+    private suspend fun harnessSessions(carrier: HarnessSessionCarrier, workspace: RemoteWorkspace, cursor: String?): RemoteSessionPage {
+        val directory = directory(carrier)
+        val members = directory.members(workspace)
+        val rows = harnessRows ?: directory.sessionRowsById(carrier.refreshSessionRows()).also { harnessRows = it }
+        return RemoteSessionPage(members.mapNotNull(rows::get).sortedByDescending(RemoteSessionRow::updatedAt)).slice(cursor)
     }
 
     private suspend fun acpSessions(carrier: AcpSessionCarrier, workspace: RemoteWorkspace, cursor: String?): RemoteSessionPage {

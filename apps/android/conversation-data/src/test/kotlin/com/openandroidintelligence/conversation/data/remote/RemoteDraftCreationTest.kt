@@ -379,7 +379,7 @@ class RemoteDraftCreationTest : RemoteRepositoryFixture() {
             repo.metadata.rememberPermission(permission.copy(busy = true, error = "old-error"))
             repo.metadata.rememberPermission(SessionPermissionState())
             repo.metadata.rememberPermission(SessionPermissionState(supported = true))
-            assertEquals(permission.copy(currentPreset = null), repo.metadata.draftPermission)
+            assertEquals(permission.copy(currentPreset = null, followBackendDefault = true), repo.metadata.draftPermission)
             assertEquals(models.copy(selected = null), cache.bind(key, scope).draftModels)
             assertNull(cache.bind(key.copy(workspaceId = "other"), scope).draftModels)
             assertNull(cache.bind(key.copy(accountId = "other"), scope.copy(accountId = "other")).draftPermission)

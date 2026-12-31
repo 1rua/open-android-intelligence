@@ -37,6 +37,8 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
     private var lastFrameNanos: Long? = null
     private var terminal = false
     private val catchUp = ReplyCatchUp()
+    private var previousLiveEnd = 0
+    private var receivedLiveText = false
     private val boundaries = mutableListOf(0)
     private val sources = ArrayDeque<SourceRange>()
     private data class SourceRange(val start: Int, var end: Int, val live: Boolean)
@@ -46,6 +48,11 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
     /** 宿主首个正式版本尚未接收。先解除占位修订的限制，由下一次更新实际采用新版本。 */
     internal fun beginHostRevision() { revision = -1L }
 
+    /** 拆出的正式终答只继承同一前台回复的来源，已读位置按分拆后的正文单独计算。 */
+    internal fun inheritLiveSource(previous: StreamingPresentationState) {
+        receivedLiveText = previous.receivedLiveText
+    }
+
     /** 其他窗口已经展示的前缀直接沿用，跳过的字素没有触觉资格。 */
     internal fun moveToReadOffset(offset: Int): StreamingRevealAdvance {
         val end = boundaries[boundaryFloor(offset.coerceIn(0, safeEnd()))]
@@ -54,6 +61,16 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         revealOffset = end
         discardConsumedSources()
         return StreamingRevealAdvance(previous, end, corrected = true)
+    }
+
+    /** 宿主已结束本轮，剩余正文立即显示，不为积压的旧字补震。 */
+    internal fun finishLiveReply(
+        advance: StreamingRevealAdvance, confirmedTerminal: Boolean, returning: Boolean,
+    ): StreamingRevealAdvance {
+        // 正式快照也可能带本窗口刚绘制的阅读位置。只认本条正文在本窗口实际接收过的实时后缀。
+        if (!confirmedTerminal || returning || streaming || !receivedLiveText) return advance
+        terminal = true
+        return moveToReadOffset(receivedText.length).copy(corrected = true)
     }
 
     fun update(
@@ -86,7 +103,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         // 合并帧中的实时后缀仍按原始来源判断触觉，已读部分只作为起点。
         val startRecovery = resume && !enrolled
         val restoredEnd = restoredBoundary(origin, newerRevision, snapshotTextLength, oldText.length, revealFromOffset, startRecovery)
-        recordArrival(nowNanos, oldText.length, restoredEnd)
+        recordArrival(nowNanos, oldText.length, restoredEnd, origin, startRecovery)
         if (restoredEnd > 0) {
             return receiveRestoredText(origin, restoredEnd, revealFromOffset, nowNanos, startRecovery,
                 isRetiredUpdate(streaming, oldText.length))
@@ -94,10 +111,15 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         return advanceAppend(origin, oldText.length, oldOffset, revealFromOffset, nowNanos)
     }
 
-    private fun recordArrival(now: Long, previousLength: Int, restoredEnd: Int) {
+    private fun recordArrival(now: Long, previousLength: Int, restoredEnd: Int, origin: StreamPresentationOrigin, resuming: Boolean) {
+        // 首次续读可能合并历史前缀与实时结尾，不能当作本窗口正在接收的正文。
+        if (!resuming && origin == StreamPresentationOrigin.LIVE && restoredEnd < receivedText.length) receivedLiveText = true
         // 已追上时，新一批从到达时间开始，避免把等待网络的时间算进播放。
         if (revealOffset == previousLength) lastFrameNanos = now
         catchUp.received(now, streaming && restoredEnd == 0)
+        // 下一批已到时，上一批实时正文最迟在下一帧显示完。历史补文仍沿用续读节奏。
+        val liveAppend = streaming && origin == StreamPresentationOrigin.LIVE && restoredEnd == 0
+        previousLiveEnd = if (liveAppend && sources.firstOrNull()?.live == true) boundaries[boundaryFloor(previousLength)] else 0
     }
 
     private fun isRetiredUpdate(live: Boolean, previousLength: Int) = terminal && live && previousLength == revealOffset
@@ -217,7 +239,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         val remaining = boundaryFloor(safeEnd) - startIndex
         if (remaining <= 0) return StreamingRevealAdvance(oldOffset, oldOffset)
         val count = catchUp.next(remaining, previous, nowNanos)
-        return revealTo(boundaries[startIndex + count], oldOffset)
+        return revealTo(maxOf(boundaries[startIndex + count], previousLiveEnd), oldOffset)
     }
 
     private fun revealTo(end: Int, start: Int): StreamingRevealAdvance {

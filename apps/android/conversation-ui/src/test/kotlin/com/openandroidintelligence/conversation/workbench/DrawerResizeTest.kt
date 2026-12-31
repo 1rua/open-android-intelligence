@@ -132,7 +132,7 @@ class DrawerResizeTest {
                         Column(Modifier.fillMaxSize().testTag("pane")) {
                             WorkbenchTopBar(
                                 "周末计划", "本地", StreamHealth.LIVE, null, wide.value,
-                                true, false, false, false, {}, {}, {}, {}, {}, {},
+                                RenameAction.ENABLED, false, false, false, {}, {}, {}, {}, {}, {},
                             )
                             TextField(draft.value, { draft.value = it })
                         }

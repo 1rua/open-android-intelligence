@@ -46,7 +46,8 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     private var prepared = false
     private var preparedKey: String? = null
     private var preparedEntries = initial
-    private var splitArchive: Pair<String, Int>? = null
+    private data class SplitArchive(val key: String, val offset: Int, val source: TimelineReplyIdentity)
+    private var splitArchive: SplitArchive? = null
     internal var frame by mutableStateOf<StreamingPresentationFrame?>(null)
         private set
     internal var hasPending by mutableStateOf(false)
@@ -103,7 +104,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
 
     internal fun accept(entries: List<TimelineEntry>, pageVisible: Boolean, now: Long, generation: GenerationState? = null) {
         if (pageVisible && !visible) prepare(entries, true)
-        acceptThoughts(entries, pageVisible && visible, now, generation)
+        acceptThoughts(entries, pageVisible, now, generation)
         if (!pageVisible) return hide()
         val (incoming, upgraded) = selectIncomingReply(entries)
         val metadata = incoming?.let { metadataFor(it, upgraded) }
@@ -113,19 +114,33 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
             rememberAll(entries)
             return
         }
-        syncReplyIdentity(incoming, upgraded)
+        val split = isActiveSplit(incoming)
+        val terminal = stoppedStreaming(incoming, upgraded || split, entries, generation)
+        syncReplyIdentity(incoming, upgraded, split)
         acceptedReply = incoming
+        val wasReturning = returning
         returning = false
         val state = requireNotNull(engine)
         if (generation.isActiveExecution()) generationOwner = TimelineReplyIdentity(incoming)
-        val streaming = incoming.isStreaming && !isReplyTerminal(incoming, entries, generation)
+        val streaming = incoming.isStreaming && !terminal
         sourceStart = source.start(incoming)
         val advance = state.update(incoming.text, metadata.revision, metadata.origin,
             streaming, now, revealFromOffset = sourceStart, snapshotTextLength = metadata.snapshotTextLength,
             resume = metadata.resumeOffset != null)
-        publish(state, advance)
-        refreshHasPending()
+        publish(state, state.finishLiveReply(advance, terminal, wasReturning))
         rememberAll(entries)
+    }
+
+    private fun isActiveSplit(entry: TimelineEntry) =
+        splitArchive?.let { it.key == entry.key && it.source == currentIdentity } == true
+
+    // 部分后端只在同一条实时消息上撤下流式标记，并无单独轮次事件。
+    private fun stoppedStreaming(
+        incoming: TimelineEntry, upgraded: Boolean, entries: List<TimelineEntry>, generation: GenerationState?,
+    ): Boolean {
+        if (incoming.hasConfirmedReplyTerminal(entries, generation, generationOwner)) return true
+        return !incoming.isStreaming && acceptedReply?.isStreaming == true &&
+            (upgraded || currentIdentity?.matchesMessage(incoming) == true)
     }
 
     private fun selectIncomingReply(entries: List<TimelineEntry>): Pair<TimelineEntry?, Boolean> {
@@ -154,7 +169,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         return StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, revision.coerceAtLeast(0L))
     }
 
-    private fun syncReplyIdentity(incoming: TimelineEntry, upgraded: Boolean) {
+    private fun syncReplyIdentity(incoming: TimelineEntry, upgraded: Boolean, splitLiveSource: Boolean) {
         val identity = TimelineReplyIdentity(incoming)
         if (currentIdentity == identity) return
         if (currentIdentity?.matchesMessage(incoming) == true) {
@@ -168,22 +183,14 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
             consumedHapticBatch = nextBatch
             val prefix = baselineText(incoming)
             visibleBaseline = prefix.length
-            engine = StreamingPresentationState(prefix, observationFor(incoming)?.revision ?: -1L)
+            // 只有分拆前正文与本窗口身份、已读前缀都吻合，才能沿用它的实时标记。
+            val previous = engine?.takeIf { splitLiveSource }
+            engine = StreamingPresentationState(prefix, observationFor(incoming)?.revision ?: -1L).also {
+                if (previous != null) it.inheritLiveSource(previous)
+            }
             frame = null
         }
         currentIdentity = identity
-    }
-
-    private fun isReplyTerminal(entry: TimelineEntry, entries: List<TimelineEntry>, generation: GenerationState?): Boolean {
-        if (entry.executionGenerationState?.isTerminal() == true) return true
-        if (entry.generationId != null && entries.any {
-                it.generationId == entry.generationId && it.executionGenerationState?.isTerminal() == true
-            }
-        ) return true
-        // 全局终态只结束此前确实观察到的同一份正在生成的正文。
-        return generation?.isTerminal() == true && generationOwner?.let {
-            it.matchesMessage(entry) || it.isUpgrade(entry)
-        } == true
     }
 
     internal fun advance(now: Long) {
@@ -268,19 +275,20 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         entries.singleOrNull {
             observed[it.key]?.text.isNullOrBlank() && eligible(it) && it.replyPhase != ReplyPhase.PROGRESS &&
                 it.text.isNotBlank() && identity.isUpgrade(it)
-        }?.takeUnless { it.key == splitArchive?.first }
+        }?.takeUnless { it.key == splitArchive?.key }
 
     // 聚合气泡被多行归档替换时，先换算终答的局部位置，避免把过程文字也挂到终答上。
-    private fun splitArchivePosition(entries: List<TimelineEntry>): Pair<String, Int>? {
+    private fun splitArchivePosition(entries: List<TimelineEntry>): SplitArchive? {
         val tail = entries.lastOrNull { it.isAnswerEligible() && !it.executionFact && it.text.isNotBlank() } ?: return null
         if (!observed[tail.key]?.text.isNullOrBlank()) return null
         val offsets = observed.values.asSequence().filter { it.answer && it.identity.isUpgrade(tail) }.mapNotNull { old ->
             val shown = if (old.identity == currentIdentity) frame?.text.orEmpty() else old.text
             val known = observed.filterValues { it.text.isNotBlank() }.keys
-            old.identity.archivedReplyOffset(tail, entries, shown.length, known) { it == shown }
+            val offset = old.identity.archivedReplyOffset(tail, entries, shown.length, known) { it == shown }
+                ?: return@mapNotNull null
+            SplitArchive(tail.key, maxOf(offset, reading?.visibleOffset(tail) ?: 0), old.identity)
         }
-        val offset = offsets.singleOrNull() ?: return null
-        return tail.key to maxOf(offset, reading?.visibleOffset(tail) ?: 0)
+        return offsets.singleOrNull()
     }
 
     // 重开时首屏的临时消息只建立了静态基线，没有正在播放的帧可交接。
@@ -296,7 +304,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
 
     private fun returnOffset(entry: TimelineEntry): Int? {
         val split = splitArchive
-        if (split?.first == entry.key) return split.second.takeIf { it < entry.text.length }
+        if (split?.key == entry.key) return split.offset.takeIf { it < entry.text.length }
         if (!returning || !entry.isAnswerEligible() || entry.executionFact || entry.text.isEmpty()) return null
         return unseenSuffixStart(entry)
     }
@@ -310,7 +318,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     }
 
     private fun canStart(entry: TimelineEntry): Boolean {
-        if (returning || splitArchive?.first == entry.key) return returnOffset(entry) != null
+        if (returning || splitArchive?.key == entry.key) return returnOffset(entry) != null
         if (entry.presentation?.resumeOffset != null && !ownsFrame(entry)) return true
         if (!eligible(entry) || entry.replyPhase == ReplyPhase.PROGRESS || entry.presentation?.origin != StreamPresentationOrigin.LIVE) {
             return false
@@ -405,16 +413,8 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
             entry.text.contains("<think", ignoreCase = true)
         )
 
-    private fun streamingThought(entry: TimelineEntry, entries: List<TimelineEntry>, generation: GenerationState?): Boolean {
-        val scopedTerminal = entry.executionGenerationState?.isTerminal() == true ||
-            entry.generationId?.let { id ->
-                entries.any { it.generationId == id && it.executionGenerationState?.isTerminal() == true }
-            } == true
-        val ownedTerminal = generation?.isTerminal() == true && generationOwner?.let {
-            it.matchesMessage(entry) || it.isUpgrade(entry)
-        } == true
-        return entry.isStreaming && !scopedTerminal && !ownedTerminal
-    }
+    private fun streamingThought(entry: TimelineEntry, entries: List<TimelineEntry>, generation: GenerationState?) =
+        entry.isStreaming && !entry.hasConfirmedReplyTerminal(entries, generation, generationOwner)
 
     private fun updateEntryThoughts(entry: TimelineEntry, entryStreaming: Boolean, activeKeys: MutableSet<String>, now: Long): Boolean {
         var changed = false

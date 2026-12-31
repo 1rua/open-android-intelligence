@@ -344,7 +344,7 @@ internal fun WorkbenchModalOverlays(
     }
     val activeController by rememberUpdatedState(controller)
     val targetId = state.activeThreadId
-    if (showRenameDialog && targetId != null) {
+    if (showRenameDialog && targetId != null && state.renameAction == RenameAction.ENABLED) {
         WorkbenchRenameThreadDialog(
             renameDraft = renameDraft,
             onRenameDraftChange = onRenameDraftChange,

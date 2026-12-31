@@ -150,13 +150,17 @@ data class RemoteModelSelection(val key: ModelKey, val effortId: String? = null)
 data class RemoteModelCatalog(val models: List<SessionModelOption>,
     val efforts: Map<ModelKey, List<ReasoningEffortOption>>, val selected: RemoteModelSelection? = null)
 
-class RemoteSessionException(
+open class RemoteSessionException(
     val code: String,
     val failure: ConversationFailure? = null,
     val deliveryOutcome: RemoteDeliveryOutcome? = null,
 ) : IllegalStateException(code), ConfirmedUnsentFailure {
     override val confirmedNotDelivered: Boolean get() = deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT
 }
+
+/** 选中值未确认时仍需交付本次回读的目录，不能用旧选项填回已撤销的权限。 */
+class RemotePermissionNotConfirmed(val readback: SessionPermissionState) :
+    RemoteSessionException("REMOTE_PERMISSION_NOT_CONFIRMED")
 
 internal fun obj(vararg pairs: Pair<String, Any?>): JsonValue.JObject = Json.of(linkedMapOf(*pairs)) as JsonValue.JObject
 internal fun JsonValue.objectValue(): JsonValue.JObject = this as? JsonValue.JObject

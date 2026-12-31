@@ -6,19 +6,13 @@ import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.CommandTrigger
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.JsonValue
-import kotlin.coroutines.AbstractCoroutineContextElement
-import kotlin.coroutines.CoroutineContext
-import kotlinx.coroutines.currentCoroutineContext
-
-/** 草稿没有可回退的会话现场，权限拒绝必须交给工作台重试。 */
-internal class DraftCommandRead : AbstractCoroutineContextElement(Key) {
-    companion object Key : CoroutineContext.Key<DraftCommandRead>
-}
 
 /** 触发符属于命令身份。同名的斜杠命令与技能互不覆盖。 */
 internal object RemoteCommandCatalog {
     private val unversioned = CatalogVersion("unversioned")
     val empty = AgentCommandCatalog(unversioned, emptyList())
+    private val entryFields = listOf("items", "commands", "availableCommands", "skills")
+    val fields = entryFields + listOf("catalogVersion", "version")
     private val missingMethods = setOf("METHOD_NOT_FOUND", "method-not-found", "-32601",
         "gateway/invocation-unavailable", "gateway/method-unavailable", "gateway/definition-unavailable")
 
@@ -27,6 +21,7 @@ internal object RemoteCommandCatalog {
 
     /** 历史可省略目录。并列的命令与技能分别校验后按完整触发词合并。 */
     fun decodeIfPresent(value: JsonValue): AgentCommandCatalog? {
+        validateEntries(value)
         val entries = (value as? JsonValue.JArray)?.items
             ?: value.array("items") ?: value.array("commands") ?: value.array("availableCommands")
         val commands = entries?.let { catalog(value, it, CommandTrigger.SLASH) }
@@ -38,6 +33,14 @@ internal object RemoteCommandCatalog {
         }
     }
 
+    // 缺失和显式空值允许略过。既有命令或技能字段格式错误时，不能当成没有目录。
+    private fun validateEntries(value: JsonValue) {
+        for (field in entryFields) {
+            val raw = value.at(field) ?: continue
+            if (raw != JsonValue.JNull && raw !is JsonValue.JArray) throw RemoteSessionException("REMOTE_INVALID_COMMAND_CATALOG")
+        }
+    }
+
     fun decodeSkills(value: JsonValue): AgentCommandCatalog {
         val entries = (value as? JsonValue.JArray)?.items ?: value.array("skills")
             ?: value.array("data")?.flatMap {
@@ -45,6 +48,12 @@ internal object RemoteCommandCatalog {
             }
             ?: throw RemoteSessionException("REMOTE_INVALID_COMMAND_CATALOG")
         return catalog(value, entries, CommandTrigger.SKILL)
+    }
+
+    /** 仅补回斜杠命令时保留之前的技能。显式的技能目录或新技能按本次结果展示。 */
+    fun withPreviousSkills(current: AgentCommandCatalog, previous: AgentCommandCatalog?, reply: JsonValue): AgentCommandCatalog {
+        if (previous == null || reply.at("skills") != null || current.commands.any { it.trigger == CommandTrigger.SKILL }) return current
+        return merge(current, previous.copy(commands = previous.commands.filter { it.trigger == CommandTrigger.SKILL }))
     }
 
     fun merge(vararg catalogs: AgentCommandCatalog): AgentCommandCatalog {
@@ -65,10 +74,9 @@ internal object RemoteCommandCatalog {
         return body
     }
 
-    /** 旧宿主可单独缺少命令或技能扩展。草稿读取 ACP 会话目录时仍须报告真实拒绝。 */
-    private suspend fun unavailable(method: String, code: String?) = code in missingMethods ||
-        code == "METHOD_NOT_ALLOWED" && (method == "skills/list" || method == "commands/list" ||
-            currentCoroutineContext()[DraftCommandRead] == null)
+    /** 旧宿主可单独缺少命令或技能扩展。已声明的接口由载体直接调用并报告拒绝。 */
+    private fun unavailable(method: String, code: String?) = code in missingMethods ||
+        code == "METHOD_NOT_ALLOWED" && method in setOf("skills/list", "commands/list", ACP_SESSION_COMMANDS)
 
     /** 草稿仅缺失扩展方法时降级，鉴权、传输和目录格式错误继续交给调用方。 */
     suspend fun optional(method: String, read: suspend () -> AgentCommandCatalog): AgentCommandCatalog = try {

@@ -252,8 +252,10 @@ private fun WorkbenchResponsiveHost(
     val threadId = params.state.activeThreadId
     var settingsFromConversations by rememberSaveable(owner, navigation) { mutableStateOf(false) }
     var showAttachmentLibrary by remember(owner, threadId, navigation) { mutableStateOf(false) }
-    var showRenameDialog by remember(owner, threadId, navigation) { mutableStateOf(false) }
-    var renameDraft by remember(owner, threadId, navigation) { mutableStateOf("") }
+    // 断线或撤回能力时丢弃本次编辑，恢复连接后由用户重新打开。
+    val renameAction = params.state.renameAction
+    var showRenameDialog by remember(owner, threadId, navigation, renameAction) { mutableStateOf(false) }
+    var renameDraft by remember(owner, threadId, navigation, renameAction) { mutableStateOf("") }
 
     EnsureSharedTransitionHost {
         val currentBody by rememberUpdatedState<@Composable (Dp) -> Unit> { availableWidth ->

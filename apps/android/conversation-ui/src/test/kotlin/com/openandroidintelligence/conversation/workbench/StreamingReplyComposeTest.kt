@@ -123,6 +123,38 @@ class StreamingReplyComposeTest {
         assertTrue(progress.zipWithNext().all { (a, b) -> a < b })
     }
 
+    @Test fun `连续到达的新分片不延后上一批正文的显示`() {
+        val entries = mutableStateOf(emptyList<TimelineEntry>())
+        compose.mainClock.autoAdvance = false
+        compose.setContent { MaterialTheme { MessageTimeline(entries.value, modifier = Modifier.width(320.dp)) } }
+        compose.mainClock.advanceTimeByFrame()
+
+        val first = reply("字".repeat(210))
+        compose.runOnIdle { entries.value = listOf(first) }
+        val seen = advanceUntilText { it.length in 2 until first.text.length }
+        assertTrue(seen.length < first.text.length)
+
+        val next = first.copy(text = first.text + "字".repeat(18), presentation = StreamPresentationMetadata(LIVE, 2))
+        compose.runOnIdle { entries.value = listOf(next) }
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+        val caughtUp = visibleReplyText()
+        assertTrue("下一批正在显示时，上一批正文应已完整上屏，当前 ${caughtUp.length} 字", caughtUp.length >= first.text.length)
+        assertTrue(next.text.startsWith(caughtUp))
+    }
+
+    @Test fun `实时同一条消息停止流式时不再等待下一轮时钟`() {
+        val entries = mutableStateOf(emptyList<TimelineEntry>())
+        compose.mainClock.autoAdvance = false
+        compose.setContent { MaterialTheme { MessageTimeline(entries.value, modifier = Modifier.width(320.dp)) } }
+        compose.mainClock.advanceTimeByFrame()
+        val live = reply("字".repeat(200))
+        compose.runOnIdle { entries.value = listOf(live) }
+        advanceUntilText { it.length in 2 until live.text.length }
+        compose.runOnIdle { entries.value = listOf(live.copy(isStreaming = false)) }
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+        assertEquals(live.text, visibleReplyText())
+    }
+
     @Test fun 首次挂载完整快照直接展示且不产生动态光标() {
         val received = "字".repeat(150)
         val cached = reply(received).copy(presentation = StreamPresentationMetadata(SNAPSHOT, 1))

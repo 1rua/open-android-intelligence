@@ -83,6 +83,22 @@ class HarnessModelContractTest {
         assertTrue(blank.efforts.isEmpty())
     }
 
+    @Test fun `模型目录显式空值保留选项且空的当前值不遮挡新会话默认值`() = runTest {
+        val groups = listOf(obj("id" to first.providerId, "models" to listOf(obj("id" to first.modelId))))
+        var directory = obj("groups" to groups, "default" to null)
+        val channel = Channel { endpoint, _ -> when (endpoint) {
+            "session/modelCatalog" -> directory
+            "session/projections" -> JsonValue.JNull
+            else -> error("未预期的请求 $endpoint")
+        } }
+        val carrier = HarnessSessionCarrier(channel)
+        val noDefault = carrier.models("新会话")
+        assertEquals(listOf(first), noDefault.models.map { it.key })
+        assertEquals(null, noDefault.selected)
+        directory = obj("groups" to groups, "current" to null, "default" to default)
+        assertEquals(RemoteModelSelection(first), carrier.models("新会话").selected)
+    }
+
     @Test fun `模型由宿主选择回执确认并在后续每条消息沿用会话状态`() = runTest {
         var hostSelection = default
         val lastUsed = mutableListOf<JsonValue>()

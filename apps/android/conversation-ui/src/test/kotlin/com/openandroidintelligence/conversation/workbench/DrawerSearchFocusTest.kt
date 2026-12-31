@@ -181,7 +181,7 @@ class DrawerSearchFocusTest {
                             Column {
                                 WorkbenchTopBar(
                                     "周末计划", "本地", StreamHealth.LIVE, null, wide.value,
-                                    true, false, false, false, { scope.launch { drawer.open() } }, {}, {}, {}, {}, {},
+                                    RenameAction.ENABLED, false, false, false, { scope.launch { drawer.open() } }, {}, {}, {}, {}, {},
                                 )
                                 if (withDraft) TextField("草稿", {})
                             }

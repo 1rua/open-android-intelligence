@@ -29,7 +29,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -80,10 +79,6 @@ fun PermissionPresetSheetContent(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val effectiveOptions = remember(permission.options, permission.currentPreset) {
-        resolveEffectivePermissionOptions(permission.options, permission.currentPreset)
-    }
-
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -98,20 +93,10 @@ fun PermissionPresetSheetContent(
         )
         PermissionPresetListBody(
             permission = permission,
-            options = effectiveOptions,
+            options = permission.options,
             onSelectPreset = callbacks.onSelectPermissionPreset,
         )
     }
-}
-
-/** 当后端当前预设不在目录列表中时，将其置顶补入选项以如实呈现真实状态。 */
-internal fun resolveEffectivePermissionOptions(
-    options: List<PermissionPresetOption>,
-    currentPreset: String?,
-): List<PermissionPresetOption> {
-    val current = currentPreset?.trim()?.takeIf { it.isNotEmpty() } ?: return options
-    if (options.any { it.value.trim() == current }) return options
-    return listOf(PermissionPresetOption(value = current, name = current)) + options
 }
 
 @Composable
@@ -156,13 +141,13 @@ private fun PermissionPresetListBody(
         }
         Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
             options.forEach { option ->
-                // 统一去除首尾空白后匹配当前值，防止兜底置顶项被误判为未选中而重复提交。
+                // 比较目录与回执的标识，点击时仍回传宿主原值。
                 val isSelected = normalizedCurrent != null && option.value.trim() == normalizedCurrent
                 PermissionPresetOptionCard(
                     option = option,
                     selected = isSelected,
                     busy = permission.busy,
-                    onClick = { if (!permission.busy && !isSelected) onSelectPreset(option.value) },
+                    onClick = { if (!permission.busy && !isSelected && !option.displayOnly) onSelectPreset(option.value) },
                 )
             }
         }
@@ -188,7 +173,7 @@ private fun PermissionPresetOptionCard(
     Surface(
         selected = selected,
         onClick = onClick,
-        enabled = !busy,
+        enabled = !busy && !option.displayOnly,
         modifier = Modifier
             .fillMaxWidth()
             .semantics { role = Role.RadioButton }
@@ -242,8 +227,8 @@ private fun PermissionPresetOptionRow(
     leadingIcon: androidx.compose.ui.graphics.vector.ImageVector,
     palette: QuickSheetCardPalette,
 ) {
-    val title = permissionPresetDisplayName(option.value, option.name, option.nativeModeId)
-    val description = permissionPresetDescription(option)
+    val title = permissionPresetDisplayName(option)
+    val description = option.description
     val selectedCd = stringResource(UiR.string.conv_quick_control_permission_selected_cd)
 
     Row(

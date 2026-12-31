@@ -23,11 +23,39 @@ import org.junit.Rule
 import org.junit.Test
 
 @org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
-@org.robolectric.annotation.Config(sdk = [34], qualifiers = "w411dp-h891dp-420dpi")
+@org.robolectric.annotation.Config(sdk = [34], qualifiers = "zh-rCN-w411dp-h891dp-420dpi")
 // Exercise popup placement and drag hit targets with the native graphics pipeline.
 @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
 class ConversationBrowserTest {
     @get:Rule val compose = createComposeRule()
+
+    @org.robolectric.annotation.Config(qualifiers = "zh-rCN-w320dp-h891dp-420dpi")
+    @Test fun `普通会话菜单断开后关闭未提交的改名框`() = verifyRenameClosed(false)
+    @org.robolectric.annotation.Config(qualifiers = "zh-rCN-w320dp-h891dp-420dpi")
+    @Test fun `工作区菜单断开后关闭未提交的改名框`() = verifyRenameClosed(true)
+
+    private fun verifyRenameClosed(grouped: Boolean) {
+        val online = mutableStateOf(true)
+        val rows = Loadable.Ready(listOf(thread("a", "Alpha", 1)))
+        val group = WorkspaceConversationGroup(workspaceKey = "ws", title = "工作区", subtitle = "/work", isActive = true, threads = rows)
+        val menu = WorkspaceMenuState(groups = listOf(group))
+        compose.setContent {
+            MaterialTheme {
+                if (grouped) {
+                    WorkspaceConversationBrowser(menu, "a", {}, {}, {}, managementSupported = true, online = online.value)
+                } else {
+                    ConversationBrowser(rows, "a", {}, {}, {}, managementSupported = true, online = online.value)
+                }
+            }
+        }
+        compose.onNodeWithContentDescription("管理会话 Alpha").performClick()
+        compose.onNodeWithText("重命名对话").performClick()
+        compose.onNodeWithText("对话标题").assertIsDisplayed()
+        compose.runOnIdle { online.value = false }
+        compose.onNodeWithText("对话标题").assertDoesNotExist()
+        compose.runOnIdle { online.value = true }
+        compose.onNodeWithText("对话标题").assertDoesNotExist()
+    }
 
     @Test
     fun emptyTitlesRemainSearchableByTheirDisplayedNameWithoutChangingStoredTitles() {
@@ -68,8 +96,9 @@ class ConversationBrowserTest {
         compose.onNodeWithText("最近更新").assertIsEnabled()
         compose.onNodeWithText("文件夹与排序保存在本机；长按会话可拖动排序").assertIsDisplayed()
         compose.onNodeWithContentDescription("管理会话 Alpha").performClick()
-        compose.onNodeWithText("删除对话").assertIsNotEnabled()
-        compose.onNodeWithText("当前 Agent 不支持删除对话").assertIsDisplayed()
+        compose.onNodeWithText("删除对话").assertDoesNotExist()
+        compose.onNodeWithText("归档对话").assertDoesNotExist()
+        compose.onNodeWithText("重命名对话").assertDoesNotExist()
         compose.onNodeWithText("移动到文件夹").assertIsEnabled()
         compose.runOnIdle { assertEquals(emptyList<String>(), deleted) }
     }
@@ -270,7 +299,7 @@ class ConversationBrowserTest {
     @Test
     // Robolectric dialogs with editable text loop above its default 320dp width:
     // https://github.com/robolectric/robolectric/issues/8460
-    @org.robolectric.annotation.Config(qualifiers = "w320dp-h891dp-420dpi")
+    @org.robolectric.annotation.Config(qualifiers = "zh-rCN-w320dp-h891dp-420dpi")
     fun folderCreateRenameAssignmentAndDeleteReachTheirCallbacks() {
         val organization = mutableStateOf(ConversationOrganization())
         val calls = mutableListOf<String>()
@@ -383,7 +412,28 @@ class ConversationBrowserTest {
     }
 
     @Test
-    fun unsupportedGatewayDisablesManagementAndNeverInvokesManagementActions() {
+    fun busyThreadWithArchiveOnlyExplainsDisabledActionWithoutSuggestingDelete() {
+        compose.setContent {
+            MaterialTheme {
+                Box(Modifier.size(360.dp, 800.dp)) {
+                    ConversationBrowser(
+                        threads = Loadable.Ready(listOf(thread("busy", "Busy thread", 1))),
+                        activeThreadId = null, onOpenThread = {}, onCreateThread = {}, onRefresh = {},
+                        managementSupported = true, archiveSupported = true, deleteSupported = false,
+                        busyThreadIds = setOf("busy"),
+                    )
+                }
+            }
+        }
+        compose.onNodeWithContentDescription("管理会话 Busy thread").performClick()
+        compose.onNodeWithText("归档对话").assertIsNotEnabled()
+        compose.onNodeWithText("删除对话").assertDoesNotExist()
+        compose.onNodeWithText("任务结束后可归档或删除").assertDoesNotExist()
+        compose.onNodeWithText("任务结束后可操作").assertIsDisplayed()
+    }
+
+    @Test
+    fun unsupportedGatewayHidesManagementActions() {
         val calls = mutableListOf<String>()
         compose.setContent {
             MaterialTheme {
@@ -411,11 +461,7 @@ class ConversationBrowserTest {
         compose.onNodeWithText("暂不支持会话管理", substring = true).assertDoesNotExist()
         compose.onNodeWithContentDescription("管理文件夹").assertIsNotEnabled()
         compose.onNodeWithText("最近更新").assertIsNotEnabled()
-        compose.onNodeWithContentDescription("管理会话 Old thread").performClick()
-        compose.onNodeWithText("重命名对话").assertIsNotEnabled()
-        compose.onNodeWithText("移动到文件夹").assertIsNotEnabled()
-        compose.onNodeWithText("归档对话").assertIsNotEnabled()
-        compose.onNodeWithText("删除对话").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("管理会话 Old thread").assertDoesNotExist()
 
         compose.runOnIdle { assertEquals(emptyList<String>(), calls) }
     }

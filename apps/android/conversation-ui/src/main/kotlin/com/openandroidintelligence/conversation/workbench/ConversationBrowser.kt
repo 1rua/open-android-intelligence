@@ -259,7 +259,6 @@ internal fun ConversationBrowserRow(
     canDelete: Boolean,
     canArchive: Boolean,
     canRename: Boolean,
-    deleteSupported: Boolean,
     onOpen: () -> Unit,
     onRename: () -> Unit,
     onClassify: () -> Unit,
@@ -276,12 +275,11 @@ internal fun ConversationBrowserRow(
         onClick = onOpen, content = { ConversationBrowserRowHeadline(resolveDisplayConversationTitle(thread.title), selected) },
         supportingContent = details.takeIf { it.isNotEmpty() }?.let { { ConversationBrowserRowSupporting(it) } },
         leadingContent = if (canManage) { { ConversationBrowserRowDragIcon() } } else null,
-        trailingContent = {
-            ConversationRowManageMenu(
-                thread, busy, canManage, canRename, canArchive, canDelete, deleteSupported,
-                onRename, onClassify, onArchive, onDelete,
-            )
-        },
+        trailingContent = if (canManage) {
+            {
+                ConversationRowManageMenu(thread, busy, canRename, canArchive, canDelete, onRename, onArchive, onDelete, onClassify)
+            }
+        } else null,
         colors = conversationRowColors(selected),
         modifier = modifier
             .fillMaxWidth()
@@ -303,59 +301,70 @@ private fun buildConversationRowDetails(
     relativeTime.takeIf { it.isNotEmpty() },
 )
 
+/** 两种侧栏按同一份能力显示远端操作，普通列表还提供本机文件夹。 */
 @Composable
-private fun ConversationRowManageMenu(
+internal fun ConversationRowManageMenu(
     thread: ConversationSummary,
     busy: Boolean,
-    canManage: Boolean,
     canRename: Boolean,
     canArchive: Boolean,
     canDelete: Boolean,
-    deleteSupported: Boolean,
     onRename: () -> Unit,
-    onClassify: () -> Unit,
     onArchive: () -> Unit,
     onDelete: () -> Unit,
+    onClassify: (() -> Unit)? = null,
 ) {
     var menu by remember { mutableStateOf(false) }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Box {
-            IconButton(onClick = { menu = true }) {
-                Icon(
-                    Icons.Default.MoreVert,
-                    stringResource(UiR.string.conv_browser_item_manage_cd, resolveDisplayConversationTitle(thread.title)),
-                    modifier = Modifier.size(Dimensions.SmallIcon),
+    Box {
+        IconButton(onClick = { menu = true }) {
+            Icon(
+                Icons.Default.MoreVert,
+                stringResource(UiR.string.conv_browser_item_manage_cd, resolveDisplayConversationTitle(thread.title)),
+                modifier = Modifier.size(Dimensions.SmallIcon),
+            )
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            if (canRename) {
+                DropdownMenuItem(text = { Text(stringResource(UiR.string.conv_browser_menu_rename)) }, onClick = { menu = false; onRename() })
+            }
+            if (onClassify != null) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(UiR.string.conv_browser_menu_move_folder)) },
+                    onClick = { menu = false; onClassify() },
                 )
             }
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                DropdownMenuItem(text = { Text("重命名对话") }, enabled = canRename, onClick = { menu = false; onRename() })
-                DropdownMenuItem(text = { Text("移动到文件夹") }, enabled = canManage, onClick = { menu = false; onClassify() })
+            if (canArchive) {
                 DropdownMenuItem(
-                    text = { Text(if (thread.archived) "取消归档" else "归档对话") },
-                    enabled = canArchive && !busy,
+                    text = { Text(stringResource(if (thread.archived) UiR.string.conv_browser_menu_unarchive else UiR.string.conv_browser_menu_archive)) },
+                    enabled = !busy,
                     onClick = { menu = false; onArchive() },
                 )
+            }
+            if (canDelete) {
                 DropdownMenuItem(
-                    text = { Text("删除对话", color = MaterialTheme.colorScheme.error) },
-                    enabled = canDelete && !busy,
+                    text = { Text(stringResource(UiR.string.conv_browser_menu_delete), color = MaterialTheme.colorScheme.error) },
+                    enabled = !busy,
                     onClick = { menu = false; onDelete() },
                 )
-                if (!deleteSupported) ManagementHint("当前 Agent 不支持删除对话")
-                if (busy) ManagementHint("任务结束后可归档或删除")
             }
+            if (busy) ManagementHint(canArchive, canDelete)
         }
     }
 }
 
-    @Composable
-    private fun ManagementHint(message: String) {
-        Text(
-            message,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-        )
-    }
+/** 只为当前菜单中被禁用的操作提示原因。 */
+@Composable
+private fun ManagementHint(canArchive: Boolean, canDelete: Boolean) {
+    if (!canArchive && !canDelete) return
+    val hint = if (canArchive && canDelete) UiR.string.conv_browser_agent_busy_action_hint
+        else UiR.string.conv_browser_agent_busy_single_action_hint
+    Text(
+        stringResource(hint),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+    )
+}
 
 @Composable
 private fun NameDialog(title: String, label: String, initialValue: String, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {

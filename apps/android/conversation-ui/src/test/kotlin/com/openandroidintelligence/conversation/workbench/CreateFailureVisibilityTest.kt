@@ -42,6 +42,15 @@ class CreateFailureVisibilityTest {
         compose.runOnIdle { assertEquals(1, retries) }
     }
 
+    @org.robolectric.annotation.Config(qualifiers = "zh-rCN-w411dp-h891dp-420dpi")
+    @Test fun `电脑端返回内部错误时提供操作提示并在详情中保留原文`() {
+        val failure = ConversationFailure(ConversationFailureOrigin.REMOTE, "HERMES_UPSTREAM_ERROR", "Internal error")
+        compose.setContent { MaterialTheme { ConversationFailureRow("remote", failure) } }
+        compose.onNodeWithText("电脑端处理失败。请检查助手状态和会话目录，再决定是否重试。").assertIsDisplayed()
+        compose.onNodeWithText("错误详情").performClick()
+        compose.onNodeWithText("Internal error", substring = true).assertIsDisplayed()
+    }
+
     private fun scenario(errorCode: String, expectedText: String) {
         val failure = CompletableDeferred<Unit>()
         val repository = object : ConversationRepository {

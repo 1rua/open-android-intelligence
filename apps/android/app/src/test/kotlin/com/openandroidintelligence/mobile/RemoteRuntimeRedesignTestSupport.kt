@@ -112,7 +112,6 @@ abstract class RemoteRuntimeRedesignTestSupport {
             Dispatchers.resetMain()
         }
     }
-
     private fun buildRuntime(coldStart: Boolean = false): RemoteRuntime {
         return RemoteRuntime(
             context = context,
@@ -187,14 +186,13 @@ abstract class RemoteRuntimeRedesignTestSupport {
         @Volatile var secondWorkspaceSessionIds = listOf("s2", "s3", "s4")
         @Volatile var sessionsByRecentUpdate = listOf(MAIN_SESSION, NEXT_SESSION, "s2", "s3", "s4")
         @Volatile var workspaceEndsBeforeBaselineForHost: String? = null
-        @Volatile var codexPresetHook: suspend () -> Unit = {}
         @Volatile var harnessProjectionReply: ((String) -> JsonValue)? = null
         @Volatile var harnessPresetHook: suspend () -> Unit = {}
         @Volatile var harnessPermissionProjection: (String) -> JsonValue = ::permissions
         @Volatile var harnessPermissionCatalog: suspend () -> JsonValue = { error("未配置权限目录") }
         @Volatile var harnessControlBaseline: suspend () -> JsonValue? = { null }
         @Volatile var jobKillHook: suspend (String) -> Unit = {}
-        @Volatile var acpHistoryHook: suspend () -> String? = { null }
+        @Volatile var acpHistoryHook: suspend () -> JsonValue? = { null }
         @Volatile var acpPresetHook: suspend () -> Unit = {}
 
         override fun peekRestorableAccount() = restorableAccount
@@ -423,12 +421,12 @@ abstract class RemoteRuntimeRedesignTestSupport {
             owner.chatReply?.invoke(method, args)?.let { return it }
             return when (method) {
                 "project/list" -> obj("data" to listOf(obj("id" to "codex-workspace", "roots" to listOf(obj("path" to "/codex")))))
-                "thread/list" -> obj("data" to listOf(obj("id" to CODEX_SESSION, "name" to "Codex", "cwd" to "/codex", "createdAt" to 1, "updatedAt" to 10)))
+                "thread/list" -> obj("data" to listOf(obj("id" to CODEX_SESSION, "name" to "Codex", "cwd" to "/codex",
+                    "createdAt" to 1, "updatedAt" to 10)).filterNot { JsonFields.bool(args, "archived") == true })
                 "dsh/sessionHistory" -> obj("cursor" to 0, "records" to emptyList<Any>(), "hasMore" to false)
                 "model/list" -> obj("data" to emptyList<Any>())
                 "thread/read" -> obj("thread" to obj("id" to CODEX_SESSION))
                 "thread/resume" -> {
-                    owner.codexPresetHook()
                     obj("permissionPreset" to args.text("permissionPreset"))
                 }
                 else -> obj()
@@ -441,14 +439,16 @@ abstract class RemoteRuntimeRedesignTestSupport {
             calls += RpcCall(method, args)
             owner.chatReply?.invoke(method, args)?.let { return it }
             return when (method) {
-                "initialize" -> obj("capabilities" to obj("methods" to listOf("dsh/selectPermission")))
+                "initialize" -> obj("capabilities" to obj("methods" to listOf("dsh/sessionModes", "session/set_mode")))
                 "dsh/workspaceList" -> Json.of(listOf(obj("path" to "/pi")))
                 "dsh/sessionList" -> obj("items" to listOf(obj("conversationId" to ACP_SESSION, "title" to "Pi")))
-                "dsh/sessionHistory" -> obj("events" to emptyList<Any>(), "permissionPreset" to owner.acpHistoryHook())
-                "dsh/selectPermission" -> {
+                "dsh/sessionHistory" -> obj("events" to emptyList<Any>(), "modes" to owner.acpHistoryHook())
+                "dsh/sessionModes" -> obj()
+                "session/set_mode" -> {
                     owner.acpPresetHook()
-                    obj("preset" to args.text("preset"))
+                    obj("currentModeId" to args.text("modeId"))
                 }
+                "dsh/selectPermission" -> error("客户端不能派发通用权限写入")
                 else -> obj()
             }
         }

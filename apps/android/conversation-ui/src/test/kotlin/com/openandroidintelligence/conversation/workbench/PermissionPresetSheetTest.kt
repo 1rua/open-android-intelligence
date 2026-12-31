@@ -19,7 +19,6 @@ import com.openandroidintelligence.conversation.remote.SessionPermissionState
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
 import kotlin.test.assertEquals
-import kotlin.test.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -53,44 +52,26 @@ class PermissionPresetSheetTest {
     }
 
     @Test
-    fun autoAndCustomPresetsDisplayChineseLocalizedTitlesAndDescriptions() {
+    fun `权限面板展示宿主名称和描述并回传旧预设同名的原始标识`() {
+        val selected = mutableListOf<String>()
         val permission = SessionPermissionState(
-            currentPreset = "auto",
+            currentPreset = "workspace-write",
             options = listOf(
-                PermissionPresetOption("auto", "auto"),
-                PermissionPresetOption("custom", "custom"),
+                PermissionPresetOption("workspace-write", "Workspace review", "Host review description"),
+                PermissionPresetOption("danger-full-access", "Host policy"),
             ),
             supported = true,
         )
-        mountSheet(stateProvider = { permission })
+        mountSheet(stateProvider = { permission }, onSelect = { selected += it })
 
-        compose.onNodeWithText("替我审批").assertIsDisplayed()
-        compose.onNodeWithText("由服务端按自动策略处理常规审批，高风险操作仍受后端规则约束").assertIsDisplayed()
-        compose.onNodeWithText("自定义").assertIsDisplayed()
-        compose.onNodeWithText("当前使用服务端配置的自定义权限或审批策略").assertIsDisplayed()
-        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("auto")).assertIsSelected()
-    }
-
-    @Test
-    @Config(qualifiers = "en-rUS-w411dp-h891dp-420dpi")
-    fun autoAndCustomPresetsDisplayEnglishLocalizedTitlesAndDescriptions() {
-        val permission = SessionPermissionState(
-            currentPreset = "custom",
-            options = listOf(
-                PermissionPresetOption("auto", "auto"),
-                PermissionPresetOption("custom", "custom"),
-            ),
-            supported = true,
-        )
-        mountSheet(stateProvider = { permission })
-
-        compose.onNodeWithText("Auto-approve").assertIsDisplayed()
-        compose.onNodeWithText(
-            "Lets the server handle routine approvals automatically; risky actions remain governed by backend rules",
-        ).assertIsDisplayed()
-        compose.onNodeWithText("Custom").assertIsDisplayed()
-        compose.onNodeWithText("Uses a custom permission or approval policy configured by the server").assertIsDisplayed()
-        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("custom")).assertIsSelected()
+        compose.onNodeWithText("Workspace review").assertIsDisplayed()
+        compose.onNodeWithText("Host review description").assertIsDisplayed()
+        compose.onNodeWithText("Host policy").assertIsDisplayed()
+        compose.onNodeWithText("标准模式").assertDoesNotExist()
+        compose.onNodeWithText("完全权限").assertDoesNotExist()
+        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("workspace-write")).assertIsSelected()
+        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("danger-full-access")).performClick()
+        assertEquals(listOf("danger-full-access"), selected)
     }
 
     @Test
@@ -128,34 +109,16 @@ class PermissionPresetSheetTest {
     }
 
     @Test
-    fun currentPresetMissingFromOptionsIsPinnedAtTopSelectedAndCannotResubmit() {
+    fun `未列入实时目录的当前权限不作为菜单选项`() {
         val selected = mutableListOf<String>()
         val permission = SessionPermissionState(
             currentPreset = "custom",
-            options = listOf(
-                PermissionPresetOption("read-only", "Read-only"),
-                PermissionPresetOption("workspace-write", "Standard"),
-                PermissionPresetOption("danger-full-access", "Full access"),
-            ),
+            options = listOf(PermissionPresetOption("read-only", "Read-only")),
             supported = true,
         )
         mountSheet(stateProvider = { permission }, onSelect = { selected += it })
-
-        val customNode = compose.onNodeWithTag(SessionQuickControlTags.permissionOption("custom"))
-        val readOnlyNode = compose.onNodeWithTag(SessionQuickControlTags.permissionOption("read-only"))
-
-        customNode.assertIsDisplayed().assertIsSelected()
-        compose.onNodeWithText("自定义").assertIsDisplayed()
-        compose.onNodeWithText("当前使用服务端配置的自定义权限或审批策略").assertIsDisplayed()
-
-        val customTop = customNode.fetchSemanticsNode().boundsInRoot.top
-        val readOnlyTop = readOnlyNode.fetchSemanticsNode().boundsInRoot.top
-        assertTrue(customTop < readOnlyTop, "当前未列出的预设应置顶展示: custom=$customTop readOnly=$readOnlyTop")
-
-        customNode.performClick()
-        assertTrue(selected.isEmpty(), "已选中的兜底当前项不可重复提交")
-
-        readOnlyNode.performClick()
+        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("custom")).assertDoesNotExist()
+        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("read-only")).performClick()
         assertEquals(listOf("read-only"), selected)
     }
 
@@ -195,7 +158,7 @@ class PermissionPresetSheetTest {
         compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_ERROR)
             .assertIsDisplayed()
             .assertTextContains(fullError)
-        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("auto")).assertIsSelected()
+        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("auto")).assertDoesNotExist()
 
         compose.onNodeWithTag(SessionQuickControlTags.permissionOption("workspace-write")).performClick()
         assertEquals(listOf("workspace-write"), selected)

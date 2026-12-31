@@ -2,8 +2,8 @@
   "$schema": "i18n-baseline-v1",
   "version": 1,
   "summary": {
-    "total_entries": 752,
-    "unique_texts": 590
+    "total_entries": 745,
+    "unique_texts": 586
   },
   "entries": [
     {
@@ -4225,55 +4225,6 @@
       "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
       "line": 563,
       "text": "已归档",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1412",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
-      "line": 614,
-      "text": "重命名对话",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1413",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
-      "line": 615,
-      "text": "移动到文件夹",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1414",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
-      "line": 616,
-      "text": "取消归档",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1415",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
-      "line": 616,
-      "text": "归档对话",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1416",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
-      "line": 618,
-      "text": "删除对话",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1417",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
-      "line": 620,
-      "text": "当前 Agent 不支持删除对话",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1418",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
-      "line": 622,
-      "text": "任务结束后可归档或删除",
       "action": "PENDING_MIGRATION"
     },
     {

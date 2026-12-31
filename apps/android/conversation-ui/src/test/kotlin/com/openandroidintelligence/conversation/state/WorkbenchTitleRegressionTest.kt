@@ -155,6 +155,24 @@ class WorkbenchTitleRegressionTest {
         controller.cancel()
     }
 
+    @Test
+    fun `正在查看另一会话时列表改名失败也显示提示`() = runTest {
+        val repository = TitleRecordingRepository(acceptsTitleUpdate = false).apply { storedTitle = "原标题" }
+        val controller = createController(repository)
+        controller.openThread("another")
+        advanceUntilIdle()
+
+        controller.renameThread("conv_test", "被拒绝的标题")
+        advanceUntilIdle()
+
+        assertEquals("conv_test", repository.lastUpdatedConversationId)
+        assertEquals("原标题", repository.storedTitle)
+        assertEquals("another", controller.state.value.activeThreadId)
+        assertFalse(controller.isThreadUserRenamed("conv_test"))
+        assertEquals("CONVERSATION_RENAME_FAILED:CONVERSATION_RENAME_REJECTED", controller.state.value.notice)
+        controller.cancel()
+    }
+
     /** The automatic title is only kept when the Gateway actually stored it. */
     @Test
     fun automaticTitleRevertsWhenGatewayRejectsIt() = runTest {

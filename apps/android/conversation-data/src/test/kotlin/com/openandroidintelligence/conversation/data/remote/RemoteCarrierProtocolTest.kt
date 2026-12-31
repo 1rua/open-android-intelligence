@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.conversation.remote.SessionCapability
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
@@ -39,6 +40,229 @@ class RemoteCarrierProtocolTest {
 
     private val text = listOf(obj("type" to "text", "text" to "说明"))
     private val image = listOf(obj("type" to "image", "mimeType" to "image/png", "data" to "AA=="))
+
+    @Test fun `ACP 仅在 Host 确认同一会话和标题后完成重命名`() = runTest {
+        val channel = Channel(setOf("agent.acp.session.tools.v1"))
+        val carrier = AcpSessionCarrier(channel, "hermes")
+        channel.result = { method, args ->
+            assertEquals("agent.acp.call", method)
+            assertEquals("dsh/sessionRename", args.text("method"))
+            assertEquals(obj("backend" to "hermes", "sessionId" to "native", "title" to "新标题"), args.at("params"))
+            obj("sessionId" to "native", "title" to "新标题")
+        }
+        assertTrue(SessionCapability.RENAME in carrier.capabilities)
+        carrier.rename("native", "新标题")
+        channel.result = { _, _ -> obj("sessionId" to "另一会话", "title" to "新标题") }
+        assertEquals("REMOTE_RENAME_NOT_CONFIRMED", assertFailsWith<RemoteSessionException> {
+            carrier.rename("native", "新标题")
+        }.code)
+    }
+
+    @Test fun `Harness 归档不停止任务且按宿主确认的归档清单重新打开会话`() = runTest {
+        val channel = Channel(setOf("remote.session.list.archive-filter.v1"))
+        val carrier = HarnessSessionCarrier(channel)
+        var archivedIds = emptyList<String>()
+        channel.result = { method, request ->
+            when (method) {
+                "harness.remote.stream.open" -> {
+                    assertEquals("workspace/follow", request.text("endpoint"))
+                    val workspace = obj("workspaceId" to "work", "path" to "/work", "sessionIds" to listOf("native"))
+                    val value = obj("items" to listOf(workspace), "archivedSessionIds" to archivedIds)
+                    channel.events.emit(RemoteRpcEvent("harness.remote.frame", obj(
+                        "streamId" to request.requiredText("streamId"), "hasValue" to true,
+                        "value" to obj("type" to "baseline", "value" to value),
+                    )))
+                    obj()
+                }
+                "harness.remote.stream.close" -> obj()
+                "harness.remote.call" -> {
+                    val args = request.at("payload")?.at("args")?.at("request")
+                    val value = when (request.text("endpoint")) {
+                        "workspace/archiveSession" -> {
+                            assertEquals(obj("sessionId" to "native", "stopActivity" to false), args)
+                            archivedIds = listOf("native")
+                            obj("archivedSessionIds" to archivedIds)
+                        }
+                        "workspace/unarchiveSession" -> {
+                            assertEquals(obj("sessionId" to "native"), args)
+                            archivedIds = emptyList()
+                            obj("archivedSessionIds" to archivedIds)
+                        }
+                        "session/list" -> harnessDirectoryPage(request.text("archivedFilter"), "native" in archivedIds)
+                        else -> error("意外的宿主请求")
+                    }
+                    obj("ok" to true, "value" to obj("ok" to true, "value" to value))
+                }
+                else -> error("意外的远程方法")
+            }
+        }
+        assertTrue(setOf(SessionCapability.ARCHIVE, SessionCapability.UNARCHIVE).all { it in carrier.capabilities })
+        carrier.archive("native", true)
+        val reopened = HarnessSessionCarrier(channel)
+        val workspace = reopened.workspaces().single()
+        assertTrue(reopened.sessions(workspace, PageRequest()).items.single().archived)
+        reopened.archive("native", false)
+        assertEquals(false, reopened.sessions(workspace, PageRequest()).items.single().archived)
+        assertEquals(listOf("active", "archived", "active", "archived"), channel.calls.mapNotNull { (_, request) ->
+            request.takeIf { it.text("endpoint") == "session/list" }?.requiredText("archivedFilter")
+        })
+    }
+
+    @Test fun `Harness 预取按工作区清单区分归档并在同一批只读一次各目录`() = runTest {
+        val channel = Channel(setOf("remote.session.list.archive-filter.v1"))
+        val workspaces = listOf(
+            obj("workspaceId" to "first", "path" to "/first", "sessionIds" to listOf("native", "child")),
+            obj("workspaceId" to "second", "path" to "/second", "sessionIds" to listOf("active-0")),
+        )
+        val filters = mutableListOf<String?>()
+        channel.result = { method, request ->
+            when (method) {
+                "harness.remote.stream.open" -> {
+                    assertEquals("workspace/follow", request.text("endpoint"))
+                    val baseline = obj("items" to workspaces, "archivedSessionIds" to listOf("native"))
+                    channel.events.emit(RemoteRpcEvent("harness.remote.frame", obj(
+                        "streamId" to request.requiredText("streamId"), "hasValue" to true,
+                        "value" to obj("type" to "baseline", "value" to baseline),
+                    )))
+                    obj()
+                }
+                "harness.remote.stream.close" -> obj()
+                "harness.remote.call" -> {
+                    assertEquals("session/list", request.text("endpoint"))
+                    val filter = request.text("archivedFilter")
+                    filters += filter
+                    val page = harnessDirectoryPage(filter, archived = true)
+                    obj("ok" to true, "value" to obj("ok" to true, "value" to page))
+                }
+                else -> error("意外的远程方法")
+            }
+        }
+        val catalog = RemotePrefetchCatalog(HarnessSessionCarrier(channel))
+        val (first, second) = catalog.workspaces()
+        val archived = catalog.sessions(first, null).items
+        assertEquals(listOf("native" to true), archived.map { it.id to it.archived })
+        val active = catalog.sessions(second, null).items
+        assertEquals(listOf("active-0" to false), active.map { it.id to it.archived })
+        assertEquals(listOf("active", "archived"), filters)
+    }
+
+    @Test fun `Harness 缺少清单的响应不能确认取消归档`() = runTest {
+        val channel = Channel(setOf("remote.session.list.archive-filter.v1"))
+        channel.result = { _, _ -> obj("ok" to true, "value" to obj("ok" to true, "value" to obj())) }
+        assertFailsWith<RemoteSessionException> { HarnessSessionCarrier(channel).archive("native", false) }
+    }
+
+    private fun harnessDirectoryPage(filter: String?, archived: Boolean): JsonValue {
+        val readsArchived = filter == "archived"
+        val items = when {
+            readsArchived == archived -> listOf(obj("sessionId" to "native", "title" to "会话"))
+            // 混合读取先保留活跃根会话，达到宿主预算后归档会话被裁掉。
+            !readsArchived -> List(2_048) { obj("sessionId" to "active-$it") }
+            else -> emptyList()
+        }
+        return obj("items" to items)
+    }
+
+    @Test fun `Codex 从原生归档目录重新打开只含归档会话的工作区`() = runTest {
+        val channel = Channel()
+        var archived = false
+        channel.result = { method, request ->
+            assertEquals("codex.app.call", method)
+            val args = checkNotNull(request.at("params"))
+            when (request.text("method")) {
+                "project/list" -> obj("data" to emptyList<JsonValue>())
+                "thread/list" -> {
+                    val requestedArchive = args.flag("archived") ?: false
+                    val rows = if (requestedArchive != archived) emptyList() else listOf(
+                        obj("id" to "native", "name" to "原生会话", "cwd" to "/work"),
+                    )
+                    obj("data" to rows)
+                }
+                "thread/archive" -> {
+                    assertEquals(obj("threadId" to "native"), args)
+                    archived = true
+                    obj()
+                }
+                "thread/unarchive" -> {
+                    assertEquals(obj("threadId" to "native"), args)
+                    archived = false
+                    obj("thread" to obj("id" to "native", "cwd" to "/work"))
+                }
+                else -> error("意外的宿主请求")
+            }
+        }
+        val carrier = CodexSessionCarrier(channel)
+        val workspace = carrier.workspaces().single()
+        assertEquals("native", carrier.sessions(workspace, PageRequest()).items.single().id)
+        carrier.archive("native", true)
+        val reopened = CodexSessionCarrier(channel)
+        val reopenedWorkspace = reopened.workspaces().single()
+        val active = reopened.sessions(reopenedWorkspace, PageRequest())
+        assertTrue(active.items.isEmpty())
+        val archive = reopened.sessions(reopenedWorkspace, PageRequest(cursor = checkNotNull(active.nextCursor)))
+        assertEquals("native", archive.items.single().id)
+        assertTrue(archive.items.single().archived)
+        reopened.archive("native", false)
+        assertEquals(false, reopened.sessions(reopenedWorkspace, PageRequest()).items.single().archived)
+    }
+
+    @Test fun `Codex 接受原生空归档回执并拒绝失败对象`() = runTest {
+        val channel = Channel()
+        val carrier = CodexSessionCarrier(channel)
+        channel.result = { _, _ -> obj() }
+        carrier.archive("native", true)
+
+        val error = obj("code" to "CODEX_THREAD_BUSY", "message" to "任务仍在执行")
+        for (response in listOf(obj("ok" to false), obj("error" to error))) {
+            channel.result = { _, _ -> response }
+            assertFailsWith<RemoteSessionException> { carrier.archive("native", true) }
+        }
+        channel.result = { _, _ -> obj("thread" to obj("id" to "native"), "error" to error) }
+        assertFailsWith<RemoteSessionException> { carrier.archive("native", false) }
+    }
+
+    @Test fun `Codex 明确拒绝改名时即使原名相同也保留原因且不再读回`() = runTest {
+        val channel = Channel()
+        val carrier = CodexSessionCarrier(channel)
+        val error = obj("code" to "CODEX_THREAD_BUSY", "message" to "任务仍在执行")
+        for ((reply, code) in listOf(obj("error" to error) to "CODEX_THREAD_BUSY",
+            obj("ok" to false) to "REMOTE_RENAME_NOT_CONFIRMED")) {
+            channel.result = { _, request ->
+                if (request.text("method") == "thread/name/set") reply
+                else obj("thread" to obj("id" to "native", "name" to "原标题"))
+            }
+            val failure = assertFailsWith<RemoteSessionException> { carrier.rename("native", "原标题") }
+            assertEquals(code, failure.code)
+            assertEquals(RemoteDeliveryOutcome.REJECTED, failure.deliveryOutcome)
+        }
+        assertEquals(listOf("thread/name/set", "thread/name/set"), channel.calls.map { it.second.text("method") })
+    }
+
+    @Test fun `Codex 改名仅在原生线程读回匹配时成功且不会重复写入`() = runTest {
+        val channel = Channel()
+        val carrier = CodexSessionCarrier(channel)
+        var savedTitle = "新标题"
+        channel.result = { method, request ->
+            assertEquals("codex.app.call", method)
+            when (request.text("method")) {
+                "thread/name/set" -> {
+                    assertEquals(obj("threadId" to "native", "name" to "新标题"), request.at("params"))
+                    obj()
+                }
+                "thread/read" -> {
+                    assertEquals(obj("threadId" to "native"), request.at("params"))
+                    obj("thread" to obj("id" to "native", "name" to savedTitle))
+                }
+                else -> error("意外的宿主请求")
+            }
+        }
+        carrier.rename("native", "新标题")
+        savedTitle = "原标题"
+        assertEquals("REMOTE_RENAME_NOT_CONFIRMED", assertFailsWith<RemoteSessionException> {
+            carrier.rename("native", "新标题")
+        }.code)
+        assertEquals(2, channel.calls.count { it.second.text("method") == "thread/name/set" })
+    }
 
     @Test fun `ACP 在派发前拒绝非法请求标识和超长正文`() = runTest {
         val channel = Channel()

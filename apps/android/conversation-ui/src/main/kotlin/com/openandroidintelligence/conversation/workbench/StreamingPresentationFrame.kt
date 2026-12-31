@@ -49,11 +49,13 @@ internal class LocalStreamingPresentationDriver(
         snapshotTextLength: Int = 0, sourceStart: Int = 0,
     ) {
         if (text != receivedText) revision++
+        val ended = lastLive && !live
         lastLive = live
         val advance = engine.update(text, revision, origin, live, nowNanos, revealFromOffset = sourceStart,
             snapshotTextLength = snapshotTextLength, resume = recovering)
+        // 思考正文收到结束标记时也要同步收尾，历史续读保留原有进度。
+        publish(engine.finishLiveReply(advance, ended, recovering))
         recovering = false
-        publish(advance)
     }
 
     fun advance(nowNanos: Long) = publish(engine.advance(nowNanos))

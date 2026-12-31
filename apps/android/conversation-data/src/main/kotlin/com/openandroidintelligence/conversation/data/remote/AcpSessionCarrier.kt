@@ -17,7 +17,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.catch
@@ -26,7 +25,8 @@ import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-private const val ACP_SESSION_COMMANDS = "dsh/sessionCommands"
+private const val ACP_SESSION_TOOLS = "agent.acp.session.tools.v1"
+internal const val ACP_SESSION_COMMANDS = "dsh/sessionCommands"
 private const val ACP_SESSION_LIST_MAX = 100
 private const val ACP_SESSION_OFFSET_MAX = 100_000
 private val unavailableAcpMethods = setOf("METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND")
@@ -82,6 +82,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
                 SessionCapability.MODEL_SELECTION, SessionCapability.EFFORT_SELECTION, SessionCapability.SESSION_TASKS))
             addAll(setOf(SessionCapability.AGENT_QUESTIONS, SessionCapability.COMMANDS,
                 SessionCapability.SLASH_COMMANDS, SessionCapability.SKILL_COMMANDS))
+            if (ACP_SESSION_TOOLS in channel.capabilities) add(SessionCapability.RENAME)
             if (backend == "opencode" && "agent.acp.opencode.archive.v1" in channel.capabilities) add(SessionCapability.ARCHIVE)
         }
     }
@@ -94,7 +95,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         val timeout = when (method) {
             "session/prompt" -> 10 * 60_000L
             "session/load", "dsh/sessionHistory", "dsh/sessionModels", ACP_SESSION_COMMANDS, ACP_SESSION_MODES -> 150_000L
-            ACP_SELECT_PERMISSION, "dsh/selectModel", ACP_SET_MODE, "session/fork" -> 270_000L
+            "dsh/selectModel", ACP_SET_MODE, "session/fork" -> 270_000L
             else -> 30_000L
         }
         return wire.call(obj("method" to method, "params" to params), transfer, timeout, beforeDispatch)
@@ -110,6 +111,13 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         return entries.map(::workspaceFrom)
     }
 
+    /** 只有用户显式提交新目录才允许登记。由 Host 校验、规范化并返回可信工作区。 */
+    suspend fun registerWorkspace(path: String): RemoteWorkspace {
+        require(path.isNotBlank()) { "WORKSPACE_PATH_REQUIRED" }
+        val reply = call("dsh/workspaceCreate", obj("backend" to backend, "path" to path))
+        return workspaceFrom(reply)
+    }
+
     private fun workspaceFrom(row: JsonValue): RemoteWorkspace {
         val path = row.requiredText("path")
         val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin), channel.scope.accountId,
@@ -120,7 +128,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest): RemoteSessionPage {
         val limit = page.limit.coerceIn(1, ACP_SESSION_LIST_MAX)
         // 声明会话工具的宿主支持偏移续页，旧宿主只接受首屏。
-        if ("agent.acp.session.tools.v1" in channel.capabilities) return prefetchDirectoryPage(workspace, page.cursor, limit)
+        if (ACP_SESSION_TOOLS in channel.capabilities) return prefetchDirectoryPage(workspace, page.cursor, limit)
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
         val result = requestSessionList(workspace, limit, null)
         return RemoteSessionPage(result.rowsFor(workspace).map(::sessionRow))
@@ -200,10 +208,26 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot =
         SessionQuickControlSnapshot(permission = readPermissionState(sessionId))
 
-    internal suspend fun defaultPermissionOptions(): SessionPermissionState? {
+    /** 隔离历史不会通过宿主的会话控制权限检查，也不会接管现有会话。 */
+    internal suspend fun draftHistoryMetadata(workspace: RemoteWorkspace, sessionId: String): JsonValue {
+        requireWorkspaceConnection(workspace)
+        // 旧宿主严格拒绝未声明的字段。工作区校验与历史分页分别按协商能力启用。
+        val fields = mutableListOf<Pair<String, Any>>("sessionId" to sessionId, "backend" to backend)
+        if (ACP_SESSION_TOOLS in channel.capabilities) fields += "workspacePath" to workspace.path
+        if ("agent.acp.history.page.v1" in channel.capabilities) fields += "maxMessages" to 1
+        val params = obj(*fields.toTypedArray())
+        val result = RemoteCommandCatalog.checkedReply(call("dsh/sessionHistory", params,
+            transfer = "agent.acp.transfer.v1" in channel.capabilities))
+        result.requiredArray("events")
+        // 只缓存目录元数据，避免把旧会话正文带入草稿。
+        val metadata = RemoteCommandCatalog.fields + setOf("models", "modes")
+        return JsonValue.JObject(result.objectValue().fields.filter { it.first in metadata })
+    }
+
+    internal suspend fun draftHistoryPermission(value: JsonValue): SessionPermissionState? {
+        val modes = value.at("modes")?.takeUnless { it == JsonValue.JNull } ?: return null
         if (baseCapabilities.isEmpty()) return null
-        val methods = negotiateMethods()
-        return if (methods.selectPermission) standardPermissionState() else null
+        return permissions.draftPermission(modes, negotiateMethods())
     }
 
     private suspend fun readPermissionState(sessionId: String): SessionPermissionState {
@@ -290,10 +314,23 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override val promptPreparation: suspend (String) -> Unit = ::preparePrompt
 
     /** 历史由独立读取器提供，发送前要确认当前 ACP 进程也加载过此会话。 */
-    private suspend fun preparePrompt(sessionId: String) {
+    private suspend fun preparePrompt(sessionId: String) = loadSelectedSession(sessionId) { true }
+
+    /** 未加载的会话可能只返回空缓存。与发送、权限切换复用加载，拒绝后不尝试派发。 */
+    internal suspend fun prepareCommands(sessionId: String, selected: () -> Boolean): Boolean {
+        val methods = negotiateMethods()
+        // 仅声明加载能力的旧宿主也可试读命令。显式缺少命令方法时不加载。
+        if (!methods.loadSession || methods.sessionCommands == false || !selected()) return false
+        loadSelectedSession(sessionId, selected)
+        return true
+    }
+
+    private suspend fun loadSelectedSession(sessionId: String, selected: () -> Boolean) {
         val preparation = sessionPreparations.computeIfAbsent(sessionId) { SessionPreparation() }
         preparation.ensureLoaded {
             if (!negotiateMethods().loadSession) return@ensureLoaded
+            // 等待同一会话的加载锁期间，用户可能切走，不能把跳过加载记成成功。
+            if (!selected()) throw RemoteSessionException("REMOTE_SESSION_CHANGED")
             val order = permissions.beginRead()
             val result = call("session/load", obj("sessionId" to sessionId, "backend" to backend)).objectValue()
             val returnedId = result.at("sessionId")
@@ -313,7 +350,6 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         val load = capabilities?.flag("loadSession")
         val negotiated = AcpMethods(
             loadSession = if (methods == null) load == true else load != false && "session/load" in methods,
-            selectPermission = methods?.contains(ACP_SELECT_PERMISSION) == true,
             sessionModes = methods?.contains(ACP_SESSION_MODES) == true,
             setMode = methods?.contains(ACP_SET_MODE) == true,
             sessionCommands = methods?.contains(ACP_SESSION_COMMANDS),
@@ -347,16 +383,17 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override suspend fun commands(sessionId: String?): AgentCommandCatalog {
         if (sessionId == null || SessionCapability.COMMANDS !in capabilities) return RemoteCommandCatalog.empty
         val catalog = catalog(sessionId)
-        // 草稿可能先于权限面板读取目录，复用同一次协商，区分接口缺失和真实拒绝。
-        val methods = if (currentCoroutineContext()[DraftCommandRead] != null) negotiateMethods() else permissions.methods
+        val methods = permissions.methods
         if (methods?.sessionCommands == false) return catalog.snapshots.value
         val order = catalog.beginRead()
         suspend fun query(): AgentCommandCatalog {
             val response = call(ACP_SESSION_COMMANDS, obj("sessionId" to sessionId, "backend" to backend))
-            return RemoteCommandCatalog.decode(RemoteCommandCatalog.checkedReply(response))
+            return catalog.recordQuery(order, RemoteCommandCatalog.checkedReply(response))
         }
-        val queried = if (methods?.sessionCommands == true) query() else RemoteCommandCatalog.optional(ACP_SESSION_COMMANDS, ::query)
-        return catalog.recordQuery(order, queried)
+        if (methods?.sessionCommands == true) return query()
+        // 旧宿主可能缺少命令方法，仍可沿用本会话已收到的目录。
+        RemoteCommandCatalog.optional(ACP_SESSION_COMMANDS, ::query)
+        return catalog.snapshots.value
     }
 
     override fun commandAnnouncements(workspace: RemoteWorkspace): Flow<RemoteCommandAnnouncement> {
@@ -383,7 +420,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     }
 
     private fun decodeCommands(params: JsonValue, sessionId: String): RemoteCommandAnnouncement? {
-        val update = params.at("update") ?: return null
+        val update = params.at("update") ?: params
         if (update.text("sessionUpdate") != "available_commands_update") return null
         return try {
             RemoteCommandAnnouncement(sessionId, RemoteCommandCatalog.decode(update))
@@ -435,6 +472,16 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
             listOfNotNull(selection.effortId?.let { "reasoningEffort" to it })).toTypedArray())
         val result = call("dsh/selectModel", params)
         return parseSelection(result.at("selected") ?: throw RemoteSessionException("REMOTE_MODEL_NOT_CONFIRMED"))
+    }
+
+    override suspend fun rename(sessionId: String, title: String) {
+        if (SessionCapability.RENAME !in capabilities) throw RemoteSessionException("RENAME_UNSUPPORTED")
+        val name = title.trim()
+        // 只有宿主确认同一会话及标题，才提交本次改名结果。
+        val result = call("dsh/sessionRename", obj("backend" to backend, "sessionId" to sessionId, "title" to name))
+        if (result.text("sessionId") != sessionId || result.text("title") != name) {
+            throw RemoteSessionException("REMOTE_RENAME_NOT_CONFIRMED")
+        }
     }
 
     override suspend fun archive(sessionId: String, archived: Boolean) {

@@ -1,7 +1,6 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ConversationFailure
-import com.openandroidintelligence.conversation.remote.PermissionPresetOption
 import com.openandroidintelligence.conversation.remote.SessionPermissionState
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
@@ -17,27 +16,10 @@ import kotlinx.coroutines.flow.update
 private const val WORKSPACE_WRITE_PRESET = "workspace-write"
 private const val READ_ONLY_PRESET = "read-only"
 private const val FULL_ACCESS_PRESET = "danger-full-access"
-private val standardPermissionOptions = listOf(
-    PermissionPresetOption(WORKSPACE_WRITE_PRESET, WORKSPACE_WRITE_PRESET),
-    PermissionPresetOption(FULL_ACCESS_PRESET, FULL_ACCESS_PRESET),
-)
-
-internal fun standardPermissionState(preset: String? = null): SessionPermissionState = SessionPermissionState(
-    currentPreset = preset,
-    options = standardPermissionOptions,
-    supported = true,
-)
-
-// 只读和自定义均可描述当前沙箱，固定宿主只允许写入两个标准预设。
 private const val CUSTOM_PRESET = "custom"
 
-internal fun codexPermissionState(preset: String?) = standardPermissionState(preset)
-
-internal fun requireCodexPermissionOption(preset: String) {
-    if (standardPermissionOptions.none { it.value == preset }) {
-        throw RemoteSessionException("REMOTE_INVALID_PERMISSION_PRESET", deliveryOutcome = RemoteDeliveryOutcome.NOT_SENT)
-    }
-}
+// 线程设置只报告当前策略，不能据此推断任何可写权限目录。
+internal fun codexPermissionState(preset: String?) = SessionPermissionState(currentPreset = preset)
 
 /** 在已有的原生帧解码入口同步权限，不在下游与发送端之间插入额外缓冲。 */
 internal fun permissionFrameDecoder(accept: (JsonValue) -> Unit) = RemoteStreamFrameDecoder { data, _, read, _ ->

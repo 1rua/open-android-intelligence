@@ -2,9 +2,11 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
+import com.openandroidintelligence.conversation.ports.CommandTrigger
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
+import com.openandroidintelligence.conversation.remote.SessionCapability
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
-import kotlinx.coroutines.withContext
+import com.openandroidintelligence.gateway.schema.JsonValue
 import kotlinx.coroutines.yield
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -14,6 +16,8 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** 载体可在多个工作区共用，查询和订阅须在读取其会话缓存前核对当前工作区。 */
 internal class RemoteRepositoryCommands(
@@ -25,6 +29,10 @@ internal class RemoteRepositoryCommands(
     private val carrier = repository.carrier
     private val metadata = repository.metadata
     private val lastCommands = mutableMapOf<String, AgentCommandCatalog>()
+    private val draftHistoryLock = Mutex()
+    private var draftHistory: Pair<String, JsonValue>? = null
+    private var emptyDraftCommandRow: String? = null
+    private var emptyDraftModelRow: String? = null
 
     override suspend fun get(gatewayId: String, languageCode: String) =
         get(gatewayId, languageCode, activeConversationId())
@@ -37,25 +45,100 @@ internal class RemoteRepositoryCommands(
         return merge(conversationId, fetched).also(metadata::rememberCommands)
     }
 
-    private suspend fun draftCatalog(): AgentCommandCatalog {
-        metadata.commands.value?.let { return it }
+    override suspend fun forInput(gatewayId: String, languageCode: String, conversationId: String?): AgentCommandCatalog {
+        if (conversationId == null) {
+            repository.current()
+            return draftCatalog(retrySlash = SessionCapability.SLASH_COMMANDS in carrier.capabilities)
+        }
+        val first = get(gatewayId, languageCode, conversationId)
+        // 已有技能不能证明服务端已提供斜杠命令，两种触发词分别匹配。
+        if (carrier !is AcpSessionCarrier || first.hasSlash()) return first
+        // 只允许加载前台选中的会话。空白草稿、后台预热和列表中的其他行都不能抢占会话所有权。
+        fun selected() = repository.isCurrent() && repository.selectedForCommands(conversationId)
+        if (!selected()) return first
+        val nativeId = RemoteLocalIds.decode(conversationId)
+        if (!carrier.prepareCommands(nativeId, ::selected) || !selected()) return first
+        return get(gatewayId, languageCode, conversationId)
+    }
+
+    private fun AgentCommandCatalog.hasSlash() = commands.any { it.trigger == CommandTrigger.SLASH }
+
+    private suspend fun draftCatalog(retrySlash: Boolean = false): AgentCommandCatalog {
+        val cached = metadata.commands.value
+        if (cached != null && (!retrySlash || cached.hasSlash())) return cached
         // 工作台异步读取目录。让出点击调用栈，同时将失败交给发起读取的草稿展示和重试。
         yield()
         val row = repository.recentSession()
         repository.current()
-        metadata.commands.value?.let { return it }
-        if (row != null && !repository.canPrewarmDraft()) return RemoteCommandCatalog.empty
-        val fetched = withContext(DraftCommandRead()) { readDraftCommands(row) }
+        // 草稿只有技能时允许显式补查。期间收到的工作区新公告始终优先。
+        metadata.commands.value?.takeUnless { it === cached }?.let { return it }
+        if (row != null && !repository.canPrewarmDraft()) return cached ?: RemoteCommandCatalog.empty
+        val fetched = readDraftCommands(row, cached)
         repository.current()
-        metadata.commands.value?.let { return it }
+        metadata.commands.value?.takeUnless { it === cached }?.let { return it }
         metadata.rememberCommands(fetched)
         return fetched
     }
 
-    private suspend fun readDraftCommands(row: RemoteSessionRow?): AgentCommandCatalog = when {
+    private suspend fun readDraftCommands(row: RemoteSessionRow?, cached: AgentCommandCatalog?): AgentCommandCatalog = when {
+        carrier is AcpSessionCarrier -> readAcpDraftCommands(row, cached)
         row != null -> merge(RemoteLocalIds.encode(row.id), carrier.commands(row.id) ?: RemoteCommandCatalog.empty)
         carrier is CodexSessionCarrier -> carrier.workspaceSkills(repository.workspace.path)
         else -> carrier.commands(null) ?: RemoteCommandCatalog.empty
+    }
+
+    private suspend fun readAcpDraftCommands(row: RemoteSessionRow?, cached: AgentCommandCatalog?): AgentCommandCatalog =
+        withAcpDraftHistory(row, refreshEmptyCommands = true) { history ->
+            val catalog = RemoteCommandCatalog.decodeIfPresent(history) ?: RemoteCommandCatalog.empty
+            if (emptyDraftCommandRow == row?.id && row != null) refreshMissingModels(history)
+            emptyDraftCommandRow = row?.id?.takeUnless { catalog.hasSlash() }
+            RemoteCommandCatalog.withPreviousSkills(catalog, cached, history)
+        } ?: cached ?: RemoteCommandCatalog.empty
+
+    internal suspend fun readAcpDraftModels(row: RemoteSessionRow?) {
+        withAcpDraftHistory(row, refreshEmptyModels = true) { history ->
+            fillMissingModels(history)
+            emptyDraftModelRow = row?.id?.takeIf { metadata.cachedDraftModels?.models.isNullOrEmpty() }
+        }
+    }
+
+    private fun fillMissingModels(history: JsonValue) {
+        if (!metadata.cachedDraftModels?.models.isNullOrEmpty()) return
+        val models = history.at("models") as? JsonValue.JObject ?: return
+        val directory = models.fields.filterNot { (name, _) -> name == "current" || name == "default" }
+        metadata.fillDraftModels(parseModelCatalog(JsonValue.JObject(directory)))
+    }
+
+    private fun refreshMissingModels(history: JsonValue) {
+        try {
+            fillMissingModels(history)
+        } catch (failure: RemoteSessionException) {
+            // 附带的模型格式错误不能挡住有效命令，模型面板仍可独立重试。
+            GatewayLog.protocolEvidence("draft.models", mapOf("code" to failure.code))
+        }
+    }
+
+    private fun shouldRefreshHistory(id: String, commands: Boolean, models: Boolean) =
+        (commands && emptyDraftCommandRow == id) || (models && emptyDraftModelRow == id)
+
+    /** 同一工作区的三个草稿控件共用隔离历史响应。目录首次为空时，下次读取仍可重试。 */
+    internal suspend fun <T> withAcpDraftHistory(
+        row: RemoteSessionRow?, refreshEmptyCommands: Boolean = false, refreshEmptyModels: Boolean = false,
+        read: suspend (JsonValue) -> T,
+    ): T? {
+        val acp = carrier as? AcpSessionCarrier ?: return null
+        if (row == null) return null
+        return draftHistoryLock.withLock {
+            repository.current()
+            if (!repository.canPrewarmDraft() || !contains(RemoteLocalIds.encode(row.id))) return@withLock null
+            val refresh = shouldRefreshHistory(row.id, refreshEmptyCommands, refreshEmptyModels)
+            val history = draftHistory?.takeIf { it.first == row.id && !refresh }?.second
+                ?: acp.draftHistoryMetadata(repository.workspace, row.id)
+            repository.current()
+            if (!repository.canPrewarmDraft()) return@withLock null
+            draftHistory = null
+            read(history).also { draftHistory = row.id to history }
+        }
     }
 
     /** 历史和实时公告可在没有会话观察者时到达。按同一会话合并后再复用。 */

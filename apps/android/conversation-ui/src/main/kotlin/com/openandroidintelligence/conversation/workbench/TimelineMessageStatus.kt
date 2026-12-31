@@ -77,8 +77,13 @@ internal fun ConversationFailureRow(
     val fallback = conversationFailureFallback(failure, legacyCode, subscription)
     val context = LocalContext.current
     // 会话级业务拒绝没有正文时优先映射稳定错误码，避免误显示为订阅中断。
-    val preview = fields.firstOrNull()
-        ?: if (sessionNotice && code != null) context.readableFailure(code, fallback) else fallback
+    val preview = when {
+        failure?.origin == ConversationFailureOrigin.REMOTE && fields.firstOrNull().equals("Internal error", ignoreCase = true) ->
+            stringResource(UiR.string.conv_agent_internal_error)
+        fields.isNotEmpty() -> fields.first()
+        sessionNotice && code != null -> context.readableFailure(code, fallback)
+        else -> fallback
+    }
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     var detailsOpen by rememberSaveable(key) { mutableStateOf(false) }

@@ -5,16 +5,15 @@ import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.gateway.remote.question.CodexQuestionAdapter
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.concurrent.ConcurrentHashMap
-import java.util.logging.Level
-import java.util.logging.Logger
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
-private const val CODEX_THREAD_BUSY = "CODEX_THREAD_BUSY"
-private val codexCarrierLogger = Logger.getLogger("CodexSessionCarrier")
+private const val ACTIVE_THREAD_CURSOR = "active:"
+private const val ARCHIVED_THREAD_CURSOR = "archive:"
 
 /** Codex App Server 原生 Thread/Turn 通路，不向 Host 请求第二份 Harness。 */
 class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessionCarrier {
@@ -27,7 +26,7 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
             SessionCapability.STREAM, SessionCapability.CANCEL, SessionCapability.STEER, SessionCapability.APPROVAL,
             SessionCapability.MODEL_SELECTION, SessionCapability.EFFORT_SELECTION, SessionCapability.RENAME,
             SessionCapability.ARCHIVE, SessionCapability.UNARCHIVE, SessionCapability.SESSION_TASKS,
-            SessionCapability.AGENT_TEAMS, SessionCapability.PERMISSION_PRESETS, SessionCapability.AGENT_QUESTIONS,
+            SessionCapability.AGENT_TEAMS, SessionCapability.AGENT_QUESTIONS,
             SessionCapability.COMMANDS, SessionCapability.SKILL_COMMANDS) else emptySet()
     private suspend fun call(
         method: String, params: JsonValue.JObject, transfer: Boolean = false,
@@ -59,7 +58,9 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
             workspace(project.requiredText("id"), project.text("name") ?: path, path)
         }
         if (discovered.isNotEmpty()) return discovered
-        return all("thread/list", listOf("archived" to false)).map { thread ->
+        // 无项目目录的宿主仍可从归档线程发现已经没有活跃会话的工作区。
+        val threads = listOf(false, true).flatMap { archived -> all("thread/list", listOf("archived" to archived)) }
+        return threads.map { thread ->
             val path = thread.requiredText("cwd")
             thread.nonBlankText("id")?.let { workingDirectories[it] = path }
             path
@@ -72,11 +73,21 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
         channel.scope.hostDeviceId, BackendId(backend), id), name, EndpointAvailability.AVAILABLE), path)
 
     override suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest): RemoteSessionPage {
-        val params = listOf("limit" to page.limit.coerceAtMost(100), "cwd" to workspace.path,
-            "sortKey" to "updated_at", "sortDirection" to "desc") + listOfNotNull(page.cursor?.let { "cursor" to it })
+        // 活跃与归档目录有独立游标。活跃目录读完后从归档首屏继续。
+        val cursor = page.cursor
+        val archived = cursor?.startsWith(ARCHIVED_THREAD_CURSOR) == true
+        val prefix = if (archived) ARCHIVED_THREAD_CURSOR else ACTIVE_THREAD_CURSOR
+        if (cursor != null && !cursor.startsWith(prefix)) throw RemoteSessionException("CURSOR_EXPIRED")
+        val nativeCursor = cursor?.removePrefix(prefix)?.takeIf { it.isNotEmpty() }
+        val params = listOf(
+            "limit" to page.limit.coerceAtMost(100), "cwd" to workspace.path,
+            "sortKey" to "updated_at", "sortDirection" to "desc", "archived" to archived,
+        ) + listOfNotNull(nativeCursor?.let { "cursor" to it })
         val result = call("thread/list", obj(*params.toTypedArray()))
-        val items = result.requiredArray("data").map { row(it, workspace.path) }
-        return RemoteSessionPage(items, result.text("nextCursor"))
+        val items = result.requiredArray("data").map { row(it, workspace.path).copy(archived = archived) }
+        val next = result.text("nextCursor")?.takeIf { it.isNotEmpty() }?.let { prefix + it }
+            ?: ARCHIVED_THREAD_CURSOR.takeUnless { archived }
+        return RemoteSessionPage(items, next)
     }
 
     private fun row(value: JsonValue, path: String) = RemoteSessionRow(value.requiredText("id"),
@@ -144,7 +155,7 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
         return startResumedTurn(sessionId, content, model, beforeDispatch)
     }
 
-    internal suspend fun startResumedTurn(
+    private suspend fun startResumedTurn(
         sessionId: String, content: List<JsonValue>, model: RemoteModelSelection?, beforeDispatch: (suspend () -> Unit)?,
     ): JsonValue {
         val params = listOf("threadId" to sessionId, "input" to content) + listOfNotNull(
@@ -159,23 +170,9 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     override fun observeQuickControl(sessionId: String): Flow<RemoteQuickControlUpdate> =
         permissionPresets.observe(sessionId).map { RemoteQuickControlUpdate.PermissionUpdated(codexPermissionState(it)) }
 
-    override suspend fun selectPermissionPreset(sessionId: String, preset: String): SessionPermissionState {
-        requireCodexPermissionOption(preset)
-        val result = try {
-            call("thread/resume", obj("threadId" to sessionId, "permissionPreset" to preset)).checkedPermissionReply(sessionId)
-        } catch (failure: RemoteRpcException) {
-            if (failure.code != CODEX_THREAD_BUSY && failure.diagnostic?.wireCode != CODEX_THREAD_BUSY) throw failure
-            throw codexThreadBusyFailure(failure)
-        } catch (failure: RemoteSessionException) {
-            if (failure.code == CODEX_THREAD_BUSY || failure.failure?.code != CODEX_THREAD_BUSY) throw failure
-            throw RemoteSessionException(CODEX_THREAD_BUSY, failure.failure, failure.deliveryOutcome)
-        }
-        val returnedId = result.at("thread")?.text("id")
-        if (returnedId != null && returnedId != sessionId) throw RemoteSessionException("REMOTE_INVALID_SESSION")
-        val confirmed = codexPermissionPreset(result) ?: throw RemoteSessionException("REMOTE_PERMISSION_NOT_CONFIRMED")
-        permissionPresets.recordSelection(sessionId, confirmed)
-        return codexPermissionState(confirmed)
-    }
+    // 旧草稿仍可能携带预选。固定 Host 没有权限选项目录，必须在派发前明确拒绝。
+    override suspend fun selectPermissionPreset(sessionId: String, preset: String): SessionPermissionState =
+        throw RemoteSessionException("REMOTE_INVALID_PERMISSION_PRESET", deliveryOutcome = RemoteDeliveryOutcome.NOT_SENT)
 
     override suspend fun steer(sessionId: String, generationId: String, requestId: String, text: String): JsonValue =
         call("turn/steer", obj("threadId" to sessionId, "expectedTurnId" to generationId,
@@ -197,15 +194,23 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
 
     internal suspend fun modelDirectory(): RemoteModelCatalog {
         val efforts = linkedMapOf<ModelKey, List<ReasoningEffortOption>>()
+        var reportedDefault: RemoteModelSelection? = null
         val models = all("model/list", listOf("includeHidden" to false)).filter { it.flag("hidden") != true }.map { value ->
             val key = ModelKey(value.text("model") ?: value.requiredText("id"), "codex")
             efforts[key] = value.requiredArray("supportedReasoningEfforts").map { effort ->
                 val id = effort.requiredText("reasoningEffort")
-                ReasoningEffortOption(id, effort.text("description") ?: id)
+                ReasoningEffortOption(id, id)
+            }
+            // 只有 Host 为新线程明确标记的模型和对应强度才作为草稿默认值。
+            if (value.flag("isDefault") == true) {
+                val effort = value.nonBlankText("defaultReasoningEffort")?.takeIf { id ->
+                    efforts.getValue(key).any { it.id == id }
+                }
+                reportedDefault = RemoteModelSelection(key, effort)
             }
             SessionModelOption(key, value.text("displayName") ?: key.modelId)
         }
-        return RemoteModelCatalog(models, efforts)
+        return RemoteModelCatalog(models, efforts, selected = reportedDefault)
     }
 
     override suspend fun models(sessionId: String): RemoteModelCatalog {
@@ -224,17 +229,37 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
         return selection
     }
 
-    override suspend fun rename(sessionId: String, title: String) { call("thread/name/set", obj("threadId" to sessionId, "name" to title)) }
-    override suspend fun archive(sessionId: String, archived: Boolean) {
-        call(if (archived) "thread/archive" else "thread/unarchive", obj("threadId" to sessionId))
+    override suspend fun rename(sessionId: String, title: String) {
+        val threadId = nativeThread(sessionId)
+        val name = title.trim()
+        // 原生改名回执为空对象，必须从同一线程读回已保存的名称。
+        call("thread/name/set", obj("threadId" to threadId, "name" to name))
+            .checkedThreadWrite("REMOTE_RENAME_NOT_CONFIRMED")
+        val thread = call("thread/read", obj("threadId" to threadId)).at("thread")
+        if (thread?.text("id") != threadId || thread.text("name") != name) {
+            throw RemoteSessionException("REMOTE_RENAME_NOT_CONFIRMED")
+        }
     }
-}
 
-private fun codexThreadBusyFailure(failure: RemoteRpcException): RemoteSessionException {
-    codexCarrierLogger.log(Level.FINE, CODEX_THREAD_BUSY, failure)
-    val detail = failure.diagnostic?.let { remoteConversationFailure(it.fields, it.wireCode) }
-        ?: failure.conversationFailure()
-    return RemoteSessionException(CODEX_THREAD_BUSY, detail, failure.deliveryOutcome).apply { initCause(failure) }
+    override suspend fun archive(sessionId: String, archived: Boolean) {
+        val threadId = nativeThread(sessionId)
+        val result = call(if (archived) "thread/archive" else "thread/unarchive", obj("threadId" to threadId))
+            .checkedThreadWrite("REMOTE_ARCHIVE_NOT_CONFIRMED")
+        if (!archived && result.at("thread")?.text("id") != threadId) {
+            throw RemoteSessionException("REMOTE_ARCHIVE_NOT_CONFIRMED")
+        }
+    }
+
+    /** 空对象是有效回执。明确拒绝时保留宿主原因，不能用后续读到的旧值覆盖失败。 */
+    private fun JsonValue.checkedThreadWrite(fallback: String): JsonValue {
+        val result = objectValue()
+        val error = result.at("error")?.takeUnless { it == JsonValue.JNull }
+        if (result.flag("ok") == false || error != null) {
+            val failure = remoteConversationFailure(result, fallback)
+            throw RemoteSessionException(failure.code ?: fallback, failure, RemoteDeliveryOutcome.REJECTED)
+        }
+        return result
+    }
 }
 
 internal fun RemoteModelCatalog.availableCodexSelection(selection: RemoteModelSelection): RemoteModelSelection? {

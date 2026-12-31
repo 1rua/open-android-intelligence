@@ -32,10 +32,7 @@ import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.resources.R as UiR
 
 internal const val PRESET_READ_ONLY = "read-only"
-internal const val PRESET_WORKSPACE_WRITE = "workspace-write"
 internal const val PRESET_DANGER_FULL_ACCESS = "danger-full-access"
-internal const val PRESET_AUTO = "auto"
-internal const val PRESET_CUSTOM = "custom"
 
 /** 判断权限预设值是否属于高风险完全访问模式。 */
 internal fun isHighRiskPermissionPreset(preset: String?): Boolean =
@@ -46,52 +43,17 @@ internal fun isHighRiskPermissionPreset(preset: String?): Boolean =
 internal fun permissionPresetPillLabel(permission: SessionPermissionState): String {
     val value = permission.currentPreset?.trim()
     if (value.isNullOrEmpty()) {
-        return stringResource(UiR.string.conv_quick_control_permission_default_label)
+        val label = if (permission.followBackendDefault) UiR.string.composer_follow_backend_default
+        else UiR.string.conv_quick_control_permission_default_label
+        return stringResource(label)
     }
-    // 匹配后端目录时忽略首尾空白，避免原生模式名称丢失。
     val matchedOption = permission.options.firstOrNull { it.value.trim() == value }
-    return permissionPresetDisplayName(
-        value = value,
-        fallbackName = matchedOption?.name,
-        nativeModeId = matchedOption?.nativeModeId,
-    )
+    return matchedOption?.name?.takeIf { it.isNotBlank() } ?: value
 }
 
-/** 携带 nativeModeId 的原生模式优先展示宿主名称，仅标准权限预设映射为本地化预设文案。 */
-@Composable
-internal fun permissionPresetDisplayName(
-    value: String,
-    fallbackName: String? = null,
-    nativeModeId: String? = null,
-): String {
-    val modeId = nativeModeId?.trim()?.takeIf { it.isNotEmpty() }
-    if (modeId != null) {
-        return fallbackName?.takeIf { it.isNotBlank() } ?: modeId
-    }
-    return when (value.trim().lowercase()) {
-        PRESET_READ_ONLY -> stringResource(UiR.string.conv_quick_control_permission_preset_readonly)
-        PRESET_WORKSPACE_WRITE -> stringResource(UiR.string.conv_quick_control_permission_preset_workspace)
-        PRESET_DANGER_FULL_ACCESS -> stringResource(UiR.string.conv_quick_control_permission_preset_full)
-        PRESET_AUTO -> stringResource(UiR.string.conv_quick_control_permission_preset_auto)
-        PRESET_CUSTOM -> stringResource(UiR.string.conv_quick_control_permission_preset_custom)
-        else -> fallbackName?.takeIf { it.isNotBlank() } ?: value.trim()
-    }
-}
-
-/** 获取权限选项的说明文案：优先使用后端说明，原生模式缺省时不套用标准预设描述。 */
-@Composable
-internal fun permissionPresetDescription(option: PermissionPresetOption): String? {
-    option.description?.takeIf { it.isNotBlank() }?.let { return it }
-    if (!option.nativeModeId.isNullOrBlank()) return null
-    return when (option.value.trim().lowercase()) {
-        PRESET_READ_ONLY -> stringResource(UiR.string.conv_quick_control_permission_preset_readonly_desc)
-        PRESET_WORKSPACE_WRITE -> stringResource(UiR.string.conv_quick_control_permission_preset_workspace_desc)
-        PRESET_DANGER_FULL_ACCESS -> stringResource(UiR.string.conv_quick_control_permission_preset_full_desc)
-        PRESET_AUTO -> stringResource(UiR.string.conv_quick_control_permission_preset_auto_desc)
-        PRESET_CUSTOM -> stringResource(UiR.string.conv_quick_control_permission_preset_custom_desc)
-        else -> null
-    }
-}
+/** 权限选项保留 Host 名称，缺少名称时显示原始标识。 */
+internal fun permissionPresetDisplayName(option: PermissionPresetOption): String =
+    option.name.takeIf { it.isNotBlank() } ?: option.nativeModeId ?: option.value
 
 internal data class QuickSheetCardPalette(
     val container: Color,

@@ -13,61 +13,54 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 
-internal const val ACP_SELECT_PERMISSION = "dsh/selectPermission"
 internal const val ACP_SESSION_MODES = "dsh/sessionModes"
 internal const val ACP_SET_MODE = "session/set_mode"
 
 internal data class AcpMethods(
     val loadSession: Boolean,
-    val selectPermission: Boolean,
     val sessionModes: Boolean,
     val setMode: Boolean,
     /** 未提供方法清单时仍可尝试读取旧宿主扩展。 */
     val sessionCommands: Boolean?,
 ) {
-    val canSelect get() = selectPermission || setMode
+    val canSelect get() = setMode
 }
 
-/** 控制帧、历史和主动查询会分开抵达，目录与两个当前值分别防止旧回包覆盖。 */
+/** 控制帧、历史和主动查询会分开抵达，目录与当前模式分别防止旧回包覆盖。 */
 private data class Reported<T>(val value: T? = null, val order: Long = 0) {
     fun merge(incoming: T?, sequence: Long): Reported<T> =
         if (incoming == null || sequence <= order) this else Reported(incoming, sequence)
 }
 
 private data class AcpPermissionUpdate(
-    val preset: String? = null,
     val mode: String? = null,
     val options: List<PermissionPresetOption>? = null,
 )
 
 private data class AcpSessionPermission(
-    val preset: Reported<String> = Reported(),
     val mode: Reported<String> = Reported(),
     val options: Reported<List<PermissionPresetOption>> = Reported(),
 ) {
     fun merge(update: AcpPermissionUpdate, order: Long) = AcpSessionPermission(
-        preset.merge(update.preset, order), mode.merge(update.mode, order), options.merge(update.options, order),
+        if (update.options?.isEmpty() == true && order > mode.order) Reported(update.mode, order)
+        else mode.merge(update.mode, order),
+        options.merge(update.options, order),
     )
 
-    /** 权限预设按协议提供，原生模式按会话加载。保留两个当前值，面板优先展示最后确认的一项。 */
+    /** 方法清单只说明 Host 接受请求。只有当前会话提供的模式目录可以授权写入。 */
     fun permission(methods: AcpMethods?): SessionPermissionState {
-        if (methods == null || !methods.canSelect) return SessionPermissionState()
-        val presets = if (methods.selectPermission) standardPermissionState().options else emptyList()
-        val native = if (methods.setMode) options.value.orEmpty() else emptyList()
-        val currentMode = mode.value?.takeIf { methods.setMode && (!methods.selectPermission || mode.order >= preset.order) }
-        val selected = currentMode?.let(::modeKey) ?: preset.value?.takeIf { methods.selectPermission }
-        // 当前模式可先于目录到达。补齐展示身份，不将未经目录确认的模式开放为新的写入选项。
-        val current = if (currentMode != null && native.none { it.nativeModeId == currentMode }) {
-            listOf(PermissionPresetOption(modeKey(currentMode), currentMode, nativeModeId = currentMode, displayOnly = true))
-        } else emptyList()
-        return SessionPermissionState(selected, native + current + presets, supported = true)
+        if (methods?.setMode != true) return SessionPermissionState()
+        val native = options.value.orEmpty()
+        return SessionPermissionState(
+            currentPreset = mode.value,
+            options = native,
+            supported = native.isNotEmpty(),
+            optionsReported = options.value != null,
+        )
     }
 
-    fun offered(methods: AcpMethods, key: String): PermissionPresetOption? {
-        if (methods.setMode) options.value?.singleOrNull { it.value == key }?.let { return it }
-        if (!methods.selectPermission) return null
-        return standardPermissionState().options.singleOrNull { it.value == key }
-    }
+    fun offered(methods: AcpMethods, key: String): PermissionPresetOption? =
+        if (methods.setMode) options.value?.singleOrNull { it.value == key } else null
 }
 
 private data class AcpPermissionState(
@@ -92,11 +85,7 @@ internal class AcpModeControl(
     fun capabilities(base: Set<SessionCapability>): Set<SessionCapability> {
         val negotiated = methods ?: return base
         if (base.isEmpty() || !negotiated.canSelect) return base
-        return buildSet {
-            addAll(base)
-            add(SessionCapability.PERMISSION_PRESETS)
-            if (negotiated.setMode) add(SessionCapability.SESSION_MODES)
-        }
+        return base + setOf(SessionCapability.PERMISSION_PRESETS, SessionCapability.SESSION_MODES)
     }
 
     fun observe(id: String): Flow<RemoteQuickControlUpdate> = state
@@ -109,8 +98,12 @@ internal class AcpModeControl(
 
     fun snapshot(id: String, result: JsonValue, order: Long) {
         val modes = result.at("modes")?.nativeModes() ?: result.configuredModes() ?: AcpPermissionUpdate()
-        record(id, modes.copy(preset = result.nonBlankText("permissionPreset")), order)
+        record(id, modes, order)
     }
+
+    /** 空白草稿只借用可选目录，旧会话当前模式不能用于草稿。 */
+    fun draftPermission(modes: JsonValue, methods: AcpMethods): SessionPermissionState =
+        AcpSessionPermission(options = Reported(modes.nativeModes().options)).permission(methods)
 
     fun accept(id: String, frame: JsonValue) {
         if (frame.text("method") != "session/update") return
@@ -132,7 +125,7 @@ internal class AcpModeControl(
     suspend fun read(id: String): SessionPermissionState {
         // 历史目录或实时推送已经给出选项时，重读快照无需再次唤起后端。
         val negotiated = methods ?: return SessionPermissionState()
-        if (negotiated.setMode && negotiated.sessionModes && state.value.session(id).options.value.isNullOrEmpty()) readModes(id)
+        if (negotiated.setMode && negotiated.sessionModes && state.value.session(id).options.value == null) readModes(id)
         return state.value.permission(id)
     }
 
@@ -145,24 +138,14 @@ internal class AcpModeControl(
     }
 
     suspend fun select(id: String, preset: String, negotiated: AcpMethods): SessionPermissionState {
-        // 原生目录暂时不可用时，已经展示的协议预设仍走自己的写入通路。
-        val offered = state.value.session(id).offered(negotiated, preset) != null
-        if (!offered && negotiated.setMode && negotiated.sessionModes) readModes(id)
+        if (negotiated.sessionModes && state.value.session(id).options.value == null) readModes(id)
         val current = state.value.session(id)
         val option = current.offered(negotiated, preset)
         if (option == null) {
             throw RemoteSessionException("REMOTE_INVALID_PERMISSION_PRESET", deliveryOutcome = RemoteDeliveryOutcome.NOT_SENT)
         }
-        val modeId = option.nativeModeId
-        if (modeId != null) selectMode(id, modeId, negotiated) else selectPreset(id, preset)
+        selectMode(id, requireNotNull(option.nativeModeId), negotiated)
         return state.value.permission(id)
-    }
-
-    private suspend fun selectPreset(id: String, preset: String) {
-        val result = call(ACP_SELECT_PERMISSION, obj("sessionId" to id, "backend" to backend, "preset" to preset)).checkedPermissionReply(id)
-        val confirmed = result.nonBlankText("preset") ?: result.nonBlankText("permissionPreset")
-            ?: throw RemoteSessionException("REMOTE_PERMISSION_NOT_CONFIRMED")
-        record(id, AcpPermissionUpdate(preset = confirmed), beginRead())
     }
 
     private suspend fun selectMode(id: String, modeId: String, negotiated: AcpMethods) {
@@ -170,7 +153,8 @@ internal class AcpModeControl(
         val result = call(ACP_SET_MODE, obj("sessionId" to id, "backend" to backend, "modeId" to modeId)).checkedPermissionReply(id)
         val modes = (result.at("modes") ?: result).nativeModes()
         record(id, modes, beginRead())
-        if (modes.mode != null) return
+        if (modes.mode == modeId) return
+        if (modes.mode != null) throw RemoteSessionException("REMOTE_PERMISSION_NOT_CONFIRMED")
         // 标准 ACP 可返回空对象，只有本次写入后的通知或重新读取的当前模式才能确认。
         val pushed = state.value.session(id).mode
         if (pushed.order > sent && pushed.value == modeId) return
@@ -191,19 +175,16 @@ private fun JsonValue.nativeModes() = AcpPermissionUpdate(
 )
 
 private fun JsonValue.configuredModes(): AcpPermissionUpdate? {
-    val config = array("configOptions")?.firstOrNull {
+    val entries = array("configOptions") ?: return null
+    val config = entries.firstOrNull {
         it.text("id") == "mode" || it.text("category") == "mode"
-    } ?: return null
+    } ?: return if (entries.isEmpty()) AcpPermissionUpdate(options = emptyList()) else null
     val options = config.array("options")?.flatMap { it.array("options") ?: listOf(it) }
     return AcpPermissionUpdate(mode = config.nonBlankText("currentValue"), options = options?.mapNotNull { it.modeOption("value") })
 }
 
-private fun modeKey(id: String): String =
-    if (id.startsWith("acp-mode:") || standardPermissionState().options.any { it.value == id }) "acp-mode:$id" else id
-
 private fun JsonValue.modeOption(key: String): PermissionPresetOption? {
     val id = nonBlankText(key) ?: return null
     val name = nonBlankText("name") ?: return null
-    // 保留标准权限值的含义。与预设同名的模式通过独立选择键传回，RPC 仍发送原始 ID。
-    return PermissionPresetOption(modeKey(id), name, text("description"), nativeModeId = id)
+    return PermissionPresetOption(id, name, text("description"), nativeModeId = id)
 }

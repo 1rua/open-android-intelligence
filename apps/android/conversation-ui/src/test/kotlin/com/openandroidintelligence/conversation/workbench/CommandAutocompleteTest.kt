@@ -95,6 +95,17 @@ class CommandAutocompleteTest {
         }
     }
 
+    @Test fun `空目录可主动刷新而不需要删掉斜杠重输`() {
+        var retries = 0
+        compose.setContent {
+            MaterialTheme {
+                CommandAutocompletePopup(Loadable.Empty, "/", {}, onRetry = { retries++ })
+            }
+        }
+        compose.onNodeWithText("重试").performClick()
+        assertEquals(1, retries)
+    }
+
     @Test
     fun failedCatalogShowsFailureAndRetryButtonCallsCallback() {
         var retries = 0
@@ -142,6 +153,23 @@ class CommandAutocompleteTest {
 
         compose.onNodeWithText("重试").performClick()
         assertEquals(1, retries)
+    }
+
+    @Test
+    fun 只有技能时允许补查斜杠列表但输错已有命令不提示重试() {
+        var retries = 0
+        val catalog = mutableStateOf(ready(remoteCommands.takeLast(2)))
+        val query = mutableStateOf("/")
+        compose.setContent {
+            MaterialTheme { CommandMenu(catalog.value, query.value, {}, { retries++ }) }
+        }
+        compose.onNodeWithText("重试").assertIsDisplayed().performClick()
+        assertEquals(1, retries)
+        compose.runOnIdle { query.value = "\$" }
+        compose.onNodeWithText("\$tdd").assertIsDisplayed()
+        compose.onNodeWithText("重试").assertDoesNotExist()
+        compose.runOnIdle { catalog.value = ready(); query.value = "/absent" }
+        compose.onNodeWithText("重试").assertDoesNotExist()
     }
 
     @Test

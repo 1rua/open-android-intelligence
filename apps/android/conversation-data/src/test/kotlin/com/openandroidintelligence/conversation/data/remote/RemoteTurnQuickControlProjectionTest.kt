@@ -188,6 +188,21 @@ class RemoteTurnQuickControlProjectionTest {
         assertEquals(SessionTaskStatus.COMPLETED, projection.projectedQuickControl.value.tasks.single().status)
     }
 
+    @Test fun `连续到达的权限快照在界面读取前合并当前值和已撤回的目录`() {
+        val projection = projection("harness")
+        fun snapshot(cursor: Int, permission: Any) = obj("type" to "snapshot", "cursor" to cursor,
+            "projections" to obj("values" to obj("permissions" to permission)))
+        projection.accept(snapshot(1, obj("options" to listOf(obj("value" to "edit")))))
+        projection.accept(snapshot(2, obj("options" to emptyList<Any>())))
+        projection.accept(snapshot(3, obj("currentValue" to "read-only")))
+        val permission = requireNotNull(projection.projectedQuickControl.value.permission)
+        assertEquals("read-only", permission.currentPreset)
+        assertTrue(permission.optionsReported)
+        assertTrue(permission.options.isEmpty())
+        projection.accept(snapshot(4, obj("options" to listOf(obj("value" to "read-only")))))
+        assertEquals("read-only", projection.projectedQuickControl.value.permission?.currentPreset)
+    }
+
     @Test fun `DSH 工具待办在权威投影到达前兜底且快照覆盖旧任务`() {
         val projection = projection("harness")
         fun todos(text: String) = listOf(obj("content" to text, "status" to "pending"))

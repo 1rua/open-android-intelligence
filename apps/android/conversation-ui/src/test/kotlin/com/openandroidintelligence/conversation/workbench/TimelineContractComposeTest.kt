@@ -24,6 +24,7 @@ import com.openandroidintelligence.conversation.model.ReplyPhase
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -153,7 +154,7 @@ class TimelineContractComposeTest {
     )
 
     @Test
-    fun `带过程的回复在部分正文上屏后确认时继续原有进度`() {
+    fun `带过程的回复在部分正文上屏后确认时保留气泡并显示全文`() {
         val payload = "字".repeat(150)
         val note = assistant("note", "Checking the source.", ReplyPhase.PROGRESS)
         val live = assistant("remote-stream:draft", payload, ReplyPhase.UNKNOWN)
@@ -188,15 +189,9 @@ class TimelineContractComposeTest {
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeByFrame()
         val nextFrame = visibleReply()
-        assertTrue(
-            "确认前后可见字符数应连续，起始 ${before.length}，确认后 ${nextFrame.length}",
-            nextFrame.startsWith(before) && nextFrame.length < payload.length,
-        )
+        assertTrue("确认时不能回退已读前缀", nextFrame.startsWith(before))
+        assertEquals("确认后正文应当立即完整可见", payload, nextFrame)
         compose.onNodeWithTag("message-bubble:${live.key}").assertIsDisplayed()
-        compose.waitUntil(5_000) {
-            compose.mainClock.advanceTimeByFrame()
-            visibleReply() == payload
-        }
     }
 
     private fun visibleReply(): String = compose.onAllNodes(hasText("字", substring = true), useUnmergedTree = true)

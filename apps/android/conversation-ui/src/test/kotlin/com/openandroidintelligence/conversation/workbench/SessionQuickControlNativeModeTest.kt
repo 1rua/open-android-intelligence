@@ -77,7 +77,7 @@ class SessionQuickControlNativeModeTest {
     }
 
     @Test
-    fun standardPermissionPresetsStillUseLocalizedLabelsAndDescriptions() {
+    fun 所有权限选项都保留宿主原始名称且不补全描述() {
         val permission = SessionPermissionState(
             currentPreset = "auto",
             options = listOf(
@@ -89,14 +89,14 @@ class SessionQuickControlNativeModeTest {
         )
         mount(permission)
 
-        compose.onNodeWithText("替我审批").assertIsDisplayed()
+        compose.onNodeWithText("Auto").assertIsDisplayed()
         compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).performClick()
         compose.waitForIdle()
-        compose.onNodeWithText("由服务端按自动策略处理常规审批，高风险操作仍受后端规则约束").assertIsDisplayed()
-        compose.onNodeWithText("自定义").assertIsDisplayed()
-        compose.onNodeWithText("当前使用服务端配置的自定义权限或审批策略").assertIsDisplayed()
-        compose.onNodeWithText("只读模式").assertIsDisplayed()
-        compose.onNodeWithText("仅允许读取和检索，禁止修改文件或执行写操作").assertIsDisplayed()
+        compose.onNodeWithText("由服务端按自动策略处理常规审批，高风险操作仍受后端规则约束").assertDoesNotExist()
+        compose.onNodeWithText("Custom").assertIsDisplayed()
+        compose.onNodeWithText("当前使用服务端配置的自定义权限或审批策略").assertDoesNotExist()
+        compose.onNodeWithText("Read-only").assertIsDisplayed()
+        compose.onNodeWithText("仅允许读取和检索，禁止修改文件或执行写操作").assertDoesNotExist()
     }
 
     private fun mount(permission: SessionPermissionState) {

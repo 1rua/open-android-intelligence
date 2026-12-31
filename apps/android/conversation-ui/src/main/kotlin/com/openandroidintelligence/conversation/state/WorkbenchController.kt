@@ -244,7 +244,7 @@ class WorkbenchController(
     /** 主动刷新时让持有连接的一方等待本次列表读取完成。 */
     fun startThreadRefresh() = session.startThreadRefresh()
 
-    fun loadCatalog(): Unit = session.loadCatalog()
+    fun loadCatalog(): Unit = session.loadCatalog(forInput = true)
 
     /** 宿主交接期间，旧界面已到达的导航和输入仍交给同一会话上下文的新控制器。 */
     fun redirectRetiredNavigation(openThread: (String) -> Unit, editDraft: (String) -> Unit) = session.redirectRetiredNavigation(openThread, editDraft)

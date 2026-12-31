@@ -92,6 +92,7 @@ internal fun RemoteActiveWorkbenchSection(
     workbenchSettingsOpen: Boolean,
     onSettingsOpenChange: (Boolean) -> Unit,
 ) {
+    DraftWorkspaceRecoveryDialog(runtime, current)
     val workbenchThreads by remember(current) {
         current.state.map { it.threads }.distinctUntilChanged()
     }.collectAsState(initial = Loadable.Idle)
@@ -177,7 +178,7 @@ private fun RemoteWorkbenchScreenMount(
         onSettingsOpenChange = onSettingsOpenChange,
         settingsPanel = { close -> RemoteSettings(app, presentation, close, hostOpen = workbenchSettingsOpen) },
         workspaceMenu = rememberWorkspaceMenu(agentConn, workspaceCtx, workbenchThreads, workbenchOrganization, runtime),
-        modelSelector = rememberComposerModelSelector(workspaceCtx, runtime),
+        modelSelector = rememberComposerModelSelector(workspaceCtx, runtime, current),
         hostMenu = rememberDrawerHostMenu(agentConn, runtime),
         agentMenu = rememberDrawerAgentMenu(agentConn, runtime),
         transportRoute = agentConn.activeTransport,
@@ -196,6 +197,7 @@ private fun RemoteWorkbenchScreenMount(
                 phase = agentConn.phase,
                 sessionReady = bannerState.sessionReady,
             )
+            RemoteWorkbenchDraftPermissionRecovery(runtime, current)
         },
     )
 }

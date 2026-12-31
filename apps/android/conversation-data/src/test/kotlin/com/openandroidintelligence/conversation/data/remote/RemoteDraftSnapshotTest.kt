@@ -43,7 +43,7 @@ class RemoteDraftSnapshotTest : RemoteRepositoryFixture() {
             return RemoteSessionRow(id, "", 0, 0)
         }
         override suspend fun selectPermissionPreset(sessionId: String, preset: String) =
-            standardPermissionState().copy(currentPreset = preset).also { confirmed += preset }
+            testPermissionCatalog().copy(currentPreset = preset).also { confirmed += preset }
     }
 
     private fun TestScope.repository(settings: RemoteDraftSettings = RemoteDraftSettings(journal)) =
@@ -52,7 +52,7 @@ class RemoteDraftSnapshotTest : RemoteRepositoryFixture() {
     @Test fun `改选写盘失败后再次降低权限不得发送此前未保存的高权限`() = runTest {
         val repo = repository()
         try {
-            repo.metadata.rememberPermission(standardPermissionState())
+            repo.metadata.rememberPermission(testPermissionCatalog())
             repo.metadata.selectDraftPermission("workspace-write")
             repo.captureDraftCreationSettings("attempt")
             reject = true
@@ -78,7 +78,7 @@ class RemoteDraftSnapshotTest : RemoteRepositoryFixture() {
         try {
             val initial = RemoteModelSelection(ModelKey("first", "hermes"))
             val latest = RemoteModelSelection(ModelKey("second", "hermes"))
-            repo.metadata.rememberPermission(standardPermissionState())
+            repo.metadata.rememberPermission(testPermissionCatalog())
             repo.metadata.selectDraftPermission("workspace-write")
             repo.metadata.selectDraftModel(initial)
             repo.captureDraftCreationSettings("attempt")
@@ -100,7 +100,7 @@ class RemoteDraftSnapshotTest : RemoteRepositoryFixture() {
     @Test fun `同一创建号再次捕获覆盖已落盘权限且空捕获不会抹掉新选择`() = runTest {
         val repo = repository()
         try {
-            repo.metadata.rememberPermission(standardPermissionState())
+            repo.metadata.rememberPermission(testPermissionCatalog())
             repo.metadata.selectDraftPermission("danger-full-access")
             repo.captureDraftCreationSettings("first")
             reject = true
@@ -122,7 +122,7 @@ class RemoteDraftSnapshotTest : RemoteRepositoryFixture() {
     @Test fun `发送前写盘遇到一次故障也不能用另页高权限覆盖原稿限制`() = runTest {
         val repo = repository()
         try {
-            repo.metadata.rememberPermission(standardPermissionState())
+            repo.metadata.rememberPermission(testPermissionCatalog())
             repo.metadata.selectDraftPermission("workspace-write")
             repo.captureDraftCreationSettings("first")
             repo.metadata.selectDraftPermission("danger-full-access")
@@ -145,7 +145,7 @@ class RemoteDraftSnapshotTest : RemoteRepositoryFixture() {
     @Test fun `派发前落盘且明确拒绝后重建仓储仍按原创建号确认权限`() = runTest {
         val repo = repository()
         try {
-            repo.metadata.rememberPermission(standardPermissionState())
+            repo.metadata.rememberPermission(testPermissionCatalog())
             repo.metadata.selectDraftPermission("workspace-write")
             repo.captureDraftCreationSettings("first")
             val attempt = repo.reserveDraftCreation(stillOwnsDraft = { false })
@@ -190,7 +190,7 @@ class RemoteDraftSnapshotTest : RemoteRepositoryFixture() {
     private suspend fun TestScope.verifyConfirmedRetry(isolated: Boolean, recapture: Boolean = false) {
         val repo = repository()
         try {
-            repo.metadata.rememberPermission(standardPermissionState())
+            repo.metadata.rememberPermission(testPermissionCatalog())
             repo.metadata.selectDraftPermission("workspace-write")
             repo.captureDraftCreationSettings("first")
             val original = RemoteLocalIds.encode("new-1")
@@ -227,7 +227,7 @@ class RemoteDraftSnapshotTest : RemoteRepositoryFixture() {
     @Test fun `绑定失败后在原页降低权限再点发送仍然生效`() = runTest {
         val repo = repository()
         try {
-            repo.metadata.rememberPermission(standardPermissionState())
+            repo.metadata.rememberPermission(testPermissionCatalog())
             repo.metadata.selectDraftPermission("danger-full-access")
             repo.captureDraftCreationSettings("first")
             journal.reject = { RemoteLocalIds.encode("new-1") in it }
@@ -252,7 +252,7 @@ class RemoteDraftSnapshotTest : RemoteRepositoryFixture() {
         val release = CompletableDeferred<Unit>()
         val id = RemoteLocalIds.encode("new-1")
         try {
-            repo.metadata.rememberPermission(standardPermissionState())
+            repo.metadata.rememberPermission(testPermissionCatalog())
             repo.metadata.selectDraftPermission("workspace-write")
             repo.captureDraftCreationSettings("first")
             beforeReceipt = { if (it == "new-1") receipt.await() }
@@ -292,7 +292,7 @@ class RemoteDraftSnapshotTest : RemoteRepositoryFixture() {
         val first = repository(settings)
         val release = CompletableDeferred<Unit>()
         try {
-            first.metadata.rememberPermission(standardPermissionState())
+            first.metadata.rememberPermission(testPermissionCatalog())
             first.metadata.selectDraftPermission("workspace-write")
             first.captureDraftCreationSettings("attempt")
             journal.beforeSave = { if (creations > 0) release.await() }
@@ -339,3 +339,11 @@ class RemoteDraftSnapshotTest : RemoteRepositoryFixture() {
         }
     }
 }
+
+// 角色由测试宿主主动声明，便于核对草稿冻结、保存和重试顺序。
+internal fun testPermissionCatalog() = com.openandroidintelligence.conversation.remote.SessionPermissionState(
+    options = listOf("workspace-write", "danger-full-access").map {
+        com.openandroidintelligence.conversation.remote.PermissionPresetOption(it, it)
+    },
+    supported = true,
+)

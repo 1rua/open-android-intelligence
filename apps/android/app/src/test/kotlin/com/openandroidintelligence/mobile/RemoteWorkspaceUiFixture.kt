@@ -199,7 +199,9 @@ abstract class RemoteWorkspaceUiFixture {
                     )
                 )
             )
-            "thread/list" -> Json.of(
+            "thread/list" -> if (JsonFields.bool(JsonFields.obj(JsonFields.field(params, "params")), "archived") == true) {
+                Json.of(mapOf("data" to emptyList<Any>()))
+            } else Json.of(
                 mapOf(
                     "data" to listOf(
                         mapOf("id" to "cx-1", "name" to "Codex会话", "cwd" to "/cx-one", "createdAt" to 1, "updatedAt" to 10)
