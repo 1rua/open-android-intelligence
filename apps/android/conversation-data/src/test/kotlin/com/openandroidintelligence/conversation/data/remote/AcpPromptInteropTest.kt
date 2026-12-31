@@ -403,6 +403,7 @@ class AcpPromptInteropTest {
         var promptEchoes: List<JsonValue> = emptyList()
         var historyRecords: List<JsonValue> = emptyList()
         var historyReady: CompletableDeferred<Unit>? = null
+        val historyStarted = CompletableDeferred<Unit>()
         var running: Boolean? = null
         var promptReceiptReady: CompletableDeferred<Unit>? = null
 
@@ -443,6 +444,7 @@ class AcpPromptInteropTest {
                     obj("sessionId" to "new")
                 }
                 "dsh/sessionHistory" -> {
+                    historyStarted.complete(Unit)
                     historyReady?.await()
                     assertEquals(obj("sessionId" to "history", "backend" to backend).fields.toMap(), params.fields.toMap())
                     obj("events" to historyRecords, "running" to running)

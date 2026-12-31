@@ -34,11 +34,12 @@ private suspend fun RemoteConversationRepository.fetchHistory(
     notifySnapshot: Boolean,
     read: (suspend (String) -> RemoteHistoryPage)?,
 ): RemoteHistoryPage {
-    val fetch: suspend (String) -> RemoteHistoryPage = read ?: { id -> carrier.readTimelineHistory(id, page) }
+    // 只有工作台的最近窗口会把未完成的一轮带入可见列表。普通查档要允许并发受理，以便拒绝迟到的空包。
+    if (read == null) return carrier.readTimelineHistory(target.nativeSessionId, page)
     if (carrier is AcpSessionCarrier && notifySnapshot && page.cursor == null) {
-        return target.acpHistoryReads.read { fetch(target.nativeSessionId) }
+        return target.acpHistoryReads.read { read(target.nativeSessionId) }
     }
-    return fetch(target.nativeSessionId)
+    return read(target.nativeSessionId)
 }
 
 internal suspend fun RemoteConversationRepository.loadTimeline(

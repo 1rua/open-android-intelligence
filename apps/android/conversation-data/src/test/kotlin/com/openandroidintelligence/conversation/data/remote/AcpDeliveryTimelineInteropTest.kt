@@ -26,8 +26,8 @@ class AcpDeliveryTimelineInteropTest {
         val local = RemoteLocalIds.encode("history")
         val repo = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { local })
         try {
-            val opening = async { repo.timeline(local, PageRequest()) }
-            runCurrent()
+            val opening = async { repo.readRecentHistory(local) }
+            host.historyStarted.await()
             val send = repo.submitMessage(local, OutgoingMessage(ClientMessageId("stop"), "取消这次续发"))
             runCurrent()
             val cancel = repo.cancelGeneration(local, requireNotNull(send.generationId), "cancel")
@@ -52,14 +52,13 @@ class AcpDeliveryTimelineInteropTest {
             try {
                 val opening = async {
                     try {
-                        repo.timeline(local, PageRequest())
+                        repo.readRecentHistory(local)
                     } catch (error: java.io.IOException) {
                         assertEquals("RPC_TIMEOUT", error.message)
                         null
                     }
                 }
-                runCurrent()
-                assertTrue("已开始电脑读取", "dsh/sessionHistory" in host.sessionRequests)
+                host.historyStarted.await()
                 val send = repo.submitMessage(local, OutgoingMessage(ClientMessageId("next"), "续发"))
                 runCurrent()
                 assertEquals("next", send.correlationId)
@@ -67,6 +66,7 @@ class AcpDeliveryTimelineInteropTest {
                 if (failRead) gate.completeExceptionally(java.io.IOException("RPC_TIMEOUT")) else gate.complete(Unit)
                 runCurrent()
                 assertEquals(failRead, opening.await() == null)
+                runCurrent()
                 assertEquals("历史尚在返回时不能把这次发出的消息又读作先前的提问", 0, sentWhileReading)
                 assertEquals(1, host.prompts.size)
             } finally {
