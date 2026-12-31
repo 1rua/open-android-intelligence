@@ -329,6 +329,24 @@ class SessionQuickControlBarTest {
         compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_SHEET).assertDoesNotExist()
     }
 
+    @Test fun 权限目录明确撤回后隐藏入口并保留本次切换失败原因() {
+        val failed = samplePermissionState().copy(options = emptyList(), optionsReported = true, error = "PERMISSION_DENIED")
+        mountQuickControl(
+            stateProvider = { SessionQuickControlUiState(SessionQuickControlSnapshot(permission = failed)) },
+        )
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertDoesNotExist()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_SHEET).assertDoesNotExist()
+        compose.onNodeWithText("PERMISSION_DENIED").assertIsDisplayed()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_ERROR_DISMISS).performClick()
+        compose.onNodeWithText("PERMISSION_DENIED").assertDoesNotExist()
+    }
+
+    @Test fun 权限整项撤销也能看到本次操作失败且不提供选项() {
+        mountQuickControl(stateProvider = { SessionQuickControlUiState(permissionError = "MODE_REJECTED") })
+        compose.onNodeWithText("MODE_REJECTED").assertIsDisplayed()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertDoesNotExist()
+    }
+
     @Test
     fun permissionSwitchErrorKeepsPillAndSheetVisibleEvenWithoutPresetOrOptions() {
         val fullError = "PERMISSION_SWITCH_FAILED: 宿主暂时拒绝修改权限模式，请稍后重试"

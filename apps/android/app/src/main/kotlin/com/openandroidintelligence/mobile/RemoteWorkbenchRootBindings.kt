@@ -58,6 +58,7 @@ internal fun rememberQuickControlUiState(quickControl: SessionQuickControlState)
             subagentPreviewLines = quickControl.subagentPreviewLines,
             subagentPreviewLoading = quickControl.subagentPreviewLoading,
             jobError = quickControl.jobError,
+            permissionError = quickControl.permissionError,
             killingJobIds = quickControl.killingJobIds,
             jobErrorsById = quickControl.jobErrorsById,
         )

@@ -25,8 +25,11 @@ import kotlinx.coroutines.sync.withLock
 
 /** 草稿的选择只随本次创建的真实会话移动。失败后重试复用该会话和未确认项。 */
 class RemoteDraftSettings(private val storage: Storage? = null) {
-    data class Selection(val model: RemoteModelSelection?, val permission: String?) {
+    data class Selection(
+        val model: RemoteModelSelection?, val permission: String?, val legacyAcpPreset: Boolean = false,
+    ) {
         val complete get() = model == null && permission == null
+        internal fun withoutPermission() = Selection(model, null)
     }
 
     interface Storage {
@@ -92,7 +95,7 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
 
     private suspend fun bind(id: String, choice: DraftSelection, creation: String? = null) {
         if (!choice.hasChoice) return
-        val next = Selection(choice.model, choice.permission)
+        val next = choice.settings
         val entry = lookup(id) ?: Pending(next)
         entry.lock.withLock { commit(id, entry, next, creation) }
     }
@@ -119,7 +122,7 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
         val clicked = snapshot(key) ?: return
         val prior = pending[key]
         val choice = creationChoice(key.removePrefix("creation:"), clicked, null, prior?.selection)
-        val next = Selection(choice.model, choice.permission)
+        val next = choice.settings
         if (next != prior?.selection) commitLocked(key, prior ?: Pending(next), next)
     }
 
@@ -143,7 +146,7 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
         val current = reserved?.takeIf { it.creationId == id || (it.creationId == null && receipt == null) }
         if (clicked == null && prior == null) return current ?: DraftSelection()
         val choice = creationChoice(id, clicked, current, prior)
-        val next = Selection(choice.model, choice.permission)
+        val next = choice.settings
         if (!next.complete && next != prior) {
             // 先替换内存记录，落盘失败后重试也不能用旧权限放行。
             val saving = choice.copy(creationId = id)
@@ -161,9 +164,11 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
     ): DraftSelection {
         // 点击后另行输入的预选属于下一份草稿。原页失败回填的选择携带本次创建号。
         val active = current?.takeIf { it.hasChoice && (clicked == null || it.creationId == id) }
+        // 只改模型时沿用原权限和它的来源。手选新权限才替换整项授权。
+        val choices = listOfNotNull(active?.settings, clicked?.settings, prior)
+        val permission = choices.firstOrNull { it.permission != null } ?: Selection(null, null)
         return DraftSelection(
-            model = active?.model ?: clicked?.model ?: prior?.model,
-            permission = active?.permission ?: clicked?.permission ?: prior?.permission,
+            settings = permission.copy(model = choices.firstNotNullOfOrNull { it.model }),
             creationId = if (active != null) active.creationId else id,
         )
     }
@@ -183,7 +188,7 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
         repo: RemoteConversationRepository, key: String, choice: DraftSelection, onCreated: () -> Unit = {},
     ): Conversation {
         val conversation = repo.createNativeConversation(receipts[key]?.row) { row ->
-            receipts[key] = Receipt(row, Selection(choice.model, choice.permission))
+            receipts[key] = Receipt(row, choice.settings)
             onCreated()
         }
         // 先接住仅在创建时下发的命令公告，预选落盘并复核连接后才向调用者交付。
@@ -218,7 +223,7 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
                 if (pending[id] !== entry || entry.selection.permission != preset || !ownsConversation()) {
                     return@discard false
                 }
-                commitLocked(id, entry, entry.selection.copy(permission = null))
+                commitLocked(id, entry, entry.selection.withoutPermission())
                 true
             }
         }
@@ -242,6 +247,8 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
     }
 
     private suspend fun applySelection(repo: RemoteConversationRepository, id: String, entry: Pending, turn: PendingTurn) {
+        // 旧宿主预设没有原生模式授权。用户撤销或改选前，模型、权限和正文均保持待确认。
+        if (entry.selection.legacyAcpPreset) throw unavailableDraftPermission(requireNotNull(entry.selection.permission))
         entry.selection.model?.let { requested ->
             val confirmed = repo.writeDraftSetting(id, turn) { repo.selectModelInternal(id, requested) }
             if (confirmed.key != requested.key || requested.effortId != null && confirmed.effortId != requested.effortId) {
@@ -253,7 +260,7 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
         }
         entry.selection.permission?.let { requested ->
             val confirmed = repo.writeDraftSetting(id, turn) { repo.confirmDraftPermission(id, requested) }
-            commit(id, entry, entry.selection.copy(permission = null))
+            commit(id, entry, entry.selection.withoutPermission())
             repo.onDraftApplied(id, null, confirmed)
         }
     }
@@ -296,29 +303,45 @@ private suspend fun RemoteConversationRepository.confirmDraftPermission(id: Stri
         confirmPermission(id, preset, draft = true)
     } catch (failure: RemoteSessionException) {
         if (failure.code !in setOf("REMOTE_INVALID_PERMISSION_PRESET", "PERMISSION_PRESETS_UNSUPPORTED")) throw failure
-        // 本地标记连同原预选写入未送达回执，重开后仍能辨认可撤销项。
-        val detail = ConversationFailure(ConversationFailureOrigin.LOCAL, DRAFT_PERMISSION_UNAVAILABLE_CODE, details = preset)
-        throw RemoteSessionException(DRAFT_PERMISSION_UNAVAILABLE_CODE, detail, RemoteDeliveryOutcome.NOT_SENT)
-            .apply { initCause(failure) }
+        throw unavailableDraftPermission(preset).apply { initCause(failure) }
     }
+
+// 本地标记连同原预选写入未送达回执，重开后仍能辨认可撤销项。
+private fun unavailableDraftPermission(preset: String): RemoteSessionException {
+    val detail = ConversationFailure(ConversationFailureOrigin.LOCAL, DRAFT_PERMISSION_UNAVAILABLE_CODE, details = preset)
+    return RemoteSessionException(DRAFT_PERMISSION_UNAVAILABLE_CODE, detail, RemoteDeliveryOutcome.NOT_SENT)
+}
 
 private suspend fun RemoteConversationRepository.confirmPermission(
     id: String, preset: String, draft: Boolean = false,
 ): SessionPermissionState {
     current()
-    val confirmed = carrier.selectPermissionPreset(RemoteLocalIds.decode(id), preset)
-    current()
+    val confirmed = try {
+        carrier.selectPermissionPreset(RemoteLocalIds.decode(id), preset)
+    } catch (failure: RemotePermissionNotConfirmed) {
+        rememberPermissionReadback(id, failure.readback)
+        throw failure
+    }
+    rememberPermissionReadback(id, confirmed)
     // 只有载体已明确报告没有目录时才将旧预选标为不可用。其他确认失败仍可原样重试。
     if (draft && !confirmed.supported && confirmed.error == null) throw RemoteSessionException("PERMISSION_PRESETS_UNSUPPORTED")
     if (!confirmed.supported || confirmed.currentPreset != preset || confirmed.error != null) {
-        throw RemoteSessionException("REMOTE_PERMISSION_NOT_CONFIRMED")
+        throw RemotePermissionNotConfirmed(confirmed)
     }
-    metadata.rememberPermission(confirmed)
     return confirmed
 }
 
+/** 回读与实时快照共享相同的权限基线，后续只推模式时不会重新带回旧目录。 */
+private fun RemoteConversationRepository.rememberPermissionReadback(id: String, permission: SessionPermissionState) {
+    current()
+    metadata.rememberPermission(permission)
+    if (carrier !is HarnessSessionCarrier) return
+    val target = projections[id] ?: return
+    synchronized(target) { target.quickControl.harnessReadback(permission) }
+}
+
 suspend fun RemoteConversationRepository.selectPermissionPreset(id: String, preset: String): SessionPermissionState =
-    draftSettings.change(id, { choice, _ -> choice.copy(permission = null) }) { confirmPermission(id, preset) }
+    draftSettings.change(id, { choice, _ -> choice.withoutPermission() }) { confirmPermission(id, preset) }
 
 /** 区分目录尚未返回和确实没有会话，空工作区可走载体提供的无会话入口。 */
 internal suspend fun RemoteConversationRepository.recentSession(): RemoteSessionRow? =
@@ -353,11 +376,16 @@ suspend fun RemoteConversationRepository.prewarmDraftPermission() {
     val permission = when {
         carrier is AcpSessionCarrier -> commands.withAcpDraftHistory(row) { carrier.draftHistoryPermission(it) }
         row != null -> carrier.readQuickControlSnapshot(row.id).permission
-        carrier is HarnessSessionCarrier -> SessionPermissionState(options = carrier.fetchPermissionOptions(), supported = true)
         else -> null
     }
     current()
-    if (metadata.draftPermission == null) metadata.rememberPermission(permission)
+    if (metadata.draftPermission != null) return
+    // 旧会话可能缺少权限投影，只有缺失时才补读新会话目录，显式空目录仍然生效。
+    if (permission == null && carrier is HarnessSessionCarrier) {
+        val options = carrier.fetchPermissionOptions()
+        current()
+        if (metadata.draftPermission == null) metadata.rememberPermission(SessionPermissionState(options = options, supported = true))
+    } else metadata.rememberPermission(permission)
 }
 
 /** 离页重试只读取原创建号。成功绑定到真实会话后才消费，超时或取消仍可按原号恢复。 */

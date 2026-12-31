@@ -2,6 +2,8 @@ package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.ConversationScope
+import com.openandroidintelligence.conversation.workbench.CommandTriggerKind
+import com.openandroidintelligence.conversation.workbench.activeCommandToken
 import kotlinx.coroutines.launch
 
 internal data class CatalogTarget(val scope: ConversationScope, val conversationId: String?, val navigationEpoch: Long)
@@ -31,8 +33,13 @@ internal fun WorkbenchSession.loadCatalog(forInput: Boolean = false): Unit = syn
         publishCommandCatalog(target, Loadable.Loading)
     }
     if (changedTarget) observeCatalogTarget(target)
-    catalogLoadJob = workScope.launch { loadCatalogTarget(target, epoch, eventRevision, forInput) }
+    val loadCommands = current.shouldLoadCommandSession(forInput)
+    catalogLoadJob = workScope.launch { loadCatalogTarget(target, epoch, eventRevision, loadCommands) }
 }
+
+// 技能只刷新已有目录，不触发斜杠命令专用的会话加载。
+private fun WorkbenchUiState.shouldLoadCommandSession(forInput: Boolean) =
+    forInput && activeCommandToken(draft)?.kind != CommandTriggerKind.SKILL
 
 private fun WorkbenchSession.observeCatalogTarget(target: CatalogTarget) {
     catalogEventJob = workScope.launch {

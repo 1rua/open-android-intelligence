@@ -50,8 +50,11 @@ class StreamingPresentationRegistryTest {
         registry.prepare(archive, true)
         assertEquals(seen, registry.frameFor(answer)?.text)
         registry.accept(archive, true, 49_000_000)
-        val shown = requireNotNull(registry.frameFor(answer)).text
-        assertTrue(shown.startsWith(seen) && answer.text.startsWith(shown))
+        val shown = requireNotNull(registry.frameFor(answer))
+        assertEquals(answer.text, shown.text)
+        assertFalse(shown.active)
+        assertFalse(shown.hapticEligible)
+        assertFalse(registry.hasPending)
         registry.advance(220_000_000)
         assertEquals(answer.text, registry.frameFor(answer)?.text)
     }

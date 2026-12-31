@@ -151,7 +151,10 @@ fun WorkspaceConversationBrowser(
     actions: ConversationBrowserActions = ConversationBrowserActions(),
 ) {
     LocalWorkbenchCompositionObserver.current?.invoke("workspace_browser")
-    var renameTarget by remember { mutableStateOf<ConversationSummary?>(null) }
+    val activeWorkspace = workspaceMenu.groups.firstOrNull { it.isActive }?.workspaceKey
+    var renameTarget by remember(activeWorkspace, managementSupported && online && renameSupported) {
+        mutableStateOf<ConversationSummary?>(null)
+    }
     var deleteTarget by remember { mutableStateOf<ConversationSummary?>(null) }
     val capabilities = WorkspaceBrowserCapabilities(
         canManage = managementSupported && online && !managing,

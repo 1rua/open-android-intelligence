@@ -135,6 +135,23 @@ class ThoughtStreamingPresentationTest {
         assertNull(registry.thoughtFrameFor("history-turn:thought:0"))
     }
 
+    @Test fun 思考收到同文正式快照后当帧停止并显示全部内容() {
+        val registry = StreamingPresentationRegistry(emptyList())
+        val thought = "推".repeat(80)
+        val live = TimelineEntry("only", "assistant", "", false, 1, false, null,
+            generationId = "turn", isStreaming = true, reasoning = listOf(MessageReasoning("r", thought, 0, false)),
+            presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 1))
+        registry.accept(listOf(live), true, 0, GenerationState.RUNNING)
+        assertTrue(registry.hasPending)
+        val done = live.copy(isStreaming = false, reasoning = listOf(MessageReasoning("r", thought, 0, true)),
+            presentation = StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, 2))
+        registry.accept(listOf(done), true, 1_000_000, GenerationState.COMPLETED)
+        val frame = requireNotNull(registry.thoughtFrameFor("only:thought:0"))
+        assertEquals(thought, frame.text)
+        assertFalse(frame.active)
+        assertFalse(registry.hasPending)
+    }
+
     @Test
     fun 活跃思考收到历史补拉后连续显示且后续实时思考继续推进() {
         val registry = StreamingPresentationRegistry(emptyList())

@@ -3,6 +3,7 @@ package com.openandroidintelligence.conversation.data.remote
 import com.openandroidintelligence.conversation.remote.AgentTeamMember
 import com.openandroidintelligence.conversation.remote.AgentTeamMemberPhase
 import com.openandroidintelligence.conversation.remote.AgentTeamSnapshot
+import com.openandroidintelligence.conversation.remote.SessionPermissionState
 import com.openandroidintelligence.conversation.remote.SessionQuickControlSnapshot
 import com.openandroidintelligence.conversation.remote.SessionTaskItem
 import com.openandroidintelligence.conversation.remote.SessionTaskStatus
@@ -35,9 +36,16 @@ internal class RemoteQuickControlProjection(private val nativeSessionId: String)
         } else previous.agentTeam
         val permission = if (canApplyHarnessField(values.at("permissions"), historical, hasLivePermission)) {
             if (!historical) hasLivePermission = true
-            parsed.permission
+            parsed.permission?.withPreviousHarnessFields(previous.permission)
         } else previous.permission
         mutableSnapshot.value = previous.copy(tasks = tasks, agentTeam = team, permission = permission)
+    }
+
+    fun harnessReadback(permission: SessionPermissionState) {
+        if (!permission.optionsReported && !permission.currentReported) return
+        hasLivePermission = true
+        val previous = mutableSnapshot.value
+        mutableSnapshot.value = previous.copy(permission = permission.withPreviousHarnessFields(previous.permission))
     }
 
     fun harnessToolTodos(args: JsonValue, historical: Boolean) {

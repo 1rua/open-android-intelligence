@@ -233,7 +233,8 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
         val threadId = nativeThread(sessionId)
         val name = title.trim()
         // 原生改名回执为空对象，必须从同一线程读回已保存的名称。
-        call("thread/name/set", obj("threadId" to threadId, "name" to name)).objectValue()
+        call("thread/name/set", obj("threadId" to threadId, "name" to name))
+            .checkedThreadWrite("REMOTE_RENAME_NOT_CONFIRMED")
         val thread = call("thread/read", obj("threadId" to threadId)).at("thread")
         if (thread?.text("id") != threadId || thread.text("name") != name) {
             throw RemoteSessionException("REMOTE_RENAME_NOT_CONFIRMED")
@@ -242,16 +243,22 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
 
     override suspend fun archive(sessionId: String, archived: Boolean) {
         val threadId = nativeThread(sessionId)
-        val result = call(if (archived) "thread/archive" else "thread/unarchive", obj("threadId" to threadId)).objectValue()
-        // 原生回执容许空对象，但明确拒绝不能视为归档成功。
-        val error = result.at("error")?.takeUnless { it == JsonValue.JNull }
-        if (result.flag("ok") == false || error != null) {
-            val failure = remoteConversationFailure(result, "REMOTE_ARCHIVE_NOT_CONFIRMED")
-            throw RemoteSessionException(failure.code ?: "REMOTE_ARCHIVE_NOT_CONFIRMED", failure, RemoteDeliveryOutcome.REJECTED)
-        }
+        val result = call(if (archived) "thread/archive" else "thread/unarchive", obj("threadId" to threadId))
+            .checkedThreadWrite("REMOTE_ARCHIVE_NOT_CONFIRMED")
         if (!archived && result.at("thread")?.text("id") != threadId) {
             throw RemoteSessionException("REMOTE_ARCHIVE_NOT_CONFIRMED")
         }
+    }
+
+    /** 空对象是有效回执。明确拒绝时保留宿主原因，不能用后续读到的旧值覆盖失败。 */
+    private fun JsonValue.checkedThreadWrite(fallback: String): JsonValue {
+        val result = objectValue()
+        val error = result.at("error")?.takeUnless { it == JsonValue.JNull }
+        if (result.flag("ok") == false || error != null) {
+            val failure = remoteConversationFailure(result, fallback)
+            throw RemoteSessionException(failure.code ?: fallback, failure, RemoteDeliveryOutcome.REJECTED)
+        }
+        return result
     }
 }
 

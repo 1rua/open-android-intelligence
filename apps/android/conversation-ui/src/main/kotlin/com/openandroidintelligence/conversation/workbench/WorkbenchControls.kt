@@ -55,9 +55,20 @@ import com.openandroidintelligence.conversation.model.StreamHealth
 import com.openandroidintelligence.conversation.ports.AgentCommand
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.state.Loadable
+import com.openandroidintelligence.conversation.state.WorkbenchUiState
 import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.resources.R as UiR
+
+/** 后端无改名能力时隐藏，在线且尚未选中会话时保留禁用提示。 */
+internal enum class RenameAction { HIDDEN, DISABLED, ENABLED }
+
+internal val WorkbenchUiState.renameAction: RenameAction
+    get() = when {
+        !isOnline || !conversationRenameSupported -> RenameAction.HIDDEN
+        activeThreadId == null -> RenameAction.DISABLED
+        else -> RenameAction.ENABLED
+    }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -67,7 +78,7 @@ internal fun WorkbenchTopBar(
     streamHealth: StreamHealth,
     transportRoute: RemoteTransportRoute?,
     expanded: Boolean,
-    canRename: Boolean?,
+    renameAction: RenameAction,
     creatingThread: Boolean,
     overflowExpanded: Boolean,
     subtitleInBar: Boolean,
@@ -102,7 +113,7 @@ internal fun WorkbenchTopBar(
         },
         actions = {
             WorkbenchTopBarActions(
-                canRename = canRename, creatingThread = creatingThread, overflowExpanded = overflowExpanded,
+                renameAction = renameAction, creatingThread = creatingThread, overflowExpanded = overflowExpanded,
                 onCreateThread = onCreateThread, onRenameThread = onRenameThread,
                 onOpenAttachments = onOpenAttachments, onOpenSettings = onOpenSettings,
                 onOverflowExpandedChange = onOverflowExpandedChange,
@@ -124,7 +135,7 @@ private fun WorkbenchNavigationButton(expanded: Boolean, onOpenDrawer: () -> Uni
 
 @Composable
 private fun WorkbenchTopBarActions(
-    canRename: Boolean?,
+    renameAction: RenameAction,
     creatingThread: Boolean,
     overflowExpanded: Boolean,
     onCreateThread: () -> Unit,
@@ -147,10 +158,10 @@ private fun WorkbenchTopBarActions(
             Icon(Icons.Default.MoreVert, contentDescription = stringResource(UiR.string.conv_workbench_cd_more_actions))
         }
         DropdownMenu(expanded = overflowExpanded, onDismissRequest = { onOverflowExpandedChange(false) }) {
-            if (canRename != null) {
+            if (renameAction != RenameAction.HIDDEN) {
                 DropdownMenuItem(
                     text = { Text(stringResource(UiR.string.conv_workbench_menu_rename)) },
-                    enabled = canRename,
+                    enabled = renameAction == RenameAction.ENABLED,
                     leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
                     onClick = { onOverflowExpandedChange(false); onRenameThread() },
                 )

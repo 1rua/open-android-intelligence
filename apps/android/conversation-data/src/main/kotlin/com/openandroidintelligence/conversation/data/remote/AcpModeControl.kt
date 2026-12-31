@@ -26,7 +26,7 @@ internal data class AcpMethods(
     val canSelect get() = setMode
 }
 
-/** 控制帧、历史和主动查询会分开抵达，目录与两个当前值分别防止旧回包覆盖。 */
+/** 控制帧、历史和主动查询会分开抵达，目录与当前模式分别防止旧回包覆盖。 */
 private data class Reported<T>(val value: T? = null, val order: Long = 0) {
     fun merge(incoming: T?, sequence: Long): Reported<T> =
         if (incoming == null || sequence <= order) this else Reported(incoming, sequence)

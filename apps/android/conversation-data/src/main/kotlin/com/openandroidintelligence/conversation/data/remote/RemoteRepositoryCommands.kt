@@ -2,7 +2,9 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
+import com.openandroidintelligence.conversation.ports.CommandTrigger
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
+import com.openandroidintelligence.conversation.remote.SessionCapability
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.schema.JsonValue
 import kotlinx.coroutines.yield
@@ -44,8 +46,13 @@ internal class RemoteRepositoryCommands(
     }
 
     override suspend fun forInput(gatewayId: String, languageCode: String, conversationId: String?): AgentCommandCatalog {
+        if (conversationId == null) {
+            repository.current()
+            return draftCatalog(retrySlash = SessionCapability.SLASH_COMMANDS in carrier.capabilities)
+        }
         val first = get(gatewayId, languageCode, conversationId)
-        if (first.commands.isNotEmpty() || conversationId == null || carrier !is AcpSessionCarrier) return first
+        // 已有技能不能证明服务端已提供斜杠命令，两种触发词分别匹配。
+        if (carrier !is AcpSessionCarrier || first.hasSlash()) return first
         // 只允许加载前台选中的会话。空白草稿、后台预热和列表中的其他行都不能抢占会话所有权。
         fun selected() = repository.isCurrent() && repository.selectedForCommands(conversationId)
         if (!selected()) return first
@@ -54,37 +61,39 @@ internal class RemoteRepositoryCommands(
         return get(gatewayId, languageCode, conversationId)
     }
 
-    private suspend fun draftCatalog(): AgentCommandCatalog {
-        metadata.commands.value?.let { return it }
+    private fun AgentCommandCatalog.hasSlash() = commands.any { it.trigger == CommandTrigger.SLASH }
+
+    private suspend fun draftCatalog(retrySlash: Boolean = false): AgentCommandCatalog {
+        val cached = metadata.commands.value
+        if (cached != null && (!retrySlash || cached.hasSlash())) return cached
         // 工作台异步读取目录。让出点击调用栈，同时将失败交给发起读取的草稿展示和重试。
         yield()
         val row = repository.recentSession()
         repository.current()
-        metadata.commands.value?.let { return it }
-        if (row != null && !repository.canPrewarmDraft()) return RemoteCommandCatalog.empty
-        val fetched = readDraftCommands(row)
+        // 草稿只有技能时允许显式补查。期间收到的工作区新公告始终优先。
+        metadata.commands.value?.takeUnless { it === cached }?.let { return it }
+        if (row != null && !repository.canPrewarmDraft()) return cached ?: RemoteCommandCatalog.empty
+        val fetched = readDraftCommands(row, cached)
         repository.current()
-        metadata.commands.value?.let { return it }
+        metadata.commands.value?.takeUnless { it === cached }?.let { return it }
         metadata.rememberCommands(fetched)
         return fetched
     }
 
-    private suspend fun readDraftCommands(row: RemoteSessionRow?): AgentCommandCatalog = when {
-        carrier is AcpSessionCarrier -> readAcpDraftCommands(row)
+    private suspend fun readDraftCommands(row: RemoteSessionRow?, cached: AgentCommandCatalog?): AgentCommandCatalog = when {
+        carrier is AcpSessionCarrier -> readAcpDraftCommands(row, cached)
         row != null -> merge(RemoteLocalIds.encode(row.id), carrier.commands(row.id) ?: RemoteCommandCatalog.empty)
         carrier is CodexSessionCarrier -> carrier.workspaceSkills(repository.workspace.path)
         else -> carrier.commands(null) ?: RemoteCommandCatalog.empty
     }
 
-    private suspend fun readAcpDraftCommands(row: RemoteSessionRow?): AgentCommandCatalog =
+    private suspend fun readAcpDraftCommands(row: RemoteSessionRow?, cached: AgentCommandCatalog?): AgentCommandCatalog =
         withAcpDraftHistory(row, refreshEmptyCommands = true) { history ->
-            val commands = history.at("commands")
-            val catalog = if (commands == null || commands == JsonValue.JNull) RemoteCommandCatalog.empty
-                else RemoteCommandCatalog.decode(history)
+            val catalog = RemoteCommandCatalog.decodeIfPresent(history) ?: RemoteCommandCatalog.empty
             if (emptyDraftCommandRow == row?.id && row != null) refreshMissingModels(history)
-            emptyDraftCommandRow = row?.id?.takeIf { catalog.commands.isEmpty() }
-            catalog
-        } ?: RemoteCommandCatalog.empty
+            emptyDraftCommandRow = row?.id?.takeUnless { catalog.hasSlash() }
+            RemoteCommandCatalog.withPreviousSkills(catalog, cached, history)
+        } ?: cached ?: RemoteCommandCatalog.empty
 
     internal suspend fun readAcpDraftModels(row: RemoteSessionRow?) {
         withAcpDraftHistory(row, refreshEmptyModels = true) { history ->

@@ -30,7 +30,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], qualifiers = "w411dp-h891dp-420dpi")
+@Config(sdk = [34], qualifiers = "zh-rCN-w411dp-h891dp-420dpi")
 class WorkspaceConversationBrowserTest : WorkspaceConversationBrowserFixture() {
     private fun buildController(): WorkbenchController = WorkbenchController(
         scope = scope,

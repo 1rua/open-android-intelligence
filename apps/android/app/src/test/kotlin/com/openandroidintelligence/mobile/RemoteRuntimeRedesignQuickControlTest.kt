@@ -175,7 +175,10 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         assertEquals("workspace-write", state.snapshot.permission?.currentPreset)
     }
 
-    @Test fun `权限切换中收到新目录再收到仅模式推送时无目录的成功回执保留新选项`() = runBlocking {
+    @Test fun `权限切换中收到新目录再收到仅模式推送时无目录的成功回执保留新选项`() =
+        verifyPendingOptions(listOf("read-only", "danger-full-access", "workspace-write"))
+    @Test fun `权限切换中清空目录后仅推送模式不会恢复旧选项`() = verifyPendingOptions(emptyList())
+    private fun verifyPendingOptions(options: List<String>) = runBlocking {
         openPrimary()
         val channel = connection.channel(PRIMARY)
         awaitQuick { it.snapshot.permission?.options?.size == 2 }
@@ -195,7 +198,6 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         val request = runtime.selectPermissionPreset("danger-full-access")
         try {
             withTimeout(TEST_TIMEOUT) { waiting.await() }
-            val options = listOf("read-only", "danger-full-access", "workspace-write")
             val directory = obj("currentValue" to "workspace-write", "options" to options.map { obj("value" to it) })
             channel.emitHarnessControl(obj("type" to "projection", "sessionId" to MAIN_SESSION,
                 "key" to "permissions", "value" to directory))
@@ -204,12 +206,12 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
                 obj("key" to "todos", "val" to todos("received")),
             )))
             val pending = awaitQuick { it.snapshot.tasks.singleOrNull()?.content == "received" }
-            assertTrue(pending.snapshot.permission?.busy == true)
-            assertEquals("workspace-write", pending.snapshot.permission?.currentPreset)
+            assertEquals("workspace-write", pending.snapshot.permission?.takeIf { it.busy }?.currentPreset)
             release.complete(Unit)
             request.finish()
             val result = runtime.quickControlState.value.snapshot.permission
             assertEquals("danger-full-access", result?.currentPreset)
+            assertTrue(result?.optionsReported == true)
             assertEquals(options, result?.options?.map { it.value })
         } finally {
             release.complete(Unit)

@@ -97,6 +97,10 @@ fun filterCommands(
     }
 }
 
+// 仅有技能时仍允许补读斜杠列表。已有斜杠命令时，拼写不匹配只提示原样发送。
+private fun List<AgentCommand>.missingSlashCommands(query: String) =
+    activeCommandToken(query)?.kind == CommandTriggerKind.SLASH && none { it.command.startsWith("/") }
+
 /**
  * 斜杠命令补全悬浮窗。
  *
@@ -117,14 +121,15 @@ fun CommandAutocompletePopup(
     val commands = remember(catalogState) {
         resolveCommands(catalogState)
     }
+    val missingSlash = catalogState is Loadable.Ready && commands.missingSlashCommands(query)
     val catalogStatus = when (catalogState) {
         Loadable.Idle -> stringResource(UiR.string.conv_command_menu_catalog_idle)
         Loadable.Loading -> stringResource(UiR.string.conv_command_menu_catalog_loading)
         Loadable.Empty -> stringResource(UiR.string.conv_command_menu_catalog_empty)
         is Loadable.Failed -> stringResource(UiR.string.conv_command_menu_catalog_failed, catalogState.code)
-        is Loadable.Ready -> null
+        is Loadable.Ready -> if (missingSlash) stringResource(UiR.string.conv_command_menu_no_match) else null
     }
-    val retryAvailable = catalogState is Loadable.Empty || (catalogState as? Loadable.Failed)?.retryable == true
+    val retryAvailable = missingSlash || catalogState is Loadable.Empty || (catalogState as? Loadable.Failed)?.retryable == true
     CommandAutocompletePopup(
         commands = commands,
         query = query,

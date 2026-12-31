@@ -20,9 +20,10 @@ internal class AcpCommandCatalog {
     fun beginRead(): Long = sequence.incrementAndGet()
 
     @Synchronized
-    fun recordQuery(order: Long, catalog: AgentCommandCatalog): AgentCommandCatalog {
+    fun recordQuery(order: Long, value: JsonValue): AgentCommandCatalog {
+        val catalog = RemoteCommandCatalog.decode(value)
         if (order > queryOrder && catalog.commands.isNotEmpty()) {
-            queried = catalog
+            queried = RemoteCommandCatalog.withPreviousSkills(catalog, queried, value)
             queryOrder = order
             merged.value = RemoteCommandCatalog.merge(queried, historical)
         }

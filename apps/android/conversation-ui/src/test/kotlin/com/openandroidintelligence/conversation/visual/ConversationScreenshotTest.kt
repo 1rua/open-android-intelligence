@@ -62,6 +62,7 @@ import com.openandroidintelligence.conversation.workbench.SidebarPanel
 import com.openandroidintelligence.conversation.workbench.TimelineBlock
 import com.openandroidintelligence.conversation.workbench.TurnFileChangesCard
 import com.openandroidintelligence.conversation.workbench.WorkbenchResponsiveShell
+import com.openandroidintelligence.conversation.workbench.RenameAction
 import com.openandroidintelligence.conversation.workbench.WorkbenchTopBar
 import com.openandroidintelligence.conversation.workbench.WorkspaceBrowserSearchField
 import com.openandroidintelligence.ui.resources.R as UiR
@@ -153,7 +154,7 @@ class ConversationScreenshotTest {
         var opens = 0
         mountSurface(width = 360.dp) {
             WorkbenchTopBar(
-                "整理计划", "本地", StreamHealth.LIVE, null, false, true, false,
+                "整理计划", "本地", StreamHealth.LIVE, null, false, RenameAction.ENABLED, false,
                 false, true, {}, { opens++ }, {}, {}, {}, {},
             )
             MarkdownCodeBlock(TimelineBlock.CodeBlock("kotlin", "val day = 1"))
@@ -208,7 +209,7 @@ class ConversationScreenshotTest {
                 mainContent = {
                     Column {
                         WorkbenchTopBar(
-                            "周末计划", "本地", StreamHealth.LIVE, null, true, true, false,
+                            "周末计划", "本地", StreamHealth.LIVE, null, true, RenameAction.ENABLED, false,
                             false, true, {}, {}, {}, {}, {}, {},
                         )
                         ConversationRegion(onSend = {})

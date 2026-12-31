@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.AgentTeamMember
 import com.openandroidintelligence.conversation.remote.AgentTeamMemberPhase
@@ -100,6 +101,42 @@ class HarnessQuickControlTest {
         assertTrue(carrier.readPermissionOptions("s1").isEmpty())
         val blocked = assertFailsWith<RemoteSessionException> { carrier.selectPermissionPreset("s1", "edit") }
         assertTrue(blocked.confirmedNotDelivered)
+    }
+
+    @Test fun `草稿只在旧会话缺少权限投影时补读全局选项并尊重显式空目录`() = runTest {
+        val workspace = obj("workspaceId" to "work", "path" to "/work", "sessionIds" to listOf("old"))
+        suspend fun draftPermission(values: JsonValue): SessionPermissionState? {
+            val carrier = HarnessSessionCarrier(Channel(call = { endpoint, args -> when (endpoint) {
+                "session/list" -> sessionList(obj("sessionId" to "old"))
+                "session/projections" -> {
+                    assertEquals(routed("sessionId" to "old"), args)
+                    obj("values" to values)
+                }
+                "permissionPresets/catalog" -> {
+                    assertEquals(obj(), values)
+                    obj("options" to listOf(obj("value" to "review", "name" to "审阅")))
+                }
+                else -> error("意外的调用 $endpoint")
+            } }, stream = { endpoint, _ ->
+                assertEquals("workspace/follow", endpoint)
+                listOf(obj("type" to "baseline", "value" to obj("items" to listOf(workspace))))
+            }))
+            val repo = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { null })
+            try {
+                repo.listConversations(ConversationScope("profile", "work", "account", "install"), PageRequest())
+                repo.prewarmDraftPermission()
+                return repo.metadata.draftPermission
+            } finally {
+                repo.close()
+            }
+        }
+
+        val draft = draftPermission(obj())
+        assertEquals(listOf(PermissionPresetOption("review", "审阅")), draft?.options)
+        assertEquals(null, draft?.currentPreset)
+        assertEquals(true, draft?.followBackendDefault)
+        val cleared = obj("permissions" to obj("currentValue" to "edit", "options" to emptyList<Any>()))
+        assertEquals(null, draftPermission(cleared))
     }
 
     @Test fun `权限目录与内联投影均保留自动审批和所有自定义选项`() = runTest {

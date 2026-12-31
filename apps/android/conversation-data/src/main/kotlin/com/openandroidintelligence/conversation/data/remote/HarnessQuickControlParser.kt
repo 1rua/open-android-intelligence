@@ -30,7 +30,11 @@ internal fun parseHarnessTaskItems(value: JsonValue?): List<SessionTaskItem> =
 internal fun parseHarnessQuickControl(values: JsonValue?): SessionQuickControlSnapshot = SessionQuickControlSnapshot(
     tasks = parseHarnessTaskItems(values?.at("todos")),
     agentTeam = parseHarnessAgentTeam(values?.at("agentTeam")),
-    permission = parseHarnessPermission(values?.at("permissions")),
+    // 整项清空也撤回目录。省略字段才表示这份快照不提供权限信息。
+    permission = when (val value = values?.at("permissions")) {
+        JsonValue.JNull -> SessionPermissionState(supported = true, optionsReported = true, currentReported = true)
+        else -> parseHarnessPermission(value)
+    },
 )
 
 internal fun parseHarnessPermission(value: JsonValue?): SessionPermissionState? {
@@ -41,6 +45,17 @@ internal fun parseHarnessPermission(value: JsonValue?): SessionPermissionState? 
         supported = true,
         optionsReported = row.array("options") != null,
         currentReported = row.at("currentValue") != null,
+    )
+}
+
+/** 连续快照可能合并发布，发布前就要分别保留最近的目录和当前值。 */
+internal fun SessionPermissionState.withPreviousHarnessFields(previous: SessionPermissionState?): SessionPermissionState {
+    if (previous == null) return this
+    return copy(
+        currentPreset = if (currentReported) currentPreset else previous.currentPreset,
+        currentReported = currentReported || previous.currentReported,
+        options = if (optionsReported) options else previous.options,
+        optionsReported = optionsReported || previous.optionsReported,
     )
 }
 

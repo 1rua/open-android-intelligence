@@ -279,6 +279,9 @@ class WorkbenchSidebarLayoutTest : WorkbenchLayoutRegressionFixture() {
      * 只有存在活动线程时才可用，点击后打开重命名对话框。这里按菜单契约断言。
      */
     @Test
+    // 与通知跳转回归共用系统编辑弹窗能稳定完成布局的窗口配置。
+    @org.robolectric.annotation.Config(qualifiers = "zh-rCN-w320dp-h891dp-420dpi")
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
     fun renameEntryIsEnabledInOverflowOnlyWhenAnActiveThreadExists() {
         val gateway = object : ConversationRepository {
             override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
@@ -324,12 +327,30 @@ class WorkbenchSidebarLayoutTest : WorkbenchLayoutRegressionFixture() {
         compose.onNodeWithText("重命名对话").assertIsDisplayed().assertIsEnabled()
         compose.onNodeWithText("浮动助理").assertDoesNotExist()
 
+        verifyRenameDismissal(controller)
         compose.runOnIdle {
             controller.updateRemoteCapabilities(online = true, send = true, delete = false,
                 archive = false, rename = false, approvals = false)
         }
         compose.onNodeWithText("重命名对话").assertDoesNotExist()
         compose.onNode(hasText("附件库") and hasAnyAncestor(isPopup())).assertIsDisplayed()
+    }
+
+    // 短暂离线或远端撤回能力后，恢复连接不应再次弹出旧对话框。
+    private fun verifyRenameDismissal(controller: WorkbenchController) {
+        fun updateAccess(online: Boolean, rename: Boolean) = compose.runOnIdle {
+            controller.updateRemoteCapabilities(online = online, send = true, delete = false,
+                archive = false, rename = rename, approvals = false)
+        }
+        for ((online, rename) in listOf(false to true, true to false)) {
+            compose.onNodeWithText("重命名对话").performClick()
+            compose.onNodeWithText("对话标题").assertIsDisplayed()
+            updateAccess(online, rename)
+            compose.onNodeWithText("对话标题").assertDoesNotExist()
+            updateAccess(true, true)
+            compose.onNodeWithText("对话标题").assertDoesNotExist()
+            compose.onNodeWithContentDescription("更多操作").performClick()
+        }
     }
 
     @Test

@@ -108,6 +108,44 @@ class RemoteCarrierProtocolTest {
         })
     }
 
+    @Test fun `Harness 预取按工作区清单区分归档并在同一批只读一次各目录`() = runTest {
+        val channel = Channel(setOf("remote.session.list.archive-filter.v1"))
+        val workspaces = listOf(
+            obj("workspaceId" to "first", "path" to "/first", "sessionIds" to listOf("native", "child")),
+            obj("workspaceId" to "second", "path" to "/second", "sessionIds" to listOf("active-0")),
+        )
+        val filters = mutableListOf<String?>()
+        channel.result = { method, request ->
+            when (method) {
+                "harness.remote.stream.open" -> {
+                    assertEquals("workspace/follow", request.text("endpoint"))
+                    val baseline = obj("items" to workspaces, "archivedSessionIds" to listOf("native"))
+                    channel.events.emit(RemoteRpcEvent("harness.remote.frame", obj(
+                        "streamId" to request.requiredText("streamId"), "hasValue" to true,
+                        "value" to obj("type" to "baseline", "value" to baseline),
+                    )))
+                    obj()
+                }
+                "harness.remote.stream.close" -> obj()
+                "harness.remote.call" -> {
+                    assertEquals("session/list", request.text("endpoint"))
+                    val filter = request.text("archivedFilter")
+                    filters += filter
+                    val page = harnessDirectoryPage(filter, archived = true)
+                    obj("ok" to true, "value" to obj("ok" to true, "value" to page))
+                }
+                else -> error("意外的远程方法")
+            }
+        }
+        val catalog = RemotePrefetchCatalog(HarnessSessionCarrier(channel))
+        val (first, second) = catalog.workspaces()
+        val archived = catalog.sessions(first, null).items
+        assertEquals(listOf("native" to true), archived.map { it.id to it.archived })
+        val active = catalog.sessions(second, null).items
+        assertEquals(listOf("active-0" to false), active.map { it.id to it.archived })
+        assertEquals(listOf("active", "archived"), filters)
+    }
+
     @Test fun `Harness 缺少清单的响应不能确认取消归档`() = runTest {
         val channel = Channel(setOf("remote.session.list.archive-filter.v1"))
         channel.result = { _, _ -> obj("ok" to true, "value" to obj("ok" to true, "value" to obj())) }
@@ -181,6 +219,23 @@ class RemoteCarrierProtocolTest {
         }
         channel.result = { _, _ -> obj("thread" to obj("id" to "native"), "error" to error) }
         assertFailsWith<RemoteSessionException> { carrier.archive("native", false) }
+    }
+
+    @Test fun `Codex 明确拒绝改名时即使原名相同也保留原因且不再读回`() = runTest {
+        val channel = Channel()
+        val carrier = CodexSessionCarrier(channel)
+        val error = obj("code" to "CODEX_THREAD_BUSY", "message" to "任务仍在执行")
+        for ((reply, code) in listOf(obj("error" to error) to "CODEX_THREAD_BUSY",
+            obj("ok" to false) to "REMOTE_RENAME_NOT_CONFIRMED")) {
+            channel.result = { _, request ->
+                if (request.text("method") == "thread/name/set") reply
+                else obj("thread" to obj("id" to "native", "name" to "原标题"))
+            }
+            val failure = assertFailsWith<RemoteSessionException> { carrier.rename("native", "原标题") }
+            assertEquals(code, failure.code)
+            assertEquals(RemoteDeliveryOutcome.REJECTED, failure.deliveryOutcome)
+        }
+        assertEquals(listOf("thread/name/set", "thread/name/set"), channel.calls.map { it.second.text("method") })
     }
 
     @Test fun `Codex 改名仅在原生线程读回匹配时成功且不会重复写入`() = runTest {

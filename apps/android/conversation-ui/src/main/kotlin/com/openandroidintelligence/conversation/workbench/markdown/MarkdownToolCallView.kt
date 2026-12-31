@@ -163,7 +163,13 @@ private fun QuestionToolRecord(block: TimelineBlock.ToolCallBlock) {
     Text(stringResource(UiR.string.conv_agent_question_record), style = MaterialTheme.typography.labelMedium)
     for (question in form.questions) {
         Text(question.prompt, style = MaterialTheme.typography.titleSmall)
-        if (question.multiple) Text(stringResource(UiR.string.conv_agent_question_multiple))
+        if (question.multiple) {
+            Text(
+                stringResource(UiR.string.conv_agent_question_multiple),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         for (option in question.options) Text(option.title, style = MaterialTheme.typography.bodyMedium)
     }
 }

@@ -11,6 +11,8 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 internal object RemoteCommandCatalog {
     private val unversioned = CatalogVersion("unversioned")
     val empty = AgentCommandCatalog(unversioned, emptyList())
+    private val entryFields = listOf("items", "commands", "availableCommands", "skills")
+    val fields = entryFields + listOf("catalogVersion", "version")
     private val missingMethods = setOf("METHOD_NOT_FOUND", "method-not-found", "-32601",
         "gateway/invocation-unavailable", "gateway/method-unavailable", "gateway/definition-unavailable")
 
@@ -19,6 +21,7 @@ internal object RemoteCommandCatalog {
 
     /** 历史可省略目录。并列的命令与技能分别校验后按完整触发词合并。 */
     fun decodeIfPresent(value: JsonValue): AgentCommandCatalog? {
+        validateEntries(value)
         val entries = (value as? JsonValue.JArray)?.items
             ?: value.array("items") ?: value.array("commands") ?: value.array("availableCommands")
         val commands = entries?.let { catalog(value, it, CommandTrigger.SLASH) }
@@ -30,6 +33,14 @@ internal object RemoteCommandCatalog {
         }
     }
 
+    // 缺失和显式空值允许略过。既有命令或技能字段格式错误时，不能当成没有目录。
+    private fun validateEntries(value: JsonValue) {
+        for (field in entryFields) {
+            val raw = value.at(field) ?: continue
+            if (raw != JsonValue.JNull && raw !is JsonValue.JArray) throw RemoteSessionException("REMOTE_INVALID_COMMAND_CATALOG")
+        }
+    }
+
     fun decodeSkills(value: JsonValue): AgentCommandCatalog {
         val entries = (value as? JsonValue.JArray)?.items ?: value.array("skills")
             ?: value.array("data")?.flatMap {
@@ -37,6 +48,12 @@ internal object RemoteCommandCatalog {
             }
             ?: throw RemoteSessionException("REMOTE_INVALID_COMMAND_CATALOG")
         return catalog(value, entries, CommandTrigger.SKILL)
+    }
+
+    /** 仅补回斜杠命令时保留之前的技能。显式的技能目录或新技能按本次结果展示。 */
+    fun withPreviousSkills(current: AgentCommandCatalog, previous: AgentCommandCatalog?, reply: JsonValue): AgentCommandCatalog {
+        if (previous == null || reply.at("skills") != null || current.commands.any { it.trigger == CommandTrigger.SKILL }) return current
+        return merge(current, previous.copy(commands = previous.commands.filter { it.trigger == CommandTrigger.SKILL }))
     }
 
     fun merge(vararg catalogs: AgentCommandCatalog): AgentCommandCatalog {

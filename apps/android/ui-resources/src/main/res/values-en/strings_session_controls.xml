@@ -94,16 +94,13 @@
     <!-- Permissions -->
     <string name="conv_quick_control_permission_sheet_title">Permissions</string>
     <string name="conv_quick_control_permission_default_label">Permissions</string>
-    <string name="conv_quick_control_permission_preset_readonly">Read-only</string>
-    <string name="conv_quick_control_permission_preset_readonly_desc">Read and search only; blocks file edits and write operations</string>
-    <string name="conv_quick_control_permission_preset_workspace">Standard</string>
-    <string name="conv_quick_control_permission_preset_workspace_desc">Allows edits inside the workspace; asks before risky actions</string>
-    <string name="conv_quick_control_permission_preset_full">Full access</string>
-    <string name="conv_quick_control_permission_preset_full_desc">Bypasses approval prompts with full access; use in trusted workspaces only</string>
-    <string name="conv_quick_control_permission_preset_auto">Auto-approve</string>
-    <string name="conv_quick_control_permission_preset_auto_desc">Lets the server handle routine approvals automatically; risky actions remain governed by backend rules</string>
-    <string name="conv_quick_control_permission_preset_custom">Custom</string>
-    <string name="conv_quick_control_permission_preset_custom_desc">Uses a custom permission or approval policy configured by the server</string>
     <string name="conv_quick_control_permission_switching">Updating permission mode…</string>
     <string name="conv_quick_control_permission_selected_cd">Selected</string>
+
+    <!-- 草稿权限恢复 -->
+    <string name="conv_draft_permission_recovery_notice">Message not sent. The preselected permission “%1$s” is unavailable.</string>
+    <string name="conv_draft_permission_recovery_action">Clear preselected permission</string>
+    <string name="conv_draft_permission_recovery_confirmation">Clearing “%1$s” keeps your message. Retry it manually to use the current permissions for this conversation.</string>
+    <string name="conv_draft_permission_recovery_confirm">Clear permission</string>
+    <string name="conv_draft_permission_recovery_failed">Could not clear the permission. Check that you are still in the original conversation and try again.</string>
 </resources>

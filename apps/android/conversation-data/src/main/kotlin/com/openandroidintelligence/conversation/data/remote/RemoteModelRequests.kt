@@ -84,5 +84,7 @@ internal fun parseModelCatalog(value: JsonValue): RemoteModelCatalog {
             SessionModelOption(key, model.text("name") ?: key.modelId, group.nonBlankText("name"))
         }
     }
-    return RemoteModelCatalog(models, efforts, (value.at("current") ?: value.at("default"))?.let(::parseSelection))
+    // 宿主可将未选模型明确置空，空值不应遮挡默认模型或使整个目录失效。
+    val selected = listOfNotNull(value.at("current"), value.at("default")).firstOrNull { it != JsonValue.JNull }
+    return RemoteModelCatalog(models, efforts, selected?.let(::parseSelection))
 }

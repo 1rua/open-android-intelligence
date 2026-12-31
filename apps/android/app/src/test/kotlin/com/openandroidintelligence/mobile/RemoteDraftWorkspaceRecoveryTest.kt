@@ -4,7 +4,11 @@ import android.app.Application
 import com.openandroidintelligence.conversation.components.noticeText
 import com.openandroidintelligence.conversation.data.remote.RemoteModelSelection
 import com.openandroidintelligence.conversation.remote.ModelKey
+import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.state.Loadable
+import com.openandroidintelligence.conversation.state.SavedFailedDraftCreation
+import com.openandroidintelligence.conversation.state.SavedSubmission
+import com.openandroidintelligence.conversation.state.WorkbenchCheckpoint
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.ACP_SESSION
@@ -12,7 +16,9 @@ import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.PRIMARY
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.TEST_TIMEOUT
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.obj
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.text
+import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -61,6 +67,8 @@ class RemoteDraftWorkspaceRecoveryTest : RemoteRuntimeRedesignTestSupport() {
         configureDirectoryHost()
         openPrimary("pi", ACP_SESSION)
         val controller = requireNotNull(runtime.controller.value)
+        // 先等原会话的历史加载结束，避免后台刷新与测试切换新草稿交错。
+        withTimeout(TEST_TIMEOUT) { controller.state.first { it.historyHydrated } }
         controller.createThread()
         controller.editDraft(message)
         controller.sendDraft()
@@ -71,7 +79,7 @@ class RemoteDraftWorkspaceRecoveryTest : RemoteRuntimeRedesignTestSupport() {
         val notice = context.noticeText(requireNotNull(state.notice))
         assertFalse(notice, notice.contains("CURSOR_PATH_NOT_ALLOWED"))
         val retry = requireNotNull(runtime.rejectedDraft(controller, state))
-        runtime.reopenDraft(retry, path).finish()
+        assertNull(withTimeout(TEST_TIMEOUT) { runtime.reopenDraft(retry, path) })
         val restored = requireNotNull(runtime.controller.value)
         assertNotSame(controller, restored)
         assertEquals(path, runtime.workspaceContext.value.activeWorkspace?.workspaceId)
@@ -83,7 +91,12 @@ class RemoteDraftWorkspaceRecoveryTest : RemoteRuntimeRedesignTestSupport() {
         assertEquals("pi", register.args.text("backend"))
         assertEquals(path, register.args.text("path"))
         restored.sendDraft()
-        withTimeout(TEST_TIMEOUT) { sent.await() }
+        withTimeout(TEST_TIMEOUT) {
+            sent.await()
+            restored.state.first { state ->
+                (state.timeline as? Loadable.Ready)?.value.orEmpty().any { it.messageStatus == AgentMessageStatus.DELIVERED }
+            }
+        }
         assertEquals(listOf("/pi", path), calls.filter { it.endpoint == "session/new" }.map { it.args.text("cwd") })
         assertEquals(1, calls.count { it.endpoint == "session/prompt" })
     }
@@ -94,17 +107,62 @@ class RemoteDraftWorkspaceRecoveryTest : RemoteRuntimeRedesignTestSupport() {
         configureDirectoryHost { started.complete(Unit); release.await() }
         openPrimary("pi", ACP_SESSION)
         val controller = requireNotNull(runtime.controller.value)
+        // 先等原会话的历史加载结束，避免后台刷新与测试切换新草稿交错。
+        withTimeout(TEST_TIMEOUT) { controller.state.first { it.historyHydrated } }
         controller.createThread()
         controller.editDraft(message)
         controller.sendDraft()
         val state = withTimeout(TEST_TIMEOUT) { controller.state.first { it.notice?.contains("PATH_NOT_ALLOWED") == true } }
-        val job = runtime.reopenDraft(requireNotNull(runtime.rejectedDraft(controller, state)), path)
+        val retry = requireNotNull(runtime.rejectedDraft(controller, state))
+        val job = async { runtime.reopenDraft(retry, path) }
         withTimeout(TEST_TIMEOUT) { started.await() }
         controller.editDraft("新的内容")
         release.complete(Unit)
-        job.finish()
+        assertNull(withTimeout(TEST_TIMEOUT) { job.await() })
         assertSame(controller, runtime.controller.value)
         assertEquals("新的内容", controller.state.value.draft)
+        assertFalse(sent.isCompleted)
+    }
+
+    @Test fun `更换目录不能占用尚未恢复的失败原稿`() = verifySavedSubmission { draft ->
+        copy(failedDraftCreations = listOf(SavedFailedDraftCreation(draft, errorCode = "CREATE_REJECTED")))
+    }
+
+    @Test fun `更换目录不能占用待校验的首发原稿`() = verifySavedSubmission { draft ->
+        copy(pendingSubmissions = listOf(draft))
+    }
+
+    @Test fun `更换目录不能占用尚未绑定创建号的首发原稿`() = verifySavedSubmission { draft ->
+        copy(submission = draft)
+    }
+
+    private fun verifySavedSubmission(restore: WorkbenchCheckpoint.(SavedSubmission) -> WorkbenchCheckpoint) = runBlocking {
+        existing = true
+        configureDirectoryHost()
+        openPrimary("pi", ACP_SESSION)
+        runtime.hydrateWorkspaces().finish()
+        val target = runtime.workspaceContext.value.workspaces.single { it.path == path }
+        val destination = runtime.conversationScope(target.endpoint.key)
+        val mirror = EncryptedConversationMirror(context, destination, key)
+        // 目标目录从未在当前进程打开，只有磁盘上未绑定会话的首发原稿。
+        try {
+            val saved = WorkbenchCheckpoint(emptyList(), null, "", emptyList(), emptyMap(), "", 0L,
+                emptyList(), null, emptySet(), emptySet())
+            mirror.saveCheckpoint(saved.restore(SavedSubmission("目标原稿", emptyList(), 1L, null, "cm_target")))
+        } finally {
+            mirror.closeStore()
+        }
+        val controller = requireNotNull(runtime.controller.value)
+        // 先等原会话的历史加载结束，避免后台刷新与测试切换新草稿交错。
+        withTimeout(TEST_TIMEOUT) { controller.state.first { it.historyHydrated } }
+        controller.createThread()
+        controller.editDraft(message)
+        controller.sendDraft()
+        val state = withTimeout(TEST_TIMEOUT) { controller.state.first { it.notice?.contains("PATH_NOT_ALLOWED") == true } }
+        val retry = requireNotNull(runtime.rejectedDraft(controller, state))
+        assertEquals("WORKSPACE_DRAFT_CONFLICT", withTimeout(TEST_TIMEOUT) { runtime.reopenDraft(retry, path) })
+        assertSame(controller, runtime.controller.value)
+        assertEquals(message, controller.state.value.draft)
         assertFalse(sent.isCompleted)
     }
 
@@ -129,10 +187,11 @@ class RemoteDraftWorkspaceRecoveryTest : RemoteRuntimeRedesignTestSupport() {
         controller.editDraft(message)
         controller.sendDraft()
         val state = withTimeout(TEST_TIMEOUT) { controller.state.first { it.notice?.contains("PATH_NOT_ALLOWED") == true } }
-        runtime.reopenDraft(requireNotNull(runtime.rejectedDraft(controller, state)), path).finish()
+        val retry = requireNotNull(runtime.rejectedDraft(controller, state))
+        assertEquals("WORKSPACE_DRAFT_CONFLICT", withTimeout(TEST_TIMEOUT) { runtime.reopenDraft(retry, path) })
         assertEquals("/pi", runtime.workspaceContext.value.activeWorkspace?.workspaceId)
         assertEquals(message, controller.state.value.draft)
-        assertEquals("WORKSPACE_DRAFT_CONFLICT", runtime.agentConnection.value.errorCode)
+        assertNull(runtime.agentConnection.value.errorCode)
         assertFalse(sent.isCompleted)
     }
 

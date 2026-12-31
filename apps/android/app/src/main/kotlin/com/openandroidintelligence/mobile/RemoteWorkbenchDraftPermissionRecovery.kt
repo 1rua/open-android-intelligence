@@ -1,8 +1,11 @@
 package com.openandroidintelligence.mobile
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -31,6 +34,7 @@ import com.openandroidintelligence.conversation.ports.PendingDeliveryState
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.state.WorkbenchUiState
+import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.resources.R as UiR
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -41,9 +45,7 @@ import kotlinx.coroutines.launch
 private data class DraftPermissionRecovery(val id: String, val navigation: Long, val preset: String) {
     fun owns(runtime: RemoteRuntime, controller: WorkbenchController, repository: RemoteConversationRepository): Boolean {
         val state = controller.state.value
-        return runtime.controller.value === controller && runtime.repository === repository &&
-            runtime.channel === repository.carrier.channel && runtime.hotRepository?.isOnline == true &&
-            !runtime.hasPendingNetworkLoss() && runtime.activeThreadRef?.get() == id &&
+        return runtime.ownsDraftRecovery(controller, repository) && runtime.activeThreadRef?.get() == id &&
             state.timelineRequestEpoch == navigation && state.failedDraftPermission() == this
     }
 }
@@ -74,7 +76,7 @@ internal fun RemoteWorkbenchDraftPermissionRecovery(runtime: RemoteRuntime, cont
     val target = recovery ?: return
     val repository = runtime.repository ?: return
     key(repository, target) {
-        DraftPermissionRecoveryAction(target, checkAvailable = {
+        DraftPermissionRecoveryAction(runtime, target, checkAvailable = {
             target.owns(runtime, controller, repository) && repository.hasFailedDraftPermission(target.id, target.preset)
         }, onDiscard = {
             repository.discardFailedDraftPermission(target.id, target.preset) {
@@ -86,58 +88,80 @@ internal fun RemoteWorkbenchDraftPermissionRecovery(runtime: RemoteRuntime, cont
 
 @Composable
 private fun DraftPermissionRecoveryAction(
+    runtime: RemoteRuntime,
     target: DraftPermissionRecovery,
     checkAvailable: suspend () -> Boolean,
     onDiscard: suspend () -> Boolean,
 ) {
     var visible by remember { mutableStateOf(false) }
     var dialog by remember { mutableStateOf(false) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
-    LaunchedEffect(Unit) {
-        visible = permissionRecoveryAttempt(checkAvailable) ?: true
+    LaunchedEffect(runtime) {
+        // 旧失败回执会留在时间线，手动改选收到确认后以原预选是否仍存在为准。
+        runtime.quickControlState.map { it.snapshot.permission }.distinctUntilChanged().collect { permission ->
+            if (permission?.busy != true) {
+                visible = permissionRecoveryAttempt(checkAvailable) ?: true
+                if (!visible) dialog = false
+            }
+        }
     }
     if (!visible) return
     Surface(color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Text(stringResource(UiR.string.draft_permission_recovery_notice, target.preset))
-            TextButton(onClick = { dialog = true }) { Text(stringResource(UiR.string.draft_permission_recovery_action)) }
+            Text(stringResource(UiR.string.conv_draft_permission_recovery_notice, target.preset))
+            TextButton(onClick = { dialog = true }) { Text(stringResource(UiR.string.conv_draft_permission_recovery_action)) }
         }
     }
     if (dialog) {
-        fun close() {
-            if (busy) return
-            dialog = false
-            error = false
+        DraftPermissionConfirmation(target.preset, dismiss = { dialog = false }) {
+            val changed = permissionRecoveryAttempt(onDiscard)
+            // 改选回执和旧弹窗点击可能在同一帧交错。只在仍有待处理预选时保留错误。
+            val cleared = changed == true || changed == false && permissionRecoveryAttempt(checkAvailable) == false
+            if (cleared) {
+                dialog = false
+                visible = false
+            }
+            cleared
         }
-        AlertDialog(
-            onDismissRequest = ::close,
-            title = { Text(stringResource(UiR.string.draft_permission_recovery_action)) },
-            text = {
-                Column {
-                    Text(stringResource(UiR.string.draft_permission_recovery_confirmation, target.preset))
-                    if (error) Text(stringResource(UiR.string.draft_permission_recovery_failed))
-                }
-            },
-            dismissButton = { TextButton(enabled = !busy, onClick = ::close) { Text(stringResource(UiR.string.common_action_cancel)) } },
-            confirmButton = {
-                TextButton(enabled = !busy, onClick = {
-                    busy = true
-                    scope.launch {
-                        val result = permissionRecoveryAttempt(onDiscard)
-                        busy = false
-                        if (result == true) {
-                            close()
-                            visible = false
-                        } else {
-                            error = true
-                        }
-                    }
-                }) { Text(stringResource(UiR.string.draft_permission_recovery_confirm)) }
-            },
-        )
     }
+}
+
+@Composable
+private fun DraftPermissionConfirmation(preset: String, dismiss: () -> Unit, discard: suspend () -> Boolean) {
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    AlertDialog(
+        onDismissRequest = { if (!busy) dismiss() },
+        title = { Text(stringResource(UiR.string.conv_draft_permission_recovery_action)) },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+            ) {
+                Text(stringResource(UiR.string.conv_draft_permission_recovery_confirmation, preset))
+                if (error) {
+                    Text(
+                        stringResource(UiR.string.conv_draft_permission_recovery_failed),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        dismissButton = { TextButton(enabled = !busy, onClick = dismiss) { Text(stringResource(UiR.string.common_action_cancel)) } },
+        confirmButton = {
+            TextButton(enabled = !busy, onClick = {
+                busy = true
+                scope.launch {
+                    try {
+                        error = !discard()
+                    } finally {
+                        busy = false
+                    }
+                }
+            }) { Text(stringResource(UiR.string.conv_draft_permission_recovery_confirm)) }
+        },
+    )
 }
 
 private suspend fun permissionRecoveryAttempt(action: suspend () -> Boolean): Boolean? = try {

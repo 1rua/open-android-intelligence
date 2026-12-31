@@ -211,11 +211,17 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     /** 隔离历史不会通过宿主的会话控制权限检查，也不会接管现有会话。 */
     internal suspend fun draftHistoryMetadata(workspace: RemoteWorkspace, sessionId: String): JsonValue {
         requireWorkspaceConnection(workspace)
-        val params = obj("sessionId" to sessionId, "backend" to backend, "workspacePath" to workspace.path, "maxMessages" to 1)
+        // 旧宿主严格拒绝未声明的字段。工作区校验与历史分页分别按协商能力启用。
+        val fields = mutableListOf<Pair<String, Any>>("sessionId" to sessionId, "backend" to backend)
+        if (ACP_SESSION_TOOLS in channel.capabilities) fields += "workspacePath" to workspace.path
+        if ("agent.acp.history.page.v1" in channel.capabilities) fields += "maxMessages" to 1
+        val params = obj(*fields.toTypedArray())
         val result = RemoteCommandCatalog.checkedReply(call("dsh/sessionHistory", params,
             transfer = "agent.acp.transfer.v1" in channel.capabilities))
         result.requiredArray("events")
-        return obj("commands" to result.at("commands"), "models" to result.at("models"), "modes" to result.at("modes"))
+        // 只缓存目录元数据，避免把旧会话正文带入草稿。
+        val metadata = RemoteCommandCatalog.fields + setOf("models", "modes")
+        return JsonValue.JObject(result.objectValue().fields.filter { it.first in metadata })
     }
 
     internal suspend fun draftHistoryPermission(value: JsonValue): SessionPermissionState? {
@@ -313,7 +319,8 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     /** 未加载的会话可能只返回空缓存。与发送、权限切换复用加载，拒绝后不尝试派发。 */
     internal suspend fun prepareCommands(sessionId: String, selected: () -> Boolean): Boolean {
         val methods = negotiateMethods()
-        if (!methods.loadSession || methods.sessionCommands != true || !selected()) return false
+        // 仅声明加载能力的旧宿主也可试读命令。显式缺少命令方法时不加载。
+        if (!methods.loadSession || methods.sessionCommands == false || !selected()) return false
         loadSelectedSession(sessionId, selected)
         return true
     }
@@ -381,10 +388,12 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         val order = catalog.beginRead()
         suspend fun query(): AgentCommandCatalog {
             val response = call(ACP_SESSION_COMMANDS, obj("sessionId" to sessionId, "backend" to backend))
-            return RemoteCommandCatalog.decode(RemoteCommandCatalog.checkedReply(response))
+            return catalog.recordQuery(order, RemoteCommandCatalog.checkedReply(response))
         }
-        val queried = if (methods?.sessionCommands == true) query() else RemoteCommandCatalog.optional(ACP_SESSION_COMMANDS, ::query)
-        return catalog.recordQuery(order, queried)
+        if (methods?.sessionCommands == true) return query()
+        // 旧宿主可能缺少命令方法，仍可沿用本会话已收到的目录。
+        RemoteCommandCatalog.optional(ACP_SESSION_COMMANDS, ::query)
+        return catalog.snapshots.value
     }
 
     override fun commandAnnouncements(workspace: RemoteWorkspace): Flow<RemoteCommandAnnouncement> {

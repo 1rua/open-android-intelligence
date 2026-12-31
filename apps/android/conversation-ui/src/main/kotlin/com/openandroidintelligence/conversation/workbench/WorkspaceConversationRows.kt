@@ -23,7 +23,6 @@ import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
@@ -316,7 +315,7 @@ internal fun WorkspaceThreadRow(
             { Icon(Icons.Default.DragHandle, contentDescription = null, tint = iconColor, modifier = Modifier.size(Dimensions.SmallIcon)) }
         } else null,
         trailingContent = if (showManageMenu) {
-            { WorkspaceThreadManageMenu(title, thread.archived, busy, canRename, canArchive, canDelete, onRename, onArchive, onDelete) }
+            { ConversationRowManageMenu(thread, busy, canRename, canArchive, canDelete, onRename, onArchive, onDelete) }
         } else null,
         colors = colors,
         modifier = modifier
@@ -337,46 +336,6 @@ private fun buildWorkspaceThreadDetails(
     if (archived) stringResource(UiR.string.conv_browser_filter_archived) else null,
     relativeTime.takeIf { it.isNotEmpty() },
 )
-
-@Composable
-private fun WorkspaceThreadManageMenu(
-    title: String,
-    archived: Boolean,
-    busy: Boolean,
-    canRename: Boolean,
-    canArchive: Boolean,
-    canDelete: Boolean,
-    onRename: () -> Unit,
-    onArchive: () -> Unit,
-    onDelete: () -> Unit,
-) {
-    var menu by remember { mutableStateOf(false) }
-    Box {
-        IconButton(onClick = { menu = true }) {
-            Icon(Icons.Default.MoreVert, contentDescription = stringResource(UiR.string.conv_browser_item_manage_cd, title), modifier = Modifier.size(Dimensions.SmallIcon))
-        }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            if (canRename) {
-                DropdownMenuItem(text = { Text(stringResource(UiR.string.conv_browser_menu_rename)) }, onClick = { menu = false; onRename() })
-            }
-            if (canArchive) {
-                DropdownMenuItem(
-                    text = { Text(stringResource(if (archived) UiR.string.conv_browser_menu_unarchive else UiR.string.conv_browser_menu_archive)) },
-                    enabled = !busy,
-                    onClick = { menu = false; onArchive() },
-                )
-            }
-            if (canDelete) {
-                DropdownMenuItem(
-                    text = { Text(stringResource(UiR.string.conv_browser_menu_delete), color = MaterialTheme.colorScheme.error) },
-                    enabled = !busy,
-                    onClick = { menu = false; onDelete() },
-                )
-            }
-            if (busy) ManagementHint(canArchive, canDelete)
-        }
-    }
-}
 
 @Composable
 internal fun WorkspaceRenameDeleteDialogs(

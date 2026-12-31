@@ -132,6 +132,9 @@ internal suspend fun RemoteRuntime.openWorkspaceDraft(
         if (switchGeneration.get() != ticket) return
         if (workspaceContext.value.activeWorkspace == key && failure is Exception) {
             handleInPlaceReconnectFailure(failure, workspace, ticket)
+        } else if (transfer != null && controller.value != null) {
+            // 切换尚未完成，目录冲突等失败只交回原草稿弹窗。发布后断线仍走正常重连。
+            throw failure
         } else fail(failure)
     }) {
         activateWorkspaceDraft(account, workspace, ticket, transfer)

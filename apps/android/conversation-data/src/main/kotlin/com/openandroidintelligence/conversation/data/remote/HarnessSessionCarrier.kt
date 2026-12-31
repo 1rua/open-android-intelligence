@@ -68,18 +68,18 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin), channel.scope.accountId,
         channel.scope.hostDeviceId, BackendId(backend), id), name, EndpointAvailability.AVAILABLE)
 
-    override suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest): RemoteSessionPage {
-        if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
-        val baseline = workspaceBaseline()
-        val allowed = baseline.workspaceRows().firstOrNull { it.endpoint.key == workspace.endpoint.key }?.sessionIds
-            ?: throw RemoteSessionException("REMOTE_WORKSPACE_NOT_FOUND")
-        // 归档登记属于工作区基线，会话摘要可能只有标题。
-        val archived = if (supportsArchive) baseline.sessionIds("archivedSessionIds") else null
-        val rows = refreshSessionRows().workspaceSessions(allowed, archived)
-        return RemoteSessionPage(rows)
+    internal suspend fun workspaceDirectory() = workspaceBaseline().let { baseline ->
+        HarnessWorkspaceDirectory(baseline.workspaceRows(), if (supportsArchive) baseline.sessionIds("archivedSessionIds") else null)
     }
 
-    private suspend fun refreshSessionRows(): List<JsonValue> = sessionRowsLock.withLock {
+    override suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest): RemoteSessionPage {
+        if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
+        val directory = workspaceDirectory()
+        val allowed = directory.members(workspace)
+        return RemoteSessionPage(refreshSessionRows().workspaceSessions(allowed, directory.archived))
+    }
+
+    internal suspend fun refreshSessionRows(): List<JsonValue> = sessionRowsLock.withLock {
         // 先保存完整目录，工作区过滤不会影响子会话归属和团队运行状态的核对。
         wire.readHarnessSessionDirectory(supportsArchive).also { cachedSessionRows = it }
     }
@@ -136,16 +136,15 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         return projection
     }
 
-    override suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot {
-        val projection = requestProjections(sessionId)
-        val snapshot = parseHarnessQuickControl(projection.at("values"))
+    override suspend fun readQuickControlSnapshot(sessionId: String) = readQuickControl(sessionId, fillOptions = true)
+
+    private suspend fun readQuickControl(sessionId: String, fillOptions: Boolean): SessionQuickControlSnapshot {
+        val snapshot = parseHarnessQuickControl(requestProjections(sessionId).at("values"))
         val permission = snapshot.permission?.let { current ->
-            // 内嵌会话目录优先，补查期间到达的控制更新不能被全局目录覆盖。
-            if (!current.supported || current.optionsReported) retainPermissionOptions(sessionId, current)
-            else {
-                readPermissionOptions(sessionId)
-                retainPermissionOptions(sessionId, current)
-            }
+            // 切换回执仅保留本次回读的目录，旧缓存不能盖过切换期间收到的会话数据。
+            if (!fillOptions && !current.optionsReported) return@let current
+            if (current.supported && !current.optionsReported) readPermissionOptions(sessionId)
+            retainPermissionOptions(sessionId, current)
         }
         val rows = readQuickControlSessionRows()
         return snapshot.copy(permission = permission, agentTeam = enrichTeam(sessionId, snapshot.agentTeam, rows))
@@ -199,7 +198,7 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
             }
             "todos" -> RemoteQuickControlUpdate.TasksUpdated(parseHarnessTaskItems(value))
             "agentTeam" -> RemoteQuickControlUpdate.AgentTeamUpdated(enrichTeam(sessionId, parseHarnessAgentTeam(value), cachedSessionRows))
-            "permissions" -> RemoteQuickControlUpdate.PermissionUpdated(retainPermissionOptions(sessionId, parseHarnessPermission(value)))
+            "permissions" -> RemoteQuickControlUpdate.PermissionUpdated(controlPermission(sessionId, value))
             else -> null
         }
     }
@@ -238,11 +237,7 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
             row.flag("running") == true, row.harnessTimestamp("updatedAt"), canFollow = true)
     }
 
-    private fun enrichTeam(
-        sessionId: String,
-        team: AgentTeamSnapshot?,
-        rows: List<JsonValue>,
-    ): AgentTeamSnapshot? {
+    private fun enrichTeam(sessionId: String, team: AgentTeamSnapshot?, rows: List<JsonValue>): AgentTeamSnapshot? {
         val owner = rows.firstOrNull { it.text("sessionId") == sessionId }
         val isRoot = owner?.text("parentSessionId") == null && owner?.text("origin") != "subagent"
         val canToggle = isRoot && SessionCapability.AGENT_TEAMS in capabilities
@@ -277,11 +272,11 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
                 RemoteDeliveryOutcome.REJECTED)
             else -> throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
         }
-        val permission = readQuickControlSnapshot(sessionId).permission ?: SessionPermissionState(supported = true)
+        val permission = readQuickControl(sessionId, fillOptions = false).permission ?: SessionPermissionState(supported = true)
         // 命令执行成功只表示已处理，优先采用投影回读，再看明确的当前值。
         val confirmed = permission.currentPreset ?: result.nonBlankText("currentValue") ?: result.nonBlankText("permissionPreset")
-            ?: throw RemoteSessionException("REMOTE_PERMISSION_NOT_CONFIRMED")
-        return permission.copy(currentPreset = confirmed)
+            ?: throw RemotePermissionNotConfirmed(permission)
+        return permission.copy(currentPreset = confirmed, currentReported = true)
     }
 
     private suspend fun requirePermissionOption(sessionId: String, preset: String) {
@@ -293,14 +288,17 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         }
     }
 
-    private fun retainPermissionOptions(sessionId: String, permission: SessionPermissionState?): SessionPermissionState? {
+    private fun controlPermission(id: String, value: JsonValue): SessionPermissionState? {
+        if (value == JsonValue.JNull) permissionOptionsBySession[id] = emptyList()
+        return retainPermissionOptions(id, parseHarnessPermission(value))
+    }
+
+    /** 会话快照和控制流共用已确认的目录。写入校验也必须看到撤销。 */
+    fun retainPermissionOptions(id: String, permission: SessionPermissionState?): SessionPermissionState? {
         if (permission == null) return null
-        if (permission.optionsReported) {
-            permissionOptionsBySession[sessionId] = permission.options
-            return permission
-        }
-        val options = permissionOptionsBySession[sessionId] ?: return permission
-        return permission.copy(options = options, optionsReported = true)
+        if (permission.optionsReported) permissionOptionsBySession[id] = permission.options
+        val options = permissionOptionsBySession[id] ?: return permission
+        return if (permission.optionsReported) permission else permission.copy(options = options, optionsReported = true)
     }
 
     private suspend fun <T> optionalHarnessEndpoint(call: suspend () -> T): T? = try {

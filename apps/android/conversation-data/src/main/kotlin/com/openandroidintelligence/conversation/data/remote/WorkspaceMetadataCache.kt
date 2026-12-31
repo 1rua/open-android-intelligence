@@ -29,13 +29,12 @@ class WorkspaceMetadataCache {
 }
 
 internal data class DraftSelection(
-    val model: RemoteModelSelection? = null,
-    val permission: String? = null,
+    val settings: RemoteDraftSettings.Selection = RemoteDraftSettings.Selection(null, null),
     val revision: Long = 0,
     val creating: Boolean = false,
     val creationId: String? = null,
 ) {
-    val hasChoice get() = model != null || permission != null
+    val hasChoice get() = !settings.complete
 }
 
 /** 工作区只共享目录与显式预选，不共享会话的运行状态、任务或团队。 */
@@ -89,12 +88,14 @@ class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcC
 
     // 已有会话的选择只属于原会话。草稿可复用全部目录，但不能把旧权限伪装成新会话的授权。
     val draftModels: RemoteModelCatalog?
-        get() = cachedDraftModels?.let { it.copy(selected = draft.value.model ?: it.selected) }
+        get() = cachedDraftModels?.let { it.copy(selected = draft.value.settings.model ?: it.selected) }
 
     val draftPermission: SessionPermissionState?
         get() = draft.value.let { selection ->
-            permissionState.value?.copy(currentPreset = selection.permission, busy = selection.creating,
-                followBackendDefault = selection.permission == null)
+            // 旧宿主预设等待确认，不能把同名原生权限显示为已选中。
+            val choice = selection.settings
+            permissionState.value?.copy(currentPreset = choice.permission.takeUnless { choice.legacyAcpPreset },
+                busy = selection.creating, followBackendDefault = choice.permission == null)
         }
 
     val creatingDraft: Boolean get() = draft.value.creating
@@ -103,12 +104,14 @@ class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcC
     val hasReservedDraft: Boolean get() = draft.value.let { it.creating || it.hasChoice || it.creationId != null }
 
     fun selectDraftModel(selection: RemoteModelSelection) {
-        draft.update { if (it.creating) it else it.copy(model = selection) }
+        draft.update { if (it.creating) it else it.copy(settings = it.settings.copy(model = selection)) }
     }
 
     fun selectDraftPermission(preset: String) {
         if (draftPermission?.options?.none { it.value == preset } != false) return
-        draft.update { if (it.creating) it else it.copy(permission = preset) }
+        draft.update {
+            if (it.creating) it else it.copy(settings = RemoteDraftSettings.Selection(it.settings.model, preset))
+        }
     }
 
     /** 进入草稿时即分代。切回未发送的草稿保留其选项，已派发的旧草稿不得迟到回填。 */

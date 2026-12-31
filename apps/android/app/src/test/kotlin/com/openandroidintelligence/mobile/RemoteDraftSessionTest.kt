@@ -146,7 +146,7 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         }
     }
     @Test fun `ACP 草稿复用命令和模型选项且无权限目录时首发跳过空历史`() = runBlocking {
-        connection.primaryCapabilities = setOf("agent.acp.v1", "agent.acp.pi.v1")
+        connection.primaryCapabilities = setOf("agent.acp.v1", "agent.acp.pi.v1", "agent.acp.session.tools.v1", "agent.acp.history.page.v1")
         verifyFirstMessage("pi", ACP_SESSION, "session/new", "session/prompt")
         val calls = connection.channel(PRIMARY).calls
         assertEquals(created, calls.single { it.endpoint == "dsh/selectModel" }.args.text("sessionId"))

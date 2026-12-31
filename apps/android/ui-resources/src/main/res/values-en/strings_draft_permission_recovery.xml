@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="draft_permission_recovery_notice">Message not sent. The preselected permission “%1$s” is unavailable.</string>
-    <string name="draft_permission_recovery_action">Clear preselected permission</string>
-    <string name="draft_permission_recovery_confirmation">Clearing “%1$s” keeps your message. Retry it manually to use the current permissions for this conversation.</string>
-    <string name="draft_permission_recovery_confirm">Clear permission</string>
-    <string name="draft_permission_recovery_failed">Could not clear the permission. Check that you are still in the original conversation and try again.</string>
-</resources>

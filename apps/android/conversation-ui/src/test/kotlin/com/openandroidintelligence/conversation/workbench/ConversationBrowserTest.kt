@@ -29,6 +29,34 @@ import org.junit.Test
 class ConversationBrowserTest {
     @get:Rule val compose = createComposeRule()
 
+    @org.robolectric.annotation.Config(qualifiers = "zh-rCN-w320dp-h891dp-420dpi")
+    @Test fun `普通会话菜单断开后关闭未提交的改名框`() = verifyRenameClosed(false)
+    @org.robolectric.annotation.Config(qualifiers = "zh-rCN-w320dp-h891dp-420dpi")
+    @Test fun `工作区菜单断开后关闭未提交的改名框`() = verifyRenameClosed(true)
+
+    private fun verifyRenameClosed(grouped: Boolean) {
+        val online = mutableStateOf(true)
+        val rows = Loadable.Ready(listOf(thread("a", "Alpha", 1)))
+        val group = WorkspaceConversationGroup(workspaceKey = "ws", title = "工作区", subtitle = "/work", isActive = true, threads = rows)
+        val menu = WorkspaceMenuState(groups = listOf(group))
+        compose.setContent {
+            MaterialTheme {
+                if (grouped) {
+                    WorkspaceConversationBrowser(menu, "a", {}, {}, {}, managementSupported = true, online = online.value)
+                } else {
+                    ConversationBrowser(rows, "a", {}, {}, {}, managementSupported = true, online = online.value)
+                }
+            }
+        }
+        compose.onNodeWithContentDescription("管理会话 Alpha").performClick()
+        compose.onNodeWithText("重命名对话").performClick()
+        compose.onNodeWithText("对话标题").assertIsDisplayed()
+        compose.runOnIdle { online.value = false }
+        compose.onNodeWithText("对话标题").assertDoesNotExist()
+        compose.runOnIdle { online.value = true }
+        compose.onNodeWithText("对话标题").assertDoesNotExist()
+    }
+
     @Test
     fun emptyTitlesRemainSearchableByTheirDisplayedNameWithoutChangingStoredTitles() {
         val rows = listOf(thread("empty", "", 1), thread("named", "用户标题", 2))
@@ -271,7 +299,7 @@ class ConversationBrowserTest {
     @Test
     // Robolectric dialogs with editable text loop above its default 320dp width:
     // https://github.com/robolectric/robolectric/issues/8460
-    @org.robolectric.annotation.Config(qualifiers = "w320dp-h891dp-420dpi")
+    @org.robolectric.annotation.Config(qualifiers = "zh-rCN-w320dp-h891dp-420dpi")
     fun folderCreateRenameAssignmentAndDeleteReachTheirCallbacks() {
         val organization = mutableStateOf(ConversationOrganization())
         val calls = mutableListOf<String>()

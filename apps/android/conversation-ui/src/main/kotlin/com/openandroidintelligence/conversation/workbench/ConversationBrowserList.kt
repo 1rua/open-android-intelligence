@@ -182,6 +182,10 @@ fun ConversationBrowser(
     var query by browser.query
     val filter = browser.filter.value ?: selectedFolderId?.let { FOLDER_PREFIX + it } ?: ALL_THREADS
     val dialogs = remember { ConversationBrowserDialogState() }
+    // 远端改名失效时保留本机文件夹和搜索状态。
+    LaunchedEffect(managementSupported, online, renameSupported) {
+        if (!managementSupported || !online || !renameSupported) dialogs.renameThread = null
+    }
     val drag = remember(browser.scroll) { ConversationDragState(browser.scroll) }
     val folderId = filter.takeIf { it.startsWith(FOLDER_PREFIX) }?.removePrefix(FOLDER_PREFIX)
     val selectedFolder = organization.folders.firstOrNull { it.folderId == folderId }

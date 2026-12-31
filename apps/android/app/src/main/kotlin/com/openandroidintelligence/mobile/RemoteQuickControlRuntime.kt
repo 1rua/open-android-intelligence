@@ -2,6 +2,7 @@ package com.openandroidintelligence.mobile
 
 import android.util.Log
 import com.openandroidintelligence.conversation.data.remote.RemoteConversationRepository
+import com.openandroidintelligence.conversation.data.remote.RemotePermissionNotConfirmed
 import com.openandroidintelligence.conversation.data.remote.RemoteQuickControlUpdate
 import com.openandroidintelligence.conversation.data.remote.RemoteSessionCarrier
 import com.openandroidintelligence.conversation.data.remote.WorkspaceMetadata
@@ -138,7 +139,8 @@ internal class RemoteQuickControlRuntime(
             if (active.carrier !== carrier || active.conversationId != id) return
             val state = mutableState.value
             active.observedFields += Field.PERMISSION
-            mutableState.value = state.copy(snapshot = state.snapshot.copy(permission = permission))
+            val updated = permission.withMissingOptions(state.snapshot.permission.reportedOptions)
+            mutableState.value = state.copy(snapshot = state.snapshot.copy(permission = updated))
         }
     }
 
@@ -161,7 +163,7 @@ internal class RemoteQuickControlRuntime(
             val next = transform(previous)
             val permission = next.snapshot.permission
             if (permission != previous.snapshot.permission && permission?.busy != true) {
-                candidate.repo.metadata.rememberPermission(permission)
+                candidate.repo.metadata.rememberPermission(permission ?: SessionPermissionState(optionsReported = true))
             }
             mutableState.value = next
         }
@@ -192,12 +194,11 @@ internal class RemoteQuickControlRuntime(
             update(active) { state ->
                 val seen = active.observedFields
                 val current = state.snapshot
-                val options = initial.permission?.takeIf { it.supported }?.options.orEmpty()
                 state.copy(snapshot = current.copy(
                     tasks = if (Field.TASKS in seen) current.tasks else initial.tasks,
                     agentTeam = if (Field.TEAM in seen) current.agentTeam else initial.agentTeam,
                     permission = if (Field.PERMISSION !in seen) initial.permission else current.permission
-                        .withMissingOptions(options).retainHarnessCurrent(active.carrier, initial.permission),
+                        .withMissingOptions(initial.permission.reportedOptions).retainHarnessCurrent(active.carrier, initial.permission),
                 ))
             }
         }
@@ -213,7 +214,7 @@ internal class RemoteQuickControlRuntime(
             } == true
         }
         if (!synchronized(lock) { ownsBindingLocked(active) }) return@readQuickControl
-        val options = active.carrier.readPermissionOptions(active.nativeSessionId)
+        val options = active.carrier.readPermissionOptions(active.nativeSessionId).takeIf { it.isNotEmpty() }
         update(active) { state ->
             state.copy(snapshot = state.snapshot.copy(permission = state.snapshot.permission.withMissingOptions(options)))
         }
@@ -291,8 +292,10 @@ internal class RemoteQuickControlRuntime(
     ): SessionPermissionState? {
         if (current?.supported == false && !fromCarrier && incoming?.supported == true) return current
         if (!accepts(Field.PERMISSION, fromCarrier)) return current
-        val options = pendingServerPermission?.permission?.takeIf { it.optionsReported }?.options ?: current?.options.orEmpty()
-        val merged = incoming.withMissingOptions(options).retainHarnessCurrent(carrier, pendingServerPermission?.permission ?: current)
+        if (!fromCarrier) carrier.rememberProjectedOptions(nativeSessionId, incoming)
+        val pending = pendingServerPermission
+        val previous = if (pending != null) pending.permission else current
+        val merged = incoming.withMissingOptions(previous.reportedOptions).retainHarnessCurrent(carrier, previous)
         // 失败回调之后到达的状态只更新服务端事实，错误由下一次主动重试清除。
         if (current?.busy != true) return merged?.copy(error = merged.error ?: current?.error)
         pendingServerPermission = RemoteQuickControlUpdate.PermissionUpdated(merged)
@@ -399,25 +402,21 @@ internal class RemoteQuickControlRuntime(
 
     private fun selectBoundPermission(preset: String): Job = launchBound { active ->
         if (!beginPermissionSelection(active, preset)) return@launchBound
-        var confirmed: SessionPermissionState? = null
+        var readback: SessionPermissionState? = null
         var error: String? = null
         try {
-            handleRemoteFailure(onFailure = { error = permissionFailureText(it, errorCodeOf(it)) }) {
-                confirmed = active.repo.selectPermissionPreset(active.conversationId, preset)
+            handleRemoteFailure(onFailure = {
+                error = permissionFailureText(it, errorCodeOf(it))
+                readback = (it as? RemotePermissionNotConfirmed)?.readback
+            }) {
+                readback = active.repo.selectPermissionPreset(active.conversationId, preset)
             }
         } finally {
             // 成功采用回执，失败或取消恢复最新推送，并保留切换期间补齐的目录。
             update(active) { state ->
                 val pending = active.pendingServerPermission
                 active.pendingServerPermission = null
-                val current = state.snapshot.permission
-                val reported = confirmed ?: if (pending != null) pending.permission else current
-                val newDirectory = pending?.permission?.takeIf { it.optionsReported }
-                val permission = if (newDirectory != null && reported != null) {
-                    reported.copy(options = newDirectory.options, optionsReported = true)
-                } else reported.withMissingOptions(current?.options.orEmpty())
-                val result = permission?.copy(busy = false, error = error ?: permission.error)
-                state.copy(snapshot = state.snapshot.copy(permission = result), permissionError = error)
+                state.finishPermissionSelection(active.carrier, pending, readback, error)
             }
         }
     }

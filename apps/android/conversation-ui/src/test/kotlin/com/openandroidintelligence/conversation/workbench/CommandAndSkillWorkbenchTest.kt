@@ -79,11 +79,16 @@ class CommandAndSkillWorkbenchTest {
     @Test
     fun `编辑技能命令触发词时会刷新目录且词中美元符不触发`() = runTest {
         var catalogCalls = 0
+        var slashLoads = 0
         var shouldFail = false
         val controller = WorkbenchController(
             scope = backgroundScope,
             repository = RecordingGateway(),
             catalogRepository = object : AgentCommandCatalogRepository {
+                override suspend fun forInput(gatewayId: String, languageCode: String, conversationId: String?): AgentCommandCatalog {
+                    slashLoads++
+                    return get(gatewayId, languageCode)
+                }
                 override suspend fun get(gatewayId: String, languageCode: String): AgentCommandCatalog {
                     catalogCalls += 1
                     if (shouldFail) throw IOException("TEMP_CATALOG_DOWN")
@@ -108,6 +113,8 @@ class CommandAndSkillWorkbenchTest {
         runCurrent()
         assertEquals(2, catalogCalls)
 
+        assertEquals("已有技能时不为斜杠命令加载会话", 0, slashLoads)
+
         // 同一技能触发词继续补全不重复请求。
         controller.editDraft("\$t")
         runCurrent()
@@ -120,6 +127,7 @@ class CommandAndSkillWorkbenchTest {
         controller.editDraft("/plan \$")
         runCurrent()
         assertEquals(4, catalogCalls)
+        assertEquals(1, slashLoads)
 
         // 可重试失败状态下继续编辑尾部 `$` 会触发重试。
         shouldFail = true

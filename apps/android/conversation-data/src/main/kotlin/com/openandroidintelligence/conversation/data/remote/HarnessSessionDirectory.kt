@@ -9,6 +9,18 @@ internal fun JsonValue.sessionIds(field: String): Set<String> = requiredArray(fi
     it.stringValue() ?: throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
 }
 
+/** 归档登记和工作区成员必须来自同一次基线，会话摘要可能只有标题。 */
+internal class HarnessWorkspaceDirectory(val workspaces: List<RemoteWorkspace>, val archived: Set<String>?) {
+    fun members(workspace: RemoteWorkspace): Set<String> =
+        workspaces.firstOrNull { it.endpoint.key == workspace.endpoint.key }?.sessionIds
+            ?: throw RemoteSessionException("REMOTE_WORKSPACE_NOT_FOUND")
+
+    fun sessionRowsById(rows: List<JsonValue>): Map<String, RemoteSessionRow> {
+        val allowed = workspaces.flatMapTo(hashSetOf()) { it.sessionIds.orEmpty() }
+        return rows.workspaceSessions(allowed, archived).associateBy(RemoteSessionRow::id)
+    }
+}
+
 /** 保留当前工作区的根会话。旧宿主仅在会话摘要中提供归档状态。 */
 internal fun List<JsonValue>.workspaceSessions(allowed: Set<String>, archived: Set<String>?): List<RemoteSessionRow> =
     filter { it.text("sessionId") in allowed && it.text("parentSessionId") == null && it.text("origin") != "subagent" }

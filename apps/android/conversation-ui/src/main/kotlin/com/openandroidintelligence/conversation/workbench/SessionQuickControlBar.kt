@@ -4,8 +4,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -47,6 +51,7 @@ object SessionQuickControlTags {
     const val SUBAGENT_PREVIEW_BACK = "session_quick_control_subagent_preview_back"
 
     const val PERMISSION_ERROR = "session_quick_control_permission_error"
+    const val PERMISSION_ERROR_DISMISS = "session_quick_control_permission_error_dismiss"
     const val PERMISSION_BUSY = "session_quick_control_permission_busy"
 
     fun taskItem(id: String): String = "session_quick_control_task_$id"
@@ -71,6 +76,7 @@ data class SessionQuickControlUiState(
     val jobError: String? = null,
     val killingJobIds: Set<String> = emptySet(),
     val jobErrorsById: Map<String, String> = emptyMap(),
+    val permissionError: String? = null,
 )
 
 /** 快捷状态与控制栏操作回调。 */
@@ -144,6 +150,7 @@ fun SessionQuickControlBar(
         onCloseSheet = { activeSheet = null },
     )
 
+    if (!visibility.permission) PermissionFailureNotice(state.snapshot.permission?.error ?: state.permissionError)
     if (!visibility.anyVisible) return
 
     Column(
@@ -176,6 +183,24 @@ fun SessionQuickControlBar(
         state = state,
         callbacks = callbacks,
         onDismiss = { activeSheet = null },
+    )
+}
+
+/** 目录随操作一起撤回时，错误仍然可见且可关闭。 */
+@Composable
+private fun PermissionFailureNotice(error: String?) {
+    if (error.isNullOrBlank()) return
+    var dismissed by remember(error) { mutableStateOf(false) }
+    if (dismissed) return
+    InlineNoticeStrip(
+        text = error,
+        modifier = Modifier.padding(horizontal = Dimensions.TimelineHorizontal)
+            .heightIn(max = 120.dp).verticalScroll(rememberScrollState()).testTag(SessionQuickControlTags.PERMISSION_ERROR),
+        containerColor = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+        isWarning = true,
+        onDismiss = { dismissed = true },
+        dismissTestTag = SessionQuickControlTags.PERMISSION_ERROR_DISMISS,
     )
 }
 
