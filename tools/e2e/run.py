@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 import time
 from asyncio import CancelledError as AsyncCancelledError
@@ -32,6 +33,11 @@ from tools.e2e.scenario_failure import ScenarioCleanup, ScenarioFailure, print_f
 from tools.e2e.scenarios import SCENARIOS
 from tools.e2e.streaming import STREAMING, run_streaming
 
+REAL_SCENARIOS = (
+    "agent_history_and_send", "agent_session_controls", "agent_foreground_recovery",
+    "agent_switch_during_disconnect", "agent_message_identity", "agent_send_failure",
+)
+
 
 @dataclass(frozen=True)
 class ScenarioResult:
@@ -53,7 +59,7 @@ class ScenarioResult:
 
 
 def _available_scenarios() -> list[str]:
-    return sorted([*SCENARIOS, STREAMING])
+    return sorted([*SCENARIOS, STREAMING, *REAL_SCENARIOS])
 
 
 def _parse_scenarios(raw_items: Sequence[str]) -> list[str]:
@@ -91,7 +97,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_auth_arguments(parser)
     parser.add_argument("--stream-test", help="仅执行指定的流式仪表测试方法")
-    parser.add_argument("--record", action="store_true", help="在专用模拟器上录制单项流式测试")
+    parser.add_argument("--record", action="store_true", help="在专用模拟器上录制单项流式或真实会话测试")
+    parser.add_argument("--rounds", type=int, default=1, help="真实会话收发或恢复次数")
+    parser.add_argument("--model", help="从真实目录点选模型的标识")
+    parser.add_argument("--agent", help="真实会话验收的 Agent 标识")
     parser.add_argument(
         "--report-dir",
         default="build/reports/e2e",
@@ -119,7 +128,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def _add_auth_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--auth-mode",
-        choices=("auto", "snapshot", "local-sim"),
+        choices=("auto", "snapshot", "local-sim", "real-host"),
         default="auto",
         help="免密与环境隔离策略（默认 auto）",
     )
@@ -215,6 +224,23 @@ def _start_auth_environment(
     return cleanup.environment.start()
 
 
+def _execute(scenario_name, args, repo_root, report_dir, evidence, cleanup):
+    driver = auth = None
+    if scenario_name == STREAMING:
+        # 合成样本不启动认证和自动失败截图。显式录屏会包含模拟器全屏。
+        run_streaming(args, repo_root, report_dir, evidence)
+    elif scenario_name in REAL_SCENARIOS:
+        from tools.e2e.real_agent import run_real_agent
+
+        auth = run_real_agent(args, evidence, report_dir, scenario_name, repo_root)
+    else:
+        driver = AdbAndroidDriver(serial=args.device, repo_root=repo_root)
+        auth = _start_auth_environment(args, driver, evidence, cleanup)
+        evidence.add_secret(auth.fixture_token)
+        _run_on_device(scenario_name, args, evidence, driver, auth, report_dir)
+    return driver, auth
+
+
 def _run_single_scenario(
     scenario_name: str, args: argparse.Namespace, repo_root: Path, report_dir: Path,
 ) -> ScenarioResult:
@@ -229,14 +255,7 @@ def _run_single_scenario(
     try:
         with cleanup:
             with execution:
-                if scenario_name == STREAMING:
-                    # 合成样本不启动认证和自动失败截图。显式录屏会包含模拟器全屏。
-                    run_streaming(args, repo_root, report_dir, evidence)
-                else:
-                    driver = AdbAndroidDriver(serial=args.device, repo_root=repo_root)
-                    auth = _start_auth_environment(args, driver, evidence, cleanup)
-                    evidence.add_secret(auth.fixture_token)
-                    _run_on_device(scenario_name, args, evidence, driver, auth, report_dir)
+                driver, auth = _execute(scenario_name, args, repo_root, report_dir, evidence, cleanup)
             # 先记录执行失败和现场，再退出认证环境。
             record_failure(evidence, f"场景 {scenario_name} 执行失败", execution.error, args.verbose)
         passed = execution.error is None and cleanup.error is None
@@ -286,7 +305,14 @@ def run_scenarios(argv: Sequence[str] | None = None) -> Iterator[ScenarioResult]
     repo_root = resolve_repo_root()
     base_report_dir = repo_root / args.report_dir
     # 隔离测试单独准备应用，避免混入其他场景的认证或清理步骤。
-    if STREAMING in scenario_names:
+    if args.auth_mode == "real-host" or any(name in REAL_SCENARIOS for name in scenario_names):
+        if args.auth_mode != "real-host" or not all(name in REAL_SCENARIOS for name in scenario_names):
+            parser.error("真实会话场景须单独指定 --auth-mode real-host，禁止回退到模拟后端")
+        if not re.fullmatch(r"emulator-[0-9]+", args.device or "") or args.avd or args.clear_app_state is not None:
+            parser.error("请明确指定专用模拟器，不允许清理现有应用数据")
+        if not args.agent or args.stream_test or args.rounds < 1:
+            parser.error("请用 --agent 指定实际测试后端")
+    elif STREAMING in scenario_names:
         if len(scenario_names) != 1 or args.auth_mode != "auto" or args.avd or args.clear_app_state is not None:
             parser.error("流式验收需单独运行，使用独立安装包，无需认证、快照或清理数据")
         if args.record and not args.stream_test:

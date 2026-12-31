@@ -161,6 +161,8 @@ def test_cold_boot_emulator_snapshot_and_close(
     fake_emu.chmod(0o755)
     (fake_tc / "avd-home" / ".android" / "avd").mkdir(parents=True)
     monkeypatch.setenv("OAI_TOOLCHAINS_ROOT", str(fake_tc))
+    # 本用例检查未配置 AVD 时项目目录的回退规则，不继承开发机正在使用的模拟器目录。
+    monkeypatch.delenv("ANDROID_AVD_HOME", raising=False)
 
     driver = AdbAndroidDriver(serial=None, repo_root=repo_root, command_timeout=3.0)
     probe = BootProbe()

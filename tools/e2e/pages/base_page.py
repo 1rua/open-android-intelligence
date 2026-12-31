@@ -137,7 +137,9 @@ class BasePage:
 
         # 先点击输入框聚焦并等待软键盘弹出后的布局位移收敛
         self.ctx.driver.tap_point(tap_point[0], tap_point[1])
-        self.ctx.wait.wait_for(checked, timeout=timeout, require_stable=True)
+        focused = self.ctx.wait.wait_for(checked, timeout=timeout, require_stable=True)
+        if focused.editable and not focused.focused:
+            raise AssertionError(f"未聚焦目标输入框 {checked.describe()}，已停止输入")
 
         # 清空已有预填文本后再输入目标内容，避免字符串追加拼接
         self.ctx.driver.input_text(value, clear_first=True)

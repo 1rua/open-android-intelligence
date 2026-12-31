@@ -1,0 +1,166 @@
+"""只通过实际菜单操作新会话。测试权限时仅切换到已有的计划模式。"""
+
+from tools.e2e.core import BySemantics, find_nodes
+
+
+def stable_turn(chat, prompt, answer):
+    last = None
+
+    def stationary(roots):
+        nonlocal last
+        if not ordered_turn(roots, prompt, answer):
+            last = None
+            return False
+        current = [(row.tag, row.center) for row in find_nodes(roots, BySemantics(tag_prefix="message-bubble:"))]
+        previous, last = last, current
+        return roots if previous == current else False
+
+    return chat.ctx.wait.wait_for_predicate("核对本轮问答同屏且顺序及位置稳定", stationary, timeout=18)
+
+
+def ordered_turn(roots, prompt, answer):
+    # 重开历史时列表会先显示缓存，再定位到末尾。只等待移入屏幕，不允许重试掩盖重复行。
+    bubbles = find_nodes(roots, BySemantics(tag_prefix="message-bubble:"))
+    positions = [[row.center[1] for row in bubbles if any(n.text == text for n in row.flatten())]
+                 for text in (prompt, answer)]
+    if any(len(ys) > 1 for ys in positions):
+        raise AssertionError("同一轮出现多个提问或回复气泡")
+    if not all(positions):
+        return False
+    if positions[0][0] >= positions[1][0]:
+        raise AssertionError("本轮提问没有排在回复之前")
+    return True
+
+
+def ready_label(roots, selector):
+    # 菜单可能先拿到可选目录，当前会话的选中值稍后才到。
+    placeholders = {"选择模型", "Select model", "思考强度", "Reasoning effort", "权限", "Permissions", "跟随后端默认"}
+    return next((n.text for node in find_nodes(roots, selector) for n in node.flatten()
+                 if n.text and n.text not in placeholders), None)
+
+
+def row_in_view(row, browser, footer):
+    # 懒列表预加载的末行可能在助手切换按钮下方，不能只凭语义树中存在就点击。
+    top = browser.bounds[1]
+    bottom = min(browser.bounds[3], footer.bounds[1])
+    return top <= row.center[1] < bottom
+
+
+def reveal_history(chat, target):
+    browser = BySemantics(tag="workspace-conversation-browser")
+    locator = BySemantics(tag=target)
+    # 重开或首条回复到达后排序可能变化，先回到目录开头，再按原编号查找。
+    rewind_catalog(chat)
+    for _ in range(12):
+        frame = chat.wait_visible(browser)
+        footer = chat.wait_visible(chat.AGENTS)
+        rows = find_nodes(chat.ctx.driver.dump_semantics(), locator)
+        if rows and row_in_view(rows[0], frame, footer):
+            return
+        chat.scroll_node(frame, upwards=not rows or rows[0].center[1] >= frame.bounds[1])
+    raise AssertionError("重开目标未进入可点击列表范围")
+
+
+def rewind_catalog(chat):
+    browser = BySemantics(tag="workspace-conversation-browser")
+    for _ in range(12):
+        frame = chat.wait_visible(browser)
+        if any(n.editable and frame.bounds[1] <= n.center[1] < frame.bounds[3] for n in frame.flatten()):
+            return
+        chat.scroll_node(frame, upwards=False)
+    raise AssertionError("未能回到工作区列表开头")
+
+
+def check_defaults(chat):
+    controls = [(chat.MODEL, "模型")]
+    if chat.agent in ("hermes", "pi", "antigravity"):
+        controls.append((chat.EFFORT, "思考强度"))
+    if chat.agent in ("hermes", "opencode", "antigravity"):
+        controls.append((chat.PERMISSION, "权限"))
+    for selector, label in controls:
+        value = chat.ctx.wait.wait_for_predicate(
+            f"等待新会话的{label}实际值", lambda roots: ready_label(roots, selector), timeout=55,
+        )
+        chat.ctx.evidence.record_assertion(f"新会话{label}已选中 {value}")
+
+
+def visible_choice(roots, prefix, current):
+    for item in find_nodes(roots, BySemantics(tag_prefix=prefix, enabled=True)):
+        if item.checked or item.selected:
+            continue
+        names = [child.text for child in item.flatten() if child.text]
+        if names and names[0] != current:
+            return item, names[0]
+    return None
+
+
+def selected_label(chat, selector):
+    return next((n.text for n in chat.wait_visible(selector).flatten() if n.text), None)
+
+
+def switch_choice(chat, selector, prefix, name, restore=True):
+    current = selected_label(chat, selector)
+    chat.click(selector, f"打开{name}菜单")
+    try:
+        item, label = chat.ctx.wait.wait_for_predicate(
+            f"可选的其他{name}", lambda roots: visible_choice(roots, prefix, current), timeout=7,
+        )
+    finally:
+        chat.snapshot(f"{name}列表")
+    chat.click(BySemantics(tag=item.tag), f"点选{name} {label}")
+    check_selection(chat, selector, label, name)
+    if restore:
+        chat.click(selector, f"重开{name}列表")
+        chat.click(BySemantics(text=current), f"切回初始{name}")
+        check_selection(chat, selector, current, name)
+
+
+def check_selection(chat, selector, expected, name):
+    def matches(roots):
+        return any(expected in (n.text, n.desc) or expected in n.desc
+                   for item in find_nodes(roots, selector) for n in item.flatten())
+
+    chat.ctx.wait.wait_for_predicate(f"{name}应显示 {expected}", matches)
+    chat.assert_visible(selector, f"确认{name}已切换到 {expected}")
+    chat.snapshot(f"{name}已切换")
+
+
+def controls(chat):
+    switch_choice(chat, chat.MODEL, "unified_composer_model_option_", "模型")
+    switch_choice(chat, chat.EFFORT, "unified_composer_effort_option_", "强度", restore=False)
+    chat.click(chat.PERMISSION, "查看真实权限选项")
+    target = BySemantics(tag="session_quick_control_permission_option_plan")
+    chat.assert_visible(target, "可选择计划模式")
+    chat.snapshot("permissions")
+    chat.click(target, "切换至计划模式")
+    selected = chat.wait_visible(target)
+    if not (selected.selected or selected.checked):
+        raise AssertionError("计划模式未选中")
+    chat.snapshot("permission-selected")
+    chat.press_back("关闭权限列表")
+    chat.assert_visible(chat.PERMISSION, "权限选项已收起")
+    assert selected_label(chat, chat.PERMISSION).casefold() == "plan"
+    chat.snapshot("controls")
+
+
+def select_host(chat, host):
+    chat.ensure_drawer()
+    chat.click(chat.HOSTS, "展开电脑列表")
+    chat.click(BySemantics(tag="drawer-host-refresh"), "刷新电脑列表")
+
+    def find_host(roots):
+        for node in find_nodes(roots, BySemantics(tag_prefix="drawer-host-option:", enabled=True)):
+            if any(child.text == host for child in node.flatten()):
+                return node.tag
+        return None
+
+    tag = chat.ctx.wait.wait_for_predicate("等到第二台验收电脑在线", find_host, timeout=18)
+    chat.click(BySemantics(tag=tag), f"切换到 {host}")
+    chat.wait_visible(chat.OPEN_DRAWER_BUTTON, timeout=35)
+    chat.ensure_drawer()
+    chat.ctx.wait.wait_for_predicate(
+        f"确认已切到 {host}", lambda roots: any(
+            child.text == host for bar in find_nodes(roots, chat.HOSTS) for child in bar.flatten()
+        ), timeout=30,
+    )
+    chat.host = host
