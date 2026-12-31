@@ -3,6 +3,7 @@ package com.openandroidintelligence.conversation.state
 import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.LocalSubmissionState
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.workbench.activeCommandToken
 import com.openandroidintelligence.conversation.workbench.normalizeCommandPrefix
@@ -165,7 +166,10 @@ private fun WorkbenchSession.selectDraftSubmission(
 ): DraftSubmission {
     val ids = attachments.map { it.id.value }
     val failed = failedSubmission?.takeIf { it.ownsActiveContext(activeThreadId, threadEpoch) }
-    val previous = failed?.takeIf { it.text == text && it.attachmentIds == ids }
+    val sameAttachments = failed?.takeIf { it.attachmentIds == ids }
+    // 当前任务可能已结束。核对原请求时也必须保留当时的投递方式。
+    if (sameAttachments != null && isUneditedAttachmentRetry(sameAttachments, text)) return sameAttachments
+    val previous = sameAttachments?.takeIf { it.text == text }
     val selected = selectedDraftCommands[activeThreadId]
     if (previous != null && canReuseFailedDraft(previous, delivery)) {
         return previous.copy(revision = draftRevision, delivery = delivery, selectedCommand = previous.selectedCommand ?: selected)
@@ -181,6 +185,14 @@ private fun WorkbenchSession.selectDraftSubmission(
         DraftSubmission(text, ids, draftRevision, activeThreadId, delivery = delivery,
             selectedCommand = selected, creationClientId = creationId)
     }
+}
+
+// 断线后正文保存在原提交里。未编辑的附件再次发送时按原消息号先查询，禁止拆成一条新消息。
+private fun WorkbenchSession.isUneditedAttachmentRetry(submission: DraftSubmission, text: String): Boolean {
+    if (text.isNotEmpty() || submission.attachmentIds.isEmpty() || submission.revision != draftRevision) return false
+    val threadId = submission.conversationId ?: return false
+    val original = atomsFor(threadId)[submission.clientMessageId] ?: return false
+    return !original.isDeleted && original.submissionState == LocalSubmissionState.OUTCOME_UNKNOWN
 }
 
 private fun WorkbenchSession.isNewRecoveryDraft(submission: DraftSubmission): Boolean =

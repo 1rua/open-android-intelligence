@@ -14,6 +14,26 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class RemoteConversationRepositoryTest : RemoteRepositoryFixture() {
+    @Test fun `切走电脑时旧发送同时失败不会向已关闭的通道再发布回执`() = runTest {
+        val workspace = RemoteWorkspace(AgentEndpoint(key("old"), "旧电脑"), "/old")
+        val owner = SupervisorJob(backgroundScope.coroutineContext[Job])
+        val carrier = RepositoryTestCarrier(workspace).apply {
+            promptResult = {
+                owner.cancel()
+                throw java.io.IOException("TRANSPORT_CLOSED")
+            }
+        }
+        val events = mutableListOf<VerifiedConversationEvent>()
+        val repo = RemoteConversationRepository(carrier, workspace, backgroundScope + owner, { local },
+            onEvent = { _, event -> events += event })
+        repo.submitMessage(local, OutgoingMessage(ClientMessageId("leaving"), "切换前的消息"))
+        runCurrent()
+        assertEquals(1, carrier.prompts.size)
+        assertTrue(owner.isCancelled)
+        assertFalse(events.any { it is VerifiedConversationEvent.PendingDeliveryUpdated })
+        repo.close()
+    }
+
     @Test fun `原生不透明身份仅在界面可逆编码且不同端点不会共享投影`() = runTest {
         val firstWorkspace = RemoteWorkspace(AgentEndpoint(key("first"), "一"), "/first")
         val secondWorkspace = RemoteWorkspace(AgentEndpoint(key("second"), "二"), "/second")

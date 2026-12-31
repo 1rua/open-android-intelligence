@@ -106,7 +106,8 @@ internal class RemoteRepositoryCommands(
         if (!metadata.cachedDraftModels?.models.isNullOrEmpty()) return
         val models = history.at("models") as? JsonValue.JObject ?: return
         val directory = models.fields.filterNot { (name, _) -> name == "current" || name == "default" }
-        metadata.fillDraftModels(parseModelCatalog(JsonValue.JObject(directory)))
+        // ACP 历史中的默认强度可能只是旧会话值，草稿仅借用可选项。
+        metadata.fillDraftModels(parseModelCatalog(JsonValue.JObject(directory)).copy(defaultEfforts = emptyMap()))
     }
 
     private fun refreshMissingModels(history: JsonValue) {

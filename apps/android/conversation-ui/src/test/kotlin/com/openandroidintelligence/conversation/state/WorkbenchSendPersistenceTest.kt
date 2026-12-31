@@ -145,7 +145,7 @@ class WorkbenchSendPersistenceTest : WorkbenchSendPersistenceFixture() {
         val secondRepository = EmptyHostHistory()
         val second = controller(secondRepository, persistence, true)
         runCurrent()
-        assertEquals(listOf("重启后需要确认"), userTexts(second))
+        assertTrue("重启后待查发送记录不能冒充已提交正文", userTexts(second).isEmpty())
         assertTrue(secondRepository.batches.isEmpty())
         assertEquals(LocalSubmissionState.OUTCOME_UNKNOWN, persistence.loadSendAtoms("conv_a").single().submissionState)
         second.retryPendingSubmissions(); runCurrent()
@@ -192,6 +192,28 @@ class WorkbenchSendPersistenceTest : WorkbenchSendPersistenceFixture() {
         assertEquals(original.clientMessageId, persistence.loadSendAtoms("conv_a").single().clientMessageId)
         assertEquals(LocalSubmissionState.OUTCOME_UNKNOWN, persistence.loadSendAtoms("conv_a").single().submissionState)
         restored.close()
+    }
+
+    @Test fun `原生异步返回连接关闭后撤下占位并保留原请求与错误`() = runTest {
+        val persistence = MemoryPersistence()
+        val repository = EmptyHostHistory().apply { initiationOnly = true }
+        val controller = controller(repository, persistence)
+        try {
+            runCurrent(); controller.openThread("conv_a"); runCurrent()
+            controller.editDraft("只提交一次"); controller.sendDraft(); runCurrent()
+            val original = repository.messages.single()
+            val failure = ConversationFailure(ConversationFailureOrigin.LOCAL_TRANSPORT, code = "TRANSPORT_CLOSED")
+            repository.events.emit(VerifiedConversationEvent.PendingDeliveryUpdated("closed", 2,
+                PendingDelivery(original.clientMessageId, ConversationId("conv_a"), original.text, 0,
+                    PendingDeliveryState.OUTCOME_UNKNOWN, "REMOTE_SUBMISSION_OUTCOME_UNKNOWN", failure = failure)))
+            runCurrent()
+
+            assertTrue("已结束的发送不再保留普通用户气泡", userTexts(controller).isEmpty())
+            val diagnostic = (controller.state.value.timeline as Loadable.Ready).value.single { it.failureDiagnostic }
+            assertEquals(failure, diagnostic.failure)
+            assertEquals(original.clientMessageId, persistence.loadSendAtoms("conv_a").single().clientMessageId)
+            assertEquals("", controller.state.value.draft)
+        } finally { controller.close() }
     }
 
     @Test fun `明确未发送的原请求可在原生查询不可用时真实重试`() = runTest {

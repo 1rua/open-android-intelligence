@@ -183,7 +183,11 @@ internal class EncryptedMirrorDeletionTest : EncryptedSendAtomFixture() {
             assertEquals(listOf(ClientMessageId("cm_unknown")), host.queryIds)
             assertTrue(controller.state.value.hasRecoverableSubmissions)
             assertTrue(controller.state.value.notice?.contains("禁止重发") == true)
-            assertEquals(listOf("仍未知成员的原稿"), userTexts(controller))
+            // 未收到电脑确认的成员只保存在恢复记录里，重新打开也不能显示为已发用户消息。
+            assertTrue(userTexts(controller).isEmpty())
+            val unresolved = mirror.loadSendAtoms("conv_a").single { it.clientMessageId.value == "cm_unknown" }
+            assertEquals("仍未知成员的原稿", (unresolved.parts.single() as MessagePart.Text).value)
+            assertEquals(LocalSubmissionState.OUTCOME_UNKNOWN, unresolved.submissionState)
             assertEquals("独立草稿", controller.state.value.draft)
             val restored = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
             val frozen = restored.load()!!.batches.single()

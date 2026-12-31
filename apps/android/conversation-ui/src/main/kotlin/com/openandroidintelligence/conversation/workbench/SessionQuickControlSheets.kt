@@ -43,9 +43,7 @@ internal fun isHighRiskPermissionPreset(preset: String?): Boolean =
 internal fun permissionPresetPillLabel(permission: SessionPermissionState): String {
     val value = permission.currentPreset?.trim()
     if (value.isNullOrEmpty()) {
-        val label = if (permission.followBackendDefault) UiR.string.composer_follow_backend_default
-        else UiR.string.conv_quick_control_permission_default_label
-        return stringResource(label)
+        return stringResource(UiR.string.conv_quick_control_permission_default_label)
     }
     val matchedOption = permission.options.firstOrNull { it.value.trim() == value }
     return matchedOption?.name?.takeIf { it.isNotBlank() } ?: value

@@ -181,13 +181,14 @@ internal fun RemoteRuntime.refreshRuntimeNotifications() {
 internal fun RemoteRuntime.runtimeOnAppForegrounded() {
     AndroidConnectionTrace.lifecycle(Lifecycle.APP_FOREGROUND, channel?.scope?.generation ?: 0)
     onAppStarting()
-    clientActivity.visible()
+    val resumed = clientActivity.visible()
     // 系统待命可在后台创建本运行时；只有真正进入前台后才允许执行通用冷启动恢复。
     prepareForUi()
     accountRuntime.refreshControlConnection()
     synchronized(backgroundOwnership) { foreground = true }
     remotePhone?.visibilityChanged(true)
     requestImmediateDataReconnect(ReconnectReason.APP_FOREGROUND)
+    if (resumed) verifyForegroundConnection()
     refreshRuntimeNotifications()
     refreshBackgroundWork(foregrounded = true)
     val currentRepo = repository ?: return

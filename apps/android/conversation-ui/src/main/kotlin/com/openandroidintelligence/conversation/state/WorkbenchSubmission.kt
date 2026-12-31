@@ -128,11 +128,7 @@ private class SubmissionAttempt(
             val acceptance = submit(target, message, previous) ?: return@with
             if (!applyAcceptance(target, message, entry, attachments, acceptance)) return@with
         }
-        // 受理前保留附件，供失败后重试。
-        localSendRecovery.forget(submission.clientMessageId)
-        submission.attachmentIds.forEach { releaseSubmittedAttachment(target, it) }
-        if (failedSubmission?.clientMessageId == submission.clientMessageId) failedSubmission = null
-        persistCheckpoint()
+        finishAcceptedDraft(target, submission)
     }
 
     private suspend fun resolveTarget(): String = with(session) {
@@ -216,7 +212,7 @@ private class SubmissionAttempt(
         if (submission.delivery == com.openandroidintelligence.conversation.ports.MessageDeliveryMode.STEER &&
             submission.expectedGenerationId != null && submission.expectedGenerationId !=
             (repository as? com.openandroidintelligence.conversation.ports.GenerationTracker)?.generationId?.value)
-            error("STEERING_GENERATION_CHANGED")
+            throw DraftDispatchNotSent("STEERING_GENERATION_CHANGED")
     }
 
     private fun publishEntry(target: String, entry: TimelineEntry) = with(session) {
@@ -437,13 +433,15 @@ private class SubmissionAttempt(
         val ownsTarget = ownsFailureTarget()
         if (ownsTarget) failedSubmission = submission.copy(conversationId = sendTarget ?: submission.conversationId)
         val failure = (cause as? ConversationFailureException)?.failure
-        val prior = confirmedUnsentBeforeRetry ?: sendTarget?.let { atomsFor(it)[submission.clientMessageId] }
-        val alreadyUnknown = sendTarget?.let { atomsFor(it)[submission.clientMessageId]?.submissionState == LocalSubmissionState.OUTCOME_UNKNOWN } == true
+        val atom = sendTarget?.let { atomsFor(it)[submission.clientMessageId] }
+        val prior = confirmedUnsentBeforeRetry ?: atom
+        val alreadyUnknown = atom?.submissionState == LocalSubmissionState.OUTCOME_UNKNOWN
         val resolved = resolveAttemptFailure(cause, prior, alreadyUnknown, failure)
         persistFailureAtom(resolved, failure)
+        if (settleAcceptedDraftAfterFailure(sendTarget, submission)) return@with
         if (restoreRecoveryBeforeDispatch(submission, resolved.unknown)) return@with
         if (!ownsTarget) { restoreInactiveFailedDraft(sendTarget, submission, drafts); return@with }
-        publishFailure(failure, resolved.unknown, resolved.code)
+        publishFailure(failure, resolved)
     }
 
     // 新消息在派发前保存失败可以重试。已有未知回执一律保留原判断。
@@ -464,23 +462,25 @@ private class SubmissionAttempt(
         }
     }
 
-    private fun publishFailure(failure: ConversationFailure?, unknown: Boolean, code: String) = with(session) {
+    private fun publishFailure(failure: ConversationFailure?, resolved: ResolvedSubmissionFailure) = with(session) {
         val target = sendTarget
+        val restoreDraft = resolved.canRestoreDraft(target)
         update { state ->
             val remaining = state.pendingBatch.filterNot { it.key == localEntryKey }
             state.copy(
                 composer = ComposerState.FAILED,
                 attachments = state.attachments.withRestoredAttachments(failedDraftAttachments(target, submission, drafts)),
-                notice = if (failure == null) "${if (unknown) "SEND_OUTCOME_UNKNOWN" else "SEND_FAILED"}:$code" else null,
-                generation = generationAfterSubmissionFailure(state.generation, unknown),
+                notice = failureNotice(failure, resolved),
+                generation = generationAfterSubmissionFailure(state.generation, resolved.unknown),
                 timeline = when {
                     target != null && state.activeThreadId == target -> Loadable.Ready(renderTimeline(remaining))
                     // 建会话已明确失败，还没有远端消息。只撤下这次点击的占位，不影响并行等待的附件。
-                    target == null && !unknown -> state.withoutDraftPlaceholder(localEntryKey)
+                    target == null && !resolved.unknown -> state.withoutDraftPlaceholder(localEntryKey)
                     else -> state.timeline
                 },
                 pendingBatch = remaining,
-                draft = if (canRestoreText(state)) submission.text else state.draft,
+                // 断线时保存原请求供恢复。只有已确认没有投递的原稿才能直接回到输入框。
+                draft = if (restoreDraft && canRestoreText(state)) submission.text else state.draft,
             )
         }
     }

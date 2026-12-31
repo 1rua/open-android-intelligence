@@ -59,7 +59,8 @@ internal fun EncryptedConversationMirror.projectTimelineRows(
     val visible = rows.values.filterNot { it.id in deletedIds || isTombstoned(conversationId,it.id) ||
         (it.id in retractions && it.bodyOrigin != MessageBodyOrigin.LOCAL_SUBMISSION) }
         .map { settleFailedStreamingRow(conversationId,withDurableStatus(conversationId,it)) }
-    val merged = mergeLocalSendAtoms(visible,atoms.map { withDeletionBarrier(conversationId,it) })
+    val merged = mergeLocalSendAtoms(visible,atoms.map { withDeletionBarrier(conversationId,it) },
+        completeHistory = canonical.hasCompleteHistory)
     // 保留磁盘原文，输出时净化；轮次文件变动以磁盘仲裁结果为准，包括显式空补丁。
     return canonical.copy(messages=ContextInjectionFilter.projectTimeline(merged),
         deletedMessageIds=deletedIds,projectionRetractions=retractions,
@@ -70,7 +71,7 @@ internal fun EncryptedConversationMirror.projectTimelineRows(
 internal fun EncryptedConversationMirror.reconcileSnapshotContent(id: String, page: TimelinePage): TimelinePage {
     val atoms by lazy { loadSendAtoms(id).associateByTo(linkedMapOf()) { it.clientMessageId } }
     val changed = linkedMapOf<ClientMessageId, LocalSendAtom>()
-    val messages = page.messages.claimUserEchoes(atoms.values.toList()).mapNotNull { incoming ->
+    val messages = page.messages.claimUserEchoes(atoms.values.toList(), page.hasCompleteHistory).mapNotNull { incoming ->
         val find = { row: TimelineMessage ->
             if (isUserSender(row.sender)) matchingSnapshotAtom(row, page, atoms.values) else null
         }
@@ -297,6 +298,16 @@ internal fun EncryptedConversationMirror.writeSendAtoms(conversationId: String, 
     val serverIds=merged.values.mapNotNull { it.messageId }
     check(serverIds.all { it.isNotBlank() } && serverIds.distinct().size == serverIds.size) { "MESSAGE_ID_CONFLICT" }
     documents.write("send-atoms:$conversationId",encode(mapOf("version" to 1,"atoms" to merged.values.map(::encodeSendAtom))))
+}
+
+internal fun EncryptedConversationMirror.knownMediaMessages(id: String, rows: List<TimelineMessage>): List<TimelineMessage> {
+    val clients = rows.mapNotNullTo(hashSetOf()) { it.clientMessageId }
+    val saved = loadSendAtoms(id).filterNot { it.clientMessageId in clients }.mapNotNull { it.recoverableMediaMessage() }
+    return (rows + saved).mapNotNull { row ->
+        check(row.conversationId?.value?.let { it == id } != false) { "MESSAGE_CONVERSATION_CONFLICT" }
+        val attachments = row.parts.filterIsInstance<MessagePart.Attachment>()
+        if (row.isDeleted || attachments.isEmpty()) null else row.copy(conversationId = ConversationId(id), parts = attachments)
+    }
 }
 
 internal fun EncryptedConversationMirror.persistTimeline(id: String, page: TimelinePage, turnFileChangeReadVersion: Long?) {

@@ -78,7 +78,7 @@ internal fun LocalSendAtom.applyPendingDelivery(delivery: PendingDelivery): Loca
         PendingDeliveryState.OUTCOME_UNKNOWN -> LocalSubmissionState.OUTCOME_UNKNOWN
     },
     submissionErrorCode = delivery.errorCode,
-    failure = delivery.failure.takeIf { delivery.state == PendingDeliveryState.FAILED },
+    failure = delivery.failure.takeIf { delivery.state == PendingDeliveryState.FAILED || delivery.state == PendingDeliveryState.OUTCOME_UNKNOWN },
 )
 
 internal fun deliveryEvidenceTargets(
@@ -153,10 +153,12 @@ internal inline fun WorkbenchUiState.withPendingDelivery(
 ): WorkbenchUiState {
     val deliveries = pendingDeliveries.filterNot { it.clientMessageId == delivery.clientMessageId } +
         listOfNotNull(delivery.takeUnless { terminalFailure })
-    val pending = if (terminalFailure) settlePending(pendingBatch) else pendingBatch
+    // 没有轮次号的失败也要撤下临时行，原请求仍可从发送日志恢复。
+    val finished = delivery.state == PendingDeliveryState.FAILED || delivery.state == PendingDeliveryState.OUTCOME_UNKNOWN
+    val pending = if (finished) settlePending(pendingBatch) else pendingBatch
     return copy(
         pendingDeliveries = deliveries,
         pendingBatch = pending,
-        timeline = if (terminalFailure) Loadable.Ready(render(pending, deliveries)) else timeline,
+        timeline = if (finished) Loadable.Ready(render(pending, deliveries)) else timeline,
     )
 }

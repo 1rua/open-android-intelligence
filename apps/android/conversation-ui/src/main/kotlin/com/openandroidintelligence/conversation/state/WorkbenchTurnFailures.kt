@@ -126,6 +126,7 @@ private fun WorkbenchSession.insertFailureRows(
             key = "failure:$identity", sender = "assistant", text = "", isUser = false,
             timestamp = row.timestamp, pendingAcceptance = false, batchGroupId = null,
             messageStatusErrorCode = row.messageStatusErrorCode, failure = row.failure,
+            submissionFailureCode = row.submissionFailureCode,
             clientMessageId = row.clientMessageId, generationId = row.generationId, failureDiagnostic = true,
             orderSequence = row.orderSequence,
         )

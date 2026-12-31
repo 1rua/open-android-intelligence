@@ -279,6 +279,14 @@ class AcpPiHistoryInteropTest {
         }
     }
 
+    @Test fun `上游内部错误不覆盖读取历史的具体原因`() = runTest {
+        val code = "PI_UPSTREAM_ERROR"
+        val upstream = obj("details" to obj("upstream" to obj("code" to -32603, "message" to "Internal error")))
+        val failure = RemoteRpcException(code, origin = RemoteRpcFailureOrigin.REMOTE,
+            diagnostic = com.openandroidintelligence.gateway.remote.rpc.RemoteRpcDiagnostic(code, upstream))
+        assertHistoryFailure(AcpHistoryTestChannel(obj(), historyError = { failure }), ConversationFailureOrigin.REMOTE, code)
+    }
+
     @Test fun `Pi历史正文格式错误和Host拒绝保留各自来源`() = runTest {
         val badRecord = messageRecord(0, "user", listOf(obj("type" to "text", "text" to 42)))
         assertHistoryFailure(AcpHistoryTestChannel(obj("events" to listOf(badRecord))),

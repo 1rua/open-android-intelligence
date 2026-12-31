@@ -43,6 +43,26 @@ private fun RemoteRuntime.ownsRefreshSelection(target: ConversationRefreshTarget
     switchGeneration.get() == target.generation && agentConnection.value.account == target.account &&
         workspaceContext.value.activeWorkspace == target.workspace && controller.value === target.controller
 
+/** 休眠结束时旧仓储可能尚未收到关流通知。只检查原通道，用户切换后丢弃探测结果。 */
+internal fun RemoteRuntime.verifyForegroundConnection() {
+    val target = currentRefreshTarget() ?: return
+    scope.launch {
+        val started = workbenchElapsedRealtime()
+        if (isReusableChannel(target.channel)) return@launch
+        synchronized(selectionRequestLock) {
+            if (!foreground || currentRefreshTarget() != target || userSelectionJob?.isCompleted == false) return@synchronized
+            markUnreachable(target, started)
+            reconnectAfterNetworkEvent(target.generation, ReconnectReason.APP_FOREGROUND)
+        }
+    }
+}
+
+private fun RemoteRuntime.markUnreachable(target: ConversationRefreshTarget, started: Long) {
+    val reason = "CONNECTION_FAILED"
+    noteWorkbenchDataLoss(target.channel, reason, started)
+    target.controller.setRemoteConversationOnline(false, recoveryWindow(reason))
+}
+
 private suspend fun RemoteRuntime.refreshConversationsFor(target: ConversationRefreshTarget) {
     clientActivity.refresh()
     val probeStartedAtMs = workbenchElapsedRealtime()
@@ -54,9 +74,7 @@ private suspend fun RemoteRuntime.refreshConversationsFor(target: ConversationRe
             return@synchronized listOf(recoverForConversationRefresh())
         }
         if (!reachable) {
-            val reason = "CONNECTION_FAILED"
-            noteWorkbenchDataLoss(target.channel, reason, probeStartedAtMs)
-            target.controller.setRemoteConversationOnline(false, recoveryWindow(reason))
+            markUnreachable(target, probeStartedAtMs)
             return@synchronized listOf(recoverForConversationRefresh())
         }
         listOfNotNull(target.controller.startThreadRefresh(), hydrateWorkspaces(force = true))

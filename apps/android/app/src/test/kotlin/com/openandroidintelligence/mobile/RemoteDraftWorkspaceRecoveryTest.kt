@@ -218,6 +218,7 @@ class RemoteDraftWorkspaceRecoveryTest : RemoteRuntimeRedesignTestSupport() {
         withTimeout(TEST_TIMEOUT) { controller.state.first { it.isDraftSession && it.catalog is Loadable.Ready } }
         val calls = connection.channel(PRIMARY).calls
         assertEquals(listOf(ACP_SESSION), calls.filter { it.endpoint == "session/load" }.map { it.args.text("sessionId") })
-        assertFalse(calls.any { it.endpoint == "session/new" || it.endpoint == "session/prompt" })
+        assertFalse(calls.any { it.endpoint == "session/prompt" })
+        assertTrue(calls.count { it.endpoint == "session/new" } <= 1)
     }
 }

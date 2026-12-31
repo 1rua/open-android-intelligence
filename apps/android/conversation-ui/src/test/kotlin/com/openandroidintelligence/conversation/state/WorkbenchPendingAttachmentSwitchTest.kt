@@ -210,9 +210,10 @@ class WorkbenchPendingAttachmentSwitchTest {
             assertEquals(beforeFailure.composer, controller.state.value.composer)
         }
         assertEquals("conv_a", controller.state.value.activeThreadId)
-        val aRow = (controller.state.value.timeline as Loadable.Ready).value
-            .single { it.clientMessageId == original.clientMessageId }
-        if (!unknownSendOutcome) assertEquals("回切 A 后错误仍显示在 A 的原消息", notice, aRow.submissionFailureCode)
+        val rows = (controller.state.value.timeline as Loadable.Ready).value
+        assertTrue("回切后不增加用户占位", rows.none { it.isUser && it.clientMessageId == original.clientMessageId })
+        val diagnostic = rows.single { it.failureDiagnostic && it.clientMessageId == original.clientMessageId }
+        assertEquals("回切后仍能读到原发送记录的错误", notice, diagnostic.submissionFailureCode)
         assertEquals(unknownSendOutcome, controller.state.value.hasUnknownSubmissionOutcome)
     }
 

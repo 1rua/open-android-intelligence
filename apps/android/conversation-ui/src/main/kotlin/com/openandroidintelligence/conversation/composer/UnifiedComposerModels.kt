@@ -21,6 +21,7 @@ data class ComposerModelOption(
     val label: String,
     val providerId: String? = null,
     val providerName: String? = null,
+    val testId: String = key,
 )
 
 /** 思考强度可选项的纯 UI 描述。 */
@@ -42,8 +43,6 @@ data class ComposerModelSelectorState(
     val onSelectEffort: (String) -> Unit,
     val currentModelKey: String? = models.singleOrNull { it.label == currentModelLabel }?.key,
     val currentEffortId: String? = efforts.singleOrNull { it.label == currentEffortLabel }?.id,
-    /** 草稿允许展示待后端决定的默认值。 */
-    val followBackendDefault: Boolean = false,
 )
 
 /** 右侧单一动态主操作按钮的三态。 */
@@ -59,6 +58,8 @@ object UnifiedComposerTags {
     const val TOOLBAR = "unified_composer_toolbar"
     const val MODEL_SELECTOR = "unified_composer_model_selector"
     const val EFFORT_SELECTOR = "unified_composer_effort_selector"
+    fun modelOption(id: String) = "unified_composer_model_option_$id"
+    fun effortOption(id: String) = "unified_composer_effort_option_$id"
     const val PRIMARY_ACTION = "unified_composer_primary_action"
     const val RECORDING = "unified_composer_recording"
 }

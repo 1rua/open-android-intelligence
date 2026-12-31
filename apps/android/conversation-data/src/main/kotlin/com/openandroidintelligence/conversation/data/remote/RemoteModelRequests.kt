@@ -75,16 +75,21 @@ internal fun JsonValue?.harnessSelectionOrNull(): RemoteModelSelection? {
 
 internal fun parseModelCatalog(value: JsonValue): RemoteModelCatalog {
     val efforts = linkedMapOf<ModelKey, List<ReasoningEffortOption>>()
+    val defaultEfforts = linkedMapOf<ModelKey, String>()
     val models = value.requiredArray("groups").flatMap { group ->
         group.requiredArray("models").map { model ->
             val key = ModelKey(model.requiredText("id"), group.requiredText("id"))
-            efforts[key] = model.at("reasoning")?.array("efforts")?.map { effort ->
+            val reasoning = model.at("reasoning")
+            val options = reasoning?.array("efforts")?.map { effort ->
                 ReasoningEffortOption(effort.requiredText("id"), effort.text("name") ?: effort.requiredText("id"))
             }.orEmpty()
+            efforts[key] = options
+            reasoning?.nonBlankText("defaultEffort")?.takeIf { id -> options.any { it.id == id } }
+                ?.let { defaultEfforts[key] = it }
             SessionModelOption(key, model.text("name") ?: key.modelId, group.nonBlankText("name"))
         }
     }
     // 宿主可将未选模型明确置空，空值不应遮挡默认模型或使整个目录失效。
     val selected = listOfNotNull(value.at("current"), value.at("default")).firstOrNull { it != JsonValue.JNull }
-    return RemoteModelCatalog(models, efforts, selected?.let(::parseSelection))
+    return RemoteModelCatalog(models, efforts, selected?.let(::parseSelection), defaultEfforts)
 }

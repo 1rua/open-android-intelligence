@@ -175,7 +175,14 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         val sessionId = result.requiredText("sessionId")
         permissions.snapshot(sessionId, result, order)
         sessionPreparations.computeIfAbsent(sessionId) { SessionPreparation() }.created()
-        return RemoteSessionRow(sessionId, "", 0, 0)
+        val model = result.at("models")?.nonBlankText("currentModelId")
+            ?: result.array("configOptions")?.firstOrNull {
+                it.text("id") == "model" || it.text("category") == "model"
+            }?.nonBlankText("currentValue")
+        val effort = result.array("configOptions")?.firstOrNull {
+            it.text("id") == "thought_level" || it.text("category") == "thought"
+        }?.nonBlankText("currentValue")
+        return RemoteSessionRow(sessionId, "", 0, 0, model = model?.let { RemoteModelSelection(ModelKey(it, backend), effort) })
     }
 
     private fun requireWorkspaceConnection(workspace: RemoteWorkspace) {

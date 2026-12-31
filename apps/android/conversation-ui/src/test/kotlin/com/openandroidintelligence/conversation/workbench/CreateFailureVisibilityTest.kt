@@ -4,6 +4,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import com.openandroidintelligence.conversation.model.*
+import com.openandroidintelligence.conversation.components.readableFailure
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import kotlinx.coroutines.*
@@ -20,11 +21,36 @@ class CreateFailureVisibilityTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     @After fun close() { scope.cancel() }
 
+    @org.robolectric.annotation.Config(qualifiers = "zh-rCN-w411dp-h891dp-420dpi")
+    @Test fun `发送途中断线或超时直接说明原因`() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        assertEquals("发送时与电脑的连接中断了。", context.readableFailure("SEND_OUTCOME_UNKNOWN:TRANSPORT_CLOSED"))
+        assertEquals("发送超时，电脑没有返回结果。", context.readableFailure("SEND_OUTCOME_UNKNOWN:RPC_TIMEOUT"))
+        assertEquals("电脑没有返回发送结果。", context.readableFailure("SEND_OUTCOME_UNKNOWN:UNKNOWN"))
+    }
+
+    @org.robolectric.annotation.Config(qualifiers = "zh-rCN-w411dp-h891dp-420dpi")
+    @Test fun `原任务已切换或已结束时说明引导未发出`() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        assertEquals("当前任务已切换，这条引导没有发出。", context.readableFailure("SEND_FAILED:STEERING_GENERATION_CHANGED"))
+        assertEquals("没有正在运行的任务，这条引导没有发出。", context.readableFailure("SEND_FAILED:NO_RUNNING_GENERATION"))
+    }
+
     @Test fun failedCreationRetainsAnExplanationAfterTheProgressCardDisappears() = scenario(
         "AGENT_OFFLINE", "当前 Agent 已离线，请等待恢复连接后重试。")
 
-    @Test fun uncertainCreationRetainsTheExistingUnknownOutcomeExplanation() = scenario(
-        "OUTCOME_UNKNOWN", "操作结果尚未确认。请刷新核实，避免重复提交。")
+    @org.robolectric.annotation.Config(qualifiers = "zh-rCN-w411dp-h891dp-420dpi")
+    @Test fun `创建请求没有回执时准确说明缺少会话编号`() = scenario(
+        "OUTCOME_UNKNOWN", "电脑没有返回新会话编号。")
+
+    @org.robolectric.annotation.Config(qualifiers = "zh-rCN-w411dp-h891dp-420dpi")
+    @Test fun `提前建会话的目录和模型错误可读且不泄露代码`() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        assertEquals("电脑不允许在此目录新建会话。请选择已有的项目目录。",
+            context.readableFailure("CONVERSATION_CREATE_FAILED:CURSOR_PATH_NOT_ALLOWED"))
+        assertEquals("电脑未能提供模型列表。", context.readableFailure("MODEL_CATALOG_FAILED:BAD_RESPONSE"))
+        assertEquals("电脑上的 Hermes 未能创建会话。", context.readableFailure("CONVERSATION_CREATE_FAILED:HERMES_UPSTREAM_ERROR"))
+    }
 
     @Test fun `会话仍有正文时可从订阅告警重试`() {
         var retries = 0

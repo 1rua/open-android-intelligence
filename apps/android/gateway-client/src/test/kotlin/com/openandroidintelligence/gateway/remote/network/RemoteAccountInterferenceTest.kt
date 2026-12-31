@@ -64,6 +64,26 @@ import org.robolectric.util.ReflectionHelpers
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [35])
 class RemoteAccountInterferenceTest {
+    @Test fun 关闭待命后空闲退到后台再回前台可重新连接原电脑并收发请求(): Unit = runBlocking {
+        AccountAndHost().use { fixture ->
+            val runtime = fixture.runtime
+            val original = fixture.start()
+            fixture.assertRpc(original)
+            assertFalse(runtime.hostStandbyEnabled.value)
+            // 工作台确认没有用户任务，释放真实信令、加密隧道和订阅。
+            runtime.setClientWorkEnabled(false)
+            fixture.awaitClosure()
+            assertEquals(original.scope, fixture.closures.single().scope)
+            withTimeout(5_000) {
+                runtime.setClientWorkEnabled(true)
+                runtime.refreshControlConnection()
+                val restored = runtime.connect(fixture.hostId)
+                assertTrue(restored.scope.generation > original.scope.generation)
+                fixture.assertRpc(restored)
+            }
+        }
+    }
+
     @Test fun 有会话时预缓存不占用普通客户端控制连接(): Unit = runBlocking {
         AccountAndHost().use { fixture ->
             val channel = fixture.start()

@@ -11,6 +11,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.height
@@ -51,6 +52,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
@@ -67,6 +69,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -92,8 +95,34 @@ internal fun ComposerCapabilitySelectors(
     }
 
     val interactive = enabled && !selector.busy
-    val effortFallback = if (selector.followBackendDefault) UiR.string.composer_follow_backend_default
-    else UiR.string.composer_effort_selector_default
+    BoxWithConstraints {
+        val labelWidths = selectorLabelWidths(maxWidth, selector.models.isNotEmpty() && selector.efforts.isNotEmpty())
+        ComposerSelectorRow(selector, interactive, modelMenuExpanded, effortMenuExpanded, labelWidths,
+            onModelMenu = { modelMenuExpanded = it }, onEffortMenu = { effortMenuExpanded = it })
+    }
+}
+
+private data class SelectorLabelWidths(val model: Dp, val effort: Dp)
+
+/** 先给两个胶囊留出间隔、图标与内边距，窄到无法全容纳时仍可横向滑动。 */
+private fun selectorLabelWidths(available: Dp, showBoth: Boolean): SelectorLabelWidths {
+    if (!showBoth) return SelectorLabelWidths(SelectorPillMaxTextWidth, SelectorPillMaxTextWidth)
+    val labels = (available - 112.dp).coerceAtLeast(0.dp)
+    val effort = (labels * 0.35f).coerceIn(36.dp, SelectorPillMaxTextWidth)
+    val model = (labels - effort).coerceIn(28.dp, SelectorPillMaxTextWidth)
+    return SelectorLabelWidths(model, effort)
+}
+
+@Composable
+private fun ComposerSelectorRow(
+    selector: ComposerModelSelectorState,
+    interactive: Boolean,
+    modelMenuExpanded: Boolean,
+    effortMenuExpanded: Boolean,
+    labelWidths: SelectorLabelWidths,
+    onModelMenu: (Boolean) -> Unit,
+    onEffortMenu: (Boolean) -> Unit,
+) {
     Row(
         modifier = Modifier
             .horizontalScroll(rememberScrollState())
@@ -101,21 +130,22 @@ internal fun ComposerCapabilitySelectors(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
     ) {
-        ComposerModelDropdown(selector, interactive, modelMenuExpanded) { modelMenuExpanded = it }
+        ComposerModelDropdown(selector, interactive, modelMenuExpanded, labelWidths.model, onModelMenu)
         if (selector.efforts.isNotEmpty()) {
             val label = selector.currentEffortLabel?.takeIf { it.isNotBlank() }
-                ?: stringResource(effortFallback)
+                ?: stringResource(UiR.string.composer_effort_selector_default)
             ComposerOptionDropdownPill(
                 label = label,
                 contentDescription = stringResource(UiR.string.composer_effort_selector_cd, label),
                 options = selector.efforts.map { ComposerModelOption(it.id, it.label) },
                 selectedKey = selector.currentEffortId,
                 expanded = effortMenuExpanded,
-                onExpandedChange = { effortMenuExpanded = it },
+                onExpandedChange = onEffortMenu,
                 enabled = interactive,
                 busy = selector.busy,
                 onSelect = selector.onSelectEffort,
                 pillTestTag = UnifiedComposerTags.EFFORT_SELECTOR,
+                labelMaxWidth = labelWidths.effort,
             )
         }
     }
@@ -126,11 +156,12 @@ private fun ComposerModelDropdown(
     selector: ComposerModelSelectorState,
     interactive: Boolean,
     modelMenuExpanded: Boolean,
+    labelMaxWidth: Dp,
     onExpandedChange: (Boolean) -> Unit,
 ) {
     if (selector.models.isNotEmpty()) {
         val label = selector.currentModelLabel?.takeIf { it.isNotBlank() }
-            ?: composerModelFallback(selector.followBackendDefault)
+            ?: stringResource(UiR.string.composer_model_selector_default)
         ComposerOptionDropdownPill(
             label = label,
             contentDescription = stringResource(UiR.string.composer_model_selector_cd, label),
@@ -142,19 +173,10 @@ private fun ComposerModelDropdown(
             busy = selector.busy,
             onSelect = selector.onSelectModel,
             pillTestTag = UnifiedComposerTags.MODEL_SELECTOR,
-        )
-    } else if (selector.followBackendDefault) {
-        Text(
-            selector.currentModelLabel ?: composerModelFallback(selector.followBackendDefault),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            style = MaterialTheme.typography.labelMedium,
+            labelMaxWidth = labelMaxWidth,
         )
     }
 }
-
-@Composable
-private fun composerModelFallback(followBackendDefault: Boolean): String =
-    stringResource(if (followBackendDefault) UiR.string.composer_follow_backend_default else UiR.string.composer_model_selector_default)
 
 @Composable
 private fun ComposerOptionDropdownPill(
@@ -168,6 +190,7 @@ private fun ComposerOptionDropdownPill(
     busy: Boolean,
     onSelect: (String) -> Unit,
     pillTestTag: String,
+    labelMaxWidth: Dp,
 ) {
     var anchor by remember { mutableStateOf(Rect.Zero) }
     Box(Modifier.onGloballyPositioned { anchor = it.boundsInWindow() }) {
@@ -177,6 +200,7 @@ private fun ComposerOptionDropdownPill(
             enabled = enabled,
             busy = busy,
             onClick = { onExpandedChange(true) },
+            labelMaxWidth = labelMaxWidth,
             modifier = Modifier.testTag(pillTestTag),
         )
         DropdownMenuPopup(
@@ -187,7 +211,9 @@ private fun ComposerOptionDropdownPill(
         ) {
             // 先给出菜单宽度，让列表按可用高度测量，避免查询未渲染项的固有尺寸。
             Box(Modifier.weight(1f, fill = false).width(OptionMenuWidth)) {
-                ComposerOptionMenu(options, selectedKey, enabled) {
+                val optionTag = if (pillTestTag == UnifiedComposerTags.MODEL_SELECTOR) UnifiedComposerTags::modelOption
+                else UnifiedComposerTags::effortOption
+                ComposerOptionMenu(options, selectedKey, enabled, optionTag) {
                     onExpandedChange(false)
                     onSelect(it)
                 }
@@ -197,21 +223,26 @@ private fun ComposerOptionDropdownPill(
 }
 
 /** 标题与选项共享菜单的滚动区域，按提供商首次出现的顺序分组。 */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun ComposerOptionMenu(
     options: List<ComposerModelOption>,
     selectedKey: String?,
     enabled: Boolean,
+    optionTag: (String) -> String,
     onSelect: (String) -> Unit,
 ) {
     val groups = remember(options) { options.groupBy { it.providerId } }
     DropdownMenuGroup(shapes = MenuDefaults.groupShapes()) {
-        LazyColumn(Modifier.selectableGroup()) {
+        // 弹出菜单拥有独立窗口，需要在列表上为系统测试重新启用资源标识。
+        LazyColumn(Modifier.selectableGroup().semantics { testTagsAsResourceId = true }) {
             groups.forEach { (id, models) ->
                 val provider = models.first().providerName?.takeIf(String::isNotBlank) ?: id
                 if (!provider.isNullOrBlank()) providerHeading(provider)
                 items(models) { model ->
-                    ComposerOptionRow(model.label, model.key == selectedKey, enabled) { onSelect(model.key) }
+                    ComposerOptionRow(model.label, model.key == selectedKey, enabled, optionTag(model.testId)) {
+                        onSelect(model.key)
+                    }
                 }
             }
         }
@@ -227,10 +258,10 @@ private fun LazyListScope.providerHeading(name: String) {
 }
 
 @Composable
-private fun ComposerOptionRow(label: String, isSelected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+private fun ComposerOptionRow(label: String, isSelected: Boolean, enabled: Boolean, tag: String, onClick: () -> Unit) {
     DropdownMenuItem(
         text = { Text(label) },
-        modifier = Modifier.semantics {
+        modifier = Modifier.testTag(tag).semantics {
             role = Role.RadioButton
             selected = isSelected
         },
@@ -261,6 +292,7 @@ private fun ComposerSelectorPill(
     enabled: Boolean,
     busy: Boolean,
     onClick: () -> Unit,
+    labelMaxWidth: Dp,
     modifier: Modifier = Modifier,
 ) {
     AssistChip(
@@ -273,7 +305,7 @@ private fun ComposerSelectorPill(
                 text = label,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = SelectorPillMaxTextWidth),
+                modifier = Modifier.widthIn(max = labelMaxWidth),
             )
         },
         trailingIcon = {

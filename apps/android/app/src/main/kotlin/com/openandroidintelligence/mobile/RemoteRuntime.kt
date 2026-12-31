@@ -23,6 +23,7 @@ import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.mobile.assistant.*
 import com.openandroidintelligence.mobile.conversations.*
+import com.openandroidintelligence.ui.resources.R as UiR
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -85,7 +86,10 @@ class RemoteRuntime(
     internal val workspaceControllerFactory = RemoteWorkspaceControllerFactory(
         context, localDocumentKeyProvider, { repository?.carrier?.capabilities.orEmpty() }, ::onWorkspaceThreadChanged,
         enterDraft = { active, discardPrevious ->
-            if (activeThreadRef === active) (repository?.metadata ?: cachedDraftMetadata())?.enterDraft(discardPrevious)
+            if (activeThreadRef === active) {
+                (repository?.metadata ?: cachedDraftMetadata())?.enterDraft(discardPrevious)
+                if (hotRepository?.isOnline == true) repository?.prepareNewDraft()
+            }
         },
         reserveCreation = { active, ownsDraft ->
             repository?.takeIf { activeThreadRef === active && hotRepository?.isOnline == true }
@@ -140,6 +144,7 @@ class RemoteRuntime(
             repository?.takeIf { hotRepository?.isOnline == true && it.carrier.channel === channel && !hasPendingNetworkLoss() }
         },
         ownsConversation = { repo, id -> repository === repo && activeThreadRef?.get() == id && !hasPendingNetworkLoss() },
+        draftPermissionReadError = { context.getString(UiR.string.conv_quick_control_permission_read_failed) },
         errorCodeOf = ::errorCodeOf,
     )
     val quickControlState: StateFlow<SessionQuickControlState> = quickControl.quickControlState

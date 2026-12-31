@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.AttachmentDraft
+import com.openandroidintelligence.conversation.model.ConfirmedUnsentFailure
 import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.LocalSubmissionState
@@ -12,6 +13,11 @@ import com.openandroidintelligence.conversation.ports.RecoveryDispatch
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
+
+/** 输入已冻结，但本地校验在调用宿主前取消了这次派发。 */
+internal class DraftDispatchNotSent(code: String) : IllegalStateException(code), ConfirmedUnsentFailure {
+    override val confirmedNotDelivered = true
+}
 
 internal suspend fun WorkbenchSession.submitVerifiedMessage(
     submission: DraftSubmission, threadId: String, message: OutgoingMessage, revision: Long?, isRetry: Boolean,
@@ -205,12 +211,22 @@ internal fun WorkbenchSession.finishAttachmentSubmission(submission: DraftSubmis
 
 internal fun WorkbenchSession.restoreInactiveFailedDraft(threadId: String?, submission: DraftSubmission, drafts: Map<String, AttachmentDraft>) {
     val restored = failedDraftAttachments(threadId, submission, drafts)
+    val saved = composerDrafts[threadId]
+    val atom = threadId?.let { atomsFor(it)[submission.clientMessageId] }
+    // 切页后按原会话离开时的草稿版本退回未发送正文，不能覆盖再次编辑或主动清空的内容。
+    val restoreText = threadId !in deletedThreads && saved.canRestoreFailedText(submission, atom)
     // 仍在失败原稿里的附件已独立保存，不在目标输入框再放一份。
-    if (restored.isNotEmpty() && submission.clientMessageId !in failedDraftCreations) {
-        composerDrafts[threadId] = restoreComposerAttachments(composerDrafts[threadId], threadId, submission, restored)
+    if ((restoreText || restored.isNotEmpty()) && submission.clientMessageId !in failedDraftCreations) {
+        composerDrafts[threadId] = restoreComposerAttachments(saved, threadId, submission, restored, restoreText)
     }
     persistCheckpoint()
 }
+
+private fun SavedComposerDraft?.canRestoreFailedText(
+    submission: DraftSubmission, atom: com.openandroidintelligence.conversation.model.LocalSendAtom?,
+): Boolean = this != null && text.isEmpty() && revision == submission.revision && submission.voiceAttempt == null &&
+    atom?.submissionState == LocalSubmissionState.FAILED &&
+    (atom.confirmedNotDelivered || canReturnRejectedText(atom.submissionErrorCode))
 
 internal fun WorkbenchSession.failedDraftAttachments(threadId: String?, submission: DraftSubmission, drafts: Map<String, AttachmentDraft>): List<AttachmentDraft> =
     submission.restorableAttachments(drafts, threadId in deletedThreads, threadId?.let { atomsFor(it)[submission.clientMessageId] })

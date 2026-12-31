@@ -19,7 +19,8 @@ internal suspend fun WorkbenchSession.restoreLocalTimeline(threadId: String): Bo
             cached?.let { page ->
                 val progress = recentReadingProgress(threadId, page)
                 if (closed || activeThreadId != threadId || threadEpoch != expectedEpoch) return@withHistoryRead false
-                val recent = historyWindow.selectRecent(page, mirrored.keys, snapshotBaseVersion, online = false, progress)
+                val visible = page.retainVisibleTurnIds(mirrored)
+                val recent = historyWindow.selectRecent(page, visible, snapshotBaseVersion, online = false, progress)
                 applyLocalHistory(threadId, recent, snapshotBaseVersion)
             }
             publishLocalHistory(threadId, expectedEpoch, cached)

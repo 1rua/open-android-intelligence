@@ -35,6 +35,8 @@ class RemoteAcpDraftUpgradeTest : RemoteRuntimeRedesignTestSupport() {
     private val created = "created-session"
     private val modes = obj("currentModeId" to "ask", "availableModes" to
         listOf("ask", "workspace-write", preset, "acp-mode:$preset").map { obj("id" to it, "name" to it) })
+    private val config = listOf(obj("id" to "mode", "type" to "select", "category" to "mode", "currentValue" to "ask",
+        "options" to listOf("ask", "workspace-write", preset, "acp-mode:$preset").map { obj("value" to it, "name" to it) }))
 
     @Test fun 旧宿主预设与原生模式同名时必须手选后重试才能发送(): Unit = runBlocking {
         openAcp()
@@ -62,6 +64,7 @@ class RemoteAcpDraftUpgradeTest : RemoteRuntimeRedesignTestSupport() {
     private fun verifyNewMode(mode: String) = runBlocking {
         val controller = openAcp()
         controller.createThread()
+        awaitQuick { it.snapshot.permission?.currentPreset == "ask" }
         runtime.selectPermissionPreset(mode).finish()
         assertEquals(mode, runtime.quickControlState.value.snapshot.permission?.currentPreset)
         val repository = requireNotNull(runtime.repository)
@@ -173,7 +176,8 @@ class RemoteAcpDraftUpgradeTest : RemoteRuntimeRedesignTestSupport() {
         connection.chatReply = { method, _ ->
             when (method) {
                 "dsh/sessionModes" -> modes
-                "session/new" -> obj("sessionId" to created, "modes" to modes)
+                "dsh/sessionHistory" -> obj("events" to emptyList<Any>(), "configOptions" to config)
+                "session/new" -> obj("sessionId" to created, "configOptions" to config)
                 "session/prompt" -> obj("accepted" to true, "generationId" to "turn").also { sent.complete(Unit) }
                 "dsh/sessionList" -> obj("items" to listOf(obj("conversationId" to session, "title" to "已有会话")))
                 else -> null

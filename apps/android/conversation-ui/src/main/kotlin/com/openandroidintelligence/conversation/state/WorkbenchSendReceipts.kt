@@ -96,7 +96,7 @@ internal suspend fun WorkbenchSession.settleNativePendingAttachments(threadId: S
         LocalSubmissionState.ACCEPTED -> releaseNativePendingAttachments(threadId, clientId)
         LocalSubmissionState.FAILED -> {
             nativePendingSubmissions.remove(clientId)
-            restoreRejectedNativeDraft(threadId, pending.frozen)
+            if (isConfirmedNotDelivered(atom)) restoreRejectedNativeDraft(threadId, pending.frozen)
         }
         else -> Unit
     }
@@ -189,6 +189,22 @@ internal suspend fun WorkbenchSession.updateProvisionalAcceptanceState(
             timeline = Loadable.Ready(renderTimeline(reconciledPending)),
         )
     }
+}
+
+/** 受理事件可能先于提交调用返回。迟到的传输错误不能把已受理的原稿退回。 */
+internal suspend fun WorkbenchSession.settleAcceptedDraftAfterFailure(target: String?, submission: DraftSubmission): Boolean {
+    if (target == null || atomsFor(target)[submission.clientMessageId]?.submissionState != LocalSubmissionState.ACCEPTED) return false
+    updateProvisionalAcceptanceState(target)
+    finishAcceptedDraft(target, submission)
+    return true
+}
+
+/** 受理前保留附件供失败后重试，受理后释放提交引用。 */
+internal suspend fun WorkbenchSession.finishAcceptedDraft(target: String, submission: DraftSubmission) {
+    localSendRecovery.forget(submission.clientMessageId)
+    submission.attachmentIds.forEach { releaseSubmittedAttachment(target, it) }
+    if (failedSubmission?.clientMessageId == submission.clientMessageId) failedSubmission = null
+    persistCheckpoint()
 }
 
 internal fun WorkbenchSession.withLatestMessageStatus(message: TimelineMessage): TimelineMessage {

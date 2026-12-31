@@ -58,13 +58,15 @@ private fun WorkbenchUiState.failedDraftPermission(): DraftPermissionRecovery? {
             it.failure.unavailablePreset(it.errorCode)
         } else null
     } ?: (timeline as? Loadable.Ready)?.value?.asReversed()?.firstNotNullOfOrNull {
-        it.failure.unavailablePreset(it.submissionFailureCode)
+        // 同一轮多个回执可能合并成一条诊断，原预选拒绝原因仍能证明正文未派发。
+        it.failure.unavailablePreset(it.submissionFailureCode, mergedDiagnostic = it.failureDiagnostic)
     } ?: return null
     return DraftPermissionRecovery(id, timelineRequestEpoch, preset)
 }
 
-private fun ConversationFailure?.unavailablePreset(deliveryCode: String?): String? =
-    if (deliveryCode == "REMOTE_SUBMISSION_NOT_SENT" && this?.origin == ConversationFailureOrigin.LOCAL &&
+private fun ConversationFailure?.unavailablePreset(deliveryCode: String?, mergedDiagnostic: Boolean = false): String? =
+    if ((deliveryCode == "REMOTE_SUBMISSION_NOT_SENT" || mergedDiagnostic && deliveryCode == null) &&
+        this?.origin == ConversationFailureOrigin.LOCAL &&
         code == DRAFT_PERMISSION_UNAVAILABLE_CODE
     ) details else null
 

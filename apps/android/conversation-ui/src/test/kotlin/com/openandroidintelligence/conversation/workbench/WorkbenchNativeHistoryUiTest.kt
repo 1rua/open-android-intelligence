@@ -15,7 +15,6 @@ import com.openandroidintelligence.conversation.model.ConversationHistoryFailure
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.FileChangeEntry
 import com.openandroidintelligence.conversation.model.FileChangeKind
-import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.LocalTimelineCorruptionException
 import com.openandroidintelligence.conversation.model.LocalTimelineReadException
 import com.openandroidintelligence.conversation.model.MessagePart
@@ -23,19 +22,11 @@ import com.openandroidintelligence.conversation.model.ReplyPhase
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
-import com.openandroidintelligence.conversation.ports.ConversationPage
-import com.openandroidintelligence.conversation.ports.ConversationRepository
 import com.openandroidintelligence.conversation.ports.ConversationScope
-import com.openandroidintelligence.conversation.ports.MessageBatch
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
-import com.openandroidintelligence.conversation.ports.OutgoingMessage
-import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
-import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
-import com.openandroidintelligence.conversation.state.AwaitableWorkbenchPersistence
 import com.openandroidintelligence.conversation.state.Loadable
-import com.openandroidintelligence.conversation.state.WorkbenchCheckpoint
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
@@ -43,7 +34,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.emptyFlow
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -57,8 +47,8 @@ import org.robolectric.annotation.Config
 class WorkbenchNativeHistoryUiTest {
     @get:Rule val compose = createComposeRule()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val repository = HistoryRepository()
-    private val disk = HistoryDisk()
+    private val repository = NativeHistoryRepository()
+    private val disk = NativeHistoryDisk(HISTORY)
     private val controller = WorkbenchController(scope, repository, object : AgentCommandCatalogRepository {
         override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("v1"), emptyList())
     }, { ConversationScope("profile", "gateway", "account", "install") }, persistence = disk,
@@ -68,6 +58,31 @@ class WorkbenchNativeHistoryUiTest {
     fun close() {
         controller.close()
         scope.cancel()
+    }
+
+    @Test
+    fun `上游没有读出 Pi 历史时说明是哪一步失败且不泄露诊断`() {
+        repository.replies[HISTORY] = Result.failure(ConversationHistoryFailureException(
+            ConversationFailure(ConversationFailureOrigin.REMOTE, "PI_UPSTREAM_ERROR", message = PRIVATE_DIAGNOSTIC),
+        ))
+        showWorkbench()
+        open(HISTORY)
+        compose.onNodeWithText("电脑上的 Pi 未能打开这段会话。").assertIsDisplayed()
+        compose.onNodeWithText(PRIVATE_DIAGNOSTIC, substring = true).assertDoesNotExist()
+        compose.runOnIdle { repository.replies[HISTORY] = Result.success(historyPage()) }
+        compose.onNodeWithText("重试").performClick()
+        assertHistoryVisible()
+    }
+
+    @Test
+    fun `电脑上的 Hermes 返回错误时能看到原因并在原会话重试`() {
+        repository.replies[HISTORY] = Result.failure(IllegalStateException("HERMES_UPSTREAM_ERROR"))
+        showWorkbench()
+        open(HISTORY)
+        compose.onNodeWithText("电脑上的 Hermes 未能打开这段会话。").assertIsDisplayed()
+        compose.runOnIdle { repository.replies[HISTORY] = Result.success(historyPage()) }
+        compose.onNodeWithText("重试").performClick()
+        assertHistoryVisible()
     }
 
     @Test
@@ -440,50 +455,6 @@ class WorkbenchNativeHistoryUiTest {
         TimelineMessage("answer", "assistant", listOf(MessagePart.Text(ANSWER)), 2L, conversationId = ConversationId(HISTORY),
             bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE, contentRevision = answerRevision),
     ), null)
-
-    private class HistoryDisk : AwaitableWorkbenchPersistence {
-        var page: TimelinePage? = null
-        var timelineFailure: IllegalStateException? = null
-        var sendAtomFailure: IllegalStateException? = null
-        private var checkpoint: WorkbenchCheckpoint? = null
-        override fun load() = checkpoint
-        override fun save(checkpoint: WorkbenchCheckpoint) { this.checkpoint = checkpoint }
-        override suspend fun loadTimeline(conversationId: String): TimelinePage? {
-            if (conversationId != HISTORY) return null
-            timelineFailure?.let { throw it }
-            return page
-        }
-        override suspend fun loadKnownMediaMessages() = emptyList<TimelineMessage>()
-        override suspend fun saveCheckpoint(checkpoint: WorkbenchCheckpoint) = save(checkpoint)
-        override fun loadSendAtoms(conversationId: String): List<LocalSendAtom> {
-            if (conversationId == HISTORY) sendAtomFailure?.let { throw it }
-            return emptyList()
-        }
-        override fun saveSendAtoms(conversationId: String, atoms: List<LocalSendAtom>) = error("UNEXPECTED_SUBMIT")
-        override suspend fun saveSendAtomsDurably(conversationId: String, atoms: List<LocalSendAtom>) = saveSendAtoms(conversationId, atoms)
-        override suspend fun flush() = Unit
-        override suspend fun closeStore() = Unit
-    }
-
-    private class HistoryRepository : ConversationRepository {
-        val replies = mutableMapOf<String, Result<TimelinePage>>()
-        var readGate: CompletableDeferred<Unit>? = null
-        var historyReads = 0
-            private set
-
-        override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage {
-            historyReads++
-            readGate?.await()
-            return replies[conversationId]?.getOrThrow() ?: TimelinePage(emptyList(), null)
-        }
-
-        override suspend fun listConversations(scope: ConversationScope, page: PageRequest) = ConversationPage(emptyList(), null)
-        override fun observeEvents(scope: ConversationScope) = emptyFlow<VerifiedConversationEvent>()
-        override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) = error("UNEXPECTED_CREATE")
-        override suspend fun submitBatch(batch: MessageBatch) = error("UNEXPECTED_SUBMIT")
-        override suspend fun submitMessage(message: OutgoingMessage) = error("UNEXPECTED_SUBMIT")
-        override suspend fun cancelGeneration(generationId: String, requestId: String) = error("UNEXPECTED_CANCEL")
-    }
 
     private companion object {
         const val HISTORY = "history"

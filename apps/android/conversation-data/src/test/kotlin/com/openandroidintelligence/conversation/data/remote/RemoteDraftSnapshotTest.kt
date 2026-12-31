@@ -49,6 +49,77 @@ class RemoteDraftSnapshotTest : RemoteRepositoryFixture() {
     private fun TestScope.repository(settings: RemoteDraftSettings = RemoteDraftSettings(journal)) =
         RemoteConversationRepository(host, workspace, backgroundScope, { null }, draftSettings = settings)
 
+    @Test fun `提前创建后保存首发检查点并重开仓储仍复用同一会话`() = runTest {
+        val first = repository()
+        try {
+            first.prepareNewDraft()
+            first.prewarmDraftModels()
+            assertEquals(1, creations)
+            requireNotNull(first.captureDraftCreationSettings("first")).invoke()
+        } finally {
+            first.close()
+        }
+        val restored = repository()
+        try {
+            val id = restored.createIsolatedConversation(scope, "first").id.value
+            assertEquals(RemoteLocalIds.encode("new-1"), id)
+            restored.submitMessage(id, OutgoingMessage(ClientMessageId("initial"), "首次消息"))
+            runCurrent()
+            assertEquals(1, creations)
+            assertEquals("new-1", base.prompts.single().first)
+            assertNull(journal.entries["creation:first"])
+        } finally {
+            restored.close()
+        }
+    }
+
+    @Test fun `首发先于异步检查点接管也会保存已经确认的会话`() = runTest {
+        val first = repository()
+        try {
+            first.prepareNewDraft()
+            first.prewarmDraftModels()
+            first.captureDraftCreationSettings("first")
+            val attempt = first.reserveDraftCreation()
+            assertFailsWith<IOException> {
+                attempt.createConversation(scope, "first") {
+                    assertEquals("new-1", journal.entries["creation:first"]?.preparedSession?.id)
+                    throw IOException("模拟检查点中断")
+                }
+            }
+        } finally {
+            first.close()
+        }
+        val restored = repository()
+        try {
+            assertEquals(RemoteLocalIds.encode("new-1"), restored.createIsolatedConversation(scope, "first").id.value)
+            assertEquals(1, creations)
+        } finally {
+            restored.close()
+        }
+    }
+
+    @Test fun `提前创建结果未知且应用重开时不得替原首发另建会话`() = runTest {
+        val first = repository()
+        try {
+            beforeReceipt = { throw RemoteRpcException("RESPONSE_LOST", RemoteDeliveryOutcome.UNKNOWN) }
+            first.prepareNewDraft()
+            assertEquals("RESPONSE_LOST", (first.draftCreationFailure() as RemoteRpcException).code)
+            requireNotNull(first.captureDraftCreationSettings("first")).invoke()
+        } finally {
+            first.close()
+        }
+        beforeReceipt = {}
+        val restored = repository()
+        try {
+            val failure = assertFailsWith<RemoteSessionException> { restored.createIsolatedConversation(scope, "first") }
+            assertEquals(RemoteDeliveryOutcome.UNKNOWN, failure.deliveryOutcome)
+            assertEquals(1, creations)
+            assertTrue(base.prompts.isEmpty())
+        } finally {
+            restored.close()
+        }
+    }
+
     @Test fun `改选写盘失败后再次降低权限不得发送此前未保存的高权限`() = runTest {
         val repo = repository()
         try {

@@ -18,6 +18,29 @@ data class WorkbenchHistoryWindowState(
     val olderFailureId: Long? = null,
 )
 
+/** 历史重读会把临时消息换成归档编号。只沿用同一会话、同一发送身份已经展示的轮次。 */
+internal fun TimelinePage.retainVisibleTurnIds(current: Map<String, TimelineMessage>): Set<String> {
+    if (recentTurnStartId == null || current.isEmpty()) return current.keys
+    val clients = current.values.filter { it.clientMessageId != null && !it.isDeleted }
+        .groupBy { it.conversationId to it.clientMessageId }
+    val anchors = messages.filter { row ->
+        val old = clients[row.conversationId to row.clientMessageId]?.singleOrNull()
+        row.retainsVisiblePosition(current[row.id], old)
+    }
+    val turns = anchors.mapNotNullTo(hashSetOf()) { it.generationId?.takeIf(String::isNotBlank) }
+    return current.keys + messages.filter { it.generationId in turns }.map { it.id } + anchors.map { it.id }
+}
+
+private fun TimelineMessage.retainsVisiblePosition(previous: TimelineMessage?, old: TimelineMessage?): Boolean {
+    if (isDeleted || historySequence == null || hasUnverifiedBody || hasHiddenBodyBlocks) return false
+    if (previous != null && previous.conversationId == conversationId && previous.sender == sender) return true
+    return replacesVisiblePlaceholder(old)
+}
+
+private fun TimelineMessage.replacesVisiblePlaceholder(old: TimelineMessage?): Boolean {
+    return old != null && old.localPlaceholder && old.sender == sender && !conflictsWithRequest(old.clientMessageId)
+}
+
 /** 未展开的同页消息保持原始形态，直到界面确实需要投影它们。 */
 internal class WorkbenchHistoryWindow {
     var initialized = false
@@ -30,6 +53,8 @@ internal class WorkbenchHistoryWindow {
     private var nextCursor: String? = null
     private var advanced = false
     private var reachedStart = false
+    // 单轮首屏也会带最近轮次标记。只有读到起点且没有折叠行，才可用空历史作发送边界。
+    val showsCompleteHistory: Boolean get() = initialized && reachedStart && deferred == null && nextCursor == null
     private val offlineCursors = hashSetOf<String>()
     private val onlineCursors = hashSetOf<String>()
     private var prependVersion = 0L

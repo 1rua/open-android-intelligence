@@ -429,7 +429,7 @@ class WorkbenchLocalMediaRegressionTest {
         override fun loadSendAtoms(conversationId:String)=if(conversationId=="conv_a") atoms else emptyList()
         override fun saveSendAtoms(conversationId:String,atoms:List<LocalSendAtom>) { check(!closed); if(conversationId=="conv_a") this.atoms=atoms; commits++ }
         override suspend fun loadTimeline(conversationId:String)=TimelinePage(mergeLocalSendAtoms(emptyList(),loadSendAtoms(conversationId)),null)
-        override suspend fun loadKnownMediaMessages()=mergeLocalSendAtoms(emptyList(),atoms)
+        override suspend fun loadKnownMediaMessages()=mergeLocalSendAtoms(emptyList(),atoms) + atoms.mapNotNull { it.recoverableMediaMessage() }
         override suspend fun saveCheckpoint(checkpoint:WorkbenchCheckpoint)=save(checkpoint)
         override suspend fun saveSendAtomsDurably(conversationId:String,atoms:List<LocalSendAtom>)=saveSendAtoms(conversationId,atoms)
         override suspend fun flush() { check(!closed && commits>0) }

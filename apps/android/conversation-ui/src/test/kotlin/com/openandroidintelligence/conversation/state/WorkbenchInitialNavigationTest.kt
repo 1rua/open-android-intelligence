@@ -83,7 +83,7 @@ class WorkbenchInitialNavigationTest {
             runCurrent()
             assertEquals(saved.draft, controller.state.value.draft)
             assertEquals(saved.attachments, controller.state.value.attachments)
-            assertEquals(listOf("缓存中的旧消息", "待确认的旧消息"), rows(controller).map { it.text })
+            assertEquals(listOf("缓存中的旧消息"), rows(controller).filter { it.isUser || it.text.isNotEmpty() }.map { it.text })
             assertTrue(controller.state.value.hasRecoverableSubmissions)
             assertEquals(ClientMessageId("client_old"), persistence.loadSendAtoms("conv_b").single().clientMessageId)
             assertEquals(0, repository.sends)
@@ -249,8 +249,42 @@ class WorkbenchInitialNavigationTest {
         }
     }
 
+    @Test fun `空目录自动恢复与刷新不替用户提前建会话`() = runTest {
+        val repo = Host(emptyDirectory = true)
+        val controller = controller(repo, restoreLastThread = true, lazyDraftCreation = true)
+        try {
+            runCurrent()
+            controller.refreshThreads()
+            runCurrent()
+            assertTrue(controller.state.value.isDraftSession)
+            assertEquals(0, repo.draftRequests)
+            controller.createThread()
+            runCurrent()
+            assertEquals(1, repo.draftRequests)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test fun `首次读取新会话模型时工作台已经发布新页身份`() = runTest {
+        val observed = mutableListOf<String?>()
+        lateinit var controller: WorkbenchController
+        controller = controller(Host(), onActiveChanged = { id ->
+            if (id == "conv_b") observed += controller.state.value.activeThreadId
+        })
+        try {
+            runCurrent()
+            controller.openThread("conv_b")
+            runCurrent()
+            assertEquals(listOf("conv_b"), observed)
+        } finally {
+            controller.close()
+        }
+    }
+
     private fun TestScope.controller(repository: Host, persistence: WorkbenchPersistence? = null,
-        restoreLastThread: Boolean = false) = WorkbenchController(
+        restoreLastThread: Boolean = false, lazyDraftCreation: Boolean = false, onActiveChanged: (String?) -> Unit = {},
+    ) = WorkbenchController(
         this,
         repository,
         object : AgentCommandCatalogRepository {
@@ -259,6 +293,8 @@ class WorkbenchInitialNavigationTest {
         { ConversationScope("profile", "gateway", "account", "install") },
         persistence = persistence,
         restoreLastThread = restoreLastThread,
+        lazyDraftCreation = lazyDraftCreation,
+        onActiveThreadChanged = onActiveChanged,
         canReadConversations = { repository.ready },
         persistenceDispatcher = UnconfinedTestDispatcher(testScheduler),
         replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false),
@@ -305,7 +341,10 @@ class WorkbenchInitialNavigationTest {
         override suspend fun closeStore() = Unit
     }
 
-    private class Host : ConversationRepository {
+    private class Host(private val emptyDirectory: Boolean = false) : ConversationRepository, DraftCreationSource {
+        var draftRequests = 0
+        override fun enterDraft(discardPrevious: Boolean) { draftRequests++ }
+        override fun reserveDraftCreation(stillOwnsDraft: () -> Boolean) = null
         var ready = true
         var listReads = 0
         var catalogReads = 0
@@ -321,7 +360,7 @@ class WorkbenchInitialNavigationTest {
         override suspend fun listConversations(scope: ConversationScope, page: PageRequest): ConversationPage {
             listReads++
             check(ready) { "NO_ACTIVE_AGENT_SELECTED" }
-            return ConversationPage(summaries, null)
+            return ConversationPage(if (emptyDirectory) emptyList() else summaries, null)
         }
         override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage {
             historyReads += conversationId

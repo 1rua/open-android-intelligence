@@ -120,7 +120,7 @@ data class WorkbenchUiState(
     val creatingThread: Boolean = false,
     /** 发起创建会话请求时的源会话 ID（若存在）。 */
     val creationSourceThreadId: String? = null,
-    /** 当前处于零延迟本地空白草稿页，尚未在服务端创建真实会话。 */
+    /** 当前处于本地草稿页，首发前可由宿主准备真实会话并读取选项。 */
     val isDraftSession: Boolean = false,
     /** 进入草稿页时锁定的目标文件夹，首条消息原子创建后归类到该目录。 */
     val draftTargetFolderId: String? = null,

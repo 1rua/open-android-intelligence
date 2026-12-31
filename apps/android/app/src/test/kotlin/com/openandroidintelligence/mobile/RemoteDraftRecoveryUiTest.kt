@@ -7,13 +7,20 @@ import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import com.openandroidintelligence.conversation.composer.UnifiedComposerTags
+import com.openandroidintelligence.conversation.data.remote.DRAFT_PERMISSION_UNAVAILABLE_CODE
+import com.openandroidintelligence.conversation.data.remote.hasFailedDraftPermission
+import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
+import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.conversation.workbench.PermissionPresetSheetContent
 import com.openandroidintelligence.conversation.workbench.SessionQuickControlBar
 import com.openandroidintelligence.conversation.workbench.SessionQuickControlTags
+import com.openandroidintelligence.conversation.workbench.WorkbenchScreen
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.ACP_SESSION
@@ -21,6 +28,7 @@ import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.MAIN_SES
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.PRIMARY
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.TEST_TIMEOUT
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.agent
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.child
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.local
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.obj
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.text
@@ -45,10 +53,149 @@ import org.robolectric.annotation.GraphicsMode
 class RemoteDraftRecoveryUiTest : RemoteRuntimeRedesignTestSupport() {
     @get:Rule val compose = createComposeRule()
     private val path = "/work/retry"
+    private val preset = "workspace-write"
+    private val created = "draft-created"
     private val message = "待恢复的原稿"
     private val sent = CompletableDeferred<Unit>()
     private val action = UiR.string.conv_draft_permission_recovery_action
+    @Test fun `新建页从新会话回显真实权限且首发复用同一会话`() = runBlocking {
+        val opened = CompletableDeferred<Unit>()
+        val remoteDefault = "read-only"
+        connection.chatReply = { method, args ->
+            when {
+                method == "session/create" -> obj("sessionId" to created).also { opened.complete(Unit) }
+                method == "session/projections" && args.child("request").text("sessionId") == created -> obj(
+                    "kind" to "sequenced", "asOfSeq" to 0, "values" to obj("permissions" to obj(
+                        "currentValue" to remoteDefault, "options" to listOf(
+                            obj("value" to remoteDefault, "name" to "电脑只读"),
+                            obj("value" to preset, "name" to "电脑工作区"),
+                        ),
+                    )),
+                )
+                else -> if (method == "session/prompt") {
+                    obj("accepted" to true, "generationId" to "turn").also { sent.complete(Unit) }
+                } else null
+            }
+        }
+        openPrimary()
+        val controller = requireNotNull(runtime.controller.value)
+        val channel = connection.channel(PRIMARY)
+        controller.createThread()
+        withTimeout(TEST_TIMEOUT) { opened.await() }
+        awaitQuick { it.snapshot.permission?.currentPreset == remoteDefault }
+        controller.editDraft("首发沿用已建会话")
+        controller.sendDraft()
+        withTimeout(TEST_TIMEOUT) { sent.await() }
+        assertEquals(1, channel.calls.count { it.endpoint == "session/create" })
+        val prompt = channel.calls.single { it.endpoint == "session/prompt" }
+        assertEquals(created, prompt.args.child("request").text("sessionId"))
+        assertEquals(local(created), controller.state.value.activeThreadId)
+    }
+    @Test fun 草稿权限读取失败只在当前页展示脱敏错误() = runBlocking {
+        openPrimary()
+        connection.chatReply = { method, args ->
+            when {
+                method == "session/create" -> obj("sessionId" to created)
+                method == "session/projections" && args.child("request").text("sessionId") == created ->
+                    throw RemoteRpcException("权限提供者错误 /private/directory")
+                else -> null
+            }
+        }
+        val controller = requireNotNull(runtime.controller.value)
+        controller.createThread()
+        awaitQuick { it.permissionError != null }
+        assertNull(runtime.quickControlState.value.snapshot.permission)
+        compose.setContent {
+            OpenAndroidIntelligenceTheme(reduceMotion = true) {
+                SessionQuickControlBar(
+                    rememberQuickControlUiState(runtime.quickControlState.collectAsState().value),
+                    rememberQuickControlCallbacks(runtime),
+                )
+            }
+        }
+        label(UiR.string.conv_quick_control_permission_read_failed).assertIsDisplayed()
+        compose.onNodeWithText("/private/directory", substring = true).assertDoesNotExist()
+        controller.openThread(local(MAIN_SESSION))
+        awaitQuick { it.conversationId == local(MAIN_SESSION) && it.snapshot.permission != null }
+        label(UiR.string.conv_quick_control_permission_read_failed).assertDoesNotExist()
+    }
+    @Test fun 重复进入同一份有内容的草稿不重复创建会话() = runBlocking {
+        val requested = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        openPrimary()
+        connection.chatReply = { method, _ ->
+            when (method) {
+                "session/create" -> {
+                    requested.complete(Unit)
+                    release.await()
+                    obj("sessionId" to created)
+                }
+                "session/prompt" -> obj("accepted" to true, "generationId" to "turn").also { sent.complete(Unit) }
+                else -> null
+            }
+        }
+        val controller = requireNotNull(runtime.controller.value)
+        try {
+            controller.createThread()
+            withTimeout(TEST_TIMEOUT) { requested.await() }
+            controller.editDraft(message)
+            controller.createThread()
+            assertEquals(message, controller.state.value.draft)
+        } finally {
+            release.complete(Unit)
+        }
+        awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
+        controller.sendDraft()
+        withTimeout(TEST_TIMEOUT) { sent.await() }
+        val calls = connection.channel(PRIMARY).calls
+        assertEquals(1, calls.count { it.endpoint == "session/create" })
+        assertEquals(created, calls.single { it.endpoint == "session/prompt" }.args.child("request").text("sessionId"))
+    }
+    @Test fun 提前创建结果未知时编辑原草稿重发不会另建或派发正文() = runBlocking {
+        openPrimary()
+        connection.chatReply = { method, _ ->
+            if (method == "session/create") throw RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN)
+            null
+        }
+        val controller = requireNotNull(runtime.controller.value)
+        controller.createThread()
+        withTimeout(TEST_TIMEOUT) { controller.state.first { it.notice?.contains("RPC_TIMEOUT") == true } }
+        controller.editDraft("编辑后重发")
+        controller.sendDraft()
+        withTimeout(TEST_TIMEOUT) {
+            controller.state.first { !it.creatingThread && it.notice?.contains("OUTCOME_UNKNOWN") == true }
+        }
+        val calls = connection.channel(PRIMARY).calls
+        assertEquals(1, calls.count { it.endpoint == "session/create" })
+        assertTrue(calls.none { it.endpoint == "session/prompt" || it.endpoint == "commands/execute" })
+    }
 
+    @Test fun 首发检查点加密落盘后重开应用仍使用已创建的会话() = runBlocking {
+        openPrimary()
+        connection.chatReply = { method, _ -> if (method == "session/create") obj("sessionId" to created) else null }
+        requireNotNull(runtime.controller.value).createThread()
+        awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
+        val initial = requireNotNull(runtime.repository)
+        requireNotNull(initial.captureDraftCreationSettings("restart-first")).invoke()
+        assertEquals(1, connection.channel(PRIMARY).calls.count { it.endpoint == "session/create" })
+        restartRuntime()
+        connection.chatReply = { method, _ ->
+            when (method) {
+                "session/create" -> error("恢复已确认的首发会话不得查询新会话")
+                "session/prompt" -> obj("accepted" to true, "generationId" to "turn").also { sent.complete(Unit) }
+                else -> null
+            }
+        }
+        openPrimary()
+        val restored = requireNotNull(runtime.repository)
+        val scope = requireNotNull(runtime.ownerConversationScope)
+        val recovered = restored.createIsolatedConversation(scope, "restart-first")
+        assertEquals(local(created), recovered.id.value)
+        restored.submitMessage(recovered.id.value, OutgoingMessage(ClientMessageId("restored-first"), message))
+        withTimeout(TEST_TIMEOUT) { sent.await() }
+        val prompt = connection.channel(PRIMARY).calls.single { it.endpoint == "session/prompt" }
+        assertEquals(created, prompt.args.child("request").text("sessionId"))
+    }
     private fun label(id: Int) = compose.onNodeWithText(context.getString(id))
 
     private fun awaitLabel(id: Int) {
@@ -83,6 +230,67 @@ class RemoteDraftRecoveryUiTest : RemoteRuntimeRedesignTestSupport() {
         return controller
     }
 
+    @Test @Config(qualifiers = "zh-rCN-w411dp-h891dp-420dpi")
+    fun 新建页点击三个真实控件并且首发沿用同一会话() = runBlocking {
+        val id = "fresh"
+        connection.chatReply = { method, args ->
+            when (method) {
+                "session/create" -> obj("sessionId" to id)
+                "session/modelCatalog" -> obj(
+                    "default" to obj("provider" to "host", "model" to "first", "reasoningEffort" to "low"),
+                    "groups" to listOf(obj("id" to "host", "models" to listOf(
+                        obj("id" to "first", "name" to "甲", "reasoning" to effortMenu()),
+                        obj("id" to "second", "name" to "乙", "reasoning" to effortMenu()),
+                    ))),
+                )
+                "session/selectModel" -> obj("selected" to args.child("request"))
+                "session/prompt" -> obj("accepted" to true, "generationId" to "turn").also { sent.complete(Unit) }
+                else -> null
+            }
+        }
+        openPrimary()
+        val controller = requireNotNull(runtime.controller.value)
+        controller.createThread()
+        awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
+        withTimeout(TEST_TIMEOUT) { runtime.workspaceContext.first { it.models?.selected?.key?.modelId == "first" } }
+        compose.setContent {
+            OpenAndroidIntelligenceTheme(reduceMotion = true) {
+                WorkbenchScreen(controller, "gw", {}, {}, {}, {}, {}, onLogout = {},
+                    modelSelector = rememberComposerModelSelector(runtime.workspaceContext.collectAsState().value, runtime),
+                    quickControlState = rememberQuickControlUiState(runtime.quickControlState.collectAsState().value),
+                    quickControlCallbacks = rememberQuickControlCallbacks(runtime))
+            }
+        }
+        compose.onNodeWithTag("chat-composer-input").performClick()
+        compose.onNodeWithTag(UnifiedComposerTags.MODEL_SELECTOR).assertTextContains("甲").performClick()
+        compose.onNodeWithTag(UnifiedComposerTags.modelOption("host/second")).performClick()
+        compose.onNodeWithTag(UnifiedComposerTags.EFFORT_SELECTOR).assertTextContains("低").performClick()
+        compose.onNodeWithTag(UnifiedComposerTags.effortOption("high")).performClick()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertTextContains("Workspace").performClick()
+        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("danger-full-access")).performClick()
+        awaitQuick { it.snapshot.permission?.currentPreset == "danger-full-access" }
+        compose.onNode(hasContentDescription(context.getString(UiR.string.conv_quick_control_close)) and
+            hasAnyAncestor(hasTestTag(SessionQuickControlTags.PERMISSION_SHEET))).performClick()
+        compose.onNodeWithTag("chat-composer-input").performTextInput(message)
+        compose.onNodeWithTag("chat-composer-send").performClick()
+        withTimeout(TEST_TIMEOUT) { sent.await() }
+        assertPickerFirstSend(id, connection.channel(PRIMARY).calls)
+    }
+
+    private fun assertPickerFirstSend(id: String, calls: List<RpcCall>) {
+        assertEquals(1, calls.count { it.endpoint == "session/create" })
+        val selection = calls.single { it.endpoint == "session/selectModel" }.args.child("request")
+        assertEquals(id, selection.text("sessionId"))
+        assertEquals("second", selection.text("model"))
+        assertEquals("high", selection.text("reasoningEffort"))
+        assertEquals("/permission danger-full-access", calls.single { it.endpoint == "commands/execute" }.args.text("line"))
+        assertEquals(id, calls.single { it.endpoint == "session/prompt" }.args.child("request").text("sessionId"))
+    }
+
+    private fun effortMenu() = obj("defaultEffort" to "low", "efforts" to listOf(
+        obj("id" to "low", "name" to "低"), obj("id" to "high", "name" to "高"),
+    ))
+
     @Test fun 空工作区欢迎页直接首发被拒后也能选择新目录且不自动发送() = runBlocking {
         connection.primaryCapabilities = setOf("agent.acp.v1", "agent.acp.pi.v1")
         connection.chatReply = { method, _ ->
@@ -98,7 +306,7 @@ class RemoteDraftRecoveryUiTest : RemoteRuntimeRedesignTestSupport() {
         runtime.selectAgent(agent(PRIMARY, "pi")).finish()
         val controller = requireNotNull(runtime.controller.value)
         assertNull(controller.state.value.activeThreadId)
-        assertFalse(controller.state.value.isDraftSession)
+        withTimeout(TEST_TIMEOUT) { controller.state.first { it.isDraftSession } }
         controller.editDraft(message)
         controller.sendDraft()
         withTimeout(TEST_TIMEOUT) { controller.state.first { it.notice?.contains("PATH_NOT_ALLOWED") == true } }
@@ -191,7 +399,6 @@ class RemoteDraftRecoveryUiTest : RemoteRuntimeRedesignTestSupport() {
         compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertDoesNotExist()
         compose.onNodeWithText("MODE_DENIED", substring = true).assertIsDisplayed()
     }
-
     private suspend fun showPermissionRecovery(): WorkbenchController {
         connection.chatReply = { method, _ ->
             when (method) {
@@ -204,6 +411,7 @@ class RemoteDraftRecoveryUiTest : RemoteRuntimeRedesignTestSupport() {
         val controller = requireNotNull(runtime.controller.value)
         awaitQuick { it.snapshot.permission?.options?.any { item -> item.value == "danger-full-access" } == true }
         controller.createThread()
+        awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
         runtime.selectPermissionPreset("danger-full-access").finish()
         // 新会话仅提供两项权限，已无法应用草稿预选。
         connection.harnessPermissionProjection = { current ->
@@ -214,14 +422,7 @@ class RemoteDraftRecoveryUiTest : RemoteRuntimeRedesignTestSupport() {
         }
         controller.editDraft(message)
         controller.sendDraft()
-        withTimeout(TEST_TIMEOUT) {
-            controller.state.first { state ->
-                state.hasRecoverableSubmissions && (state.timeline as? Loadable.Ready)?.value.orEmpty()
-                    .any { it.submissionFailureCode == "REMOTE_SUBMISSION_NOT_SENT" }
-            }
-        }
-        controller.flushPendingPersistence()
-        awaitQuick { it.conversationId == local("created") && it.snapshot.permission?.options?.any { option -> option.value == "read-only" } == true }
+        awaitRejectedPreset(controller)
         compose.setContent {
             OpenAndroidIntelligenceTheme(reduceMotion = true) {
                 Column {
@@ -236,7 +437,23 @@ class RemoteDraftRecoveryUiTest : RemoteRuntimeRedesignTestSupport() {
         assertFalse(sent.isCompleted)
         return controller
     }
-
+    private suspend fun awaitRejectedPreset(controller: WorkbenchController) {
+        withTimeout(TEST_TIMEOUT) {
+            controller.state.first { state ->
+                state.hasRecoverableSubmissions && (state.timeline as? Loadable.Ready)?.value.orEmpty()
+                    .any { it.submissionFailureCode == "REMOTE_SUBMISSION_NOT_SENT" }
+            }
+        }
+        val failure = (controller.state.value.timeline as Loadable.Ready).value
+            .firstNotNullOfOrNull { it.failure?.takeIf { cause -> cause.details == "danger-full-access" } }
+        assertEquals(DRAFT_PERMISSION_UNAVAILABLE_CODE, failure?.code)
+        controller.flushPendingPersistence()
+        awaitQuick { it.conversationId == local("created") && it.snapshot.permission?.options?.any { option -> option.value == "read-only" } == true }
+        val repository = requireNotNull(runtime.repository)
+        assertTrue(runtime.ownsDraftRecovery(controller, repository))
+        assertTrue(repository.hasFailedDraftPermission(local("created"), "danger-full-access"))
+        assertEquals(local("created"), runtime.activeThreadRef?.get())
+    }
     private suspend fun retryAndAwaitReceipt(controller: WorkbenchController) {
         controller.retryPendingSubmissions()
         // 收到提示词请求后还需要等手机确认送达，再结束工作台生命周期。

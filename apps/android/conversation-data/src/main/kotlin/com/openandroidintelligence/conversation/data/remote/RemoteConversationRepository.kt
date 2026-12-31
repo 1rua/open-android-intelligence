@@ -81,9 +81,7 @@ class RemoteConversationRepository(
 
     /** 镜像恢复可能早于列表返回。查询、观察和实时公告均接受当前工作台或助理已选中的会话。 */
     internal fun selectedForCommands(id: String) = id == activeConversationId() || surfaces.any { it.isSelected(id) }
-
     private fun ownsCommandSession(id: String) = rows.containsKey(id) || selectedForCommands(id)
-
     private fun acceptCommandAnnouncement(announcement: RemoteCommandAnnouncement) = synchronized(commandLock) {
         if (!isCurrent() || announcement.catalog.commands.isEmpty()) return@synchronized
         val id = runCatching { RemoteLocalIds.encode(announcement.sessionId) }.getOrElse { failure ->
@@ -157,9 +155,7 @@ class RemoteConversationRepository(
             }
         }
     }
-
     internal fun isCurrent() = lifetime.isActive && carrier.channel.scope == connectionScope
-
     internal fun current() {
         check(isCurrent()) { "REMOTE_CONNECTION_REPLACED" }
     }
@@ -341,33 +337,40 @@ class RemoteConversationRepository(
         createFromSavedSelection(clientConversationId)
 
     internal suspend fun createNativeConversation(
-        recovered: RemoteSessionRow? = null, onCreated: (RemoteSessionRow) -> Unit = {},
+        recovered: RemoteSessionRow? = null, fresh: Boolean = recovered == null,
+        onCreated: (RemoteSessionRow) -> Unit = {},
     ): Conversation {
-        current()
-        val creation = commandAnnouncements?.let {
-            synchronized(commandLock) {
-                current()
-                CommandCreation().also { commandCreations.add(it) }
-            }
+        val created = recovered?.also(onCreated) ?: createNativeDraft(onCreated)
+        val localId = RemoteLocalIds.encode(created.id)
+        synchronized(commandLock) {
+            current()
+            rows.putIfAbsent(localId, created)
+            if (fresh) freshlyCreatedSessions.add(localId) else freshlyCreatedSessions.remove(localId)
+        }
+        mediaSource?.confirmSession(created.id)
+        return checkNotNull(readConversation(localId))
+    }
+    /** 创建页和直接首发共用仓储的公告捕获，只有回执确认的会话才能取得本次公告。 */
+    internal suspend fun createNativeDraft(onCreated: (RemoteSessionRow) -> Unit = {}): RemoteSessionRow {
+        val capture = synchronized(commandLock) {
+            current()
+            commandAnnouncements?.let { CommandCreation().also(commandCreations::add) }
         }
         try {
-            val created = recovered ?: carrier.create(workspace)
-            onCreated(created)
-            val localId = RemoteLocalIds.encode(created.id)
-            synchronized(commandLock) {
-                current()
-                // 把会话确证和候选提升放在同一处，后到的已确证公告可直接覆盖。
-                rows.putIfAbsent(localId, created)
-                if (recovered == null) freshlyCreatedSessions.add(localId) else freshlyCreatedSessions.remove(localId)
-                if (localId !in announcedCommands.value) creation?.candidates?.get(localId)?.let { catalog ->
-                    announcedCommands.value += localId to catalog
-                    commands.rememberAcpCommands(localId)
+            return carrier.create(workspace).also { row ->
+                onCreated(row)
+                val id = RemoteLocalIds.encode(row.id)
+                synchronized(commandLock) {
+                    if (!isCurrent()) return@synchronized
+                    rows.putIfAbsent(id, row)
+                    if (id !in announcedCommands.value) capture?.candidates?.get(id)?.let { catalog ->
+                        announcedCommands.value += id to catalog
+                        commands.rememberAcpCommands(id)
+                    }
                 }
             }
-            mediaSource?.confirmSession(created.id)
-            return checkNotNull(readConversation(localId))
         } finally {
-            if (creation != null) synchronized(commandLock) { commandCreations.remove(creation) }
+            if (capture != null) synchronized(commandLock) { commandCreations.remove(capture) }
         }
     }
 

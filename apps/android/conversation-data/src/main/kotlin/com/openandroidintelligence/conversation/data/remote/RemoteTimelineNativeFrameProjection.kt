@@ -70,7 +70,7 @@ internal class NativeItemFrames<S>(
 
 internal class NativeAcpFrames<S>(
     private val tasks: (JsonValue, S) -> Unit,
-    private val assistant: (String, String, S) -> List<VerifiedConversationEvent>,
+    private val assistant: (String, String, S, String?) -> List<VerifiedConversationEvent>,
     private val user: (JsonValue, JsonValue, S) -> List<VerifiedConversationEvent>,
     private val tool: (JsonValue, S, Boolean) -> List<VerifiedConversationEvent>,
     private val title: (String, S) -> List<VerifiedConversationEvent>,
@@ -100,12 +100,9 @@ internal class NativeAcpFrames<S>(
     }
 
     private fun projectAssistant(params: JsonValue, update: JsonValue, kind: String, source: S): List<VerifiedConversationEvent> {
-        val content = update.at("content")
-        if (!allowsAcpAssistantDelta(params, update, content)) return emptyList()
-        val text = content?.text("text") ?: (content as? JsonValue.JString)?.value
-            ?: update.text("delta") ?: update.text("text") ?: return emptyList()
+        val text = visibleAcpAssistantText(params, update) ?: return emptyList()
         val blockKind = if (kind == "agent_thought_chunk" || kind == "agent_thought") "reasoning" else "text"
-        return assistant(blockKind, text, source)
+        return assistant(blockKind, text, source, update.nonBlankText("messageId"))
     }
 
     private fun projectTool(params: JsonValue, update: JsonValue, source: S, isUpdate: Boolean): List<VerifiedConversationEvent> {
@@ -155,6 +152,12 @@ internal fun acpTimelineUpdateKind(update: JsonValue, method: String = "session/
 
 internal fun isHiddenAcpTimelineUpdate(params: JsonValue, update: JsonValue): Boolean =
     RemoteBodyVisibility.isHidden(params) || RemoteBodyVisibility.isHidden(update)
+
+internal fun visibleAcpAssistantText(params: JsonValue, update: JsonValue): String? {
+    val content = update.at("content")
+    if (!allowsAcpAssistantDelta(params, update, content)) return null
+    return content?.text("text") ?: (content as? JsonValue.JString)?.value ?: update.text("delta") ?: update.text("text")
+}
 
 private fun allowsAcpAssistantDelta(params: JsonValue, update: JsonValue, content: JsonValue?): Boolean {
     if (!RemoteBodyVisibility.allowsAssistantBody(params) || !RemoteBodyVisibility.allowsAssistantBody(update)) return false

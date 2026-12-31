@@ -147,8 +147,13 @@ data class RemoteHistoryPage(
     internal val windowHarnessEvidence: List<JsonValue> = emptyList(),
 )
 data class RemoteModelSelection(val key: ModelKey, val effortId: String? = null)
-data class RemoteModelCatalog(val models: List<SessionModelOption>,
-    val efforts: Map<ModelKey, List<ReasoningEffortOption>>, val selected: RemoteModelSelection? = null)
+data class RemoteModelCatalog(
+    val models: List<SessionModelOption>,
+    val efforts: Map<ModelKey, List<ReasoningEffortOption>>,
+    val selected: RemoteModelSelection? = null,
+    /** 仅保留宿主按模型明确发布且存在于选项中的默认强度。 */
+    val defaultEfforts: Map<ModelKey, String> = emptyMap(),
+)
 
 open class RemoteSessionException(
     val code: String,

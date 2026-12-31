@@ -9,11 +9,14 @@ internal fun RemoteTimelineProjection.projectAcpTasks(update: JsonValue, source:
     if (source.projectQuickControl) quickControl.acpTasks(update, source.quickControlReplay)
 }
 
-internal fun RemoteTimelineProjection.projectAcpAssistantDelta(kind: String, text: String, source: Source): List<VerifiedConversationEvent> {
+internal fun RemoteTimelineProjection.projectAcpAssistantDelta(
+    kind: String, text: String, source: Source, messageId: String?,
+): List<VerifiedConversationEvent> {
     val boundary = finishAcpUserPrefix(source)
     // 已归档的工具保留原位置和迟到结果。后续正文另起同轮消息，不增加决策边界。
     if (!source.historical && rows[liveAcpMessage?.id]?.historySequence != null) liveAcpMessage = null
     val message = ensureAcpAssistantMessage(source)
+    if (kind == "text") message.textMessageIds += messageId
     message.content.append(kind, text)
     return boundary + upsertAcpAssistantContent(message, source)
 }
@@ -174,11 +177,12 @@ internal fun RemoteTimelineProjection.projectAcpTitle(title: String, source: Sou
 
 internal fun RemoteTimelineProjection.projectAcpTerminal(params: JsonValue, update: JsonValue, source: Source): List<VerifiedConversationEvent> {
     val explicitId = update.nonBlankText("turnId") ?: params.nonBlankText("turnId")
-    // 接管期间重放的旧终态及其补帧不能归给新问卷。保留 Cursor 原有的重放保护。
-    if (!source.historical && isSettledAcpReplay(explicitId)) return emptyList()
-    val recovered = recoverAcpCatchUp(update.array("catchUp").orEmpty(), source)
     val state = acpTimelineTerminalState(update)
     val failure = if (state == GenerationState.FAILED) remoteConversationFailure(update) else null
+    // 同一轮的补帧只接收一次，迟到的失败详情仍可更新原轮的诊断。
+    val prior = explicitId?.let(::terminal)
+    if (!source.historical && prior != null) return replayKnownAcpTerminal(prior, state, failure, source)
+    val recovered = recoverAcpCatchUp(update.array("catchUp").orEmpty(), source)
     if (source.historical) {
         val pending = projectBufferedUsers(acpDeviceFragments.finish(source))
         val ended = explicitId ?: historicalAcpMessage?.id ?: historicalTurnId
@@ -187,6 +191,13 @@ internal fun RemoteTimelineProjection.projectAcpTerminal(params: JsonValue, upda
     }
     return recovered + finishLiveAcpTurn(explicitId, update, state, failure, source)
 }
+
+private fun RemoteTimelineProjection.replayKnownAcpTerminal(
+    prior: RemoteTimelineProjection.TerminalReceipt, state: GenerationState, failure: ConversationFailure?, source: Source,
+): List<VerifiedConversationEvent> =
+    if (prior.state == GenerationState.FAILED && state == prior.state && failure != null) {
+        recordTerminal(prior.generationId, state, source, failure)
+    } else emptyList()
 
 private fun RemoteTimelineProjection.finishLiveAcpTurn(
     explicitId: String?,
@@ -219,9 +230,6 @@ private fun RemoteTimelineProjection.bindLiveAcpTurnRequest(explicitId: String?,
     }
 }
 
-private fun RemoteTimelineProjection.isSettledAcpReplay(explicit: String?): Boolean =
-    explicit?.let(::terminal) != null && (backend == "cursor" || isLocalAcpTurn(generationId))
-
 private fun RemoteTimelineProjection.canAdoptAcpTurn(previous: String, explicit: String): Boolean =
     isLocalAcpTurn(previous) && terminal(previous) == null && terminal(explicit) == null
 
@@ -243,9 +251,49 @@ private fun RemoteTimelineProjection.recoverAcpCatchUp(frames: List<JsonValue>, 
     val recoverOtherContent = currentAcpMessage(source) == null && !hasLiveAcpExecutionSegment()
     // 补帧沿用原事件投影，只把展示来源标为快照。
     val catchUpSource = source.copy(catchUpReplay = true)
+    val suffix = if (recoverOtherContent || source.historical) emptyList() else recoverAcpTextSuffix(frames, catchUpSource)
     val replayed = frames.flatMap { replayAcpCatchUpFrame(it, users, recoverOtherContent, catchUpSource) }
     // 终态可能迟于下一轮到达。本批用户分片须随补帧一起结算。
-    return flushedHistory + replayed + projectBufferedUsers(acpDeviceFragments.finish(catchUpSource, recoverOtherContent))
+    return flushedHistory + suffix + replayed + projectBufferedUsers(acpDeviceFragments.finish(catchUpSource, recoverOtherContent))
+}
+
+/** 同轮纯正文流只补已收前缀后的内容。遇到工具、换轮或消息编号冲突时保留原有分段。 */
+private fun RemoteTimelineProjection.recoverAcpTextSuffix(frames: List<JsonValue>, source: Source): List<VerifiedConversationEvent> {
+    val message = liveAcpMessage ?: return emptyList()
+    val row = rows[message.id] ?: return emptyList()
+    if (!matchesTurnIdentity(row.generationId, toolTurn) || row.hasExecutionSteps || row.hasReasoningSteps) return emptyList()
+    if (message.textMessageIds.size != 1) return emptyList()
+    val id = message.textMessageIds.single()
+    val snapshot = acpTextSnapshot(frames, id) ?: return emptyList()
+    val missing = message.missingTextSuffix(snapshot) ?: return emptyList()
+    return projectAcpAssistantDelta("text", missing, source, id)
+}
+
+private fun AcpAssistantMessage.missingTextSuffix(snapshot: String): String? {
+    val known = content.toRawParts().filterIsInstance<MessagePart.Text>().joinToString("") { it.value }
+    if (known.isEmpty() || snapshot.length <= known.length || !snapshot.startsWith(known)) return null
+    return snapshot.substring(known.length)
+}
+
+private fun RemoteTimelineProjection.acpTextSnapshot(frames: List<JsonValue>, id: String?): String? = buildString {
+    for (frame in frames) {
+        val (params, update) = sameTurnAcpFrame(frame) ?: return null
+        when (acpTimelineUpdateKind(update)) {
+            "user_message_chunk" -> if (isNotEmpty()) return null
+            "agent_message_chunk", "agent_message" -> {
+                if (update.nonBlankText("messageId") != id) return null
+                append(visibleAcpAssistantText(params, update) ?: return null)
+            }
+            else -> return null
+        }
+    }
+}
+
+private fun RemoteTimelineProjection.sameTurnAcpFrame(frame: JsonValue): Pair<JsonValue, JsonValue>? {
+    if (RemoteBodyVisibility.isHidden(frame)) return null
+    val (params, update) = frame.acpSessionUpdate(nativeSessionId) ?: return null
+    val turn = explicitNativeFrameTurn(params, update)
+    return if (turn == null || matchesTurnIdentity(turn, toolTurn)) params to update else null
 }
 
 private fun RemoteTimelineProjection.hasLiveAcpExecutionSegment(): Boolean = liveContent.keys.any { id ->
@@ -268,13 +316,7 @@ private fun RemoteTimelineProjection.replayAcpCatchUpFrame(
     source: Source,
 ): List<VerifiedConversationEvent> {
     val id = identifiedAcpUserChunk(frame, nativeSessionId)?.first
-    if (id != null) {
-        val snapshot = users.remove(id) ?: return emptyList()
-        if (!includesKnownAcpUserChunks(snapshot, acpUserContent[id].orEmpty())) return emptyList()
-        acpUserContent[id] = snapshot
-        if (acpDeviceFragments.waitForSource(id, snapshot, source, toolTurn)) return emptyList()
-        return upsertAcpUserContent(id, snapshot, source)
-    }
+    if (id != null) return replayAcpUserSnapshot(frame, id, users.remove(id) ?: return emptyList(), source)
     // 即使实时正文已到达，仍需补收终态工具结果与任务更新。
     if (!(recoverOtherContent || isAcpToolCatchUpFrame(frame) || frame.isAcpTaskUpdate())) {
         return recoverPendingUser(frame, source)
@@ -282,6 +324,18 @@ private fun RemoteTimelineProjection.replayAcpCatchUpFrame(
     // 补帧属于同一次历史读取，去重、前缀补全和实时行修正都依赖这个标识。
     return accept(frame, source.historical, source.time, historyRead = source.historyRead,
         catchUpReplay = source.catchUpReplay, projectQuickControl = source.projectQuickControl)
+}
+
+private fun RemoteTimelineProjection.replayAcpUserSnapshot(
+    frame: JsonValue, id: String, snapshot: MutableList<JsonValue>, source: Source,
+): List<VerifiedConversationEvent> {
+    if (!includesKnownAcpUserChunks(snapshot, acpUserContent[id].orEmpty())) return emptyList()
+    acpUserContent[id] = snapshot
+    if (acpDeviceFragments.waitForSource(id, snapshot, source, toolTurn)) return emptyList()
+    // 补帧可能是完整用户回显的唯一来源，同样使用派发凭据核对原请求。
+    val explicitTurn = frame.acpSessionUpdate(nativeSessionId)?.let { (params, update) -> explicitNativeFrameTurn(params, update) }
+    val turn = explicitTurn ?: rows[id]?.generationId ?: toolTurn
+    return inToolTurn(turn) { projectUserBlocks(id, snapshot, source, explicitTurn) }
 }
 
 private fun RemoteTimelineProjection.recoverPendingUser(frame: JsonValue, source: Source): List<VerifiedConversationEvent> {

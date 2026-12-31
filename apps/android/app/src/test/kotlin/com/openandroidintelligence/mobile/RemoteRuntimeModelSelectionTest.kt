@@ -7,6 +7,8 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcSendGuard
 import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.CODEX_SESSION
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.ACP_SESSION
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.PRIMARY
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.TEST_TIMEOUT
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.local
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.obj
@@ -18,6 +20,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -27,6 +30,64 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 class RemoteRuntimeModelSelectionTest : RemoteRuntimeRedesignTestSupport() {
+    @Test fun `ACP 切换会话读取失败时不展示或写入原会话的模型`() = runBlocking {
+        val other = "other-session"
+        val reading = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val selection = RemoteModelSelection(ModelKey("old-only", "opencode"))
+        connection.primaryCapabilities = setOf("agent.acp.v1", "agent.acp.opencode.v1")
+        connection.chatReply = { method, args ->
+            when (method) {
+                "dsh/sessionList" -> obj("items" to listOf(ACP_SESSION, other).map {
+                    obj("conversationId" to it, "title" to it)
+                })
+                "dsh/sessionModels" -> if (args.text("sessionId") == other) {
+                    reading.complete(Unit)
+                    release.await()
+                    throw RemoteRpcException("MODEL_READ_FAILED")
+                } else obj("groups" to listOf(obj("id" to "opencode", "models" to listOf(obj("id" to "old-only")))))
+                else -> null
+            }
+        }
+        openPrimary("opencode", ACP_SESSION)
+        runtime.refreshModels().finish()
+        val controller = requireNotNull(runtime.controller.value)
+        assertEquals(selection.key, runtime.workspaceContext.value.models?.models?.singleOrNull()?.key)
+        try {
+            controller.openThread(local(other))
+            withTimeout(TEST_TIMEOUT) { reading.await() }
+            assertNull(runtime.workspaceContext.value.models)
+        } finally {
+            release.complete(Unit)
+        }
+        // 只观察打开会话自动触发的首次请求，不手动刷新来掩盖新页未发布的竞态。
+        val notice = withTimeout(TEST_TIMEOUT) { controller.state.first { it.notice == "MODEL_CATALOG_FAILED:MODEL_READ_FAILED" } }
+        withTimeout(TEST_TIMEOUT) { runtime.workspaceContext.first { !it.modelBusy } }
+        assertNull(runtime.workspaceContext.value.models)
+        assertEquals(local(other), notice.activeThreadId)
+        assertNull(runtime.agentConnection.value.errorCode)
+        runtime.selectModel(selection).finish()
+        assertTrue(connection.channel(PRIMARY).calls.none { it.endpoint == "dsh/selectModel" })
+    }
+
+    @Test fun `Codex 同会话模型刷新失败保留原目录并单独提示`() = runBlocking {
+        val model = "known"
+        connection.chatReply = { method, _ ->
+            if (method == "model/list") obj("data" to listOf(obj("model" to model, "supportedReasoningEfforts" to emptyList<Any>())))
+            else null
+        }
+        openPrimary("codex", CODEX_SESSION)
+        runtime.refreshModels().finish()
+        val controller = requireNotNull(runtime.controller.value)
+        val original = requireNotNull(runtime.workspaceContext.value.models)
+        assertEquals(model, original.models.single().key.modelId)
+        connection.chatReply = { method, _ -> if (method == "model/list") throw RemoteRpcException("MODEL_READ_FAILED") else null }
+        runtime.refreshModels().finish()
+        assertEquals(original, runtime.workspaceContext.value.models)
+        assertEquals("MODEL_CATALOG_FAILED:MODEL_READ_FAILED", controller.state.value.notice)
+        assertNull(runtime.agentConnection.value.errorCode)
+    }
+
     @Test fun `Codex 草稿预选晚确认后仍公布会话手动改选结果`() = runBlocking {
         verifyModelSelectionDuringDraftConfirmation()
     }

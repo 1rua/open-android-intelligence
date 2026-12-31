@@ -200,8 +200,9 @@ class WorkbenchDuplicateAndDeliveryTest : WorkbenchDuplicateAndDeliveryFixture()
         controller.editDraft("在吗")
         controller.sendDraft()
         runCurrent()
-        // 失败后原子以 local_<clientId> 呈现，这就是重试时最容易撞 key 的一行。
-        assertEquals(1, rows(controller).count { it.isUser })
+        // 会话忙时保留错误和重试身份，用户气泡等收到受理后出现。
+        assertEquals(0, rows(controller).count { it.isUser })
+        assertEquals("SESSION_BUSY", rows(controller).single { it.failureDiagnostic }.submissionFailureCode)
 
         controller.editDraft("在吗")
         controller.sendDraft()

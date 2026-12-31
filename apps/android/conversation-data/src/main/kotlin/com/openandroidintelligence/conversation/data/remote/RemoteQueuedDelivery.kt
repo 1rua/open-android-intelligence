@@ -367,6 +367,8 @@ internal suspend fun PendingTurn.runPrompt(
     recovery: RemoteRecoveryDispatch?, settle: suspend (Exception) -> Unit, send: suspend () -> Unit,
 ) {
     suspend fun fail(cause: Exception) {
+        // 切换电脑会取消原通道。此时晚到的传输错误不能再向已关闭仓储发布失败回执。
+        currentCoroutineContext().ensureActive()
         val failure = submissionFailure(cause)
         if (recovery?.reject(failure) != true) settle(failure)
     }

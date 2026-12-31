@@ -34,6 +34,27 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AcpDecisionTimelineRepositoryTest {
+    @Test fun `重复送达已结束轮次的补帧不会新建助手气泡或污染下一轮`() = runTest {
+        withRepository("antigravity") { repo, host, events ->
+            val oldReply = obj("method" to "session/update", "params" to obj(
+                "sessionId" to nativeThread, "update" to obj("sessionUpdate" to "agent_message_chunk",
+                    "content" to obj("type" to "text", "text" to "同一段回答"))))
+            host.text("同一段回答")
+            host.complete("old", listOf(oldReply))
+            runCurrent()
+            host.complete("old", listOf(oldReply))
+            runCurrent()
+            assertEquals(GenerationState.COMPLETED, repo.generationState.value)
+            assertEquals(1, events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().map { it.message.id }.distinct().size)
+            host.text("同一段回答")
+            host.complete("next", listOf(oldReply))
+            runCurrent()
+            val replies = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
+                .associate { it.message.id to it.message.parts }
+            assertEquals(listOf(listOf(MessagePart.Text("同一段回答")), listOf(MessagePart.Text("同一段回答"))), replies.values.toList())
+        }
+    }
+
     @Test fun `Hermes 首帧问答建立的临时轮次由首次有效的显式终态结算`() = runTest {
         withRepository("hermes") { repository, host, events ->
             host.complete("previous")

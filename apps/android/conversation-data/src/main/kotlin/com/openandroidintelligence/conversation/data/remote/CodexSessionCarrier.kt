@@ -104,7 +104,11 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
         val thread = result.at("thread") ?: throw RemoteSessionException("REMOTE_INVALID_SESSION")
         val created = row(thread, workspace.path)
         permissionPresets.recordRead(created.id, codexPermissionPreset(result), readOrder)
-        return created
+        // 原生 thread/start 的模型和推理强度可以和 thread 并列返回。
+        val model = result.nonBlankText("model")?.let { RemoteModelSelection(
+            ModelKey(it, backend), result.nonBlankText("reasoningEffort") ?: created.model?.effortId,
+        ) } ?: created.model
+        return created.copy(model = model)
     }
 
     override suspend fun history(sessionId: String, page: PageRequest): RemoteHistoryPage {
@@ -194,23 +198,29 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
 
     internal suspend fun modelDirectory(): RemoteModelCatalog {
         val efforts = linkedMapOf<ModelKey, List<ReasoningEffortOption>>()
-        var reportedDefault: RemoteModelSelection? = null
+        val defaultEfforts = linkedMapOf<ModelKey, String>()
+        val reportedDefaults = mutableListOf<RemoteModelSelection>()
         val models = all("model/list", listOf("includeHidden" to false)).filter { it.flag("hidden") != true }.map { value ->
             val key = ModelKey(value.text("model") ?: value.requiredText("id"), "codex")
             efforts[key] = value.requiredArray("supportedReasoningEfforts").map { effort ->
                 val id = effort.requiredText("reasoningEffort")
                 ReasoningEffortOption(id, id)
             }
-            // 只有 Host 为新线程明确标记的模型和对应强度才作为草稿默认值。
-            if (value.flag("isDefault") == true) {
-                val effort = value.nonBlankText("defaultReasoningEffort")?.takeIf { id ->
-                    efforts.getValue(key).any { it.id == id }
-                }
-                reportedDefault = RemoteModelSelection(key, effort)
+            val effort = value.nonBlankText("defaultReasoningEffort")?.takeIf { id ->
+                efforts.getValue(key).any { it.id == id }
             }
+            if (effort != null) defaultEfforts[key] = effort
+            // 多条互相矛盾的默认模型不替宿主裁决。
+            if (value.flag("isDefault") == true) reportedDefaults += RemoteModelSelection(key, effort)
             SessionModelOption(key, value.text("displayName") ?: key.modelId)
         }
-        return RemoteModelCatalog(models, efforts, selected = reportedDefault)
+        return RemoteModelCatalog(models, efforts, reportedDefaults.distinct().singleOrNull(), defaultEfforts)
+    }
+
+    /** 新线程尚未轮转，创建回执优先于全局默认，避免 thread/read 对未落盘线程返回错误。 */
+    internal suspend fun modelsForDraft(row: RemoteSessionRow): RemoteModelCatalog {
+        val directory = modelDirectory()
+        return directory.copy(selected = row.model ?: directory.selected)
     }
 
     override suspend fun models(sessionId: String): RemoteModelCatalog {

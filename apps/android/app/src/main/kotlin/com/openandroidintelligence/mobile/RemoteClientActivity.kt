@@ -45,9 +45,11 @@ internal class RemoteClientActivity(
     }
 
     @Synchronized
-    fun visible() {
+    fun visible(): Boolean {
+        val resumed = background
         background = false
         account.setClientWorkEnabled(true)
+        return resumed
     }
 
     @Synchronized

@@ -195,7 +195,7 @@ class WorkbenchSendRegressionTest : WorkbenchSendFixture() {
         controller.cancel()
     }
 
-    @Test fun aNetworkFailureKeepsTheUnconfirmedMessageAndRestoresTheDraft() = runTest {
+    @Test fun `发送途中断线只报告原因且不会新增本地气泡或恢复成可直接再发的草稿`() = runTest {
         val attempts = mutableListOf<OutgoingMessage>()
         val repository = object : RecordingRepository() {
             override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance {
@@ -216,13 +216,10 @@ class WorkbenchSendRegressionTest : WorkbenchSendFixture() {
             controller.state.value.pendingBatch.isEmpty(),
         )
         val entries = (controller.state.value.timeline as Loadable.Ready).value
-        val retained = entries.single { it.text == "会失败的消息" }
-        assertEquals("网络中断后保留原客户端身份", "local_${attempts.single().clientMessageId.value}", retained.key)
-        assertTrue("未知结果必须显示为未确认，不能表现为已受理", retained.pendingAcceptance)
-        assertNull("网络中断不能伪造 Agent 状态", retained.messageStatus)
-        assertNull("未知结果不能当作明确拒绝", retained.submissionFailureCode)
+        assertEquals("没有查到 Agent 消息时不展示本机占位", 0, entries.count { it.isUser && it.text == "会失败的消息" })
+        assertEquals(1, attempts.size)
         assertTrue(controller.state.value.notice?.startsWith("SEND_OUTCOME_UNKNOWN:") == true)
-        assertEquals("失败的消息必须回到输入框供用户重试", "会失败的消息", controller.state.value.draft)
+        assertEquals("断线后禁止用原稿直接发出另一条消息", "", controller.state.value.draft)
         controller.cancel()
     }
 

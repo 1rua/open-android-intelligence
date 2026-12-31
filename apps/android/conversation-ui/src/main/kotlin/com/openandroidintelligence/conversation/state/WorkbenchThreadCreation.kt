@@ -173,20 +173,25 @@ internal fun WorkbenchSession.creationBlocksActiveThread(): Boolean =
     (mutableState.value.creatingThread && mutableState.value.creationSourceThreadId == activeThreadId) ||
         pendingCreation?.let { it.sourceThreadId == activeThreadId } == true
 
-/** 零延迟切入本地空白草稿页，不发创建请求、不触发持久化写入且不向侧栏注入空白壳会话。 */
-internal fun WorkbenchSession.startDraftThread(folderId: String? = null) {
-    if (closed || retiring || mutableState.value.managingThreads) return
-    val targetFolderId = folderId ?: mutableState.value.selectedFolderId
-    // 已发送的草稿继续在原会话完成。下一个草稿只等它释放创建检查点，不能复用其会话身份。
+/** 已发送的草稿继续在原会话完成。下一个草稿只等它释放创建检查点，不能复用其会话身份。 */
+private fun WorkbenchSession.detachDraftCreation(prepareRemote: Boolean): Boolean {
     val previous = bootstrapJob?.takeIf { it.isActive }
     preserveInFlightDraftCreation(previous)
-    (repository as? DraftCreationSource)?.enterDraft(discardPrevious = previous != null)
+    if (prepareRemote) (repository as? DraftCreationSource)?.enterDraft(discardPrevious = previous != null)
     if (previous != null) {
         creationSendJob = previous
         bootstrapJob = null
         bootstrapJobEpoch = null
         bootstrapAttemptRef = null
     }
+    return previous != null
+}
+
+/** 立即切入本地空白草稿页。宿主可异步准备本次首发的会话和选项。 */
+internal fun WorkbenchSession.startDraftThread(folderId: String? = null, prepareRemote: Boolean = true) {
+    if (closed || retiring || mutableState.value.managingThreads) return
+    val targetFolderId = folderId ?: mutableState.value.selectedFolderId
+    val detached = detachDraftCreation(prepareRemote)
     rememberActiveTimeline()
     rememberComposerDraft()
     attachmentTargetRevision++
@@ -197,7 +202,7 @@ internal fun WorkbenchSession.startDraftThread(folderId: String? = null) {
     resetOpeningHistoryState()
     threadEpoch++
     activeThreadId = null
-    if (previous != null) {
+    if (detached) {
         composerDrafts.remove(null)
         selectedDraftCommands.remove(null)
     }

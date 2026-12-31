@@ -143,7 +143,7 @@ private fun WorkbenchSession.publishRestoredState(
         timelineOpenedAtNs = if (openedSavedThread) System.nanoTime() else 0,
         timelineDataSource = "local".takeIf { openedSavedThread && showRestoredHistory },
         draftVersion=saved.draftVersion,
-        draft = restoredText(saved, restoreComposer, displayedSubmission),
+        draft = restoredText(saved, restoreComposer, displayedSubmission.takeUnless { displayedOutcomeUnknown }),
         attachments = if (restoreComposer) restoredAttachments(saved) else emptyList(),
         pendingBatch = restoredBatch(saved),
         historyHydrated = !openedSavedThread || sendAtomPersistence == null || openingHistoryEpoch != threadEpoch,
@@ -175,13 +175,15 @@ private fun WorkbenchSession.restoredAttachments(saved: WorkbenchCheckpoint): Li
 
 private fun WorkbenchSession.restoredBatch(saved: WorkbenchCheckpoint) =
     saved.batches.filter { it.conversationId == activeThreadId }.flatMap { b ->
-        b.messages.filterNot { atomsFor(b.conversationId)[it.clientMessageId.value]?.isDeleted == true }.map { m ->
+        val atoms = atomsFor(b.conversationId)
+        // 重启后只恢复实际等待派发的占位。无法确认的批次仍保留原编号供查询。
+        b.messages.filterNot { atoms[it.clientMessageId.value]?.let { atom -> atom.isDeleted || atom.lacksAcceptanceAfterFailure } == true }.map { m ->
             TimelineEntry(
                 "local_"+m.clientMessageId.value,
                 "user",
                 m.command?.rawText ?: m.text,
                 true,
-                atomsFor(b.conversationId)[m.clientMessageId.value]?.timestamp ?: 0L,
+                atoms[m.clientMessageId.value]?.timestamp ?: 0L,
                 true,
                 b.batchId,
             )

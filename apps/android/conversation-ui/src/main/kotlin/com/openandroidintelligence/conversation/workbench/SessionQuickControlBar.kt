@@ -114,7 +114,7 @@ internal fun SessionQuickControlSnapshot.computeVisibility(): QuickControlVisibi
                 team.subagents.isNotEmpty() ||
                 team.canToggle
             ),
-        permission = perm?.supported == true && (
+        permission = perm?.currentPreset != null || perm?.supported == true && (
             perm.options.isNotEmpty() || !perm.optionsReported && !perm.error.isNullOrBlank()
             ),
     )

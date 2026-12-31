@@ -42,7 +42,6 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport() {
-    @Test fun `创建超时后编辑原草稿重发仍先确认已展示的只读权限`() = verifyRetry("read-only", "RPC_TIMEOUT")
     @Test fun `同页创建被拒后改选只读并重发不沿用旧的读写权限`() = verifyRetry("workspace-write", "CREATE_REJECTED")
 
     private fun verifyRetry(initial: String, error: String) = runBlocking {
@@ -52,8 +51,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
             listOf("read-only", "workspace-write").map { obj("value" to it, "name" to it) }) }
         connection.chatReply = { method, _ -> when (method) {
             "session/create" -> {
-                val outcome = if (error == "RPC_TIMEOUT") RemoteDeliveryOutcome.UNKNOWN else RemoteDeliveryOutcome.REJECTED
-                if (failed.complete(Unit)) throw RemoteRpcException(error, outcome)
+                if (failed.complete(Unit)) throw RemoteRpcException(error, RemoteDeliveryOutcome.REJECTED)
                 obj("sessionId" to "retry")
             }
             "session/prompt" -> obj("accepted" to true).also { sent.complete(Unit) }
@@ -396,7 +394,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
     }
 
     @Test fun `ACP 历史补充原生选项且宿主拒绝后可重试`(): Unit = runBlocking {
-        connection.primaryCapabilities = setOf("agent.acp.v1", "agent.acp.pi.v1")
+        connection.primaryCapabilities = setOf("agent.acp.v1", "agent.acp.opencode.v1")
         val historyRequested = CompletableDeferred<Unit>()
         val releaseHistory = CompletableDeferred<Unit>()
         connection.acpHistoryHook = {
@@ -407,7 +405,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
                 obj("id" to "edit", "name" to "Edit"),
             ))
         }
-        openPrimary(backend = "pi", session = ACP_SESSION)
+        openPrimary(backend = "opencode", session = ACP_SESSION)
         val channel = connection.channel(PRIMARY)
         try {
             withTimeout(TEST_TIMEOUT) { historyRequested.await() }

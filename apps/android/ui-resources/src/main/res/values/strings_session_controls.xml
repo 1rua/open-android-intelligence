@@ -93,6 +93,7 @@
     <string name="conv_quick_control_permission_sheet_title">权限管理</string>
     <string name="conv_quick_control_permission_default_label">权限</string>
     <string name="conv_quick_control_permission_switching">正在切换权限模式…</string>
+    <string name="conv_quick_control_permission_read_failed">无法读取电脑端的权限选项。</string>
     <string name="conv_quick_control_permission_selected_cd">当前已选中</string>
 
     <!-- 草稿权限恢复 -->

@@ -5,9 +5,11 @@ import com.openandroidintelligence.conversation.data.remote.RemoteAttachmentCoor
 import com.openandroidintelligence.conversation.data.remote.RemoteAuthenticatedMediaSource
 import com.openandroidintelligence.conversation.data.remote.RemoteConversationRepository
 import com.openandroidintelligence.conversation.data.remote.RemoteSessionException
+import com.openandroidintelligence.conversation.data.remote.WorkspaceMetadata
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.model.StreamHealth
 import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.mobile.RemoteRuntime.AssistantWorkspaceIdentity
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
 import com.openandroidintelligence.mobile.conversations.EncryptedHistoryMediaCache
 import com.openandroidintelligence.mobile.conversations.HotSwappableAttachmentCoordinator
@@ -37,7 +39,10 @@ internal class LocalWorkspaceHandles(
     val mirror: EncryptedConversationMirror,
     val media: EncryptedHistoryMediaCache,
     val activeThread: AtomicReference<String?>,
-)
+) {
+    // 网络下线时旧仓储可能先退役，本地工作台仍须保留同一身份的草稿回执。
+    var draftMetadata: Pair<AssistantWorkspaceIdentity, WorkspaceMetadata>? = null
+}
 
 internal class SwappableWorkspaceHandles(
     val repository: HotSwappableConversationRepository,

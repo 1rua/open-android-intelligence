@@ -257,7 +257,28 @@ class WorkbenchController(
 
     fun createThread() = session.createThread()
 
-    /** 秒开零延迟本地空白草稿页，首条消息发送前不请求服务端创建会话。 */
+    /** 只在同一份草稿仍处于编辑状态时展示电脑的创建或模型错误。 */
+    fun reportDraftCreationFailure(epoch: Long, code: String) = reportDraftFailure(epoch, "CONVERSATION_CREATE_FAILED:$code")
+    fun reportDraftCatalogFailure(epoch: Long, code: String) = reportDraftFailure(epoch, "MODEL_CATALOG_FAILED:$code")
+
+    /** 读取模型失败只提示仍在查看这一代的会话，保留其他已有提示。 */
+    fun reportThreadCatalogFailure(id: String, navigation: Long, code: String) {
+        session.update { state ->
+            if (state.activeThreadId == id && state.timelineRequestEpoch == navigation && state.notice == null) {
+                state.copy(notice = "MODEL_CATALOG_FAILED:$code")
+            } else state
+        }
+    }
+
+    private fun reportDraftFailure(epoch: Long, error: String) {
+        session.update { state ->
+            if (state.isDraftSession && state.draftEpoch == epoch && !state.creatingThread && state.notice == null) {
+                state.copy(notice = error)
+            } else state
+        }
+    }
+
+    /** 立即呈现空白草稿，宿主确认与输入可并行。 */
     fun startDraftThread(folderId: String? = null) = session.startDraftThread(folderId)
 
     /** 已验证目录可在切换工作区的本地阶段使用，联网后由正常观察流接替。 */

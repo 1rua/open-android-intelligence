@@ -75,11 +75,14 @@ class WorkbenchPersistenceThreadTest {
         }
         persistence.coldReadGate.countDown()
         withTimeout(5_000) { controller.state.first { state ->
-            state.timeline is Loadable.Ready && state.hasRecoverableSubmissions
+            state.historyHydrated && state.timeline !is Loadable.Loading && state.hasRecoverableSubmissions
         } }
         withContext(ui) {
-            val rows=(controller.state.value.timeline as Loadable.Ready).value
-            assertEquals(listOf("已保存的旧消息"),rows.map { it.text })
+            val rows=(controller.state.value.timeline as? Loadable.Ready)?.value.orEmpty()
+            assertTrue(rows.none { it.isUser })
+            assertEquals(listOf(MessagePart.Text("已保存的旧消息")), withContext(Dispatchers.IO) {
+                persistence.loadSendAtoms("conv_io").single().parts
+            })
             assertEquals("恢复完成前保留的新草稿",controller.state.value.draft)
             controller.editDraft("新的已确认提交")
             controller.sendDraft()

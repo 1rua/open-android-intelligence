@@ -240,7 +240,7 @@ class AttachmentWorkbenchSendRegressionTest : WorkbenchSendFixture() {
 
         assertTrue(controller.state.value.notice.orEmpty().startsWith("SEND_OUTCOME_UNKNOWN:"))
         assertEquals("附件发送失败不能结束原 generation", GenerationState.RUNNING, controller.state.value.generation)
-        assertEquals("失败的文字仍可重试", "请检查附件", controller.state.value.draft)
+        assertEquals("断线时原稿只由发送记录恢复", "", controller.state.value.draft)
         assertTrue(controller.state.value.hasUnknownSubmissionOutcome)
         assertTrue("控制器的同一 client ID 查询重试路径仍可用", controller.state.value.canSend)
         assertTrue(controller.state.value.inFlightAttachmentIds.isEmpty())
@@ -248,10 +248,17 @@ class AttachmentWorkbenchSendRegressionTest : WorkbenchSendFixture() {
         controller.cancel()
     }
 
-    /** 附件释放也会推进草稿版本，提交失败时仍应恢复原文。 */
-    @Test fun aFailedSendWithAnAttachmentKeepsTheDraftAndItsAttachment() = runTest {
-        val repository = object : RecordingRepository() {
+    /** 回执丢失时保留原附件和提交身份，不能直接发出新的用户正文。 */
+    @Test fun aLostReceiptKeepsTheAttachmentAndOriginalRequest() = runTest {
+        val attempts = mutableListOf<OutgoingMessage>()
+        val queries = mutableListOf<ClientMessageId>()
+        val repository = object : RecordingRepository(), MessageOutcomeQuery {
             override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance {
+                attempts += message
+                throw java.io.IOException("offline")
+            }
+            override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? {
+                queries += clientMessageId
                 throw java.io.IOException("offline")
             }
         }
@@ -272,13 +279,18 @@ class AttachmentWorkbenchSendRegressionTest : WorkbenchSendFixture() {
         controller.sendDraft()
         advanceUntilIdle()
 
-        assertEquals(
-            "带附件发送失败后文本必须回到输入框",
-            "请查看附件",
-            controller.state.value.draft,
-        )
+        assertEquals("", controller.state.value.draft)
+        assertTrue(controller.state.value.hasRecoverableSubmissions)
+        assertTrue((controller.state.value.timeline as Loadable.Ready).value.none { it.isUser })
         assertEquals("失败的附件必须留在编辑器里，否则用户无从重试", 1, controller.state.value.attachments.size)
         assertTrue("失败的发送不得残留待发条目", controller.state.value.pendingBatch.isEmpty())
+        // 未编辑就再次点击，只能查询原请求，不能单独把附件再发一遍。
+        val original = attempts.single()
+        val retry = controller.enqueueDraft()
+        advanceUntilIdle()
+        assertEquals(original.clientMessageId.value, retry)
+        assertEquals(listOf(original.clientMessageId), queries)
+        assertEquals(listOf(original), attempts)
         controller.cancel()
     }
 }

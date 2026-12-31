@@ -8,4 +8,22 @@
     <string name="conv_history_not_returned">宿主本次未返回此会话的历史记录</string>
     <string name="conv_history_pi_bad_format">Pi 历史记录格式异常，暂时无法显示</string>
     <string name="conv_history_host_rejected">宿主拒绝了此次历史读取</string>
+    <!-- 电脑端助手读取会话失败 -->
+    <string name="conv_history_pi_upstream">电脑上的 Pi 未能打开这段会话。</string>
+
+    <string name="conv_history_hermes_upstream">电脑上的 Hermes 未能打开这段会话。</string>
+    <string name="conv_history_opencode_upstream">电脑上的 OpenCode 未能打开这段会话。</string>
+    <string name="conv_history_session_owned">这段会话正由其他连接使用。</string>
+    <string name="conv_send_disconnected">发送时与电脑的连接中断了。</string>
+    <string name="conv_send_timed_out">发送超时，电脑没有返回结果。</string>
+    <string name="conv_send_no_result">电脑没有返回发送结果。</string>
+    <!-- 发送引导之前，原任务已切换或已结束。 -->
+    <string name="conv_steer_task_changed">当前任务已切换，这条引导没有发出。</string>
+    <string name="conv_steer_task_ended">没有正在运行的任务，这条引导没有发出。</string>
+
+    <string name="conv_catalog_missing">电脑未能提供模型列表。</string>
+    <string name="conv_create_no_receipt">电脑没有返回新会话编号。</string>
+    <string name="conv_create_pi_upstream">电脑上的 Pi 未能创建会话。</string>
+    <string name="conv_create_hermes_upstream">电脑上的 Hermes 未能创建会话。</string>
+    <string name="conv_create_opencode_upstream">电脑上的 OpenCode 未能创建会话。</string>
 </resources>

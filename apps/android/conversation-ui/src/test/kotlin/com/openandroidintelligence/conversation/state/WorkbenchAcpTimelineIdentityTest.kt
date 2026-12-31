@@ -3,6 +3,7 @@ package com.openandroidintelligence.conversation.state
 import com.openandroidintelligence.conversation.model.CatalogVersion
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
+import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
 import com.openandroidintelligence.conversation.ports.ConversationRepository
 import com.openandroidintelligence.conversation.ports.ConversationScope
@@ -12,6 +13,7 @@ import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -20,6 +22,62 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchAcpTimelineIdentityTest {
+    @Test fun `续发时上一轮已可见的请求改用归档编号仍在第二轮之前`() = runTest {
+        val host = WorkbenchGenerationHost()
+        val history = HistoryWithRetractions(host)
+        val controller = openSurface(history)
+        try {
+            val id = com.openandroidintelligence.conversation.model.ClientMessageId("first-client")
+            val prompt = archiveReply("first-live", 100).copy(id = id.value, sender = "user",
+                clientMessageId = id, parts = listOf(MessagePart.Text("上一轮")), localPlaceholder = true)
+            val live = liveReply("first-live", 140).copy(state = "CONFIRMED",
+                clientMessageId = com.openandroidintelligence.conversation.model.ClientMessageId("stream-first"))
+            host.emit(prompt.upsert())
+            host.emit(live.upsert())
+            runCurrent()
+            val saved = prompt.copy(id = "opencode-history:chat:2", generationId = "1", historySequence = 2, localPlaceholder = false)
+            val answer = archiveReply("1", 0).copy(historySequence = 3, clientMessageId = live.clientMessageId)
+            val next = saved.copy(id = "opencode-history:chat:8", generationId = "2", historySequence = 8, clientMessageId = null,
+                parts = listOf(MessagePart.Text("第二轮")))
+            val last = archiveReply("2", 0).copy(id = "opencode-history:chat:9", historySequence = 9, parts = listOf(MessagePart.Text("新回复")))
+            history.start = next.id
+            history.retractions = mapOf(live.id to 100L)
+            host.timeline = listOf(saved, answer, next, last)
+            controller.retryTimeline()
+            runCurrent()
+            val rows = (controller.state.value.displayedTimeline as Loadable.Ready).value
+            assertEquals(listOf("上一轮", "相同正文", "第二轮", "新回复"), rows.map { it.text })
+            assertEquals(saved.id, rows.first().key)
+        } finally { controller.close() }
+    }
+
+    @Test fun `旧历史读请求在第二次发送后只带新提问时终态不重复显示用户`() = runTest {
+        val host = WorkbenchGenerationHost()
+        // 真实 ACP 即使完整返回单轮也会标记最近轮次，显示窗口不等于历史缺页。
+        val controller = openSurface(HistoryWithRetractions(host).apply { markRecent = true })
+        val gate = CompletableDeferred<Unit>()
+        try {
+            host.onTimelineRead = { gate.await() }
+            controller.retryTimeline(); runCurrent()
+            controller.editDraft("本轮输入"); controller.sendDraft(); runCurrent()
+            val pending = (controller.state.value.timeline as Loadable.Ready).value.single { it.isUser }
+            val client = requireNotNull(pending.clientMessageId)
+            host.emit(VerifiedConversationEvent.MessageStatus("delivered", 1, generationTestThread,
+                client.value, client, AgentMessageStatus.DELIVERED, 1, null, generationId = "host-turn"))
+            val user = archiveReply("2", 0).copy(id = "opencode-history:native-session:8", sender = "user",
+                parts = listOf(MessagePart.Text("本轮输入")), historySequence = 8)
+            host.timeline = listOf(user)
+            gate.complete(Unit); runCurrent()
+            host.emit(liveReply("host-turn", 4000).copy(state = "CONFIRMED", sentAfterSequence = -1).upsert())
+            host.emit(VerifiedConversationEvent.MessageStatus("completed", 2, generationTestThread,
+                client.value, client, AgentMessageStatus.COMPLETED, 2, null, generationId = "host-turn"))
+            runCurrent()
+            val rows = (controller.state.value.timeline as Loadable.Ready).value
+            assertEquals(listOf(user.id), rows.filter { it.isUser }.map { it.key })
+            assertEquals(1, rows.count { it.sender == "assistant" })
+        } finally { gate.complete(Unit); controller.close() }
+    }
+
     @Test fun `旧归档先到时保留正文相同的新轮实时回复`() = runTest {
         val archive = archiveReply(turn = "1", timestamp = 1_000L)
         val live = liveReply(turn = "new-host-turn", timestamp = 4_000L)
@@ -124,8 +182,11 @@ class WorkbenchAcpTimelineIdentityTest {
     private class HistoryWithRetractions(private val host: WorkbenchGenerationHost) : ConversationRepository by host,
         GenerationTracker by host, EventCommitBarrier by host {
         var retractions: Map<String, Long> = emptyMap()
+        var markRecent = false
+        var start: String? = null
 
         override suspend fun readRecentHistory(conversationId: String) =
-            host.readRecentHistory(conversationId).copy(projectionRetractions = retractions)
+            host.readRecentHistory(conversationId).copy(projectionRetractions = retractions,
+                recentTurnStartId = start ?: host.timeline.firstOrNull()?.id.takeIf { markRecent })
     }
 }

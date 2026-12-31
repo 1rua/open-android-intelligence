@@ -91,7 +91,10 @@ internal suspend fun RemoteSessionCarrier.readTimelineHistory(sessionId: String,
 }
 
 private fun Exception.asPiHistoryFailure(): ConversationHistoryFailureException {
-    val detail = conversationFailure() ?: throw this
+    val parsed = conversationFailure() ?: throw this
+    // Pi 进程的内部数字错误码不能覆盖电脑明确报告的上游读取失败。
+    val wireCode = (this as? RemoteRpcException)?.diagnostic?.wireCode
+    val detail = if (wireCode == "PI_UPSTREAM_ERROR") parsed.copy(code = wireCode) else parsed
     val code = detail.code?.takeIf(PI_HISTORY_LOG_CODES::contains) ?: "OTHER"
     GatewayLog.w("RemotePiHistory", "stage=history.read origin=${detail.origin} code=$code")
     return ConversationHistoryFailureException(detail).apply { initCause(this@asPiHistoryFailure) }

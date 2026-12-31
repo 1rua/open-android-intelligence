@@ -4,11 +4,13 @@ import android.content.Context
 import com.openandroidintelligence.conversation.data.remote.AcpSessionCarrier
 import com.openandroidintelligence.conversation.data.remote.RemoteDraftSettings
 import com.openandroidintelligence.conversation.data.remote.RemoteModelSelection
+import com.openandroidintelligence.conversation.data.remote.RemoteSessionRow
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.remote.ModelKey
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
+import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.mobile.storage.EncryptedDocuments
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -36,10 +38,25 @@ internal class RemoteDraftRecovery(
                 RemoteModelSelection(ModelKey(name, JsonFields.string(row, "provider")), JsonFields.string(row, "effort"))
             }
             val choice = restoreSelection(model, JsonFields.string(row, "permission"), JsonFields.string(row, "acpMode"))
-            check(!choice.complete) { "REMOTE_DRAFT_INVALID" }
+                .copy(
+                    preparedSession = JsonFields.obj(JsonFields.field(row, "preparedSession"))?.let(::decodePreparedSession),
+                    preparedOutcomeUnknown = JsonFields.bool(row, "preparedOutcomeUnknown") == true,
+                )
+            check(id.startsWith("creation:") || choice.preparedSession == null && !choice.preparedOutcomeUnknown) {
+                "REMOTE_DRAFT_INVALID"
+            }
+            check(choice.needsStorage) { "REMOTE_DRAFT_INVALID" }
             id to choice
         }
     }
+
+    private fun decodePreparedSession(value: JsonValue.JObject): RemoteSessionRow =
+        RemoteSessionRow(
+            JsonFields.string(value, "id")?.takeIf(String::isNotBlank) ?: error("REMOTE_DRAFT_INVALID"),
+            JsonFields.string(value, "title").orEmpty(),
+            JsonFields.long(value, "createdAt") ?: error("REMOTE_DRAFT_INVALID"),
+            JsonFields.long(value, "updatedAt") ?: error("REMOTE_DRAFT_INVALID"),
+        )
 
     private fun restoreSelection(
         model: RemoteModelSelection?, permission: String?, acpMode: String?,
@@ -63,7 +80,11 @@ internal class RemoteDraftRecovery(
             val native = acp && !choice.legacyAcpPreset
             mapOf("id" to id, "model" to choice.model?.key?.modelId, "provider" to choice.model?.key?.providerId,
                 "effort" to choice.model?.effortId, "permission" to choice.permission.takeUnless { native },
-                "acpMode" to choice.permission.takeIf { native })
+                "acpMode" to choice.permission.takeIf { native },
+                "preparedOutcomeUnknown" to choice.preparedOutcomeUnknown.takeIf { it },
+                "preparedSession" to choice.preparedSession?.let {
+                    mapOf("id" to it.id, "title" to it.title, "createdAt" to it.createdAt, "updatedAt" to it.updatedAt)
+                })
         }
         documents.write("pending", Json.canonical(Json.of(mapOf("entries" to entries))).toByteArray())
     }

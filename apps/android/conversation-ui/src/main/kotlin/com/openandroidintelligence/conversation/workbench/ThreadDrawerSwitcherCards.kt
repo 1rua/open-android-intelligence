@@ -153,7 +153,7 @@ internal fun DrawerAgentSwitcherTrigger(
     modifier: Modifier = Modifier,
 ) {
     val isSwitching = agentMenu?.switchingAgentId != null
-    val effectiveEnabled = online && (agentMenu?.enabled == true)
+    val effectiveEnabled = canExpand || (online && agentMenu?.enabled == true)
     val agents = agentMenu?.agents.orEmpty()
     val isSingleAgent = !isSwitching && effectiveEnabled && agents.size == 1
     val isOfflineOrEmpty = !isSwitching && (!effectiveEnabled || agents.isEmpty())

@@ -18,8 +18,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -27,8 +25,11 @@ import kotlinx.coroutines.sync.withLock
 class RemoteDraftSettings(private val storage: Storage? = null) {
     data class Selection(
         val model: RemoteModelSelection?, val permission: String?, val legacyAcpPreset: Boolean = false,
+        val preparedSession: RemoteSessionRow? = null,
+        val preparedOutcomeUnknown: Boolean = false,
     ) {
         val complete get() = model == null && permission == null
+        val needsStorage get() = !complete || preparedSession != null || preparedOutcomeUnknown
         internal fun withoutPermission() = Selection(model, null)
     }
 
@@ -79,12 +80,12 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
         if (storage != null) {
             val snapshot = pending.mapValues { it.value.selection }.toMutableMap()
             if (creation != null) snapshot.remove(creation)
-            if (next.complete) snapshot.remove(id) else snapshot[id] = next
+            if (next.needsStorage) snapshot[id] = next else snapshot.remove(id)
             accessStorage { storage.save(snapshot) }
         }
         entry.selection = next
         if (creation != null) pending.remove(creation)
-        if (next.complete) pending.remove(id) else pending[id] = entry
+        if (next.needsStorage) pending[id] = entry else pending.remove(id)
     }
 
     // 手动改选和自动首发共用同一种可展示的本地错误，不能因记录不可读而继续按默认权限发送。
@@ -94,8 +95,9 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
         }
 
     private suspend fun bind(id: String, choice: DraftSelection, creation: String? = null) {
-        if (!choice.hasChoice) return
-        val next = choice.settings
+        val next = if (creation == null) choice.settings
+        else choice.settings.copy(preparedSession = null, preparedOutcomeUnknown = false)
+        if (!choice.settings.needsStorage) return
         val entry = lookup(id) ?: Pending(next)
         entry.lock.withLock { commit(id, entry, next, creation) }
     }
@@ -104,26 +106,42 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
         val key = "creation:$clientId"
         val current = metadata.takeDraft(clientId, requireOwner = receipts.containsKey(key)) ?: return@synchronized null
         // 空槽可能只是此前已移交选择，不能把同一创建号的限制抹掉。
-        if (current.hasChoice || key !in captured) captured[key] = current.copy(creationId = clientId)
-        if (storage == null || captured[key]?.hasChoice != true) null else suspend { saveCaptured(key) }
+        if (current.hasChoice || current.preparation != null || key !in captured) {
+            captured[key] = current.copy(creationId = clientId)
+        }
+        val saved = captured[key]
+        if (storage == null || saved == null || !saved.requiresCheckpoint()) null else suspend { saveCaptured(key) }
     }
+
+    private fun DraftSelection.requiresCheckpoint() = settings.needsStorage || preparation != null
 
     /** 校验附件期间也能重启。先写原创建号，不消费点击快照，不让后续页面的预选混入。 */
     private suspend fun saveCaptured(key: String) = try {
-        journal.withLock { saveCapturedLocked(key) }
+        val source = snapshot(key)?.preparation
+        // 等电脑回执时不占用加密记录的写锁，其他会话仍可保存。
+        val prepared = source?.awaitSession()
+        journal.withLock { saveCapturedLocked(key, source, prepared) }
     } catch (failure: RemoteSessionException) {
         // 工作台按磁盘异常重试同一帧。只在保存入口还原真实的读写故障。
         throw (failure.cause as? java.io.IOException ?: failure)
     }
 
-    private suspend fun saveCapturedLocked(key: String) {
+    private suspend fun saveCapturedLocked(key: String, source: PreparedDraft?, prepared: Result<RemoteSessionRow>?) {
         loadLocked()
         // 若创建已经接管并保存了设置，迟到的工作台快照不能重新写回旧记录。
         val clicked = snapshot(key) ?: return
         val prior = pending[key]
         val choice = creationChoice(key.removePrefix("creation:"), clicked, null, prior?.selection)
-        val next = choice.settings
-        if (next != prior?.selection) commitLocked(key, prior ?: Pending(next), next)
+        val next = choice.settings.withPreparedOutcome(prepared.takeIf { clicked.preparation === source })
+        if (next.needsStorage && next != prior?.selection) commitLocked(key, prior ?: Pending(next), next)
+    }
+
+    private fun Selection.withPreparedOutcome(receipt: Result<RemoteSessionRow>?): Selection {
+        if (preparedSession != null || receipt == null) return this
+        return receipt.fold(
+            onSuccess = { copy(preparedSession = it, preparedOutcomeUnknown = false) },
+            onFailure = { if (it.creationRejected()) this else copy(preparedOutcomeUnknown = true) },
+        )
     }
 
     internal fun snapshot(key: String) = synchronized(captured) { captured[key] }
@@ -144,19 +162,30 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
         val clicked = snapshot(key)
         // 宿主已确认会话后，未标明创建号的预选属于下一份草稿。
         val current = reserved?.takeIf { it.creationId == id || (it.creationId == null && receipt == null) }
-        if (clicked == null && prior == null) return current ?: DraftSelection()
-        val choice = creationChoice(id, clicked, current, prior)
+        if (clicked == null && prior == null && current?.preparation == null) return current ?: DraftSelection()
+        // 直接首发可能比附件的异步检查点先接管快照。接管时也须把已知创建结果落盘。
+        val choice = creationChoice(id, clicked, current, prior).completePreparation()
+        transferCreationSnapshot(key, choice, prior, clicked)
+        return choice
+    }
+
+    private suspend fun transferCreationSnapshot(key: String, choice: DraftSelection, prior: Selection?, clicked: DraftSelection?) {
         val next = choice.settings
-        if (!next.complete && next != prior) {
+        if (next.needsStorage && next != prior) {
             // 先替换内存记录，落盘失败后重试也不能用旧权限放行。
-            val saving = choice.copy(creationId = id)
+            val saving = choice.copy(creationId = key.removePrefix("creation:"))
             synchronized(captured) { captured[key] = saving }
             bind(key, choice)
             synchronized(captured) { captured.remove(key, saving) }
         } else if (clicked != null) {
             synchronized(captured) { captured.remove(key, clicked) }
         }
-        return choice
+    }
+
+    private suspend fun DraftSelection.completePreparation(): DraftSelection {
+        val source = preparation ?: return this
+        if (settings.preparedSession != null) return this
+        return copy(settings = settings.withPreparedOutcome(source.awaitSession()))
     }
 
     private fun creationChoice(
@@ -168,8 +197,13 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
         val choices = listOfNotNull(active?.settings, clicked?.settings, prior)
         val permission = choices.firstOrNull { it.permission != null } ?: Selection(null, null)
         return DraftSelection(
-            settings = permission.copy(model = choices.firstNotNullOfOrNull { it.model }),
+            settings = permission.copy(
+                model = choices.firstNotNullOfOrNull { it.model },
+                preparedSession = prior?.preparedSession,
+                preparedOutcomeUnknown = prior?.preparedOutcomeUnknown == true,
+            ),
             creationId = if (active != null) active.creationId else id,
+            preparation = (clicked ?: current)?.preparation,
         )
     }
 
@@ -187,7 +221,11 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
     internal suspend fun createAndBind(
         repo: RemoteConversationRepository, key: String, choice: DraftSelection, onCreated: () -> Unit = {},
     ): Conversation {
-        val conversation = repo.createNativeConversation(receipts[key]?.row) { row ->
+        val recovered = receipts[key]?.row
+        val confirmed = recovered ?: choice.settings.preparedSession
+        if (confirmed == null && choice.settings.preparedOutcomeUnknown) throw unconfirmedDraftCreation()
+        val prepared = confirmed ?: choice.preparation?.awaitSession()?.getOrThrow()
+        val conversation = repo.createNativeConversation(prepared, fresh = recovered == null) { row ->
             receipts[key] = Receipt(row, choice.settings)
             onCreated()
         }
@@ -343,51 +381,6 @@ private fun RemoteConversationRepository.rememberPermissionReadback(id: String, 
 suspend fun RemoteConversationRepository.selectPermissionPreset(id: String, preset: String): SessionPermissionState =
     draftSettings.change(id, { choice, _ -> choice.withoutPermission() }) { confirmPermission(id, preset) }
 
-/** 区分目录尚未返回和确实没有会话，空工作区可走载体提供的无会话入口。 */
-internal suspend fun RemoteConversationRepository.recentSession(): RemoteSessionRow? =
-    firstSessionPage.filterNotNull().first().items.filterNot { it.archived }.maxByOrNull { it.updatedAt }
-
-/** 优先读取独立的新会话默认。现有会话只提供草稿可复用的目录。 */
-suspend fun RemoteConversationRepository.prewarmDraftModels() {
-    if (metadata.hasDraftModelDirectory) return
-    if (carrier is AcpSessionCarrier) return prewarmAcpDraftModels()
-    val catalog = when (carrier) {
-        is CodexSessionCarrier -> carrier.modelDirectory()
-        is HarnessSessionCarrier -> carrier.modelDirectory()
-        // 其余后端只提供会话目录。可复用选项，丢弃已有会话的当前模型。
-        else -> metadata.cachedDraftModels ?: recentSession()?.let {
-            modelCatalogInternal(RemoteLocalIds.encode(it.id))
-        }?.copy(selected = null) ?: return
-    }
-    current()
-    metadata.rememberDraftModels(catalog)
-}
-
-private suspend fun RemoteConversationRepository.prewarmAcpDraftModels() {
-    if (!metadata.cachedDraftModels?.models.isNullOrEmpty()) return
-    commands.readAcpDraftModels(recentSession())
-}
-
-suspend fun RemoteConversationRepository.prewarmDraftPermission() {
-    if (metadata.draftPermission != null) return
-    val row = recentSession()
-    current()
-    if (metadata.draftPermission != null) return
-    val permission = when {
-        carrier is AcpSessionCarrier -> commands.withAcpDraftHistory(row) { carrier.draftHistoryPermission(it) }
-        row != null -> carrier.readQuickControlSnapshot(row.id).permission
-        else -> null
-    }
-    current()
-    if (metadata.draftPermission != null) return
-    // 旧会话可能缺少权限投影，只有缺失时才补读新会话目录，显式空目录仍然生效。
-    if (permission == null && carrier is HarnessSessionCarrier) {
-        val options = carrier.fetchPermissionOptions()
-        current()
-        if (metadata.draftPermission == null) metadata.rememberPermission(SessionPermissionState(options = options, supported = true))
-    } else metadata.rememberPermission(permission)
-}
-
 /** 离页重试只读取原创建号。成功绑定到真实会话后才消费，超时或取消仍可按原号恢复。 */
 internal suspend fun RemoteConversationRepository.createFromSavedSelection(clientConversationId: String): Conversation {
     current()
@@ -432,8 +425,8 @@ fun RemoteConversationRepository.reserveDraftCreation(
                     created -> choice.takeIf { it.creationId == clientConversationId }
                     // 写入失败可能发生在 forCreation 返回之前，保留待保存记录的创建号供再次改选。
                     !dispatched -> draftSettings.snapshot(key) ?: choice
-                    unknown -> choice.copy(creationId = clientConversationId)
-                    else -> choice.copy(creationId = reserved.creationId)
+                    unknown -> choice.copy(creationId = clientConversationId, preparation = null)
+                    else -> choice.copy(creationId = reserved.creationId, preparation = null)
                 }
                 val released = metadata.finish(reserved, restore)
                 if (released && owned) onSelectionChanged()
@@ -460,7 +453,7 @@ private suspend fun RemoteDraftSettings.retainCreation(key: String, choice: Draf
     }
 }
 
-private fun Throwable.creationRejected(): Boolean = when (this) {
+internal fun Throwable.creationRejected(): Boolean = when (this) {
     is RemoteRpcException -> deliveryOutcome != RemoteDeliveryOutcome.UNKNOWN
     is RemoteSessionException -> deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT || deliveryOutcome == RemoteDeliveryOutcome.REJECTED
     else -> false

@@ -333,6 +333,23 @@ class AcpModeControlTest : RemoteRepositoryFixture() {
         assertEquals(listOf("initialize", "session/load", "session/set_mode"), host.methods)
     }
 
+    @Test fun `Pi 的思考档位不能出现在权限选择器`() = runTest {
+        val channel = AcpHistoryTestChannel(obj("events" to emptyList<Any>()), backend = "pi")
+        val host = Host(listOf("session/load", "dsh/sessionModes", "session/set_mode"), transport = channel)
+        val carrier = AcpSessionCarrier(host, "pi")
+        val workspace = RemoteWorkspace(AgentEndpoint(key("work", "pi"), "work"), "/work")
+        val thought = obj("id" to "thought_level", "category" to "thought", "currentValue" to "low",
+            "options" to listOf(obj("value" to "low", "name" to "低")))
+        host.respond = { method, _ ->
+            assertEquals("session/new", method)
+            obj("sessionId" to session, "modes" to obj("currentModeId" to "low",
+                "availableModes" to listOf(obj("id" to "low", "name" to "低"))), "configOptions" to listOf(thought))
+        }
+        assertEquals(session, carrier.create(workspace).id)
+        assertEquals(SessionPermissionState(), carrier.readQuickControlSnapshot(session).permission)
+        assertEquals(listOf("session/new", "initialize"), host.methods)
+    }
+
     @Test fun `未协商任何控制时不会额外触发原生模式读取`() = runTest {
         val host = Host(listOf("dsh/sessionModes"))
         assertEquals(SessionPermissionState(), host.carrier.readQuickControlSnapshot(session).permission)
