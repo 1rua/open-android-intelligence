@@ -45,17 +45,30 @@ internal class WorkbenchTimelineEvents(
     fun replacesUnverifiedProjection(message: TimelineMessage): Boolean =
         messages[message.id]?.bodyOrigin == MessageBodyOrigin.UNVERIFIED && message.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE
 
-    /** 同一正文修订的归档只补齐新附件，保留现有正文、可见性版本与实时展示状态。 */
-    fun mergeSnapshotAttachments(message: TimelineMessage) {
+    /** 同一正文修订可以补齐已核对的归档位置和新附件，保留原文与实时展示状态。 */
+    fun mergeSnapshotEvidence(message: TimelineMessage) {
         val current = messages[message.id] ?: return
         if (message.bodyOrigin != MessageBodyOrigin.REMOTE_VISIBLE || message.bodyOrigin != current.bodyOrigin) return
         if (message.contentRevision == null || message.contentRevision != revisions[message.id] ||
             message.bodyVisibilityRevision != current.bodyVisibilityRevision) return
         val known = current.parts.filterIsInstance<MessagePart.Attachment>().mapTo(hashSetOf()) { it.draftId }
         val added = message.parts.filterIsInstance<MessagePart.Attachment>().filter { known.add(it.draftId) }
-        if (added.isEmpty()) return
-        messages[message.id] = current.copy(parts = current.parts + added, rawParts = current.rawParts?.plus(added))
+        val positioned = current.withArchivePosition(message)
+        if (added.isEmpty() && positioned === current) return
+        messages[message.id] = if (added.isEmpty()) positioned
+            else positioned.copy(parts = current.parts + added, rawParts = current.rawParts?.plus(added))
     }
+
+    // 归档与实时回复可能具有相同修订。仅给已验证的同一行补序号，避免窗口滑动后旧回复被排到新轮之后。
+    private fun TimelineMessage.withArchivePosition(saved: TimelineMessage): TimelineMessage {
+        if (historySequence != null || saved.historySequence == null || !localPlaceholder || !saved.localPlaceholder) return this
+        if (!sameConfirmedReply(saved)) return this
+        return copy(historySequence = saved.historySequence)
+    }
+
+    private fun TimelineMessage.sameConfirmedReply(saved: TimelineMessage) =
+        sender == "assistant" && sender == saved.sender && conversationId != null && conversationId == saved.conversationId &&
+            state == "CONFIRMED" && saved.state == state && clientMessageId == saved.clientMessageId && parts == saved.parts
 
     fun restoreRevisions(rows: List<TimelineMessage>, restored: Map<String, Long>) {
         val unverifiedIds = rows.filter { it.bodyOrigin == MessageBodyOrigin.UNVERIFIED }.mapTo(hashSetOf()) { it.id }

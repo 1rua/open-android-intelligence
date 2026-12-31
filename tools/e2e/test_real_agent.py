@@ -69,3 +69,34 @@ def test_message_order_is_checked_during_list_repositioning():
         ordered_turn([row("question", 550), answer], "question", "answer")
     with pytest.raises(AssertionError):
         ordered_turn([question, row("question", 190), answer], "question", "answer")
+
+
+def test_native_choice_needs_operable_row_and_keeps_current_selection():
+    from tools.e2e.core import SemanticNode
+    from tools.e2e.real_controls import visible_choice
+
+    def entry(value, **flags):
+        return SemanticNode("option_" + value, "", value, "", (0, 0, 80, 40), (40, 20), **flags)
+
+    rows = [
+        entry("当前", clickable=True), entry("已选", clickable=True, checked=True),
+        entry("只有文案"), entry("不可用", clickable=True, enabled=False),
+    ]
+    assert visible_choice(rows, "option_", "当前") is None
+    target = entry("可切换", clickable=True)
+    assert visible_choice([*rows, target], "option_", "当前") == (target, "可切换")
+
+
+def test_older_reply_cannot_jump_to_the_bottom_when_history_pages_move():
+    from tools.e2e.core import SemanticNode
+    from tools.e2e.real_controls import ordered_turn
+
+    def row(value, y):
+        return SemanticNode("message-bubble:" + value, "", value, "", (1, y, 90, y + 12), (45, y + 6))
+
+    replies = ["OK" + str(i) for i in range(1, 10)]
+    current = [row("问10", 140), row("OK10", 210)]
+    assert ordered_turn(current, "问10", "OK10", replies)
+    assert ordered_turn([row("OK9", 70), *current], "问10", "OK10", replies)
+    with pytest.raises(AssertionError, match="上一轮"):
+        ordered_turn([row("OK3", 70), *current], "问10", "OK10", replies)

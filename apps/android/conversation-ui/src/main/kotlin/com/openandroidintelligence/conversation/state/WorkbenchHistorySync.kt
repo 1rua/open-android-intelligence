@@ -221,7 +221,7 @@ private fun WorkbenchSession.applyReloadedHistoryMessage(threadId: String, rawMe
     } else false
     if (shouldIngest) {
         ingestMirroredMessage(threadId, message, presentationOrigin = StreamPresentationOrigin.SNAPSHOT)
-    } else timelineEvents.mergeSnapshotAttachments(message)
+    } else timelineEvents.mergeSnapshotEvidence(message)
     return matched
 }
 

@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from tools.e2e import real_controls
 from tools.e2e.core import (
     DEFAULT_APK_REL_PATH,
     BySemantics,
@@ -20,7 +21,6 @@ from tools.e2e.core import (
 )
 from tools.e2e.core.layout_pruner import prune_layout_xml
 from tools.e2e.pages import ChatScreen, HomeScreen, OnboardingScreen
-from tools.e2e.real_controls import check_defaults, controls, reveal_history, rewind_catalog, select_host, stable_turn
 from tools.e2e.streaming import StreamingDevice, verify_recording
 
 
@@ -101,7 +101,7 @@ class RealChat(ChatScreen):
             self.click(self.AGENTS, "检查实际在线助手")
         self.wait_visible(menu)
         if agent == "hermes":
-            self.scroll_menu(menu)
+            self.scroll_node(self.wait_visible(menu))
 
         target = BySemantics(tag=f"drawer-agent-option:{agent}")
         option = self.assert_visible(target, f"确认 {agent} 可用")
@@ -116,9 +116,6 @@ class RealChat(ChatScreen):
             lambda roots: self.active_agent(roots, agent), timeout=45,
         )
         self.agent = agent
-
-    def scroll_menu(self, locator):
-        self.scroll_node(self.wait_visible(locator))
 
     def scroll_node(self, node, upwards=True):
         left, top, right, bottom = node.bounds
@@ -145,6 +142,7 @@ class RealChat(ChatScreen):
         )), None)
 
     def prepare(self, snapshot_name="default"):
+        self.verified_answers = []
         browser = BySemantics(tag="workspace-conversation-browser")
         for _ in range(6):
             if self.project(self.ctx.driver.dump_semantics()):
@@ -158,7 +156,7 @@ class RealChat(ChatScreen):
         self.click(create, "在隔离工作区新建测试会话")
         self.click(self.COMPOSER_INPUT, "展开原有输入工具栏")
         self.assert_visible(self.MODEL, "新会话显示可切换的模型", timeout=60)
-        check_defaults(self)
+        real_controls.check_defaults(self)
         if self.agent in ("pi", "opencode"):
             target = os.environ.get("OAI_E2E_EXPECT_MODEL")
             if target:
@@ -236,9 +234,9 @@ class RealChat(ChatScreen):
 
     def verify_turn(self, prompt, answer, stage):
         self.assert_visible(BySemantics(text=answer), "核对本轮回复仍可见", timeout=45)
-        stable_turn(self, prompt, answer)
+        real_controls.stable_turn(self, prompt, answer)
         self.snapshot(f"{stage}-{answer}")
-        assert_unique_turn(stable_turn(self, prompt, answer), prompt, answer)
+        assert_unique_turn(real_controls.stable_turn(self, prompt, answer), prompt, answer)
 
     def reopen(self, turn):
         prompt, answer = turn
@@ -251,7 +249,7 @@ class RealChat(ChatScreen):
         self.click(self.NEW_CONVERSATION_BUTTON, "离开刚才的会话")
         self.wait_visible(self.WELCOME_EMPTY, timeout=25)
         self.ensure_drawer()
-        reveal_history(self, target)
+        real_controls.reveal_history(self, target)
         offset = self.events.stat().st_size
         self.click(BySemantics(tag=target), "从历史列表重新打开本轮会话")
         self.ctx.wait.wait_for_predicate(
@@ -262,7 +260,7 @@ class RealChat(ChatScreen):
 
     def locate_sent_thread(self):
         # 有些助手按最早更新时间排序。只认同一工作区中的本轮标题或刚才的选中项。
-        rewind_catalog(self)
+        real_controls.rewind_catalog(self)
         browser = BySemantics(tag="workspace-conversation-browser")
         for _ in range(12):
             threads = find_nodes(self.ctx.driver.dump_semantics(), self.thread_rows)
@@ -404,19 +402,21 @@ def switch_during_disconnect(chat):
         chat.snapshot("offline-hosts")
         chat.click(chat.HOSTS, "收起电脑菜单")
     chat.switch_agent(next_agent)
-    select_host(chat, other_host)
+    real_controls.select_host(chat, other_host)
     chat.prepare("second-host-default")
     chat.send_once()
-    select_host(chat, chat.ctx.auth.host_name)
+    real_controls.select_host(chat, chat.ctx.auth.host_name)
     if pid != driver.foreground_process():
         raise AssertionError("切换前后应用进程发生变化")
 
 
 def exercise_chat(chat, args, scenario_name):
+    if scenario_name == "agent_history_and_send":
+        real_controls.inspect_menus(chat)
     if args.model:
         chat.select_model(args.model)
     if scenario_name == "agent_session_controls":
-        controls(chat)
+        real_controls.controls(chat)
         chat.send_once()
         return
     if scenario_name == "agent_send_failure":

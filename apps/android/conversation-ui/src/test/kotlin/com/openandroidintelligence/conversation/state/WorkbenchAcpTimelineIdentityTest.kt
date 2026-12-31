@@ -22,6 +22,38 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchAcpTimelineIdentityTest {
+    @Test fun `第十轮重连前滑动历史窗口且同版本实时回复补齐归档位置后不落到末尾`() = runTest {
+        val host = WorkbenchGenerationHost()
+        val history = HistoryWithRetractions(host)
+        val controller = openSurface(history)
+        try {
+            val client = com.openandroidintelligence.conversation.model.ClientMessageId("third-stream")
+            val live = liveReply("request:third", 300).copy(state = "CONFIRMED", clientMessageId = client,
+                parts = listOf(MessagePart.Text("答3")), sentAfterSequence = 3)
+            host.emit(live.upsert())
+            runCurrent()
+            fun turn(n: Int): List<TimelineMessage> {
+                val seq = n * 6L - 4
+                val prompt = archiveReply(n.toString(), 0).copy(id = "antigravity-history:chat:$seq", sender = "user",
+                    historySequence = seq, parts = listOf(MessagePart.Text("问$n")))
+                val answer = if (n == 3) live.copy(generationId = "3", historySequence = seq + 1)
+                    else archiveReply(n.toString(), 0).copy(id = "antigravity-history:chat:${seq + 1}", historySequence = seq + 1,
+                        parts = listOf(MessagePart.Text("答$n")))
+                return listOf(prompt, answer)
+            }
+            host.timeline = (1..8).flatMap(::turn)
+            controller.retryTimeline()
+            runCurrent()
+            host.timeline = (2..9).flatMap(::turn)
+            history.start = turn(9).first().id
+            controller.retryTimeline()
+            runCurrent()
+            val entries = (controller.state.value.displayedTimeline as Loadable.Ready).value
+            assertEquals((1..9).flatMap { listOf("问$it", "答$it") }, entries.map { it.text })
+            assertEquals(15L, entries.single { it.key == live.id }.historySequence)
+        } finally { controller.close() }
+    }
+
     @Test fun `续发时上一轮已可见的请求改用归档编号仍在第二轮之前`() = runTest {
         val host = WorkbenchGenerationHost()
         val history = HistoryWithRetractions(host)

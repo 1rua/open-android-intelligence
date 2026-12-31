@@ -15,10 +15,15 @@ def stable_turn(chat, prompt, answer):
         previous, last = last, current
         return roots if previous == current else False
 
-    return chat.ctx.wait.wait_for_predicate("核对本轮问答同屏且顺序及位置稳定", stationary, timeout=18)
+    roots = chat.ctx.wait.wait_for_predicate("核对本轮问答同屏且顺序及位置稳定", stationary, timeout=18)
+    answers = getattr(chat, "verified_answers", [])
+    previous = answers[:-1] if answers and answers[-1] == answer else answers
+    ordered_turn(roots, prompt, answer, previous)
+    chat.verified_answers = [*previous, answer]
+    return roots
 
 
-def ordered_turn(roots, prompt, answer):
+def ordered_turn(roots, prompt, answer, previous=()):
     # 重开历史时列表会先显示缓存，再定位到末尾。只等待移入屏幕，不允许重试掩盖重复行。
     bubbles = find_nodes(roots, BySemantics(tag_prefix="message-bubble:"))
     positions = [[row.center[1] for row in bubbles if any(n.text == text for n in row.flatten())]
@@ -29,7 +34,20 @@ def ordered_turn(roots, prompt, answer):
         return False
     if positions[0][0] >= positions[1][0]:
         raise AssertionError("本轮提问没有排在回复之前")
+    if previous:
+        check_previous_reply(bubbles, previous, positions[0][0])
     return True
+
+
+def check_previous_reply(bubbles, previous, top):
+    # 首屏窗口向前滑动时，旧的临时回复不能重新跳到最近一问之前。
+    visible = sorted((row.center[1], node.text) for row in bubbles for node in row.flatten()
+                     if node.text in previous and row.bounds[3] > row.bounds[1])
+    if not visible:
+        return
+    answers = [text for _, text in visible]
+    if visible[-1][0] >= top or answers != list(previous[-len(answers):]):
+        raise AssertionError("上一轮回复错位或与更早的回复重复")
 
 
 def ready_label(roots, selector):
@@ -85,13 +103,36 @@ def check_defaults(chat):
 
 
 def visible_choice(roots, prefix, current):
-    for item in find_nodes(roots, BySemantics(tag_prefix=prefix, enabled=True)):
+    for item in find_nodes(roots, BySemantics(tag_prefix=prefix, enabled=True, clickable=True)):
         if item.checked or item.selected:
             continue
         names = [child.text for child in item.flatten() if child.text]
         if names and names[0] != current:
             return item, names[0]
     return None
+
+
+def inspect_menus(chat):
+    """只展开原生菜单，随后保持真实默认值发送。权限不得因查看选项而更改。"""
+    menus = [(chat.MODEL, "unified_composer_model_option_", "模型")]
+    if chat.agent in ("pi", "hermes"):
+        menus.append((chat.EFFORT, "unified_composer_effort_option_", "强度"))
+    if chat.agent in ("opencode", "hermes"):
+        menus.append((chat.PERMISSION, "session_quick_control_permission_option_", "权限"))
+    for selector, prefix, name in menus:
+        initial = selected_label(chat, selector)
+        chat.click(selector, f"打开助手的{name}菜单")
+        options = BySemantics(tag_prefix=prefix)
+        chat.assert_visible(options, f"{name}菜单包含助手的真实选项")
+        if name != "权限":
+            chat.assert_visible(BySemantics(tag_prefix=prefix, enabled=True, clickable=True), f"{name}选项可点按")
+        if visible_choice(chat.ctx.driver.dump_semantics(), prefix, initial):
+            chat.ctx.evidence.record_assertion(f"可点选其他{name}")
+        chat.snapshot(f"{name}列表")
+        chat.press_back(f"收起{name}菜单")
+        chat.ctx.wait.wait_for_predicate(
+            f"查看后保留初始{name}", lambda roots: ready_label(roots, selector) == initial,
+        )
 
 
 def selected_label(chat, selector):

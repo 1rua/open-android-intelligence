@@ -66,7 +66,7 @@ internal fun WorkbenchSession.applyLocalHistory(threadId: String, page: Timeline
         val existingLive = older && streamPresentations[message.id]?.receivedLiveUpdate == true
         if (!existingLive && canIngestLocalHistory(message, revision)) {
             ingestMirroredMessage(threadId, message, revisionOverride = revision, presentationOrigin = StreamPresentationOrigin.SNAPSHOT)
-        } else if (older) timelineEvents.mergeSnapshotAttachments(message)
+        } else timelineEvents.mergeSnapshotEvidence(message)
     }
     recordTurnFileChangesSnapshot(threadId, page.turnFileChanges, snapshotBaseVersion)
     scheduleHistoricalMedia(threadId,rows)
