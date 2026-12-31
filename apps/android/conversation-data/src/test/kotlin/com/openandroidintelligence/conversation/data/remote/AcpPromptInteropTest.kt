@@ -387,7 +387,7 @@ class AcpPromptInteropTest {
     }
 
     /** 对照 Host 的严格允许字段、分块封装及独立历史读取进程。 */
-    private class Host(val backend: String, private val supportsLoad: Boolean = true) : RemoteRpcChannel {
+    internal class Host(val backend: String, private val supportsLoad: Boolean = true) : RemoteRpcChannel {
         override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "connection", 1)
         override val capabilities = setOf("agent.acp.v1", "agent.acp.$backend.v1")
         override val events = MutableSharedFlow<RemoteRpcEvent>()
@@ -402,6 +402,7 @@ class AcpPromptInteropTest {
         var transferChunkReady: CompletableDeferred<Unit>? = null
         var promptEchoes: List<JsonValue> = emptyList()
         var historyRecords: List<JsonValue> = emptyList()
+        var historyReady: CompletableDeferred<Unit>? = null
         var running: Boolean? = null
         var promptReceiptReady: CompletableDeferred<Unit>? = null
 
@@ -442,6 +443,7 @@ class AcpPromptInteropTest {
                     obj("sessionId" to "new")
                 }
                 "dsh/sessionHistory" -> {
+                    historyReady?.await()
                     assertEquals(obj("sessionId" to "history", "backend" to backend).fields.toMap(), params.fields.toMap())
                     obj("events" to historyRecords, "running" to running)
                 }

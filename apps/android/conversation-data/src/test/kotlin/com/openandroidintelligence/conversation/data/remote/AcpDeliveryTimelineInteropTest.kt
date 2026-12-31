@@ -1,13 +1,17 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.gateway.schema.JsonValue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.job
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -15,6 +19,63 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AcpDeliveryTimelineInteropTest {
+    @Test fun `等待前台历史时可以停止本轮且读取结束不会补发`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val host = AcpPromptInteropTest.Host("antigravity").apply { historyReady = gate }
+        val carrier = AcpSessionCarrier(host, "antigravity")
+        val local = RemoteLocalIds.encode("history")
+        val repo = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { local })
+        try {
+            val opening = async { repo.timeline(local, PageRequest()) }
+            runCurrent()
+            val send = repo.submitMessage(local, OutgoingMessage(ClientMessageId("stop"), "取消这次续发"))
+            runCurrent()
+            val cancel = repo.cancelGeneration(local, requireNotNull(send.generationId), "cancel")
+            gate.complete(Unit)
+            opening.await()
+            runCurrent()
+            assertEquals(CancelGenerationOutcome.CANCELLED, cancel.outcome)
+            assertTrue(host.prompts.isEmpty())
+        } finally {
+            gate.complete(Unit)
+            repo.close()
+        }
+    }
+
+    @Test fun `重连时已开始的首屏读取与续发不交叉且读取失败不阻止发送`() = runTest {
+        for (failRead in listOf(false, true)) {
+            val gate = CompletableDeferred<Unit>()
+            val host = AcpPromptInteropTest.Host("opencode").apply { historyReady = gate }
+            val carrier = AcpSessionCarrier(host, "opencode")
+            val local = RemoteLocalIds.encode("history")
+            val repo = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { local })
+            try {
+                val opening = async {
+                    try {
+                        repo.timeline(local, PageRequest())
+                    } catch (error: java.io.IOException) {
+                        assertEquals("RPC_TIMEOUT", error.message)
+                        null
+                    }
+                }
+                runCurrent()
+                assertTrue("已开始电脑读取", "dsh/sessionHistory" in host.sessionRequests)
+                val send = repo.submitMessage(local, OutgoingMessage(ClientMessageId("next"), "续发"))
+                runCurrent()
+                assertEquals("next", send.correlationId)
+                val sentWhileReading = host.prompts.size
+                if (failRead) gate.completeExceptionally(java.io.IOException("RPC_TIMEOUT")) else gate.complete(Unit)
+                runCurrent()
+                assertEquals(failRead, opening.await() == null)
+                assertEquals("历史尚在返回时不能把这次发出的消息又读作先前的提问", 0, sentWhileReading)
+                assertEquals(1, host.prompts.size)
+            } finally {
+                gate.complete(Unit)
+                repo.close()
+            }
+        }
+    }
+
     @Test fun `实时没有用户回显时用 Host 终态和归档整轮核对两次同文发送`() = runTest {
         val target = projection()
         val liveIds = (1..2).map { index ->

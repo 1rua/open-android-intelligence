@@ -24,6 +24,7 @@ internal class RemoteTimelineProjection(internal val sessionId: String, internal
         internal set
 
     val idleHistory = RemoteIdleHistory()
+    val acpHistoryReads = AcpHistoryReads()
     var clientRequestId: String? = null
         internal set
 

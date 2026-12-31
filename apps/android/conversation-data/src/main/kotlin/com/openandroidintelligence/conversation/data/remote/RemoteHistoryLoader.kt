@@ -6,6 +6,41 @@ import com.openandroidintelligence.conversation.remote.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
+/** 按会话记录已经开始的首屏读取。后来的刷新和别的会话都不能占用当前发送。 */
+internal class AcpHistoryReads {
+    private val active = mutableSetOf<CompletableDeferred<Unit>>()
+
+    suspend fun <T> read(block: suspend () -> T): T {
+        val done = CompletableDeferred<Unit>()
+        synchronized(active) { active.add(done) }
+        return try {
+            block()
+        } finally {
+            // 历史失败不代表无法发送。取消或超时也要把派发交回原任务。
+            synchronized(active) { active.remove(done) }
+            done.complete(Unit)
+        }
+    }
+
+    suspend fun awaitStartedReads() {
+        val previous = synchronized(active) { active.toList() }
+        previous.forEach { it.await() }
+    }
+}
+
+private suspend fun RemoteConversationRepository.fetchHistory(
+    target: RemoteTimelineProjection,
+    page: PageRequest,
+    notifySnapshot: Boolean,
+    read: (suspend (String) -> RemoteHistoryPage)?,
+): RemoteHistoryPage {
+    val fetch: suspend (String) -> RemoteHistoryPage = read ?: { id -> carrier.readTimelineHistory(id, page) }
+    if (carrier is AcpSessionCarrier && notifySnapshot && page.cursor == null) {
+        return target.acpHistoryReads.read { fetch(target.nativeSessionId) }
+    }
+    return fetch(target.nativeSessionId)
+}
+
 internal suspend fun RemoteConversationRepository.loadTimeline(
     conversationId: String,
     page: PageRequest,
@@ -25,8 +60,7 @@ internal suspend fun RemoteConversationRepository.loadTimeline(
     val mediaRead = mediaSource?.beginHistoryRead()
     val target = projection(conversationId)
     val idleRead = synchronized(target) { target.idleHistory.begin(page.cursor, target.generationId, target.generationState) }
-    val nativeId = RemoteLocalIds.decode(conversationId)
-    val history = if (read == null) carrier.readTimelineHistory(nativeId, page) else read(nativeId)
+    val history = fetchHistory(target, page, notifySnapshot, read)
     current()
     freshlyCreatedSessions.remove(conversationId)
     commands.rememberAcpCommands(conversationId)

@@ -106,6 +106,11 @@ private suspend fun RemoteConversationRepository.prepareAndSubmit(
             // 预选与正文共用单飞、队首和失败结算，拒绝时保留未发送许可与宿主错误详情。
             draftSettings.applyBeforePrompt(this@prepareAndSubmit, conversationId, turn)
             val model = models[conversationId]
+            // 已向界面返回准备回执。等本会话在途的首屏快照取完再派发，避免旧请求只截到新提问。
+            if (carrier is AcpSessionCarrier) {
+                target.acpHistoryReads.awaitStartedReads()
+                current()
+            }
             val result = carrier.dispatchSubmission(nativeSessionId, turn, content, model, preparing) {
                 beginPromptDispatch(conversationId, turn, recovery, images.forEcho(content))
             }
