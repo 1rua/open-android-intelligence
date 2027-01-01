@@ -190,6 +190,25 @@ class TimelineReconciliationTest {
         assertEquals(2, unknown.count { it.sender == "user" })
     }
 
+    @Test fun `前一轮已对账的回复仍是跨页续发的可见边界`() {
+        val first = atom("first").copy(submissionState = LocalSubmissionState.ACCEPTED)
+        val one = reply("答", "first", 1).copy(id = "remote-acp-stream:first")
+        val prior = archivedUser(2, "1").copy(id = "antigravity-history:chat:2")
+        val mirror = mergeLocalSendAtoms(listOf(prior, one.saved(3, "1"), one), listOf(first), completeHistory = true)
+        assertEquals(listOf(prior.id, one.id), mirror.map { it.id })
+        val second = atom("second").copy(submissionState = LocalSubmissionState.ACCEPTED, sentAfterSequence = 3)
+        val two = one.copy(id = "remote-acp-stream:second", generationId = "second")
+        val prompt = archivedUser(8, "2").copy(id = "antigravity-history:chat:8")
+        val sent = listOf(first, second)
+        val workbench = mergeLocalSendAtoms(mirror + listOf(prompt, two.saved(9, "2"), two), sent)
+        assertEquals(listOf(prior.id, one.id, prompt.id, two.id), workbench.map { it.id })
+        assertEquals(listOf(2L, 3L, 8L, 9L), workbench.map { it.historySequence })
+        assertEquals(sent.map { it.clientMessageId }, workbench.filter { it.sender == "user" }.map { it.clientMessageId })
+        val again = mergeLocalSendAtoms(workbench, sent)
+        assertEquals(listOf(prior.id, one.id, prompt.id, two.id), again.map { it.id })
+        assertEquals(listOf(2L, 3L, 8L, 9L), again.map { it.historySequence })
+    }
+
     @Test fun `已保存空历史之后的不完整归档保留其他设备同文末尾提问`() {
         val sent = atom("a").copy(submissionState = LocalSubmissionState.ACCEPTED)
         val live = reply("样例回答", "a", 1).copy(id = "remote-acp-stream:reply", state = "CONFIRMED")
@@ -212,6 +231,36 @@ class TimelineReconciliationTest {
         assertEquals(sent.clientMessageId, rows[1].clientMessageId)
         val missing = mergeLocalSendAtoms(listOf(prompt, live), listOf(sent))
         assertEquals(2, missing.count { it.sender == "user" })
+    }
+
+    @Test fun `重复对账时迟到的归档答复跟随已认领的同轮提问`() {
+        val request = atom("b").copy(submissionState = LocalSubmissionState.ACCEPTED, sentAfterSequence = 3)
+        val prior = reply("上轮答", "1", 1).saved(3, "1")
+        val prompt = archivedUser(8, "2").copy(id = "antigravity-history:chat:8")
+        val live = reply("本轮答", "b", 1).copy(id = "remote-acp-stream:b")
+        val sent = listOf(request)
+        val opened = mergeLocalSendAtoms(listOf(prior, prompt, live), sent)
+        assertEquals(listOf("1", "2", "2"), opened.map { it.generationId })
+        assertEquals(listOf(3L, 8L, null), opened.map { it.historySequence })
+        val saved = live.saved(9, "2")
+        val completed = mergeLocalSendAtoms(opened + saved, sent)
+        assertEquals(listOf(prior.id, prompt.id, live.id), completed.map { it.id })
+        assertEquals(listOf(3L, 8L, 9L), completed.map { it.historySequence })
+        assertEquals(completed, mergeLocalSendAtoms(completed + saved, sent))
+    }
+
+    @Test fun `已知是其他原生轮次或请求的同文末轮不能抢占续发`() {
+        val request = atom("b").copy(generationId = "host-turn-b", submissionState = LocalSubmissionState.ACCEPTED,
+            sentAfterSequence = 3)
+        val prior = reply("上轮答", "1", 1).saved(3, "1")
+        val live = reply("本轮答", "host-turn-b", 1).copy(id = "remote-acp-stream:b")
+        val prompt = archivedUser(8, "2").copy(id = "antigravity-history:chat:8")
+        for (foreign in listOf(prompt.copy(archiveRequestIds = setOf("other")), prompt.copy(generationId = "other-host-turn"),
+            prompt.copy(clientMessageId = ClientMessageId("other")))) {
+            val rows = mergeLocalSendAtoms(listOf(prior, foreign, live), listOf(request))
+            assertEquals(setOf(foreign.id, "b"), rows.filter { it.sender == "user" }.map { it.id }.toSet())
+            assertEquals(foreign, rows.single { it.id == foreign.id })
+        }
     }
 
     @Test fun `部分页只有明确指向本机请求的提问时无需猜测发送边界`() {

@@ -132,8 +132,10 @@ fun List<TimelineMessage>.reconcileArchivedTurns(atoms: List<LocalSendAtom>, com
     if (none { it.historySequence != null } || none { it.localPlaceholder && it.sender == "assistant" }) return this
     // 已对账的实时段也会携带归档序号，重叠页再到时仍以其原始身份接收补证。
     val projectedTurns = filter { it.localPlaceholder && it.sender == "assistant" }.mapNotNullTo(hashSetOf()) { it.generationId }
-    val (liveRows, records) = partition { it.isProjectionOf(projectedTurns) }
-    val archived = records.filter { it.historySequence != null }.groupBy { it.generationId }
+    // 已认领的提问同时标识实时回复和归档轮次，迟到的归档回复还须与它组成整轮。
+    val liveRows = filter { it.isProjectionOf(projectedTurns) }
+    val records = filter { it.historySequence != null && !it.localPlaceholder }
+    val archived = records.groupBy { it.generationId }
         .values.map { it.sortedBy(TimelineMessage::historySequence) }
     val byClient = atoms.associateBy { it.clientMessageId }
     // 镜像可能已经认领了归档提问，原始回复仍按发送时的临时轮次保存。
@@ -143,7 +145,8 @@ fun List<TimelineMessage>.reconcileArchivedTurns(atoms: List<LocalSendAtom>, com
         rows.completedTurn(byClient, linked[id]?.singleOrNull())
     }.associateBy { it.atom.clientMessageId }
     val ordered = atoms.mapNotNull { turns[it.clientMessageId] }
-    val window = SubmissionWindow(archived)
+    // 已对账的实时回复也有可信归档位置，下一轮续发可以它为界。
+    val window = SubmissionWindow(archived, mapNotNullTo(hashSetOf()) { it.historySequence })
     val matches = ordered.groupBy { it.dispatchBoundary(completeHistory) }.flatMap { (start, group) -> window.match(start, group) }
     return mergeReplays(matches.groupBy { it.second.first().id }.values.mapNotNull { it.singleOrNull() })
 }
@@ -152,8 +155,7 @@ private fun TimelineMessage.isProjectionOf(turns: Set<String>): Boolean =
     generationId in turns && (historySequence == null || localPlaceholder || sender == "user" && clientMessageId != null)
 
 /** 归档允许夹杂其他终端的消息。只有从发送窗口两端核对得到同一位置时才认领。 */
-private class SubmissionWindow(archives: List<List<TimelineMessage>>) {
-    private val visible = archives.flatten().mapNotNullTo(hashSetOf()) { it.historySequence }
+private class SubmissionWindow(archives: List<List<TimelineMessage>>, private val visible: Set<Long>) {
     private val prompts = archives.filter { it.first().sender == "user" }.sortedBy { it.first().historySequence }
 
     fun match(start: Long?, turns: List<CompletedTurn>): List<Pair<CompletedTurn, List<TimelineMessage>>> {
@@ -230,8 +232,16 @@ private class CompletedTurn(
             // 历史读取与发送交错时，末轮可能只有用户消息。只合并已核验的提问，实时回复保留原身份。
             val prompt = archive.first()
             val linked = prompt.clientMessageId == atom.clientMessageId || prompt.archiveRequestIds == setOf(atom.clientMessageId.value)
-            positions.size == 1 && (linked || boundary != null && index == archives.lastIndex) && canAdoptOpenPrompt(prompt, linked)
+            val atTail = boundary != null && index == archives.lastIndex && compatibleOpenTurn(prompt)
+            positions.size == 1 && (linked || atTail) && canAdoptOpenPrompt(prompt, linked)
         } else covers(archive)
+    }
+
+    // 数字归档允许重编 Host 轮次。两边已有不同原生轮次时，不能仅凭末尾同文认领。
+    private fun compatibleOpenTurn(prompt: TimelineMessage): Boolean {
+        val live = user.generationId ?: return false
+        if (live == prompt.generationId || live.startsWith("request:") || live.startsWith("acp-turn:")) return true
+        return prompt.generationId?.toLongOrNull() != null && live.toLongOrNull() == null
     }
 
     private fun canAdoptOpenPrompt(first: TimelineMessage, linked: Boolean): Boolean =
