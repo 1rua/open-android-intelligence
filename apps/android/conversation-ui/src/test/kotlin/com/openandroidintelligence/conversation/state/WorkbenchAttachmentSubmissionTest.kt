@@ -247,7 +247,8 @@ class WorkbenchAttachmentSubmissionTest {
             val pending = fixture.state.pendingDeliveries.singleOrNull { it.clientMessageId.value == client }
             assertEquals(if (unknown) PendingDeliveryState.OUTCOME_UNKNOWN else null, pending?.state)
             assertEquals(if (unknown) LocalSubmissionState.OUTCOME_UNKNOWN else LocalSubmissionState.FAILED, fixture.persistedSubmission(client))
-            assertEquals(if (unknown) emptyList() else listOf(attachment), fixture.visibleIds)
+            // 迟到的入队回执不能重新占用已经退回输入栏的附件，结果未知时仍需核对原消息。
+            assertEquals(listOf(attachment), fixture.visibleIds)
         }
     }
 

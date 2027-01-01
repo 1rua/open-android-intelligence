@@ -3,7 +3,8 @@ package com.openandroidintelligence.conversation.state
 import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.model.GenerationState
-import com.openandroidintelligence.conversation.model.LocalSubmissionState
+import com.openandroidintelligence.conversation.model.LocalSendAtom
+import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.workbench.activeCommandToken
 import com.openandroidintelligence.conversation.workbench.normalizeCommandPrefix
@@ -134,8 +135,8 @@ internal fun WorkbenchSession.enqueueDraft(delivery: com.openandroidintelligence
     }
     val draftAttachments = current.editableAttachments
     val effectiveDelivery = delivery.forGeneration(current.generation)
-    val selection = selectDraftSubmission(current.draft, draftAttachments, effectiveDelivery)
-    if (recoveryTarget != null && !isNewRecoveryDraft(selection)) return null
+    val selection = selectDraftSubmission(current.draft, draftAttachments, effectiveDelivery) ?: return null
+    if (!canScheduleDraft(selection, recoveryTarget)) return null
     val frozen = selection.copy(recoveryTarget = recoveryTarget)
     acceptDraft(frozen, current.generation, draftAttachments, clickedAt)
     return frozen.clientMessageId
@@ -163,19 +164,18 @@ private fun WorkbenchSession.acceptDraft(submission: DraftSubmission, generation
 
 private fun WorkbenchSession.selectDraftSubmission(
     text: String, attachments: List<AttachmentDraft>, delivery: MessageDeliveryMode,
-): DraftSubmission {
+): DraftSubmission? {
     val ids = attachments.map { it.id.value }
     val failed = failedSubmission?.takeIf { it.ownsActiveContext(activeThreadId, threadEpoch) }
-    val sameAttachments = failed?.takeIf { it.attachmentIds == ids }
-    // 当前任务可能已结束。核对原请求时也必须保留当时的投递方式。
-    if (sameAttachments != null && isUneditedAttachmentRetry(sameAttachments, text)) return sameAttachments
-    val previous = sameAttachments?.takeIf { it.text == text }
+    val recoverable = activeThreadId?.let(::recoverableOrdinaryAtoms).orEmpty()
+    val owners = unknownAttachmentOwners(recoverable, failed, ids)
+    if (owners.isNotEmpty()) return selectAttachmentRetry(owners, failed, text, ids)
+    val previous = failed?.takeIf { it.attachmentIds == ids && it.text == text }
     val selected = selectedDraftCommands[activeThreadId]
     if (previous != null && canReuseFailedDraft(previous, delivery)) {
         return previous.copy(revision = draftRevision, delivery = delivery, selectedCommand = previous.selectedCommand ?: selected)
     }
-    val recovered = activeThreadId?.let(::recoverableOrdinaryAtoms).orEmpty()
-        .matchFailedAttachmentDraft(delivery, text, ids, attachmentCoordinator)
+    val recovered = recoverable.matchFailedAttachmentDraft(delivery, text, ids, attachmentCoordinator)
     return if (recovered != null) {
         DraftSubmission(text, ids, draftRevision, activeThreadId, recovered.clientMessageId.value,
             delivery = delivery, selectedCommand = selected)
@@ -187,17 +187,41 @@ private fun WorkbenchSession.selectDraftSubmission(
     }
 }
 
-// 断线后正文保存在原提交里。未编辑的附件再次发送时按原消息号先查询，禁止拆成一条新消息。
-private fun WorkbenchSession.isUneditedAttachmentRetry(submission: DraftSubmission, text: String): Boolean {
-    if (text.isNotEmpty() || submission.attachmentIds.isEmpty() || submission.revision != draftRevision) return false
-    val threadId = submission.conversationId ?: return false
-    val original = atomsFor(threadId)[submission.clientMessageId] ?: return false
-    return !original.isDeleted && original.submissionState == LocalSubmissionState.OUTCOME_UNKNOWN
+// 切走再回来时，输入栏只留下附件。用原会话保存的上传引用认领，不能只依赖最后一份失败草稿。
+private fun WorkbenchSession.unknownAttachmentOwners(
+    atoms: List<LocalSendAtom>, failed: DraftSubmission?, ids: List<String>,
+): List<LocalSendAtom> {
+    if (ids.isEmpty()) return emptyList()
+    val references = ids.map { attachmentCoordinator?.remoteAttachmentId(it) ?: it }.toSet()
+    val failedOwner = failed?.takeIf { draft -> draft.attachmentIds.any { it in ids } }?.clientMessageId
+    return atoms.filter { atom ->
+        atom.hasUnconfirmedOutcome() && (atom.clientMessageId.value == failedOwner ||
+            atom.parts.any { it is MessagePart.Attachment && it.draftId.value in references })
+    }
 }
 
-private fun WorkbenchSession.isNewRecoveryDraft(submission: DraftSubmission): Boolean =
-    failedSubmission?.clientMessageId != submission.clientMessageId &&
-        submission.conversationId?.let { atomsFor(it)[submission.clientMessageId] } == null
+// 只允许用整组原附件核对原消息。输入过又清空不改变原请求，新内容和部分附件都留给用户编辑。
+private fun WorkbenchSession.selectAttachmentRetry(
+    owners: List<LocalSendAtom>, failed: DraftSubmission?, text: String, ids: List<String>,
+): DraftSubmission? {
+    val original = owners.singleOrNull()?.takeIf { text.isEmpty() }
+    if (original != null) {
+        val draft = failed?.takeIf { it.clientMessageId == original.clientMessageId.value }
+        if (draft?.attachmentIds == ids) return draft.copy(revision = draftRevision)
+        val references = original.parts.filterIsInstance<MessagePart.Attachment>().map { it.draftId.value }
+        if (references == ids.map { attachmentCoordinator?.remoteAttachmentId(it) ?: it }) {
+            return DraftSubmission(original.originalSubmissionText(), ids, draftRevision, activeThreadId,
+                original.clientMessageId.value, delivery = original.delivery, expectedGenerationId = original.generationId)
+        }
+    }
+    update { it.copy(notice = "ATTACHMENT_DELIVERY_UNCONFIRMED") }
+    return null
+}
+
+// 短时离线恢复只接收新草稿，不能让待核对的消息随重连自动发送。
+private fun WorkbenchSession.canScheduleDraft(submission: DraftSubmission, recovery: RecoverySendTarget?): Boolean =
+    recovery == null || (failedSubmission?.clientMessageId != submission.clientMessageId &&
+        submission.conversationId?.let { atomsFor(it)[submission.clientMessageId] } == null)
 
 private fun WorkbenchSession.canReuseFailedDraft(submission: DraftSubmission, mode: MessageDeliveryMode): Boolean =
     submission.canRetryWith(mode, draftRevision, submission.conversationId?.let { atomsFor(it)[submission.clientMessageId] })

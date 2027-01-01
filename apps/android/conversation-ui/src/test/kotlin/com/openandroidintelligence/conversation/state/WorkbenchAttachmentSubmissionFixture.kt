@@ -47,8 +47,8 @@ internal fun TestScope.openAttachmentWorkbench(
     withMedia: Boolean = false,
     localSendRecoveryClock: () -> Long = { testScheduler.currentTime },
     checkpoint: WorkbenchCheckpoint? = null,
+    host: AttachmentSubmissionHost = AttachmentSubmissionHost(),
 ): AttachmentSubmissionFixture {
-    val host = AttachmentSubmissionHost()
     val fixtureMedia = if (withMedia) AttachmentRecoveryMedia() else null
     val uploads = AttachmentSubmissionUploads()
     val persistence = AttachmentSubmissionPersistence(checkpoint)
@@ -89,7 +89,7 @@ internal class AttachmentSubmissionFixture(
     }
 }
 
-internal class AttachmentSubmissionHost : ConversationRepository {
+internal open class AttachmentSubmissionHost : ConversationRepository {
     val requests = mutableListOf<OutgoingMessage>()
     val targets = mutableListOf<String>()
     private val events = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 1)

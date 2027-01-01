@@ -102,6 +102,8 @@ internal data class RetriedAttachmentRefs(val remoteIds:List<String>,val localDr
 
 /** 只在确认原消息未受理后执行手动重试，保留文件来源和客户端消息身份。 */
 internal suspend fun WorkbenchSession.retrySubmittedAttachments(threadId:String,atom:LocalSendAtom):RetriedAttachmentRefs {
+    // 查不到旧消息才会走到这里。旧轮次已经结束时不再上传本次附件。
+    requireSteeringTarget(atom)
     val oldParts=atom.parts.filterIsInstance<com.openandroidintelligence.conversation.model.MessagePart.Attachment>()
     val port=media ?: return RetriedAttachmentRefs(oldParts.map { it.draftId.value },emptyList())
     if (oldParts.isEmpty()) return RetriedAttachmentRefs(emptyList(),emptyList())

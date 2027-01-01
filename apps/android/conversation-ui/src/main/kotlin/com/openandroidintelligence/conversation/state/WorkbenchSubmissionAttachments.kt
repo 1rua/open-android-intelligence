@@ -167,10 +167,10 @@ internal fun DraftSubmission.restorableAttachments(
 }
 
 internal fun WorkbenchUiState.restoreRejectedAttachmentDraft(
-    submission: DraftSubmission, restored: List<AttachmentDraft>, draftRevision: Long,
+    submission: DraftSubmission, restored: List<AttachmentDraft>, draftRevision: Long, restoreText: Boolean,
 ): WorkbenchUiState = copy(
     attachments = attachments.withRestoredAttachments(restored),
-    draft = if (draft.isEmpty() && draftRevision == submission.revision) submission.text else draft,
+    draft = if (restoreText && draft.isEmpty() && draftRevision == submission.revision) submission.text else draft,
 )
 
 internal fun submissionAttachmentIds(waiting: List<List<String>>, provisional: List<List<String>>): Set<String> =
@@ -316,6 +316,11 @@ internal fun ResolvedSubmissionFailure.canRestoreDraft(target: String?): Boolean
 internal fun canReturnRejectedText(code: String?): Boolean =
     code != null && (code == "SEND_REJECTED" || isConfirmedDeliveryFailureCode(code))
 
+/** 同页与切页后的迟到回执都只在明确退稿时归还原文，未决请求仅归还附件供核对。 */
+internal fun LocalSendAtom?.canReturnFailedText(): Boolean =
+    this != null && submissionState == LocalSubmissionState.FAILED &&
+        (confirmedNotDelivered || canReturnRejectedText(submissionErrorCode))
+
 internal fun failureNotice(
     failure: com.openandroidintelligence.conversation.model.ConversationFailure?, resolved: ResolvedSubmissionFailure,
 ): String? = if (failure == null) {
@@ -326,6 +331,11 @@ internal fun isConfirmedUnsentFailure(cause: Throwable, code: String): Boolean =
     (cause as? com.openandroidintelligence.conversation.model.ConfirmedUnsentFailure)?.confirmedNotDelivered == true ||
         isConfirmedUnsentCode(code)
 
+/** 原请求已有未知结果，或本次派发后另收到了未知回执。单独写盘的派发标记不算回执。 */
+internal fun LocalSendAtom?.hasUnconfirmedOutcome(atDispatch: Boolean = false): Boolean =
+    this != null && submissionState == LocalSubmissionState.OUTCOME_UNKNOWN && !isConfirmedNotDelivered(this) &&
+        (!atDispatch || submissionErrorCode != null)
+
 internal fun resolveSubmissionFailure(
     cause: Throwable,
     priorAtom: LocalSendAtom?,
@@ -333,20 +343,23 @@ internal fun resolveSubmissionFailure(
     alreadyUnknown: Boolean,
     failure: com.openandroidintelligence.conversation.model.ConversationFailure? = null,
 ): ResolvedSubmissionFailure {
+    val code = errorCodeOf(cause)
     // 附件恢复阶段遭遇 IO 错误时，若重试前已确认未送达，必须保留原失败态、原原因码与未派发事实。
-    val confirmedBeforeRetry = recoveringAttachments && isConfirmedNotDelivered(priorAtom)
-    val causeCode = errorCodeOf(cause)
-    val code = if (confirmedBeforeRetry) priorAtom?.submissionErrorCode ?: causeCode else causeCode
+    if (recoveringAttachments && isConfirmedNotDelivered(priorAtom)) {
+        return ResolvedSubmissionFailure(priorAtom?.submissionErrorCode ?: code, unknown = false, confirmedNotDelivered = true)
+    }
+    // 本次重试未发出，不代表上一次也未送达。错误码只解释本次失败，不能成为下一次免查凭据。
+    if (alreadyUnknown) return ResolvedSubmissionFailure(unknownRetryCode(code), unknown = true, confirmedNotDelivered = false)
     // 原件归档失败中止于提交前，不能把原稿当成已经在网络中传输。
-    val confirmedUnsent = confirmedBeforeRetry || isConfirmedUnsentFailure(cause, code) ||
-        cause.isInitialArchiveFailure(recoveringAttachments, alreadyUnknown)
+    val confirmedUnsent = isConfirmedUnsentFailure(cause, code) || cause is LocalArchiveFailure && !recoveringAttachments
     val unknown = failure == null && !confirmedUnsent &&
-        !isConfirmedDeliveryFailureCode(code) && (alreadyUnknown || cause is java.io.IOException)
+        !isConfirmedDeliveryFailureCode(code) && cause is java.io.IOException
     return ResolvedSubmissionFailure(code = code, unknown = unknown, confirmedNotDelivered = confirmedUnsent)
 }
 
-private fun Throwable.isInitialArchiveFailure(recovering: Boolean, alreadyUnknown: Boolean): Boolean =
-    this is LocalArchiveFailure && !recovering && !alreadyUnknown
+// 旧记录中的上传错误前缀单独证明正文尚未投递。核对旧请求时新发生的上传错误不能冒充这一凭据。
+private fun unknownRetryCode(code: String): String =
+    if (code.isUploadNotSentCode()) "ATTACHMENT_RECOVERY_FAILED:$code" else code
 
 internal fun isConfirmedNotDelivered(atom: LocalSendAtom?): Boolean {
     if (atom == null) return false

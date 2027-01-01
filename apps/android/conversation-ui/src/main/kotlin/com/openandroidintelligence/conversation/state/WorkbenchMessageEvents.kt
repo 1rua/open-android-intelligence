@@ -77,9 +77,15 @@ internal fun LocalSendAtom.applyPendingDelivery(delivery: PendingDelivery): Loca
         PendingDeliveryState.FAILED -> LocalSubmissionState.FAILED
         PendingDeliveryState.OUTCOME_UNKNOWN -> LocalSubmissionState.OUTCOME_UNKNOWN
     },
-    submissionErrorCode = delivery.errorCode,
-    failure = delivery.failure.takeIf { delivery.state == PendingDeliveryState.FAILED || delivery.state == PendingDeliveryState.OUTCOME_UNKNOWN },
+    // 无错误码的派发标记仍待回执，宿主已明确结果未知时也要归还附件。
+    submissionErrorCode = delivery.errorCode ?: "REMOTE_SUBMISSION_OUTCOME_UNKNOWN".takeIf {
+        delivery.state == PendingDeliveryState.OUTCOME_UNKNOWN
+    },
+    failure = delivery.failure.takeIf { delivery.finishedAttempt },
 )
+
+internal val PendingDelivery.finishedAttempt: Boolean
+    get() = state == PendingDeliveryState.FAILED || state == PendingDeliveryState.OUTCOME_UNKNOWN
 
 internal fun deliveryEvidenceTargets(
     atoms: Collection<LocalSendAtom>,
@@ -132,7 +138,7 @@ internal inline fun WorkbenchUiState.withMessageStatus(
         } else row
     }
     val pending = settlePending(updatedPending)
-    val deliveries = if (terminal != null) pendingDeliveries.filterNot {
+    val deliveries = if (terminal != null || event.status == AgentMessageStatus.DELIVERED) pendingDeliveries.filterNot {
         it.clientMessageId == event.clientMessageId && it.state == PendingDeliveryState.OUTCOME_UNKNOWN
     } else pendingDeliveries
     return copy(
@@ -154,7 +160,7 @@ internal inline fun WorkbenchUiState.withPendingDelivery(
     val deliveries = pendingDeliveries.filterNot { it.clientMessageId == delivery.clientMessageId } +
         listOfNotNull(delivery.takeUnless { terminalFailure })
     // 没有轮次号的失败也要撤下临时行，原请求仍可从发送日志恢复。
-    val finished = delivery.state == PendingDeliveryState.FAILED || delivery.state == PendingDeliveryState.OUTCOME_UNKNOWN
+    val finished = delivery.finishedAttempt
     val pending = if (finished) settlePending(pendingBatch) else pendingBatch
     return copy(
         pendingDeliveries = deliveries,
