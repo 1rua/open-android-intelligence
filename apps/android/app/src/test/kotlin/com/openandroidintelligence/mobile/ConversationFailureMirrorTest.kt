@@ -20,6 +20,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
@@ -205,6 +206,22 @@ class ConversationFailureMirrorTest {
         }
     }
 
+    @Test fun `纯上下文回执对展示不可见但重试不得据此重发`() = runTest {
+        val mirror = open()
+        val remote = object : FailureHost(), MessageOutcomeQuery {
+            override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId) =
+                TimelineMessage("hidden", "user", listOf(MessagePart.Text("<system-reminder>内部</system-reminder>")),
+                    1, "CONFIRMED", conversation, clientMessageId = clientMessageId)
+        }
+        val repo = MirroredConversationRepository(remote, mirror)
+        try {
+            assertNull(repo.queryMessage(conversation.value, client))
+            assertTrue(runCatching { repo.queryForRetry(conversation.value, client) }.exceptionOrNull() is IOException)
+        } finally {
+            mirror.closeStore()
+        }
+    }
+
     @Test fun `点击后通道已经解绑时明确告知当前消息尚未派发`() = runTest {
         val mirror = open()
         val hot = HotSwappableConversationRepository(OfflineMirrorRepository(mirror), backgroundScope)
@@ -253,7 +270,8 @@ class ConversationFailureMirrorTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun `热切换仓库在工作台处理事件前不得确认交付`() = runTest {
-        val mirror = open()
+        // 与收件方共用测试时钟，runCurrent 也要推进独立的镜像读取队列。
+        val mirror = EncryptedConversationMirror(context, scope, key, StandardTestDispatcher(testScheduler))
         val hot = HotSwappableConversationRepository(OfflineMirrorRepository(mirror), backgroundScope)
         val approval = VerifiedConversationEvent.ApprovalTextFallback(
             "approval", 1L, conversation, ApprovalId("pending"), "pwd", "查看当前目录",

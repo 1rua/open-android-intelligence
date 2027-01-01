@@ -80,7 +80,7 @@ private class OrdinaryRecovery(private val session: WorkbenchSession, private va
         }
         val query = repository as? com.openandroidintelligence.conversation.ports.MessageOutcomeQuery
             ?: throw java.io.IOException("MESSAGE_QUERY_UNAVAILABLE")
-        val known = query.queryMessage(threadId, atom.clientMessageId)
+        val known = query.queryForRetry(threadId, atom.clientMessageId)
         hydrateSendAtoms(threadId,refresh=true)
         querying = false
         known
@@ -189,7 +189,7 @@ internal suspend fun WorkbenchSession.recoverBatch(threadId: String, messages: L
         timelineLoadResult {
             val known = live.map { message ->
                 val atom = atomsFor(threadId)[message.clientMessageId.value]
-                if (isConfirmedNotDelivered(atom)) null else requireNotNull(query).queryMessage(threadId, message.clientMessageId)
+                if (isConfirmedNotDelivered(atom)) null else requireNotNull(query).queryForRetry(threadId, message.clientMessageId)
             }
             hydrateSendAtoms(threadId, refresh = true)
             settleRecoveredBatch(threadId, messages, frozenId, live, known)

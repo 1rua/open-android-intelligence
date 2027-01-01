@@ -39,14 +39,23 @@ class MirroredConversationRepository(private val delegate: ConversationRepositor
             inFlightEventCommits.first { it == 0 }
         } while (inFlightEventCommits.value > 0)
     }
-    override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? {
+    override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? =
+        readReceipt(conversationId, clientMessageId, retry = false)
+
+    override suspend fun queryForRetry(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? =
+        readReceipt(conversationId, clientMessageId, retry = true)
+
+    private suspend fun readReceipt(conversationId: String, clientMessageId: ClientMessageId, retry: Boolean): TimelineMessage? {
         val query = delegate as? MessageOutcomeQuery ?: throw java.io.IOException("MESSAGE_QUERY_UNAVAILABLE")
-        val row = query.queryMessage(conversationId, clientMessageId) ?: return null
-        val reconciled = mirror.reconcileQuery(conversationId, clientMessageId, row)
+        val row = if (retry) query.queryForRetry(conversationId, clientMessageId) else query.queryMessage(conversationId, clientMessageId)
+        if (row == null) return null
+        val reconciled = withContext(mirror.ioDispatcher) { mirror.reconcileQuery(conversationId, clientMessageId, row) }
         if (media != null) mirror.applyPendingMediaTransitions(media)
         // 界面隐藏了内容也不能把已查到的回执当作消息不存在。
         if (reconciled.isDeleted) return reconciled
-        return ContextInjectionFilter.projectMessage(reconciled) ?: throw java.io.IOException("MESSAGE_QUERY_UNAVAILABLE")
+        val visible = ContextInjectionFilter.projectMessage(reconciled)
+        if (retry && visible == null) throw java.io.IOException("MESSAGE_QUERY_UNAVAILABLE")
+        return visible
     }
     override suspend fun listConversations(scope: ConversationScope, page: PageRequest): ConversationPage = try {
         if (page.cursor == null) refreshCompleteHistory(scope)
@@ -147,10 +156,10 @@ class MirroredConversationRepository(private val delegate: ConversationRepositor
             inFlightEventCommits.update { it + 1 }
             try {
                 if (eventCommitsByDelegate) {
-                    mirror.projectQueuedEvent(event).forEach { emit(it) }
+                    withContext(mirror.ioDispatcher) { mirror.projectQueuedEvent(event) }.forEach { emit(it) }
                 } else {
                     prepareEventForProjection(event)
-                    mirror.projectEvent(event)?.let { emit(it) }
+                    withContext(mirror.ioDispatcher) { mirror.projectEvent(event) }?.let { emit(it) }
                 }
             } finally {
                 inFlightEventCommits.update { (it - 1).coerceAtLeast(0) }

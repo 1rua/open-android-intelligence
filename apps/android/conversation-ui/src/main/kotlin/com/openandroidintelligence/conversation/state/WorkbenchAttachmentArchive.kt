@@ -173,7 +173,7 @@ private suspend fun WorkbenchSession.reconcileAttachmentRetry(atom: LocalSendAto
     val thread = atom.conversationId.value
     val query = repository as? com.openandroidintelligence.conversation.ports.MessageOutcomeQuery
         ?: error("MESSAGE_QUERY_UNAVAILABLE")
-    val known = query.queryMessage(thread, atom.clientMessageId) ?: return false
+    val known = query.queryForRetry(thread, atom.clientMessageId) ?: return false
     if (!known.isDeleted) {
         acceptSendAtom(thread, atom.clientMessageId.value, known.id)
         releaseSubmittedAttachment(thread, draftId)

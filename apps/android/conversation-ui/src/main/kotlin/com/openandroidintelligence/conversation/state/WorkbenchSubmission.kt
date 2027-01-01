@@ -490,7 +490,7 @@ private class SubmissionAttempt(
 private suspend fun WorkbenchSession.queryPreviousMessage(target: String, clientId: ClientMessageId): TimelineMessage? {
     val query = repository as? com.openandroidintelligence.conversation.ports.MessageOutcomeQuery
         ?: throw java.io.IOException("MESSAGE_QUERY_UNAVAILABLE")
-    return timelineLoadResult { query.queryMessage(target, clientId) }.getOrElse { cause ->
+    return timelineLoadResult { query.queryForRetry(target, clientId) }.getOrElse { cause ->
         throw java.io.IOException("MESSAGE_QUERY_FAILED:${errorCodeOf(cause)}", cause)
     }
 }
