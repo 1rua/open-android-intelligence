@@ -11,3 +11,8 @@
 | --- | --- |
 | 新增或修改 App 单测时，在[回归清单](apps/android/ci/app-regression.txt)登记测试类并核对日常 PR 实际执行的用例 | [选测覆盖](tools/test_ci_android_planning.py)和[工作流参数](tools/test_smart_test.py) |
 | 新工作树用 `npm run agent:status` 核对工具链，Android 验证共用同一把锁 | [工作树与锁测试](tools/test_developer_quality.py) |
+| 新会话只展示后端确认的选项，读取目录不应额外创建会话。断线或重启后，创建结果未知的原稿不得另建 | `RemoteDraftReconnectTest`、`RemoteDraftSnapshotTest`、`WorkbenchFailedDraftRetryAndGuardTest`、`EncryptedMirrorRecoveryTest` |
+| 未派发的原稿应可编辑。投递结果未知时先按原请求查证，查不到通道不能当作查无消息 | `ConversationFailureMirrorTest`、`WorkbenchAttachmentOutcomeTest`、`WorkbenchNativeAttachmentReceiptTest` |
+| 逐轮核对实时回复与历史，覆盖终态先到、回显缺失和多次重开。明确不同的请求或原生轮次即使同文也要分别保留 | `AcpDeliveryTimelineInteropTest`、`TimelineReconciliationTest`、`WorkbenchAcpTimelineIdentityTest` |
+| 中英文提示按业务归属放入对应资源文件，保留失败原因 | [资源校验](tools/check_string_resources_integrity.py)、`StateViewsTest`、`WorkbenchSendPersistenceTest` |
+| [真实会话验收](TEST_INFRA.md)须核对目标、保留原稿、原会话续发和独立查档。验收脚本自身的断言也须进入日常测试 | [流程反例](tools/e2e/test_real_agent.py)和[命令选测](tools/test_smart_test.py) |
