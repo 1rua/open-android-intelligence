@@ -21,19 +21,23 @@ data class WorkbenchHistoryWindowState(
 /** 历史重读会把临时消息换成归档编号。只沿用同一会话、同一发送身份已经展示的轮次。 */
 internal fun TimelinePage.retainVisibleTurnIds(current: Map<String, TimelineMessage>): Set<String> {
     if (recentTurnStartId == null || current.isEmpty()) return current.keys
-    val clients = current.values.filter { it.clientMessageId != null && !it.isDeleted }
-        .groupBy { it.conversationId to it.clientMessageId }
-    val anchors = messages.filter { row ->
-        val old = clients[row.conversationId to row.clientMessageId]?.singleOrNull()
+    val clients = current.values.filter { it.clientMessageId != null && it.canRetainPosition() }
+        .groupBy { Triple(it.conversationId, it.clientMessageId, it.sender) }
+    val eligible = messages.filter { it.canRetainPosition() }
+    val anchors = eligible.filter { row ->
+        val old = clients[Triple(row.conversationId, row.clientMessageId, row.sender)]?.singleOrNull()
         row.retainsVisiblePosition(current[row.id], old)
     }
-    val turns = anchors.mapNotNullTo(hashSetOf()) { it.generationId?.takeIf(String::isNotBlank) }
-    return current.keys + messages.filter { it.generationId in turns }.map { it.id } + anchors.map { it.id }
+    // 轮次编号只在各自会话内有效。没有轮次时只保留已核对的消息本身。
+    val turns = anchors.filterNot { it.generationId.isNullOrBlank() }.mapTo(hashSetOf()) { it.conversationId to it.generationId }
+    return current.keys + eligible.filter { (it.conversationId to it.generationId) in turns }.map { it.id } + anchors.map { it.id }
 }
 
+private fun TimelineMessage.canRetainPosition() = conversationId != null && !isDeleted && !hasUnverifiedBody && !hasHiddenBodyBlocks
+
 private fun TimelineMessage.retainsVisiblePosition(previous: TimelineMessage?, old: TimelineMessage?): Boolean {
-    if (isDeleted || historySequence == null || hasUnverifiedBody || hasHiddenBodyBlocks) return false
-    if (previous != null && previous.conversationId == conversationId && previous.sender == sender) return true
+    if (historySequence == null) return false
+    if (previous != null && previous.canRetainPosition() && previous.conversationId == conversationId && previous.sender == sender) return true
     return replacesVisiblePlaceholder(old)
 }
 

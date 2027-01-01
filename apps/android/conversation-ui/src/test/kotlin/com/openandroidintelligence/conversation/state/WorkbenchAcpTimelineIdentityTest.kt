@@ -1,6 +1,8 @@
 package com.openandroidintelligence.conversation.state
 
+import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.CatalogVersion
+import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
@@ -22,6 +24,33 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchAcpTimelineIdentityTest {
+    @Test fun `首轮归档只更新临时轮次且不采用冲突的附件或正文位置`() = runTest {
+        val host = WorkbenchGenerationHost()
+        val controller = openSurface(host)
+        try {
+            val image = MessagePart.Attachment(AttachmentDraftId("image-a"), "图片.png", "image/png")
+            val current = listOf("acp-turn:local:1", "native", "request:image", "request:text").mapIndexed { index, turn ->
+                liveReply(turn, index.toLong()).copy(id = "remote-acp-stream:$index", state = "CONFIRMED",
+                    parts = listOf(MessagePart.Text("答$index"), image))
+            }
+            current.forEach { host.emit(it.upsert()) }
+            runCurrent()
+            host.timeline = current.mapIndexed { index, message ->
+                val parts = when (index) {
+                    2 -> message.parts.take(1)
+                    3 -> listOf(MessagePart.Text("另一条回复"), image)
+                    else -> message.parts
+                }
+                message.copy(generationId = "${index + 1}", historySequence = index + 1L, parts = parts)
+            }
+            controller.retryTimeline()
+            runCurrent()
+            val rows = (controller.state.value.displayedTimeline as Loadable.Ready).value.associateBy { it.key }
+            assertEquals(listOf("1", "native", "request:image", "request:text"), current.map { rows.getValue(it.id).generationId })
+            assertEquals(listOf(1L, 2L, null, null), current.map { rows.getValue(it.id).historySequence })
+        } finally { controller.close() }
+    }
+
     @Test fun `第十轮重连前滑动历史窗口且同版本实时回复补齐归档位置后不落到末尾`() = runTest {
         val host = WorkbenchGenerationHost()
         val history = HistoryWithRetractions(host)
@@ -36,7 +65,9 @@ class WorkbenchAcpTimelineIdentityTest {
                 val seq = n * 6L - 4
                 val prompt = archiveReply(n.toString(), 0).copy(id = "antigravity-history:chat:$seq", sender = "user",
                     historySequence = seq, parts = listOf(MessagePart.Text("问$n")))
-                val answer = if (n == 3) live.copy(generationId = "3", historySequence = seq + 1)
+                // 同一次历史返回同时确认轮次、归档位置，并补齐原先尚未就绪的附件。
+                val answer = if (n == 3) live.copy(generationId = "3", historySequence = seq + 1,
+                    parts = live.parts + MessagePart.Attachment(AttachmentDraftId("archive-image"), "答图.png", "image/png"))
                     else archiveReply(n.toString(), 0).copy(id = "antigravity-history:chat:${seq + 1}", historySequence = seq + 1,
                         parts = listOf(MessagePart.Text("答$n")))
                 return listOf(prompt, answer)
@@ -44,13 +75,18 @@ class WorkbenchAcpTimelineIdentityTest {
             host.timeline = (1..8).flatMap(::turn)
             controller.retryTimeline()
             runCurrent()
+            val firstRead = (controller.state.value.displayedTimeline as Loadable.Ready).value
+            assertEquals(15L, firstRead.single { it.key == live.id }.historySequence)
             host.timeline = (2..9).flatMap(::turn)
             history.start = turn(9).first().id
             controller.retryTimeline()
             runCurrent()
             val entries = (controller.state.value.displayedTimeline as Loadable.Ready).value
             assertEquals((1..9).flatMap { listOf("问$it", "答$it") }, entries.map { it.text })
-            assertEquals(15L, entries.single { it.key == live.id }.historySequence)
+            val confirmed = entries.single { it.key == live.id }
+            assertEquals(15L, confirmed.historySequence)
+            assertEquals("3", confirmed.generationId)
+            assertEquals(1, confirmed.attachments.size)
         } finally { controller.close() }
     }
 
@@ -62,8 +98,8 @@ class WorkbenchAcpTimelineIdentityTest {
             val id = com.openandroidintelligence.conversation.model.ClientMessageId("first-client")
             val prompt = archiveReply("first-live", 100).copy(id = id.value, sender = "user",
                 clientMessageId = id, parts = listOf(MessagePart.Text("上一轮")), localPlaceholder = true)
-            val live = liveReply("first-live", 140).copy(state = "CONFIRMED",
-                clientMessageId = com.openandroidintelligence.conversation.model.ClientMessageId("stream-first"))
+            // 同一次请求的提问和回复会共享客户端编号，按各自的发送方找回原位置。
+            val live = liveReply("first-live", 140).copy(state = "CONFIRMED", clientMessageId = id)
             host.emit(prompt.upsert())
             host.emit(live.upsert())
             runCurrent()
@@ -74,7 +110,12 @@ class WorkbenchAcpTimelineIdentityTest {
             val last = archiveReply("2", 0).copy(id = "opencode-history:chat:9", historySequence = 9, parts = listOf(MessagePart.Text("新回复")))
             history.start = next.id
             history.retractions = mapOf(live.id to 100L)
-            host.timeline = listOf(saved, answer, next, last)
+            // 同名轮次的其他会话、隐藏块及未核实正文不能被上一轮带进新窗口。
+            val unrelated = answer.copy(clientMessageId = null, parts = listOf(MessagePart.Text("不得展开")))
+            host.timeline = listOf(saved, answer,
+                unrelated.copy(id = "foreign", conversationId = ConversationId("other")),
+                unrelated.copy(id = "hidden", hasHiddenBodyBlocks = true),
+                unrelated.copy(id = "unverified", hasUnverifiedBody = true), next, last)
             controller.retryTimeline()
             runCurrent()
             val rows = (controller.state.value.displayedTimeline as Loadable.Ready).value
