@@ -97,15 +97,15 @@ abstract class RemoteRuntimeRedesignTestSupport {
         override fun delete() = Unit
     }
 
-    @Before
-    fun setup() {
+    @Before fun setup() {
+        // 生产应用也会在待命协程首次读取主线程。先同步完成同一份延迟初始化，再替换测试调度器。
+        (context as? OpenAndroidIntelligenceApplication)?.backgroundRemoteRuntime
         Dispatchers.setMain(UnconfinedTestDispatcher())
         connection = FakeAccount()
         runtime = buildRuntime()
     }
 
-    @After
-    fun teardown(): Unit = runBlocking {
+    @After fun teardown(): Unit = runBlocking {
         try {
             if (::runtime.isInitialized) runtime.logout().finish()
         } finally {

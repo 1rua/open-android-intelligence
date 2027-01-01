@@ -15,7 +15,9 @@ import com.openandroidintelligence.conversation.assistant.AssistantAttachmentPre
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
 import com.openandroidintelligence.conversation.assistant.decodeState
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
+import com.openandroidintelligence.conversation.model.StreamHealth
 import com.openandroidintelligence.conversation.ports.AttachmentDraftCoordinator
+import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.MAIN_SESSION
@@ -142,12 +144,22 @@ internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSup
                 ),
             )))
 
-        suspend fun emitQuestion(text: String) = requireNotNull(emitRecord)(obj("type" to "event", "event" to obj(
-            "seq" to 1, "type" to "user/message", "data" to obj(
-                "id" to "question", "source" to obj("kind" to "user"),
-                "content" to listOf(obj("type" to "text", "text" to text)),
-            ),
-        )))
+        suspend fun emitQuestion(text: String) {
+            val target = local(MAIN_SESSION)
+            // 账号订阅和会话选择都可能早于首屏。等工作台与助理桥接分别确认空历史，再注入唯一的首问。
+            await {
+                val main = mainController.state.value
+                val mainReady = main.activeThreadId == target && main.historyHydrated &&
+                    main.timeline == Loadable.Empty && main.streamHealth == StreamHealth.LIVE
+                mainReady && state.activeThread == target && state.reading?.emptyConversation == true && state.timeline.isEmpty()
+            }
+            requireNotNull(emitRecord)(obj("type" to "event", "event" to obj(
+                "seq" to 1, "type" to "user/message", "data" to obj(
+                    "id" to "question", "source" to obj("kind" to "user"),
+                    "content" to listOf(obj("type" to "text", "text" to text)),
+                ),
+            )))
+        }
 
         var state = AssistantStateDto(sessionReady = false)
             private set

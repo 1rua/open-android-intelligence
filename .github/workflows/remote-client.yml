@@ -456,7 +456,7 @@ jobs:
           script: |
             adb shell svc power stayon true
             adb shell input keyevent KEYCODE_WAKEUP
-            ./apps/android/gradlew -p apps/android :app:connectedFullDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.openandroidintelligence.mobile.AccessibilityGateInstrumentedTest
+            ./apps/android/gradlew -p apps/android :app:connectedFullDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.openandroidintelligence.mobile.AccessibilityGateInstrumentedTest -Pandroid.testInstrumentationRunnerArguments.oaiDedicatedEmulator=true
             adb install -r apps/android/app/build/outputs/apk/full/debug/app-full-debug.apk
             OAI_E2E_LIVE=1 python3 -m pytest -q tools/e2e/scenarios
       - name: 拒绝缺失、零用例与跳过的设备报告

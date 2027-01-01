@@ -48,6 +48,11 @@ def test_ui_checks_are_required_for_android_prs():
     device = str(jobs["android-accessibility"]["steps"])
     assert "connectedFullDebugAndroidTest" in device
     assert "AccessibilityGateInstrumentedTest" in device
+    # 只有专用模拟器的无障碍检查明确启用系统面板恢复，普通设备保持原行为。
+    runners = [step for step in jobs["android-accessibility"]["steps"] if "android-emulator-runner@" in step.get("uses", "")]
+    script = runners[0]["with"]["script"].splitlines()
+    assert any(":app:connectedFullDebugAndroidTest" in line and
+               "-Pandroid.testInstrumentationRunnerArguments.oaiDedicatedEmulator=true" in line for line in script)
     assert "smsChoicesExposeOneSelectionAndDispatchOnlyThroughTheHost" in device
     assert "android_ui_checks.py report" in device
 
