@@ -61,6 +61,10 @@ private data class ArchiveTurn(val user: TimelineMessage, val body: List<Timelin
         return body.matchesAcpStream(stream)
     }
 
+    // Host 回执给出原生轮次，归档可能重新按数字编号。不能拿另一个原生轮次替换它。
+    fun renumbers(echo: TimelineMessage) =
+        isNumericTurnId(user.generationId) && !isNumericTurnId(echo.generationId) && samePrompt(echo)
+
     // 原生归档可能重编消息和轮次号。整轮、派发边界、原稿和附件须同时吻合。
     fun coversSubmission(target: RemoteTimelineProjection, client: ClientMessageId, stream: TimelineMessage) =
         stream.sentAfterSequence != null && !conflictsWith(client) &&
@@ -148,7 +152,7 @@ internal class PriorStreamEvidence {
             val stream = replies[turn]?.singleOrNull()?.takeIf { it.isSettled(idle, current) }
             val echo = prompts[turn]?.singleOrNull()
             if (echo == null && turn in prompts) return@mapNotNull null
-            val client = if (echo == null) target.completedAcpClient(turn) else null
+            val client = target.completedAcpClient(turn)?.takeIf { echo == null || echo.clientMessageId == it }
             Attempt(echo, stream, client)
         }.sortedBy { it.echo?.orderSequence ?: it.stream?.orderSequence }
         val window = AcpArchiveWindow(archives, recent, complete, page.mapNotNullTo(hashSetOf()) { it.historySequence })
@@ -171,11 +175,23 @@ internal class PriorStreamEvidence {
 
     private class Attempt(val echo: TimelineMessage?, val stream: TimelineMessage?, val client: ClientMessageId?) {
         fun candidates(target: RemoteTimelineProjection, window: AcpArchiveWindow): Set<Int> {
-            if (echo != null) return echoPositions(window.turns, window.recent)
+            if (echo != null) {
+                val positions = echoPositions(window.turns, window.recent)
+                if (positions.isNotEmpty() || echo.hasTemporaryTurn() || client == null || stream == null) return positions
+            }
             if (!window.recent) return emptySet()
             if (client == null || stream == null) return toolPositions(window.turns)
+            return submissionPositions(target, window, client, stream)
+        }
+
+        private fun submissionPositions(
+            target: RemoteTimelineProjection, window: AcpArchiveWindow, client: ClientMessageId, stream: TimelineMessage,
+        ): Set<Int> {
             if (!window.includesDispatch(stream)) return emptySet()
-            return window.turns.indices.filterTo(linkedSetOf()) { window.turns[it].coversSubmission(target, client, stream) }
+            return window.turns.indices.filterTo(linkedSetOf()) {
+                val archive = window.turns[it]
+                (echo == null || archive.renumbers(echo)) && archive.coversSubmission(target, client, stream)
+            }
         }
 
         private fun echoPositions(archives: List<ArchiveTurn>, recent: Boolean): Set<Int> {

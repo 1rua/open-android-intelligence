@@ -110,22 +110,30 @@ internal class RemoteUserEchoes(private val backend: String) {
 
     fun accept(request: String, nativeTurn: String, explicitItem: String?, ended: Boolean): Pair<String, ClientMessageId>? {
         val dispatch = dispatched[request] ?: return null
-        dispatch.nativeTurn = nativeTurn
         if (explicitItem != null) {
             discard(request)
             return explicitItem to dispatch.clientId
         }
-        if (backend == "codex") return null
-        // ACP 的分片编号用于聚合消息。收到本机请求回执后才能使用该窗口的完整正文。
+        if (backend == "codex") {
+            dispatch.nativeTurn = nativeTurn
+            return null
+        }
+        bindAcpTurn(request, nativeTurn)
+        val matched = dispatch.matchAcp()
+        // 回执可能赶在最后一段用户回显之前，只将未匹配请求保留到本轮终态。
+        if (ended || matched != null) discard(request)
+        return matched
+    }
+
+    /** 明确指向本机请求的终态和派发回执共享同一份凭据，收到全部补帧后再判定回显是否唯一。 */
+    fun bindAcpTurn(request: String, nativeTurn: String) {
+        val dispatch = dispatched[request] ?: return
+        dispatch.nativeTurn = nativeTurn
         dispatch.content?.let {
             acceptedAcp[dispatch.clientId.value] = it.fingerprint()
             acceptedTurns.getOrPut(request, ::mutableSetOf).add(dispatch.clientId)
             acceptedTurns.getOrPut(nativeTurn, ::mutableSetOf).add(dispatch.clientId)
         }
-        val matched = dispatch.matchAcp()
-        // 回执可能赶在最后一段用户回显之前，只将未匹配请求保留到本轮终态。
-        if (ended || matched != null) discard(request)
-        return matched
     }
 
     private fun Dispatch.matchAcp(): Pair<String, ClientMessageId>? {

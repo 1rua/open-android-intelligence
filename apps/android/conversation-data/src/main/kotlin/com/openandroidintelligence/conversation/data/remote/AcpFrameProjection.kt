@@ -182,6 +182,9 @@ internal fun RemoteTimelineProjection.projectAcpTerminal(params: JsonValue, upda
     // 同一轮的补帧只接收一次，迟到的失败详情仍可更新原轮的诊断。
     val prior = explicitId?.let(::terminal)
     if (!source.historical && prior != null) return replayKnownAcpTerminal(prior, state, failure, source)
+    // 终态可能早于派发回执。先核对请求，让同轮补帧能接上原始回复和用户回显。
+    val previousGeneration = generationId
+    if (!source.historical) bindLiveAcpTurnRequest(explicitId, update, previousGeneration)
     val recovered = recoverAcpCatchUp(update.array("catchUp").orEmpty(), source)
     if (source.historical) {
         val pending = projectBufferedUsers(acpDeviceFragments.finish(source))
@@ -189,7 +192,7 @@ internal fun RemoteTimelineProjection.projectAcpTerminal(params: JsonValue, upda
         val finalized = flushTrailingHistoricalAcpTurn(source)
         return recovered + pending + finalized + ended?.let { recordTerminal(it, state, source, failure) }.orEmpty()
     }
-    return recovered + finishLiveAcpTurn(explicitId, update, state, failure, source)
+    return recovered + finishLiveAcpTurn(explicitId, previousGeneration, state, failure, source)
 }
 
 private fun RemoteTimelineProjection.replayKnownAcpTerminal(
@@ -201,16 +204,19 @@ private fun RemoteTimelineProjection.replayKnownAcpTerminal(
 
 private fun RemoteTimelineProjection.finishLiveAcpTurn(
     explicitId: String?,
-    update: JsonValue,
+    previousGeneration: String?,
     state: GenerationState,
     failure: ConversationFailure?,
     source: Source,
 ): List<VerifiedConversationEvent> {
-    val previousGeneration = generationId
-    bindLiveAcpTurnRequest(explicitId, update, previousGeneration)
     val id = explicitId ?: generationId ?: liveAcpMessage?.id ?: nextAcpId("acp-turn")
-    if (generationId == null) generationId = id
-    if (resolveGeneration(id) != generationId) return recordTerminal(id, state, source, failure)
+    val active = generationId
+    if (active == null) generationId = id
+    else if (resolveGeneration(id) != active) {
+        // 新接管的会话可能由补帧本身开启临时轮次，不能让它留在生成中。
+        if (!canAdoptAcpTurn(active, id)) return recordTerminal(id, state, source, failure)
+        bindSubmittedGeneration(active, id)
+    }
     // 旧用户输入先于失败终态显示，不能把刚刚确认归属的原稿当作新一轮问题。
     val pending = projectBufferedUsers(acpDeviceFragments.finish(source))
     val boundary = finishAcpUserPrefix(source)
@@ -227,6 +233,7 @@ private fun RemoteTimelineProjection.bindLiveAcpTurnRequest(explicitId: String?,
     // ACP 接管后的首帧可能只有问卷，首个未结算的终态才携带 Host 的轮次 ID。
     if (matchesRequest || canAdoptAcpTurn(previousGeneration, explicitId)) {
         bindSubmittedGeneration(previousGeneration, explicitId)
+        if (matchesRequest) userEchoes.bindAcpTurn(previousGeneration, explicitId)
     }
 }
 

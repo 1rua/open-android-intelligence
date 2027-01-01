@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PageRequest
@@ -121,6 +122,59 @@ class AcpDeliveryTimelineInteropTest {
         assertEquals(live.parts, page.messages.single { it.sender == "assistant" }.parts)
     }
 
+    @Test fun `带请求号的终态先于派发回执时补全原回复并认领唯一回显`() = runTest {
+        val target = projection()
+        val turn = dispatch(target, 1, accepted = false)
+        val prefix = chunk("agent_message_chunk", "reply", "样例")
+        target.accept(prefix)
+        val frames = listOf(
+            chunk("user_message_chunk", "echo", prompt), prefix,
+            chunk("agent_message_chunk", "reply", "有一行。"),
+        )
+        finish(target, turn, frames)
+        val reply = target.rows.values.single { it.sender == "assistant" }
+        val echo = target.rows.values.single { it.sender == "user" }
+        assertEquals(listOf(MessagePart.Text("样例有一行。")) to turn.message.clientMessageId,
+            reply.parts to echo.clientMessageId)
+        // 迟到的派发回执和重复终态都不能再产生一次回显。
+        target.acceptPromptGeneration(turn.requestGeneration, turn.generation)
+        target.acceptUserEcho(turn, null)
+        finish(target, turn, frames)
+        assertEquals(listOf(reply, echo), target.rows.values.toList())
+    }
+
+    @Test fun `终态先确认请求后数字归档只在整轮唯一时接管补帧回显和原回复`() = runTest {
+        for (count in 1..2) {
+            val target = projection()
+            val turn = dispatch(target, 1, accepted = false)
+            target.accept(chunk("agent_message_chunk", "reply", "样例"))
+            finish(target, turn, listOf(
+                chunk("user_message_chunk", "echo", prompt),
+                chunk("agent_message_chunk", "reply", "样例有一行。"),
+            ))
+            val history = archive(count)
+            val liveIds = target.rows.keys.toSet()
+            val replay = target.replayTimelinePage(history, 1L, null, true)
+            if (count == 1) {
+                assertEquals(liveIds, replay.page.projectionRetractions.keys)
+                assertEquals(listOf("user", "assistant"), replay.messages.map { it.sender })
+                assertEquals(turn.message.clientMessageId, replay.messages.first().clientMessageId)
+            } else {
+                assertTrue(replay.page.projectionRetractions.isEmpty())
+                assertTrue(replay.page.messages.filter { it.sender == "user" }.all { it.clientMessageId == null })
+            }
+        }
+    }
+
+    @Test fun `接管时仅收到带轮次的终态补帧也能结束回复`() {
+        val target = projection()
+        target.accept(update("prompt_completed", "stopReason" to "end_turn", "turnId" to "host-turn",
+            "catchUp" to listOf(chunk("agent_message_chunk", "reply", "接管的回复"))))
+        val reply = target.rows.values.single()
+        assertEquals("CONFIRMED", reply.state)
+        assertEquals("host-turn", target.resolveGeneration(requireNotNull(reply.generationId)))
+    }
+
     @Test fun `有编号的用户回显只出现在终态补帧时也能关联对应请求`() = runTest {
         val target = projection()
         for (index in 1..2) {
@@ -164,14 +218,16 @@ class AcpDeliveryTimelineInteropTest {
         RemoteLocalIds.encode(nativeSession), backend = backend, persistentMessageSequence = false,
     )
 
-    private fun TestScope.dispatch(target: RemoteTimelineProjection, index: Int): PendingTurn {
+    private fun TestScope.dispatch(target: RemoteTimelineProjection, index: Int, accepted: Boolean = true): PendingTurn {
         val message = OutgoingMessage(ClientMessageId("sent-$index"), prompt)
         val turn = target.stageRemoteTurn(RemoteSubmission(message), backgroundScope.coroutineContext.job, false, null)
         target.beginTurn(turn.requestGeneration)
         target.userEchoes.dispatch(turn, listOf(obj("type" to "text", "text" to prompt)))
         turn.generation = "host-turn-$index"
-        target.acceptPromptGeneration(turn.requestGeneration, turn.generation)
-        target.acceptUserEcho(turn, null)
+        if (accepted) {
+            target.acceptPromptGeneration(turn.requestGeneration, turn.generation)
+            target.acceptUserEcho(turn, null)
+        }
         return turn
     }
 
