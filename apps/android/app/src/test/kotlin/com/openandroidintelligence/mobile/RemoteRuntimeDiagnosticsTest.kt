@@ -14,7 +14,12 @@ import com.openandroidintelligence.mobile.diagnostics.RuntimeLogEvent
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogEvent.SESSION_ACTIVATED
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogEvent.SESSION_SWITCHED
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogLevel
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -22,6 +27,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -86,15 +92,37 @@ class RemoteRuntimeDiagnosticsTest : RemoteRuntimeRedesignTestSupport() {
     }
 
     @Test fun `目标缓存会话和指定会话不重复计数`(): Unit = runBlocking {
+        // 生产环境在连接协程之外另有独立界面队列，不能依赖同步替身立即打开。
+        restartRuntime(Dispatchers.Default.limitedParallelism(1))
         openPrimary()
         val first = workspace("one")
         val second = workspace("two")
         runtime.selectWorkspace(second, local("s2")).finish()
+        selected.flushPendingPersistence()
         runtime.selectWorkspace(first, local(MAIN_SESSION)).finish()
         assertSessionEvents(SESSION_ACTIVATED, SESSION_SWITCHED, SESSION_SWITCHED)
 
+        // 在订阅者实际收到新工作台时取值，不能先发布缓存的会话再改成用户点选的会话。
+        val previous = selected
+        val firstFrame = async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            withTimeout(5_000) { runtime.controller.filterNotNull().first { it !== previous }.state.value.activeThreadId }
+        }
         runtime.selectWorkspace(second, local("s3")).finish()
+        assertEquals(local("s3"), firstFrame.await())
         assertEquals(local("s3"), selected.state.value.activeThreadId)
+        assertSessionEvents(SESSION_ACTIVATED, SESSION_SWITCHED, SESSION_SWITCHED, SESSION_SWITCHED)
+    }
+
+    @Test fun `跨工作区点开回复通知只发布指定会话`(): Unit = runBlocking {
+        openPrimary()
+        val first = workspace("one")
+        runtime.selectWorkspace(workspace("two"), local("s2")).finish()
+        selected.flushPendingPersistence()
+        val destination = selected.localConversationScope
+        val message = ReplyNotificationTarget(destination.profileId, destination.accountId, local("s3"), destination.gatewayId)
+        runtime.selectWorkspace(first, local(MAIN_SESSION)).finish()
+        assertTrue(runtime.openReplyNotification(message))
+        assertEquals(message.conversationId, selected.state.value.activeThreadId)
         assertSessionEvents(SESSION_ACTIVATED, SESSION_SWITCHED, SESSION_SWITCHED, SESSION_SWITCHED)
     }
 

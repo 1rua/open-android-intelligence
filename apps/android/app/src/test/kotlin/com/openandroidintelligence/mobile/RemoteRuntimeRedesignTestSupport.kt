@@ -50,6 +50,7 @@ import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -112,7 +113,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
             Dispatchers.resetMain()
         }
     }
-    private fun buildRuntime(coldStart: Boolean = false): RemoteRuntime {
+    private fun buildRuntime(coldStart: Boolean = false, dispatcher: CoroutineDispatcher? = null): RemoteRuntime {
         return RemoteRuntime(
             context = context,
             scope = CoroutineScope(root + Dispatchers.Unconfined),
@@ -123,17 +124,16 @@ abstract class RemoteRuntimeRedesignTestSupport {
             delayFn = ::awaitRuntimeDelay,
             reconnectRandom = ::reconnectRandomSample,
             coldStartOnInit = coldStart,
+            workbenchDispatcher = dispatcher,
         )
     }
-
-    protected suspend fun restartRuntime() {
+    protected suspend fun restartRuntime(dispatcher: CoroutineDispatcher? = null) {
         runtime.closeRuntimeWithoutClearingCacheForTest()
         root.cancelAndJoin()
         root = SupervisorJob()
         connection = FakeAccount()
-        runtime = buildRuntime(coldStart = true)
+        runtime = buildRuntime(coldStart = true, dispatcher)
     }
-
     protected suspend fun openPrimary(backend: String = "harness", session: String = MAIN_SESSION) {
         runtime.restoreSessionIfAvailable().finish()
         runtime.selectAgent(agent(PRIMARY, backend), initialThreadId = local(session)).finish()

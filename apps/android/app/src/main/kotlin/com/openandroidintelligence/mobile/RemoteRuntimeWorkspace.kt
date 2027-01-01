@@ -44,7 +44,9 @@ internal suspend fun RemoteRuntime.switchWorkspaceControllerLocked(
         withContext(NonCancellable) {
             retireBeforeWorkspaceInstall(sameLocalScope, preparedHost)
             publishPreparedHost(preparedHost)
-            publishOnlineWorkspace(target, preparation.ownedScope, handles, binding, initialThreadId)
+            // 明确指定会话时，界面与日志的第一次观察就应拿到用户选中的会话。
+            initialThreadId?.let { handles.controller.openThreadAndAwaitSelection(it) }
+            publishOnlineWorkspace(target, preparation.ownedScope, handles, binding)
         }
         installed = true
     } finally {
@@ -114,14 +116,13 @@ private fun RemoteRuntime.publishOnlineWorkspace(
     ownedScope: CoroutineScope,
     handles: PreparedWorkspaceHandles,
     binding: OnlineWorkspaceBinding,
-    initialThreadId: String?,
 ) {
     installWorkspaceHandles(handles, binding)
     retainWorkspaceDraft(handles.local, target.assistantIdentity(), binding.repo)
     assistantWorkspace = buildAssistantWorkspace(handles.local.scope, target.workspace, ownedScope)
     assistantIdentity = target.assistantIdentity()
     mutableAssistantVersion.update { it + 1 }
-    mainSessionDiagnostics.applyPublishedWorkspaceSelection(scope, handles, initialThreadId)
+    mainSessionDiagnostics?.observe(scope, handles)
     handles.controller.state.value.activeThreadId?.let { binding.repo.activeConversationChanged() }
     logWorkspaceCleanupFailure("WORKSPACE_SELECTION_SAVE_FAILED") { workspaceCatalogCache.saveSelection(target.workspace) }
     quickControl.refreshQuickControlBinding(handles.local.activeThread.get())
@@ -165,7 +166,10 @@ internal suspend fun RemoteRuntime.switchOfflineWorkspaceOnlyLocked(
         retireWorkspaceContextKeepingChannel()
         prepared
     }
-    publishOfflineWorkspaceHandle(handle, initialThreadId)
+    withContext(NonCancellable) {
+        initialThreadId?.let { handle.controller.openThreadAndAwaitSelection(it) }
+        publishOfflineWorkspaceHandle(handle)
+    }
     workspaceCatalogCache.saveSelection(workspace)
     val agentKey = AgentKey.fromEndpointKey(workspace.endpoint.key)
     agentConnection.value.account?.let { historyPrefetch?.offlineSelection(it, agentKey) }

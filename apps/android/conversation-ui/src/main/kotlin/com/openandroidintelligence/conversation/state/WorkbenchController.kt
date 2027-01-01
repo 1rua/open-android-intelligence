@@ -270,6 +270,9 @@ class WorkbenchController(
 
     fun openThread(threadId: String) = session.onState { session.openThread(threadId) }
 
+    /** 工作区发布和通知跳转要等界面接收会话选择，历史内容仍异步读取。 */
+    suspend fun openThreadAndAwaitSelection(threadId: String) = awaitState { session.openThread(threadId) }
+
     fun createThread() = session.onState { session.createThread() }
 
     /** 只在同一份草稿仍处于编辑状态时展示电脑的创建或模型错误。 */

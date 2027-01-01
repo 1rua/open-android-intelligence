@@ -134,10 +134,10 @@ internal fun RemoteRuntime.buildOfflineWorkspaceHandle(workspace: RemoteWorkspac
     }
 }
 
-internal fun RemoteRuntime.publishOfflineWorkspaceHandle(handle: PreparedWorkspaceHandles, initialThreadId: String? = null) {
+internal fun RemoteRuntime.publishOfflineWorkspaceHandle(handle: PreparedWorkspaceHandles) {
     installWorkspaceHandles(handle)
     observeBackgroundWork()
-    mainSessionDiagnostics.applyPublishedWorkspaceSelection(scope, handle, initialThreadId)
+    mainSessionDiagnostics?.observe(scope, handle)
 }
 
 internal fun RemoteRuntime.installWorkspaceHandles(handle: PreparedWorkspaceHandles, online: OnlineWorkspaceBinding? = null) {

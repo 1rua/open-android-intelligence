@@ -60,16 +60,3 @@ internal class RemoteMainSessionDiagnostics(
         if (after != null && after != before) diagnostics.sessionSelected(replacing = before?.belongsToAccount(scope) == true)
     }
 }
-
-/** 挂载时可能先恢复旧检查点，再同步打开明确选中的会话；只观察这次挂载的最终会话。 */
-internal fun RemoteMainSessionDiagnostics?.applyPublishedWorkspaceSelection(
-    scope: CoroutineScope,
-    handles: PreparedWorkspaceHandles,
-    initialThreadId: String?,
-) {
-    try {
-        initialThreadId?.let(handles.controller::openThread)
-    } finally {
-        this?.observe(scope, handles)
-    }
-}

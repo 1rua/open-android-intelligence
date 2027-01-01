@@ -50,7 +50,7 @@ private suspend fun RemoteRuntime.resumeCurrentWorkspaceLocked(
     val activeController = controller.value ?: return false
     if (hotRepository?.isOnline == true) {
         updateLayerStates(agentTransform = { it.withConnectedWorkspace() })
-        initialThreadId?.let(activeController::openThread)
+        initialThreadId?.let { activeController.openThreadAndAwaitSelection(it) }
     } else {
         launchInPlaceReconnectUnderLock(account, workspace, ticket, lossEpochAtStart, forceClientControl = false)
     }
