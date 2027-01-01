@@ -144,8 +144,14 @@ class HotSwappableConversationRepository(
         onlineDelegate?.awaitPendingEventCommits()
     }
 
-    override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? =
-        onlineDelegate?.queryMessage(conversationId, clientMessageId)
+    override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? {
+        // 只有当前连接实际查无记录才能放行重发。旧连接迟到的空回执不具备这个含义。
+        val (online, owner) = synchronized(bridgeLock) { onlineDelegate to bridgeOwner }
+        if (online == null) throw IOException("MESSAGE_QUERY_UNAVAILABLE")
+        val row = online.queryMessage(conversationId, clientMessageId)
+        if (row == null && bridgeOwner !== owner) throw IOException("MESSAGE_QUERY_UNAVAILABLE")
+        return row
+    }
 
     override suspend fun listConversations(scope: ConversationScope, page: PageRequest): ConversationPage =
         currentRepo().listConversations(scope, page)

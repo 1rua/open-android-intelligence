@@ -39,12 +39,15 @@ class MirroredConversationRepository(private val delegate: ConversationRepositor
             inFlightEventCommits.first { it == 0 }
         } while (inFlightEventCommits.value > 0)
     }
-    override suspend fun queryMessage(conversationId:String,clientMessageId:ClientMessageId):TimelineMessage? =
-        (delegate as? MessageOutcomeQuery)?.queryMessage(conversationId,clientMessageId)?.let {
-            val reconciled = mirror.reconcileQuery(conversationId,clientMessageId,it)
-            if (media != null) mirror.applyPendingMediaTransitions(media)
-            if (reconciled.isDeleted) reconciled else ContextInjectionFilter.projectMessage(reconciled)
-        }
+    override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? {
+        val query = delegate as? MessageOutcomeQuery ?: throw java.io.IOException("MESSAGE_QUERY_UNAVAILABLE")
+        val row = query.queryMessage(conversationId, clientMessageId) ?: return null
+        val reconciled = mirror.reconcileQuery(conversationId, clientMessageId, row)
+        if (media != null) mirror.applyPendingMediaTransitions(media)
+        // 界面隐藏了内容也不能把已查到的回执当作消息不存在。
+        if (reconciled.isDeleted) return reconciled
+        return ContextInjectionFilter.projectMessage(reconciled) ?: throw java.io.IOException("MESSAGE_QUERY_UNAVAILABLE")
+    }
     override suspend fun listConversations(scope: ConversationScope, page: PageRequest): ConversationPage = try {
         if (page.cursor == null) refreshCompleteHistory(scope)
         else delegate.listConversations(scope,page).let { paged ->
