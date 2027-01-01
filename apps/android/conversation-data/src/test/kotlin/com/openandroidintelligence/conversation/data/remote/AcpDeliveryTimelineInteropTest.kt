@@ -96,6 +96,57 @@ class AcpDeliveryTimelineInteropTest {
         }
     }
 
+    @Test fun `其他原生轮次的同文同答不能撤回本机回复或认领本机请求`() = runTest {
+        for (withEcho in listOf(true, false)) {
+            val target = answeredTurn(withEcho)
+            val replay = target.replayTimelinePage(nativeArchive("foreign-turn"), 1L, null, true)
+            val user = replay.page.messages.single { it.sender == "user" }
+            assertEquals("foreign-turn", user.generationId)
+            assertEquals(null, user.clientMessageId)
+            assertTrue(replay.page.projectionRetractions.isEmpty())
+            val replies = replay.messages.filter { it.sender == "assistant" }
+            assertEquals(listOf("foreign-turn", "host-turn-1"), replies.map { it.generationId }.sortedBy { it })
+        }
+    }
+
+    @Test fun `原生轮次相同或归档明确指向同一派发时只保留一轮问答`() = runTest {
+        for (withEcho in listOf(true, false)) {
+            for (archive in listOf(nativeArchive("host-turn-1"), nativeArchive("renamed-turn", "sent-1"))) {
+                val target = answeredTurn(withEcho)
+                val liveIds = target.rows.keys.toSet()
+                val replay = target.replayTimelinePage(archive, 1L, null, true)
+                assertEquals(liveIds, replay.page.projectionRetractions.keys)
+                assertEquals(listOf("user", "assistant"), replay.messages.map { it.sender })
+                assertEquals(ClientMessageId("sent-1"), replay.messages.first().clientMessageId)
+            }
+        }
+    }
+
+    private fun TestScope.answeredTurn(withEcho: Boolean): RemoteTimelineProjection {
+        val target = projection()
+        val turn = dispatch(target, 1)
+        if (withEcho) target.accept(chunk("user_message_chunk", "echo-1", prompt))
+        val answer = chunk("agent_message_chunk", "live-reply-1", "样例有一行。")
+        target.accept(answer)
+        finish(target, turn, listOf(answer))
+        return target
+    }
+
+    private suspend fun nativeArchive(turnId: String, requestId: String? = null): RemoteHistoryPage {
+        val backend = "antigravity"
+        val user = message(backend, 1, "user", prompt).objectValue()
+        val meta = obj("openandroidintelligence/clientRequestId" to requestId)
+        val records = listOf(
+            entry(0, "turn/start", obj("turnId" to turnId)),
+            entry(1, "user/message", if (requestId == null) user else user.copy(fields = user.fields + ("_meta" to meta))),
+            entry(2, "assistant/message", obj("turnId" to turnId,
+                "message" to message(backend, 2, "assistant", "样例有一行。"), "stream" to emptyList<JsonValue>())),
+            entry(3, "turn/end", obj("turnId" to turnId, "reason" to obj("kind" to "completed"))),
+        )
+        val channel = AcpHistoryTestChannel(obj("events" to records), backend = backend, requestedSession = nativeSession)
+        return AcpSessionCarrier(channel, backend).history(nativeSession, PageRequest())
+    }
+
     @Test fun `只有一个本机回执但有两段相同归档时保留可能是另一个设备的消息`() = runTest {
         val target = projection()
         val turn = dispatch(target, 1)
@@ -132,12 +183,20 @@ class AcpDeliveryTimelineInteropTest {
     }
 
     @Test fun `重试时其他请求即便碰巧等于本机轮次去掉前缀也不能结算本轮`() = runTest {
+        verifyForeignTerminal("turnId" to "foreign-turn")
+    }
+
+    @Test fun `重试时其他请求的终态缺少轮次号也不能结算本轮`() = runTest {
+        verifyForeignTerminal()
+    }
+
+    private fun TestScope.verifyForeignTerminal(vararg fields: Pair<String, Any?>) {
         val target = projection()
         target.beginTurn("request:sent-1")
         target.finishSubmission("request:sent-1", GenerationState.FAILED, null, 1L)
         val turn = dispatch(target, 1, accepted = false)
         val other = turn.requestGeneration.removePrefix("request:")
-        target.accept(update("prompt_completed", "stopReason" to "end_turn", "turnId" to "foreign-turn",
+        target.accept(update("prompt_completed", "stopReason" to "end_turn", *fields,
             "clientRequestId" to other))
         assertEquals(GenerationState.QUEUED, target.generationState)
         assertEquals(turn.requestGeneration, target.generationId)

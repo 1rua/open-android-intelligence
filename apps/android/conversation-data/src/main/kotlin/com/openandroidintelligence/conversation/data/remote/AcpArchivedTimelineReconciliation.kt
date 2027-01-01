@@ -61,13 +61,14 @@ private data class ArchiveTurn(val user: TimelineMessage, val body: List<Timelin
         return body.matchesAcpStream(stream)
     }
 
-    // Host 回执给出原生轮次，归档可能重新按数字编号。不能拿另一个原生轮次替换它。
-    fun renumbers(echo: TimelineMessage) =
-        isNumericTurnId(user.generationId) && !isNumericTurnId(echo.generationId) && samePrompt(echo)
+    // 没有用户回显时也要核对回复所属的轮次。数字归档可以重编 Host 原生轮次。
+    private fun matchesTurn(client: ClientMessageId, stream: TimelineMessage) =
+        hasClient(client) || user.generationId == stream.generationId || stream.hasTemporaryTurn() ||
+            isNumericTurnId(user.generationId) && !isNumericTurnId(stream.generationId)
 
     // 原生归档可能重编消息和轮次号。整轮、派发边界、原稿和附件须同时吻合。
-    fun coversSubmission(target: RemoteTimelineProjection, client: ClientMessageId, stream: TimelineMessage) =
-        stream.sentAfterSequence != null && !conflictsWith(client) &&
+    fun coversSubmission(target: RemoteTimelineProjection, client: ClientMessageId, stream: TimelineMessage, echo: TimelineMessage?) =
+        stream.sentAfterSequence != null && !conflictsWith(client) && matchesTurn(client, stream) && (echo == null || samePrompt(echo)) &&
             after(stream) && target.userEchoes.matchesArchive(user, client) && body.matchesAcpStream(stream)
 
     private fun samePrompt(echo: TimelineMessage) =
@@ -189,8 +190,7 @@ internal class PriorStreamEvidence {
         ): Set<Int> {
             if (!window.includesDispatch(stream)) return emptySet()
             return window.turns.indices.filterTo(linkedSetOf()) {
-                val archive = window.turns[it]
-                (echo == null || archive.renumbers(echo)) && archive.coversSubmission(target, client, stream)
+                window.turns[it].coversSubmission(target, client, stream, echo)
             }
         }
 

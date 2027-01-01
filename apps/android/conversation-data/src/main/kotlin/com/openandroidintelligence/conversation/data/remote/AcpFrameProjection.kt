@@ -179,19 +179,21 @@ internal fun RemoteTimelineProjection.projectAcpTerminal(params: JsonValue, upda
     val explicitId = update.nonBlankText("turnId") ?: params.nonBlankText("turnId")
     val state = acpTimelineTerminalState(update)
     val failure = if (state == GenerationState.FAILED) remoteConversationFailure(update) else null
-    // 同一轮的补帧只接收一次，迟到的失败详情仍可更新原轮的诊断。
-    val prior = explicitId?.let(::terminal)
-    if (!source.historical && prior != null) return replayKnownAcpTerminal(prior, state, failure, source)
-    // 终态可能早于派发回执。先核对请求，让同轮补帧能接上原始回复和用户回显。
-    val previousGeneration = generationId
-    if (!source.historical) bindLiveAcpTurnRequest(explicitId, update, previousGeneration)
-    val recovered = recoverAcpCatchUp(update.array("catchUp").orEmpty(), source)
+    val frames = update.array("catchUp").orEmpty()
     if (source.historical) {
+        val recovered = recoverAcpCatchUp(frames, source)
         val pending = projectBufferedUsers(acpDeviceFragments.finish(source))
         val ended = explicitId ?: historicalAcpMessage?.id ?: historicalTurnId
         val finalized = flushTrailingHistoricalAcpTurn(source)
         return recovered + pending + finalized + ended?.let { recordTerminal(it, state, source, failure) }.orEmpty()
     }
+    // 同一轮的补帧只接收一次，迟到的失败详情仍可更新原轮的诊断。
+    val prior = explicitId?.let(::terminal)
+    if (prior != null) return replayKnownAcpTerminal(prior, state, failure, source)
+    // 终态可能早于派发回执。先核对请求，让同轮补帧能接上原始回复和用户回显。
+    val previousGeneration = generationId
+    if (!prepareLiveAcpTerminal(explicitId, update, previousGeneration)) return emptyList()
+    val recovered = recoverAcpCatchUp(frames, source)
     return recovered + finishLiveAcpTurn(explicitId, previousGeneration, state, failure, source)
 }
 
@@ -226,11 +228,21 @@ private fun RemoteTimelineProjection.finishLiveAcpTurn(
     return pending + boundary + echo + finalizeStreaming("turn-end:${++liveSequence}", source, previousGeneration) + diagnostic
 }
 
-private fun RemoteTimelineProjection.bindLiveAcpTurnRequest(explicitId: String?, update: JsonValue, previousGeneration: String?) {
-    if (explicitId == null || previousGeneration == null) return
+private fun RemoteTimelineProjection.prepareLiveAcpTerminal(explicitId: String?, update: JsonValue, previousGeneration: String?): Boolean {
+    if (previousGeneration == null) return true
     val request = update.nonBlankText("clientRequestId")
-    val matchesRequest = previousGeneration == submittedGenerationId && request != null &&
-        userEchoes.matchesAcpRequest(previousGeneration, request)
+    val submitted = submittedGenerationId?.takeIf { resolveGeneration(it) == previousGeneration }
+    // 无轮次终态会继承当前轮次。明确属于其他请求的通知及其补帧不能结算本机提交。
+    if (submitted != null && request != null && !userEchoes.matchesAcpRequest(submitted, request)) {
+        return explicitId != null && !matchesTurnIdentity(explicitId, previousGeneration)
+    }
+    if (explicitId == null) return true
+    val matchesRequest = previousGeneration == submitted && request != null
+    bindLiveAcpTurnRequest(previousGeneration, explicitId, matchesRequest)
+    return true
+}
+
+private fun RemoteTimelineProjection.bindLiveAcpTurnRequest(previousGeneration: String, explicitId: String, matchesRequest: Boolean) {
     // ACP 接管后的首帧可能只有问卷，首个未结算的终态才携带 Host 的轮次 ID。
     if (matchesRequest || canAdoptAcpTurn(previousGeneration, explicitId)) {
         bindSubmittedGeneration(previousGeneration, explicitId)
