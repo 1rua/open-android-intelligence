@@ -37,7 +37,18 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchFailedDraftRetryAndGuardTest {
     @Test
-    fun `同页首发失败后编辑正文只换消息号仍按原创建号恢复`() = runTest {
+    fun `同页首发失败后编辑正文只换消息号仍按原创建号恢复`() = verifyOriginalCreation(false)
+
+    @Test
+    fun `切回仍有失败原文的新建页不会换掉创建号`() = verifyOriginalCreation(true)
+
+    @Test
+    fun `失败原文经过已有会话再返回时只使用自己的创建号`() = verifyOriginalCreation(true, viaThread = true)
+
+    @Test
+    fun `离开前另写的新文字不能继承失败首发的创建号`() = verifyOriginalCreation(true, viaThread = true, replaced = true)
+
+    private fun verifyOriginalCreation(reopen: Boolean, viaThread: Boolean = false, replaced: Boolean = false) = runTest {
         val repo = GatedCreationRepo()
         val controller = newController(repo, MemoryStore())
         try {
@@ -50,11 +61,24 @@ class WorkbenchFailedDraftRetryAndGuardTest {
             val creation = repo.creations.single()
             assertTrue(repo.sentMessages.isEmpty())
 
+            if (replaced) controller.editDraft("另一份文字")
+            if (viaThread) {
+                controller.openThread("conv_existing")
+                runCurrent()
+                controller.editDraft("已有会话草稿")
+            }
+            if (reopen) {
+                controller.startDraftThread("work")
+                runCurrent()
+                assertEquals(if (replaced) "另一份文字" else "原稿", controller.state.value.draft)
+            }
             controller.editDraft("改过的原稿")
             val edited = requireNotNull(controller.enqueueDraft())
             runCurrent()
             assertTrue(edited != original)
-            assertEquals(listOf(creation, creation), repo.creations)
+            assertEquals(2, repo.creations.size)
+            if (replaced) assertTrue(creation != repo.creations.last())
+            else assertEquals(creation, repo.creations.last())
             assertEquals(edited, repo.sentMessages.single().second.clientMessageId.value)
         } finally {
             controller.close()

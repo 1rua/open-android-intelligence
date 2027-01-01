@@ -467,7 +467,7 @@ private suspend fun RemoteDraftSettings.retainCreation(key: String, choice: Draf
 }
 
 internal fun Throwable.creationRejected(): Boolean = when (this) {
-    is RemoteRpcException -> deliveryOutcome != RemoteDeliveryOutcome.UNKNOWN
-    is RemoteSessionException -> deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT || deliveryOutcome == RemoteDeliveryOutcome.REJECTED
+    is RemoteRpcException -> deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT || definitelyRejected(deliveryOutcome, conversationFailure())
+    is RemoteSessionException -> deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT || definitelyRejected(deliveryOutcome, failure)
     else -> false
 }

@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.model.ConfirmedUnsentFailure
 import com.openandroidintelligence.conversation.model.ConversationFailureException
 import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.model.ConversationHistoryFailureException
@@ -46,8 +47,10 @@ class AcpPiHistoryInteropTest {
 
             val sendFailure = assertFailsWith<ConversationFailureException> {
                 repository.submitMessage(id, OutgoingMessage(ClientMessageId("attempt"), "继续"))
-            }.failure
-            assertEquals("CURSOR_SESSION_OWNED", sendFailure.code)
+            }
+            assertEquals("CURSOR_SESSION_OWNED", sendFailure.failure.code)
+            val evidence: Throwable = sendFailure
+            assertTrue(evidence is ConfirmedUnsentFailure && evidence.confirmedNotDelivered)
 
             channel.streamError = null
             val reread = repository.timeline(id, PageRequest())

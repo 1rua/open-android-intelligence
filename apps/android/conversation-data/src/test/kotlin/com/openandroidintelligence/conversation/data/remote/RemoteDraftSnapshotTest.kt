@@ -7,6 +7,7 @@ import com.openandroidintelligence.conversation.remote.ModelKey
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import java.io.IOException
 import kotlin.test.assertFailsWith
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -116,6 +117,29 @@ class RemoteDraftSnapshotTest : RemoteRepositoryFixture() {
             assertEquals(RemoteDeliveryOutcome.UNKNOWN, failure.deliveryOutcome)
             assertEquals(1, creations)
             assertTrue(base.prompts.isEmpty())
+        } finally {
+            restored.close()
+        }
+    }
+
+    @Test fun `电脑报告创建超时即使封装为远端拒绝也不得再次创建`() = runTest {
+        val first = repository()
+        try {
+            first.metadata.rememberPermission(testPermissionCatalog())
+            first.captureDraftCreationSettings("timeout")
+            beforeReceipt = {
+                throw RemoteRpcException("CODEX_REQUEST_TIMEOUT", RemoteDeliveryOutcome.REJECTED, RemoteRpcFailureOrigin.REMOTE)
+            }
+            assertFailsWith<RemoteRpcException> { first.createConversation(scope, "timeout") }
+        } finally {
+            first.close()
+        }
+        beforeReceipt = {}
+        val restored = repository()
+        try {
+            val failure = assertFailsWith<RemoteSessionException> { restored.createIsolatedConversation(scope, "timeout") }
+            assertEquals(RemoteDeliveryOutcome.UNKNOWN, failure.deliveryOutcome)
+            assertEquals(1, creations)
         } finally {
             restored.close()
         }

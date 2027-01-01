@@ -16,8 +16,10 @@ internal fun WorkbenchSession.submittedAttachmentIds(): Set<String> = submission
 
 internal fun WorkbenchSession.rememberComposerDraft() {
     val state = mutableState.value
-    composerDrafts[activeThreadId] = SavedComposerDraft(activeThreadId, state.draft, draftRevision,
+    val saved = SavedComposerDraft(activeThreadId, state.draft, draftRevision,
         state.attachments.withoutAttachmentIds(state.inFlightAttachmentIds + submittedAttachmentIds()))
+    composerDrafts[activeThreadId] = saved
+    if (activeThreadId == null) rememberFailedTextDraft(saved)
 }
 
 internal fun WorkbenchSession.editDraft(text: String) {

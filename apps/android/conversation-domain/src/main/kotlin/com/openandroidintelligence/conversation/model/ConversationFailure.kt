@@ -22,7 +22,10 @@ data class ConversationFailure(
     override fun toString(): String = "ConversationFailure(origin=$origin)"
 }
 
-class ConversationFailureException(val failure: ConversationFailure) : IllegalStateException("CONVERSATION_FAILED")
+class ConversationFailureException(
+    val failure: ConversationFailure,
+    override val confirmedNotDelivered: Boolean = false,
+) : IllegalStateException("CONVERSATION_FAILED"), ConfirmedUnsentFailure
 
 /** 历史读取失败，保留用于界面和诊断的底层错误来源。 */
 class ConversationHistoryFailureException(val failure: ConversationFailure) :

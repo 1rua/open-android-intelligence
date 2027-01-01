@@ -295,6 +295,8 @@ internal class WorkbenchSession(
     var pendingSubmission: DraftSubmission? = null
     val waitingAttachmentSubmissions = linkedMapOf<String, FrozenAttachmentSubmission>()
     val composerDrafts = linkedMapOf<String?, SavedComposerDraft>()
+    // 纯文字没有附件标识，只让原样回填的那份输入框快照承接失败首发。
+    var failedTextDraft: Pair<SavedComposerDraft, DraftSubmission>? = null
     val recoveredAttachmentSubmissions = linkedMapOf<String, DraftSubmission>()
     val failedDraftCreations = linkedMapOf<String, FailedDraftCreation>()
     /** 各草稿页显式点选的命令/技能词元快照，发送或编辑破坏边界后立即清除。 */
