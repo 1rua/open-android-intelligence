@@ -338,15 +338,21 @@ class RemoteSessionDeliveryIntegrationTest : RemoteSessionDeliveryTestSupport() 
     @Test fun `Codex同轮引导缺少请求关联时保留独立发送且不能冒认普通用户身份`() = runBlocking {
         val controller = ready()
         controller.editDraft("初始问题")
-        controller.sendDraft()
+        val firstId = requireNotNull(controller.enqueueDraft())
         val prompt = withTimeout(5_000) { connection.rpc.prompts.receive() }
         connection.rpc.frame("turn/started", obj("turn" to obj("id" to "steer-turn")))
         connection.rpc.frame("item/started", obj("turnId" to "steer-turn", "item" to obj("id" to "normal-user", "type" to "userMessage",
             "content" to listOf(obj("type" to "text", "text" to "初始问题")))))
-        prompt.complete(turnReceipt("steer-turn", "normal-user"))
         connection.rpc.frame("item/agentMessage/delta", obj("turnId" to "steer-turn", "itemId" to "normal-reply", "delta" to "继续执行"))
         awaitReply(controller, "继续执行")
-        val normalClientId = requireNotNull(rows(controller).single { it.key == "normal-user" }.clientMessageId)
+        // 固定先收到助手正文、后收到用户回执的顺序。追加引导前需确认原问题已绑定到自己的原生行。
+        prompt.complete(turnReceipt("steer-turn", "normal-user"))
+        val settled = withTimeout(5_000) {
+            controller.state.map { (it.timeline as? Loadable.Ready)?.value.orEmpty() }.first { entries ->
+                entries.any { it.isUser && it.key == "normal-user" && it.clientMessageId?.value == firstId }
+            }
+        }
+        val normalClientId = requireNotNull(settled.single { it.key == "normal-user" }.clientMessageId)
         controller.editDraft("保留当前任务并纠正方向")
         controller.sendDraft(MessageDeliveryMode.STEER)
         val steer = withTimeout(5_000) { connection.rpc.steers.receive() }
