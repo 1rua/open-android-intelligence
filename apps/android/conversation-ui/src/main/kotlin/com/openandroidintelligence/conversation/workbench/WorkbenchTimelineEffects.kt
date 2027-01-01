@@ -405,7 +405,9 @@ private fun ObserveBottomDockHeightFollow(
     handles: WorkbenchTimelineHandles,
     bottomDockHeightPx: MutableIntState,
 ) {
-    LaunchedEffect(handles.readingPosition) {
+    // 同一会话持续监测高度，跨帧定位时要使用本次发送后的末项，不能沿用首次进入时的行数。
+    val current by rememberUpdatedState(handles)
+    LaunchedEffect(handles.readingPosition, bottomDockHeightPx) {
         var previousHeight = bottomDockHeightPx.intValue
         snapshotFlow { bottomDockHeightPx.intValue }
             .distinctUntilChanged()
@@ -413,9 +415,9 @@ private fun ObserveBottomDockHeightFollow(
                 val previous = previousHeight
                 previousHeight = height
                 val delta = height - previous
-                if (previous > 0 && delta > 0 && handles.followLatestState.value) {
+                if (previous > 0 && delta > 0 && current.followLatestState.value) {
                     withFrameNanos { }
-                    scrollForDockGrowth(handles, delta)
+                    scrollForDockGrowth(current, delta)
                 }
             }
     }
