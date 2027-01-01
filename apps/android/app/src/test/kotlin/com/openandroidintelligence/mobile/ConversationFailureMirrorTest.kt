@@ -205,6 +205,19 @@ class ConversationFailureMirrorTest {
         }
     }
 
+    @Test fun `点击后通道已经解绑时明确告知当前消息尚未派发`() = runTest {
+        val mirror = open()
+        val hot = HotSwappableConversationRepository(OfflineMirrorRepository(mirror), backgroundScope)
+        try {
+            hot.attachOnline(MirroredConversationRepository(FailureHost(), mirror))
+            hot.detachOnline()
+            val cause = runCatching { hot.submitMessage(conversation.value, OutgoingMessage(client, "原文")) }.exceptionOrNull()
+            assertTrue(cause is IOException && cause is ConfirmedUnsentFailure && cause.confirmedNotDelivered)
+        } finally {
+            mirror.closeStore()
+        }
+    }
+
     @Test fun `离线或不支持查询不能冒充原请求不存在且重连后只采信实际查询`() = runTest {
         val mirror = open()
         val hot = HotSwappableConversationRepository(OfflineMirrorRepository(mirror), backgroundScope)

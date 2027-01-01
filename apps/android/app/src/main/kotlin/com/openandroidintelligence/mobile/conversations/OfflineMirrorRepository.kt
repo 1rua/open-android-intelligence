@@ -1,5 +1,6 @@
 package com.openandroidintelligence.mobile.conversations
 
+import com.openandroidintelligence.conversation.model.ConfirmedUnsentFailure
 import com.openandroidintelligence.conversation.ports.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.emptyFlow
@@ -20,7 +21,12 @@ class OfflineMirrorRepository(private val mirror:EncryptedConversationMirror) : 
     }
     override fun observeEvents(scope:ConversationScope)=emptyFlow<VerifiedConversationEvent>()
     override suspend fun createConversation(scope:ConversationScope,clientConversationId:String):Conversation=unavailable()
-    override suspend fun submitBatch(batch:MessageBatch):BatchAcceptance=unavailable()
-    override suspend fun submitMessage(message:OutgoingMessage):MessageAcceptance=unavailable()
+    // 在线点击后可能在写盘期间掉线。镜像从未调用远端，可以确认本次没有派发。
+    override suspend fun submitBatch(batch: MessageBatch): BatchAcceptance = throw OfflineSubmission()
+    override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance = throw OfflineSubmission()
     override suspend fun cancelGeneration(generationId:String,requestId:String)=CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED,"OFFLINE_MIRROR")
+}
+
+private class OfflineSubmission : java.io.IOException("OFFLINE_MIRROR"), ConfirmedUnsentFailure {
+    override val confirmedNotDelivered = true
 }
