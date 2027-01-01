@@ -3,6 +3,7 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 import unittest
 from contextlib import suppress
 from pathlib import Path
@@ -18,7 +19,10 @@ class DeveloperToolsTest(unittest.TestCase):
         self.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         self.command("git", "init", "-q", "--template=", "-b", "dev", check=True)
-        for name in ("Makefile", ".githooks/pre-commit", "tools/run-smart-test.sh", "tools/e2e/core/project_paths.py"):
+        for name in (
+            "Makefile", ".githooks/pre-commit", "pyproject.toml", "tools/run-smart-test.sh",
+            "tools/e2e/core/project_paths.py",
+        ):
             (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, self.repo / name)
         self.command("git", "add", ".", check=True)
@@ -56,6 +60,35 @@ class DeveloperToolsTest(unittest.TestCase):
         self.assertNotIn("不得打印测试内容", after)
         self.assertNotIn(str(secret), after)
 
+    def test_status_checks_the_selected_pythons_version_against_the_project_minimum(self):
+        # 使用真实解释器和可发现的模块，调整声明以覆盖低于和达到最低版本的情况。
+        python = self.repo / ".venv/remote-e2e/bin/python"
+        python.parent.mkdir(parents=True)
+        python.symlink_to(sys.executable)
+        self.env.pop("VIRTUAL_ENV", None)
+        modules = self.repo / "python-modules"
+        modules.mkdir()
+        for module in ("uiautomator2", "PIL"):
+            (modules / f"{module}.py").touch()
+        self.install("selected-sdk/platform-tools/adb", "exit 8")
+        self.install("tools/bin/ffprobe", "exit 8")
+        self.install("tools/bin/python3", "exit 8")
+        config = self.repo / "local-config"
+        config.touch()
+        self.env.update(
+            ANDROID_HOME="selected-sdk", OAI_E2E_HOST_PLUGIN=str(config), OAI_E2E_DSH_MANIFEST=str(config),
+            PATH=str(self.repo / "tools/bin") + os.pathsep + self.env["PATH"], PYTHONPATH=str(modules),
+        )
+        project = self.repo / "pyproject.toml"
+        major, minor = sys.version_info[:2]
+        project.write_text(f'[project]\nrequires-python = ">={major}.{minor + 1}"\n', encoding="utf-8")
+        run = ("bash", "tools/run-smart-test.sh", "status")
+        pending = self.command(*run, check=True).stdout
+        self.assertIn(f"真实会话验收 | 待准备 Python >={major}.{minor + 1}", pending)
+        project.write_text(f'[project]\nrequires-python = ">={major}.{minor}"\n', encoding="utf-8")
+        ready = self.command(*run, check=True).stdout
+        self.assertIn("真实会话验收 | 本地依赖已找到，设备及服务未探测", ready)
+
     def test_status_requires_the_selected_sdks_adb_even_if_path_has_one(self):
         self.install("tools/bin/adb", "exit 8")
         self.env.update(ANDROID_HOME="selected-sdk", PATH=str(self.repo / "tools/bin") + os.pathsep + self.env["PATH"])
@@ -64,6 +97,11 @@ class DeveloperToolsTest(unittest.TestCase):
         self.install("selected-sdk/platform-tools/adb", "exit 8")
         ready = self.command("bash", "tools/run-smart-test.sh", "status", check=True).stdout
         self.assertNotIn("adb", ready)
+        # 同名目录也有执行位，但不是可启动的 adb。
+        (self.repo / "directory-sdk/platform-tools/adb").mkdir(parents=True)
+        self.env["ANDROID_HOME"] = "directory-sdk"
+        report = self.command("bash", "tools/run-smart-test.sh", "status", check=True).stdout
+        self.assertIn("adb", report)
 
     def test_hooks_preserve_custom_paths_and_default_hooks(self):
         hook = self.repo / ".git/hooks/commit-msg"
