@@ -43,6 +43,7 @@ private fun RemoteRuntime.beginModelRequest(
     repo: RemoteConversationRepository, id: String?, manualSelection: Boolean = false,
 ): Long? = synchronized(stateLock) {
     if (repository !== repo || modelThreadId(repo) != id) return@synchronized null
+    if (manualSelection || confirmedDraftModel?.first != id) confirmedDraftModel = null
     modelSequence.incrementAndGet().also { sequence ->
         if (manualSelection) pendingModelSelectionSequence = sequence
     }
@@ -63,6 +64,7 @@ private fun RemoteRuntime.showingDraft(repo: RemoteConversationRepository) =
 internal fun RemoteRuntime.retireModelRequests() {
     val previous = synchronized(stateLock) {
         modelSequence.incrementAndGet()
+        confirmedDraftModel = null
         draftModelWarm.also { draftModelWarm = null }
     }
     previous?.cancel()
@@ -121,11 +123,12 @@ private fun RemoteConversationRepository.shouldWaitForAcpModels(): Boolean =
 internal fun RemoteRuntime.confirmDraftModel(active: AtomicReference<String?>, id: String, model: RemoteModelSelection) {
     updateLayerStates(workspaceTransform = { state ->
         if (activeThreadRef !== active || active.get() != id) state else {
-            // 晚到的预选回执只更新当前已确认模型，正在等待的手动点选仍可发布成功或失败。
-            val selecting = pendingModelSelectionSequence == modelSequence.get()
-            if (!selecting) modelSequence.incrementAndGet()
-            val models = state.models ?: repository?.metadata?.draftModels
-            state.copy(models = models?.copy(selected = model), modelBusy = selecting && state.modelBusy, modelConversationId = id)
+            val catalog = state.models?.takeIf { state.modelConversationId == id }
+            // 选择回执不代表目录已返回。只记住该会话的确认值，目录请求和手动改选仍可完成。
+            if (catalog == null || state.modelBusy && pendingModelSelectionSequence != modelSequence.get()) {
+                confirmedDraftModel = id to model
+            }
+            if (catalog == null) state else state.copy(models = catalog.copy(selected = model))
         }
     })
 }
@@ -168,7 +171,12 @@ private suspend fun RemoteRuntime.refreshThreadModels(repo: RemoteConversationRe
             }
         }) {
             val models = repo.modelCatalog(id)
-            updateModelWorkspace(repo, id, sequence) { it.copy(models = models, modelConversationId = id) }
+            updateModelWorkspace(repo, id, sequence) {
+                val confirmed = confirmedDraftModel?.takeIf { it.first == id }?.second
+                confirmedDraftModel = null
+                val current = confirmed?.takeIf { choice -> models.models.any { option -> option.key == choice.key } }
+                it.copy(models = if (current == null) models else models.copy(selected = current), modelConversationId = id)
+            }
         }
     } finally {
         finishModelRequest(repo, id, sequence)

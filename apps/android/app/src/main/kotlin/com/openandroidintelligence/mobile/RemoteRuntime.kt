@@ -221,6 +221,8 @@ class RemoteRuntime(
     internal val modelSequence = AtomicLong()
     // 在状态锁内记录仍在等待回执的手动模型请求。
     internal var pendingModelSelectionSequence: Long? = null
+    // 新会话首个模型目录可能晚于首发的预选确认。
+    internal var confirmedDraftModel: Pair<String, RemoteModelSelection>? = null
     internal val mutableAssistantVersion = MutableStateFlow(0L)
     val assistantWorkspaceVersion = mutableAssistantVersion.asStateFlow()
 

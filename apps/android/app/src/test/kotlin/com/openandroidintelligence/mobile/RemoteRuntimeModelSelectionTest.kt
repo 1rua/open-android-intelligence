@@ -88,6 +88,42 @@ class RemoteRuntimeModelSelectionTest : RemoteRuntimeRedesignTestSupport() {
         assertNull(runtime.agentConnection.value.errorCode)
     }
 
+    @Test fun `首发模型先确认时等待新会话真实目录且保留默认思考强度`() = runBlocking {
+        val host = ModelHost(null)
+        val release = CompletableDeferred<Unit>()
+        connection.chatReply = { method, args ->
+            val result = host.reply(method, args)
+            if (method == "thread/read" && args.text("threadId") == host.created &&
+                currentCoroutineContext()[RemoteRpcSendGuard] == null) release.await()
+            result
+        }
+        openPrimary("codex", CODEX_SESSION)
+        val controller = requireNotNull(runtime.controller.value)
+        val selected = RemoteModelSelection(ModelKey("chosen", "codex"), "high")
+        try {
+            controller.createThread()
+            withTimeout(TEST_TIMEOUT) { runtime.workspaceContext.first { it.models?.models?.isNotEmpty() == true } }
+            runtime.selectModel(selected).finish()
+            controller.editDraft("首发")
+            controller.sendDraft()
+            withTimeout(TEST_TIMEOUT) { host.catalogRead.await(); host.draftReadStarted.await() }
+            host.allowDraftRead.complete(Unit)
+            withTimeout(TEST_TIMEOUT) { host.sent.await() }
+            val waiting = runtime.workspaceContext.value
+            assertTrue("目录仍在读取时不能提前结束等待", waiting.modelBusy)
+            assertNull(waiting.modelConversationId)
+            assertNull(waiting.models)
+            release.complete(Unit)
+            val ready = withTimeout(TEST_TIMEOUT) { runtime.workspaceContext.first { !it.modelBusy } }
+            assertEquals(local(host.created), ready.modelConversationId)
+            assertEquals(selected, ready.models?.selected)
+            assertEquals("high", ready.models?.defaultEfforts?.get(selected.key))
+        } finally {
+            release.complete(Unit)
+            host.allowDraftRead.complete(Unit)
+        }
+    }
+
     @Test fun `Codex 草稿预选晚确认后仍公布会话手动改选结果`() = runBlocking {
         verifyModelSelectionDuringDraftConfirmation()
     }
@@ -153,7 +189,8 @@ class RemoteRuntimeModelSelectionTest : RemoteRuntimeRedesignTestSupport() {
             "turn/start" -> obj("accepted" to true, "generationId" to "turn").also { sent.complete(Unit) }
             "thread/read" -> if (args.text("threadId") == created) readCreatedThread() else null
             "model/list" -> obj("data" to listOf("chosen", "changed").map {
-                obj("model" to it, "supportedReasoningEfforts" to listOf(obj("reasoningEffort" to "high")))
+                obj("model" to it, "defaultReasoningEffort" to "high",
+                    "supportedReasoningEfforts" to listOf(obj("reasoningEffort" to "high")))
             })
             else -> null
         }
