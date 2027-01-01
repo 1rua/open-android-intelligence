@@ -104,6 +104,17 @@ internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSup
         val stream = channel.awaitStream("session/follow") {
             it.args.child("request")?.child("address").text("sessionId") == MAIN_SESSION
         }
+        // 假宿主的历史页为空。共享流已打开并不代表工作台与助理都已订阅，过早注入的消息无法回放。
+        val repository = requireNotNull(runtime.repository)
+        check(runtime.surfaceRepository === repository)
+        val events = ReflectionHelpers.getField<Any>(repository, "eventSubscribers")
+        val subscribers = ReflectionHelpers.getField<List<*>>(events, "subscribers")
+        withTimeout(5_000L) {
+            while (subscribers.size < 2) {
+                shadowOf(Looper.getMainLooper()).idle()
+                delay(10L)
+            }
+        }
         channel.emitFrame(stream, record)
     }
 
