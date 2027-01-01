@@ -267,13 +267,16 @@ internal class RemoteColdStartTest : RemoteConnectionFixture() {
         }
     }
 
-    private fun sendFromLocalDraft(runtime: RemoteRuntime, controller: WorkbenchController) {
+    private suspend fun sendFromLocalDraft(runtime: RemoteRuntime, controller: WorkbenchController) {
         controller.createThread()
-        assertTrue(controller.state.value.isDraftSession)
-        assertNull(controller.state.value.activeThreadId)
-        assertNull("进入草稿应立即清除旧错误", runtime.agentConnection.value.errorCode)
-        controller.editDraft("first")
-        controller.sendDraft()
+        // 新建操作进入工作台队列后，在紧接着的界面操作里核对草稿和错误，再发送。
+        withContext(workbenchDispatcher) {
+            assertTrue(controller.state.value.isDraftSession)
+            assertNull(controller.state.value.activeThreadId)
+            assertNull("进入草稿应立即清除旧错误", runtime.agentConnection.value.errorCode)
+            controller.editDraft("first")
+            controller.sendDraft()
+        }
     }
 
     @Test
