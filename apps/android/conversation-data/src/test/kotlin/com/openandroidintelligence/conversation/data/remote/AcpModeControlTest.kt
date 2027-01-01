@@ -7,6 +7,7 @@ import com.openandroidintelligence.conversation.remote.AgentEndpoint
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.ModelKey
 import com.openandroidintelligence.conversation.remote.PermissionPresetOption
+import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.conversation.remote.SessionPermissionState
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
@@ -18,6 +19,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -63,6 +65,96 @@ class AcpModeControlTest : RemoteRepositoryFixture() {
             assertNull(repo.metadata.draftPermission?.currentPreset)
         } finally {
             repo.close()
+        }
+    }
+
+    @Test fun `预建回执与模型查询均返回占位值时只显示可选模型`() = runTest {
+        val workspace = RemoteWorkspace(AgentEndpoint(key("work", "antigravity"), "work"), "/work")
+        val host = Host(emptyList())
+        host.respond = { method, _ -> when (method) {
+            "session/new" -> obj("sessionId" to session, "models" to obj("currentModelId" to "host-settings"))
+            "dsh/sessionModels" -> obj(
+                "current" to obj("provider" to "antigravity", "model" to "host-settings"),
+                "groups" to listOf(obj("id" to "antigravity", "models" to listOf(obj("id" to "real")))),
+            )
+            else -> error("意外的方法 $method")
+        } }
+        val repo = RemoteConversationRepository(host.carrier, workspace, backgroundScope, { null })
+        try {
+            repo.prepareNewDraft()
+            repo.prewarmDraftModels()
+            assertEquals("real", repo.metadata.draftModels?.models?.single()?.key?.modelId)
+            assertNull(repo.metadata.draftModels?.selected)
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test fun `草稿重连保留已建会话权限并接受新连接明确撤销的目录`() = runTest {
+        val workspace = RemoteWorkspace(AgentEndpoint(key("work", "antigravity"), "work"), "/work")
+        val host = Host(listOf("session/set_mode"))
+        host.respond = { method, _ ->
+            assertEquals("session/new", method)
+            obj("sessionId" to session, "modes" to obj("currentModeId" to "review", "availableModes" to modes))
+        }
+        val initial = RemoteConversationRepository(host.carrier, workspace, backgroundScope, { null })
+        try {
+            initial.prepareNewDraft()
+            initial.prewarmDraftPermission()
+            assertEquals("review", initial.metadata.draftPermission?.currentPreset)
+        } finally {
+            initial.close()
+        }
+        val next = Host(listOf("session/set_mode"))
+        next.respond = { method, params ->
+            assertEquals("session/set_mode", method)
+            assertEquals(session, params.text("sessionId"))
+            obj("currentModeId" to params.text("modeId"))
+        }
+        val restored = RemoteConversationRepository(next.carrier, workspace, backgroundScope, { null })
+        try {
+            restored.restoreOpenDraft(initial.metadata)
+            restored.prewarmDraftPermission()
+            assertEquals("review", restored.metadata.draftPermission?.currentPreset)
+            assertEquals(options, restored.metadata.draftPermission?.options)
+            val selection = restored.selectPermissionPreset(RemoteLocalIds.encode(session), "edit")
+            assertEquals("edit", selection.currentPreset)
+            assertEquals(listOf("initialize", "session/set_mode"), next.methods)
+        } finally {
+            restored.close()
+        }
+        verifyRestoredPermissionUpdates(workspace, restored.metadata)
+    }
+
+    private suspend fun TestScope.verifyRestoredPermissionUpdates(
+        workspace: RemoteWorkspace, previous: WorkspaceMetadata,
+    ) {
+        // 工作区重挂前同一会话的历史可能已到达，只补齐缺少的字段。
+        val partial = Host(listOf("session/set_mode"), obj("events" to emptyList<Any>(),
+            "modes" to obj("currentModeId" to "edit")))
+        val active = RemoteConversationRepository(partial.carrier, workspace, backgroundScope, { null })
+        try {
+            partial.carrier.history(session, PageRequest())
+            active.restoreOpenDraft(previous)
+            active.prewarmDraftPermission()
+            assertEquals("edit", active.metadata.draftPermission?.currentPreset)
+            assertEquals(options, active.metadata.draftPermission?.options)
+        } finally {
+            active.close()
+        }
+        val revoked = Host(listOf("session/set_mode", "dsh/sessionModes"))
+        revoked.respond = { method, _ ->
+            assertEquals("dsh/sessionModes", method)
+            obj("availableModes" to emptyList<Any>())
+        }
+        val newest = RemoteConversationRepository(revoked.carrier, workspace, backgroundScope, { null })
+        try {
+            newest.restoreOpenDraft(previous)
+            newest.prewarmDraftPermission()
+            assertTrue(newest.metadata.draftPermission?.options.isNullOrEmpty())
+            assertEquals(listOf("initialize", "dsh/sessionModes"), revoked.methods)
+        } finally {
+            newest.close()
         }
     }
 

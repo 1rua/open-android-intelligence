@@ -155,7 +155,6 @@ private suspend fun RemoteRuntime.activateWorkspaceDraft(
     if (restored != account) throw RemoteRpcException("ACCOUNT_AUTH_REQUIRED")
     connectAndUpgradeCurrentWorkspaceLocked(account, workspace)
     if (switchGeneration.get() != ticket) return
-    if (transfer == null) prepareActiveWorkspaceDraft(key)
     refreshActivatedDraftCatalog(account, key, switchingAgent, refreshCatalog)
 }
 
@@ -165,15 +164,6 @@ private fun RemoteRuntime.refreshActivatedDraftCatalog(
     if (switchingAgent) preferences.edit().putString(lastHostBackendKey(account, key.hostId), key.backendId.value).apply()
     if (refreshCatalog) hydrateWorkspaces(force = true)
     refreshModels()
-}
-
-/** 恢复失败草稿仍由用户发送。常规跨目录新建可以读取目标会话的公开设置。 */
-private fun RemoteRuntime.prepareActiveWorkspaceDraft(key: EndpointKey) {
-    val active = activeThreadRef ?: return
-    if (controller.value?.state?.value?.isDraftSession != true) return
-    if (workspaceContext.value.activeWorkspace != key || hotRepository?.isOnline != true) return
-    repository?.prepareNewDraft()
-    refreshDraftSelection(active)
 }
 
 /** 先构造本地候选，旧仓储断开后发布。取消时只释放尚未接管的候选。 */
@@ -235,6 +225,7 @@ private fun RemoteRuntime.presentWorkspaceDraft(handles: PreparedWorkspaceHandle
     val cached = channel?.let { workspaceMetadata.existing(key, it.scope) }
     val agent = AgentKey.fromEndpointKey(key)
     cached?.enterDraft(discardPrevious = false)
+    handles.local.prepareDraftOnAttach = transfer == null
     handles.controller.startWorkspaceDraft(cached?.draftCommands)
     transfer?.copyTextTo(handles.controller)
     mutableController.value = handles.controller

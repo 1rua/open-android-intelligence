@@ -217,12 +217,6 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
         return RemoteModelCatalog(models, efforts, reportedDefaults.distinct().singleOrNull(), defaultEfforts)
     }
 
-    /** 新线程尚未轮转，创建回执优先于全局默认，避免 thread/read 对未落盘线程返回错误。 */
-    internal suspend fun modelsForDraft(row: RemoteSessionRow): RemoteModelCatalog {
-        val directory = modelDirectory()
-        return directory.copy(selected = row.model ?: directory.selected)
-    }
-
     override suspend fun models(sessionId: String): RemoteModelCatalog {
         val directory = modelDirectory()
         val thread = call("thread/read", obj("threadId" to sessionId, "includeTurns" to false)).at("thread")

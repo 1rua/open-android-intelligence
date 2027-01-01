@@ -71,7 +71,6 @@ internal fun RemoteRuntime.buildOnlineWorkspaceBinding(
         isImageAttachment = realAttachments::isImage,
     ).apply { bindCodexArchiveEvidence(local.mirror::readCodexArchiveEvidence) }
     return OnlineWorkspaceBinding(mediaSource, realAttachments, repo, attachmentDraftState)
-        .also { retainWorkspaceDraft(local, target.assistantIdentity(), repo) }
 }
 
 private fun RemoteRuntime.remoteAttachmentStaging(key: EndpointKey): EncryptedAttachmentStagingStore {
@@ -85,11 +84,15 @@ private fun RemoteRuntime.remoteAttachmentStaging(key: EndpointKey): EncryptedAt
 }
 
 /** 连接代次变化只重读同一草稿的目录。更换身份后不再持有旧身份的回执。 */
-private fun RemoteRuntime.retainWorkspaceDraft(
+internal fun RemoteRuntime.retainWorkspaceDraft(
     local: LocalWorkspaceHandles, identity: AssistantWorkspaceIdentity, repo: RemoteConversationRepository,
 ) {
     val previous = local.draftMetadata
-    if (previous != null && previous.first == identity && isLocalDraft(local)) repo.restoreOpenDraft(previous.second)
+    if (isLocalDraft(local)) {
+        if (previous?.first == identity) repo.restoreOpenDraft(previous.second)
+        if (local.prepareDraftOnAttach) repo.prepareNewDraft()
+    }
+    local.prepareDraftOnAttach = false
     local.draftMetadata = identity to repo.metadata
 }
 
@@ -301,7 +304,9 @@ private suspend fun RemoteRuntime.reattachWorkspaceOnline(
 
 private fun RemoteRuntime.finishWorkspaceReattachment(target: WorkspaceConnection, controller: WorkbenchController) {
     val local = requireNotNull(localWorkspace)
-    attachAssistantSurfaces(requireNotNull(repository), local.mirror, local.media)
+    val repo = requireNotNull(repository)
+    attachAssistantSurfaces(repo, local.mirror, local.media)
+    retainWorkspaceDraft(local, target.assistantIdentity(), repo)
     controller.applyOnlineCapabilities(target.carrier.capabilities)
 }
 

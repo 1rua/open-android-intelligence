@@ -138,9 +138,6 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
 
     override suspend fun readQuickControlSnapshot(sessionId: String) = readQuickControl(sessionId, fillOptions = true)
 
-    /** 新建页只读权限投影，预览不会更新首发写入时使用的当前目录。 */
-    internal suspend fun readSessionPermission(sessionId: String) =
-        parseHarnessQuickControl(requestProjections(sessionId).at("values")).permission
     private suspend fun readQuickControl(sessionId: String, fillOptions: Boolean): SessionQuickControlSnapshot {
         val snapshot = parseHarnessQuickControl(requestProjections(sessionId).at("values"))
         val permission = snapshot.permission?.let { current ->

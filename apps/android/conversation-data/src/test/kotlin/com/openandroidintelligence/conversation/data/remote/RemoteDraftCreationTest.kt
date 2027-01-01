@@ -113,7 +113,7 @@ class RemoteDraftCreationTest : RemoteRepositoryFixture() {
         }
     }
 
-    @Test fun `原稿连续超时后独立重试只恢复原限制并在成功后消费创建号`() = runTest {
+    @Test fun `原稿连续两次未派发后独立重试只恢复原限制并在成功后消费创建号`() = runTest {
         val host = DraftHost(timeouts = 2)
         val storage = DraftJournal()
         val repo = RemoteConversationRepository(host, workspace, backgroundScope, { null },
@@ -121,6 +121,7 @@ class RemoteDraftCreationTest : RemoteRepositoryFixture() {
         try {
             repo.metadata.rememberPermission(host.options)
             repo.metadata.selectDraftPermission("read-only")
+            repo.captureDraftCreationSettings("old")
             assertFailsWith<RemoteRpcException> { repo.createConversation(scope, "old") }
             repo.metadata.enterDraft(discardPrevious = true)
             repo.metadata.selectDraftPermission("danger-full-access")
@@ -210,7 +211,7 @@ class RemoteDraftCreationTest : RemoteRepositoryFixture() {
         }
 
         override suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow {
-            if (++attempts <= timeouts) throw RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN)
+            if (++attempts <= timeouts) throw RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.NOT_SENT)
             return RemoteSessionRow("new-$attempts", "", 0, 0)
         }
 
@@ -277,7 +278,7 @@ class RemoteDraftCreationTest : RemoteRepositoryFixture() {
         }
     }
 
-    @Test fun `未知创建跨仓储恢复只允许相同创建号继承限制`() = runTest {
+    @Test fun `未知创建跨仓储恢复保留原限制且不影响另一份新草稿`() = runTest {
         var saved = emptyMap<String, RemoteDraftSettings.Selection>()
         val storage = object : RemoteDraftSettings.Storage {
             override suspend fun load() = saved
@@ -307,14 +308,14 @@ class RemoteDraftCreationTest : RemoteRepositoryFixture() {
         }
         val afterRestart = open()
         try {
-            for (client in listOf("another", "original")) {
-                val id = afterRestart.createConversation(scope, client).id.value
-                afterRestart.submitMessage(id, OutgoingMessage(ClientMessageId(client), "send"))
-                runCurrent()
-            }
-            assertEquals(listOf("created-3:safe"), writes)
-            assertEquals(listOf("created-2", "created-3"), base.prompts.map { it.first })
-            assertTrue(saved.isEmpty())
+            val id = afterRestart.createConversation(scope, "another").id.value
+            afterRestart.submitMessage(id, OutgoingMessage(ClientMessageId("another"), "send"))
+            runCurrent()
+            val failure = assertFailsWith<RemoteSessionException> { afterRestart.createConversation(scope, "original") }
+            assertEquals(RemoteDeliveryOutcome.UNKNOWN, failure.deliveryOutcome)
+            assertTrue(writes.isEmpty())
+            assertEquals(listOf("created-2"), base.prompts.map { it.first })
+            assertEquals("safe", saved["creation:original"]?.permission)
         } finally {
             afterRestart.close()
         }

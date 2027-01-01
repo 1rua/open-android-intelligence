@@ -33,6 +33,8 @@ interface RemoteSessionCarrier {
     val channel: RemoteRpcChannel
     val backend: String
     val capabilities: Set<SessionCapability>
+    /** 只读查询无法给出新会话选项时才允许在点新建后申请会话。 */
+    val requiresSessionForDraftOptions: Boolean get() = false
     /** 只有已接通结构化提问的载体才进入问答状态流。 */
     val supportsAgentQuestions: Boolean get() = SessionCapability.AGENT_QUESTIONS in capabilities
     fun questionRemovals(onReady: () -> Unit): Flow<RemoteQuestionUpdate.Ended>? = null

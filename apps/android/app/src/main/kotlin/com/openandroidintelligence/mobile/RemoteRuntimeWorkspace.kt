@@ -117,6 +117,7 @@ private fun RemoteRuntime.publishOnlineWorkspace(
     initialThreadId: String?,
 ) {
     installWorkspaceHandles(handles, binding)
+    retainWorkspaceDraft(handles.local, target.assistantIdentity(), binding.repo)
     assistantWorkspace = buildAssistantWorkspace(handles.local.scope, target.workspace, ownedScope)
     assistantIdentity = target.assistantIdentity()
     mutableAssistantVersion.update { it + 1 }

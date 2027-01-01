@@ -58,45 +58,45 @@ class RemoteDraftRecoveryUiTest : RemoteRuntimeRedesignTestSupport() {
     private val message = "待恢复的原稿"
     private val sent = CompletableDeferred<Unit>()
     private val action = UiR.string.conv_draft_permission_recovery_action
-    @Test fun `新建页从新会话回显真实权限且首发复用同一会话`() = runBlocking {
-        val opened = CompletableDeferred<Unit>()
+    @Test fun `新建页只读选项且首发创建后回显新会话真实权限`() = runBlocking {
         val remoteDefault = "read-only"
         connection.chatReply = { method, args ->
             when {
-                method == "session/create" -> obj("sessionId" to created).also { opened.complete(Unit) }
-                method == "session/projections" && args.child("request").text("sessionId") == created -> obj(
-                    "kind" to "sequenced", "asOfSeq" to 0, "values" to obj("permissions" to obj(
-                        "currentValue" to remoteDefault, "options" to listOf(
-                            obj("value" to remoteDefault, "name" to "电脑只读"),
-                            obj("value" to preset, "name" to "电脑工作区"),
-                        ),
-                    )),
-                )
-                else -> if (method == "session/prompt") {
-                    obj("accepted" to true, "generationId" to "turn").also { sent.complete(Unit) }
-                } else null
+                method == "session/create" -> obj("sessionId" to created)
+                method == "session/projections" && args.child("request").text("sessionId") == created ->
+                    obj("values" to obj("permissions" to obj("currentValue" to remoteDefault,
+                        "options" to listOf(obj("value" to remoteDefault, "name" to "电脑只读")))))
+                method == "session/prompt" -> obj("accepted" to true, "generationId" to "turn").also { sent.complete(Unit) }
+                else -> null
             }
         }
         openPrimary()
         val controller = requireNotNull(runtime.controller.value)
         val channel = connection.channel(PRIMARY)
         controller.createThread()
-        withTimeout(TEST_TIMEOUT) { opened.await() }
-        awaitQuick { it.snapshot.permission?.currentPreset == remoteDefault }
-        controller.editDraft("首发沿用已建会话")
+        val draft = awaitQuick { it.snapshot.permission?.options?.isNotEmpty() == true }
+        assertNull(draft.snapshot.permission?.currentPreset)
+        assertFalse(channel.calls.any { it.endpoint == "session/create" })
+        controller.editDraft("首发创建新会话")
         controller.sendDraft()
         withTimeout(TEST_TIMEOUT) { sent.await() }
+        awaitQuick { it.snapshot.permission?.currentPreset == remoteDefault }
         assertEquals(1, channel.calls.count { it.endpoint == "session/create" })
-        val prompt = channel.calls.single { it.endpoint == "session/prompt" }
-        assertEquals(created, prompt.args.child("request").text("sessionId"))
+        assertEquals(created, channel.calls.single { it.endpoint == "session/prompt" }.args.child("request").text("sessionId"))
         assertEquals(local(created), controller.state.value.activeThreadId)
     }
+    private suspend fun openAcp() {
+        connection.primaryCapabilities = setOf("agent.acp.v1", "agent.acp.opencode.v1")
+        openPrimary("opencode", ACP_SESSION)
+    }
+    private fun preparedAcp() = obj("sessionId" to created, "modes" to obj("currentModeId" to preset,
+        "availableModes" to listOf(obj("id" to preset, "name" to "工作区"))))
     @Test fun 草稿权限读取失败只在当前页展示脱敏错误() = runBlocking {
-        openPrimary()
+        openAcp()
         connection.chatReply = { method, args ->
             when {
-                method == "session/create" -> obj("sessionId" to created)
-                method == "session/projections" && args.child("request").text("sessionId") == created ->
+                method == "session/new" -> obj("sessionId" to created)
+                method == "dsh/sessionModes" && args.text("sessionId") == created ->
                     throw RemoteRpcException("权限提供者错误 /private/directory")
                 else -> null
             }
@@ -115,20 +115,20 @@ class RemoteDraftRecoveryUiTest : RemoteRuntimeRedesignTestSupport() {
         }
         label(UiR.string.conv_quick_control_permission_read_failed).assertIsDisplayed()
         compose.onNodeWithText("/private/directory", substring = true).assertDoesNotExist()
-        controller.openThread(local(MAIN_SESSION))
-        awaitQuick { it.conversationId == local(MAIN_SESSION) && it.snapshot.permission != null }
+        controller.openThread(local(ACP_SESSION))
+        awaitQuick { it.conversationId == local(ACP_SESSION) && it.snapshot.permission != null }
         label(UiR.string.conv_quick_control_permission_read_failed).assertDoesNotExist()
     }
     @Test fun 重复进入同一份有内容的草稿不重复创建会话() = runBlocking {
         val requested = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
-        openPrimary()
+        openAcp()
         connection.chatReply = { method, _ ->
             when (method) {
-                "session/create" -> {
+                "session/new" -> {
                     requested.complete(Unit)
                     release.await()
-                    obj("sessionId" to created)
+                    preparedAcp()
                 }
                 "session/prompt" -> obj("accepted" to true, "generationId" to "turn").also { sent.complete(Unit) }
                 else -> null
@@ -144,17 +144,17 @@ class RemoteDraftRecoveryUiTest : RemoteRuntimeRedesignTestSupport() {
         } finally {
             release.complete(Unit)
         }
-        awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
+        awaitQuick { it.snapshot.permission?.currentPreset == preset }
         controller.sendDraft()
         withTimeout(TEST_TIMEOUT) { sent.await() }
         val calls = connection.channel(PRIMARY).calls
-        assertEquals(1, calls.count { it.endpoint == "session/create" })
-        assertEquals(created, calls.single { it.endpoint == "session/prompt" }.args.child("request").text("sessionId"))
+        assertEquals(1, calls.count { it.endpoint == "session/new" })
+        assertEquals(created, calls.single { it.endpoint == "session/prompt" }.args.text("sessionId"))
     }
     @Test fun 提前创建结果未知时编辑原草稿重发不会另建或派发正文() = runBlocking {
-        openPrimary()
+        openAcp()
         connection.chatReply = { method, _ ->
-            if (method == "session/create") throw RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN)
+            if (method == "session/new") throw RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN)
             null
         }
         val controller = requireNotNull(runtime.controller.value)
@@ -166,27 +166,26 @@ class RemoteDraftRecoveryUiTest : RemoteRuntimeRedesignTestSupport() {
             controller.state.first { !it.creatingThread && it.notice?.contains("OUTCOME_UNKNOWN") == true }
         }
         val calls = connection.channel(PRIMARY).calls
-        assertEquals(1, calls.count { it.endpoint == "session/create" })
-        assertTrue(calls.none { it.endpoint == "session/prompt" || it.endpoint == "commands/execute" })
+        assertEquals(1, calls.count { it.endpoint == "session/new" })
+        assertTrue(calls.none { it.endpoint == "session/prompt" || it.endpoint == "session/set_mode" })
     }
 
     @Test fun 首发检查点加密落盘后重开应用仍使用已创建的会话() = runBlocking {
-        openPrimary()
-        connection.chatReply = { method, _ -> if (method == "session/create") obj("sessionId" to created) else null }
+        openAcp()
+        connection.chatReply = { method, _ -> if (method == "session/new") preparedAcp() else null }
         requireNotNull(runtime.controller.value).createThread()
-        awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
-        val initial = requireNotNull(runtime.repository)
-        requireNotNull(initial.captureDraftCreationSettings("restart-first")).invoke()
-        assertEquals(1, connection.channel(PRIMARY).calls.count { it.endpoint == "session/create" })
+        awaitQuick { it.snapshot.permission?.currentPreset == preset }
+        requireNotNull(runtime.repository?.captureDraftCreationSettings("restart-first")).invoke()
+        assertEquals(1, connection.channel(PRIMARY).calls.count { it.endpoint == "session/new" })
         restartRuntime()
         connection.chatReply = { method, _ ->
             when (method) {
-                "session/create" -> error("恢复已确认的首发会话不得查询新会话")
+                "session/new" -> error("恢复已确认的首发会话不得查询新会话")
                 "session/prompt" -> obj("accepted" to true, "generationId" to "turn").also { sent.complete(Unit) }
                 else -> null
             }
         }
-        openPrimary()
+        openAcp()
         val restored = requireNotNull(runtime.repository)
         val scope = requireNotNull(runtime.ownerConversationScope)
         val recovered = restored.createIsolatedConversation(scope, "restart-first")
@@ -194,7 +193,7 @@ class RemoteDraftRecoveryUiTest : RemoteRuntimeRedesignTestSupport() {
         restored.submitMessage(recovered.id.value, OutgoingMessage(ClientMessageId("restored-first"), message))
         withTimeout(TEST_TIMEOUT) { sent.await() }
         val prompt = connection.channel(PRIMARY).calls.single { it.endpoint == "session/prompt" }
-        assertEquals(created, prompt.args.child("request").text("sessionId"))
+        assertEquals(created, prompt.args.text("sessionId"))
     }
     private fun label(id: Int) = compose.onNodeWithText(context.getString(id))
 
@@ -251,7 +250,7 @@ class RemoteDraftRecoveryUiTest : RemoteRuntimeRedesignTestSupport() {
         openPrimary()
         val controller = requireNotNull(runtime.controller.value)
         controller.createThread()
-        awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
+        awaitQuick { it.snapshot.permission?.options?.isNotEmpty() == true }
         withTimeout(TEST_TIMEOUT) { runtime.workspaceContext.first { it.models?.selected?.key?.modelId == "first" } }
         compose.setContent {
             OpenAndroidIntelligenceTheme(reduceMotion = true) {
@@ -266,7 +265,8 @@ class RemoteDraftRecoveryUiTest : RemoteRuntimeRedesignTestSupport() {
         compose.onNodeWithTag(UnifiedComposerTags.modelOption("host/second")).performClick()
         compose.onNodeWithTag(UnifiedComposerTags.EFFORT_SELECTOR).assertTextContains("低").performClick()
         compose.onNodeWithTag(UnifiedComposerTags.effortOption("high")).performClick()
-        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertTextContains("Workspace").performClick()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL)
+            .assertTextContains(context.getString(UiR.string.conv_quick_control_permission_default_label)).performClick()
         compose.onNodeWithTag(SessionQuickControlTags.permissionOption("danger-full-access")).performClick()
         awaitQuick { it.snapshot.permission?.currentPreset == "danger-full-access" }
         compose.onNode(hasContentDescription(context.getString(UiR.string.conv_quick_control_close)) and
@@ -411,7 +411,7 @@ class RemoteDraftRecoveryUiTest : RemoteRuntimeRedesignTestSupport() {
         val controller = requireNotNull(runtime.controller.value)
         awaitQuick { it.snapshot.permission?.options?.any { item -> item.value == "danger-full-access" } == true }
         controller.createThread()
-        awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
+        awaitQuick { it.snapshot.permission?.options?.isNotEmpty() == true }
         runtime.selectPermissionPreset("danger-full-access").finish()
         // 新会话仅提供两项权限，已无法应用草稿预选。
         connection.harnessPermissionProjection = { current ->

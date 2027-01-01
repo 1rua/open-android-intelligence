@@ -89,6 +89,7 @@ class RemoteRuntime(
             if (activeThreadRef === active) {
                 (repository?.metadata ?: cachedDraftMetadata())?.enterDraft(discardPrevious)
                 if (hotRepository?.isOnline == true) repository?.prepareNewDraft()
+                else localWorkspace?.takeIf { it.activeThread === active }?.prepareDraftOnAttach = true
             }
         },
         reserveCreation = { active, ownsDraft ->

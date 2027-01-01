@@ -140,7 +140,7 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
             assertSame(draft, runtime.controller.value)
             assertEquals("new", draft.state.value.draft)
             assertTrue(draft.state.value.isOnline)
-            assertTrue(channel.calls.drop(from).none { it.endpoint == "dsh/sessionHistory" })
+            assertTrue(channel.calls.drop(from).none { it.endpoint in setOf("thread/start", "dsh/sessionHistory") })
         } finally {
             gate.complete(Unit)
         }
@@ -187,8 +187,8 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
             assertSame(controller, runtime.controller.value)
             assertEquals("local", controller.state.value.draft)
             assertTrue(controller.state.value.isOnline)
-            withTimeout(TEST_TIMEOUT) { runtime.quickControlState.first { it.snapshot.permission?.currentPreset == preset } }
-            assertEquals(1, channel.calls.drop(from).count { it.endpoint == "session/create" })
+            awaitQuick { it.snapshot.permission?.options?.isNotEmpty() == true }
+            assertFalse(channel.calls.drop(from).any { it.endpoint == "session/create" })
             assertTrue(channel.calls.drop(from).none { it.endpoint == "session/page" &&
                 it.args.child("request")?.child("address").text("sessionId") in connection.secondWorkspaceSessionIds })
             val returning = channel.calls.size
@@ -199,7 +199,7 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
             assertTrue(returned.state.value.isDraftSession)
             assertNull(returned.state.value.activeThreadId)
             assertTrue(runtime.workspaceContext.value.containsWorkspace(one.endpoint.key))
-            assertTrue(channel.calls.drop(returning).none { it.endpoint == "session/page" })
+            assertTrue(channel.calls.drop(returning).none { it.endpoint in setOf("session/create", "session/page") })
         } finally {
             gate.complete(Unit)
         }
@@ -211,7 +211,7 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         val controller = requireNotNull(runtime.controller.value)
         awaitQuick { it.snapshot.permission?.options?.isNotEmpty() == true }
         controller.createThread()
-        awaitQuick { it.snapshot.permission?.currentPreset == preset }
+        awaitQuick { it.snapshot.permission?.options?.any { option -> option.value == preset } == true }
         runtime.selectPermissionPreset("danger-full-access").finish()
         controller.editDraft("retry")
         controller.sendDraft()
@@ -341,7 +341,7 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         val controller = requireNotNull(runtime.controller.value)
         awaitQuick { it.snapshot.permission?.options?.isNotEmpty() == true }
         controller.createThread()
-        awaitQuick { it.snapshot.permission?.currentPreset == preset }
+        awaitQuick { it.snapshot.permission?.options?.any { option -> option.value == preset } == true }
         runtime.selectPermissionPreset(preset).finish()
         controller.editDraft("retry")
         controller.sendDraft()
@@ -426,11 +426,14 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         assertTrue(controller.state.value.isDraftSession)
         assertNull(controller.state.value.activeThreadId)
         assertEquals(before, controller.state.value.threads)
-        runtime.quickControlState.value.snapshot.let { assertTrue(it.tasks.isEmpty() && it.jobs.isEmpty() && it.agentTeam == null) }
+        with(runtime.quickControlState.value.snapshot) {
+            assertTrue(tasks.isEmpty())
+            assertTrue(jobs.isEmpty())
+            assertNull(agentTeam)
+        }
         awaitDraftDefaults(backend)
         val controlReads = setOf("dsh/sessionCommands", "dsh/sessionModels", "dsh/sessionModes")
-        assertEquals(1, channel.calls.drop(beforeDraft).count { it.endpoint == creation })
-        assertTrue(channel.calls.drop(beforeDraft).none { it.endpoint in controlReads && it.args.text("sessionId") == session })
+        assertEquals(if (backend == "pi") 1 else 0, channel.calls.drop(beforeDraft).count { it.endpoint == creation })
         val selection = RemoteModelSelection(ModelKey("chosen", backend), "high")
         assertEquals("high", runtime.workspaceContext.value.models?.efforts?.get(selection.key)?.single()?.id)
         runtime.selectModel(selection).finish()
@@ -438,19 +441,18 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         withTimeout(TEST_TIMEOUT) { controller.state.first { it.catalog is Loadable.Ready } }
         val commands = (controller.state.value.catalog as Loadable.Ready).value.commands.map { it.command }
         assertTrue(commands.containsAll(if (backend == "codex") listOf("\$inspect") else listOf("\$inspect", "/inspect")))
-        val from = channel.calls.size
         controller.editDraft("first")
         controller.sendDraft()
         withTimeout(TEST_TIMEOUT) { sent.await() }
-        val calls = channel.calls.drop(from).map { it.endpoint }
+        val calls = channel.calls.drop(beforeDraft).map { it.endpoint }
         assertEquals(local(created), controller.state.value.activeThreadId)
-        assertEquals(listOf(prompt), calls.filter { it in setOf(creation, prompt) })
-        assertTrue(channel.calls.drop(from).filter { it.args.text("sessionId") == session }.none { it.endpoint in controlReads })
+        assertEquals(listOf(creation, prompt), calls.filter { it in setOf(creation, prompt) })
+        assertTrue(channel.calls.drop(beforeDraft).filter { it.args.text("sessionId") == session }.none { it.endpoint in controlReads })
         val history = channel.calls.drop(beforeDraft).filter { it.endpoint in setOf("dsh/sessionHistory", "session/page") }
         val allowed = listOf(emptyList(), if (backend == "pi") listOf(RpcCall("dsh/sessionHistory",
             obj("sessionId" to session, "backend" to "pi", "workspacePath" to "/pi", "maxMessages" to 1))) else emptyList())
         assertTrue(history.toString(), history in allowed)
-        verifyDraftWrites(backend, creation, prompt, channel.calls.drop(beforeDraft).map { it.endpoint })
+        verifyDraftWrites(backend, creation, prompt, calls)
     }
     private fun verifyDraftWrites(backend: String, creation: String, prompt: String, calls: List<String>) {
         val writes = when (backend) {
@@ -461,14 +463,12 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         writes.forEach { assertTrue(calls.indexOf(it) in (calls.indexOf(creation) + 1) until calls.indexOf(prompt)) }
     }
     private suspend fun awaitDraftDefaults(backend: String) {
-        val expected = when (backend) {
-            "harness" -> RemoteModelSelection(ModelKey("base", backend))
-            "codex" -> RemoteModelSelection(ModelKey("changed", backend), "high")
-            else -> RemoteModelSelection(ModelKey("base", backend))
-        }
+        val expected = if (backend == "codex") RemoteModelSelection(ModelKey("changed", backend), "high")
+            else RemoteModelSelection(ModelKey("base", backend))
         withTimeout(TEST_TIMEOUT) { runtime.workspaceContext.first { it.models?.selected == expected } }
         if (backend == "harness") {
-            awaitQuick { it.snapshot.permission?.currentPreset == preset }
+            awaitQuick { it.snapshot.permission?.options?.any { option -> option.value == preset } == true }
+            assertNull(runtime.quickControlState.value.snapshot.permission?.currentPreset)
             runtime.selectPermissionPreset(preset).finish()
         }
     }

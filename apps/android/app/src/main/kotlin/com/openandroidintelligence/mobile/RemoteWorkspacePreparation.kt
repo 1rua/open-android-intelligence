@@ -41,7 +41,9 @@ internal class LocalWorkspaceHandles(
     val activeThread: AtomicReference<String?>,
 ) {
     // 网络下线时旧仓储可能先退役，本地工作台仍须保留同一身份的草稿回执。
-    var draftMetadata: Pair<AssistantWorkspaceIdentity, WorkspaceMetadata>? = null
+    @Volatile var draftMetadata: Pair<AssistantWorkspaceIdentity, WorkspaceMetadata>? = null
+    // 仅记录用户明确点击的新建，欢迎页和换目录复制的文字不发起远端创建。
+    @Volatile var prepareDraftOnAttach = false
 }
 
 internal class SwappableWorkspaceHandles(

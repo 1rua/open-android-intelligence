@@ -9,6 +9,7 @@ import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.SavedFailedDraftCreation
 import com.openandroidintelligence.conversation.state.SavedSubmission
 import com.openandroidintelligence.conversation.state.WorkbenchCheckpoint
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.ACP_SESSION
@@ -36,6 +37,66 @@ class RemoteDraftWorkspaceRecoveryTest : RemoteRuntimeRedesignTestSupport() {
     private val registered = CompletableDeferred<Unit>()
     private val path = "/work/retry"
     private val message = "保留我的问题"
+
+    @Test fun `只读草稿首发失去创建回执后编辑重试不再次建会话`() = runBlocking {
+        openPrimary()
+        connection.chatReply = { method, _ ->
+            if (method == "session/create") throw RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN)
+            null
+        }
+        val controller = requireNotNull(runtime.controller.value)
+        withTimeout(TEST_TIMEOUT) { controller.state.first { it.historyHydrated } }
+        controller.createThread()
+        controller.editDraft(message)
+        controller.sendDraft()
+        withTimeout(TEST_TIMEOUT) { controller.state.first { !it.creatingThread && it.notice?.contains("RPC_TIMEOUT") == true } }
+        controller.editDraft("编辑后的问题")
+        controller.sendDraft()
+        withTimeout(TEST_TIMEOUT) { controller.state.first { !it.creatingThread && it.notice?.contains("OUTCOME_UNKNOWN") == true } }
+        val calls = connection.channel(PRIMARY).calls
+        assertEquals(1, calls.count { it.endpoint == "session/create" })
+        assertFalse(calls.any { it.endpoint == "session/prompt" })
+    }
+
+    @Test fun `离线明确新建的草稿只在上线后读取新会话默认且重连不重复预建`() = runBlocking {
+        val default = RemoteModelSelection(ModelKey("native", "pi"), "low")
+        val mode = obj("id" to "mode", "category" to "mode", "currentValue" to "review",
+            "options" to listOf(obj("value" to "review", "name" to "审核"), obj("value" to "edit", "name" to "编辑")))
+        connection.primaryCapabilities = setOf("agent.acp.v1", "agent.acp.pi.v1")
+        connection.chatReply = { method, args ->
+            when (method) {
+                "session/new" -> obj("sessionId" to "fresh", "configOptions" to listOf(mode))
+                "dsh/sessionModels" -> if (args.text("sessionId") == "fresh") obj(
+                    "default" to obj("provider" to "pi", "model" to "native", "reasoningEffort" to "low"),
+                    "groups" to listOf(obj("id" to "pi", "models" to listOf(obj("id" to "native",
+                        "reasoning" to obj("efforts" to listOf(obj("id" to "low"))))))),
+                ) else obj("groups" to emptyList<Any>())
+                else -> null
+            }
+        }
+        openPrimary("pi", ACP_SESSION)
+        val controller = requireNotNull(runtime.controller.value)
+        val old = connection.channel(PRIMARY)
+        old.close()
+        connection.emitClosure(old)
+        awaitAgent { it.phase == AgentConnectionPhase.OFFLINE }
+        controller.createThread()
+        controller.editDraft(message)
+        assertFalse(old.calls.any { it.endpoint == "session/new" })
+        runtime.reconnectInPlace().finish()
+        val first = connection.channel(PRIMARY)
+        awaitQuick { it.snapshot.permission?.currentPreset == "review" }
+        withTimeout(TEST_TIMEOUT) { runtime.workspaceContext.first { it.models?.selected == default } }
+        assertEquals(1, first.calls.count { it.endpoint == "session/new" })
+        runtime.reconnectInPlace().finish()
+        val restored = connection.channel(PRIMARY)
+        assertNotSame(first, restored)
+        withTimeout(TEST_TIMEOUT) { runtime.workspaceContext.first { it.models?.selected == default } }
+        awaitQuick { it.snapshot.permission?.currentPreset == "review" }
+        assertSame(controller, runtime.controller.value)
+        assertEquals(message, controller.state.value.draft)
+        assertFalse(restored.calls.any { it.endpoint in setOf("session/new", "session/prompt") })
+    }
 
     private fun openAt(cwd: String?) = when (cwd) {
         path -> obj("sessionId" to "retry")

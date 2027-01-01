@@ -86,8 +86,9 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
             if (backend == "opencode" && "agent.acp.opencode.archive.v1" in channel.capabilities) add(SessionCapability.ARCHIVE)
         }
     }
-    override val capabilities: Set<SessionCapability>
-        get() = permissions.capabilities(baseCapabilities)
+    override val requiresSessionForDraftOptions = true
+    override val capabilities: Set<SessionCapability> get() = permissions.capabilities(baseCapabilities)
+    internal fun restoreDraftPermission(id: String, state: SessionPermissionState) = permissions.restoreDraft(id, state)
 
     private suspend fun call(
         method: String, params: JsonValue.JObject, transfer: Boolean = false, beforeDispatch: (suspend () -> Unit)? = null,

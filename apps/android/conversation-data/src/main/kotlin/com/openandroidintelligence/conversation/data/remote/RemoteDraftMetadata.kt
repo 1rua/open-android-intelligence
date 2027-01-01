@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.conversation.remote.SessionCapability
 import com.openandroidintelligence.conversation.remote.SessionPermissionState
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcSendGuard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -12,6 +13,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 
 /** 区分目录尚未返回和确实没有会话，空工作区可走载体提供的无会话入口。 */
 internal suspend fun RemoteConversationRepository.recentSession(): RemoteSessionRow? =
@@ -19,16 +21,41 @@ internal suspend fun RemoteConversationRepository.recentSession(): RemoteSession
 
 /** 新建页保持本地可编辑。首发与目录读取共用独立创建回执，列表或历史失败均不参与。 */
 fun RemoteConversationRepository.prepareNewDraft() {
-    if (SessionCapability.CREATE !in carrier.capabilities) return
-    val request = scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
-        remoteOperation { createNativeDraft() }
+    if (!carrier.requiresSessionForDraftOptions || SessionCapability.CREATE !in carrier.capabilities) return
+    val request = PreparedDraft(DraftCreationRequest(this))
+    if (metadata.prepare(request)) request.session.start() else request.session.cancel()
+}
+
+/** 已取得发送权的请求可能仍在路上。排队期间撤销的请求才可以在新连接上重新发起。 */
+internal class DraftCreationRequest(repo: RemoteConversationRepository) {
+    @Volatile private var claimed = false
+    @Volatile var confirmed: RemoteSessionRow? = null
+        private set
+
+    val session = repo.scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
+        remoteOperation {
+            if (repo.carrier.channel.guardsTransportSend) {
+                val guard = RemoteRpcSendGuard(this@DraftCreationRequest, onClaimed = { claimed = true }, isCurrent = repo::isCurrent)
+                withContext(guard) { repo.createNativeDraft { confirmed = it } }
+            } else {
+                // 直接调用的载体没有异步认领回调，交给载体后按已派发处理。
+                claimed = true
+                repo.createNativeDraft { confirmed = it }
+            }
+        }
     }
-    if (metadata.prepare(PreparedDraft(request))) request.start() else request.cancel()
+
+    val cancelledBeforeSend get() = session.isCompleted && session.isCancelled && !claimed
 }
 
 /** 连接代次变化只使设置缓存过期，不能把已建会话当作新草稿再次创建。 */
 fun RemoteConversationRepository.restoreOpenDraft(previous: WorkspaceMetadata) {
     metadata.restoreDraftFrom(previous)
+    val draft = metadata.preparation ?: return
+    if (draft.creation.cancelledBeforeSend) return prepareNewDraft()
+    val row = draft.creation.confirmed ?: return
+    val permission = draft.permission ?: return
+    if (carrier is AcpSessionCarrier) carrier.restoreDraftPermission(row.id, permission)
 }
 
 /** 旧连接取消了创建任务时，在线重试不能假定电脑没收到创建请求。 */
@@ -37,7 +64,14 @@ internal suspend fun PreparedDraft.awaitSession(): Result<RemoteSessionRow> =
         session.await()
     } catch (cancelled: CancellationException) {
         currentCoroutineContext().ensureActive()
-        Result.failure(unconfirmedDraftCreation().apply { initCause(cancelled) })
+        val row = creation.confirmed
+        when {
+            row != null -> Result.success(row)
+            creation.cancelledBeforeSend -> Result.failure(
+                RemoteSessionException("CONNECTION_REPLACED", deliveryOutcome = RemoteDeliveryOutcome.NOT_SENT).apply { initCause(cancelled) },
+            )
+            else -> Result.failure(unconfirmedDraftCreation().apply { initCause(cancelled) })
+        }
     }
 
 internal fun unconfirmedDraftCreation() =
@@ -72,17 +106,14 @@ private suspend fun RemoteConversationRepository.prewarmPreparedModels(prepared:
     val row = prepared.awaitSession().getOrNull() ?: return
     current()
     if (prepared.models != null) return
-    val catalog = when (val source = carrier) {
-        is CodexSessionCarrier -> source.modelsForDraft(row)
-        else -> source.models(row.id)
-    }
+    val catalog = carrier.models(row.id)
     current()
     // 部分 ACP 适配器用 host-settings 表示未提供模型；没有匹配的真实选项时保持未选。
-    val reported = catalog.selected?.takeIf { selected -> catalog.models.any { it.key == selected.key } }
+    val reported = listOfNotNull(catalog.selected, row.model).firstOrNull { selected -> catalog.models.any { it.key == selected.key } }
     val current = reported?.let { selected ->
         val effort = selected.effortId ?: row.model?.takeIf { it.key == selected.key }?.effortId
         selected.copy(effortId = effort)
-    } ?: row.model
+    }
     prepared.models = catalog.copy(selected = current)
 }
 
@@ -119,20 +150,8 @@ private suspend fun RemoteConversationRepository.fillHarnessPermissionDirectory(
 private suspend fun RemoteConversationRepository.prewarmPreparedPermission(prepared: PreparedDraft) {
     val row = prepared.awaitSession().getOrNull() ?: return
     current()
-    if (prepared.permission != null) return
-    val permission = when (val source = carrier) {
-        is HarnessSessionCarrier -> readPreparedHarnessPermission(source, row.id)
-        else -> source.readQuickControlSnapshot(row.id).permission
-    }
+    if (prepared.reportedPermission != null) return
+    val permission = carrier.readQuickControlSnapshot(row.id).permission
     current()
-    prepared.permission = permission?.copy(options = permission.options.filterNot { it.displayOnly })
-}
-
-/** 预览目录不放入权限写入缓存。首发应用预选时仍由后端确认当时可用的权限。 */
-private suspend fun readPreparedHarnessPermission(source: HarnessSessionCarrier, id: String): SessionPermissionState? {
-    val reported = source.readSessionPermission(id)
-    if (reported != null && (reported.optionsReported || !reported.supported)) return reported
-    val options = source.fetchPermissionOptions()
-    if (options.isEmpty()) return reported
-    return (reported ?: SessionPermissionState(supported = true)).copy(options = options, optionsReported = true)
+    prepared.reportedPermission = permission?.copy(options = permission.options.filterNot { it.displayOnly })
 }

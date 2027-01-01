@@ -4,7 +4,6 @@ import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.remote.EndpointKey
 import com.openandroidintelligence.conversation.remote.SessionPermissionState
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -41,13 +40,15 @@ internal data class DraftSelection(
 }
 
 /** 新建页与首发共同持有同一份创建请求，目录只属于本次宿主回执。 */
-internal class PreparedDraft(val session: Deferred<Result<RemoteSessionRow>>) {
+internal class PreparedDraft(val creation: DraftCreationRequest, private val previousPermission: SessionPermissionState? = null) {
+    val session get() = creation.session
     @Volatile var models: RemoteModelCatalog? = null
-    @Volatile var permission: SessionPermissionState? = null
+    @Volatile var reportedPermission: SessionPermissionState? = null
+    val permission get() = reportedPermission ?: previousPermission
 
     @OptIn(ExperimentalCoroutinesApi::class)
     fun wasRejected(): Boolean {
-        if (!session.isCompleted || session.isCancelled) return false
+        if (!session.isCompleted || session.isCancelled) return creation.cancelledBeforeSend
         return session.getCompleted().exceptionOrNull()?.creationRejected() == true
     }
 }
@@ -98,7 +99,7 @@ class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcC
         if (previous === this) return
         val old = previous.draft.value
         if (old.creating) return
-        val prepared = old.preparation?.let { PreparedDraft(it.session) }
+        val prepared = old.preparation?.let { PreparedDraft(it.creation, it.permission) }
         draft.update { current ->
             if (current.hasChoice || current.creating || current.preparation != null || current.creationId != null) current
             else old.copy(revision = current.revision + 1, preparation = prepared)
@@ -108,7 +109,7 @@ class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcC
     internal fun prepare(request: PreparedDraft): Boolean {
         while (true) {
             val selection = draft.value
-            if (selection.creating || selection.creationId != null || selection.preparation != null) return false
+            if (selection.creating || selection.creationId != null || selection.preparation?.creation?.cancelledBeforeSend == false) return false
             if (draft.compareAndSet(selection, selection.copy(preparation = request))) return true
         }
     }
@@ -147,7 +148,7 @@ class WorkspaceMetadata internal constructor(internal val connection: RemoteRpcC
         }
 
     val hasDraftPermissionDirectory: Boolean
-        get() = preparation?.let { it.permission != null } ?: (permissionState.value != null)
+        get() = preparation?.let { it.reportedPermission != null } ?: (permissionState.value != null)
 
     val creatingDraft: Boolean get() = draft.value.creating
 

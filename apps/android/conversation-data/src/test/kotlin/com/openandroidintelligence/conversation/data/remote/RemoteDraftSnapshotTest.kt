@@ -33,6 +33,7 @@ class RemoteDraftSnapshotTest : RemoteRepositoryFixture() {
     private var beforeReceipt: suspend (String) -> Unit = {}
     private var reject = false
     private val host = object : RemoteSessionCarrier by base {
+        override val requiresSessionForDraftOptions = true
         override fun commandAnnouncements(workspace: RemoteWorkspace) = announcements
         override suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow {
             if (reject) throw RemoteRpcException("CREATE_REJECTED", RemoteDeliveryOutcome.REJECTED)
@@ -105,6 +106,29 @@ class RemoteDraftSnapshotTest : RemoteRepositoryFixture() {
             first.prepareNewDraft()
             assertEquals("RESPONSE_LOST", (first.draftCreationFailure() as RemoteRpcException).code)
             requireNotNull(first.captureDraftCreationSettings("first")).invoke()
+        } finally {
+            first.close()
+        }
+        beforeReceipt = {}
+        val restored = repository()
+        try {
+            val failure = assertFailsWith<RemoteSessionException> { restored.createIsolatedConversation(scope, "first") }
+            assertEquals(RemoteDeliveryOutcome.UNKNOWN, failure.deliveryOutcome)
+            assertEquals(1, creations)
+            assertTrue(base.prompts.isEmpty())
+        } finally {
+            restored.close()
+        }
+    }
+
+    @Test fun `只读草稿首发创建回执丢失时不能以相同创建号再次建会话`() = runTest {
+        val first = repository()
+        try {
+            first.metadata.rememberPermission(testPermissionCatalog())
+            first.metadata.selectDraftPermission("workspace-write")
+            first.captureDraftCreationSettings("first")
+            beforeReceipt = { throw RemoteRpcException("RESPONSE_LOST", RemoteDeliveryOutcome.UNKNOWN) }
+            assertFailsWith<RemoteRpcException> { first.createConversation(scope, "first") }
         } finally {
             first.close()
         }
