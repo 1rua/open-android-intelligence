@@ -15,9 +15,14 @@ def verify_archive(tmp_path, events, *, fail=False):
     """只替换外部 Host 插件，按正式命令读取报告并检查进程返回值。"""
     plugin = tmp_path / "host.mjs"
     plugin.write_text("""
+import { statSync } from 'node:fs'
 export class IdentityStore {}
 export const resolveConfig = config => config
 export class HostPluginRuntime {
+  constructor(config) {
+    const folder = config.acp.backends[0].cwd
+    if ((statSync(folder).mode & 0o777) !== 0o700) throw new Error('身份目录权限错误')
+  }
   async start() {}
   async close() {}
   acpStatus() { return {state: 'ready'} }
@@ -32,7 +37,7 @@ export class HostPluginRuntime {
         {"name": "从历史列表重新打开本轮会话", "target_desc": "BySemantics(tag='workspace-thread:test:remote_c2Vzc2lvbg')"},
     ]
     (tmp_path / "report.json").write_text(json.dumps({"steps": steps}), encoding="utf-8")
-    env = dict(os.environ, OAI_E2E_HOST_PLUGIN=str(plugin), CHECK_EVENTS=json.dumps(events),
+    env = dict(os.environ, TMPDIR=str(tmp_path), OAI_E2E_HOST_PLUGIN=str(plugin), CHECK_EVENTS=json.dumps(events),
                CHECK_FAILURE="yes" if fail else "")
     command = Path(__file__).with_name("verify_agent_history.mjs")
     return subprocess.run(["node", command, "pi", tmp_path], capture_output=True, text=True, env=env, timeout=10)

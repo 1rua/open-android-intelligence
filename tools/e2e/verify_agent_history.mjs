@@ -1,17 +1,29 @@
 // 以第二个真实 Host 从原生会话库只读回查同一编号，不借用手机缓存内容。
-import { mkdir, mkdtemp, readFile, rename, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, rename, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const names = ['pi', 'opencode', 'antigravity', 'hermes', 'codex', 'cursor', 'claude', 'kimi']
 const [backend, folder] = process.argv.slice(2)
-const work = fileURLToPath(new URL('../../.worktrees/', import.meta.url))
-const trash = join(work, 'trash')
 let stage = '检查验收配置'
 
 // 只有脚本自己生成的诊断可以直接输出，外部异常可能含凭据和会话正文。
 class CheckFailure extends Error {}
+
+async function privateArchiveDirectory() {
+  // 部分共享挂载忽略目录权限。必须在写入 Host 身份前确认回收区仅当前用户可访问。
+  const local = fileURLToPath(new URL('../../.worktrees/trash/', import.meta.url))
+  for (const trash of [local, join(tmpdir(), 'open-android-intelligence-trash')]) {
+    await mkdir(trash, { recursive: true, mode: 0o700 })
+    const info = await lstat(trash)
+    if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o777) !== 0o700) continue
+    const directory = await mkdtemp(join(trash, 'oai-archive-'))
+    if (((await lstat(directory)).mode & 0o777) === 0o700) return { directory, trash }
+  }
+  throw new CheckFailure('找不到仅当前用户可读写的验收回收目录')
+}
 
 async function readScenario() {
   if (!names.includes(backend) || !folder) throw new CheckFailure('请提供助手标识和本轮报告目录')
@@ -80,8 +92,7 @@ async function verify() {
   stage = '读取测试报告'
   const { sessionId, tests } = await readScenario()
   stage = '启动只读验收电脑'
-  await mkdir(trash, { recursive: true, mode: 0o700 })
-  const directory = await mkdtemp(join(work, 'oai-archive-'))
+  const { directory, trash } = await privateArchiveDirectory()
   try {
     const events = await readHistory(plugin, directory, sessionId)
     stage = '核对并保存问答顺序'
@@ -91,7 +102,7 @@ async function verify() {
     if (!result.passed) process.exitCode = 1
   } finally {
     // 保留隔离的临时身份供人工复核，退出后不再作为活动工作区。
-    await rename(directory, join(trash, basename(directory)))
+    await rename(directory, join(trash, 'closed-' + basename(directory)))
   }
 }
 
