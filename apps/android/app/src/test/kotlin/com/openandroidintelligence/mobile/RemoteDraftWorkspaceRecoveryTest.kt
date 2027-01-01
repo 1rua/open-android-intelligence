@@ -3,6 +3,7 @@ package com.openandroidintelligence.mobile
 import android.app.Application
 import com.openandroidintelligence.conversation.components.noticeText
 import com.openandroidintelligence.conversation.data.remote.RemoteModelSelection
+import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.remote.ModelKey
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.state.Loadable
@@ -37,6 +38,57 @@ class RemoteDraftWorkspaceRecoveryTest : RemoteRuntimeRedesignTestSupport() {
     private val registered = CompletableDeferred<Unit>()
     private val path = "/work/retry"
     private val message = "保留我的问题"
+
+    @Config(sdk = [35])
+    @Test fun `同页创建被拒后改选只读并重发不沿用旧的读写权限`() = runBlocking {
+        val firstCreate = CompletableDeferred<Unit>()
+        val presets = listOf("read-only", "workspace-write")
+        connection.harnessPermissionProjection = { current ->
+            obj("currentValue" to current, "options" to presets.map { obj("value" to it, "name" to it) })
+        }
+        connection.chatReply = { method, _ ->
+            when (method) {
+                "session/create" -> if (firstCreate.complete(Unit)) {
+                    obj("ok" to false, "error" to obj("code" to "CREATE_REJECTED"))
+                } else {
+                    obj("sessionId" to "retry")
+                }
+                "session/prompt" -> obj("accepted" to true).also { sent.complete(Unit) }
+                else -> null
+            }
+        }
+        openPrimary()
+        val controller = requireNotNull(runtime.controller.value)
+        controller.createThread()
+        // 等待空白草稿自己的权限目录，已有会话的选项不能证明此时可预选。
+        awaitQuick { state ->
+            state.conversationId == null && state.snapshot.permission?.options
+                ?.filterNot { it.displayOnly }?.map { it.value } == presets
+        }
+        assertTrue(controller.state.value.isDraftSession)
+        runtime.selectPermissionPreset("workspace-write").finish()
+        assertEquals("workspace-write", runtime.quickControlState.value.snapshot.permission?.currentPreset)
+        controller.editDraft("retry")
+        assertTrue("工作台应受理首次发送", controller.enqueueDraft() != null)
+        val rejected = withTimeout(TEST_TIMEOUT) { controller.state.first { it.composer == ComposerState.FAILED } }
+        assertTrue("宿主应收到创建请求", firstCreate.isCompleted)
+        assertEquals("SEND_FAILED:CREATE_REJECTED", rejected.notice)
+        assertTrue(rejected.isDraftSession)
+        assertFalse(rejected.creatingThread)
+        assertEquals("retry", rejected.draft)
+
+        runtime.selectPermissionPreset("read-only").finish()
+        controller.editDraft("编辑后重发")
+        assertEquals("read-only", runtime.quickControlState.value.snapshot.permission?.currentPreset)
+        assertTrue("工作台应受理编辑后的发送", controller.enqueueDraft() != null)
+        withTimeout(TEST_TIMEOUT) { sent.await() }
+        val calls = connection.channel(PRIMARY).calls
+        val writes = calls.filter { it.endpoint in setOf("session/create", "commands/execute", "session/prompt") }
+        assertEquals(listOf("session/create", "session/create", "commands/execute", "session/prompt"), writes.map { it.endpoint })
+        val permission = writes.single { it.endpoint == "commands/execute" }
+        assertEquals("retry", permission.args.text("agentId"))
+        assertEquals("/permission read-only", permission.args.text("line"))
+    }
 
     @Test fun `只读草稿首发失去创建回执后编辑重试不再次建会话`() = runBlocking {
         openPrimary()

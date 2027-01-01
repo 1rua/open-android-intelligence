@@ -40,7 +40,11 @@ class RemoteSessionDeliveryIntegrationTest : RemoteSessionDeliveryTestSupport() 
         val conversation = RemoteLocalIds.encode(HERMES_SESSION_ID)
         assertTrue(controller.state.value.isDraftSession)
         assertNull(controller.state.value.activeThreadId)
-        assertTrue(account.calls.none { it.method == "session/new" })
+        // Hermes 必须先拿到新会话才能查询默认项。等待该次预建，首发只可复用这一个会话。
+        withTimeout(5_000) {
+            while (account.calls.none { it.method == "session/new" }) delay(10)
+        }
+        assertTrue(account.calls.none { it.method == "session/prompt" })
 
         val draft = "请回复一条测试消息"
         controller.editDraft(draft)

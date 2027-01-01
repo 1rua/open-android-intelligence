@@ -4,7 +4,6 @@ import android.app.Application
 import com.openandroidintelligence.conversation.remote.SessionTaskStatus
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
-import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcDiagnostic
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
@@ -27,7 +26,6 @@ import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.obj
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.text
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.todos
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -42,39 +40,6 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport() {
-    @Test fun `同页创建被拒后改选只读并重发不沿用旧的读写权限`() = verifyRetry("workspace-write", "CREATE_REJECTED")
-
-    private fun verifyRetry(initial: String, error: String) = runBlocking {
-        val failed = CompletableDeferred<Unit>()
-        val sent = CompletableDeferred<Unit>()
-        connection.harnessPermissionProjection = { current -> obj("currentValue" to current, "options" to
-            listOf("read-only", "workspace-write").map { obj("value" to it, "name" to it) }) }
-        connection.chatReply = { method, _ -> when (method) {
-            "session/create" -> {
-                if (failed.complete(Unit)) throw RemoteRpcException(error, RemoteDeliveryOutcome.REJECTED)
-                obj("sessionId" to "retry")
-            }
-            "session/prompt" -> obj("accepted" to true).also { sent.complete(Unit) }
-            else -> null
-        } }
-        openPrimary()
-        awaitQuick { it.snapshot.permission?.options?.any { option -> option.value == "read-only" } == true }
-        val controller = requireNotNull(runtime.controller.value)
-        controller.createThread()
-        runtime.selectPermissionPreset(initial).finish()
-        controller.editDraft("retry")
-        controller.sendDraft()
-        withTimeout(TEST_TIMEOUT) { failed.await(); controller.state.first { it.draft == "retry" && !it.creatingThread } }
-        if (initial != "read-only") runtime.selectPermissionPreset("read-only").finish()
-        controller.editDraft("编辑后重发")
-        assertEquals("read-only", runtime.quickControlState.value.snapshot.permission?.currentPreset)
-        controller.sendDraft()
-        withTimeout(TEST_TIMEOUT) { sent.await() }
-        val calls = connection.channel(PRIMARY).calls
-        assertEquals("/permission read-only", calls.single { it.endpoint == "commands/execute" }.args.text("line"))
-        assertTrue(calls.indexOfFirst { it.endpoint == "commands/execute" } < calls.indexOfFirst { it.endpoint == "session/prompt" })
-    }
-
     @Test fun `按宿主能力动态发现真实后端并排除协议扩展和保留名`(): Unit = runBlocking {
         val valid = listOf("cursor", "antigravity", "pi", "opencode", "claude", "hermes", "kimi", "New_1", "x".repeat(32))
         val invalid = listOf("codex", "HARNESS", "acp", "constructor", "toString", "valueOf", "hasOwnProperty",
