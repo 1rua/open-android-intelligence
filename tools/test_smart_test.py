@@ -320,6 +320,22 @@ def test_pure_android_kotlin_edit_does_not_trigger_python_ci_planning_tests_loca
     assert not any("pytest" in command for command in commands)
 
 
+def test_agent_acceptance_checks_run_locally_and_in_both_ci_workflows():
+    """验收脚本自身的断言要在日常门禁执行，不需要连接手机或模型。"""
+    runner = load_runner()
+    commands = []
+    runner.run_command = lambda command, **kwargs: commands.append(command) or 0
+    assert runner.execute_strategy("fast", runner.analyze_impact(["tools/e2e/real_agent.py"])) == 0
+    plans = {"tools/smart-test.py": [" ".join(command) for command in commands]}
+    for workflow in ("remote-client.yml", "ci.yml"):
+        config = yaml.safe_load((REPO_ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8"))
+        plans[workflow] = [step.get("run", "") for job in config["jobs"].values() for step in job.get("steps", [])]
+    for source, steps in plans.items():
+        tests = {token for step in steps if "-m pytest" in step for token in step.split()}
+        for suite in ("tools/e2e/test_real_agent.py", "tools/e2e/test_streaming_acceptance.py"):
+            assert suite in tests, f"{source} 的 pytest 命令漏选 {suite}"
+
+
 def test_pr_combines_full_and_targeted_play_but_keeps_fast_and_release_costs():
     runner = load_runner()
     source = "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/"

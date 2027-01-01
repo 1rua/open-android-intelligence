@@ -78,7 +78,11 @@ class RealChat(ChatScreen):
                 (self.WORKBENCH_ROOT, destination, home.HOST_ANY_CLICKABLE), timeout=40,
             )
         if found == home.HOST_ANY_CLICKABLE:
-            self.click(found, "连接独立测试电脑")
+            tag = self.ctx.wait.wait_for_predicate(
+                "找到指定的验收电脑",
+                lambda roots: real_controls.named_option(roots, home.HOST_ANY_CLICKABLE, self.host), timeout=35,
+            )
+            self.click(BySemantics(tag=tag, enabled=True), "连接独立测试电脑")
             found, _ = home._wait_any_dismissing_permissions((self.WORKBENCH_ROOT, destination), timeout=40)
         if found == destination:
             self.click(found, f"进入 {agent} 会话")
@@ -105,7 +109,9 @@ class RealChat(ChatScreen):
 
         target = BySemantics(tag=f"drawer-agent-option:{agent}")
         option = self.assert_visible(target, f"确认 {agent} 可用")
-        if option.enabled and not option.selected:
+        if not option.enabled:
+            raise AssertionError(f"验收助手 {agent} 当前不可用，已阻止发送")
+        if not option.selected:
             self.click(target, f"选择 {agent}")
             self.wait_visible(self.OPEN_DRAWER_BUTTON, timeout=36)
         else:
@@ -199,12 +205,16 @@ class RealChat(ChatScreen):
 
     @staticmethod
     def model_row(roots, model):
-        for node in find_nodes(roots, BySemantics(tag_prefix="unified_composer_model_option_")):
-            if node.tag.split("_option_", 1)[-1].endswith(model):
-                return BySemantics(tag=node.tag)
-        if find_nodes(roots, BySemantics(text=model)):
-            return BySemantics(text=model)
-        return None
+        prefix = "unified_composer_model_option_"
+        options = BySemantics(tag_prefix=prefix, clickable=True, enabled=True)
+        rows = find_nodes(roots, options)
+        # 先找完整标识，省略提供方时只接受唯一的模型或菜单名称。
+        exact = [row.tag for row in rows if row.tag == prefix + model]
+        matches = exact or [row.tag for row in rows if row.tag.removeprefix(prefix).endswith("/" + model)]
+        if len(matches) > 1:
+            raise AssertionError("模型标识有歧义，请指定提供方和模型名")
+        tag = matches[0] if matches else real_controls.named_option(roots, options, model)
+        return BySemantics(tag=tag, enabled=True) if tag else None
 
     def send_once(self):
         nonce = str(time.time_ns())[-8:]
@@ -389,22 +399,12 @@ def switch_during_disconnect(chat):
     next_agent = "pi" if chat.agent != "pi" else "antigravity"
     other_host = chat.ctx.auth.host_name + "B"
     with temporary_outage(chat):
-        chat.ensure_drawer()
-        chat.click(chat.AGENTS, "在通道中断时展开助手菜单")
-        chat.assert_visible(BySemantics(tag=f"drawer-agent-option:{next_agent}", enabled=True), "目标助手仍可点选")
-        chat.snapshot("offline-agents")
-        chat.click(chat.AGENTS, "收起助手菜单")
-        chat.click(chat.HOSTS, "在通道中断时展开电脑菜单")
-        chat.assert_visible(BySemantics(text=other_host, enabled=True), "第二台验收电脑仍在列表中")
-        chat.ctx.wait.wait_for_predicate("目标电脑可以点选", lambda roots: any(
-            child.text == other_host for item in find_nodes(
-                roots, BySemantics(tag_prefix="drawer-host-option:", enabled=True)
-            ) for child in item.flatten()
-        ))
-        chat.snapshot("offline-hosts")
-        chat.click(chat.HOSTS, "收起电脑菜单")
+        real_controls.inspect_offline_choices(chat, next_agent, other_host)
+    chat.assert_visible(BySemantics(text_contains="Relay"), "确认原电脑已重连再选择助手", timeout=65)
     chat.switch_agent(next_agent)
     real_controls.select_host(chat, other_host)
+    # 第二台验收电脑只启用 Pi，切换后从界面确认其实际助手。
+    chat.switch_agent("pi")
     chat.prepare("second-host-default")
     chat.send_once()
     real_controls.select_host(chat, chat.ctx.auth.host_name)

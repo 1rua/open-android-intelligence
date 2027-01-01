@@ -52,9 +52,17 @@ def check_previous_reply(bubbles, previous, top):
 
 def ready_label(roots, selector):
     # 菜单可能先拿到可选目录，当前会话的选中值稍后才到。
-    placeholders = {"选择模型", "Select model", "思考强度", "Reasoning effort", "权限", "Permissions", "跟随后端默认"}
-    return next((n.text for node in find_nodes(roots, selector) for n in node.flatten()
-                 if n.text and n.text not in placeholders), None)
+    placeholders = {"选择模型", "Select model", "思考强度", "Reasoning effort", "权限", "Permissions",
+                    "跟随后端默认", "Follow backend default"}
+    labels = (n.text.strip() for node in find_nodes(roots, selector) for n in node.flatten())
+    return next((label for label in labels if label and label not in placeholders), None)
+
+
+def named_option(roots, selector, label):
+    """只点击指定列表中名称完全匹配且唯一的可用行，兼容文字在子节点上的菜单。"""
+    matches = [node.tag for node in find_nodes(roots, selector)
+               if node.enabled and any(child.text == label for child in node.flatten())]
+    return matches[0] if len(matches) == 1 else None
 
 
 def row_in_view(row, browser, footer):
@@ -152,7 +160,11 @@ def switch_choice(chat, selector, prefix, name, restore=True):
     check_selection(chat, selector, label, name)
     if restore:
         chat.click(selector, f"重开{name}列表")
-        chat.click(BySemantics(text=current), f"切回初始{name}")
+        options = BySemantics(tag_prefix=prefix, clickable=True)
+        original = chat.ctx.wait.wait_for_predicate(
+            f"找到初始{name}选项", lambda roots: named_option(roots, options, current),
+        )
+        chat.click(BySemantics(tag=original, enabled=True), f"切回初始{name}")
         check_selection(chat, selector, current, name)
 
 
@@ -189,13 +201,10 @@ def select_host(chat, host):
     chat.click(chat.HOSTS, "展开电脑列表")
     chat.click(BySemantics(tag="drawer-host-refresh"), "刷新电脑列表")
 
-    def find_host(roots):
-        for node in find_nodes(roots, BySemantics(tag_prefix="drawer-host-option:", enabled=True)):
-            if any(child.text == host for child in node.flatten()):
-                return node.tag
-        return None
-
-    tag = chat.ctx.wait.wait_for_predicate("等到第二台验收电脑在线", find_host, timeout=18)
+    options = BySemantics(tag_prefix="drawer-host-option:")
+    tag = chat.ctx.wait.wait_for_predicate(
+        "等到指定验收电脑在线", lambda roots: named_option(roots, options, host), timeout=18,
+    )
     chat.click(BySemantics(tag=tag), f"切换到 {host}")
     chat.wait_visible(chat.OPEN_DRAWER_BUTTON, timeout=35)
     chat.ensure_drawer()
@@ -205,3 +214,21 @@ def select_host(chat, host):
         ), timeout=30,
     )
     chat.host = host
+
+
+def inspect_offline_choices(chat, next_agent, other_host):
+    chat.ensure_drawer()
+    chat.click(chat.AGENTS, "在通道中断时展开助手菜单")
+    chat.assert_visible(BySemantics(tag=f"drawer-agent-option:{next_agent}", enabled=True), "目标助手仍可点选")
+    chat.snapshot("offline-agents")
+    chat.click(chat.AGENTS, "收起助手菜单")
+    chat.click(chat.HOSTS, "在通道中断时展开电脑菜单")
+    chat.assert_visible(BySemantics(text=other_host, enabled=True), "第二台验收电脑仍在列表中")
+    chat.ctx.wait.wait_for_predicate("目标电脑可以点选", lambda roots: any(
+        child.text == other_host for item in find_nodes(
+            roots, BySemantics(tag_prefix="drawer-host-option:", enabled=True)
+        ) for child in item.flatten()
+    ))
+    chat.snapshot("offline-hosts")
+    chat.click(chat.HOSTS, "收起电脑菜单")
+    chat.click(chat.DRAWER_CLOSE_BUTTON, "收起侧栏查看连接状态")

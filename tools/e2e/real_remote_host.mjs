@@ -1,7 +1,8 @@
 // 本机专用验收环境。只接入用户显式选择的官方 Host 插件，服务端沿用仓库固定版本。
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { appendFile, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { appendFileSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -26,7 +27,8 @@ function logger(host) {
     const end = event === 'ACP prompt finished'
     if (!end && !data?.code && !data?.method) return
     const row = { at: Date.now(), host, method: data?.method, code: data?.code, stop: data?.stopReason }
-    void appendFile(events, JSON.stringify(row) + '\n', { mode: 0o600 })
+    // 测试驱动在下一步按字节位置核对请求，回调返回时必须已经能读到完整记录。
+    appendFileSync(events, JSON.stringify(row) + '\n', { mode: 0o600 })
   }
   return { debug: log, info: log, warn: log, error: log }
 }
@@ -61,10 +63,31 @@ const server = spawn(process.execPath, ['--experimental-vm-modules', 'tools/remo
 })
 const lines = createInterface({ input: server.stdout })
 const input = createInterface({ input: process.stdin })
+const stopped = once(server, 'close')
+const finished = once(input, 'close')
+input.on('line', key => { if (key === 'q') input.close() })
 process.once('SIGTERM', () => input.close())
 process.once('SIGINT', () => input.close())
+
+async function stopServer() {
+  server.stdin.end()
+  // 先让服务自行保存并退出。超时只终止本次启动的子进程，并明确报告异常退出。
+  const timeout = setTimeout(() => server.kill('SIGTERM'), 10_000)
+  const force = setTimeout(() => server.kill('SIGKILL'), 15_000)
+  try {
+    const [code] = await stopped
+    if (code !== 0) throw new Error('验收服务未正常退出')
+  } finally {
+    clearTimeout(timeout)
+    clearTimeout(force)
+  }
+}
+
 try {
-  const [line] = await once(lines, 'line', { signal: AbortSignal.timeout(30000) })
+  const [line] = await Promise.race([
+    once(lines, 'line', { signal: AbortSignal.timeout(30000) }),
+    stopped.then(() => { throw new Error('验收服务在准备就绪前退出') }),
+  ])
   const { origin, account, password } = JSON.parse(line)
   const credentials = { origin, account, password }
   await boot(credentials, name, ['pi', 'opencode', 'antigravity', 'hermes'])
@@ -73,11 +96,10 @@ try {
   await writeFile(output, JSON.stringify({ ...credentials, host: name, events }), { mode: 0o600 })
   console.log('OAI_E2E_REAL_CONFIG=' + output)
   console.log('输入 q 停止验收服务')
-  for await (const key of input) {
-    if (key === 'q') break
-  }
+  await Promise.race([finished, stopped.then(() => { throw new Error('验收服务意外退出') })])
 } finally {
   input.close()
-  await Promise.allSettled(running.map(host => host.close()))
-  server.stdin.end()
+  const results = await Promise.allSettled(running.map(async host => host.close()))
+  await stopServer()
+  if (results.some(result => result.status === 'rejected')) throw new Error('验收电脑未正常关闭')
 }
