@@ -12,15 +12,25 @@ let stage = '检查验收配置'
 // 只有脚本自己生成的诊断可以直接输出，外部异常可能含凭据和会话正文。
 class CheckFailure extends Error {}
 
+async function isPrivateDirectory(path) {
+  const info = await lstat(path)
+  return info.isDirectory() && info.uid === process.getuid() && (info.mode & 0o777) === 0o700
+}
+
 async function privateArchiveDirectory() {
   // 部分共享挂载忽略目录权限。必须在写入 Host 身份前确认回收区仅当前用户可访问。
-  const local = fileURLToPath(new URL('../../.worktrees/trash/', import.meta.url))
+  const local = fileURLToPath(new URL('../../.worktrees/trash', import.meta.url))
+  const unavailable = new Set(['EACCES', 'EPERM', 'EROFS', 'ENOENT', 'ENOTDIR', 'EEXIST', 'ELOOP', 'ENOSPC', 'EDQUOT'])
   for (const trash of [local, join(tmpdir(), 'open-android-intelligence-trash')]) {
-    await mkdir(trash, { recursive: true, mode: 0o700 })
-    const info = await lstat(trash)
-    if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o777) !== 0o700) continue
-    const directory = await mkdtemp(join(trash, 'oai-archive-'))
-    if (((await lstat(directory)).mode & 0o777) === 0o700) return { directory, trash }
+    try {
+      await mkdir(trash, { recursive: true, mode: 0o700 })
+      if (!await isPrivateDirectory(trash)) continue
+      const directory = await mkdtemp(join(trash, 'oai-archive-'))
+      if (await isPrivateDirectory(directory)) return { directory, trash }
+    } catch (failure) {
+      // 目录因路径、权限或存储空间不可用时，尝试下一个受保护的回收位置。
+      if (!unavailable.has(failure?.code)) throw failure
+    }
   }
   throw new CheckFailure('找不到仅当前用户可读写的验收回收目录')
 }

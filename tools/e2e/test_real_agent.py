@@ -11,7 +11,7 @@ import pytest
 from tools.e2e import run as cli
 
 
-def verify_archive(tmp_path, events, *, fail=False):
+def verify_archive(tmp_path, events, *, fail=False, block_local=False):
     """只替换外部 Host 插件，按正式命令读取报告并检查进程返回值。"""
     plugin = tmp_path / "host.mjs"
     plugin.write_text("""
@@ -39,11 +39,16 @@ export class HostPluginRuntime {
     (tmp_path / "report.json").write_text(json.dumps({"steps": steps}), encoding="utf-8")
     env = dict(os.environ, TMPDIR=str(tmp_path), OAI_E2E_HOST_PLUGIN=str(plugin), CHECK_EVENTS=json.dumps(events),
                CHECK_FAILURE="yes" if fail else "")
-    command = Path(__file__).with_name("verify_agent_history.mjs")
+    command = tmp_path / "tools/e2e/verify_agent_history.mjs"
+    command.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(Path(__file__).with_name(command.name), command)
+    if block_local:
+        (tmp_path / ".worktrees").write_text("private local path", encoding="utf-8")
     return subprocess.run(["node", command, "pi", tmp_path], capture_output=True, text=True, env=env, timeout=10)
 
 
-def test_archive_skips_tool_only_frames_without_hiding_duplicate_replies(tmp_path):
+@pytest.mark.parametrize("block_local", [False, True])
+def test_archive_skips_tool_only_frames_without_hiding_duplicate_replies(tmp_path, block_local):
     def event(role, content):
         return {"event": {"data": {"message": {"role": role, "content": content}}}}
 
@@ -52,10 +57,10 @@ def test_archive_skips_tool_only_frames_without_hiding_duplicate_replies(tmp_pat
         event("assistant", [{"type": "tool_call"}]), event("assistant", None),
         event("assistant", [{"type": "text", "text": "OK123"}]),
     ]
-    checked = verify_archive(tmp_path, records)
+    checked = verify_archive(tmp_path, records, block_local=block_local)
     assert checked.returncode == 0, checked.stderr
     assert json.loads((tmp_path / "archive.json").read_text())["observed"] == 2
-    repeated = verify_archive(tmp_path, [*records, records[-1]])
+    repeated = verify_archive(tmp_path, [*records, records[-1]], block_local=block_local)
     assert repeated.returncode != 0
     assert not json.loads((tmp_path / "archive.json").read_text())["passed"]
 
@@ -65,6 +70,14 @@ def test_archive_failure_names_the_phase_without_external_error_text(tmp_path):
     assert failure.returncode != 0
     assert "读取原生历史" in failure.stderr
     assert "undefined" not in failure.stderr and "private upstream details" not in failure.stderr
+
+
+def test_archive_reports_when_both_private_recovery_directories_are_unavailable(tmp_path):
+    (tmp_path / "open-android-intelligence-trash").write_text("private fallback path", encoding="utf-8")
+    failure = verify_archive(tmp_path, [], block_local=True)
+    assert failure.returncode == 1
+    assert failure.stderr.strip() == "只读复核失败 启动只读验收电脑 找不到仅当前用户可读写的验收回收目录"
+    assert not (tmp_path / "archive.json").exists()
 
 
 def test_host_log_is_readable_before_the_next_call_and_server_shuts_down(tmp_path):
