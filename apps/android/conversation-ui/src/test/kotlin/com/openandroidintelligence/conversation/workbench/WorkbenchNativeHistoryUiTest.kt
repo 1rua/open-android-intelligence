@@ -76,10 +76,13 @@ class WorkbenchNativeHistoryUiTest {
 
     @Test
     fun `电脑上的 Hermes 返回错误时能看到原因并在原会话重试`() {
-        repository.replies[HISTORY] = Result.failure(IllegalStateException("HERMES_UPSTREAM_ERROR"))
+        repository.replies[HISTORY] = Result.failure(ConversationHistoryFailureException(
+            ConversationFailure(ConversationFailureOrigin.REMOTE, "HERMES_UPSTREAM_ERROR", message = PRIVATE_DIAGNOSTIC),
+        ))
         showWorkbench()
         open(HISTORY)
         compose.onNodeWithText("电脑上的 Hermes 未能打开这段会话。").assertIsDisplayed()
+        compose.onNodeWithText(PRIVATE_DIAGNOSTIC, substring = true).assertDoesNotExist()
         compose.runOnIdle { repository.replies[HISTORY] = Result.success(historyPage()) }
         compose.onNodeWithText("重试").performClick()
         assertHistoryVisible()

@@ -708,4 +708,24 @@
     <string name="conv_agent_internal_error">电脑端处理失败。请检查助手状态和会话目录，再决定是否重试。</string>
     <string name="conv_agent_question_record">提问记录 · 仅供查看</string>
     <string name="conv_agent_question_multiple">可多选</string>
+
+    <!-- 会话创建、模型目录及消息投递失败。 -->
+    <string name="conv_send_disconnected">发送时与电脑的连接中断了。</string>
+    <string name="conv_send_timed_out">发送超时，电脑没有返回结果。</string>
+    <string name="conv_send_no_result">电脑没有返回发送结果。</string>
+    <!-- 发送引导之前，原任务已切换或已结束。 -->
+    <string name="conv_steer_task_changed">当前任务已切换，这条引导没有发出。</string>
+    <string name="conv_steer_task_ended">没有正在运行的任务，这条引导没有发出。</string>
+
+    <string name="conv_catalog_missing">电脑未能提供模型列表。</string>
+    <string name="conv_create_no_receipt">电脑没有返回新会话编号。</string>
+    <string name="conv_create_pi_upstream">电脑上的 Pi 未能创建会话。</string>
+    <string name="conv_create_hermes_upstream">电脑上的 Hermes 未能创建会话。</string>
+    <string name="conv_create_opencode_upstream">电脑上的 OpenCode 未能创建会话。</string>
+    <!-- 投递结果未明时，明确哪些操作可以安全执行。 -->
+    <string name="conv_send_batch_deleted">原批次含已删除消息，只能查询其余成员，禁止重发</string>
+    <string name="conv_send_batch_accepted">原批次已有受理或删除事实，请重新查询确认</string>
+    <string name="conv_send_retry_batch">请确认并查询待处理批次</string>
+    <string name="conv_send_retry_message">点击发送可查询并重试原消息</string>
+    <string name="conv_attachment_delivery_unconfirmed">附件的发送结果尚未确认。只保留原附件，清空文字后点发送可核对原消息。发送新内容前请移除这些附件。</string>
 </resources>

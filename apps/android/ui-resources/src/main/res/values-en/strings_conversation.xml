@@ -126,4 +126,23 @@
     <string name="conv_browser_menu_delete">Delete conversation</string>
     <string name="conv_browser_agent_busy_action_hint">You can archive or delete when the task finishes</string>
     <string name="conv_browser_agent_busy_single_action_hint">Available when the task finishes</string>
+
+    <!-- 会话创建、模型目录及消息投递失败。 -->
+    <string name="conv_send_disconnected">The connection to your computer dropped while sending.</string>
+    <string name="conv_send_timed_out">Sending timed out before your computer responded.</string>
+    <string name="conv_send_no_result">Your computer didn’t return a send result.</string>
+
+    <string name="conv_catalog_missing">Your computer couldn’t provide a model list.</string>
+    <string name="conv_create_no_receipt">Your computer didn’t return a new conversation ID.</string>
+    <string name="conv_create_pi_upstream">Pi on your computer couldn’t create a conversation.</string>
+    <string name="conv_create_hermes_upstream">Hermes on your computer couldn’t create a conversation.</string>
+    <string name="conv_create_opencode_upstream">OpenCode on your computer couldn’t create a conversation.</string>
+    <string name="conv_steer_task_changed">The task changed. Your guidance was not sent.</string>
+    <string name="conv_steer_task_ended">No task is running. Your guidance was not sent.</string>
+    <!-- 投递结果未明时，明确哪些操作可以安全执行。 -->
+    <string name="conv_send_batch_deleted">This batch includes deleted messages. Check the remaining messages only. Do not resend.</string>
+    <string name="conv_send_batch_accepted">Some messages in this batch were accepted or deleted. Check their status again.</string>
+    <string name="conv_send_retry_batch">Review the pending batch and check its status.</string>
+    <string name="conv_send_retry_message">Tap Send to check and retry the original message.</string>
+    <string name="conv_attachment_delivery_unconfirmed">Attachment delivery is unconfirmed. Keep only the original attachments, clear the text and tap Send to check the message. Remove those attachments before sending new content.</string>
 </resources>

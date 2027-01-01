@@ -30,6 +30,22 @@ def resource_values_dir():
     return values_dir
 
 
+@pytest.mark.parametrize("locale", ["values", "values-en"])
+def test_history_resources_reject_send_and_creation_messages(resource_values_dir, locale):
+    directory = resource_values_dir.parent / locale
+    directory.mkdir(exist_ok=True)
+    file = directory / "strings_conversation_history.xml"
+    file.write_text("""<resources>
+        <string name="conv_history_retry">重试</string>
+        <string name="conv_older_history_load_failed">加载失败</string>
+        <string name="conv_send_disconnected">发送时连接中断</string>
+        <string name="conv_create_no_receipt">未收到新会话编号</string>
+    </resources>""", encoding="utf-8")
+    problems = validate_directories([resource_values_dir])
+    assert {p.res_name for p in problems} == {"conv_send_disconnected", "conv_create_no_receipt"}
+    assert all("strings_conversation.xml" in p.message for p in problems)
+
+
 def test_rule_1_placeholders():
     fp = Path("fake.xml")
     # 单占位符无需索引

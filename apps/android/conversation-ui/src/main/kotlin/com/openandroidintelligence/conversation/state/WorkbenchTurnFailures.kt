@@ -59,6 +59,7 @@ private fun WorkbenchSession.mergeFailureRows(earlier: TimelineEntry, later: Tim
     return earlier.copy(
         failure = failure,
         messageStatusErrorCode = later.messageStatusErrorCode ?: earlier.messageStatusErrorCode,
+        submissionFailureCode = later.submissionFailureCode ?: earlier.submissionFailureCode,
         clientMessageId = earlier.clientMessageId ?: later.clientMessageId,
     )
 }

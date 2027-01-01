@@ -422,15 +422,15 @@ class WorkbenchController(
 // 兼容已有通知文本，宿主与界面使用相同的错误码和提示。
 internal object WorkbenchNotices {
     const val Busy = "CONVERSATION_BUSY:请等待当前发送和回复结束"
-    const val RetryMessage = "SEND_OUTCOME_UNKNOWN:点击发送可查询并重试原消息"
-    const val RetryBatch = "SEND_OUTCOME_UNKNOWN:请确认并查询待处理批次"
+    const val RetryMessage = "SEND_OUTCOME_UNKNOWN:RETRY_MESSAGE"
+    const val RetryBatch = "SEND_OUTCOME_UNKNOWN:RETRY_BATCH"
     const val AttachmentLimit = "每条消息最多添加 $MAX_COMPOSER_ATTACHMENTS 个附件，请先移除附件或发送后再添加"
     const val Offline = "OFFLINE_MIRROR:重新连接后可发送，草稿已保留"
     const val Loading = "LOCAL_HISTORY_LOADING:正在恢复本地会话，草稿已保留"
     const val Unverified = "ATTACHMENT_NOT_VERIFIED:请重新选择附件"
     const val Attachment = "[附件]"
-    const val BatchDeleted = "SEND_OUTCOME_UNKNOWN:原批次含已删除消息，只能查询其余成员，禁止重发"
-    const val BatchAccepted = "SEND_OUTCOME_UNKNOWN:原批次已有受理或删除事实，请重新查询确认"
+    const val BatchDeleted = "SEND_OUTCOME_UNKNOWN:BATCH_DELETED"
+    const val BatchAccepted = "SEND_OUTCOME_UNKNOWN:BATCH_ACCEPTED"
     const val Created = "已创建新对话"
 
     fun download(result: AttachmentDownloadResult): String {

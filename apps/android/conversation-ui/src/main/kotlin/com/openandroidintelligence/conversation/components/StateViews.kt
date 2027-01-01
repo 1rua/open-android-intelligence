@@ -20,6 +20,7 @@ import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.READING_PROGRESS_READ_FAILED
 import com.openandroidintelligence.conversation.state.READING_PROGRESS_WRITE_FAILED
 import com.openandroidintelligence.conversation.state.WorkbenchHistoryFailure
+import com.openandroidintelligence.conversation.state.WorkbenchNotices
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.resources.R as UiR
 
@@ -128,7 +129,7 @@ private fun Context.specificFailureText(code: String): String? {
         return getString(UiR.string.conv_state_init_failed, getString(initializationStage(value.substringAfter(':'))))
     }
     if (value.startsWith("SEND_OUTCOME_UNKNOWN:")) {
-        return getString(missingSendResult(value.substringAfter(':')))
+        return getString(missingSendResult(value))
     }
     val id = sessionFailure(value) ?: conversationFailure(value) ?: serviceFailure(value)
     return id?.let { getString(it) }
@@ -136,6 +137,11 @@ private fun Context.specificFailureText(code: String): String? {
 
 /** 只显示已经发生的错误。回执缺失时不能断言电脑没有收到，也不提示重新发送。 */
 private fun missingSendResult(code: String): Int = when {
+    // 已有的批次限制和原消息核对指引优先于通用缺回执提示。
+    code == WorkbenchNotices.BatchDeleted -> UiR.string.conv_send_batch_deleted
+    code == WorkbenchNotices.BatchAccepted -> UiR.string.conv_send_batch_accepted
+    code == WorkbenchNotices.RetryBatch -> UiR.string.conv_send_retry_batch
+    code == WorkbenchNotices.RetryMessage -> UiR.string.conv_send_retry_message
     code.contains("TIMEOUT") -> UiR.string.conv_send_timed_out
     code.includesAny("TRANSPORT_CLOSED", "DISCONNECTED", "CONNECTION", "CHANNEL_CLOSED") -> UiR.string.conv_send_disconnected
     else -> UiR.string.conv_send_no_result
@@ -196,7 +202,7 @@ private fun steeringNotice(value: String): Int? = when {
     value.substringAfterLast(':') == "STEERING_GENERATION_CHANGED" -> UiR.string.conv_steer_task_changed
     value.substringAfterLast(':') == "NO_RUNNING_GENERATION" -> UiR.string.conv_steer_task_ended
     value.contains("STEERING_UNSUPPORTED") -> UiR.string.conv_state_steering_unsupported
-    value.startsWith("STEERING_UNAVAILABLE:") -> when {
+    value.startsWith("STEERING_UNAVAILABLE:") || value.substringAfterLast(':') == "STEER_UNAVAILABLE" -> when {
         value.endsWith(":ATTACHMENTS") -> UiR.string.conv_state_steer_attachments_rejected
         else -> UiR.string.conv_state_steer_failed
     }
@@ -234,7 +240,7 @@ private fun creationFailure(value: String): Int? = when {
     value.contains("CONVERSATION_CREATE_TIMEOUT") -> UiR.string.conv_state_create_timeout
     value.contains("CONVERSATION_CREATE_CANCELLED") || value.contains("USER_CANCELLED") -> UiR.string.conv_state_create_stopped
     value.startsWith("MODEL_CATALOG_FAILED:") -> UiR.string.conv_catalog_missing
-    value.contains("CONVERSATION_CREATE_FAILED") -> creationReason(value.substringAfter(':'))
+    value.contains("CONVERSATION_CREATE_FAILED") -> creationReason(value.substringAfterLast(':'))
     else -> null
 }
 
@@ -247,6 +253,7 @@ private fun creationReason(code: String) = when (code) {
 }
 
 private fun requestFailure(value: String): Int? = when {
+    value == "ATTACHMENT_DELIVERY_UNCONFIRMED" -> UiR.string.conv_attachment_delivery_unconfirmed
     rejectedWorkspacePath(value) -> UiR.string.conv_workspace_path_denied
     value == com.openandroidintelligence.conversation.state.LOCAL_RECOVERY_SEND_FAILED -> UiR.string.conv_composer_delivery_failed
     value.contains("RENAME") || value.contains("TITLE_UPDATE") -> UiR.string.conv_state_rename_failed

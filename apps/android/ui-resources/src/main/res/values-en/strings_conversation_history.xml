@@ -7,19 +7,7 @@
     <string name="conv_history_pi_bad_format">Pi history could not be displayed because its format is invalid.</string>
     <string name="conv_history_host_rejected">The host refused this history request.</string>
     <string name="conv_history_pi_upstream">Pi on your computer couldn’t open this conversation.</string>
-
     <string name="conv_history_hermes_upstream">Hermes on your computer couldn’t open this conversation.</string>
     <string name="conv_history_opencode_upstream">OpenCode on your computer couldn’t open this conversation.</string>
     <string name="conv_history_session_owned">Another connection is using this conversation.</string>
-    <string name="conv_send_disconnected">The connection to your computer dropped while sending.</string>
-    <string name="conv_send_timed_out">Sending timed out before your computer responded.</string>
-    <string name="conv_send_no_result">Your computer didn’t return a send result.</string>
-
-    <string name="conv_catalog_missing">Your computer couldn’t provide a model list.</string>
-    <string name="conv_create_no_receipt">Your computer didn’t return a new conversation ID.</string>
-    <string name="conv_create_pi_upstream">Pi on your computer couldn’t create a conversation.</string>
-    <string name="conv_create_hermes_upstream">Hermes on your computer couldn’t create a conversation.</string>
-    <string name="conv_create_opencode_upstream">OpenCode on your computer couldn’t create a conversation.</string>
-    <string name="conv_steer_task_changed">The task changed. Your guidance was not sent.</string>
-    <string name="conv_steer_task_ended">No task is running. Your guidance was not sent.</string>
 </resources>

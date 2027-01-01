@@ -10,6 +10,33 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchSendPersistenceTest : WorkbenchSendPersistenceFixture() {
+    @Test fun `同轮远端诊断和本地投递失败合并后保留具体错误和原请求编号`() = runTest {
+        val store = MemoryPersistence()
+        val host = EmptyHostHistory()
+        val atom = LocalSendAtom(ConversationId("conv_a"), ClientMessageId("original"),
+            listOf(MessagePart.Text("未确认的原文")), 1, generationId = "turn",
+            submissionState = LocalSubmissionState.OUTCOME_UNKNOWN, submissionErrorCode = "RESPONSE_LOST")
+        store.saveSendAtoms("conv_a", listOf(atom))
+        val controller = controller(host, store)
+        try {
+            runCurrent()
+            controller.openThread("conv_a")
+            runCurrent()
+            val reason = ConversationFailure(ConversationFailureOrigin.REMOTE, message = "助手连接中断")
+            val report = TimelineMessage("report", "assistant", emptyList(), 2, state = "FAILED",
+                conversationId = atom.conversationId, generationId = "turn",
+                bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE, failure = reason)
+            host.events.emit(VerifiedConversationEvent.TimelineUpsert("report", 1, 1, report, StreamPresentationOrigin.LIVE))
+            runCurrent()
+            val rows = (controller.state.value.displayedTimeline as Loadable.Ready).value
+            val diagnostic = rows.single { it.failureDiagnostic }
+            assertEquals(reason, diagnostic.failure)
+            assertEquals(atom.clientMessageId, diagnostic.clientMessageId)
+            assertEquals("RESPONSE_LOST", diagnostic.submissionFailureCode)
+            assertTrue(rows.none { it.isUser })
+        } finally { controller.close() }
+    }
+
     @Test fun sendClickImmediatelyMovesTheFrozenDraftIntoTheTimeline() = runTest {
         val repository = EmptyHostHistory()
         val controller = controller(repository)
