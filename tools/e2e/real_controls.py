@@ -3,6 +3,30 @@
 from tools.e2e.core import BySemantics, find_nodes
 
 
+def assert_unique_turn(roots, prompt, answer):
+    """每个测试回合的正文均独立，不能把用户提示中的期望词当成回复。"""
+    for value, role in ((prompt, "用户"), (answer, "助手")):
+        bubbles = find_nodes(roots, BySemantics(tag_prefix="message-bubble:"))
+        count = sum(any(n.text == value for n in row.flatten()) for row in bubbles)
+        if count != 1:
+            raise AssertionError(f"{role}消息应只有一份，实际显示 {count} 份")
+
+
+def confirm_previous_reply(chat):
+    """前台恢复后，必须在原会话看到上轮唯一回复才可继续发送。"""
+    previous = chat.verified_answers[-1]
+
+    def present(roots):
+        rows = find_nodes(roots, BySemantics(tag_prefix="message-bubble:"))
+        count = sum(any(n.text == previous for n in row.flatten()) for row in rows)
+        if count > 1:
+            raise AssertionError("恢复连接后上一轮回复出现重复气泡")
+        return count == 1
+
+    chat.ctx.wait.wait_for_predicate("等待恢复原会话的上轮回复", present, timeout=35)
+    chat.ctx.evidence.record_assertion("重连后原会话的上轮回复仍然唯一")
+
+
 def stable_turn(chat, prompt, answer):
     last = None
 
@@ -195,10 +219,16 @@ def check_selection(chat, selector, expected, name):
 def controls(chat):
     switch_choice(chat, chat.MODEL, "unified_composer_model_option_", "模型")
     switch_choice(chat, chat.EFFORT, "unified_composer_effort_option_", "强度", restore=False)
+    select_plan(chat)
+
+
+def select_plan(chat):
     chat.click(chat.PERMISSION, "查看真实权限选项")
     target = BySemantics(tag="session_quick_control_permission_option_plan")
-    chat.assert_visible(target, "可选择计划模式")
+    initial = chat.assert_visible(target, "核对计划模式的初始状态")
     chat.snapshot("permissions")
+    if initial.selected or initial.checked or not initial.enabled or not initial.clickable:
+        raise AssertionError("计划模式已选中或不可点击，无法验证权限切换")
     chat.click(target, "切换至计划模式")
     selected = chat.wait_visible(target)
     if not (selected.selected or selected.checked):
@@ -206,7 +236,8 @@ def controls(chat):
     chat.snapshot("permission-selected")
     chat.press_back("关闭权限列表")
     chat.assert_visible(chat.PERMISSION, "权限选项已收起")
-    assert selected_label(chat, chat.PERMISSION).casefold() == "plan"
+    if (selected_label(chat, chat.PERMISSION) or "").casefold() != "plan":
+        raise AssertionError("权限入口未显示计划模式")
     chat.snapshot("controls")
 
 

@@ -39,13 +39,9 @@ def real_endpoint():
     ), data
 
 
-def assert_unique_turn(roots, prompt, answer):
-    """每个测试回合的正文均独立，不能把用户提示中的期望词当成回复。"""
-    for value, role in ((prompt, "用户"), (answer, "助手")):
-        bubbles = find_nodes(roots, BySemantics(tag_prefix="message-bubble:"))
-        count = sum(any(n.text == value for n in row.flatten()) for row in bubbles)
-        if count != 1:
-            raise AssertionError(f"{role}消息应只有一份，实际显示 {count} 份")
+def make_turn():
+    answer = f"OK{str(time.time_ns())[-8:]}"
+    return f"Reply only {answer}. No tools.", answer
 
 
 class RealChat(ChatScreen):
@@ -133,7 +129,7 @@ class RealChat(ChatScreen):
     def active_agent(self, roots, agent):
         if find_nodes(roots, BySemantics(tag="drawer-agent-switching-indicator")):
             return False
-        return any(agent.casefold() in (n.text + n.desc).casefold()
+        return any(agent.casefold() == n.text.strip().casefold()
                    for node in find_nodes(roots, self.AGENTS) for n in node.flatten())
 
     def ensure_drawer(self):
@@ -209,6 +205,8 @@ class RealChat(ChatScreen):
         rows = find_nodes(roots, options)
         # 先找完整标识，省略提供方时只接受唯一的模型或菜单名称。
         exact = [row.tag for row in rows if row.tag == prefix + model]
+        if "/" in model:
+            return BySemantics(tag=exact[0], enabled=True) if len(exact) == 1 else None
         matches = exact or [row.tag for row in rows if row.tag.removeprefix(prefix).endswith("/" + model)]
         if len(matches) > 1:
             raise AssertionError("模型标识有歧义，请指定提供方和模型名")
@@ -216,8 +214,7 @@ class RealChat(ChatScreen):
         return BySemantics(tag=tag, enabled=True) if tag else None
 
     def send_once(self):
-        nonce = str(time.time_ns())[-8:]
-        prompt, answer = f"Reply only OK{nonce}. No tools.", f"OK{nonce}"
+        prompt, answer = make_turn()
         offset = self.events.stat().st_size
         self.send_message(prompt)
         return self.finish_turn(offset, prompt, answer)
@@ -249,7 +246,7 @@ class RealChat(ChatScreen):
         self.assert_visible(BySemantics(text=answer), "核对本轮回复仍可见", timeout=45)
         real_controls.stable_turn(self, prompt, answer)
         self.snapshot(f"{stage}-{answer}")
-        assert_unique_turn(real_controls.stable_turn(self, prompt, answer), prompt, answer)
+        real_controls.assert_unique_turn(real_controls.stable_turn(self, prompt, answer), prompt, answer)
 
     def reopen(self, turn):
         prompt, answer = turn
@@ -348,6 +345,7 @@ def background_cycle(chat, lock):
     chat.assert_visible(BySemantics(text_contains="Relay"), f"{action}后自动恢复原连接", timeout=35)
     if not pid or pid != driver.foreground_process():
         raise AssertionError("进程发生重启，不能将本次记作前台恢复")
+    real_controls.confirm_previous_reply(chat)
     chat.send_once()
 
 
@@ -374,8 +372,7 @@ def temporary_outage(chat):
 
 
 def unsent_draft(chat):
-    answer = f"OK{str(time.time_ns())[-8:]}"
-    prompt = f"Reply only {answer}. No tools."
+    prompt, answer = make_turn()
     with temporary_outage(chat):
         offset = chat.events.stat().st_size
         chat.fill(chat.COMPOSER_INPUT, prompt, "在测试通道中断时输入新消息")
@@ -390,6 +387,7 @@ def unsent_draft(chat):
             raise AssertionError("未发送消息不应留下本地气泡")
         chat.snapshot("draft")
     chat.assert_visible(BySemantics(text_contains="Relay"), "恢复连接后回到原会话", timeout=65)
+    real_controls.confirm_previous_reply(chat)
     chat.assert_visible(BySemantics(tag="chat-composer-input", text=prompt), "重连不会擅自补发")
     if any(e.get("method") == "session/prompt" for e in chat.events_after(offset)):
         raise AssertionError("助手意外收到了不应派发的草稿")

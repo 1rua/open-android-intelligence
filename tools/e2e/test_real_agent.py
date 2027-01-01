@@ -123,7 +123,7 @@ def test_real_agent_requires_explicit_emulator_and_host():
 
 def test_real_chain_routes_and_repeated_bubbles_fail():
     from tools.e2e.core import SemanticNode
-    from tools.e2e.real_agent import assert_unique_turn
+    from tools.e2e.real_controls import assert_unique_turn
 
     assert len([s for s in cli._available_scenarios() if s.startswith("agent_")]) >= 6
     turn = [SemanticNode(f"message-bubble:{text}", "", text, "", (1, 1, 80, 15), (40, 8)) for text in ("question", "answer")]
@@ -133,6 +133,49 @@ def test_real_chain_routes_and_repeated_bubbles_fail():
             assert_unique_turn([*turn, turn[index]], "question", "answer")
         with pytest.raises(AssertionError):
             assert_unique_turn(turn[index:], "question", "missing")
+
+
+def test_history_acceptance_requires_a_followup_before_device_access(capsys, monkeypatch):
+    from tools.e2e import real_agent
+
+    monkeypatch.setattr(real_agent, "RealDevice", lambda **_: pytest.fail("只有首发却开始访问设备"))
+    args = ["--scenario", "agent_history_and_send", "--agent", "pi", "--rounds", "1",
+            "--auth-mode", "real-host", "--device", "emulator-1234"]
+    with pytest.raises(SystemExit):
+        list(cli.run_scenarios(args))
+    assert "至少两轮" in capsys.readouterr().err
+
+
+def test_active_agent_requires_full_visible_name():
+    from tools.e2e.core import SemanticNode
+    from tools.e2e.real_agent import RealChat
+
+    row = SemanticNode("drawer-agent-switcher", "切换助手 Pi", "OpenCode", "", (1, 1, 80, 15), (40, 8))
+    chat = RealChat.__new__(RealChat)
+    assert chat.active_agent([row], "opencode")
+    assert not chat.active_agent([row], "code")
+    assert not chat.active_agent([row], "pi")
+
+
+@pytest.mark.parametrize("flags", [{"selected": True}, {"checked": True}, {"clickable": False}, {"enabled": False}])
+def test_control_check_requires_actual_permission_change(flags):
+    from types import SimpleNamespace
+
+    from tools.e2e import real_controls
+    from tools.e2e.core import SemanticNode
+
+    model = SemanticNode("pill", "", "Default", "", (1, 1, 80, 15), (40, 8))
+    row = SemanticNode("session_quick_control_permission_option_plan", "", "Plan", "", (1, 1, 80, 15), (40, 8),
+                       **{"clickable": True, **flags})
+    clicked = []
+    chat = SimpleNamespace(
+        MODEL="model", EFFORT="effort", PERMISSION="permission", click=lambda target, _: clicked.append(target),
+        snapshot=lambda *_: None, assert_visible=lambda *_: row, wait_visible=lambda target: model if target == "permission" else row,
+        press_back=lambda *_: None,
+    )
+    with pytest.raises(AssertionError, match="无法验证权限切换"):
+        real_controls.select_plan(chat)
+    assert clicked == ["permission"]
 
 
 def test_available_menu_without_actual_value_is_not_ready():
@@ -174,23 +217,84 @@ def test_changed_control_requires_exact_visible_value():
         verify("other-flash")
 
 
-def test_offline_retry_must_send_the_original_draft(monkeypatch):
-    from contextlib import nullcontext
+def outage_driver(actions):
     from types import SimpleNamespace
 
+    return SimpleNamespace(
+        ui=SimpleNamespace(press=lambda _: None), is_stopped=lambda: True, foreground_process=lambda: 456,
+        remove_reverse_tcp=lambda _: actions.append("断线"), reverse_tcp=lambda *_: actions.append("恢复"),
+        start_app=lambda **_: None, hide_keyboard=lambda: None, dump_semantics=lambda: [],
+    )
+
+
+def outage_screen():
+    """仅替换设备、界面采样与本机测试通道。实际断线、重连和电脑选择仍走验收入口。"""
+    from types import SimpleNamespace
+
+    from tools.e2e.core import BySemantics, SemanticNode
+
+    def node(tag, label):
+        return SemanticNode(tag, "", label, "", (0, 0, 80, 40), (40, 20), clickable=True)
+
+    hosts = [node("drawer-host-option:a", "测试"), node("drawer-host-option:b", "测试B")]
+    active = hosts[0]
+    actions = []
+
+    def click(target, *_):
+        nonlocal active
+        actions.append(target.tag)
+        for row in hosts:
+            if row.tag == target.tag:
+                active = row
+
+    def wait_until(_, check, **kwargs):
+        roots = [*hosts, node("drawer-host-switcher", active.text), node("message-bubble:last", "OK123")]
+        result = check(roots)
+        assert result
+        return result
+
+    ctx = SimpleNamespace(driver=outage_driver(actions), auth=SimpleNamespace(host_name="测试", origin="http://127.0.0.1:1234"),
+                          wait=SimpleNamespace(wait_for_predicate=wait_until),
+                          evidence=SimpleNamespace(record_assertion=lambda *_: None))
+    chat = SimpleNamespace(
+        agent="pi", host="测试", ctx=ctx, events=Path(__file__), verified_answers=["OK123"],
+        COMPOSER_INPUT="input", AGENTS=BySemantics(tag="agents"), HOSTS=BySemantics(tag="drawer-host-switcher"),
+        DRAWER_CLOSE_BUTTON=BySemantics(tag="close"), OPEN_DRAWER_BUTTON="open",
+        ensure_drawer=lambda: None, prepare=lambda *_: None, wait_visible=lambda *_, **__: None,
+        wait_any=lambda options, **_: (options[0], None), snapshot=lambda *_: None, click=click,
+        events_after=lambda *_: [{"code": "CONNECTION_FAILED"}],
+        send_once=lambda: actions.append((chat.host, chat.agent)),
+    )
+
+    chat.assert_visible = lambda loc, *_, **kw: sample_status(actions, loc)
+
+    def switch(agent):
+        chat.agent = agent
+        actions.append(agent)
+
+    chat.switch_agent = switch
+    return chat, actions
+
+
+def sample_status(actions, loc):
+    from types import SimpleNamespace
+
+    if loc.text_contains:
+        actions.append(loc.text_contains)
+    return SimpleNamespace(enabled=False)
+
+
+def test_offline_retry_must_send_the_original_draft():
     from tools.e2e import real_agent
 
-    monkeypatch.setattr(real_agent, "temporary_outage", lambda _: nullcontext())
-    draft, clicked, verified = [], [], []
-    driver = SimpleNamespace(hide_keyboard=lambda: None, dump_semantics=lambda: [])
-    chat = SimpleNamespace(
-        ctx=SimpleNamespace(driver=driver), events=Path(__file__), COMPOSER_INPUT="input",
-        fill=lambda _, text, *__: draft.append(text), assert_visible=lambda *_, **__: SimpleNamespace(enabled=False),
-        snapshot=lambda *_: None, events_after=lambda *_: [], click=lambda target, *_: clicked.append(target.tag),
-        finish_turn=lambda _, prompt, answer: verified.append((prompt, answer)), send_once=lambda: pytest.fail("替换了原稿"),
-    )
+    chat, actions = outage_screen()
+    draft, verified = [], []
+    chat.fill = lambda _, text, *__: draft.append(text)
+    chat.finish_turn = lambda _, prompt, answer: verified.append((prompt, answer))
     real_agent.unsent_draft(chat)
-    assert clicked == ["chat-composer-send"]
+    assert actions.count(("测试", "pi")) == 1
+    assert actions[-1] == "chat-composer-send"
+    assert actions.index("恢复") < actions.index("chat-composer-send")
     assert len(verified) == 1
     assert draft == [verified[0][0]] == [f"Reply only {verified[0][1]}. No tools."]
 
@@ -208,35 +312,13 @@ def test_preloaded_thread_below_footer_is_not_a_click_target():
     assert row_in_view(element("thread", 1300, 1410), browser, footer)
 
 
-def test_switch_after_outage_waits_for_relay_and_uses_second_hosts_only_agent(monkeypatch):
-    from contextlib import nullcontext
-    from types import SimpleNamespace
-
+def test_switch_after_outage_waits_for_relay_and_uses_second_hosts_only_agent():
     from tools.e2e import real_agent
-    from tools.e2e.core import SemanticNode
 
-    events = []
-    host = SemanticNode("drawer-host-option:b", "", "测试B", "", (0, 0, 80, 40), (40, 20))
-    driver = SimpleNamespace(foreground_process=lambda: 456)
-    wait = SimpleNamespace(wait_for_predicate=lambda _, check, **kw: check([host]))
-    chat = SimpleNamespace(
-        agent="pi", host="测试", ctx=SimpleNamespace(driver=driver, auth=SimpleNamespace(host_name="测试"), wait=wait),
-        AGENTS="助手", HOSTS="电脑", DRAWER_CLOSE_BUTTON="关闭侧栏", ensure_drawer=lambda: None,
-        click=lambda *_: None, snapshot=lambda *_: None, prepare=lambda *_: None,
-        assert_visible=lambda loc, *_, **kw: events.append(loc.text_contains) if loc.text_contains else None,
-        send_once=lambda: events.append((chat.host, chat.agent)),
-    )
-
-    def switch(agent):
-        chat.agent = agent
-        events.append(agent)
-
-    chat.switch_agent = switch
-    monkeypatch.setattr(real_agent, "temporary_outage", lambda chat: nullcontext())
-    monkeypatch.setattr(real_agent.real_controls, "select_host", lambda chat, host: setattr(chat, "host", host))
+    chat, events = outage_screen()
     real_agent.switch_during_disconnect(chat)
-    assert events[:2] == ["Relay", "antigravity"]
-    assert events[-1] == ("测试B", "pi")
+    assert events.index("恢复") < events.index("Relay") < events.index("antigravity")
+    assert events.index("drawer-host-option:b") < events.index(("测试B", "pi")) < events.index("drawer-host-option:a")
     assert chat.host == "测试"
 
 
@@ -285,6 +367,37 @@ def test_model_target_never_uses_composer_label_or_substring_of_another_model():
     assert RealChat.model_row([selector, other], "flash") is None
     assert RealChat.model_row([selector, other, exact], "flash").tag == exact.tag
     assert RealChat.model_row([selector, other, exact], "p/flash").tag == exact.tag
+    nested = row("unified_composer_model_option_other/p/flash", "Flash")
+    alias = row("unified_composer_model_option_other/flash", "p/flash")
+    assert RealChat.model_row([nested], "p/flash") is None
+    assert RealChat.model_row([alias], "p/flash") is None
+
+
+def test_foreground_cannot_send_to_a_different_thread():
+    from types import SimpleNamespace
+
+    from tools.e2e import real_agent
+    from tools.e2e.core import SemanticNode
+
+    previous = "OK10203040"
+    other = SemanticNode("message-bubble:other", "", "OK50607080", "", (1, 1, 80, 15), (40, 8))
+    driver = SimpleNamespace(
+        foreground_process=lambda: 100, is_stopped=lambda: True, start_app=lambda **_: None,
+        ui=SimpleNamespace(press=lambda _: None),
+    )
+
+    def wait_until(_, check, **kwargs):
+        if not check([other]):
+            raise TimeoutError
+
+    ctx = SimpleNamespace(driver=driver, wait=SimpleNamespace(wait_for_predicate=wait_until),
+                          evidence=SimpleNamespace(record_assertion=lambda *_: None))
+    chat = SimpleNamespace(
+        ctx=ctx, verified_answers=[previous], send_once=lambda: pytest.fail("未确认原会话便尝试发送"),
+        assert_visible=lambda *_, **__: None,
+    )
+    with pytest.raises(TimeoutError):
+        real_agent.background_cycle(chat, False)
 
 
 def test_native_choice_needs_operable_row_and_keeps_current_selection():

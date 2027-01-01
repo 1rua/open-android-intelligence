@@ -98,7 +98,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_auth_arguments(parser)
     parser.add_argument("--stream-test", help="仅执行指定的流式仪表测试方法")
     parser.add_argument("--record", action="store_true", help="在专用模拟器上录制单项流式或真实会话测试")
-    parser.add_argument("--rounds", type=int, default=1, help="真实会话收发或恢复次数")
+    parser.add_argument("--rounds", type=int, help="真实会话收发或恢复次数，历史续发默认两轮，其余默认一轮")
     parser.add_argument("--model", help="从真实目录点选模型的标识")
     parser.add_argument("--agent", help="真实会话验收的 Agent 标识")
     parser.add_argument(
@@ -296,6 +296,20 @@ def _print_result(result: ScenarioResult, repo_root: Path) -> None:
     )
 
 
+def validate_real_run(parser: argparse.ArgumentParser, args: argparse.Namespace, scenario_names: Sequence[str]) -> None:
+    if args.auth_mode != "real-host" or not all(name in REAL_SCENARIOS for name in scenario_names):
+        parser.error("真实会话场景须单独指定 --auth-mode real-host，禁止回退到模拟后端")
+    if not re.fullmatch(r"emulator-[0-9]+", args.device or "") or args.avd or args.clear_app_state is not None:
+        parser.error("请明确指定专用模拟器，不允许清理现有应用数据")
+    history = "agent_history_and_send" in scenario_names
+    if args.rounds is None:
+        args.rounds = 2 if history else 1
+    if history and args.rounds < 2:
+        parser.error("历史重开后还需续发，请用 --rounds 指定至少两轮")
+    if not args.agent or args.stream_test or args.rounds < 1:
+        parser.error("请用 --agent 指定实际测试后端")
+
+
 def run_scenarios(argv: Sequence[str] | None = None) -> Iterator[ScenarioResult]:
     """按 CLI 参数逐个执行场景，返回结构化结果且不向标准输出打印摘要。"""
     parser = _build_parser()
@@ -306,12 +320,7 @@ def run_scenarios(argv: Sequence[str] | None = None) -> Iterator[ScenarioResult]
     base_report_dir = repo_root / args.report_dir
     # 隔离测试单独准备应用，避免混入其他场景的认证或清理步骤。
     if args.auth_mode == "real-host" or any(name in REAL_SCENARIOS for name in scenario_names):
-        if args.auth_mode != "real-host" or not all(name in REAL_SCENARIOS for name in scenario_names):
-            parser.error("真实会话场景须单独指定 --auth-mode real-host，禁止回退到模拟后端")
-        if not re.fullmatch(r"emulator-[0-9]+", args.device or "") or args.avd or args.clear_app_state is not None:
-            parser.error("请明确指定专用模拟器，不允许清理现有应用数据")
-        if not args.agent or args.stream_test or args.rounds < 1:
-            parser.error("请用 --agent 指定实际测试后端")
+        validate_real_run(parser, args, scenario_names)
     elif STREAMING in scenario_names:
         if len(scenario_names) != 1 or args.auth_mode != "auto" or args.avd or args.clear_app_state is not None:
             parser.error("流式验收需单独运行，使用独立安装包，无需认证、快照或清理数据")

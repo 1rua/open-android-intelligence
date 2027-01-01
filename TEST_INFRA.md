@@ -80,7 +80,7 @@ python3 tools/e2e/run.py --auth-mode real-host --device emulator-5554 --record \
 
 | 场景 | 实际操作及断言 |
 | --- | --- |
-| `agent_history_and_send` | Pi、OpenCode、Hermes 分别新建，展开原生菜单并核对收起后保留默认值，收发、离开后从历史重开并继续发送。可用 `--model` 点选目录中已有的模型，或设置 `OAI_E2E_EXPECT_MODEL` 核对 Pi、OpenCode 的初始模型。 |
+| `agent_history_and_send` | Pi、OpenCode、Hermes 分别新建，展开原生菜单并核对收起后保留默认值，收发、离开后从历史重开并继续发送。默认两轮，指定 `--rounds` 时至少两轮。用 `--model` 指定含提供方的模型标识时只接受完全匹配，`OAI_E2E_EXPECT_MODEL` 用于核对 Pi、OpenCode 的初始模型全名。 |
 | `agent_session_controls` | 在 Antigravity 切换模型、强度和权限，检查勾选、返回及首发。 |
 | `agent_message_identity` | 连续多轮核对 Host 每次收到一个请求、原生终态、屏幕上本轮各一个问答气泡。 |
 | `agent_foreground_recovery` | 每轮实际按 Home、锁屏和解锁，核对进程未变、返回原会话能收发。 |
