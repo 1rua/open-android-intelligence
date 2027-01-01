@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 from tools.e2e import real_controls
-from tools.e2e.core import SemanticNode
+from tools.e2e.core import SemanticNode, SmartWait
+from tools.e2e.real_agent import RealChat
 from tools.e2e.test_real_agent import verify_archive
 
 
@@ -19,6 +20,56 @@ def test_archive_cleanup_keeps_original_failure(tmp_path):
 
 def node(text="", tag="", **properties):
     return SemanticNode(tag, "", text, "", (0, 0, 80, 40), (40, 20), **properties)
+
+
+@pytest.mark.parametrize("stop", ["end_turn", "refusal", ""])
+def test_verification_notice_stops_before_reply_timeout(tmp_path, stop):
+    prompt = node("本次独立测试", "message-bubble:user")
+    alert = node("⚠ Verification Required", "message-bubble:reply")
+    samples = iter([[prompt, alert], [prompt, alert]])
+    driver = SimpleNamespace(hide_keyboard=lambda: None, dump_semantics=lambda: next(samples))
+    evidence = SimpleNamespace(driver=driver)
+    chat = RealChat(SimpleNamespace(driver=driver, wait=SmartWait(driver, poll_interval=0), evidence=evidence))
+    chat.host = "test"
+    chat.events = tmp_path / "events.jsonl"
+    chat.events.write_text('{"host":"test","method":"session/prompt"}\n{"host":"test","stop":"' + stop + '"}\n')
+    with pytest.raises(AssertionError, match="账号验证") as failure:
+        chat.finish_turn(0, prompt.text, "OK12345678")
+    assert prompt.text not in str(failure.value)
+    assert evidence.driver is None
+
+
+def test_reply_needs_one_request_and_a_later_stop_from_that_host(tmp_path):
+    chat = RealChat(SimpleNamespace())
+    chat.host = "test"
+    chat.events = tmp_path / "events.jsonl"
+    start = '{"host":"test","method":"session/prompt"}\n'
+    end = '{"host":"test","stop":"end_turn"}\n'
+    chat.events.write_text(end + start + end.replace("test", "other"))
+    assert chat.prompt_stop(0) is None
+    chat.events.write_text(start + end)
+    assert chat.prompt_stop(0) == "end_turn"
+    chat.events.write_text(start + start + end)
+    with pytest.raises(AssertionError, match="多条请求"):
+        chat.prompt_stop(0)
+
+
+def test_verification_requires_the_current_exchange():
+    prompt = node("本次问题", "message-bubble:question")
+    alert = node("Verification Required", "message-bubble:alert")
+    assert not real_controls.reply_available([alert, prompt], prompt.text, "OK")
+    assert not real_controls.reply_available([prompt, node(alert.text, "menu")], prompt.text, "OK")
+    assert real_controls.reply_available([alert, prompt, node("OK", "message-bubble:reply")], prompt.text, "OK")
+    later = node("Reply only OK23456789. No tools.", "message-bubble:later")
+    assert not real_controls.reply_available([prompt, later, alert], prompt.text, "OK")
+
+
+def test_verification_does_not_pass_when_a_short_answer_is_also_visible():
+    rows = [node(text, f"message-bubble:{index}") for index, text in
+            enumerate(["本轮", "OK", "⚠️ Verification Required\n测试验证地址"])]
+    with pytest.raises(AssertionError, match="账号验证") as failure:
+        real_controls.reply_available(rows, "本轮", "OK")
+    assert "测试验证地址" not in str(failure.value)
 
 
 def background_row(*, enabled=True, checked=False, detail="手机控制 已关闭"):

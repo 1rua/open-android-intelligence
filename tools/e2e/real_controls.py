@@ -1,6 +1,48 @@
-"""只通过实际菜单操作新会话。测试权限时仅切换到已有的计划模式。"""
+"""核对新会话的实际选项、当前轮回复和恢复后的界面。"""
+
+import re
 
 from tools.e2e.core import BySemantics, find_nodes
+
+
+class VerificationRequiredError(AssertionError):
+    """验证页面可能带一次性链接，报告只写固定原因。"""
+
+
+def reply_available(roots, prompt, answer):
+    """只检查当前编号之后的回复，旧轮次和菜单里的验证提示不参与判定。"""
+    bubbles = find_nodes(roots, BySemantics(tag_prefix="message-bubble:"))
+    after_prompt = found = False
+    for row in bubbles:
+        texts = {n.text.strip() for n in row.flatten() if n.text}
+        if prompt in texts:
+            after_prompt = True
+            continue
+        if not after_prompt:
+            continue
+        if any(re.fullmatch(r"Reply only OK[0-9]+\. No tools\.", text) for text in texts):
+            break
+        if any(text.lstrip("⚠️ ").partition("\n")[0].strip().casefold() == "verification required" for text in texts):
+            # 验证页面优先保护，不能因电脑尚未记录结束而继续截取后续验证内容。
+            raise VerificationRequiredError("助手要求账号验证，本轮已停止且未重发")
+        found = found or answer in texts
+    return found
+
+
+def wait_for_reply(chat, offset, prompt, answer):
+    # 先确认响应属于当前提问。即使短句已经可见，也要在电脑结束时再核对一次。
+    def current(roots):
+        return reply_available(roots, prompt, answer)
+
+    try:
+        chat.ctx.wait.wait_for_predicate("等待本轮助手回复", current, timeout=600)
+        chat.ctx.wait.wait_for_predicate(
+            "电脑记录本轮正常结束", lambda roots: current(roots) and chat.prompt_stop(offset) == "end_turn", timeout=20,
+        )
+    except VerificationRequiredError:
+        # 不把第三方验证页面的图片、文字或地址转存到失败报告。
+        chat.ctx.evidence.driver = None
+        raise
 
 
 def assert_unique_turn(roots, prompt, answer):

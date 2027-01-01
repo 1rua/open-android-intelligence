@@ -221,11 +221,9 @@ class RealChat(ChatScreen):
 
     def finish_turn(self, offset, prompt, answer):
         self.ctx.driver.hide_keyboard()
-        # 与真实 ACP 请求的 10 分钟期限一致。等待期间不重新点击发送。
-        self.assert_visible(BySemantics(text=answer), "收到本轮助手回复", timeout=600)
-        self.ctx.wait.wait_for_predicate(
-            "电脑记录本轮正常结束", lambda _: self.confirm_prompt(offset), timeout=20,
-        )
+        # 真实请求可等待十分钟。本轮明确要求验证时立即报错，绝不补发。
+        real_controls.wait_for_reply(self, offset, prompt, answer)
+        self.assert_visible(BySemantics(text=answer), "收到本轮助手回复", timeout=20)
         self.verify_turn(prompt, answer, "reply")
         return prompt, answer
 
@@ -235,12 +233,14 @@ class RealChat(ChatScreen):
             rows = [json.loads(line) for line in source if line.endswith(b"\n")]
         return [event for event in rows if event["host"] == self.host]
 
-    def confirm_prompt(self, offset):
+    def prompt_stop(self, offset):
         rows = self.events_after(offset)
-        calls = sum(row.get("method") == "session/prompt" for row in rows)
-        if calls > 1:
+        calls = [i for i, row in enumerate(rows) if row.get("method") == "session/prompt"]
+        if len(calls) > 1:
             raise AssertionError("电脑为一次点击收到了多条请求")
-        return calls == 1 and any(row.get("stop") == "end_turn" for row in rows)
+        if not calls:
+            return None
+        return next((row["stop"] for row in rows[calls[0] + 1:] if row.get("stop")), None)
 
     def verify_turn(self, prompt, answer, stage):
         self.assert_visible(BySemantics(text=answer), "核对本轮回复仍可见", timeout=45)
