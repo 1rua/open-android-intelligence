@@ -98,7 +98,7 @@ fun PermissionPresetSheetContent(
             permission = permission,
             options = permission.options.ifEmpty {
                 // 宿主只报告当前状态时，该值作为只读详情展示。
-                listOfNotNull(permission.currentPreset?.let { PermissionPresetOption(it, it, displayOnly = true) })
+                listOfNotNull(permission.visiblePreset?.let { PermissionPresetOption(it, it, displayOnly = true) })
             },
             onSelectPreset = callbacks.onSelectPermissionPreset,
         )
@@ -111,7 +111,7 @@ private fun PermissionPresetListBody(
     options: List<PermissionPresetOption>,
     onSelectPreset: (String) -> Unit,
 ) {
-    val normalizedCurrent = permission.currentPreset?.trim()?.takeIf { it.isNotEmpty() }
+    val normalizedCurrent = permission.visiblePreset
     Column(
         modifier = Modifier
             .fillMaxWidth()

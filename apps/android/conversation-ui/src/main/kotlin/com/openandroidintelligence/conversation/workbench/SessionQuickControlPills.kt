@@ -361,15 +361,15 @@ internal fun PermissionQuickPill(
     onClick: () -> Unit,
 ) {
     val stateColors = LocalAppStateColors.current
-    val currentPreset = permission.currentPreset
-    val matchedOption = currentPreset?.trim()?.let { preset ->
+    val currentPreset = permission.visiblePreset
+    val matchedOption = currentPreset?.let { preset ->
         permission.options.firstOrNull { it.value.trim() == preset }
     }
     val isNativeMode = !matchedOption?.nativeModeId.isNullOrBlank()
     val isHighRisk = !isNativeMode && isHighRiskPermissionPreset(currentPreset)
     val icon = when {
         isHighRisk -> Icons.Outlined.GppMaybe
-        !isNativeMode && currentPreset?.trim()?.lowercase() == PRESET_READ_ONLY -> Icons.Outlined.VerifiedUser
+        !isNativeMode && currentPreset?.lowercase() == PRESET_READ_ONLY -> Icons.Outlined.VerifiedUser
         else -> Icons.Outlined.Shield
     }
     val palette = if (isHighRisk) {

@@ -70,6 +70,10 @@ class SessionQuickControlBarTest {
         compose.onNodeWithTag(SessionQuickControlTags.BAR).assertDoesNotExist()
         compose.onNodeWithTag(SessionQuickControlTags.PILL_ROW).assertDoesNotExist()
 
+        val empty = SessionPermissionState(currentPreset = "   ", supported = true)
+        compose.runOnIdle { state = SessionQuickControlUiState(SessionQuickControlSnapshot(permission = empty)) }
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertDoesNotExist()
+
         compose.runOnIdle {
             state = SessionQuickControlUiState(
                 snapshot = SessionQuickControlSnapshot(
@@ -81,7 +85,6 @@ class SessionQuickControlBarTest {
         compose.waitForIdle()
         compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertTextContains("workspace-write").performClick()
         compose.onNodeWithTag(SessionQuickControlTags.permissionOption("workspace-write")).assertIsNotEnabled()
-
     }
 
     @Test
