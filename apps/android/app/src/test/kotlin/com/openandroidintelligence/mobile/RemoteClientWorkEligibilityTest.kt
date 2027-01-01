@@ -156,6 +156,30 @@ class RemoteClientWorkEligibilityTest : RemoteRuntimeRedesignTestSupport() {
     }
 
     @Test
+    fun 解锁时旧通道失效且暂不能重连仍会在网络恢复后重新挂载原工作台() = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary()
+        val current = requireNotNull(runtime.controller.value)
+        val previous = connection.channel(PRIMARY)
+        current.editDraft("待恢复")
+        runtime.onAppBackgrounded()
+        // 模拟解锁时连接服务暂未放行，探测先发现旧数据通道已失效。
+        previous.onDescribe = { enabled.value = false }
+        previous.describeFailure = RemoteRpcException("TRANSPORT_CLOSED", RemoteDeliveryOutcome.NOT_SENT)
+        runtime.onAppForegrounded()
+        awaitAgent { it.phase == AgentConnectionPhase.OFFLINE }
+        assertTrue(previous.closed)
+        assertFalse(current.state.value.isOnline)
+        enabled.value = true
+        runtime.onNetworkAvailable()
+        awaitAgent { it.phase == AgentConnectionPhase.CONNECTED }
+        assertSame(current, runtime.controller.value)
+        assertTrue(current.state.value.isOnline)
+        assertTrue(previous !== connection.channel(PRIMARY))
+        assertEquals("待恢复", current.state.value.draft)
+    }
+
+    @Test
     fun 回前台确认原通道健康后原样复用() = runBlocking {
         runtime.onAppForegrounded()
         openPrimary()

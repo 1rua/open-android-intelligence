@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.remote.EndpointKey
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import com.openandroidintelligence.gateway.remote.runtime.RemoteDataConnectionClosure
 import com.openandroidintelligence.mobile.diagnostics.WorkbenchConnectionTrace.ReconnectReason
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -51,8 +52,9 @@ internal fun RemoteRuntime.verifyForegroundConnection() {
         if (isReusableChannel(target.channel)) return@launch
         synchronized(selectionRequestLock) {
             if (!foreground || currentRefreshTarget() != target || userSelectionJob?.isCompleted == false) return@synchronized
-            markUnreachable(target, started)
-            reconnectAfterNetworkEvent(target.generation, ReconnectReason.APP_FOREGROUND)
+            // 即使此时网络或预取仍阻止重连，也要先退役旧通道，让之后的恢复信号能接管。
+            handleDataConnectionClosure(RemoteDataConnectionClosure(target.channel.scope, "CONNECTION_FAILED"),
+                started, resumeForeground = true)
         }
     }
 }
