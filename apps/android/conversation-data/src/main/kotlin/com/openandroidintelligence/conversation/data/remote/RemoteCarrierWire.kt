@@ -160,7 +160,14 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
 
     /** 先注册事件再打开流；取消和换代都以同一个旧通道关闭原订阅。 */
     fun stream(open: (String) -> JsonValue.JObject, decoder: RemoteStreamFrameDecoder = defaultFrameDecoder,
-        acceptsSessionId: String? = null): Flow<JsonValue> = channelFlow {
+        acceptsSessionId: String? = null): Flow<JsonValue> =
+        streamWithEnvelope(open, decoder, acceptsSessionId) { _, frame -> frame }
+
+    /** 活动状态只来自已认证的外层事件。保留同一解码和分片关闭流程，不改变帧正文。 */
+    fun <T> streamWithEnvelope(
+        open: (String) -> JsonValue.JObject, decoder: RemoteStreamFrameDecoder, acceptsSessionId: String?,
+        wrap: (JsonValue?, JsonValue) -> T,
+    ): Flow<T> = channelFlow {
         val streamId = UUID.randomUUID().toString()
         val diagnostics = RemoteStreamDiagnostics(rpc.scope.generation, this)
         val queued = Channel<RemoteRpcEvent>(STREAM_QUEUE_CAPACITY)
@@ -168,10 +175,10 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
         val listener = launch(start = CoroutineStart.UNDISPATCHED) {
             collectMatchingFrames(queued, streamId, acceptsSessionId?.let { "session:$it" })
         }
-        val delivery = launch { forwardFrames(queued, decoder, diagnostics, ready, streamId) }
+        val delivery = launch { forwardFrames(queued, decoder, diagnostics, ready, streamId, wrap) }
         try {
             rpc.invoke("$prefix.stream.open", open(streamId))
-            send(obj("type" to "remote-stream-ready"))
+            send(wrap(null, obj("type" to "remote-stream-ready")))
             ready.complete(Unit)
             awaitClose()
         } finally {
@@ -204,9 +211,9 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
         }
     }
 
-    private suspend fun ProducerScope<JsonValue>.forwardFrames(
+    private suspend fun <T> ProducerScope<T>.forwardFrames(
         queued: ReceiveChannel<RemoteRpcEvent>, decoder: RemoteStreamFrameDecoder, diagnostics: RemoteStreamDiagnostics,
-        ready: CompletableDeferred<Unit>, streamId: String,
+        ready: CompletableDeferred<Unit>, streamId: String, wrap: (JsonValue?, JsonValue) -> T,
     ) {
         val endEvent = "$prefix.stream.closed"
         while (true) {
@@ -218,18 +225,18 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
             }
             if (event.event == endEvent) {
                 ready.await()
-                forwardStreamEnd(event.data)
+                forwardStreamEnd(event.data, wrap)
                 return
             }
             val value = decoder.decode(event.data, streamId,
                 read = { readStreamTransfer(it, diagnostics) },
                 discard = { closeStreamTransfer(it, diagnostics) },
             )
-            diagnostics.observeWait(WaitStage.CARRIER_SEND) { send(value) }
+            diagnostics.observeWait(WaitStage.CARRIER_SEND) { send(wrap(event.data, value)) }
         }
     }
 
-    private suspend fun ProducerScope<JsonValue>.readStreamTransfer(descriptor: JsonValue, diagnostics: RemoteStreamDiagnostics): JsonValue {
+    private suspend fun ProducerScope<*>.readStreamTransfer(descriptor: JsonValue, diagnostics: RemoteStreamDiagnostics): JsonValue {
         val transferId = descriptor.requiredText("transferId")
         streamTransfers.acquire()
         return try {
@@ -274,10 +281,10 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
             fields = mapOf("exception" to failure.javaClass.simpleName))
     }
 
-    private suspend fun ProducerScope<JsonValue>.forwardStreamEnd(data: JsonValue) {
+    private suspend fun <T> ProducerScope<T>.forwardStreamEnd(data: JsonValue, wrap: (JsonValue?, JsonValue) -> T) {
         val reason = data.requiredText("reason")
         if (reason == "completed" || reason == "cancelled") {
-            send(obj("type" to "remote-stream-closed", "reason" to reason))
+            send(wrap(null, obj("type" to "remote-stream-closed", "reason" to reason)))
             close()
         } else {
             val code = data.at("failure")?.text("code") ?: "REMOTE_STREAM_CLOSED"

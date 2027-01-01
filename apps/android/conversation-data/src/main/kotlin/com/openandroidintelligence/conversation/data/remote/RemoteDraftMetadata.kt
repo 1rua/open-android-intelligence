@@ -54,6 +54,7 @@ fun RemoteConversationRepository.restoreOpenDraft(previous: WorkspaceMetadata) {
     val draft = metadata.preparation ?: return
     if (draft.creation.cancelledBeforeSend) return prepareNewDraft()
     val row = draft.creation.confirmed ?: return
+    (carrier as? AcpSessionCarrier)?.restoreOpenDraft(row.id)
     val permission = draft.permission ?: return
     if (carrier is AcpSessionCarrier) carrier.restoreDraftPermission(row.id, permission)
 }

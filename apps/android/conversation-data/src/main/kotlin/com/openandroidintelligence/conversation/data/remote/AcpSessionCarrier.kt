@@ -12,7 +12,6 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.CoroutineStart
@@ -20,8 +19,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapNotNull
-import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -53,24 +53,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
 
     private val wire = RemoteCarrierWire(channel, "agent.acp")
     private var antigravityHistory = if (backend == "antigravity") AcpAntigravityHistory() else null
-    private class SessionPreparation {
-        val mutex = Mutex()
-        private val revision = AtomicLong()
-        @Volatile private var loadedRevision = -1L
-
-        fun invalidate() { revision.incrementAndGet() }
-        fun created() { loadedRevision = revision.get() }
-
-        suspend fun ensureLoaded(load: suspend () -> Unit) = mutex.withLock {
-            val requested = revision.get()
-            if (loadedRevision != requested) {
-                load()
-                // 加载期间若订阅结束，旧响应不能替代新订阅的首次加载。
-                loadedRevision = requested
-            }
-        }
-    }
-    private val sessionPreparations = ConcurrentHashMap<String, SessionPreparation>()
+    private val sessionPreparations = ConcurrentHashMap<String, AcpSessionPreparation>()
     private val commandCatalogs = ConcurrentHashMap<String, AcpCommandCatalog>()
     private val capabilityMutex = Mutex()
     private val permissions = AcpModeControl(backend) { method, params -> call(method, params) }
@@ -89,6 +72,10 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override val requiresSessionForDraftOptions = true
     override val capabilities: Set<SessionCapability> get() = permissions.capabilities(baseCapabilities)
     internal fun restoreDraftPermission(id: String, state: SessionPermissionState) = permissions.restoreDraft(id, state)
+
+    internal fun restoreOpenDraft(id: String) {
+        if (backend == "pi") sessionPreparations.computeIfAbsent(id) { AcpSessionPreparation(restoredPiDraft = true) }
+    }
 
     private suspend fun call(
         method: String, params: JsonValue.JObject, transfer: Boolean = false, beforeDispatch: (suspend () -> Unit)? = null,
@@ -175,7 +162,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         val result = call("session/new", obj("cwd" to workspace.path, "backend" to backend, "mcpServers" to emptyList<Any>()))
         val sessionId = result.requiredText("sessionId")
         permissions.snapshot(sessionId, result, order)
-        sessionPreparations.computeIfAbsent(sessionId) { SessionPreparation() }.created()
+        sessionPreparations.computeIfAbsent(sessionId) { AcpSessionPreparation() }.created(backend)
         val model = result.at("models")?.nonBlankText("currentModelId")
             ?: result.array("configOptions")?.firstOrNull {
                 it.text("id") == "model" || it.text("category") == "model"
@@ -255,14 +242,26 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         return permissions.select(sessionId, preset, methods)
     }
 
-    override fun follow(sessionId: String): Flow<JsonValue> = wire.stream(
-        { id -> obj("streamId" to id, "sessionId" to sessionId) },
-        decoder = permissionFrameDecoder { permissions.accept(sessionId, it) },
-        acceptsSessionId = sessionId,
-    ).onCompletion { sessionPreparations[sessionId]?.invalidate() }
+    override fun follow(sessionId: String): Flow<JsonValue> = sessionFrames(sessionId).map { it.value }
+
+    private fun sessionFrames(sessionId: String) = flow {
+        val source = RemoteApprovalSource { handle, allow -> respond(sessionId, handle, allow) }
+        try {
+            wire.streamWithEnvelope(
+                { id -> obj("streamId" to id, "sessionId" to sessionId) },
+                permissionFrameDecoder { permissions.accept(sessionId, it) }, sessionId,
+            ) { data, frame ->
+                val notice = data?.let { sessionPreparations[sessionId]?.startupText(sessionId, it, frame) }
+                RemoteFollowFrame(frame, source, startupText = notice)
+            }.collect { emit(it) }
+        } finally {
+            sessionPreparations[sessionId]?.invalidate()
+            source.close()
+        }
+    }
 
     override fun followWithApprovalSource(sessionId: String, questionControls: Flow<JsonValue>?): Flow<RemoteFollowFrame> =
-        super.followWithApprovalSource(sessionId, questionControls)
+        sessionFrames(sessionId)
             .withQuestions(supportsAgentQuestions, AcpQuestionAdapter(backend, sessionId, channel)::acceptLive)
 
     override fun questionRemovals(onReady: () -> Unit): Flow<RemoteQuestionUpdate.Ended>? {
@@ -334,7 +333,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     }
 
     private suspend fun loadSelectedSession(sessionId: String, selected: () -> Boolean) {
-        val preparation = sessionPreparations.computeIfAbsent(sessionId) { SessionPreparation() }
+        val preparation = sessionPreparations.computeIfAbsent(sessionId) { AcpSessionPreparation() }
         preparation.ensureLoaded {
             if (!negotiateMethods().loadSession) return@ensureLoaded
             // 等待同一会话的加载锁期间，用户可能切走，不能把跳过加载记成成功。
@@ -456,7 +455,8 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         val meta = obj("openandroidintelligence/clientRequestId" to requestId)
         val params = obj("sessionId" to sessionId, "backend" to backend, "prompt" to content, "_meta" to meta)
         val transfer = content.any { it.text("type") == "image" }
-        val result = call("session/prompt", params, transfer, beforeDispatch)
+        val dispatch = sessionPreparations[sessionId]?.beforePrompt(beforeDispatch) ?: beforeDispatch
+        val result = call("session/prompt", params, transfer, dispatch)
         if (result.flag("accepted") == true || result.flag("accepted") == null && result.nonBlankText("stopReason") != null) {
             antigravityHistory?.recordAcceptedPrompt(sessionId)
         }

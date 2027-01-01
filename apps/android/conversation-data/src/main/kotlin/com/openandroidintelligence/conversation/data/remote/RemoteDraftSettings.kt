@@ -231,6 +231,8 @@ class RemoteDraftSettings(private val storage: Storage? = null) {
         val confirmed = recovered ?: choice.settings.preparedSession
         if (confirmed == null && choice.settings.preparedOutcomeUnknown) throw unconfirmedDraftCreation()
         val prepared = confirmed ?: choice.preparation?.awaitSession()?.getOrThrow()
+        // 加密草稿中的预建回执可跨进程恢复，复用时不会再次经过新建入口。
+        if (confirmed != null) (repo.carrier as? AcpSessionCarrier)?.restoreOpenDraft(confirmed.id)
         val conversation = runCatching {
             repo.createNativeConversation(prepared, fresh = recovered == null) { row ->
                 receipts[key] = Receipt(row, choice.settings)
