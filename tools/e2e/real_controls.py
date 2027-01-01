@@ -148,6 +148,39 @@ def visible_choice(roots, prefix, current):
     return None
 
 
+def background_disabled(roots):
+    # 账号尚未装载时开关也会显示为关。只接受已就绪的同一行给出的开关和说明。
+    rows = [row for row in find_nodes(roots, BySemantics(clickable=True))
+            if any(item.text == "允许后台任务" for item in row.flatten())]
+    if len(rows) != 1 or not rows[0].enabled or rows[0].checked:
+        return False
+    return any(item.text == "手机控制 已关闭" for item in rows[0].flatten())
+
+
+def verify_background_setting(chat):
+    """只读核对当前测试账号，不切换开关或修改设备权限。"""
+    chat.ensure_drawer()
+    chat.click(BySemantics(tag="drawer-settings-button"), "打开设置核对后台任务")
+    chat.click(BySemantics(text="连接与账号"), "查看测试账号的连接设置")
+    chat.ctx.wait.wait_for_predicate("请确认当前账号的允许后台任务已关闭", background_disabled, timeout=12)
+    chat.snapshot("background-off")
+    chat.ctx.evidence.record_assertion("当前账号的允许后台任务已关闭")
+    chat.press_back("返回设置首页")
+    chat.press_back("返回会话工作台")
+    chat.ensure_drawer()
+    chat.ctx.wait.wait_for_predicate("确认仍使用原助手", lambda roots: chat.active_agent(roots, chat.agent))
+
+
+def operable_menu(roots, prefix, current, require_selection=False):
+    # 这组专用验收助手有多个可选项。长模型列表的默认项可能尚未滚进屏幕。
+    rows = find_nodes(roots, BySemantics(tag_prefix=prefix))
+    selected = [row for row in rows if row.checked or row.selected]
+    if selected or require_selection:
+        if len(selected) != 1 or not any(item.text == current for item in selected[0].flatten()):
+            return False
+    return visible_choice(roots, prefix, current) is not None
+
+
 def inspect_menus(chat):
     """只展开原生菜单，随后保持真实默认值发送。权限不得因查看选项而更改。"""
     menus = [(chat.MODEL, "unified_composer_model_option_", "模型")]
@@ -160,10 +193,11 @@ def inspect_menus(chat):
         chat.click(selector, f"打开助手的{name}菜单")
         options = BySemantics(tag_prefix=prefix)
         chat.assert_visible(options, f"{name}菜单包含助手的真实选项")
-        if name != "权限":
-            chat.assert_visible(BySemantics(tag_prefix=prefix, enabled=True, clickable=True), f"{name}选项可点按")
-        if visible_choice(chat.ctx.driver.dump_semantics(), prefix, initial):
-            chat.ctx.evidence.record_assertion(f"可点选其他{name}")
+        chat.ctx.wait.wait_for_predicate(
+            f"核对{name}选中项与可用备选项",
+            lambda roots: operable_menu(roots, prefix, initial, require_selection=name != "模型"),
+        )
+        chat.ctx.evidence.record_assertion(f"可点选其他{name}")
         chat.snapshot(f"{name}列表")
         chat.press_back(f"收起{name}菜单")
         chat.ctx.wait.wait_for_predicate(

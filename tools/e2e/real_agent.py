@@ -451,8 +451,7 @@ def exercise_agent(driver, args, evidence, report_dir, scenario_name, video):
     evidence.add_secret(auth.fixture_token)
     evidence.add_secret(auth.fixture_account)
     port = urlsplit(auth.origin).port
-    driver.reverse_tcp(port, port)
-    try:
+    with driver.acceptance_reverse_tcp(port):
         context = E2ERuntimeContext(
             driver=driver, wait=SmartWait(driver, poll_interval=0.12), evidence=evidence, auth=auth,
             repo_root=driver.repo_root, report_dir=report_dir, clear_app_state=False,
@@ -464,12 +463,12 @@ def exercise_agent(driver, args, evidence, report_dir, scenario_name, video):
         chat.host = auth.host_name
         chat.connect(args.agent)
         with driver.require_same_process():
+            if scenario_name == "agent_foreground_recovery":
+                real_controls.verify_background_setting(chat)
             with driver.recording(video):
                 chat.prepare()
                 exercise_chat(chat, args, scenario_name)
             repeat_checks(chat, args, scenario_name, video)
-    finally:
-        driver.remove_reverse_tcp(port)
     return auth
 
 

@@ -332,7 +332,10 @@ def test_agent_acceptance_checks_run_locally_and_in_both_ci_workflows():
         plans[workflow] = [step.get("run", "") for job in config["jobs"].values() for step in job.get("steps", [])]
     for source, steps in plans.items():
         tests = {token for step in steps if "-m pytest" in step for token in step.split()}
-        for suite in ("tools/e2e/test_real_agent.py", "tools/e2e/test_streaming_acceptance.py", "tools/e2e/test_login_keyboard.py"):
+        for suite in (
+            "tools/e2e/test_real_agent.py", "tools/e2e/test_real_checks.py", "tools/e2e/test_real_process.py",
+            "tools/e2e/test_streaming_acceptance.py", "tools/e2e/test_login_keyboard.py",
+        ):
             assert suite in tests, f"{source} 的 pytest 命令漏选 {suite}"
 
 

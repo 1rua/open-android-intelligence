@@ -12,6 +12,16 @@ let stage = '检查验收配置'
 // 只有脚本自己生成的诊断可以直接输出，外部异常可能含凭据和会话正文。
 class CheckFailure extends Error {}
 
+// 回收失败同样使验收失败，但不能覆盖正在传播的原始错误或输出外部异常正文。
+async function finishCheck(cleanup, message) {
+  try {
+    await cleanup()
+  } catch {
+    console.error(message)
+    process.exitCode = 1
+  }
+}
+
 async function isPrivateDirectory(path) {
   const info = await lstat(path)
   return info.isDirectory() && info.uid === process.getuid() && (info.mode & 0o777) === 0o700
@@ -92,7 +102,7 @@ async function readHistory(plugin, directory, sessionId) {
     const history = await host.acpCall({ method: 'dsh/sessionHistory', params: { backend, sessionId } })
     return history?.events
   } finally {
-    await host.close()
+    await finishCheck(() => host.close(), '关闭验收电脑失败')
   }
 }
 
@@ -112,7 +122,7 @@ async function verify() {
     if (!result.passed) process.exitCode = 1
   } finally {
     // 保留隔离的临时身份供人工复核，退出后不再作为活动工作区。
-    await rename(directory, join(trash, 'closed-' + basename(directory)))
+    await finishCheck(() => rename(directory, join(trash, 'closed-' + basename(directory))), '移交验收身份目录失败')
   }
 }
 

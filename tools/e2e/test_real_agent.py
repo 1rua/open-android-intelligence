@@ -23,9 +23,9 @@ export class HostPluginRuntime {
     const folder = config.acp.backends[0].cwd
     if ((statSync(folder).mode & 0o777) !== 0o700) throw new Error('身份目录权限错误')
   }
-  async start() {}
-  async close() {}
-  acpStatus() { return {state: 'ready'} }
+  async start() { if (process.env.CHECK_FAILURE === 'both') Date.now = () => this.time = (this.time || 0) + 60000 }
+  async close() { if (process.env.CHECK_FAILURE === 'both') throw new Error('外部清理详情') }
+  acpStatus() { return {state: process.env.CHECK_FAILURE === 'both' ? 'starting' : 'ready'} }
   async acpCall() {
     if (process.env.CHECK_FAILURE) throw new Error('private upstream details')
     return {events: JSON.parse(process.env.CHECK_EVENTS)}
@@ -38,7 +38,7 @@ export class HostPluginRuntime {
     ]
     (tmp_path / "report.json").write_text(json.dumps({"steps": steps}), encoding="utf-8")
     env = dict(os.environ, TMPDIR=str(tmp_path), OAI_E2E_HOST_PLUGIN=str(plugin), CHECK_EVENTS=json.dumps(events),
-               CHECK_FAILURE="yes" if fail else "")
+               CHECK_FAILURE=str(fail) if fail else "")
     command = tmp_path / "tools/e2e/verify_agent_history.mjs"
     command.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(Path(__file__).with_name(command.name), command)
