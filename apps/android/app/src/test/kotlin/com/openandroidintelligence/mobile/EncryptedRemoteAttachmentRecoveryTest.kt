@@ -15,14 +15,9 @@ import com.openandroidintelligence.mobile.conversations.EncryptedConversationMir
 import java.io.ByteArrayInputStream
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.spec.SecretKeySpec
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.TestScope
-import kotlinx.coroutines.test.UnconfinedTestDispatcher
-import kotlinx.coroutines.test.runCurrent
-import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.*
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -110,9 +105,7 @@ class EncryptedRemoteAttachmentRecoveryTest {
             savedCreationId = requireNotNull(firstMirror.load()?.submission?.creationClientId)
             assertEquals(savedCreationId, harness.createIds.single())
             first.closeAndAwait()
-        } finally {
-            firstMirror.closeStore()
-        }
+        } finally { firstMirror.closeStore() }
 
         // 先直接从真实加密镜像与全新仓储实例重开重发，模拟进程重启后未改选预选仍凭持久化 creationClientId 恢复 read-only。
         val secondMirror = harness.openMirror()
@@ -124,9 +117,7 @@ class EncryptedRemoteAttachmentRecoveryTest {
             runCurrent()
             assertEquals(listOf(savedCreationId, savedCreationId), harness.createIds)
             val sid = harness.createdSessions.single()
-            val permIdx = harness.events.indexOfFirst { it == "perm:$sid:/permission read-only" }
-            val promptIdx = harness.events.indexOfFirst { it == "prompt:$sid:$clientId" }
-            assertTrue("重开重发必须先发 /permission read-only，实际：${harness.events}", permIdx in 0 until promptIdx)
+            assertEquals(listOf("perm:$sid:/permission read-only", "prompt:$sid:$clientId"), harness.events)
             second.closeAndAwait()
         } finally {
             secondMirror.closeStore()
@@ -139,9 +130,7 @@ class EncryptedRemoteAttachmentRecoveryTest {
             writeRawSubmissionCheckpoint(compatMirror, mapOf("text" to "旧提交", "ids" to emptyList<String>(), "revision" to 0L,
                 "conversationId" to null, "clientMessageId" to "cm_legacy"))
             assertNull(compatMirror.load()?.submission?.creationClientId)
-        } finally {
-            compatMirror.closeStore()
-        }
+        } finally { compatMirror.closeStore() }
     }
 
     private fun writeRawSubmissionCheckpoint(mirror: EncryptedConversationMirror, submission: Map<String, Any?>) {
@@ -217,9 +206,7 @@ class EncryptedRemoteAttachmentRecoveryTest {
             creationIds = saved1.pendingSubmissions.mapNotNull { it.creationClientId }
             assertEquals(2, creationIds.distinct().size)
             first.closeAndAwait()
-        } finally {
-            mirror1.closeStore()
-        }
+        } finally { mirror1.closeStore() }
 
         val mirror2 = harness.openMirror()
         // 一并重建远端仓储，排除旧进程仍在内存里保留预选的假阳性。
@@ -248,7 +235,12 @@ class EncryptedRemoteAttachmentRecoveryTest {
     }
 
     @Test fun `预选写入失败时不单独保存可重试的图片提交且恢复后能补写`() = runTest {
-        val harness = EncryptedDraftHarness(this, "pending_settings_failure")
+        verifyEditedImage(RemoteDeliveryOutcome.NOT_SENT)
+        verifyEditedImage(RemoteDeliveryOutcome.UNKNOWN)
+    }
+
+    private suspend fun TestScope.verifyEditedImage(outcome: RemoteDeliveryOutcome) {
+        val harness = EncryptedDraftHarness(this, "pending_settings_failure_$outcome")
         val mirror = harness.openMirror()
         val upload = preparingUpload("a")
         val controller = harness.newController(mirror, harness.preparingCoordinator(mapOf("a" to upload)))
@@ -258,8 +250,7 @@ class EncryptedRemoteAttachmentRecoveryTest {
             runCurrent()
             assertTrue(controller.state.value.notice?.contains("LOCAL_SAVE_FAILED") == true)
             // 事件补写也会等待同一笔保存，必须能识别瞬时磁盘故障。
-            val failure = runCatching { controller.flushPendingPersistence() }.exceptionOrNull()
-            assertTrue("保留可重试的磁盘故障", failure is java.io.IOException)
+            assertTrue("保留可重试的磁盘故障", runCatching { controller.flushPendingPersistence() }.exceptionOrNull() is java.io.IOException)
             assertTrue(harness.savedSelections.isEmpty())
             assertTrue(mirror.load()?.pendingSubmissions.isNullOrEmpty())
             assertNull(mirror.load()?.submission)
@@ -270,15 +261,16 @@ class EncryptedRemoteAttachmentRecoveryTest {
             assertEquals("read-only", harness.savedSelections["creation:${saved.creationClientId}"]?.permission)
             assertTrue(harness.createdSessions.isEmpty())
             // 验图后创建失败，原页编辑正文只换消息号，不丢权限或留下旧的待恢复图片。
-            harness.failNextCreate = RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN)
+            harness.failNextCreate = RemoteRpcException("RPC_TIMEOUT", outcome)
             upload.value = upload.value.copy(state = AttachmentState.VERIFIED, progress = 1f)
             runCurrent()
             controller.editDraft("核验后改稿")
             val retry = requireNotNull(controller.enqueueDraft())
             runCurrent()
-            assertEquals(listOf(saved.creationClientId, saved.creationClientId), harness.createIds)
-            assertEquals(listOf("perm:hs-2:/permission read-only", "prompt:hs-2:$retry"), harness.events)
-            assertTrue(mirror.load()?.pendingSubmissions.isNullOrEmpty())
+            assertNotEquals(client, retry)
+            assertEquals(saved.creationClientId, harness.createIds.first())
+            harness.assertRetry(outcome, "read-only", retry, controller.state.value, "核验后改稿", "a")
+            if (outcome == RemoteDeliveryOutcome.NOT_SENT) assertTrue(mirror.load()?.pendingSubmissions.isNullOrEmpty())
         } finally {
             harness.rejectSelectionSave = false
             controller.closeAndAwait()
@@ -288,19 +280,20 @@ class EncryptedRemoteAttachmentRecoveryTest {
     }
 
     @Test fun `重启后新消息与创建失败后移图的原稿各自保留权限`() = runTest {
-        verifyImageRestart(removeAfterFailure = false)
-        verifyImageRestart(removeAfterFailure = true)
+        verifyImageRestart(null)
+        verifyImageRestart(RemoteDeliveryOutcome.NOT_SENT)
+        verifyImageRestart(RemoteDeliveryOutcome.UNKNOWN)
     }
 
-    private suspend fun TestScope.verifyImageRestart(removeAfterFailure: Boolean) {
-        val harness = EncryptedDraftHarness(this, "separate_recovered_image_$removeAfterFailure")
+    private suspend fun TestScope.verifyImageRestart(outcome: RemoteDeliveryOutcome?) {
+        val harness = EncryptedDraftHarness(this, "separate_recovered_image_$outcome")
         val upload = preparingUpload("a")
         val coord = harness.preparingCoordinator(mapOf("a" to upload))
         val original = harness.openMirror()
         val first = harness.newController(original, coord)
         val image = enqueuePreparingDraft(first, harness, "原图片", "workspace-write")
-        if (removeAfterFailure) {
-            harness.failNextCreate = RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN)
+        if (outcome != null) {
+            harness.failNextCreate = RemoteRpcException("RPC_TIMEOUT", outcome)
             upload.value = upload.value.copy(state = AttachmentState.VERIFIED)
             runCurrent()
             first.removeAttachment("a")
@@ -314,11 +307,11 @@ class EncryptedRemoteAttachmentRecoveryTest {
         val second = harness.newController(mirror, coord, repo)
         try {
             runCurrent()
-            if (removeAfterFailure) {
+            if (outcome != null) {
                 assertTrue(second.state.value.attachments.isEmpty())
                 val retry = requireNotNull(second.enqueueDraft())
                 runCurrent()
-                assertEquals(listOf("perm:hs-2:/permission workspace-write", "prompt:hs-2:$retry"), harness.events)
+                harness.assertRetry(outcome, "workspace-write", retry, second.state.value, "原图片")
                 return
             }
             second.startDraftThread()
@@ -347,14 +340,12 @@ class EncryptedRemoteAttachmentRecoveryTest {
         controller.startDraftThread()
         harness.repository.metadata.selectDraftPermission(preset)
         if (withModel) harness.repository.metadata.selectDraftModel(RemoteModelSelection(ModelKey("chosen", "harness")))
-        controller.addAttachment(sampleSelection("$text.png"))
+        val image = AttachmentContentSource { ByteArrayInputStream(byteArrayOf(1, 2, 3)) }
+        controller.addAttachment(LocalAttachmentSelection("$text.png", "image/png", image))
         runCurrent()
         controller.editDraft(text)
         return requireNotNull(controller.enqueueDraft())
     }
-
-    private fun sampleSelection(name: String) =
-        LocalAttachmentSelection(name, "image/png", AttachmentContentSource { ByteArrayInputStream(byteArrayOf(1, 2, 3)) })
 
     private class EncryptedDraftHarness(private val test: TestScope, profile: String) {
         private val context = ApplicationProvider.getApplicationContext<Application>()
@@ -367,6 +358,24 @@ class EncryptedRemoteAttachmentRecoveryTest {
         val createCounter = AtomicInteger(0)
         var pauseNextCreate: CompletableDeferred<Unit>? = null
         var failNextCreate: Throwable? = null
+        // 工作台两次尝试须沿用创建号。只有确认首次没有派发时，电脑才应再次收到创建请求。
+        fun assertRetry(outcome: RemoteDeliveryOutcome, permission: String, retry: String,
+            state: WorkbenchUiState, text: String, vararg attachments: String) {
+            val id = createIds.first()
+            assertEquals(listOf(id, id), createIds)
+            if (outcome == RemoteDeliveryOutcome.NOT_SENT) {
+                assertEquals(2, createCounter.get())
+                assertEquals(listOf("perm:hs-2:/permission $permission", "prompt:hs-2:$retry"), events)
+                return
+            }
+            assertEquals(1, createCounter.get())
+            assertTrue(createdSessions.isEmpty() && events.isEmpty())
+            val selection = requireNotNull(savedSelections["creation:$id"])
+            assertTrue(selection.preparedOutcomeUnknown)
+            assertEquals(permission, selection.permission)
+            assertEquals(text, state.draft)
+            assertEquals(attachments.toList(), state.attachments.map { it.id.value })
+        }
         fun assertSelectionsBeforePrompt(clientA: String, clientB: String) {
             val a = prompts.single { it.second == clientA }.first
             val b = prompts.single { it.second == clientB }.first
@@ -433,27 +442,18 @@ class EncryptedRemoteAttachmentRecoveryTest {
         val repository = createRepository()
 
         fun createRepository() = RemoteConversationRepository(
-            carrier = HarnessSessionCarrier(channel),
-            workspace = RemoteWorkspace(AgentEndpoint(ep, "工作区"), "/ws"),
-            parentScope = test.backgroundScope,
-            activeConversationId = { null },
+            HarnessSessionCarrier(channel), RemoteWorkspace(AgentEndpoint(ep, "工作区"), "/ws"), test.backgroundScope, { null },
             attachmentContent = { _, _ -> listOf(Json.of(mapOf("type" to "text", "text" to "[img]")) as JsonValue.JObject) },
             draftSettings = RemoteDraftSettings(selectionStorage),
         ).also { repo ->
-            repo.metadata.rememberPermission(
-                SessionPermissionState(
-                    options = listOf(PermissionPresetOption("read-only", "只读"), PermissionPresetOption("workspace-write", "读写")),
-                    supported = true,
-                ),
-            )
+            val presets = listOf(PermissionPresetOption("read-only", "只读"), PermissionPresetOption("workspace-write", "读写"))
+            repo.metadata.rememberPermission(SessionPermissionState(options = presets, supported = true))
         }
 
         fun openMirror() = EncryptedConversationMirror(context, scope, key, UnconfinedTestDispatcher(test.testScheduler))
 
         fun newController(
-            mirror: EncryptedConversationMirror,
-            coord: AttachmentDraftCoordinator?,
-            targetRepo: RemoteConversationRepository = repository,
+            mirror: EncryptedConversationMirror, coord: AttachmentDraftCoordinator?, targetRepo: RemoteConversationRepository = repository,
         ): WorkbenchController {
             val wrapped = object : ConversationRepository by targetRepo, GenerationTracker by targetRepo,
                 EventCommitBarrier by targetRepo, MessageOutcomeQuery by targetRepo, DraftCreationSource {
