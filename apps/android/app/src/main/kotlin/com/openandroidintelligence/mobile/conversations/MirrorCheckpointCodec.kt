@@ -126,9 +126,16 @@ private fun decodeCreation(doc: JsonValue.JObject) = SavedConversationCreation(
     required(doc, "clientId"), JsonFields.string(doc, "folderId"), JsonFields.bool(doc, "mayHaveBeenSent") != false,
 )
 
+internal fun encodeComposerDraft(draft: SavedComposerDraft) = mapOf(
+    "threadId" to draft.threadId, "text" to draft.text, "revision" to draft.revision,
+    "explicit" to draft.explicit, "attachments" to draft.attachments.map(::encodeCheckpointAttachment),
+    "failedText" to draft.failedText?.let(::encodeSavedSubmission),
+)
+
 private fun decodeDraft(doc: JsonValue.JObject) = SavedComposerDraft(
     JsonFields.string(doc, "threadId"), required(doc, "text"), JsonFields.long(doc, "revision") ?: 0,
     JsonFields.objects(doc, "attachments").map(::decodeCheckpointAttachment), JsonFields.bool(doc, "explicit") != false,
+    JsonFields.obj(JsonFields.field(doc, "failedText"))?.let(::decodeSubmission),
 )
 
 private fun decodeCheckpointAttachment(doc: JsonValue.JObject) = AttachmentDraft(

@@ -48,9 +48,20 @@ class WorkbenchFailedDraftRetryAndGuardTest {
     @Test
     fun `离开前另写的新文字不能继承失败首发的创建号`() = verifyOriginalCreation(true, viaThread = true, replaced = true)
 
-    private fun verifyOriginalCreation(reopen: Boolean, viaThread: Boolean = false, replaced: Boolean = false) = runTest {
+    @Test
+    fun `停在已有会话重启后回到失败原稿仍沿用原创建号`() =
+        verifyOriginalCreation(true, viaThread = true, restart = true)
+
+    @Test
+    fun `停在已有会话重启后另写的文字不能继承失败创建号`() =
+        verifyOriginalCreation(true, viaThread = true, replaced = true, restart = true)
+
+    private fun verifyOriginalCreation(
+        reopen: Boolean, viaThread: Boolean = false, replaced: Boolean = false, restart: Boolean = false,
+    ) = runTest {
         val repo = GatedCreationRepo()
-        val controller = newController(repo, MemoryStore())
+        val store = MemoryStore()
+        var controller = newController(repo, store)
         try {
             runCurrent()
             controller.startDraftThread("work")
@@ -66,6 +77,13 @@ class WorkbenchFailedDraftRetryAndGuardTest {
                 controller.openThread("conv_existing")
                 runCurrent()
                 controller.editDraft("已有会话草稿")
+            }
+            if (restart) {
+                runCurrent()
+                controller.close()
+                controller = newController(repo, store, restoreLast = true)
+                runCurrent()
+                assertEquals("已有会话草稿", controller.state.value.draft)
             }
             if (reopen) {
                 controller.startDraftThread("work")
@@ -309,7 +327,7 @@ class WorkbenchFailedDraftRetryAndGuardTest {
         return clientId to creationId
     }
 
-    private fun TestScope.newController(repo: GatedCreationRepo, store: MemoryStore) = WorkbenchController(
+    private fun TestScope.newController(repo: GatedCreationRepo, store: MemoryStore, restoreLast: Boolean = false) = WorkbenchController(
         scope = workbenchTestScope(),
         repository = repo,
         catalogRepository = object : AgentCommandCatalogRepository {
@@ -321,7 +339,7 @@ class WorkbenchFailedDraftRetryAndGuardTest {
         persistenceDispatcher = StandardTestDispatcher(testScheduler),
         supportsConversationManagement = true,
         lazyDraftCreation = true,
-        restoreLastThread = false,
+        restoreLastThread = restoreLast,
         replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false),
     )
 
