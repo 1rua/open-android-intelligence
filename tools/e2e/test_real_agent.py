@@ -146,6 +146,35 @@ def test_history_acceptance_requires_a_followup_before_device_access(capsys, mon
     assert "至少两轮" in capsys.readouterr().err
 
 
+def test_missing_process_does_not_mask_application_crash_as_timeline_timeout():
+    from types import SimpleNamespace
+
+    from tools.e2e.real_agent import RealDevice
+
+    device = RealDevice.__new__(RealDevice)
+    pid = "17509"
+    exits = "pid=17508 reason=16 (PACKAGE UPDATED)\npid=17509\n reason=4 (APP CRASH(EXCEPTION)) description=保密"
+
+    def adb(args, **kwargs):
+        return SimpleNamespace(stdout=pid if "pidof" in args else exits, returncode=int("pidof" in args and not pid), stderr="")
+
+    device._run = adb
+    with pytest.raises(AssertionError, match="崩溃") as failure:
+        with device.require_same_process():
+            pid = ""
+            raise AssertionError("等待语义条件超时")
+    assert "保密" not in str(failure.value)
+    assert "PACKAGE UPDATED" not in str(failure.value)
+    device._run = lambda *_, **__: SimpleNamespace(stdout="", returncode=1, stderr="adb: device offline")
+    with pytest.raises(AssertionError, match="设备通信"):
+        device.foreground_process()
+    device._run = adb
+    pid = "17509"
+    with pytest.raises(AssertionError, match="等待语义条件超时"):
+        with device.require_same_process():
+            raise AssertionError("等待语义条件超时")
+
+
 def test_active_agent_requires_full_visible_name():
     from tools.e2e.core import SemanticNode
     from tools.e2e.real_agent import RealChat

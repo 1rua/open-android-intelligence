@@ -16,3 +16,4 @@
 | 逐轮核对实时回复与历史，覆盖终态先到、回显缺失和多次重开。明确不同的请求或原生轮次即使同文也要分别保留 | `AcpDeliveryTimelineInteropTest`、`TimelineReconciliationTest`、`WorkbenchAcpTimelineIdentityTest` |
 | 中英文提示按业务归属放入对应资源文件，保留失败原因 | [资源校验](tools/check_string_resources_integrity.py)、`StateViewsTest`、`WorkbenchSendPersistenceTest` |
 | [真实会话验收](TEST_INFRA.md)须核对目标、保留原稿、原会话续发和独立查档。验收脚本自身的断言也须进入日常测试 | [流程反例](tools/e2e/test_real_agent.py)和[命令选测](tools/test_smart_test.py) |
+| 重连回放、实时事件和输入框操作应在同一线程更新工作台。磁盘读写留在后台 | `WorkbenchPersistenceThreadTest` 和[退后台与锁屏验收](tools/e2e/real_agent.py) |

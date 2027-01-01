@@ -41,6 +41,30 @@ class DeveloperToolsTest(unittest.TestCase):
         self.assertIn("已启用", report)
         self.assertNotIn("private", report)
 
+    def test_status_reports_real_host_prerequisites_without_disclosing_local_values(self):
+        secret = self.repo / "private-test-path"
+        self.env.update(OAI_E2E_HOST_PLUGIN=str(secret), OAI_E2E_DSH_MANIFEST=str(secret))
+        before = self.command("bash", "tools/run-smart-test.sh", "status", check=True).stdout
+        self.assertIn("真实会话验收", before)
+        self.assertIn("OAI_E2E_HOST_PLUGIN", before)
+        self.assertIn("OAI_E2E_DSH_MANIFEST", before)
+        self.assertNotIn(str(secret), before)
+        secret.write_text("不得打印测试内容", encoding="utf-8")
+        after = self.command("bash", "tools/run-smart-test.sh", "status", check=True).stdout
+        self.assertNotIn("OAI_E2E_HOST_PLUGIN", after)
+        self.assertNotIn("OAI_E2E_DSH_MANIFEST", after)
+        self.assertNotIn("不得打印测试内容", after)
+        self.assertNotIn(str(secret), after)
+
+    def test_status_requires_the_selected_sdks_adb_even_if_path_has_one(self):
+        self.install("tools/bin/adb", "exit 8")
+        self.env.update(ANDROID_HOME="selected-sdk", PATH=str(self.repo / "tools/bin") + os.pathsep + self.env["PATH"])
+        report = self.command("bash", "tools/run-smart-test.sh", "status", check=True).stdout
+        self.assertIn("adb", report)
+        self.install("selected-sdk/platform-tools/adb", "exit 8")
+        ready = self.command("bash", "tools/run-smart-test.sh", "status", check=True).stdout
+        self.assertNotIn("adb", ready)
+
     def test_hooks_preserve_custom_paths_and_default_hooks(self):
         hook = self.repo / ".git/hooks/commit-msg"
         hook.parent.mkdir(exist_ok=True)

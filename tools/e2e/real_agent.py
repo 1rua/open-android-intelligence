@@ -299,12 +299,6 @@ class RealDevice(RealRecordingDevice):
             raise AssertionError("设备上安装的应用与本工作树构建的 APK 不一致")
         return actual
 
-    def foreground_process(self):
-        from tools.e2e.core.device_apps import DEFAULT_APP_PACKAGE
-
-        result = self._run(["shell", "pidof", DEFAULT_APP_PACKAGE])
-        return result.stdout.strip()
-
     def is_stopped(self):
         from tools.e2e.core.device_apps import DEFAULT_APP_PACKAGE
 
@@ -469,10 +463,11 @@ def exercise_agent(driver, args, evidence, report_dir, scenario_name, video):
         chat.events = Path(config["events"])
         chat.host = auth.host_name
         chat.connect(args.agent)
-        with driver.recording(video):
-            chat.prepare()
-            exercise_chat(chat, args, scenario_name)
-        repeat_checks(chat, args, scenario_name, video)
+        with driver.require_same_process():
+            with driver.recording(video):
+                chat.prepare()
+                exercise_chat(chat, args, scenario_name)
+            repeat_checks(chat, args, scenario_name, video)
     finally:
         driver.remove_reverse_tcp(port)
     return auth

@@ -61,6 +61,14 @@ python3 tools/e2e/run.py --scenario streaming_reply --device emulator-5554 \
 
 ### 2.4 模拟器连接真实助手
 
+先运行 `npm run agent:status` 检查本地依赖。它不会连接手机、启动网关或显示密钥与本机路径。若未激活其他环境，检查优先使用本工作树的 `.venv/remote-e2e`。首次准备时可运行以下命令，后续终端只需重新激活。验收不依赖上次的报告目录。
+
+```sh
+python3 -m venv .venv/remote-e2e
+source .venv/remote-e2e/bin/activate
+python3 -m pip install uiautomator2 Pillow
+```
+
 使用专用、无私人内容、无锁屏密码的模拟器和已获准调用的测试模型。测试会创建真实会话并使用模型配额。先在专用 Python 环境安装 `uiautomator2` 与 Pillow，准备项目的 Node、Android SDK 和 `ffprobe`。在本机设置 `OAI_E2E_HOST_PLUGIN` 指向已安装的官方 Host 插件入口，`OAI_E2E_DSH_MANIFEST` 指向本机 DSH 的包清单。
 
 ```sh
@@ -83,7 +91,7 @@ python3 tools/e2e/run.py --auth-mode real-host --device emulator-5554 --record \
 | `agent_history_and_send` | Pi、OpenCode、Hermes 分别新建，展开原生菜单并核对收起后保留默认值，收发、离开后从历史重开并继续发送。默认两轮，指定 `--rounds` 时至少两轮。用 `--model` 指定含提供方的模型标识时只接受完全匹配，`OAI_E2E_EXPECT_MODEL` 用于核对 Pi、OpenCode 的初始模型全名。 |
 | `agent_session_controls` | 在 Antigravity 切换模型、强度和权限，检查勾选、返回及首发。 |
 | `agent_message_identity` | 连续多轮核对 Host 每次收到一个请求、原生终态、屏幕上本轮各一个问答气泡。 |
-| `agent_foreground_recovery` | 每轮实际按 Home、锁屏和解锁，核对进程未变、返回原会话能收发。 |
+| `agent_foreground_recovery` | 每轮实际按 Home、锁屏和解锁，核对进程未变、原会话上轮回复唯一，然后续发。若进程退出，按原进程号报告系统原因码，不自动重发。 |
 | `agent_switch_during_disconnect` | 临时暂停专用测试转发，检查断线时的选择入口，再恢复网络、换助手、切到第二台电脑收发并返回。 |
 | `agent_send_failure` | 测试断线时的未发原文、气泡和重连不重发，再验证手动发送。 |
 

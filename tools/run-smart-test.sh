@@ -64,6 +64,41 @@ show_development_status() {
   else sdk=未发现; fi
   printf '%s %s | 变更 %d | 提交钩子 %s\n' "${branch:-HEAD}" "$commit" "$changes" "$hook"
   printf 'Node %s | %s | Android SDK %s\n' "$(node --version 2>/dev/null || echo '未发现')" "$java" "$sdk"
+  show_agent_acceptance_status
+}
+
+check_agent_python_dependencies() {
+  local python=python3 name
+  local -n unavailable="$1"
+  if [[ -x .venv/remote-e2e/bin/python && -z ${VIRTUAL_ENV:-} ]]; then
+    python=.venv/remote-e2e/bin/python
+  fi
+  if command -v "$python" >/dev/null; then
+    for name in uiautomator2 PIL; do
+      "$python" -c 'import importlib.util, sys; sys.exit(importlib.util.find_spec(sys.argv[1]) is None)' "$name" 2>/dev/null ||
+        unavailable+=("${name/PIL/Pillow}")
+    done
+  else
+    unavailable+=(python3)
+  fi
+}
+
+show_agent_acceptance_status() {
+  # 只看本机前置条件。不要连接设备、启动助手、读取凭据或输出实际配置值。
+  local sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}} name
+  local -a missing=()
+  check_agent_python_dependencies missing
+  # 设备驱动固定使用选定 SDK 内的 adb，不能让 PATH 中其他版本冒充。
+  [[ -n $sdk && -x $sdk/platform-tools/adb ]] || missing+=(adb)
+  command -v ffprobe >/dev/null || missing+=(ffprobe)
+  for name in OAI_E2E_HOST_PLUGIN OAI_E2E_DSH_MANIFEST; do
+    [[ -f ${!name:-} && -r ${!name:-} ]] || missing+=("$name")
+  done
+  if (( ${#missing[@]} )); then
+    printf '真实会话验收 | 待准备 %s | 见 TEST_INFRA.md\n' "${missing[*]}"
+  else
+    printf '真实会话验收 | 本地依赖已找到，设备及服务未探测\n'
+  fi
 }
 
 check_test_filters() {
