@@ -260,6 +260,11 @@ class TimelineReconciliationTest {
             val rows = mergeLocalSendAtoms(listOf(prior, foreign, live), listOf(request))
             assertEquals(setOf(foreign.id, "b"), rows.filter { it.sender == "user" }.map { it.id }.toSet())
             assertEquals(foreign, rows.single { it.id == foreign.id })
+            // 他端恰好给出同一答案，也不能使冲突的请求或原生轮次获得本机身份。
+            val answer = live.saved(9, requireNotNull(foreign.generationId))
+            val completed = mergeLocalSendAtoms(listOf(prior, foreign, answer, live), listOf(request))
+            assertEquals(setOf(foreign.id, "b"), completed.filter { it.sender == "user" }.map { it.id }.toSet())
+            assertEquals(setOf(prior.id, answer.id, live.id), completed.filter { it.sender == "assistant" }.map { it.id }.toSet())
         }
     }
 

@@ -228,8 +228,9 @@ private fun RemoteTimelineProjection.finishLiveAcpTurn(
 
 private fun RemoteTimelineProjection.bindLiveAcpTurnRequest(explicitId: String?, update: JsonValue, previousGeneration: String?) {
     if (explicitId == null || previousGeneration == null) return
-    val request = update.nonBlankText("clientRequestId")?.let { "request:$it" }
-    val matchesRequest = request == previousGeneration && request == submittedGenerationId
+    val request = update.nonBlankText("clientRequestId")
+    val matchesRequest = previousGeneration == submittedGenerationId && request != null &&
+        userEchoes.matchesAcpRequest(previousGeneration, request)
     // ACP 接管后的首帧可能只有问卷，首个未结算的终态才携带 Host 的轮次 ID。
     if (matchesRequest || canAdoptAcpTurn(previousGeneration, explicitId)) {
         bindSubmittedGeneration(previousGeneration, explicitId)

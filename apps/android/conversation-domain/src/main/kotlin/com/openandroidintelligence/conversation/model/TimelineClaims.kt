@@ -228,17 +228,19 @@ private class CompletedTurn(
         archives: List<List<TimelineMessage>>, positions: List<Int>, boundary: Long?,
     ): Set<Int> = positions.filterTo(linkedSetOf()) { index ->
         val archive = archives[index]
+        val prompt = archive.first()
+        val linked = prompt.clientMessageId == atom.clientMessageId || prompt.archiveRequestIds == setOf(atom.clientMessageId.value)
+        // 补齐回答不会消除明确的原生轮次冲突。归档仅有提问和完整问答沿用同一规则。
+        if (prompt.isAcpArchive() && !linked && !compatibleArchiveTurn(prompt)) return@filterTo false
         if (archive.size == 1) {
             // 历史读取与发送交错时，末轮可能只有用户消息。只合并已核验的提问，实时回复保留原身份。
-            val prompt = archive.first()
-            val linked = prompt.clientMessageId == atom.clientMessageId || prompt.archiveRequestIds == setOf(atom.clientMessageId.value)
-            val atTail = boundary != null && index == archives.lastIndex && compatibleOpenTurn(prompt)
+            val atTail = boundary != null && index == archives.lastIndex
             positions.size == 1 && (linked || atTail) && canAdoptOpenPrompt(prompt, linked)
         } else covers(archive)
     }
 
     // 数字归档允许重编 Host 轮次。两边已有不同原生轮次时，不能仅凭末尾同文认领。
-    private fun compatibleOpenTurn(prompt: TimelineMessage): Boolean {
+    private fun compatibleArchiveTurn(prompt: TimelineMessage): Boolean {
         val live = user.generationId ?: return false
         if (live == prompt.generationId || live.startsWith("request:") || live.startsWith("acp-turn:")) return true
         return prompt.generationId?.toLongOrNull() != null && live.toLongOrNull() == null

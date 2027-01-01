@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
@@ -123,7 +124,33 @@ class AcpDeliveryTimelineInteropTest {
     }
 
     @Test fun `带请求号的终态先于派发回执时补全原回复并认领唯一回显`() = runTest {
+        verifyEarlyTerminal(retry = false)
+    }
+
+    @Test fun `原请求重试时先到的终态只补全本次回复和回显`() = runTest {
+        verifyEarlyTerminal(retry = true)
+    }
+
+    @Test fun `重试时其他请求即便碰巧等于本机轮次去掉前缀也不能结算本轮`() = runTest {
         val target = projection()
+        target.beginTurn("request:sent-1")
+        target.finishSubmission("request:sent-1", GenerationState.FAILED, null, 1L)
+        val turn = dispatch(target, 1, accepted = false)
+        val other = turn.requestGeneration.removePrefix("request:")
+        target.accept(update("prompt_completed", "stopReason" to "end_turn", "turnId" to "foreign-turn",
+            "clientRequestId" to other))
+        assertEquals(GenerationState.QUEUED, target.generationState)
+        assertEquals(turn.requestGeneration, target.generationId)
+    }
+
+    private fun TestScope.verifyEarlyTerminal(retry: Boolean) {
+        val target = projection()
+        // 首次未送达留下失败轮次。重试会分配新的本机轮次，Host 仍收到原请求号。
+        if (retry) {
+            target.beginTurn("request:sent-1")
+            target.finishSubmission("request:sent-1", GenerationState.FAILED, null, 1L)
+        }
+        val previous = target.rows.values.toList()
         val turn = dispatch(target, 1, accepted = false)
         val prefix = chunk("agent_message_chunk", "reply", "样例")
         target.accept(prefix)
@@ -132,15 +159,17 @@ class AcpDeliveryTimelineInteropTest {
             chunk("agent_message_chunk", "reply", "有一行。"),
         )
         finish(target, turn, frames)
-        val reply = target.rows.values.single { it.sender == "assistant" }
+        val reply = target.rows.values.single { it.sender == "assistant" && it.failure == null }
         val echo = target.rows.values.single { it.sender == "user" }
         assertEquals(listOf(MessagePart.Text("样例有一行。")) to turn.message.clientMessageId,
             reply.parts to echo.clientMessageId)
+        assertEquals("CONFIRMED", reply.state)
+        assertEquals(turn.generation, reply.generationId)
         // 迟到的派发回执和重复终态都不能再产生一次回显。
         target.acceptPromptGeneration(turn.requestGeneration, turn.generation)
         target.acceptUserEcho(turn, null)
         finish(target, turn, frames)
-        assertEquals(listOf(reply, echo), target.rows.values.toList())
+        assertEquals(previous + listOf(reply, echo), target.rows.values.toList())
     }
 
     @Test fun `终态先确认请求后数字归档只在整轮唯一时接管补帧回显和原回复`() = runTest {

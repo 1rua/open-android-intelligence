@@ -86,6 +86,13 @@ internal class RemoteUserEchoes(private val backend: String) {
 
     fun acceptedClient(turn: String): ClientMessageId? = acceptedTurns[turn]?.singleOrNull()
 
+    /** 同一请求重试会换本机轮次。只核对该轮登记的请求号，未登记的直派沿用完整轮次匹配。 */
+    fun matchesAcpRequest(turn: String, requestId: String): Boolean {
+        dispatched[turn]?.let { return it.clientId.value == requestId }
+        acceptedTurns[turn]?.let { return it.singleOrNull()?.value == requestId }
+        return turn == "request:$requestId"
+    }
+
     /** 仅供已经确认轮次和完整回复的请求核对归档用户的正文与附件。 */
     fun matchesArchive(row: TimelineMessage, client: ClientMessageId): Boolean {
         val request = client.value
