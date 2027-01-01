@@ -1,10 +1,16 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.MessagePart
+import com.openandroidintelligence.conversation.model.inTimelineOrder
+import com.openandroidintelligence.conversation.model.mergeLocalSendAtoms
 import com.openandroidintelligence.conversation.ports.ConversationScope
+import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
+import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
@@ -22,6 +28,35 @@ import org.junit.Test
 class AcpPiStartupInteropTest {
     private val question = OutgoingMessage(ClientMessageId("first"), "当前目录有哪些文件？")
     private val announcement = "pi v1.2.3\n---\n\n## Skills\n- demo/SKILL.md\n"
+
+    @Test fun `先写入本地首问再收到启动清单时清单始终排在首问之前且同文回答保留`() = runTest {
+        val rows = linkedMapOf<String, TimelineMessage>()
+        withNewSession(onMessage = { rows[it.id] = it }) { host, repo, id, _ ->
+            // 新建会话之前本机已显示首问，尚未取得受理号和轮次号。
+            val prompt = pendingQuestion(id)
+            host.announce(announcement, hostTurnActive = false)
+            runCurrent()
+            val opening = rows.values.single()
+            val pending = mergeLocalSendAtoms(rows.values.toList(), listOf(prompt))
+            assertEquals(listOf("assistant", "user"), pending.map { it.sender })
+            assertTrue(opening.timestamp > prompt.timestamp && opening.historySequence == null)
+
+            host.answer(announcement)
+            val receipt = repo.submitMessage(id, question)
+            runCurrent()
+            val accepted = prompt.accepted(receipt.messageId).copy(generationId = receipt.generationId)
+            val ordered = mergeLocalSendAtoms(rows.values.toList(), listOf(accepted))
+            assertEquals(listOf("assistant", "user", "assistant"), ordered.map { it.sender })
+            assertEquals(opening.id, ordered.first().id)
+            assertTrue(ordered.last().id != opening.id && ordered.last().parts == opening.parts)
+            assertEquals(ordered.map { it.id }, ordered.inTimelineOrder().map { it.id })
+        }
+    }
+
+    private fun pendingQuestion(id: String) = LocalSendAtom(
+        ConversationId(id), question.clientMessageId, listOf(MessagePart.Text(question.text)),
+        timestamp = 100L, bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION,
+    )
 
     @Test fun `Pi 启动清单不占用生成轮次且实际首问只派发一次`() = runTest {
         withNewSession { host, repo, id, replies ->
@@ -119,7 +154,9 @@ class AcpPiStartupInteropTest {
 
     @Test fun `新会话只识别一次完整公告且不会吞掉相同内容的后续开场`() = runTest {
         val startup = announcement + "\n## Extensions\n- npm:example\n  - index.ts\n"
-        withNewSession { host, repo, _, replies ->
+        val rows = linkedMapOf<String, TimelineMessage>()
+        withNewSession(onMessage = { rows[it.id] = it }) { host, repo, id, replies ->
+            val prompt = pendingQuestion(id)
             host.announce(startup, hostTurnActive = false)
             runCurrent()
             assertEquals(GenerationState.IDLE, repo.generationState.value)
@@ -127,10 +164,15 @@ class AcpPiStartupInteropTest {
             runCurrent()
             assertEquals(GenerationState.RUNNING, repo.generationState.value)
             assertEquals(listOf(startup.trimEnd(), startup.trimEnd()), replies.values.toList())
+            // 第二条是独立外部回复，内容完全相同也不能跟着公告前移。
+            val ordered = mergeLocalSendAtoms(rows.values.toList(), listOf(prompt))
+            assertEquals(listOf("assistant", "user", "assistant"), ordered.map { it.sender })
+            assertEquals(replies.keys.toList(), ordered.filter { it.sender == "assistant" }.map { it.id })
         }
     }
 
     private suspend fun TestScope.withNewSession(
+        onMessage: (TimelineMessage) -> Unit = {},
         test: suspend (PiHost, RemoteConversationRepository, String, Map<String, String>) -> Unit,
     ) {
         val host = PiHost()
@@ -139,8 +181,12 @@ class AcpPiStartupInteropTest {
         val repo = RemoteConversationRepository(
             carrier, carrier.workspaces().single(), backgroundScope, { RemoteLocalIds.encode("new") },
             onEvent = { _, event ->
-                if (event is VerifiedConversationEvent.TimelineUpsert && event.message.sender == "assistant") {
-                    replies[event.message.id] = event.message.parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value }
+                if (event is VerifiedConversationEvent.TimelineUpsert) {
+                    val row = event.message
+                    onMessage(row)
+                    if (row.sender == "assistant") {
+                        replies[row.id] = row.parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value }
+                    }
                 }
             },
         )

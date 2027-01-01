@@ -427,6 +427,28 @@ class TimelineReconciliationTest {
         assertEquals(listOf(answer, sameSource), listOf(sameSource, answer).inTimelineOrder())
     }
 
+    @Test fun `只有独立的本机开场公告排在归档之前且不改变同文外部消息的位置`() {
+        val id = "remote-acp-startup:local:1"
+        val opening = reply("开场", "remote-turn:$id", 8).copy(
+            id = id, localOrderSource = "local", localPlaceholder = false,
+        )
+        val prompt = archivedUser(1)
+        val answer = reply("开场", "saved", 2).saved(2)
+        val ordered = listOf(answer, opening, prompt).inTimelineOrder()
+        assertEquals(listOf(opening, prompt, answer), ordered)
+        assertEquals(ordered, ordered.inTimelineOrder())
+
+        // 外部消息可能沿用相似的名称，归档已经给出位置时也应尊重原序。
+        val similar = "remote-acp-startup:local:extra:1"
+        for (other in listOf(
+            opening.copy(localOrderSource = null), opening.copy(localOrderSource = "other"),
+            opening.copy(generationId = "external"), opening.copy(sender = "user"),
+            opening.copy(id = similar, generationId = "remote-turn:$similar"), opening.copy(historySequence = 3),
+        )) {
+            assertEquals(listOf(prompt, answer, other), listOf(other, answer, prompt).inTimelineOrder())
+        }
+    }
+
     private fun atom(turn: String) = LocalSendAtom(
         thread, ClientMessageId(turn), question, 100, messageId = turn, generationId = turn,
         status = AgentMessageStatus.COMPLETED, sentAfterSequence = -1L, bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION,
