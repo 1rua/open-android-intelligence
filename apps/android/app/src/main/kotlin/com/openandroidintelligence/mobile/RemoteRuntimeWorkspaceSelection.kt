@@ -221,13 +221,12 @@ private fun RemoteRuntime.rollbackWorkspaceDraft(handles: PreparedWorkspaceHandl
     updateLayerStates(workspaceTransform = { it.copy(activeWorkspace = null, models = null, modelBusy = false) })
 }
 
-private fun RemoteRuntime.presentWorkspaceDraft(handles: PreparedWorkspaceHandles, key: EndpointKey, transfer: RejectedDraft?) {
+private suspend fun RemoteRuntime.presentWorkspaceDraft(handles: PreparedWorkspaceHandles, key: EndpointKey, transfer: RejectedDraft?) {
     val cached = channel?.let { workspaceMetadata.existing(key, it.scope) }
     val agent = AgentKey.fromEndpointKey(key)
     cached?.enterDraft(discardPrevious = false)
     handles.local.prepareDraftOnAttach = transfer == null
-    handles.controller.startWorkspaceDraft(cached?.draftCommands)
-    transfer?.copyTextTo(handles.controller)
+    handles.controller.startWorkspaceDraft(cached?.draftCommands) { transfer?.copyTextTo(it) }
     mutableController.value = handles.controller
     updateLayerStates(
         agentTransform = { it.withDraftAgent(agent) },

@@ -13,6 +13,7 @@ import com.openandroidintelligence.mobile.conversations.EncryptedHistoryMediaCac
 import com.openandroidintelligence.mobile.conversations.EncryptedNativeConversationOrganizationStore
 import com.openandroidintelligence.mobile.conversations.HotSwappableConversationRepository
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -25,6 +26,7 @@ internal class RemoteWorkspaceControllerFactory(
     private val onThreadChanged: (AtomicReference<String?>, String?, String?, Boolean) -> Unit,
     private val enterDraft: (AtomicReference<String?>, Boolean) -> Unit = { _, _ -> },
     private val reserveCreation: (AtomicReference<String?>, () -> Boolean) -> ConversationCreationDispatch? = { _, _ -> null },
+    private val stateDispatcher: CoroutineDispatcher? = null,
 ) {
     fun create(
         ownedScope: CoroutineScope,
@@ -47,6 +49,7 @@ internal class RemoteWorkspaceControllerFactory(
         val history = workspaceHistoryRepository(repo, local, active)
         return WorkbenchController(
             scope = ownedScope,
+            stateDispatcher = stateDispatcher,
             repository = history,
             catalogRepository = catalogRepo,
             scopeFactory = { local },
@@ -97,7 +100,7 @@ internal class RemoteWorkspaceControllerFactory(
     }
 }
 
-internal fun WorkbenchController.applyOnlineCapabilities(supported: Set<SessionCapability>) {
+internal fun WorkbenchController.applyOnlineCapabilities(supported: Set<SessionCapability>, reattached: Boolean = false) {
     // 引导只由载体的 SessionCapability.STEER 声明决定。
     updateRemoteCapabilities(
         online = true,
@@ -108,5 +111,6 @@ internal fun WorkbenchController.applyOnlineCapabilities(supported: Set<SessionC
         approvals = SessionCapability.APPROVAL in supported,
         unarchive = SessionCapability.UNARCHIVE in supported,
         steer = SessionCapability.STEER in supported,
+        reattached = reattached,
     )
 }

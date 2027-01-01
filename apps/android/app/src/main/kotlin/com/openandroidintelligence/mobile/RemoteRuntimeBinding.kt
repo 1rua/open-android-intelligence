@@ -179,11 +179,7 @@ internal suspend fun RemoteRuntime.connectAndUpgradeCurrentWorkspaceLocked(
             publishConnectedWorkspace(target, organizations)
             installed = true
         }
-        if (reattached == null) refreshBackgroundWork() else {
-            observeBackgroundWork()
-            // 热升级后重开当前会话订阅以继续接收实时流。
-            reattached.retryTimeline()
-        }
+        if (reattached == null) refreshBackgroundWork() else observeBackgroundWork()
     } finally {
         // 通道已建立但工作区仍未就绪时不得留下可发送的半挂载状态。
         if (!installed && channel === nextChannel) {
@@ -307,7 +303,7 @@ private fun RemoteRuntime.finishWorkspaceReattachment(target: WorkspaceConnectio
     val repo = requireNotNull(repository)
     attachAssistantSurfaces(repo, local.mirror, local.media)
     retainWorkspaceDraft(local, target.assistantIdentity(), repo)
-    controller.applyOnlineCapabilities(target.carrier.capabilities)
+    controller.applyOnlineCapabilities(target.carrier.capabilities, reattached = true)
 }
 
 private fun RemoteRuntime.publishConnectedWorkspace(target: WorkspaceConnection, organizations: Map<EndpointKey, ConversationOrganization>) {

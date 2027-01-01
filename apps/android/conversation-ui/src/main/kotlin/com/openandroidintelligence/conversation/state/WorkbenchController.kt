@@ -18,6 +18,8 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** 工作台公开入口。每个实例独立持有会话、发送和历史同步状态。 */
 class WorkbenchController(
@@ -74,6 +76,8 @@ class WorkbenchController(
     supportsSteering: Boolean = true,
     /** 启用后新建会话先秒开本地空白草稿页，首条消息发送时再原子创建远端会话。 */
     lazyDraftCreation: Boolean = false,
+    /** 宿主提供工作台与输入框共用的状态调度器，存储继续走独立的后台调度器。 */
+    private val stateDispatcher: CoroutineDispatcher? = null,
 ) : AutoCloseable {
     data class ReplyTimeouts(
         // 首段回复超时先重读时间线，仍没有终态则结束等待。
@@ -93,6 +97,7 @@ class WorkbenchController(
 
     private val session = WorkbenchSession(
         scope = scope,
+        stateDispatcher = stateDispatcher,
         repository = repository,
         catalogRepository = catalogRepository,
         scopeFactory = scopeFactory,
@@ -155,17 +160,23 @@ class WorkbenchController(
         set(value) { session.localSendRecoveryClock = value }
 
     /** 短时网络故障可以暂存本次发送；传 0 立即结束等待。 */
-    fun setRemoteConversationOnline(online: Boolean, localSendRecoveryMillis: Long? = null) =
+    fun setRemoteConversationOnline(online: Boolean, localSendRecoveryMillis: Long? = null) = session.onState {
         session.setRemoteConversationOnline(online, localSendRecoveryMillis)
+    }
 
     fun updateRemoteCapabilities(online: Boolean, send: Boolean, delete: Boolean, archive: Boolean,
         rename: Boolean, approvals: Boolean, unarchive: Boolean = false) =
-        session.updateRemoteCapabilities(online, send, delete, archive, rename, approvals, unarchive)
+        session.onState { session.updateRemoteCapabilities(online, send, delete, archive, rename, approvals, unarchive) }
 
     /** 更新远端能力并同步运行中引导开关；旧 7 参重载保留二进制兼容并维持既有引导能力。 */
     fun updateRemoteCapabilities(online: Boolean, send: Boolean, delete: Boolean, archive: Boolean,
-        rename: Boolean, approvals: Boolean, unarchive: Boolean = false, steer: Boolean) =
-        session.updateRemoteCapabilities(online, send, delete, archive, rename, approvals, unarchive, steer)
+        rename: Boolean, approvals: Boolean, unarchive: Boolean = false, steer: Boolean, reattached: Boolean = false) =
+        session.onState {
+            val alreadyOnline = session.remoteConversationOnline
+            session.updateRemoteCapabilities(online, send, delete, archive, rename, approvals, unarchive, steer)
+            // 离线转在线已恢复订阅并补读历史。只有在线原地替换通道时需另行刷新。
+            if (reattached && online && alreadyOnline && !session.retiring && !session.closed) session.retryTimeline()
+        }
 
     /** 所有会话中尚未完成的发送，包含网关确认前的请求。 */
     val hasActiveWork: StateFlow<Boolean> get() = session.hasActiveWork
@@ -218,18 +229,21 @@ class WorkbenchController(
 
     fun setThreadSortMode(mode: ConversationSortMode) = session.setThreadSortMode(mode)
 
-    fun reorderThreads(orderedIds: List<String>) = session.reorderThreads(orderedIds)
+    fun reorderThreads(orderedIds: List<String>) = session.onState { session.reorderThreads(orderedIds) }
 
-    override fun close() = session.close()
+    /** 工作区在读取排序结果前须等待本次请求真正进入工作台。 */
+    suspend fun beginWorkspaceReorder(orderedIds: List<String>) = awaitState { session.reorderThreads(orderedIds) }
+
+    override fun close() = session.onState { session.close() }
 
     /** 正常账号切换先提交，再等所有旧 IO 收尾；即时认证撤销仍使用同步 close。 */
-    suspend fun closeAndAwait() = session.closeAndAwait()
+    suspend fun closeAndAwait() = awaitState { session.closeAndAwait() }
 
     fun cancel() = close()
 
     fun updateDebouncePolicy(policy:DebouncePolicy) = session.updateDebouncePolicy(policy)
 
-    fun retryTimeline() = session.retryTimeline()
+    fun retryTimeline() = session.onState { session.retryTimeline() }
 
     fun loadOlderHistory() = session.loadOlderHistory()
 
@@ -239,10 +253,11 @@ class WorkbenchController(
 
     fun retryPendingDeliveries() = session.retryPendingDeliveries()
 
-    fun refreshThreads() = session.refreshThreads()
+    fun refreshThreads() = session.onState { session.refreshThreads() }
 
     /** 主动刷新时让持有连接的一方等待本次列表读取完成。 */
-    fun startThreadRefresh() = session.startThreadRefresh()
+    fun startThreadRefresh() = if (stateDispatcher == null) session.startThreadRefresh()
+        else session.workScope.launch { session.startThreadRefresh()?.join() }
 
     fun loadCatalog(): Unit = session.loadCatalog(forInput = true)
 
@@ -253,16 +268,16 @@ class WorkbenchController(
     fun openThreadFromAssistant(sender: WorkbenchController, threadId: String): Boolean =
         session.openThreadFromAssistant(sender.session, threadId)
 
-    fun openThread(threadId: String) = session.openThread(threadId)
+    fun openThread(threadId: String) = session.onState { session.openThread(threadId) }
 
-    fun createThread() = session.createThread()
+    fun createThread() = session.onState { session.createThread() }
 
     /** 只在同一份草稿仍处于编辑状态时展示电脑的创建或模型错误。 */
     fun reportDraftCreationFailure(epoch: Long, code: String) = reportDraftFailure(epoch, "CONVERSATION_CREATE_FAILED:$code")
     fun reportDraftCatalogFailure(epoch: Long, code: String) = reportDraftFailure(epoch, "MODEL_CATALOG_FAILED:$code")
 
     /** 读取模型失败只提示仍在查看这一代的会话，保留其他已有提示。 */
-    fun reportThreadCatalogFailure(id: String, navigation: Long, code: String) {
+    fun reportThreadCatalogFailure(id: String, navigation: Long, code: String) = session.onState {
         session.update { state ->
             if (state.activeThreadId == id && state.timelineRequestEpoch == navigation && state.notice == null) {
                 state.copy(notice = "MODEL_CATALOG_FAILED:$code")
@@ -270,7 +285,7 @@ class WorkbenchController(
         }
     }
 
-    private fun reportDraftFailure(epoch: Long, error: String) {
+    private fun reportDraftFailure(epoch: Long, error: String) = session.onState {
         session.update { state ->
             if (state.isDraftSession && state.draftEpoch == epoch && !state.creatingThread && state.notice == null) {
                 state.copy(notice = error)
@@ -282,9 +297,13 @@ class WorkbenchController(
     fun startDraftThread(folderId: String? = null) = session.startDraftThread(folderId)
 
     /** 已验证目录可在切换工作区的本地阶段使用，联网后由正常观察流接替。 */
-    fun startWorkspaceDraft(catalog: com.openandroidintelligence.conversation.ports.AgentCommandCatalog?) {
+    suspend fun startWorkspaceDraft(
+        catalog: com.openandroidintelligence.conversation.ports.AgentCommandCatalog?,
+        transfer: (WorkbenchController) -> Unit = {},
+    ) = awaitState {
         session.startDraftThread()
         if (catalog != null && state.value.isDraftSession) session.update { it.copy(catalog = Loadable.Ready(catalog)) }
+        transfer(this)
     }
 
     fun cancelThreadCreation() = session.cancelThreadCreation()
@@ -401,7 +420,7 @@ class WorkbenchController(
 
     fun dismissNotice() = session.dismissNotice()
 
-    fun onForegrounded() = session.onForegrounded()
+    fun onForegrounded() = session.onState { session.onForegrounded() }
 
     /**
      * 网关投递状态（平台事件流）：原生会话下工作台只订阅 Agent 会话流，收不到
@@ -413,7 +432,12 @@ class WorkbenchController(
     fun onGatewayDeliveryStatus(status: VerifiedConversationEvent.MessageStatus) = session.onGatewayDeliveryStatus(status)
 
     /** 发送、事件确认和结束账号前必须等待真实提交，错误交给调用方处理。 */
-    suspend fun flushPendingPersistence() = session.flushPendingPersistence()
+    suspend fun flushPendingPersistence() = awaitState { session.flushPendingPersistence() }
+
+    private suspend fun awaitState(action: suspend () -> Unit) {
+        val dispatcher = stateDispatcher ?: return action()
+        withContext(dispatcher) { action() }
+    }
 
     fun onMirrorRebuilt() = session.onMirrorRebuilt()
 

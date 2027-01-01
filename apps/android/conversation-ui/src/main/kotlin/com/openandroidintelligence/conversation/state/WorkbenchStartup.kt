@@ -9,7 +9,16 @@ import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import kotlinx.coroutines.launch
 
 internal fun WorkbenchSession.startWorkbench() {
-    persistence?.load()?.let(::restoreCheckpoint)
+    // 先在装配方所在的线程读完持久化快照。随后由状态线程接手历史、事件和界面修改。
+    val saved = persistence?.load()
+    if (saved != null) restoreCheckpoint(saved)
+    onState {
+        if (saved != null) resumeRestoredThread()
+        startSubscriptions()
+    }
+}
+
+private fun WorkbenchSession.startSubscriptions() {
     refreshThreads()
     if (supportsConversationManagement) observeThreadEvents()
     workScope.launch { activeWork.ids.collect { update { it } } }
@@ -39,7 +48,6 @@ private fun WorkbenchSession.restoreCheckpoint(saved: WorkbenchCheckpoint) {
     val openedSavedThread = restoreSelectedThread(saved, restoreComposer)
     val displayedSubmission = failedSubmission?.takeIf { it.conversationId == activeThreadId }
     displayRestoredHistory(saved, restoreComposer, openedSavedThread, displayedSubmission)
-    resumeRestoredThread()
 }
 
 private fun WorkbenchSession.displayRestoredHistory(

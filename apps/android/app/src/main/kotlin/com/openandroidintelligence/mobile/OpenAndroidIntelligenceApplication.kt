@@ -92,7 +92,9 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
     private val remoteScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     internal val backgroundRemoteRuntime: RemoteRuntime by lazy {
         // 后台待命可先创建此实例；普通冷启动由下面面向 UI 的 getter 显式触发。
-        RemoteRuntime(this, remoteScope, if (BuildConfig.ALLOW_PHONE_CONTROL) PhoneActions(this) else null, coldStartOnInit = false)
+        // 连接继续在后台处理。界面操作、收取消息与重连回放在同一线程提交工作台状态。
+        RemoteRuntime(this, remoteScope, if (BuildConfig.ALLOW_PHONE_CONTROL) PhoneActions(this) else null,
+            coldStartOnInit = false, workbenchDispatcher = Dispatchers.Main.immediate)
     }
 
     /** 既有 UI 调用保持原样；首次读取时同步准备缓存首帧，之后保持幂等。 */

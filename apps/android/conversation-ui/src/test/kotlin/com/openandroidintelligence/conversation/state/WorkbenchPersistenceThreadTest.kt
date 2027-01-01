@@ -16,6 +16,110 @@ import org.junit.Test
 
 /** 使用真实 UI/IO 线程验证磁盘端口边界，不能靠测试调度器的同线程执行冒充 IO。 */
 class WorkbenchPersistenceThreadTest {
+    @Test fun `后台切换工作区必须等到空白页就绪再交接原稿`() = runBlocking {
+        val ui = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val lifetime = SupervisorJob()
+        val release = CountDownLatch(1)
+        val controller = WorkbenchController(CoroutineScope(lifetime + Dispatchers.Default), Host(), emptyCatalog(),
+            { ConversationScope("profile", "gateway", "account", "install") }, stateDispatcher = ui,
+            initialOnline = false, lazyDraftCreation = true)
+        try {
+            val blocked = pausePublication(ui, release)
+            val ready = async(start = CoroutineStart.UNDISPATCHED) {
+                controller.startWorkspaceDraft(null) { target ->
+                    assertTrue(target.state.value.isDraftSession)
+                    target.editDraftAtVersion("用户确认切换目录的原稿", target.state.value.draftVersion)
+                }
+                controller.state.value.draft
+            }
+            assertFalse("界面队列仍被占用，不能提前发布目标控制器", ready.isCompleted)
+            release.countDown()
+            blocked.join()
+            assertEquals("用户确认切换目录的原稿", withTimeout(5_000) { ready.await() })
+        } finally {
+            release.countDown()
+            withContext(ui) { controller.closeAndAwait() }
+            lifetime.cancelAndJoin()
+            ui.close()
+        }
+    }
+
+    private fun emptyCatalog() = object : AgentCommandCatalogRepository {
+        override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("test"), emptyList())
+    }
+
+    @Test fun `重连和实时事件不能从后台改写正在提交的界面快照`() = runBlocking {
+        val ui = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val lifetime = SupervisorJob()
+        val host = Host()
+        val persistence = ThreadCheckingPersistence(withContext(ui) { Thread.currentThread() })
+        persistence.coldReadGate.countDown()
+        val releaseUi = CountDownLatch(1)
+        val controller = WorkbenchController(CoroutineScope(lifetime + Dispatchers.Default), host, emptyCatalog(),
+            { ConversationScope("profile", "gateway", "account", "install") }, stateDispatcher = ui, persistence = persistence,
+            replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false))
+        try {
+            withContext(ui) { controller.openThread("conv_io") }
+            withTimeout(5_000) { host.events.subscriptionCount.first { it > 0 } }
+            withTimeout(5_000) { controller.state.first { it.historyHydrated && it.activeThreadId == "conv_io" } }
+            // 真实故障在复制已有的 13 行时，第 14 行由后台抵达。
+            for (index in 1..13) host.events.emit(incoming(index))
+            awaitMessages(controller, 13)
+            val paused = pausePublication(ui, releaseUi)
+            withContext(Dispatchers.Default) {
+                controller.setRemoteConversationOnline(false)
+                host.events.emit(incoming(14))
+            }
+            assertTrue("界面提交尚未结束，后台不得先写入离线状态", controller.state.value.isOnline)
+            releaseUi.countDown()
+            paused.join()
+            awaitMessages(controller, 14)
+            controller.flushPendingPersistence()
+            val saved = requireNotNull(persistence.load())
+            assertEquals((1..14).map { "row-$it" }, saved.messages.map { it.id })
+            saved.messages.forEachIndexed { index, row -> assertEquals(index + 1L, saved.revisions[row.id]) }
+            withTimeout(5_000) { controller.state.first { !it.isOnline } }
+            controller.updateRemoteCapabilities(true, true, false, false, true, false)
+            withTimeout(5_000) { controller.state.first { it.isOnline } }
+            withContext(ui) {
+                controller.editDraft("重新连接后的发送")
+                controller.sendDraft()
+            }
+            assertEquals("重新连接后的发送", withTimeout(5_000) { host.submitted.await() }.text)
+            assertEquals(1, host.sent.size)
+            assertTrue(persistence.uiViolations.isEmpty())
+        } finally {
+            releaseUi.countDown()
+            withContext(ui) { controller.closeAndAwait() }
+            lifetime.cancelAndJoin()
+            ui.close()
+        }
+    }
+
+    private suspend fun CoroutineScope.pausePublication(ui: CoroutineDispatcher, gate: CountDownLatch): Job {
+        val entered = CompletableDeferred<Unit>()
+        val paused = launch(ui) {
+            entered.complete(Unit)
+            check(gate.await(10, TimeUnit.SECONDS))
+        }
+        entered.await()
+        return paused
+    }
+
+    private suspend fun awaitMessages(controller: WorkbenchController, count: Int) {
+        withTimeout(5_000) {
+            controller.state.first { state ->
+                (state.timeline as? Loadable.Ready)?.value?.count { it.key.startsWith("row-") } == count
+            }
+        }
+    }
+
+    private fun incoming(index: Int): VerifiedConversationEvent.TimelineUpsert {
+        val row = TimelineMessage("row-$index", "assistant", listOf(MessagePart.Text("消息$index")),
+            index.toLong(), "CONFIRMED", conversationId = ConversationId("conv_io"))
+        return VerifiedConversationEvent.TimelineUpsert("event-$index", index.toLong(), index.toLong(), row)
+    }
+
     @Test fun coldHistoryAndSendCommitsNeverReadWriteOrEncodeOnTheUiThread() = runBlocking {
         val ui=Executors.newSingleThreadExecutor { command -> Thread(command,"工作台测试UI") }.asCoroutineDispatcher()
         val lifecycle=SupervisorJob()

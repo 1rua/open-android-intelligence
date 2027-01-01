@@ -46,6 +46,7 @@ class RemoteRuntime(
     private val reconnectRandom: () -> Double = { Random.nextDouble() },
     internal val coldStartOnInit: Boolean = true,
     internal val workbenchElapsedRealtime: () -> Long = SystemClock::elapsedRealtime,
+    workbenchDispatcher: CoroutineDispatcher? = null,
 ) {
     internal val stateLock = Any()
     internal val diagnostics = RuntimeDiagnostics.from(context)
@@ -85,6 +86,7 @@ class RemoteRuntime(
     internal val acpCarrierFactory = AcpSessionCarrier.Factory()
     internal val workspaceControllerFactory = RemoteWorkspaceControllerFactory(
         context, localDocumentKeyProvider, { repository?.carrier?.capabilities.orEmpty() }, ::onWorkspaceThreadChanged,
+        stateDispatcher = workbenchDispatcher,
         enterDraft = { active, discardPrevious ->
             if (activeThreadRef === active) {
                 (repository?.metadata ?: cachedDraftMetadata())?.enterDraft(discardPrevious)

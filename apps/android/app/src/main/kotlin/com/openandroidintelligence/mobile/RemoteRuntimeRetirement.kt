@@ -68,25 +68,22 @@ internal fun RemoteRuntime.attachAssistantSurfaces(
     mirror: EncryptedConversationMirror,
     media: EncryptedHistoryMediaCache,
 ) {
-    val attached = synchronized(assistantSurfaceLock) {
+    synchronized(assistantSurfaceLock) {
         surfaceRepository = repository
-        assistantSurfaces.mapNotNull { (token, surface) ->
-            val controller = assistantControllers[token] ?: return@mapNotNull null
+        assistantSurfaces.forEach { (token, surface) ->
+            val controller = assistantControllers[token] ?: return@forEach
             val repo = repository.openSurface(surface.active::get)
             surface.online = repo
             surface.catalog.attach(repo.commandCatalog)
             surface.repo.attachOnline(MirroredConversationRepository(repo, mirror, media, eventCommitsByDelegate = true))
-            controller.applyOnlineCapabilities(repo.capabilities)
-            controller
+            controller.applyOnlineCapabilities(repo.capabilities, reattached = true)
         }
     }
-    // 先换掉底层通道再按原对话重开 follow，原稿与已显示的消息仍由同一个控制器持有。
-    attached.forEach(WorkbenchController::retryTimeline)
     mutableAssistantVersion.update { it + 1 }
 }
 
 /** 关闭当前工作区控制器与镜像上下文，但保留底层 Host 通道以供同 Agent/同 Host 复用。 */
-internal suspend fun RemoteRuntime.retireWorkspaceContextKeepingChannel(onDetached: () -> Unit = {}) {
+internal suspend fun RemoteRuntime.retireWorkspaceContextKeepingChannel(onDetached: suspend () -> Unit = {}) {
     mainSessionDiagnostics?.retire()
     withContext(NonCancellable) {
         quickControl.clearQuickControlBinding()

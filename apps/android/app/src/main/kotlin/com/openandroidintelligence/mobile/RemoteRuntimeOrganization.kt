@@ -84,7 +84,7 @@ private suspend fun RemoteRuntime.reorderActiveWorkspaceThreads(
     order: List<String>,
 ): ConversationOrganization {
     controller.state.first { !it.managingThreads }
-    controller.reorderThreads(order)
+    controller.beginWorkspaceReorder(order)
     controller.state.first { !it.managingThreads }
     return withContext(Dispatchers.IO) { readLocalOrganization(local) }
 }
