@@ -10,7 +10,8 @@ import kotlinx.coroutines.flow.*
 internal class AcpHistoryReads {
     private val active = mutableSetOf<CompletableDeferred<Unit>>()
 
-    suspend fun <T> read(block: suspend () -> T): T {
+    suspend fun <T> read(coordinate: Boolean, block: suspend () -> T): T {
+        if (!coordinate) return block()
         val done = CompletableDeferred<Unit>()
         synchronized(active) { active.add(done) }
         return try {
@@ -26,20 +27,6 @@ internal class AcpHistoryReads {
         val previous = synchronized(active) { active.toList() }
         previous.forEach { it.await() }
     }
-}
-
-private suspend fun RemoteConversationRepository.fetchHistory(
-    target: RemoteTimelineProjection,
-    page: PageRequest,
-    notifySnapshot: Boolean,
-    read: (suspend (String) -> RemoteHistoryPage)?,
-): RemoteHistoryPage {
-    // 只有工作台的最近窗口会把未完成的一轮带入可见列表。普通查档要允许并发受理，以便拒绝迟到的空包。
-    if (read == null) return carrier.readTimelineHistory(target.nativeSessionId, page)
-    if (carrier is AcpSessionCarrier && notifySnapshot && page.cursor == null) {
-        return target.acpHistoryReads.read { read(target.nativeSessionId) }
-    }
-    return read(target.nativeSessionId)
 }
 
 internal suspend fun RemoteConversationRepository.loadTimeline(
@@ -58,10 +45,28 @@ internal suspend fun RemoteConversationRepository.loadTimeline(
     val shouldNotify = historyNotifiesSnapshot(notifySnapshot, page, carrier.backend)
     // 身份围栏必须在远端历史读取前捕获，防止在途的旧快照覆盖更新的状态。
     val prepared = if (shouldNotify) prepareTimelineSnapshot?.invoke(workspace.endpoint.key, conversationId) else null
-    val mediaRead = mediaSource?.beginHistoryRead()
     val target = projection(conversationId)
+    // 仅工作台首屏需要协调续发，普通查档仍允许并发受理并拒绝迟到的空包。
+    val coordinate = carrier is AcpSessionCarrier && read != null && notifySnapshot && page.cursor == null
+    val (history, replay) = target.acpHistoryReads.read(coordinate) { readAndReplayHistory(target, page, read) }
+    if (replay.recovered != null) scheduleDeliveryRetry(conversationId)
+    val snapshot = RemoteReconciliationSnapshot(history.activeGenerationId, history.activityKnown, replay.messages)
+    history.publishReconciledSnapshot(shouldNotify, { hasPendingTurns(conversationId) }, target) {
+        if (prepareTimelineSnapshot != null) prepared?.invoke(snapshot)
+        else onTimelineSnapshot(workspace.endpoint.key, conversationId, snapshot)
+    }
+    finishRetry?.invoke()
+    return replay.page to snapshot
+}
+
+/** 首屏真正完成回放后才能让在等的续发读取新归档位置。 */
+private suspend fun RemoteConversationRepository.readAndReplayHistory(
+    target: RemoteTimelineProjection, page: PageRequest, read: (suspend (String) -> RemoteHistoryPage)?,
+): Pair<RemoteHistoryPage, ReplayedRemoteTimeline> {
+    val conversationId = target.sessionId
+    val mediaRead = mediaSource?.beginHistoryRead()
     val idleRead = synchronized(target) { target.idleHistory.begin(page.cursor, target.generationId, target.generationState) }
-    val history = fetchHistory(target, page, notifySnapshot, read)
+    val history = read?.invoke(target.nativeSessionId) ?: carrier.readTimelineHistory(target.nativeSessionId, page)
     current()
     freshlyCreatedSessions.remove(conversationId)
     commands.rememberAcpCommands(conversationId)
@@ -77,14 +82,7 @@ internal suspend fun RemoteConversationRepository.loadTimeline(
         activeConversationChanged()
         result
     }
-    if (replay.recovered != null) scheduleDeliveryRetry(conversationId)
-    val snapshot = RemoteReconciliationSnapshot(history.activeGenerationId, history.activityKnown, replay.messages)
-    history.publishReconciledSnapshot(shouldNotify, { hasPendingTurns(conversationId) }, target) {
-        if (prepareTimelineSnapshot != null) prepared?.invoke(snapshot)
-        else onTimelineSnapshot(workspace.endpoint.key, conversationId, snapshot)
-    }
-    finishRetry?.invoke()
-    return replay.page to snapshot
+    return history to replay
 }
 
 /** 成功重读只确认开始时看到的那一条。并发到达的同码提示也有独立身份。 */

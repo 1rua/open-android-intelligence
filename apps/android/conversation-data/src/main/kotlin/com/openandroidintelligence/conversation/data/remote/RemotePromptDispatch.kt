@@ -327,7 +327,11 @@ private suspend fun RemoteConversationRepository.beginPromptDispatch(
     }
     recovery?.begin(carrier.channel.guardsTransportSend) { isCurrent() && isCurrentTurn(id, turn) }
     turn.consumeQueueHead()
-    synchronized(target) { target.userEchoes.dispatch(turn, content) }
+    synchronized(target) {
+        // 准备发送期间可能读完上一轮，用户回显与回复都使用实际派发时的边界。
+        target.recordAcpBoundary()
+        target.userEchoes.dispatch(turn, content)
+    }
     turn.preparation = null
     turn.awaitingDispatch = false
 }

@@ -1,13 +1,17 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
+import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.schema.JsonValue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -19,6 +23,72 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class AcpHistoryTurnBoundaryRepositoryTest {
     private val session = RemoteLocalIds.encode(ACP_FIXTURE_SESSION)
+
+    @Test fun `首屏已返回但仍在核对本机历史时不提前派发`() = runTest {
+        val checking = CompletableDeferred<Unit>()
+        val mirror = CompletableDeferred<Boolean>()
+        val host = AcpPromptInteropTest.Host("antigravity")
+        val carrier = AcpSessionCarrier(host, host.backend)
+        val local = RemoteLocalIds.encode("history")
+        val repository = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { local },
+            hasMirroredHistory = { checking.complete(Unit); mirror.await() })
+        try {
+            val opening = async { repository.readRecentHistory(local) }
+            checking.await()
+            repository.submitMessage(local, OutgoingMessage(ClientMessageId("sent"), "续发"))
+            runCurrent()
+            val duringRead = host.prompts.size
+            mirror.complete(false)
+            opening.await()
+            runCurrent()
+            assertEquals(0, duringRead)
+            assertEquals(1, host.prompts.size)
+        } finally {
+            mirror.complete(false)
+            repository.close()
+        }
+    }
+
+    @Test fun `续发等首屏回放后用刚读到的最后一条归档作为派发边界`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val host = AcpPromptInteropTest.Host("opencode").apply {
+            historyReady = gate
+            historyRecords = listOf(record(8, "user", "上轮提问"), record(9, "assistant", "上轮回复"))
+            promptEchoes = listOf(user("current", "续发"), assistant("本轮回复"))
+        }
+        val carrier = AcpSessionCarrier(host, host.backend)
+        val local = RemoteLocalIds.encode("history")
+        val events = mutableListOf<VerifiedConversationEvent>()
+        val repository = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { local },
+            onEvent = { _, event -> events += event })
+        try {
+            val opening = async { repository.readRecentHistory(local) }
+            host.historyStarted.await()
+            repository.submitMessage(local, OutgoingMessage(ClientMessageId("sent"), "续发"))
+            runCurrent()
+            assertTrue(host.prompts.isEmpty())
+            gate.complete(Unit)
+            val page = opening.await()
+            assertEquals(false, page.hasCompleteHistory)
+            assertEquals(listOf(8L, 9L), page.messages.map { it.historySequence })
+            runCurrent()
+            val rows = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
+                .map { it.message }.associateBy { it.id }.values
+            assertEquals(listOf("续发", "本轮回复"), rows.map { it.body() })
+            assertEquals(listOf(9L, 9L), rows.map { it.sentAfterSequence })
+        } finally {
+            gate.complete(Unit)
+            repository.close()
+        }
+    }
+
+    private fun record(seq: Int, role: String, text: String): JsonValue {
+        val source = obj("kind" to if (role == "user") "user" else "model")
+        val message = obj("id" to "opencode-history:history:$seq", "role" to role, "source" to source,
+            "content" to listOf(obj("type" to "text", "text" to text, "source" to source)))
+        return obj("type" to "event", "event" to obj("seq" to seq, "type" to "$role/message",
+            "data" to obj("turn" to 2, "message" to message)))
+    }
 
     @Test fun `历史回放的隐藏用户分片划分两轮且保留上一轮的工具结果`() = runTest {
         val boundary = frame(user("u2", "隐藏输入", hidden = true))
