@@ -10,6 +10,7 @@ import com.openandroidintelligence.conversation.ports.AgentCommandCatalogReposit
 import com.openandroidintelligence.conversation.ports.ConversationRepository
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.ConversationSummary
+import com.openandroidintelligence.conversation.ports.DraftCreationCheckpoint
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.state.WorkbenchController.NewConversationTimeouts
@@ -208,7 +209,7 @@ internal class WorkbenchSession(
 
     var checkpointJob: Job? = null
     // 保留捕获时的存储归属，换页或断线后仍向原工作区保存。
-    val pendingDraftWrites = java.util.concurrent.ConcurrentHashMap<String, suspend () -> Unit>()
+    val pendingDraftWrites = java.util.concurrent.ConcurrentHashMap<String, DraftCreationCheckpoint>()
     var pendingCheckpoint: WorkbenchCheckpoint? = null
     var savedCheckpoint: WorkbenchCheckpoint? = null
     var checkpointFailure: Throwable? = null

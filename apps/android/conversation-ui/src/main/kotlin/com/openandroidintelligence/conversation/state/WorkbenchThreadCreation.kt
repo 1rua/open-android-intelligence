@@ -327,7 +327,7 @@ internal fun WorkbenchSession.bootstrapConversationForFirstMessage(
                 refreshThreads()
                 return@async Result.success(conversation.id.value)
             }
-            bindFirstMessage(conversation, optimisticEntry)
+            bindFirstMessage(conversation, optimisticEntry, creationClientId)
             conversation.id.value
         }.onFailure {
             clearFailedBootstrapAttempt(sourceEpoch, attemptRef.attempt)
@@ -403,7 +403,14 @@ private fun WorkbenchSession.reserveDraft(sourceEpoch: Long) =
         !closed && !retiring && threadEpoch == sourceEpoch && activeThreadId == null
     }
 
-private fun WorkbenchSession.bindFirstMessage(conversation: Conversation, optimisticEntry: TimelineEntry?) {
+private fun WorkbenchSession.bindFirstMessage(
+    conversation: Conversation, optimisticEntry: TimelineEntry?, creationClientId: String?,
+) {
+    // 发布会话号时同步交接原稿，避免在读取发送记录期间保存出没有归属的首问。
+    val first = failedSubmission
+    if (creationClientId != null && first?.creationClientId == creationClientId && first.usesCurrentDraftCreation(activeThreadId, threadEpoch)) {
+        failedSubmission = first.copy(conversationId = conversation.id.value)
+    }
     activeThreadId = conversation.id.value
     mirrored.clear(); streamPresentations.clear()
     renderedEntryCache.clear()

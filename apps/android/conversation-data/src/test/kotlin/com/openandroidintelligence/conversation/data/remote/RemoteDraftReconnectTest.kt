@@ -5,6 +5,7 @@ import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteMessageTransport
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcSession
 import com.openandroidintelligence.gateway.schema.JsonValue
 import kotlinx.coroutines.CompletableDeferred
@@ -18,6 +19,48 @@ import org.junit.Test
 class RemoteDraftReconnectTest : RemoteRepositoryFixture() {
     private val workspace = RemoteWorkspace(AgentEndpoint(key("work", "pi"), "工作区"), "/work")
     private val channel = AcpHistoryTestChannel(obj())
+
+    @Test fun `迟到的明确拒绝解除待核实标记并允许按原创建号手动重试`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val storage = object : RemoteDraftSettings.Storage {
+            private var saved = emptyMap<String, RemoteDraftSettings.Selection>()
+            override suspend fun load() = saved
+            override suspend fun save(records: Map<String, RemoteDraftSettings.Selection>) { saved = records }
+        }
+        var requests = 0
+        val host = object : RemoteSessionCarrier by RepositoryTestCarrier(workspace) {
+            override val requiresSessionForDraftOptions = true
+            override suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow {
+                if (++requests == 1) {
+                    gate.await()
+                    throw RemoteRpcException("CREATE_REJECTED", RemoteDeliveryOutcome.REJECTED)
+                }
+                return RemoteSessionRow("retry", "", 0, 0)
+            }
+        }
+        fun repository() = RemoteConversationRepository(
+            host, workspace, backgroundScope, { null }, draftSettings = RemoteDraftSettings(storage),
+        )
+        val first = repository()
+        try {
+            first.prepareNewDraft()
+            val pending = requireNotNull(first.captureDraftCreationSettings("first"))
+            pending.persistSelection()
+            assertEquals(true, storage.load()["creation:first"]?.preparedOutcomeUnknown)
+            gate.complete(Unit)
+            pending()
+            assertEquals(1, requests)
+            assertNull(storage.load()["creation:first"])
+        } finally {
+            gate.complete(Unit)
+            first.close()
+        }
+        val second = repository()
+        try {
+            assertEquals(RemoteLocalIds.encode("retry"), second.createIsolatedConversation(scope, "first").id.value)
+            assertEquals(2, requests)
+        } finally { second.close() }
+    }
 
     @Test fun `离线后仅允许替换尚未交给传输的草稿预建`() = runTest {
         for (claimed in listOf(false, true)) {

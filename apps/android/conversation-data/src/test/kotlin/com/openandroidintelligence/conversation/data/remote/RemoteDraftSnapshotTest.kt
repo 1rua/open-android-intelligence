@@ -51,6 +51,36 @@ class RemoteDraftSnapshotTest : RemoteRepositoryFixture() {
     private fun TestScope.repository(settings: RemoteDraftSettings = RemoteDraftSettings(journal)) =
         RemoteConversationRepository(host, workspace, backgroundScope, { null }, draftSettings = settings)
 
+    @Test fun `宿主已建会话而回执仍在路上时重启不得替同一草稿再建会话`() = runTest {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val first = repository()
+        beforeReceipt = { started.complete(Unit); release.await() }
+        try {
+            first.prepareNewDraft()
+            started.await()
+            val save = requireNotNull(first.captureDraftCreationSettings("first"))
+            val writing = async { save() }
+            runCurrent()
+            assertEquals(true, journal.entries["creation:first"]?.preparedOutcomeUnknown)
+            val restored = repository()
+            try {
+                val error = assertFailsWith<RemoteSessionException> { restored.createIsolatedConversation(scope, "first") }
+                assertEquals(RemoteDeliveryOutcome.UNKNOWN, error.deliveryOutcome)
+                assertEquals(1, creations)
+            } finally {
+                restored.close()
+            }
+            release.complete(Unit)
+            writing.await()
+            assertEquals("new-1", journal.entries["creation:first"]?.preparedSession?.id)
+            assertEquals(false, journal.entries["creation:first"]?.preparedOutcomeUnknown)
+        } finally {
+            release.complete(Unit)
+            first.close()
+        }
+    }
+
     @Test fun `提前创建后保存首发检查点并重开仓储仍复用同一会话`() = runTest {
         val first = repository()
         try {
@@ -58,6 +88,8 @@ class RemoteDraftSnapshotTest : RemoteRepositoryFixture() {
             first.prewarmDraftModels()
             assertEquals(1, creations)
             requireNotNull(first.captureDraftCreationSettings("first")).invoke()
+            // 仓储已交付会话，但工作台还没持久保存首条发送记录时，进程也可能退出。
+            assertEquals(RemoteLocalIds.encode("new-1"), first.createConversation(scope, "first").id.value)
         } finally {
             first.close()
         }

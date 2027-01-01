@@ -21,7 +21,9 @@ import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.text
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
@@ -88,6 +90,50 @@ class RemoteDraftWorkspaceRecoveryTest : RemoteRuntimeRedesignTestSupport() {
         val permission = writes.single { it.endpoint == "commands/execute" }
         assertEquals("retry", permission.args.text("agentId"))
         assertEquals("/permission read-only", permission.args.text("line"))
+    }
+
+    @Test fun `首问在等待预建回执时已将原文和创建号写入加密工作台`() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        connection.primaryCapabilities = setOf("agent.acp.v1", "agent.acp.pi.v1")
+        connection.chatReply = { method, _ ->
+            when (method) {
+                "session/new" -> {
+                    started.complete(Unit)
+                    release.await()
+                    obj("sessionId" to "prepared")
+                }
+                "session/prompt" -> obj("accepted" to true).also { sent.complete(Unit) }
+                else -> null
+            }
+        }
+        openPrimary("pi", ACP_SESSION)
+        val controller = requireNotNull(runtime.controller.value)
+        val mirror = requireNotNull(runtime.localWorkspace).mirror
+        try {
+            withTimeout(TEST_TIMEOUT) { controller.state.first { it.historyHydrated } }
+            controller.createThread()
+            withTimeout(TEST_TIMEOUT) { started.await() }
+            controller.editDraft(message)
+            assertNotNull(controller.enqueueDraft())
+            // 不放行宿主，直接从加密镜像回读。只有正文而没有创建号时重启仍可能重复创建。
+            val saved = withTimeout(TEST_TIMEOUT) {
+                flow {
+                    while (true) {
+                        emit(mirror.load()?.submission)
+                        delay(20)
+                    }
+                }.first { it?.text == message }
+            }
+            assertFalse(saved?.creationClientId.isNullOrBlank())
+            assertFalse(sent.isCompleted)
+        } finally {
+            release.complete(Unit)
+        }
+        withTimeout(TEST_TIMEOUT) { sent.await() }
+        val calls = connection.channel(PRIMARY).calls
+        assertEquals(1, calls.count { it.endpoint == "session/new" })
+        assertEquals(1, calls.count { it.endpoint == "session/prompt" })
     }
 
     @Test fun `只读草稿首发失去创建回执后编辑重试不再次建会话`() = runBlocking {

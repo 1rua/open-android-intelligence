@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.conversation.remote.SessionCapability
 import com.openandroidintelligence.conversation.remote.SessionPermissionState
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcSendGuard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -74,6 +75,31 @@ internal suspend fun PreparedDraft.awaitSession(): Result<RemoteSessionRow> =
             else -> Result.failure(unconfirmedDraftCreation().apply { initCause(cancelled) })
         }
     }
+
+/** 已有专属快照时，保留点击之后另外选入的模型或权限。 */
+internal fun DraftSelection.preserves(reserved: DraftSelection) =
+    creationId != null && creationId != reserved.creationId && reserved.hasChoice
+
+internal suspend fun DraftSelection.completePreparation(): DraftSelection {
+    val source = preparation ?: return this
+    if (settings.preparedSession != null) return this
+    return copy(settings = settings.withPreparedOutcome(source.awaitSession()))
+}
+
+internal fun Throwable.creationRejected(): Boolean = when (this) {
+    is RemoteRpcException -> deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT || definitelyRejected(deliveryOutcome, conversationFailure())
+    is RemoteSessionException -> deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT || definitelyRejected(deliveryOutcome, failure)
+    else -> false
+}
+
+// 明确拒绝可以解除临时标记，超时或断线则继续保留原创建号。
+internal fun RemoteDraftSettings.Selection.withPreparedOutcome(receipt: Result<RemoteSessionRow>?): RemoteDraftSettings.Selection {
+    if (preparedSession != null || receipt == null) return this
+    return receipt.fold(
+        onSuccess = { copy(preparedSession = it, preparedOutcomeUnknown = false) },
+        onFailure = { copy(preparedOutcomeUnknown = !it.creationRejected()) },
+    )
+}
 
 internal fun unconfirmedDraftCreation() =
     RemoteSessionException("OUTCOME_UNKNOWN", deliveryOutcome = RemoteDeliveryOutcome.UNKNOWN)
