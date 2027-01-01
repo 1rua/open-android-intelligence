@@ -152,6 +152,49 @@ def test_available_menu_without_actual_value_is_not_ready():
     assert read("2api/deepseek-flash") == "2api/deepseek-flash"
 
 
+def test_changed_control_requires_exact_visible_value():
+    from types import SimpleNamespace
+
+    from tools.e2e.core import BySemantics, SemanticNode
+    from tools.e2e.real_controls import check_selection
+
+    def verify(display):
+        row = SemanticNode("picker", "模型 " + display, display, "", (1, 1, 80, 15), (40, 8))
+
+        def wait_until(_, match):
+            if not match([row]):
+                raise TimeoutError
+
+        context = SimpleNamespace(wait=SimpleNamespace(wait_for_predicate=wait_until))
+        chat = SimpleNamespace(ctx=context, snapshot=lambda *_: None, assert_visible=lambda *_: None)
+        check_selection(chat, BySemantics(tag="picker"), "flash", "模型")
+
+    verify("flash")
+    with pytest.raises(TimeoutError):
+        verify("other-flash")
+
+
+def test_offline_retry_must_send_the_original_draft(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from tools.e2e import real_agent
+
+    monkeypatch.setattr(real_agent, "temporary_outage", lambda _: nullcontext())
+    draft, clicked, verified = [], [], []
+    driver = SimpleNamespace(hide_keyboard=lambda: None, dump_semantics=lambda: [])
+    chat = SimpleNamespace(
+        ctx=SimpleNamespace(driver=driver), events=Path(__file__), COMPOSER_INPUT="input",
+        fill=lambda _, text, *__: draft.append(text), assert_visible=lambda *_, **__: SimpleNamespace(enabled=False),
+        snapshot=lambda *_: None, events_after=lambda *_: [], click=lambda target, *_: clicked.append(target.tag),
+        finish_turn=lambda _, prompt, answer: verified.append((prompt, answer)), send_once=lambda: pytest.fail("替换了原稿"),
+    )
+    real_agent.unsent_draft(chat)
+    assert clicked == ["chat-composer-send"]
+    assert len(verified) == 1
+    assert draft == [verified[0][0]] == [f"Reply only {verified[0][1]}. No tools."]
+
+
 def test_preloaded_thread_below_footer_is_not_a_click_target():
     from tools.e2e.core import SemanticNode
     from tools.e2e.real_controls import row_in_view

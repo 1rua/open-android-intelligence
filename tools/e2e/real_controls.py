@@ -97,13 +97,17 @@ def rewind_catalog(chat):
     raise AssertionError("未能回到工作区列表开头")
 
 
-def check_defaults(chat):
+def check_defaults(chat, expected_model=None):
     controls = [(chat.MODEL, "模型")]
     if chat.agent in ("hermes", "pi", "antigravity"):
         controls.append((chat.EFFORT, "思考强度"))
     if chat.agent in ("hermes", "opencode", "antigravity"):
         controls.append((chat.PERMISSION, "权限"))
     for selector, label in controls:
+        if selector == chat.MODEL and expected_model:
+            chat.ctx.wait.wait_for_predicate(
+                "核对助手默认模型", lambda roots: ready_label(roots, selector) == expected_model, timeout=40,
+            )
         value = chat.ctx.wait.wait_for_predicate(
             f"等待新会话的{label}实际值", lambda roots: ready_label(roots, selector), timeout=55,
         )
@@ -158,22 +162,32 @@ def switch_choice(chat, selector, prefix, name, restore=True):
         chat.snapshot(f"{name}列表")
     chat.click(BySemantics(tag=item.tag), f"点选{name} {label}")
     check_selection(chat, selector, label, name)
+    chat.click(selector, f"重开{name}列表")
+    verify_selected(chat, item.tag, name)
     if restore:
-        chat.click(selector, f"重开{name}列表")
         options = BySemantics(tag_prefix=prefix, clickable=True)
         original = chat.ctx.wait.wait_for_predicate(
             f"找到初始{name}选项", lambda roots: named_option(roots, options, current),
         )
         chat.click(BySemantics(tag=original, enabled=True), f"切回初始{name}")
         check_selection(chat, selector, current, name)
+        chat.click(selector, f"确认恢复初始{name}")
+        verify_selected(chat, original, name)
+    chat.press_back(f"收起{name}列表")
+
+
+def verify_selected(chat, tag, name):
+    # 即使两个提供方显示同名模型，也必须是刚才点击的那一项被勾选。
+    def matches(roots):
+        rows = find_nodes(roots, BySemantics(tag=tag))
+        return len(rows) == 1 and (rows[0].selected or rows[0].checked)
+
+    chat.ctx.wait.wait_for_predicate(f"核对{name}菜单的选中项", matches)
+    chat.assert_visible(BySemantics(tag=tag), f"{name}菜单已选中目标项")
 
 
 def check_selection(chat, selector, expected, name):
-    def matches(roots):
-        return any(expected in (n.text, n.desc) or expected in n.desc
-                   for item in find_nodes(roots, selector) for n in item.flatten())
-
-    chat.ctx.wait.wait_for_predicate(f"{name}应显示 {expected}", matches)
+    chat.ctx.wait.wait_for_predicate(f"{name}应显示 {expected}", lambda roots: ready_label(roots, selector) == expected)
     chat.assert_visible(selector, f"确认{name}已切换到 {expected}")
     chat.snapshot(f"{name}已切换")
 

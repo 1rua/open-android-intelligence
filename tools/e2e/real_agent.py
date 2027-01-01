@@ -162,13 +162,8 @@ class RealChat(ChatScreen):
         self.click(create, "在隔离工作区新建测试会话")
         self.click(self.COMPOSER_INPUT, "展开原有输入工具栏")
         self.assert_visible(self.MODEL, "新会话显示可切换的模型", timeout=60)
-        real_controls.check_defaults(self)
-        if self.agent in ("pi", "opencode"):
-            target = os.environ.get("OAI_E2E_EXPECT_MODEL")
-            if target:
-                self.ctx.wait.wait_for_predicate("核对助手默认模型", lambda roots: any(
-                    target in (n.text + n.desc) for item in find_nodes(roots, self.MODEL) for n in item.flatten()
-                ), timeout=40)
+        expected = os.environ.get("OAI_E2E_EXPECT_MODEL") if self.agent in ("pi", "opencode") else None
+        real_controls.check_defaults(self, expected)
         self.snapshot(snapshot_name)
 
     def snapshot(self, name):
@@ -180,9 +175,13 @@ class RealChat(ChatScreen):
         self.snapshot("models")
         target = self.scroll_to_model(model)
         self.snapshot("target")
+        label = real_controls.selected_label(self, target)
         self.click(target, f"选择 {model}")
-        self.assert_visible(self.MODEL, "返回模型选择栏")
-        self.snapshot("selected")
+        real_controls.check_selection(self, self.MODEL, label, "模型")
+        self.click(self.MODEL, "重开模型列表")
+        self.scroll_to_model(model)
+        real_controls.verify_selected(self, target.tag, "模型")
+        self.press_back("收起模型菜单")
 
     @staticmethod
     def popup_list(roots):
@@ -221,6 +220,9 @@ class RealChat(ChatScreen):
         prompt, answer = f"Reply only OK{nonce}. No tools.", f"OK{nonce}"
         offset = self.events.stat().st_size
         self.send_message(prompt)
+        return self.finish_turn(offset, prompt, answer)
+
+    def finish_turn(self, offset, prompt, answer):
         self.ctx.driver.hide_keyboard()
         # 与真实 ACP 请求的 10 分钟期限一致。等待期间不重新点击发送。
         self.assert_visible(BySemantics(text=answer), "收到本轮助手回复", timeout=600)
@@ -372,7 +374,8 @@ def temporary_outage(chat):
 
 
 def unsent_draft(chat):
-    prompt = "Test draft without network"
+    answer = f"OK{str(time.time_ns())[-8:]}"
+    prompt = f"Reply only {answer}. No tools."
     with temporary_outage(chat):
         offset = chat.events.stat().st_size
         chat.fill(chat.COMPOSER_INPUT, prompt, "在测试通道中断时输入新消息")
@@ -390,7 +393,8 @@ def unsent_draft(chat):
     chat.assert_visible(BySemantics(tag="chat-composer-input", text=prompt), "重连不会擅自补发")
     if any(e.get("method") == "session/prompt" for e in chat.events_after(offset)):
         raise AssertionError("助手意外收到了不应派发的草稿")
-    chat.send_once()
+    chat.click(BySemantics(tag="chat-composer-send", enabled=True), "手动发送保留的原稿")
+    chat.finish_turn(offset, prompt, answer)
 
 
 def switch_during_disconnect(chat):
