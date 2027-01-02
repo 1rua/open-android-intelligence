@@ -24,6 +24,34 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchAcpTimelineIdentityTest {
+    // 单个本地占位没有足够证据同时认领两个原生轮次，旧轮应等用户上翻。
+    @Test fun `同号占位不能让不同原生轮次一起展开`() = runTest {
+        val host = WorkbenchGenerationHost()
+        val history = HistoryWithRetractions(host)
+        val controller = openSurface(history)
+        try {
+            val client = com.openandroidintelligence.conversation.model.ClientMessageId("shared")
+            val prompt = archiveReply("live", 1).copy(id = client.value, sender = "user",
+                clientMessageId = client, localPlaceholder = true)
+            host.emit(prompt.upsert())
+            runCurrent()
+            val first = prompt.copy(id = "archive-1", generationId = "1", historySequence = 1, localPlaceholder = false)
+            val second = first.copy(id = "archive-2", generationId = "2", historySequence = 2)
+            val recent = first.copy(id = "recent", generationId = "3", historySequence = 3, clientMessageId = null,
+                parts = listOf(MessagePart.Text("当前提问")))
+            history.start = recent.id
+            host.timeline = listOf(first, second, recent)
+            controller.retryTimeline()
+            runCurrent()
+            fun archived() = (controller.state.value.displayedTimeline as Loadable.Ready).value
+                .filter { it.historySequence != null }.map { it.key }
+            assertEquals(listOf(recent.id), archived())
+            controller.loadOlderHistory()
+            runCurrent()
+            assertEquals(listOf(first.id, second.id, recent.id), archived())
+        } finally { controller.close() }
+    }
+
     @Test fun `首轮归档只更新临时轮次且不采用冲突的附件或正文位置`() = runTest {
         val host = WorkbenchGenerationHost()
         val controller = openSurface(host)

@@ -21,10 +21,46 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class AssistantQuestionProtocolTest {
+    // 旧帧的同号题不能共享可保存的输入，异常问卷也不应影响同帧其他卡片。
+    @Test fun `同一题号同时声明敏感和普通时只跳过冲突卡片`() {
+        val invalid = card.copy(id = AgentQuestionId("duplicate"))
+        val frame = JSONObject(encodeState(AssistantStateDto(activeThread = "thread", agentQuestions = listOf(invalid, card))))
+        val questions = frame.getJSONArray("agentQuestions").getJSONObject(0).getJSONObject("form").getJSONArray("questions")
+        val original = questions.getJSONObject(0)
+        questions.put(JSONObject(original.toString()))
+        original.put("isSecret", true)
+        assertEquals(listOf(card), requireNotNull(decodeState(frame.toString())).agentQuestions)
+    }
+
+    // 旧帧恢复和再次转发都要遵守当前问卷的可见范围。
+    @Test fun `旧同步帧携带敏感选择时只恢复同一问卷中已确认的普通答案`() {
+        val key = AgentQuestionItem("key", "验证方式", options = listOf(
+            AgentQuestionOption("one", "第一项"), AgentQuestionOption("two", "第二项"),
+        ), isSecret = true)
+        val mixed = card.copy(form = card.form.copy(questions = card.form.questions + key))
+        val frame = JSONObject(encodeState(AssistantStateDto(activeThread = "thread", agentQuestions = listOf(mixed))))
+        val row = frame.getJSONArray("agentQuestions").getJSONObject(0)
+        // 旧版将敏感选项原样写入，且旧帧可能带有已从问卷撤下的题目。
+        row.put("state", "ANSWERED").put("answers", org.json.JSONArray("""[
+            {"questionId":"multi","selectedOptionIds":["zh","en"],"customText":"补充\n第二行"},
+            {"questionId":"key","selectedOptionIds":["two"]},
+            {"questionId":"removed","selectedOptionIds":[],"customText":"旧答案"}
+        ]"""))
+        val restored = requireNotNull(decodeState(frame.toString())).agentQuestions.single()
+        assertEquals(AgentQuestionState.ANSWERED, restored.state)
+        assertEquals(answer.answers, restored.answers)
+        val forwarded = encodeState(AssistantStateDto(activeThread = "thread", agentQuestions = listOf(restored)))
+        val answers = JSONObject(forwarded).getJSONArray("agentQuestions").getJSONObject(0).getJSONArray("answers")
+        assertEquals(1, answers.length())
+        assertEquals("multi", answers.getJSONObject(0).getString("questionId"))
+        row.put("state", "RECEIVED")
+        assertTrue(requireNotNull(decodeState(frame.toString())).agentQuestions.single().answers.isEmpty())
+    }
+
     @Test fun `状态帧保留完整问卷和回答且丢弃其他会话投影`() {
         val pending = card.copy(retryableError = true, canCancel = true, deadlineAtMillis = 1234L)
-        val answered = card.copy(id = AgentQuestionId("answered"), state = AgentQuestionState.ANSWERED,
-            canSubmit = false, answers = answer.answers, nextTurn = true, nativeCallId = "call", anchorMessageId = "record")
+        val answered = card.copy(id = AgentQuestionId("answered"), nextTurn = true, nativeCallId = "call",
+            anchorMessageId = "record").answered(answer.answers)
         val restored = decodeState(encodeState(AssistantStateDto(
             activeThread = "thread", questionNavigationEpoch = 9L,
             agentQuestions = listOf(pending, answered, card.copy(conversationId = "other")),
@@ -66,8 +102,7 @@ class AssistantQuestionProtocolTest {
     }
 
     @Test fun `线上预算优先保留待答问卷且不拆题或选项`() {
-        val settled = card.copy(id = AgentQuestionId("settled"), state = AgentQuestionState.ANSWERED,
-            canSubmit = false, answers = answer.answers)
+        val settled = card.copy(id = AgentQuestionId("settled")).answered(answer.answers)
         val single = budgetAssistantQuestions(listOf(card), AssistantWireBudget.MAX_PAYLOAD_BYTES)
         val projection = budgetAssistantQuestions(listOf(card, settled), single.encodedSize)
         assertEquals(listOf(card), projection.cards)
@@ -82,16 +117,14 @@ class AssistantQuestionProtocolTest {
         val secretCard = card.copy(
             id = AgentQuestionId("secret-q"),
             form = AgentQuestionForm("密钥", listOf(AgentQuestionItem("key", "API Key", allowsCustom = true, isSecret = true))),
-            state = AgentQuestionState.ANSWERED,
-            canSubmit = false,
-            answers = listOf(AgentQuestionAnswer("key", customText = "sk-top-secret")),
-        )
+        ).answered(listOf(AgentQuestionAnswer("key", customText = "sk-top-secret")))
         val encoded = encodeState(AssistantStateDto(activeThread = "thread", agentQuestions = listOf(secretCard, card)))
         assertFalse("已答同步帧绝不得出现敏感明文", encoded.contains("sk-top-secret"))
         val decoded = decodeState(encoded)!!.agentQuestions
         val decodedSecret = decoded.first { it.id.value == "secret-q" }
         assertTrue(decodedSecret.form.questions.single().isSecret)
-        assertEquals("••••", decodedSecret.answers.single().customText)
+        assertEquals(AgentQuestionState.ANSWERED, decodedSecret.state)
+        assertTrue(decodedSecret.answers.isEmpty())
         assertFalse(decoded.first { it.id.value == "question" }.form.questions.single().isSecret)
 
         // 旧消息缺少 isSecret 字段时反序列化默认 false。

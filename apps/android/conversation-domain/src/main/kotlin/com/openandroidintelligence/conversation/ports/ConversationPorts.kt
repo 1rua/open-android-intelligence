@@ -182,19 +182,6 @@ interface EventSynchronizedHistory {
     fun observesHistory(conversationId: String): Boolean
 }
 
-/**
- * Optional recovery port for a request whose HTTP result is unknown.
- * Implementations must query the Gateway by the original client message ID
- * before a retry; callers must never infer that a lost response means failure.
- */
-interface MessageOutcomeQuery {
-    suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage?
-
-    /** 重发前只允许把确实查无记录表示为空。隐藏正文或中断核对都不构成重发许可。 */
-    suspend fun queryForRetry(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? =
-        queryMessage(conversationId, clientMessageId)
-}
-
 /** 每一页都必须属于同一目录版本，游标过期时整次重读。 */
 suspend fun ConversationRepository.completeConversations(scope: ConversationScope): ConversationPage {
     repeat(3) { attempt ->

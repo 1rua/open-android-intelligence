@@ -51,6 +51,8 @@ ALWAYS_TASKS = ["noVpnSurfaceCheck", ":app:compileFullDebugKotlin"]
 
 # 同时验证归档重开、附件提交、草稿恢复和权限写入，覆盖工作台到仓储的交互。
 CONVERSATION_REGRESSION_TESTS = (
+    # 仅修改仓储时也要验证隐藏记录、失联和明确查无回执的区别。
+    "ConversationFailureMirrorTest",
     "CrossAgentTimelineContractTest", "MirrorStreamingPersistenceTest", "ProgressiveHistoryMirrorTest",
     "RemoteAttachmentMessageRecoveryTest", "RemoteRuntimeRedesignQuickControlTest", "RemoteWorkbenchRecoveryUiTest",
     "RemoteConnectionRetryTest", "RemoteNetworkContinuityTest", "RemoteDraftSessionTest",

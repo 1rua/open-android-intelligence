@@ -257,7 +257,7 @@ class AttachmentWorkbenchSendRegressionTest : WorkbenchSendFixture() {
                 attempts += message
                 throw java.io.IOException("offline")
             }
-            override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? {
+            override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId): MessageReceipt {
                 queries += clientMessageId
                 throw java.io.IOException("offline")
             }

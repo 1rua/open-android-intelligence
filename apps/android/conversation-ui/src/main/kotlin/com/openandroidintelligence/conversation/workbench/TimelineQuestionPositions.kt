@@ -44,8 +44,8 @@ private fun TimelineNativeStepIndex.recordedQuestions(entries: List<TimelineEntr
         val row = entries[nativeStepSources.getValue(identity)]
         val (form, answers) = readConfirmedQuestionRecord(step.arguments, output) ?: return@mapNotNull null
         val id = "recorded-question:${identity.first.length}:${identity.first}:${step.stepId}"
-        AgentQuestionCard(AgentQuestionId(id), threadId, form, row.timestamp, state = AgentQuestionState.ANSWERED,
-            answers = answers, anchorMessageId = row.key, nativeCallId = step.stepId)
+        AgentQuestionCard(AgentQuestionId(id), threadId, form, row.timestamp,
+            anchorMessageId = row.key, nativeCallId = step.stepId).answered(answers)
     }
 
 /** 计时提问按原生调用编号匹配，普通邀请只允许同一工具位置上唯一的一对问卷补全。 */
@@ -66,8 +66,7 @@ private fun List<AgentQuestionCard>.withRecordedQuestions(records: List<AgentQue
         }
         if (original == null || original.form != record.form) return@filter true
         if (original.state != AgentQuestionState.ANSWERED) {
-            replacements[original.id] = original.copy(state = AgentQuestionState.ANSWERED, answers = record.answers,
-                canSubmit = false, canCancel = false, anchorMessageId = position)
+            replacements[original.id] = original.answered(record.answers).copy(anchorMessageId = position)
         }
         false
     }

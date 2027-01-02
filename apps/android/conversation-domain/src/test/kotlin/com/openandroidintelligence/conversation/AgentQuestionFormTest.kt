@@ -32,7 +32,8 @@ class AgentQuestionFormTest {
         assertFalse(ordinary.isSecret)
         assertTrue(fields.accepts(answers))
         assertTrue(fields.displayAnswers(answers) == listOf(answers.last()))
-        val card = AgentQuestionCard(AgentQuestionId("id"), "thread", fields, 1L, answers = answers)
+        val card = AgentQuestionCard(AgentQuestionId("id"), "thread", fields, 1L).answered(answers)
+        assertTrue(card.answers == listOf(answers.last()))
         assertFalse("private-value" in card.toString())
         assertFalse("private-option" in AgentQuestionAnswer("key", listOf("private-option")).toString())
     }

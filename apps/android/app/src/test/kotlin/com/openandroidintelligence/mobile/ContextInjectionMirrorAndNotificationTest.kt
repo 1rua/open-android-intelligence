@@ -6,21 +6,7 @@ import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.MessagePart
-import com.openandroidintelligence.conversation.ports.PageRequest
-import com.openandroidintelligence.conversation.ports.ConversationPage
-import com.openandroidintelligence.conversation.ports.ConversationRepository
-import com.openandroidintelligence.conversation.ports.ConversationScope
-import com.openandroidintelligence.conversation.ports.ConversationSummary
-import com.openandroidintelligence.conversation.ports.Conversation
-import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
-import com.openandroidintelligence.conversation.ports.CancelGenerationResult
-import com.openandroidintelligence.conversation.ports.MessageAcceptance
-import com.openandroidintelligence.conversation.ports.MessageBatch
-import com.openandroidintelligence.conversation.ports.BatchAcceptance
-import com.openandroidintelligence.conversation.ports.OutgoingMessage
-import com.openandroidintelligence.conversation.ports.TimelineMessage
-import com.openandroidintelligence.conversation.ports.TimelinePage
-import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.title.ConversationTitlePolicy
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
@@ -509,7 +495,7 @@ class ContextInjectionMirrorAndNotificationTest {
         assertTrue("纯注入消息不得带出任何可见文本分段", sanitizedOrphan.parts.isEmpty())
         assertTrue("纯注入消息必须标记为 meta", sanitizedOrphan.isMeta)
 
-        val queryDelegate = object : ConversationRepository, com.openandroidintelligence.conversation.ports.MessageOutcomeQuery {
+        val queryDelegate = object : ConversationRepository, MessageOutcomeQuery {
             override suspend fun listConversations(scope: ConversationScope, page: PageRequest) = ConversationPage(emptyList(), null)
             override suspend fun timeline(conversationId: String, page: PageRequest) = TimelinePage(emptyList(), null)
             override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) = Conversation(ConversationId(convId), "", 0L)
@@ -517,7 +503,7 @@ class ContextInjectionMirrorAndNotificationTest {
             override suspend fun submitBatch(batch: MessageBatch) = BatchAcceptance(batch.batchId)
             override fun observeEvents(scope: ConversationScope): Flow<VerifiedConversationEvent> = flowOf()
             override suspend fun cancelGeneration(generationId: String, requestId: String) = CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
-            override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId) = orphanPureRow
+            override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId) = MessageReceipt.Found(orphanPureRow)
         }
         val mirroredRepo = MirroredConversationRepository(queryDelegate, localMirror)
         assertNull("queryMessage 遇到纯注入消息必须返回 null", mirroredRepo.queryMessage(convId, orphanClientId))

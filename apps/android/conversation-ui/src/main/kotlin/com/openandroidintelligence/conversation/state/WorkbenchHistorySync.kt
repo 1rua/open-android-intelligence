@@ -108,8 +108,7 @@ internal suspend fun WorkbenchSession.syncRecentHistory(
                 val deletedIds = prepareReloadDeletions(threadId, page)
                 if (!isCurrentTimelineRequest(request, threadId, remoteEpoch)) return@fold
                 historyWindow.cancelOlder()
-                val visible = page.retainVisibleTurnIds(mirrored)
-                val window = historyWindow.selectRecent(page, visible, snapshotBaseVersion, online = true, progress)
+                val window = historyWindow.selectRecent(page, mirrored, snapshotBaseVersion, online = true, progress)
                 val before = RecentHistoryRead(remoteEpoch, snapshotBaseVersion, turnRevision, firstOpen)
                 applyReloadedHistory(request, threadId, window, deletedIds, before)
             },

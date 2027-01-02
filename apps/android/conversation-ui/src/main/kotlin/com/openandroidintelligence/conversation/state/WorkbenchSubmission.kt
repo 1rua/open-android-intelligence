@@ -18,6 +18,7 @@ import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.TimelineMessage
+import com.openandroidintelligence.conversation.ports.queryForRetry
 import com.openandroidintelligence.conversation.workbench.ConversationTitleResolver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job

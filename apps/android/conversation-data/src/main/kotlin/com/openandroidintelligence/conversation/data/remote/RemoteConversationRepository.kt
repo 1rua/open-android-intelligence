@@ -438,12 +438,13 @@ class RemoteConversationRepository(
     override suspend fun cancelGeneration(conversationId: String, generationId: String, requestId: String): CancelGenerationResult =
         stopGeneration(conversationId, generationId, stopRequests)
 
-    override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? {
+    override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId): MessageReceipt {
         current()
         // 原生后端没有按客户端请求身份查询的公开接口；投影缺项不能证明原 prompt 未执行。
-        return synchronized(projection(conversationId)) {
+        val row = synchronized(projection(conversationId)) {
             projection(conversationId).rows.values.firstOrNull { it.clientMessageId == clientMessageId }
         } ?: throw java.io.IOException("REMOTE_MESSAGE_QUERY_UNAVAILABLE")
+        return MessageReceipt.Found(row)
     }
 
     override fun observeAgentQuestions(conversationId: String): Flow<List<AgentQuestionCard>> =

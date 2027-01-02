@@ -343,9 +343,9 @@ class WorkbenchLocalMediaRegressionTest {
                 conversationId=ConversationId(conversationId),clientMessageId=message.clientMessageId))
             return MessageAcceptance("msg_upload",message.clientMessageId.value)
         }
-        override suspend fun queryMessage(conversationId:String,clientMessageId:ClientMessageId):TimelineMessage? {
+        override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId): MessageReceipt {
             queried+=clientMessageId
-            return queryResult
+            return queryResult?.let(MessageReceipt::Found) ?: MessageReceipt.NotFound
         }
         override fun observeEvents(scope:ConversationScope)=events
         override suspend fun submitBatch(batch:MessageBatch):BatchAcceptance=error("纯附件不能提交合并批次")

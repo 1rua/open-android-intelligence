@@ -40,7 +40,7 @@ internal class FakeWorkbenchGateway(
     override fun observeEvents(scope: ConversationScope) = emptyFlow<VerifiedConversationEvent>()
     override suspend fun cancelGeneration(generationId: String, requestId: String) =
         CancelGenerationResult(CancelGenerationOutcome.CANCELLED)
-    override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId) = null
+    override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId) = MessageReceipt.NotFound
 }
 
 private class FakeAttachmentCoordinator : AttachmentDraftCoordinator {

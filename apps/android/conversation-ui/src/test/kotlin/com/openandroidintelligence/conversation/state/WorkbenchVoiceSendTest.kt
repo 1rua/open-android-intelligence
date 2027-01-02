@@ -452,7 +452,7 @@ class WorkbenchVoiceSendTest {
     }
 
     private class Repository : ConversationRepository, MessageOutcomeQuery {
-        override suspend fun queryMessage(conversationId:String,clientMessageId:ClientMessageId):TimelineMessage?=null
+        override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId) = MessageReceipt.NotFound
         val sent = mutableListOf<Pair<String, OutgoingMessage>>()
         val cancellations = mutableListOf<String>()
         var submitGate: CompletableDeferred<Unit>? = null

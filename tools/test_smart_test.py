@@ -363,6 +363,8 @@ def test_pr_combines_full_and_targeted_play_but_keeps_fast_and_release_costs():
     "conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/WorkbenchTimelinePane.kt",
     "conversation-data/src/main/kotlin/com/openandroidintelligence/conversation/data/remote/RemoteTimelineProjection.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/conversations/MirrorEventProjection.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/conversations/MirroredConversationRepository.kt",
+    "app/src/main/kotlin/com/openandroidintelligence/mobile/conversations/HotSwappableConversationRepository.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteQuickControlRuntime.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteHistoryPrefetch.kt",
     "app/src/main/kotlin/com/openandroidintelligence/mobile/RemoteDraftRecovery.kt",
@@ -393,6 +395,7 @@ def test_conversation_changes_run_daily_full_app_regressions(impact, tmp_path, p
     names = [arg for arg in command if arg.startswith("--tests=")]
     assert len(names) == len(set(names))
     expected = {
+        "--tests=ConversationFailureMirrorTest",
         "--tests=CrossAgentTimelineContractTest", "--tests=MirrorStreamingPersistenceTest",
         "--tests=ProgressiveHistoryMirrorTest", "--tests=RemoteAttachmentMessageRecoveryTest",
         "--tests=RemoteRuntimeRedesignQuickControlTest", "--tests=RemoteWorkbenchRecoveryUiTest",

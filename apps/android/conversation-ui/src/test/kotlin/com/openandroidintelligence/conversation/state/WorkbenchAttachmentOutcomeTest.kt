@@ -9,6 +9,7 @@ import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.MessageOutcomeQuery
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.TimelineMessage
+import com.openandroidintelligence.conversation.ports.MessageReceipt
 import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -114,9 +115,9 @@ internal class AttachmentQueryHost : AttachmentSubmissionHost(), GenerationTrack
     var queryGate: CompletableDeferred<Unit>? = null
     val queries = mutableListOf<Pair<String, ClientMessageId>>()
     override suspend fun steerMessage(conversationId: String, message: OutgoingMessage) = submitMessage(conversationId, message)
-    override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? {
+    override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId): MessageReceipt {
         queries += conversationId to clientMessageId
         queryGate?.await()
-        return queryResult
+        return queryResult?.let(MessageReceipt::Found) ?: MessageReceipt.NotFound
     }
 }

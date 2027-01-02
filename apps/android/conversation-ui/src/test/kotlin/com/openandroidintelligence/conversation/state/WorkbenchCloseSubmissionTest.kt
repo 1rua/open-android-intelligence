@@ -220,7 +220,10 @@ class WorkbenchCloseSubmissionTest {
         val accepted=linkedMapOf<String,TimelineMessage>()
         val queries=mutableListOf<ClientMessageId>()
         val events=MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity=16)
-        override suspend fun queryMessage(conversationId:String,clientMessageId:ClientMessageId):TimelineMessage? { queries+=clientMessageId; return accepted[clientMessageId.value] }
+        override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId): MessageReceipt {
+            queries += clientMessageId
+            return accepted[clientMessageId.value]?.let(MessageReceipt::Found) ?: MessageReceipt.NotFound
+        }
         override suspend fun listConversations(scope:ConversationScope,page:PageRequest)=ConversationPage(listOf(ConversationSummary(ConversationId("conv_a"),"A",1)),null)
         override suspend fun createConversation(scope:ConversationScope,clientConversationId:String)=error("unused")
         override suspend fun timeline(conversationId:String,page:PageRequest)=TimelinePage(emptyList(),null)

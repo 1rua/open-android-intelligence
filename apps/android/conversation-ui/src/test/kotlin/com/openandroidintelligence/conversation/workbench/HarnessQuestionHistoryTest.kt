@@ -74,8 +74,13 @@ class HarnessQuestionHistoryTest {
         val other = previous.copy(id = AgentQuestionId("前一轮"), requestedAt = 1, anchorMessageId = "更早的位置")
         val items = TimelineDisplayModel().build(listOf(entry), threadId = "会话", agentQuestions = listOf(other, previous))
         val cards = items.filterIsInstance<TimelineDisplayItem.Question>().map { it.card }
-        assertEquals(listOf(other, previous.copy(state = AgentQuestionState.ANSWERED,
-            answers = listOf(AgentQuestionAnswer("language", listOf("中文"))))), cards)
+        assertEquals(listOf(other.id, previous.id), cards.map { it.id })
+        assertEquals(other, cards.first())
+        val settled = cards.last()
+        assertEquals(previous.anchorMessageId, settled.anchorMessageId)
+        assertEquals(AgentQuestionState.ANSWERED, settled.state)
+        assertEquals(listOf(AgentQuestionAnswer("language", listOf("中文"))), settled.answers)
+        assertFalse(settled.canSubmit || settled.canCancel)
     }
 
     @Test fun `计时提问重连先收到待答邀请再读到同一调用的答案时只保留已回答原卡`() = runTest {

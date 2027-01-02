@@ -24,6 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -69,26 +70,33 @@ internal object AgentQuestionCardTags {
 /** 敏感答案仅用掩码呈现，绝不回显明文或写入可恢复 Bundle。 */
 internal const val SECRET_ANSWER_MASK = "••••"
 
-/** 草稿跟随列表项身份，提交、确认或重试过程中保持可恢复。 */
-private val questionDraftSaver = Saver<Map<String, AgentQuestionAnswer>, Bundle>(
-    save = { drafts ->
+/** 只有普通题使用可恢复草稿，敏感题不注册保存器。 */
+private val questionDraftSaver = Saver<AgentQuestionAnswer, Bundle>(
+    save = { answer ->
         Bundle().apply {
-            drafts.forEach { (id, answer) ->
-                putBundle(id, Bundle().apply {
-                    putStringArrayList("options", ArrayList(answer.selectedOptionIds))
-                    putString("text", answer.customText)
-                })
-            }
+            putString("id", answer.questionId)
+            putStringArrayList("options", ArrayList(answer.selectedOptionIds))
+            putString("text", answer.customText)
         }
     },
     restore = { bundle ->
-        bundle.keySet().mapNotNull { id ->
-            bundle.getBundle(id)?.let { answer ->
-                id to AgentQuestionAnswer(id, answer.getStringArrayList("options").orEmpty(), answer.getString("text"))
-            }
-        }.toMap()
+        bundle.getString("id")?.let { id ->
+            AgentQuestionAnswer(id, bundle.getStringArrayList("options").orEmpty(), bundle.getString("text"))
+        }
     },
 )
+
+/** 每题只有一份草稿。题目敏感性变化时销毁旧输入，其他题目仍可继续填写。 */
+@Composable
+private fun rememberQuestionDrafts(card: AgentQuestionCard): Map<String, MutableState<AgentQuestionAnswer>> =
+    key(card.conversationId, card.id.value, card.requestedAt) {
+        card.form.questions.associate { item ->
+            item.id to key(item.id, item.isSecret) {
+                if (item.isSecret) remember { mutableStateOf(AgentQuestionAnswer(item.id)) }
+                else rememberSaveable(stateSaver = questionDraftSaver) { mutableStateOf(AgentQuestionAnswer(item.id)) }
+            }
+        }
+    }
 
 @Composable
 internal fun AgentQuestionCardView(
@@ -98,19 +106,8 @@ internal fun AgentQuestionCardView(
     modifier: Modifier = Modifier,
 ) {
     val current = questionControls(card, actionsAvailable, onAction != null)
-    val secretIds = remember(card.form) {
-        card.form.questions.filter { it.isSecret }.mapTo(hashSetOf()) { it.id }
-    }
-    var savedDrafts by rememberSaveable(card.conversationId, card.id.value, card.requestedAt, stateSaver = questionDraftSaver) {
-        mutableStateOf(emptyMap<String, AgentQuestionAnswer>())
-    }
-    // 敏感题目草稿仅保存在纯内存中，禁止写入 Android 可恢复 Bundle。
-    var secretDrafts by remember(card.conversationId, card.id.value, card.requestedAt) {
-        mutableStateOf(emptyMap<String, AgentQuestionAnswer>())
-    }
-    val drafts = remember(savedDrafts, secretDrafts, secretIds) {
-        savedDrafts.filterKeys { it !in secretIds } + secretDrafts
-    }
+    val inputs = rememberQuestionDrafts(card)
+    val drafts = inputs.mapValues { it.value.value }
 
     Surface(
         modifier = modifier.fillMaxWidth().testTag(AgentQuestionCardTags.ROOT),
@@ -126,8 +123,7 @@ internal fun AgentQuestionCardView(
             QuestionHeader(card, current, actionsAvailable)
             if (current.showForm) {
                 QuestionForm(card, drafts, current.editable) { answer ->
-                    if (answer.questionId in secretIds) secretDrafts = secretDrafts + (answer.questionId to answer)
-                    else savedDrafts = savedDrafts + (answer.questionId to answer)
+                    inputs.getValue(answer.questionId).value = answer
                 }
             }
             if (current.pending || current.queuedRetry) {
@@ -223,9 +219,9 @@ private fun AnswerSummary(card: AgentQuestionCard) {
     val answers = remember(card.answers) { card.answers.associateBy { it.questionId } }
     val title = questionTitle(card, showForm = false)
     card.form.questions.forEachIndexed { index, question ->
-        val answer = answers[question.id] ?: return@forEachIndexed
-        // 外部恢复的历史卡也不能把敏感选项标题或自定义内容带入摘要。
+        // 掩码只由问卷声明生成，卡片和同步帧都不需要保存敏感答案。
         val text = if (question.isSecret) SECRET_ANSWER_MASK else {
+            val answer = answers[question.id] ?: return@forEachIndexed
             val options = question.options.filter { it.id in answer.selectedOptionIds }.map { it.title }
             (options + listOfNotNull(answer.customText?.takeUnless(String::isBlank))).joinToString(" · ")
         }
@@ -246,7 +242,7 @@ private fun QuestionForm(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact)) {
         card.form.questions.forEachIndexed { index, item ->
-            key(item.id) {
+            key(item.id, item.isSecret) {
                 if (index > 0) HorizontalDivider()
                 QuestionField(item, drafts[item.id] ?: AgentQuestionAnswer(item.id), editable, onChange)
             }

@@ -88,7 +88,7 @@ class WorkbenchMessageIdentityConflictTest {
     )
 
     private class Repository : ConversationRepository, GenerationTracker, MessageOutcomeQuery {
-        override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? = null
+        override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId) = MessageReceipt.NotFound
         override val generationId = MutableStateFlow<String?>(null)
         override val generationState = MutableStateFlow(GenerationState.IDLE)
         val events = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 16)

@@ -144,9 +144,9 @@ class WorkbenchPendingAttachmentSwitchTest {
                 if (unknownSendOutcome) throw java.io.IOException("RESPONSE_LOST")
                 error("SEND_REJECTED")
             }
-            override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? {
+            override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId): MessageReceipt {
                 lookupStarted.complete(conversationId to clientMessageId)
-                return lookup.await()
+                return lookup.await()?.let(MessageReceipt::Found) ?: MessageReceipt.NotFound
             }
         }
         val store = AttachmentStore()

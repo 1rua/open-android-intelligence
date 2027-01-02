@@ -298,8 +298,10 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
     ) {
         offer = null
         this.withdrawn = withdrawn
-        card = card.copy(state = state, canSubmit = false, canCancel = false, answers = card.form.displayAnswers(answers),
-            retryableError = false, deadlineAtMillis = null, replyUnsupported = false)
+        // 只有后端确认作答才能生成摘要，关闭和取消不保留任何答案。
+        val settled = if (state == AgentQuestionState.ANSWERED) card.answered(answers)
+            else card.copy(state = state, canSubmit = false, canCancel = false)
+        card = settled.copy(retryableError = false, deadlineAtMillis = null, replyUnsupported = false)
     }
 
     private companion object {

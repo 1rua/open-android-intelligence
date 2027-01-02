@@ -39,24 +39,19 @@ class MirroredConversationRepository(private val delegate: ConversationRepositor
             inFlightEventCommits.first { it == 0 }
         } while (inFlightEventCommits.value > 0)
     }
-    override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? =
-        readReceipt(conversationId, clientMessageId, retry = false)
-
-    override suspend fun queryForRetry(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? =
-        readReceipt(conversationId, clientMessageId, retry = true)
-
-    private suspend fun readReceipt(conversationId: String, clientMessageId: ClientMessageId, retry: Boolean): TimelineMessage? {
+    override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId): MessageReceipt {
         val query = delegate as? MessageOutcomeQuery ?: throw java.io.IOException("MESSAGE_QUERY_UNAVAILABLE")
-        val row = if (retry) query.queryForRetry(conversationId, clientMessageId) else query.queryMessage(conversationId, clientMessageId)
-        if (row == null) return null
-        val reconciled = withContext(mirror.ioDispatcher) { mirror.reconcileQuery(conversationId, clientMessageId, row) }
+        val receipt = query.queryReceipt(conversationId, clientMessageId)
+        // 只有取得实际消息才能更新镜像，其他回执保留原来的查证结论。
+        if (receipt !is MessageReceipt.Found) return receipt
+        val reconciled = withContext(mirror.ioDispatcher) { mirror.reconcileQuery(conversationId, clientMessageId, receipt.message) }
         if (media != null) mirror.applyPendingMediaTransitions(media)
-        // 界面隐藏了内容也不能把已查到的回执当作消息不存在。
-        if (reconciled.isDeleted) return reconciled
-        val visible = ContextInjectionFilter.projectMessage(reconciled)
-        if (retry && visible == null) throw java.io.IOException("MESSAGE_QUERY_UNAVAILABLE")
-        return visible
+        // 删除回执始终保留。正文经过过滤后不可见也要保留查到过的事实。
+        if (reconciled.isDeleted) return MessageReceipt.Found(reconciled)
+        val visible = ContextInjectionFilter.projectMessage(reconciled) ?: return MessageReceipt.Hidden
+        return MessageReceipt.Found(visible)
     }
+
     override suspend fun listConversations(scope: ConversationScope, page: PageRequest): ConversationPage = try {
         if (page.cursor == null) refreshCompleteHistory(scope)
         else delegate.listConversations(scope,page).let { paged ->

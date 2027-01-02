@@ -144,19 +144,13 @@ class HotSwappableConversationRepository(
         onlineDelegate?.awaitPendingEventCommits()
     }
 
-    override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? =
-        usingCurrentQuery { it.queryMessage(conversationId, clientMessageId) }
-
-    override suspend fun queryForRetry(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? =
-        usingCurrentQuery { it.queryForRetry(conversationId, clientMessageId) }
-
-    private suspend fun usingCurrentQuery(query: suspend (MessageOutcomeQuery) -> TimelineMessage?): TimelineMessage? {
-        // 只有当前连接实际查无记录才能放行重发。旧连接迟到的空回执不具备这个含义。
+    override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId): MessageReceipt {
         val (online, owner) = synchronized(bridgeLock) { onlineDelegate to bridgeOwner }
         if (online == null) throw IOException("MESSAGE_QUERY_UNAVAILABLE")
-        val row = query(online)
-        if (row == null && bridgeOwner !== owner) throw IOException("MESSAGE_QUERY_UNAVAILABLE")
-        return row
+        val receipt = online.queryReceipt(conversationId, clientMessageId)
+        // 旧连接的空结果不能证明原请求不存在。仅保留已经取回的明确回执。
+        if (receipt !is MessageReceipt.Found && bridgeOwner !== owner) throw IOException("MESSAGE_QUERY_UNAVAILABLE")
+        return receipt
     }
 
     override suspend fun listConversations(scope: ConversationScope, page: PageRequest): ConversationPage =
