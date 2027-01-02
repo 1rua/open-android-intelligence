@@ -73,11 +73,18 @@ def round_labels(row):
 
 def sent_thread(chat, roots):
     require_active(chat, roots)
+    return resolve_thread(chat, *thread_rows(roots))
+
+
+def thread_rows(roots):
     rows = find_nodes(roots, THREADS)
+    return rows, [r for r in rows if r.selected or r.checked]
+
+
+def resolve_thread(chat, rows, selected):
     # 标题可能被截短，完整保留本轮编号即可。选中项也可能是助手自行命名的新会话。
     marker = chat.first_prompt.partition(".")[0]
     titles = [t for t in rows if chat.thread_rows.matches(t) and marker in round_labels(t)]
-    selected = [t for t in rows if t.selected or t.checked]
     if len(titles) > 1 or len(selected) > 1 or (titles and selected and titles[0] != selected[0]):
         raise AssertionError("会话标题或选中状态存在冲突，已阻止打开")
     if not titles and not selected:
@@ -94,34 +101,66 @@ def sent_thread_candidate(chat, row):
     return row.tag
 
 
+def require_reopen(chat, roots, tag):
+    require_active(chat, roots)
+    rows = find_nodes(roots, BySemantics(tag=tag))
+    if len(rows) != 1:
+        raise AssertionError("无法唯一确认要重开的会话，已阻止操作")
+    sent_thread_candidate(chat, rows[0])
+
+
 def require_visible_target(chat, roots):
     # 窄屏和软键盘可能遮挡侧栏，但任何仍能看到的冲突都必须阻止操作。
     if find_nodes(roots, HOSTS) and not active_host(roots, chat.host):
         raise AssertionError("验收电脑已变化，已阻止操作")
     if find_nodes(roots, AGENTS) and not active_agent(roots, chat.agent):
         raise AssertionError("验收助手已变化，已阻止操作")
-    selected = [r for r in find_nodes(roots, THREADS) if r.selected or r.checked]
-    if selected and (len(selected) != 1 or not selected_thread_matches(chat, selected[0])):
-        raise AssertionError("已选会话与验收目标冲突，已阻止操作")
-    require_history(chat, roots)
+    require_workspace(chat, roots)
+    require_thread(chat, roots)
 
 
-def selected_thread_matches(chat, row):
+def require_workspace(chat, roots):
+    workspace = getattr(chat, "workspace", None)
+    headers = find_nodes(roots, BySemantics(tag_prefix=WORKSPACE))
+    # 标题之后才是当前工作区徽章，避免把恰好名为“当前”的工作区当成已选中。
+    seen = False
+    for header in headers:
+        labels = [n.text for n in header.flatten() if n.text]
+        expected = bool(workspace and header.tag == WORKSPACE + workspace)
+        current = labels[1:2] == ["当前"]
+        if (expected and seen) or (len(labels) > 1 and expected != current):
+            raise AssertionError("当前工作区与验收目标冲突，已阻止操作")
+        seen = seen or expected
+
+
+def require_thread(chat, roots):
+    rows, selected = thread_rows(roots)
     tag = getattr(chat, "history_tag", None)
-    if tag:
-        return row.tag == tag
-    if not getattr(chat, "verified_answers", None) or not hasattr(chat, "thread_rows"):
-        return False
-    sent_thread_candidate(chat, row)
-    return True
+    if selected and (len(selected) != 1 or (tag and selected[0].tag != tag)):
+        raise AssertionError("已选会话与验收目标冲突，已阻止操作")
+    if getattr(chat, "verified_answers", None) and hasattr(chat, "thread_rows"):
+        candidate = resolve_thread(chat, rows, selected)
+        if tag and candidate and candidate != tag:
+            raise AssertionError("会话标题与已绑定的验收目标冲突，已阻止操作")
+    elif selected and not tag:
+        raise AssertionError("新建会话意外选中了已有会话，已阻止操作")
+    require_history(chat, roots, bound_selected=bool(tag and selected))
+    # 已验证的回复与选中行同时可见，后续即使列表滚动也只能继续这一条会话。
+    if not tag and selected:
+        chat.history_tag = selected[0].tag
 
 
-def require_history(chat, roots):
+def require_history(chat, roots, *, bound_selected):
     answers = getattr(chat, "verified_answers", [])
     expected = getattr(chat, "seed_text", None) or (answers[-1] if answers else None)
     bubbles = find_nodes(roots, BySemantics(tag_prefix="message-bubble:"))
-    if expected and find_nodes(roots, BySemantics(tag="chat-welcome-empty")):
+    welcome = find_nodes(roots, BySemantics(tag="chat-welcome-empty"))
+    if not expected and (len(welcome) != 1 or find_nodes(roots, BySemantics(tag="chat-timeline"))):
+        raise AssertionError("无法确认新会话仍为空白页，已阻止操作")
+    if expected and welcome:
         raise AssertionError("原会话已切换为空白页")
+    if expected and not bubbles and not bound_selected:
+        raise AssertionError("无法确认原会话的历史或选中状态，已阻止操作")
     if bubbles and (not expected or sum(any(n.text == expected for n in b.flatten()) for b in bubbles) != 1):
         raise AssertionError("当前会话与预期历史不符，已阻止操作")
 
@@ -143,7 +182,7 @@ def draft_matches(chat, roots, expected, *, command=False):
         return False
     # 命令候选自动追加空格。普通会话必须逐字回读，不允许改写原稿。
     text = inputs[0].text
-    return (text.rstrip() if command else text) == expected
+    return text == expected or (command and text == expected + " ")
 
 
 def send_draft(chat, expected, step, *, command=False, timeout=25):

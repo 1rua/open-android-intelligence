@@ -237,20 +237,21 @@ def outage_screen():
     from tools.e2e.core import BySemantics
 
     hosts = [outage_node("drawer-host-option:a", "测试"), outage_node("drawer-host-option:b", "测试B")]
+    previous = outage_node("message-bubble:last", "OK123")
     active = hosts[0]
     actions, drafts = [], []
 
     def click(target, *_, guard=None, **kwargs):
         nonlocal active
         if guard:
-            guard(hosts if not drafts else [outage_node("chat-composer-input", drafts[-1])])
+            guard(hosts if not drafts else [outage_node("chat-composer-input", drafts[-1]), previous])
         actions.append(target.tag)
         for row in hosts:
             if row.tag == target.tag:
                 active = row
 
     def wait_until(_, check, **kwargs):
-        roots = [*hosts, outage_node("drawer-host-switcher", active.text), outage_node("message-bubble:last", "OK123")]
+        roots = [*hosts, outage_node("drawer-host-switcher", active.text), previous]
         result = check(roots)
         assert result
         return result

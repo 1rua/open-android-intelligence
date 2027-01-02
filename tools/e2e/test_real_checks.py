@@ -275,3 +275,68 @@ def test_codex_rechecks_history_before_sending_the_command(tmp_path):
     with pytest.raises(AssertionError, match="会话"):
         exercise_codex_commands(chat, "thread", device.skill)
     assert not device.sent
+
+
+@pytest.mark.parametrize("prefix", ["$iso", "/sk"])
+def test_codex_candidate_cannot_overwrite_an_edited_prefix(tmp_path, prefix):
+    from dataclasses import replace
+
+    from tools.e2e.real_codex_commands import exercise_codex_commands
+
+    chat, device = command_chat(tmp_path)
+    original = device.dump_semantics
+    captures = 0
+
+    def capture():
+        nonlocal captures
+        if device.draft == prefix:
+            captures += 1
+        return b""
+
+    def sample():
+        # 前缀发生变化，屏幕上仍然显示同一个候选项。
+        roots = original()
+        if device.draft == prefix and captures >= 2:
+            roots[2] = replace(roots[2], text=prefix + "i")
+        return roots
+
+    device.capture_screenshot_bytes = capture
+    device.dump_semantics = sample
+    with pytest.raises(AssertionError, match="原稿"):
+        exercise_codex_commands(chat, "thread", device.skill)
+    assert device.draft == prefix and not device.sent
+
+
+def test_codex_send_needs_positive_thread_evidence(tmp_path):
+    from tools.e2e.real_codex_commands import exercise_codex_commands
+
+    chat, device = command_chat(tmp_path)
+    original = device.dump_semantics
+    device.hide_keyboard = lambda: setattr(device, "dump_semantics", lambda: [
+        n for n in original() if not n.tag.startswith("message-bubble:")
+    ])
+    with pytest.raises(AssertionError, match="会话"):
+        exercise_codex_commands(chat, "thread", device.skill)
+    assert not device.sent
+
+
+@pytest.mark.parametrize("extra", ["  ", "\n", "\t"])
+def test_codex_rejects_added_whitespace_before_send(tmp_path, extra):
+    from tools.e2e.real_codex_commands import exercise_codex_commands
+
+    chat, device = command_chat(tmp_path)
+    device.hide_keyboard = lambda: setattr(device, "draft", "/skills" + extra)
+    with pytest.raises(AssertionError, match="原稿"):
+        exercise_codex_commands(chat, "thread", device.skill)
+    assert device.draft == "/skills" + extra and not device.sent
+
+
+@pytest.mark.parametrize("prefix", ["/", "$"])
+def test_codex_cannot_replace_an_edited_trigger(tmp_path, prefix):
+    chat, device = command_chat(tmp_path)
+    device.drawer = False
+    device.draft = prefix + " "
+    chat.seed_text = device.history
+    with pytest.raises(AssertionError, match="原稿"):
+        chat.fill(chat.COMPOSER_INPUT, prefix + "x", "筛选候选", previous=prefix)
+    assert device.draft == prefix + " "

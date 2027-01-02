@@ -9,6 +9,9 @@ from tools.e2e.real_agent import RealChat
 
 
 def row(tag, text="", y=20, **flags):
+    if tag == "chat-composer-input":
+        flags.setdefault("editable", True)
+        flags.setdefault("focused", True)
     return SemanticNode(tag, "", text, "", (0, y - 10, 80, y + 10), (40, y), **flags)
 
 
@@ -31,7 +34,7 @@ class DirectoryDevice:
         self.sent = []
         self.substitute = None
         self.written = []
-        self.after_input = []
+        self.after_input = [row("chat-welcome-empty")]
 
     def dump_semantics(self):
         return self.roots
@@ -326,5 +329,128 @@ def test_outage_followup_accepts_our_visible_selected_thread(tmp_path):
     chat.send_once()
     driver.roots = [row("chat-composer-input", y=120), row("message-bubble:last", chat.verified_answers[-1]),
                     row("workspace-thread:test:new", driver.sent[0], selected=True)]
+    driver.after_input = driver.roots[1:]
     chat.send_message(PROMPT)
     assert len(driver.sent) == 2
+
+
+@pytest.mark.parametrize("still_focused", [False, True])
+def test_wrong_keyboard_focus_cannot_clear_another_draft(tmp_path, still_focused):
+    chat, driver = real_chat(tmp_path, [row("chat-composer-input", y=120, editable=True, focused=True),
+                                            row("chat-welcome-empty")])
+    samples = 0
+
+    def sample():
+        nonlocal samples
+        if driver.taps == [120] and not driver.written:
+            samples += 1
+            # 输入框已经连续两帧稳定，准备写入时另一处原稿抢到了焦点。
+            if samples > 2:
+                return [row("chat-composer-input", y=120, editable=True, focused=still_focused),
+                        row("search", "另一处原稿", editable=True, focused=True), row("chat-welcome-empty")]
+        return driver.roots
+
+    driver.dump_semantics = sample
+    with pytest.raises(AssertionError, match="焦点|聚焦"):
+        chat.send_message(PROMPT)
+    assert not driver.written and not driver.sent
+
+
+@pytest.mark.parametrize("after", [
+    [],
+    [row("workspace-thread:test:a", PROMPT), row("workspace-thread:test:b", "自动标题", selected=True),
+     row("message-bubble:last", "OK12345678")],
+])
+def test_followup_requires_consistent_evidence_at_send(tmp_path, after):
+    chat, driver = prepared_history(tmp_path, [])
+    chat.verified_answers = ["OK12345678"]
+    driver.roots = [row("chat-composer-input", y=120), row("message-bubble:last", "OK12345678")]
+    driver.after_input = after
+    with pytest.raises(AssertionError, match="会话"):
+        chat.send_message("续发")
+    assert not driver.sent
+
+
+def test_bound_thread_can_confirm_a_followup_with_obscured_history(tmp_path):
+    chat, driver = prepared_history(tmp_path, [])
+    chat.history_tag = "workspace-thread:test:a"
+    chat.verified_answers = ["OK12345678"]
+    driver.roots = [row("chat-composer-input", y=120), row("message-bubble:last", "OK12345678")]
+    driver.after_input = [row(chat.history_tag, "自动标题", selected=True)]
+    chat.send_message("续发")
+    assert driver.sent == ["续发"]
+
+
+def test_changed_current_workspace_cannot_receive_first_message(tmp_path):
+    chat, driver = real_chat(tmp_path, drawer(row("workspace-group-create:test", y=120)))
+    chat.prepare()
+    driver.after_input = [row("workspace-group-header:other", children=(row("", "其他"), row("", "当前")))]
+    with pytest.raises(AssertionError, match="工作区"):
+        chat.send_message(PROMPT)
+    assert not driver.sent
+
+
+def test_input_replaced_with_send_during_capture_must_not_be_tapped(tmp_path):
+    chat, driver = real_chat(tmp_path, [row("chat-composer-input", y=160), row("chat-welcome-empty")])
+
+    def capture():
+        driver.roots = [row("chat-composer-input", "旧稿", y=120), row("chat-composer-send", y=160), row("chat-welcome-empty")]
+        return b""
+
+    driver.capture_screenshot_bytes = capture
+    with pytest.raises(AssertionError, match="原稿|目标"):
+        chat.send_message(PROMPT, timeout=0.2)
+    assert not driver.sent and not driver.taps
+
+
+def test_followup_cannot_change_the_selected_thread_between_frames(tmp_path):
+    chat, driver = prepared_history(tmp_path, [])
+    chat.verified_answers = ["OK12345678"]
+    reply = row("message-bubble:last", "OK12345678")
+    driver.roots = [row("chat-composer-input", y=120), reply, row("workspace-thread:test:a", PROMPT, selected=True)]
+    driver.after_input = [reply, row("workspace-thread:test:b", "自动标题", selected=True)]
+    with pytest.raises(AssertionError, match="会话"):
+        chat.send_message("续发")
+    assert not driver.sent
+
+
+@pytest.mark.parametrize("after", [[], [row("chat-timeline")]])
+def test_first_send_cannot_proceed_when_the_welcome_page_disappears(tmp_path, after):
+    chat, driver = real_chat(tmp_path, [row("chat-composer-input", y=120), row("chat-welcome-empty")])
+    driver.after_input = after
+    with pytest.raises(AssertionError, match="会话"):
+        chat.send_message(PROMPT)
+    assert not driver.sent
+
+
+def test_first_send_rejects_a_visible_inactive_workspace(tmp_path):
+    chat, driver = real_chat(tmp_path, drawer(row("workspace-group-create:test", y=120)))
+    chat.prepare()
+    driver.after_input = [row("chat-welcome-empty"),
+                          row("workspace-group-header:test", children=(row("", "验收"), row("", "2 个会话")))]
+    with pytest.raises(AssertionError, match="工作区"):
+        chat.send_message(PROMPT)
+    assert not driver.sent
+
+
+def test_reopen_rechecks_the_round_before_clicking_a_known_id(tmp_path):
+    target = row("workspace-thread:test:a", PROMPT)
+    chat, driver = prepared_history(tmp_path, [
+        SemanticNode("", "关闭抽屉", "", "", (0, 30, 80, 50), (40, 40)),
+        row("chat-new-conversation", y=60), row("chat-welcome-empty"), target,
+    ])
+    chat.events = tmp_path / "events.jsonl"
+    chat.events.touch()
+    chat.history_tag = target.tag
+
+    def click(_, y):
+        if y == target.center[1]:
+            pytest.fail("误点属于另一轮的会话")
+        driver.taps.append(y)
+        if y == 60:
+            driver.roots[-1] = row(target.tag, "Reply only OK99999999.")
+
+    driver.tap_point = click
+    with pytest.raises(AssertionError, match="会话"):
+        chat.reopen((PROMPT, "OK12345678"))
+    assert driver.taps == [40, 60]

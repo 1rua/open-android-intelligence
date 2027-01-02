@@ -23,6 +23,7 @@ def open_test_thread(chat, thread):
     chat.ensure_drawer()
     local = base64.urlsafe_b64encode(thread.encode()).decode().rstrip("=")
     key, _ = real_targets.open_workspace(chat, "打开原生 Codex 验收会话", thread=f"remote_{local}")
+    chat.workspace = key
     chat.history_tag = f"workspace-thread:{key}:remote_{local}"
     chat.seed_text = "OAI 菜单验收"
     chat.wait_ready()
@@ -65,14 +66,20 @@ def wait_for_history(chat, offset):
     return boundary, count
 
 
+def choose_candidate(chat, locator, prefix, step):
+    # 点选候选会直接替换输入框内容，必须逐字核对筛选词。
+    chat.click(locator, step, timeout=25, guard=lambda roots: real_targets.require_draft(chat, roots, prefix))
+
+
 def select_skill(chat, skill):
     tag = f"chat-command-item:${skill}"
     chat.ctx.evidence.add_secret(skill)
     chat.fill(chat.COMPOSER_INPUT, "$", "在输入框键入技能触发词", previous="/")
     chat.assert_visible(SKILL_ITEM, "技能目录实际可见", timeout=25)
     # 通过输入框缩小候选列表，避免长目录中的目标还未进入可见区域。
-    chat.fill(chat.COMPOSER_INPUT, f"${skill[:3]}", "筛选验收技能", secret=True, previous="$")
-    chat.click(BySemantics(tag=tag, enabled=True), "点选 Host 返回的技能候选", timeout=25)
+    prefix = f"${skill[:3]}"
+    chat.fill(chat.COMPOSER_INPUT, prefix, "筛选验收技能", secret=True, previous="$")
+    choose_candidate(chat, BySemantics(tag=tag, enabled=True), prefix, "点选 Host 返回的技能候选")
     assert_draft(chat, f"${skill}", "技能候选只填入草稿")
 
 
@@ -86,8 +93,8 @@ def exercise_codex_commands(chat, thread, skill, offset=None):
     if not opening_count + assert_native_calls(chat, offset):
         raise AssertionError("未观察到原生 Codex 技能读取成功")
 
-    chat.fill(chat.COMPOSER_INPUT, "/sk", "筛选只读命令", previous=f"${skill}")
-    chat.click(SKILLS_ITEM, "点选只读命令候选", timeout=25)
+    chat.fill(chat.COMPOSER_INPUT, "/sk", "筛选只读命令", previous=f"${skill}", candidate=True)
+    choose_candidate(chat, SKILLS_ITEM, "/sk", "点选只读命令候选")
     assert_draft(chat, "/skills", "只读命令只填入草稿")
     if find_nodes(chat.ctx.driver.dump_semantics(), COMMAND_RESULT):
         raise AssertionError("手动发送前已出现命令结果")

@@ -92,6 +92,17 @@ class BasePage:
             logging.getLogger(__name__).debug("短时探测未发现目标节点")
             return False
 
+    def _confirm_tap(self, node, checked, guard):
+        if guard is None:
+            return node
+        # 截屏期间目录或原稿也可能改变。聚焦与正式点击都要在同一帧确认条件和落点。
+        roots = self.ctx.driver.dump_semantics()
+        guard(roots)
+        matches = find_nodes(roots, checked)
+        if len(matches) != 1 or not matches[0].enabled or matches[0].center != node.center:
+            raise AssertionError("点击前操作目标已变化，已停止操作")
+        return matches[0]
+
     def click(
         self,
         locator: BySemantics,
@@ -105,14 +116,7 @@ class BasePage:
         started = time.monotonic()
         node = self.ctx.wait.wait_for(checked, timeout=timeout, require_stable=True)
         before_png = self.ctx.driver.capture_screenshot_bytes()
-        if guard is not None:
-            # 截屏期间目录或原稿也可能改变。最后一次采样同时确认操作条件和落点。
-            roots = self.ctx.driver.dump_semantics()
-            guard(roots)
-            matches = find_nodes(roots, checked)
-            if len(matches) != 1 or not matches[0].enabled or matches[0].center != node.center:
-                raise AssertionError("点击前操作目标已变化，已停止操作")
-            node = matches[0]
+        node = self._confirm_tap(node, checked, guard)
         tap_point = self._node_tap_point(node)
         self.ctx.driver.tap_point(tap_point[0], tap_point[1])
         self._settle_after_input(step_name)
@@ -143,8 +147,9 @@ class BasePage:
         checked = self._ensure_semantics_locator(locator)
         started = time.monotonic()
         node = self.ctx.wait.wait_for(checked, timeout=timeout, require_stable=True)
-        tap_point = self._node_tap_point(node)
         before_png = self.ctx.driver.capture_screenshot_bytes()
+        node = self._confirm_tap(node, checked, guard)
+        tap_point = self._node_tap_point(node)
 
         # 先点击输入框聚焦并等待软键盘弹出后的布局位移收敛
         self.ctx.driver.tap_point(tap_point[0], tap_point[1])
@@ -153,7 +158,13 @@ class BasePage:
             raise AssertionError(f"未聚焦目标输入框 {checked.describe()}，已停止输入")
 
         if guard is not None:
-            guard(self.ctx.driver.dump_semantics())
+            # 键盘写入会清空当前聚焦框，原稿与唯一焦点必须取自同一帧。
+            roots = self.ctx.driver.dump_semantics()
+            guard(roots)
+            targets = find_nodes(roots, checked)
+            editors = [n for n in find_nodes(roots, BySemantics(editable=True)) if n.focused]
+            if len(targets) != 1 or not targets[0].enabled or editors != targets:
+                raise AssertionError("输入焦点已变化，已停止写入")
         # 清空已有预填文本后再输入目标内容，避免字符串追加拼接
         self.ctx.driver.input_text(value, clear_first=True)
         updated_node = self.ctx.wait.wait_for(checked, timeout=timeout, require_stable=True)

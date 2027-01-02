@@ -144,7 +144,8 @@ class RealChat(ChatScreen):
         self.thread_rows = BySemantics(tag_prefix=f"workspace-thread:{self.workspace}:")
         self.previous = {t.tag for t in find_nodes(roots, self.thread_rows)}
         real_targets.require_empty_session(self)
-        self.click(self.COMPOSER_INPUT, "展开原有输入工具栏")
+        self.click(self.COMPOSER_INPUT, "展开原有输入工具栏",
+                   guard=lambda roots: real_targets.require_draft(self, roots, ""))
         self.assert_visible(self.MODEL, "新会话显示可切换的模型", timeout=60)
         expected = os.environ.get("OAI_E2E_EXPECT_MODEL") if self.agent in ("pi", "opencode") else None
         real_controls.check_defaults(self, expected)
@@ -201,11 +202,11 @@ class RealChat(ChatScreen):
         tag = matches[0] if matches else real_controls.named_option(roots, options, model)
         return BySemantics(tag=tag, enabled=True) if tag else None
 
-    def fill(self, locator, value, step_name, *, previous="", **options):
+    def fill(self, locator, value, step_name, *, previous="", candidate=False, **options):
         # 菜单筛选只可替换测试刚写入的前缀或刚选中的候选，禁止清除意外恢复的输入。
         if locator == self.COMPOSER_INPUT:
             options["guard"] = lambda roots: real_targets.require_draft(
-                self, roots, previous, command=bool(previous),
+                self, roots, previous, command=candidate,
             )
         return super().fill(locator, value, step_name, **options)
 
@@ -265,7 +266,7 @@ class RealChat(ChatScreen):
         offset = self.events.stat().st_size
         self.click(
             BySemantics(tag=target), "从历史列表重新打开本轮会话",
-            guard=lambda roots: real_targets.require_active(self, roots),
+            guard=lambda roots: real_targets.require_reopen(self, roots, target),
         )
         self.ctx.wait.wait_for_predicate(
             "电脑收到历史请求", lambda _: any(row.get("method") == "dsh/sessionHistory"
