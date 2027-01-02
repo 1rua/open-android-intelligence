@@ -13,6 +13,7 @@
 | 新工作树用 `npm run agent:status` 核对工具链，Android 验证共用同一把锁 | [工作树与锁测试](tools/test_developer_quality.py) |
 | 新会话只展示后端确认的选项，读取目录不应额外创建会话。断线或重启后，创建结果未知的原稿不得另建 | `RemoteDraftReconnectTest`、`RemoteDraftSnapshotTest`、`WorkbenchFailedDraftRetryAndGuardTest`、`EncryptedMirrorRecoveryTest` |
 | 未派发的原稿应可编辑。投递结果未知时按原请求查证，只有当前通道明确查无记录才可重发。正文隐藏、通道缺失或已切换都不能据此重发 | `MessageOutcomeQuery.queryReceipt`、`ConversationFailureMirrorTest`、`WorkbenchAttachmentOutcomeTest`、`WorkbenchNativeAttachmentReceiptTest` 和[日常选测](tools/test_smart_test.py) |
+| 提问卡、历史和助理同步只保留已确认的普通答案。敏感选项和自填内容仅用于作答，题目敏感性变化时丢弃该题草稿，全敏感问卷仍保留确认状态 | `AgentQuestionCard.answered`、`AgentQuestionCardViewTest`、`AssistantQuestionProtocolTest`、`RemoteQuestionInboxTest`、`HarnessQuestionHistoryTest` |
 | 逐轮核对终态先到、回显缺失和多次重开。不同请求或原生轮次即使同文也要保留。折叠历史按请求号定位时，先排除其他会话、发送方及冲突归档，再判断是否唯一 | `WorkbenchHistoryWindow.selectRecent`、`WorkbenchProgressiveHistoryTest`、`AcpDeliveryTimelineInteropTest`、`TimelineReconciliationTest`、`WorkbenchAcpTimelineIdentityTest` |
 | 开场清单不得隔开首问与回答。跟随最新消息时，发送后要在回复到达前检查新提问仍然可见，保留手动翻阅历史的位置 | `AcpPiStartupInteropTest`、`WorkbenchReadingContinuityUiTest`、`WorkbenchScrollToLatestTest` |
 | 中英文提示按业务归属放入对应资源文件，保留失败原因 | [资源校验](tools/check_string_resources_integrity.py)、`StateViewsTest`、`WorkbenchSendPersistenceTest` |

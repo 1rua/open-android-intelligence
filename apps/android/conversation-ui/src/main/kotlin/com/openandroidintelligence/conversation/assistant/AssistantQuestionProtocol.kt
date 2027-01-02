@@ -8,7 +8,6 @@ import com.openandroidintelligence.conversation.model.AgentQuestionId
 import com.openandroidintelligence.conversation.model.AgentQuestionItem
 import com.openandroidintelligence.conversation.model.AgentQuestionOption
 import com.openandroidintelligence.conversation.model.AgentQuestionState
-import com.openandroidintelligence.conversation.workbench.SECRET_ANSWER_MASK
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -110,9 +109,7 @@ internal fun AgentQuestionCard.toQuestionJson(): JSONObject = JSONObject().apply
     putOpt("nativeCallId", nativeCallId)
     put("canSubmit", canSubmit)
     put("canCancel", canCancel)
-    val secretIds = form.questions.filter { it.isSecret }.mapTo(hashSetOf()) { it.id }
-    // 已答同步帧对敏感题目仅保留脱敏掩码，绝不向助理浮层回传明文。
-    put("answers", answers.toAnswerJson(secretIds))
+    put("answers", answers.toAnswerJson())
     put("nextTurn", nextTurn)
     put("retryableError", retryableError)
     deadlineAtMillis?.let { put("deadlineAtMillis", it) }
@@ -145,7 +142,7 @@ internal fun JSONObject.toQuestionCard(): AgentQuestionCard {
     // 未识别的状态只可作为结果待确认显示。
     val state = AgentQuestionState.entries.firstOrNull { it.name == opt("state") } ?: AgentQuestionState.CONFIRMING
     val nextTurn = optBoolean("nextTurn")
-    return AgentQuestionCard(
+    val card = AgentQuestionCard(
         id = AgentQuestionId(requiredString("id")),
         conversationId = requiredString("conversationId"),
         form = AgentQuestionForm(
@@ -169,7 +166,6 @@ internal fun JSONObject.toQuestionCard(): AgentQuestionCard {
         state = state,
         canSubmit = (state == AgentQuestionState.PENDING || state == AgentQuestionState.QUEUED && nextTurn) && optBoolean("canSubmit"),
         canCancel = state == AgentQuestionState.PENDING && optBoolean("canCancel"),
-        answers = optJSONArray("answers")?.readAnswers().orEmpty(),
         nextTurn = nextTurn,
         retryableError = optBoolean("retryableError"),
         deadlineAtMillis = (opt("deadlineAtMillis") as? Number)?.toLong(),
@@ -177,6 +173,9 @@ internal fun JSONObject.toQuestionCard(): AgentQuestionCard {
         anchorMessageId = opt("anchorMessageId") as? String,
         nativeCallId = opt("nativeCallId") as? String,
     )
+    // 旧助理帧可能带回敏感选项或者未确认的答案，统一通过卡片的确认入口恢复。
+    if (state != AgentQuestionState.ANSWERED) return card
+    return card.answered(optJSONArray("answers")?.readAnswers().orEmpty())
 }
 
 private fun String.fitsQuestionCommand(): Boolean =
@@ -184,14 +183,11 @@ private fun String.fitsQuestionCommand(): Boolean =
 
 private fun JSONObject.requiredString(key: String): String = (get(key) as String).also { require(it.isNotBlank()) }
 
-private fun List<AgentQuestionAnswer>.toAnswerJson(secretQuestionIds: Set<String> = emptySet()) = toJson { answer ->
+private fun List<AgentQuestionAnswer>.toAnswerJson() = toJson { answer ->
     JSONObject().apply {
         put("questionId", answer.questionId)
         put("selectedOptionIds", JSONArray(answer.selectedOptionIds))
-        val text = answer.customText?.let { value ->
-            if (answer.questionId in secretQuestionIds && value.isNotBlank()) SECRET_ANSWER_MASK else value
-        }
-        text?.let { put("customText", it) }
+        answer.customText?.let { put("customText", it) }
     }
 }
 

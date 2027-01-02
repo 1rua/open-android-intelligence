@@ -48,6 +48,33 @@ import org.robolectric.annotation.GraphicsMode
 class AgentQuestionCardViewTest {
     @get:Rule val compose = createComposeRule()
 
+    // 同一原生调用可能在迟答阶段更新问卷，切换敏感标记时不能复用原输入。
+    @Test fun `同题敏感性变更只清除该题的旧草稿且不能误发`() {
+        val secret = AgentQuestionItem("token", "验证信息", isSecret = true)
+        val note = AgentQuestionItem("note", "备注")
+        var current by mutableStateOf(card(secret, note))
+        val actions = mutableListOf<AgentQuestionAction>()
+        render({ current }) { _, _, action -> actions += action }
+        val input = compose.onNodeWithTag(AgentQuestionCardTags.customInput("token"))
+        val other = compose.onNodeWithTag(AgentQuestionCardTags.customInput("note"))
+        val submit = compose.onNodeWithTag(AgentQuestionCardTags.SUBMIT)
+        input.performScrollTo().performTextInput("机密")
+        other.performScrollTo().performTextInput("保留")
+        submit.assertIsEnabled()
+
+        for (sensitive in listOf(false, true, false)) {
+            compose.runOnIdle { current = card(secret.copy(isSecret = sensitive), note) }
+            submit.assertIsNotEnabled()
+            assertEquals("", input.fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
+            other.assertTextContains("保留")
+            input.performScrollTo().performTextInput(if (sensitive) "机密" else "公开")
+        }
+        submit.performScrollTo().performClick()
+        assertEquals(listOf(AgentQuestionAction.Answer(listOf(
+            AgentQuestionAnswer("token", customText = "公开"), AgentQuestionAnswer("note", customText = "保留"),
+        ))), actions)
+    }
+
     @Test fun `已确认的多题答案按题目显示完整选项和自定义内容且不泄露敏感选项`() {
         val answered = card(
             AgentQuestionItem("mode", "选择哪些模块？", options = listOf(
@@ -55,7 +82,7 @@ class AgentQuestionCardViewTest {
             ), multiple = true),
             AgentQuestionItem("note", "还有哪些要求？"),
             AgentQuestionItem("token", "验证信息", options = listOf(AgentQuestionOption("key", "私密选项")), isSecret = true),
-        ).copy(state = AgentQuestionState.ANSWERED, canSubmit = false, answers = listOf(
+        ).answered(listOf(
             AgentQuestionAnswer("note", customText = "保留原始配置"),
             AgentQuestionAnswer("token", listOf("key")),
             AgentQuestionAnswer("mode", listOf("a", "b"), "补充文档"),
@@ -141,7 +168,7 @@ class AgentQuestionCardViewTest {
         submit.assertTextContains("再次提交").performScrollTo().performClick()
         compose.runOnIdle {
             assertEquals(listOf(expected, expected, expected), actions)
-            current = pending.copy(state = AgentQuestionState.ANSWERED, answers = expected.answers)
+            current = pending.answered(expected.answers)
         }
         status.assertTextContains("已回答")
         custom.assertDoesNotExist()
@@ -254,10 +281,9 @@ class AgentQuestionCardViewTest {
         compose.onNodeWithTag(AgentQuestionCardTags.CANCEL).performScrollTo().performClick()
         compose.runOnIdle {
             assertEquals(listOf(AgentQuestionAction.Cancel), actions)
-            current = current.copy(
-                state = AgentQuestionState.ANSWERED, canSubmit = false, canCancel = false,
-                answers = listOf(AgentQuestionAnswer("token", customText = "sk-secret-123"), AgentQuestionAnswer("note", customText = "普通备注")),
-            )
+            current = current.answered(listOf(
+                AgentQuestionAnswer("token", customText = "sk-secret-123"), AgentQuestionAnswer("note", customText = "普通备注"),
+            ))
         }
         compose.onNodeWithText(SECRET_ANSWER_MASK, substring = true).assertExists()
         compose.onNodeWithText("普通备注", substring = true).assertExists()

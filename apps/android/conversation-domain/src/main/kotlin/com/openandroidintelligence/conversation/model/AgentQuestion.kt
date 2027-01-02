@@ -7,6 +7,11 @@ data class AgentQuestionForm(
     val title: String? = null,
     val questions: List<AgentQuestionItem>,
 ) {
+    init {
+        // 题号决定草稿归属。旧助理帧中同号的普通题和敏感题不能共享输入。
+        require(questions.distinctBy { it.id }.size == questions.size) { "DUPLICATE_QUESTION_ID" }
+    }
+
     /** 摘要只保留本问卷明确允许展示的题目，选项身份也可能包含敏感内容。 */
     fun displayAnswers(answers: List<AgentQuestionAnswer>): List<AgentQuestionAnswer> {
         if (answers.isEmpty()) return emptyList()
@@ -71,7 +76,7 @@ data class AgentQuestionCard(
     val state: AgentQuestionState = AgentQuestionState.PENDING,
     val canSubmit: Boolean = false,
     val canCancel: Boolean = false,
-    val answers: List<AgentQuestionAnswer> = emptyList(),
+    private val summary: AnswerSummary? = null,
     val nextTurn: Boolean = false,
     val retryableError: Boolean = false,
     val deadlineAtMillis: Long? = null,
@@ -81,6 +86,23 @@ data class AgentQuestionCard(
     /** 后端明确给出的工具调用编号，不能从题目内容推断。 */
     val nativeCallId: String? = null,
 ) {
+    /** 作答命令携带原始答案，卡片只能保存已确认的非敏感摘要。 */
+    @JvmInline
+    value class AnswerSummary internal constructor(internal val items: List<AgentQuestionAnswer>)
+
+    val answers: List<AgentQuestionAnswer> get() = summary?.items.orEmpty()
+
+    init {
+        // 复制卡片更换问卷或状态时，不得把旧答案转给敏感题或待确认的邀请。
+        require(summary == null || state == AgentQuestionState.ANSWERED && form.displayAnswers(answers) == answers)
+    }
+
+    fun answered(confirmed: List<AgentQuestionAnswer>): AgentQuestionCard {
+        val visible = form.displayAnswers(confirmed)
+        return copy(state = AgentQuestionState.ANSWERED, canSubmit = false, canCancel = false,
+            summary = visible.takeIf { it.isNotEmpty() }?.let { AnswerSummary(java.util.Collections.unmodifiableList(it)) })
+    }
+
     val canEditAnswers: Boolean get() = canSubmit &&
         (state == AgentQuestionState.PENDING || state == AgentQuestionState.QUEUED && nextTurn)
 }
