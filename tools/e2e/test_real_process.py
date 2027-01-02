@@ -3,7 +3,9 @@
 import hashlib
 import json
 import os
+import select
 import shutil
+import signal
 import subprocess
 from asyncio import CancelledError
 from pathlib import Path
@@ -304,6 +306,65 @@ def test_host_log_is_readable_before_the_next_call_and_server_shuts_down(tmp_pat
                            if line.startswith("OAI_E2E_REAL_CONFIG="))
         config = json.loads(Path(config_path).read_text(encoding="utf-8"))
         assert (config["codex_thread"], config["codex_skill"]) == ("thread", "oai-e2e-command-check")
+
+
+@pytest.mark.parametrize(("stage", "stop", "expected"), [
+    ("start", signal.SIGINT, 130),
+    ("project/create", signal.SIGTERM, 143),
+    ("thread/start", signal.SIGINT, 130),
+])
+def test_cancellation_stops_boot_before_next_request_and_preserves_exit_code(tmp_path, stage, stop, expected):
+    entry, env = create_isolated_host(tmp_path)
+    # 由测试插件向当前测试进程本身发信号，待信号被收到后再结束本次调用。
+    plugin = Path(env["OAI_E2E_HOST_PLUGIN"])
+    plugin.write_text(HOST + """
+import { once } from 'node:events'
+const api = HostPluginRuntime.prototype
+let cancelled = false
+for (const name of ['start', 'authorizeHostWithAccount', 'codexCall', 'close']) {
+  const original = api[name]
+  api[name] = async function (...args) {
+    const stage = name === 'codexCall' ? args[0].method : name
+    if (cancelled) console.log('后续调用', stage)
+    if (stage === process.env.CANCEL_AT) {
+      const stop = process.env.CANCEL_SIGNAL
+      const received = once(process, stop)
+      cancelled = true
+      process.kill(process.pid, stop)
+      await received
+    }
+    return original.apply(this, args)
+  }
+}
+""", encoding="utf-8")
+    env.update(CANCEL_AT=stage, CANCEL_SIGNAL=stop.name, CHECK_FAILURE="1" if stage == "thread/start" else "")
+    command = ["node", entry, "--codex-commands"]
+    checked = subprocess.run(command, input="", capture_output=True, text=True, env=env, timeout=10)
+    assert [line for line in checked.stdout.splitlines() if line.startswith("后续调用")] == ["后续调用 close"], checked.stderr
+    assert "OAI_E2E_REAL_CONFIG=" not in checked.stdout
+    assert (tmp_path / "closed").read_text() == "ok"
+    assert checked.returncode == expected, checked.stderr
+    if env["CHECK_FAILURE"]:
+        assert "验收电脑未正常关闭" in checked.stderr and "验收服务未正常退出" in checked.stderr
+    assert "private" not in checked.stderr
+
+
+@pytest.mark.parametrize(("stop", "expected"), [(signal.SIGINT, 130), (signal.SIGTERM, 143)])
+def test_operator_signal_after_ready_is_not_a_successful_quit(tmp_path, stop, expected):
+    entry, env = create_isolated_host(tmp_path)
+    # 等待公开的就绪通知，模拟操作者取消已启动的专用验收服务。
+    command = ["node", entry, "--codex-commands"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, env=env) as process:
+        try:
+            assert select.select([process.stdout], [], [], 10)[0]
+            assert process.stdout.readline().startswith("OAI_E2E_REAL_CONFIG=")
+            process.send_signal(stop)
+            assert process.wait(timeout=10) == expected
+        finally:
+            if process.poll() is None:
+                process.kill()
+    assert (tmp_path / "closed").read_text() == "ok"
 
 
 def test_acp_host_keeps_startup_failure_when_host_and_server_cleanup_fail(tmp_path):

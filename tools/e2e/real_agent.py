@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -17,6 +17,7 @@ from tools.e2e.core import (
     SmartWait,
     find_nodes,
 )
+from tools.e2e.device_cleanup import DeviceCleanup
 from tools.e2e.pages import ChatScreen, HomeScreen, OnboardingScreen
 from tools.e2e.real_codex_commands import CODEX_COMMANDS, exercise_codex_commands
 from tools.e2e.real_recording import CodexCommandDevice, RealDevice
@@ -290,16 +291,16 @@ def background_cycle(chat, lock):
         driver.ui.screen_off()
     else:
         driver.ui.press("home")
-    try:
+    # 逆序恢复。即使亮屏或解锁失败，仍然尝试将应用带回前台。
+    with ExitStack() as recovery:
+        recovery.enter_context(DeviceCleanup("无法恢复验收应用前台", lambda: driver.start_app(cold=False, clear_data=False)))
+        if lock:
+            recovery.enter_context(DeviceCleanup("无法解除验收设备锁屏", lambda: driver._run(["shell", "wm", "dismiss-keyguard"])))
+            recovery.enter_context(DeviceCleanup("无法点亮验收设备", lambda: driver._run(["shell", "input", "keyevent", "KEYCODE_WAKEUP"])))
         chat.ctx.wait.wait_for_predicate(
             f"{action}后应用已经停止显示", lambda _: driver.is_stopped(), timeout=16,
         )
         chat.ctx.evidence.record_assertion(f"{action}后应用已暂停")
-    finally:
-        if lock:
-            driver.ui.screen_on()
-            driver._run(["shell", "wm", "dismiss-keyguard"])
-        driver.start_app(cold=False, clear_data=False)
     chat.assert_visible(BySemantics(text_contains="Relay"), f"{action}后自动恢复原连接", timeout=35)
     if not pid or pid != driver.foreground_process():
         raise AssertionError("进程发生重启，不能将本次记作前台恢复")
@@ -319,14 +320,12 @@ def temporary_outage(chat):
         r.get("code") == "CONNECTION_FAILED" for r in chat.events_after(offset)
     ), timeout=25)
     driver.remove_reverse_tcp(port)
-    try:
+    with DeviceCleanup("无法恢复验收使用的 ADB 反向转发", lambda: driver.reverse_tcp(port, port)):
         driver.start_app(cold=False, clear_data=False)
         status, _ = chat.wait_any((BySemantics(text_contains="离线"), BySemantics(text_contains="已断开")), timeout=35)
         chat.assert_visible(status, "暂停测试通道后明确显示离线")
         chat.snapshot("disconnected")
         yield
-    finally:
-        driver.reverse_tcp(port, port)
 
 
 def unsent_draft(chat):

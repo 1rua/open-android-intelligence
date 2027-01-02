@@ -12,6 +12,26 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { AcceptanceCleanup } from './acceptance_cleanup.mjs'
 import { codexLogRow, prepareCodexHome, seedCodex } from './real_codex_host.mjs'
 
+// 操作员取消与正常输入 q 分开。首次信号决定退出码，后续清理失败只补诊断。
+const cancellation = new AbortController()
+const { signal } = cancellation
+const interrupted = once(signal, 'abort')
+for (const [event, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+  process.on(event, () => {
+    if (signal.aborted) return
+    process.exitCode = code
+    cancellation.abort()
+  })
+}
+
+// 等待中的外部调用可能尚未返回。取消后由清理栈回收已登记资源，禁止再派发下一步。
+async function interruptible(action) {
+  signal.throwIfAborted()
+  const result = await Promise.race([action(), interrupted])
+  signal.throwIfAborted()
+  return result
+}
+
 const repo = fileURLToPath(new URL('../../', import.meta.url))
 const plugin = process.env.OAI_E2E_HOST_PLUGIN
 const manifest = process.env.OAI_E2E_DSH_MANIFEST
@@ -53,7 +73,7 @@ async function hostReady(host) {
     if (Date.now() >= deadline) {
       throw new Error(host.hostStatus().online ? '等待电脑上的验收助手就绪超时' : '等待验收电脑上线超时')
     }
-    await wait(400)
+    await interruptible(() => wait(400))
   }
 }
 
@@ -68,19 +88,20 @@ async function boot({ origin, account, password }, deviceName, agents) {
     terminal: { enabled: false }, modelShare: { enabled: false },
   })
   const directory = await mkdtemp(join(root, 'identity-'))
+  signal.throwIfAborted()
   const host = new HostPluginRuntime(config, new IdentityStore({ directory, role: 'host' }), logger(deviceName))
   running.push(host)
   try {
-    await host.start()
-    await host.authorizeHostWithAccount(account, password)
+    await interruptible(() => host.start())
+    await interruptible(() => host.authorizeHostWithAccount(account, password))
   } catch (failure) {
-    if (!codexCommands) throw failure
+    if (!codexCommands || failure === signal.reason) throw failure
     throw new Error('无法启动原生 Codex Host 或授权独立测试账号')
   }
   await hostReady(host)
-  if (codexCommands) return seedCodex(host, cwd, deviceName)
+  if (codexCommands) return seedCodex(host, cwd, deviceName, interruptible)
   for (const backend of host.acpStatus().availableBackends) {
-    await host.acpCall({ method: 'dsh/workspaceCreate', params: { backend, path: cwd, title: deviceName } })
+    await interruptible(() => host.acpCall({ method: 'dsh/workspaceCreate', params: { backend, path: cwd, title: deviceName } }))
   }
   console.log(deviceName, '可用助手', host.acpStatus().availableBackends)
 }
@@ -102,8 +123,6 @@ cleanup.defer('验收电脑未正常关闭', async () => {
 })
 const finished = once(input, 'close')
 input.on('line', key => { if (key === 'q') input.close() })
-process.once('SIGTERM', () => input.close())
-process.once('SIGINT', () => input.close())
 
 async function stopServer() {
   server.stdin.end()
@@ -119,21 +138,27 @@ async function stopServer() {
   }
 }
 
-const [line] = await Promise.race([
-  once(lines, 'line', { signal: AbortSignal.timeout(30000) }),
-  stopped.then(() => { throw new Error('验收服务在准备就绪前退出') }),
-])
-const { origin, account, password } = JSON.parse(line)
-const credentials = { origin, account, password }
-let codexSeed = {}
-if (codexCommands) {
-  codexSeed = await boot(credentials, name, ['codex'])
-} else {
-  await boot(credentials, name, ['pi', 'opencode', 'antigravity', 'hermes'])
-  await boot(credentials, name + 'B', ['pi'])
+try {
+  const [line] = await interruptible(() => Promise.race([
+    once(lines, 'line', { signal: AbortSignal.timeout(30000) }),
+    stopped.then(() => { throw new Error('验收服务在准备就绪前退出') }),
+  ]))
+  const { origin, account, password } = JSON.parse(line)
+  const credentials = { origin, account, password }
+  let codexSeed = {}
+  if (codexCommands) {
+    codexSeed = await boot(credentials, name, ['codex'])
+  } else {
+    await boot(credentials, name, ['pi', 'opencode', 'antigravity', 'hermes'])
+    await boot(credentials, name + 'B', ['pi'])
+  }
+  const output = join(root, 'factory.json')
+  signal.throwIfAborted()
+  await writeFile(output, JSON.stringify({ ...credentials, ...codexSeed, host: name, events }), { mode: 0o600 })
+  signal.throwIfAborted()
+  console.log('OAI_E2E_REAL_CONFIG=' + output)
+  console.log('输入 q 停止验收服务')
+  await Promise.race([finished, interrupted, stopped.then(() => { throw new Error('验收服务意外退出') })])
+} catch (failure) {
+  if (!signal.aborted || failure !== signal.reason) throw failure
 }
-const output = join(root, 'factory.json')
-await writeFile(output, JSON.stringify({ ...credentials, ...codexSeed, host: name, events }), { mode: 0o600 })
-console.log('OAI_E2E_REAL_CONFIG=' + output)
-console.log('输入 q 停止验收服务')
-await Promise.race([finished, stopped.then(() => { throw new Error('验收服务意外退出') })])

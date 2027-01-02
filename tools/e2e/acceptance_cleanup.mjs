@@ -9,7 +9,7 @@ export class AcceptanceCleanup {
       } catch {
         // 插件、进程和文件系统的异常可能携带凭据、路径或对话正文。
         console.error(message)
-        process.exitCode = 1
+        process.exitCode ||= 1
       }
     })
   }

@@ -65,11 +65,11 @@ async function seedCall(host, method, params) {
   }
 }
 
-async function waitForListedThread(host, cwd, threadId) {
+async function waitForListedThread(call, cwd, threadId) {
   const deadline = Date.now() + 20_000
   let listed
   do {
-    const { data } = await seedCall(host, 'thread/list', { cwd, limit: 10 })
+    const { data } = await call('thread/list', { cwd, limit: 10 })
     listed = data.find(item => item.id === threadId)
     if (listed && listed.status?.type !== 'active') return
     await wait(400)
@@ -77,7 +77,8 @@ async function waitForListedThread(host, cwd, threadId) {
   throw new Error(listed ? '隔离测试会话仍有未结束的轮次' : '隔离测试会话未出现在目录中')
 }
 
-export async function seedCodex(host, cwd, deviceName) {
+export async function seedCodex(host, cwd, deviceName, interruptible) {
+  const call = (method, params) => interruptible(() => seedCall(host, method, params))
   const folder = join(cwd, '.agents', 'skills', testSkill)
   await mkdir(folder, { recursive: true, mode: 0o700 })
   await writeFile(join(folder, 'SKILL.md'), `---
@@ -87,19 +88,19 @@ description: 验收命令菜单的只读测试技能
 
 仅用于确认 Codex 能列出本目录的技能。
 `, { mode: 0o600 })
-  const { project } = await seedCall(host, 'project/create', {
+  const { project } = await call('project/create', {
     name: deviceName, roots: [{ path: cwd }], idempotencyKey: randomUUID(),
   })
   if (!project?.id) throw new Error('原生 Codex 未确认验收项目')
-  const { thread } = await seedCall(host, 'thread/start', { cwd })
+  const { thread } = await call('thread/start', { cwd })
   if (!thread?.id) throw new Error('原生 Codex 未确认验收会话')
   // 用闭环首发让这条专用会话进入历史，等它结束后再运行手机场景。
-  await seedCall(host, 'turn/start', {
+  await call('turn/start', {
     threadId: thread.id, input: [{ type: 'text', text: 'OAI 菜单验收' }],
   })
-  await seedCall(host, 'thread/name/set', { threadId: thread.id, name: deviceName })
-  const { names } = await seedCall(host, 'dsh/skills', { threadId: thread.id })
+  await call('thread/name/set', { threadId: thread.id, name: deviceName })
+  const { names } = await call('dsh/skills', { threadId: thread.id })
   if (!names.includes(testSkill)) throw new Error('原生 Codex 未加载隔离测试技能')
-  await waitForListedThread(host, cwd, thread.id)
+  await waitForListedThread(call, cwd, thread.id)
   return { codex_thread: thread.id, codex_skill: testSkill }
 }
