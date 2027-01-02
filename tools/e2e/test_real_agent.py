@@ -224,28 +224,33 @@ def outage_driver(actions):
     )
 
 
+def outage_node(tag, label):
+    from tools.e2e.core import SemanticNode
+
+    return SemanticNode(tag, "", label, "", (0, 0, 80, 40), (40, 20), clickable=True)
+
+
 def outage_screen():
     """仅替换设备、界面采样与本机测试通道。实际断线、重连和电脑选择仍走验收入口。"""
     from types import SimpleNamespace
 
-    from tools.e2e.core import BySemantics, SemanticNode
+    from tools.e2e.core import BySemantics
 
-    def node(tag, label):
-        return SemanticNode(tag, "", label, "", (0, 0, 80, 40), (40, 20), clickable=True)
-
-    hosts = [node("drawer-host-option:a", "测试"), node("drawer-host-option:b", "测试B")]
+    hosts = [outage_node("drawer-host-option:a", "测试"), outage_node("drawer-host-option:b", "测试B")]
     active = hosts[0]
-    actions = []
+    actions, drafts = [], []
 
-    def click(target, *_):
+    def click(target, *_, guard=None, **kwargs):
         nonlocal active
+        if guard:
+            guard(hosts if not drafts else [outage_node("chat-composer-input", drafts[-1])])
         actions.append(target.tag)
         for row in hosts:
             if row.tag == target.tag:
                 active = row
 
     def wait_until(_, check, **kwargs):
-        roots = [*hosts, node("drawer-host-switcher", active.text), node("message-bubble:last", "OK123")]
+        roots = [*hosts, outage_node("drawer-host-switcher", active.text), outage_node("message-bubble:last", "OK123")]
         result = check(roots)
         assert result
         return result
@@ -255,7 +260,10 @@ def outage_screen():
                           evidence=SimpleNamespace(record_assertion=lambda *_: None))
     chat = SimpleNamespace(
         agent="pi", host="测试", ctx=ctx, events=Path(__file__), verified_answers=["OK123"],
-        COMPOSER_INPUT="input", AGENTS=BySemantics(tag="agents"), HOSTS=BySemantics(tag="drawer-host-switcher"),
+        drafts=drafts, fill=lambda _, text, *__: drafts.append(text),
+        COMPOSER_INPUT=BySemantics(tag="chat-composer-input"),
+        COMPOSER_SEND_ENABLED=BySemantics(tag="chat-composer-send", enabled=True),
+        AGENTS=BySemantics(tag="agents"), HOSTS=BySemantics(tag="drawer-host-switcher"),
         DRAWER_CLOSE_BUTTON=BySemantics(tag="close"), OPEN_DRAWER_BUTTON="open",
         ensure_drawer=lambda: None, prepare=lambda *_: None, wait_visible=lambda *_, **__: None,
         wait_any=lambda options, **_: (options[0], None), snapshot=lambda *_: None, click=click,
@@ -285,8 +293,7 @@ def test_offline_retry_must_send_the_original_draft():
     from tools.e2e import real_agent
 
     chat, actions = outage_screen()
-    draft, verified = [], []
-    chat.fill = lambda _, text, *__: draft.append(text)
+    draft, verified = chat.drafts, []
     chat.finish_turn = lambda _, prompt, answer: verified.append((prompt, answer))
     real_agent.unsent_draft(chat)
     assert actions.count(("测试", "pi")) == 1

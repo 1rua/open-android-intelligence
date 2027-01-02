@@ -9,7 +9,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from tools.e2e import real_controls
+from tools.e2e import real_controls, real_targets
 from tools.e2e.core import (
     BySemantics,
     E2ERuntimeContext,
@@ -47,8 +47,9 @@ class RealChat(ChatScreen):
     MODEL = BySemantics(tag="unified_composer_model_selector", enabled=True)
     EFFORT = BySemantics(tag="unified_composer_effort_selector", enabled=True)
     PERMISSION = BySemantics(tag="session_quick_control_permission_pill", enabled=True)
-    AGENTS = BySemantics(tag="drawer-agent-switcher")
-    HOSTS = BySemantics(tag="drawer-host-switcher")
+    AGENTS = real_targets.AGENTS
+    HOSTS = real_targets.HOSTS
+    active_agent = staticmethod(real_targets.active_agent)
 
     def connect(self, agent: str, *, cold: bool = False):
         driver = self.ctx.driver
@@ -73,11 +74,7 @@ class RealChat(ChatScreen):
                 (self.WORKBENCH_ROOT, destination, home.HOST_ANY_CLICKABLE), timeout=40,
             )
         if found == home.HOST_ANY_CLICKABLE:
-            tag = self.ctx.wait.wait_for_predicate(
-                "找到指定的验收电脑",
-                lambda roots: real_controls.named_option(roots, home.HOST_ANY_CLICKABLE, self.host), timeout=35,
-            )
-            self.click(BySemantics(tag=tag, enabled=True), "连接独立测试电脑")
+            real_controls.choose_host(self, home.HOST_ANY_CLICKABLE, self.host, "连接独立测试电脑", 35)
             found, _ = home._wait_any_dismissing_permissions((self.WORKBENCH_ROOT, destination), timeout=40)
         if found == destination:
             self.click(found, f"进入 {agent} 会话")
@@ -88,10 +85,12 @@ class RealChat(ChatScreen):
         if not self._drawer_opened(self.ctx.driver.dump_semantics()):
             self.click(self.OPEN_DRAWER_BUTTON, "打开侧栏选择助手")
         self.wait_visible(self.AGENTS)
-        if not any(child.text == self.host for child in self.wait_visible(self.HOSTS).flatten()):
+        self.wait_visible(self.HOSTS)
+        roots = self.ctx.driver.dump_semantics()
+        if not real_targets.active_host(roots, self.host):
             raise AssertionError("未找到指定测试电脑或工作区，已阻止发送")
-        if self.active_agent(self.ctx.driver.dump_semantics(), agent):
-            if find_nodes(self.ctx.driver.dump_semantics(), BySemantics(tag="drawer-agent-menu")):
+        if self.active_agent(roots, agent):
+            if find_nodes(roots, BySemantics(tag="drawer-agent-menu")):
                 self.click(self.AGENTS, "收起已展开的助手菜单")
             self.agent = agent
             return
@@ -114,7 +113,7 @@ class RealChat(ChatScreen):
         self.ensure_drawer()
         self.ctx.wait.wait_for_predicate(
             f"等到已选助手变为 {agent}，禁止把测试请求发给先前的助手",
-            lambda roots: self.active_agent(roots, agent), timeout=45,
+            lambda roots: real_targets.active_host(roots, self.host) and self.active_agent(roots, agent), timeout=45,
         )
         self.agent = agent
 
@@ -125,22 +124,13 @@ class RealChat(ChatScreen):
         start, end = (bottom - gap, top + gap) if upwards else (top + gap, bottom - gap)
         self.ctx.driver.swipe_points(x, start, x, end)
 
-    def active_agent(self, roots, agent):
-        if find_nodes(roots, BySemantics(tag="drawer-agent-switching-indicator")):
-            return False
-        return any(agent.casefold() == n.text.strip().casefold()
-                   for node in find_nodes(roots, self.AGENTS) for n in node.flatten())
-
     def ensure_drawer(self):
         if not self._drawer_opened(self.ctx.driver.dump_semantics()):
             self.click(self.OPEN_DRAWER_BUTTON, "打开测试会话列表")
         self.wait_visible(self.AGENTS)
 
     def project(self, roots):
-        candidates = find_nodes(roots, BySemantics(tag_prefix="workspace-group-header:"))
-        return next((node for node in candidates if any(
-            child.text == self.host for child in node.flatten()
-        )), None)
+        return real_targets.project(self, roots)
 
     def prepare(self, snapshot_name="default"):
         self.verified_answers = []
@@ -149,12 +139,11 @@ class RealChat(ChatScreen):
             if self.project(self.ctx.driver.dump_semantics()):
                 break
             self.scroll_node(self.wait_visible(browser), upwards=False)
-        project = self.ctx.wait.wait_for_predicate("确认所在的独立测试工作区", self.project, timeout=22)
-        self.workspace = project.tag.split(":", 1)[1]
+        self.history_tag = None
+        self.workspace, roots = real_targets.open_workspace(self, "在隔离工作区新建测试会话")
         self.thread_rows = BySemantics(tag_prefix=f"workspace-thread:{self.workspace}:")
-        self.previous = {t.tag for t in find_nodes(self.ctx.driver.dump_semantics(), self.thread_rows)}
-        create = BySemantics(tag=f"workspace-group-create:{self.workspace}", enabled=True)
-        self.click(create, "在隔离工作区新建测试会话")
+        self.previous = {t.tag for t in find_nodes(roots, self.thread_rows)}
+        real_targets.require_empty_session(self)
         self.click(self.COMPOSER_INPUT, "展开原有输入工具栏")
         self.assert_visible(self.MODEL, "新会话显示可切换的模型", timeout=60)
         expected = os.environ.get("OAI_E2E_EXPECT_MODEL") if self.agent in ("pi", "opencode") else None
@@ -212,10 +201,24 @@ class RealChat(ChatScreen):
         tag = matches[0] if matches else real_controls.named_option(roots, options, model)
         return BySemantics(tag=tag, enabled=True) if tag else None
 
+    def fill(self, locator, value, step_name, *, previous="", **options):
+        # 菜单筛选只可替换测试刚写入的前缀或刚选中的候选，禁止清除意外恢复的输入。
+        if locator == self.COMPOSER_INPUT:
+            options["guard"] = lambda roots: real_targets.require_draft(
+                self, roots, previous, command=bool(previous),
+            )
+        return super().fill(locator, value, step_name, **options)
+
+    def _submit_message(self, text: str, *, timeout: float) -> None:
+        real_targets.send_draft(self, text, "点击发送消息按钮", timeout=timeout)
+
     def send_once(self):
         prompt, answer = make_turn()
         offset = self.events.stat().st_size
         self.send_message(prompt)
+        # 断线续发和重开历史共用同一条首问身份。
+        if not self.verified_answers:
+            self.first_prompt = prompt
         return self.finish_turn(offset, prompt, answer)
 
     def finish_turn(self, offset, prompt, answer):
@@ -250,7 +253,7 @@ class RealChat(ChatScreen):
     def reopen(self, turn):
         prompt, answer = turn
         self.ensure_drawer()
-        target = getattr(self, "history_tag", None)
+        target = self.history_tag
         if not target:
             target = self.locate_sent_thread()
             self.history_tag = target
@@ -260,7 +263,10 @@ class RealChat(ChatScreen):
         self.ensure_drawer()
         real_controls.reveal_history(self, target)
         offset = self.events.stat().st_size
-        self.click(BySemantics(tag=target), "从历史列表重新打开本轮会话")
+        self.click(
+            BySemantics(tag=target), "从历史列表重新打开本轮会话",
+            guard=lambda roots: real_targets.require_active(self, roots),
+        )
         self.ctx.wait.wait_for_predicate(
             "电脑收到历史请求", lambda _: any(row.get("method") == "dsh/sessionHistory"
                                         for row in self.events_after(offset)), timeout=30,
@@ -272,13 +278,9 @@ class RealChat(ChatScreen):
         real_controls.rewind_catalog(self)
         browser = BySemantics(tag="workspace-conversation-browser")
         for _ in range(12):
-            threads = find_nodes(self.ctx.driver.dump_semantics(), self.thread_rows)
-            matches = [t.tag for t in threads if any(self.first_prompt[:21] in n.text for n in t.flatten())]
-            if len(matches) == 1:
-                return matches[0]
-            selected = [t.tag for t in threads if (t.selected or t.checked) and t.tag not in self.previous]
-            if len(selected) == 1:
-                return selected[0]
+            target = real_targets.sent_thread(self, self.ctx.driver.dump_semantics())
+            if target:
+                return target
             self.scroll_node(self.wait_visible(browser))
         raise AssertionError("未找到本次发送的会话，禁止打开其他记录")
 
@@ -336,7 +338,7 @@ def unsent_draft(chat):
         send = BySemantics(tag="chat-composer-send")
         node = chat.assert_visible(send, "核对断线发送入口")
         if node.enabled:
-            chat.click(send, "尝试向断开的通道发送")
+            real_targets.send_draft(chat, prompt, "尝试向断开的通道发送")
         chat.ctx.driver.hide_keyboard()
         chat.assert_visible(BySemantics(tag="chat-composer-input", text=prompt), "没有投递的原文仍可编辑")
         bubbles = find_nodes(chat.ctx.driver.dump_semantics(), BySemantics(tag_prefix="message-bubble:"))
@@ -348,7 +350,7 @@ def unsent_draft(chat):
     chat.assert_visible(BySemantics(tag="chat-composer-input", text=prompt), "重连不会擅自补发")
     if any(e.get("method") == "session/prompt" for e in chat.events_after(offset)):
         raise AssertionError("助手意外收到了不应派发的草稿")
-    chat.click(BySemantics(tag="chat-composer-send", enabled=True), "手动发送保留的原稿")
+    real_targets.send_draft(chat, prompt, "手动发送保留的原稿")
     chat.finish_turn(offset, prompt, answer)
 
 
@@ -387,7 +389,6 @@ def exercise_chat(chat, args, scenario_name):
         switch_during_disconnect(chat)
         return
     turn = chat.send_once()
-    chat.first_prompt = turn[0]
     if scenario_name == "agent_foreground_recovery":
         background_cycle(chat, False)
         background_cycle(chat, True)

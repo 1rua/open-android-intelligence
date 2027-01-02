@@ -3,6 +3,7 @@
 import base64
 from collections import Counter
 
+from tools.e2e import real_targets
 from tools.e2e.core import BySemantics, find_nodes
 
 CODEX_COMMANDS = "codex_commands"
@@ -20,21 +21,17 @@ MUTATIONS = (
 
 def open_test_thread(chat, thread):
     chat.ensure_drawer()
-    project = chat.ctx.wait.wait_for_predicate("找到独立 Codex 验收工作区", chat.project, timeout=25)
-    workspace = project.tag.removeprefix("workspace-group-header:")
     local = base64.urlsafe_b64encode(thread.encode()).decode().rstrip("=")
-    target = BySemantics(tag=f"workspace-thread:{workspace}:remote_{local}", enabled=True)
-    chat.ctx.evidence.add_secret(target.tag)
-    chat.click(target, "打开原生 Codex 验收会话", timeout=30)
+    key, _ = real_targets.open_workspace(chat, "打开原生 Codex 验收会话", thread=f"remote_{local}")
+    chat.history_tag = f"workspace-thread:{key}:remote_{local}"
+    chat.seed_text = "OAI 菜单验收"
     chat.wait_ready()
 
 
 def assert_draft(chat, expected, label):
-    def filled(roots):
-        input_rows = find_nodes(roots, chat.COMPOSER_INPUT)
-        return any(row.text.rstrip() == expected for row in input_rows)
-
-    chat.ctx.wait.wait_for_predicate(label, filled)
+    chat.ctx.wait.wait_for_predicate(
+        label, lambda roots: real_targets.draft_matches(chat, roots, expected, command=True),
+    )
     chat.ctx.evidence.record_assertion(label)
 
 
@@ -71,10 +68,10 @@ def wait_for_history(chat, offset):
 def select_skill(chat, skill):
     tag = f"chat-command-item:${skill}"
     chat.ctx.evidence.add_secret(skill)
-    chat.fill(chat.COMPOSER_INPUT, "$", "在输入框键入技能触发词")
+    chat.fill(chat.COMPOSER_INPUT, "$", "在输入框键入技能触发词", previous="/")
     chat.assert_visible(SKILL_ITEM, "技能目录实际可见", timeout=25)
     # 通过输入框缩小候选列表，避免长目录中的目标还未进入可见区域。
-    chat.fill(chat.COMPOSER_INPUT, f"${skill[:3]}", "筛选验收技能", secret=True)
+    chat.fill(chat.COMPOSER_INPUT, f"${skill[:3]}", "筛选验收技能", secret=True, previous="$")
     chat.click(BySemantics(tag=tag, enabled=True), "点选 Host 返回的技能候选", timeout=25)
     assert_draft(chat, f"${skill}", "技能候选只填入草稿")
 
@@ -89,7 +86,7 @@ def exercise_codex_commands(chat, thread, skill, offset=None):
     if not opening_count + assert_native_calls(chat, offset):
         raise AssertionError("未观察到原生 Codex 技能读取成功")
 
-    chat.fill(chat.COMPOSER_INPUT, "/sk", "筛选只读命令")
+    chat.fill(chat.COMPOSER_INPUT, "/sk", "筛选只读命令", previous=f"${skill}")
     chat.click(SKILLS_ITEM, "点选只读命令候选", timeout=25)
     assert_draft(chat, "/skills", "只读命令只填入草稿")
     if find_nodes(chat.ctx.driver.dump_semantics(), COMMAND_RESULT):
@@ -99,7 +96,7 @@ def exercise_codex_commands(chat, thread, skill, offset=None):
     chat.ctx.driver.hide_keyboard()
     sent = chat.events.stat().st_size
     catalog_count = opening_count + assert_native_calls(chat, offset)
-    chat.click(chat.COMPOSER_SEND_ENABLED, "手动发送只读命令")
+    real_targets.send_draft(chat, "/skills", "手动发送只读命令", command=True)
     chat.assert_visible(BySemantics(tag=COMMAND_RESULT.tag, text_contains=f"${skill}"), "看到只读命令返回的技能", timeout=25)
     sent_count = assert_native_calls(chat, sent, require_skills=True)
     assert_native_calls(chat, offset)
