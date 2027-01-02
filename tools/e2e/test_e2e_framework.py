@@ -37,27 +37,6 @@ from tools.e2e.core import (
     strip_resource_id_prefix,
     write_html_report,
 )
-from tools.e2e.device_driver_checks import (
-    test_driver_multiuser_propagation_and_pm_clear_failure as test_driver_multiuser_propagation_and_pm_clear_failure,
-)
-from tools.e2e.device_driver_checks import (
-    test_resolve_roots_and_driver_fallbacks as test_resolve_roots_and_driver_fallbacks,
-)
-from tools.e2e.device_driver_checks import (
-    test_start_app_resolves_active_launcher_alias_and_fallbacks as test_start_app_resolves_active_launcher_alias_and_fallbacks,
-)
-from tools.e2e.emulator_snapshot_checks import (
-    test_cold_boot_emulator_snapshot_and_close as test_cold_boot_emulator_snapshot_and_close,
-)
-from tools.e2e.emulator_snapshot_checks import (
-    test_snapshot_load_waits_for_adbd_reconnect as test_snapshot_load_waits_for_adbd_reconnect,
-)
-from tools.e2e.sim_remote_checks import (
-    test_auth_env_local_sim_end_to_end_protocol_and_clean_exit as test_auth_env_local_sim_end_to_end_protocol_and_clean_exit,
-)
-from tools.e2e.sim_remote_checks import (
-    test_node_modules_path_list_uses_os_separator as test_node_modules_path_list_uses_os_separator,
-)
 
 
 def _make_png_bytes(

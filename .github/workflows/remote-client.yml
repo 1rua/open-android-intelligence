@@ -164,7 +164,7 @@ jobs:
           python-version: "3.12"
 
       - name: 安装门禁验证依赖
-        run: python3 -m pip install --quiet --disable-pip-version-check pytest PyYAML==6.0.3
+        run: python3 -m pip install --quiet --disable-pip-version-check pytest PyYAML==6.0.3 Pillow
 
       - name: 安装根工具依赖
         run: |
@@ -197,12 +197,16 @@ jobs:
             tools/test_download_latest_apk.py \
             tools/test_check_hardcoded_chinese.py tools/test_check_hardcoded_chinese_assertions.py \
             tools/test_check_hardcoded_chinese_syntax.py tools/test_test_string_resources_integrity.py \
-            tools/test_verify_pr_source.py tools/e2e/test_e2e_results.py tools/e2e/test_adb_command.py \
-            tools/e2e/test_streaming_acceptance.py tools/e2e/test_real_agent.py tools/e2e/test_login_keyboard.py \
-            tools/e2e/test_real_checks.py tools/e2e/test_real_process.py \
+            tools/test_verify_pr_source.py \
             e2e/android-cli/test_hermes_checkout.py \
             apps/android/journeys/test_run_test_suite.py apps/android/journeys/test_journey_scenarios.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s apps/android/tools -p 'test_sync_release_tag.py'
+
+      - name: 离线验收框架回归
+        run: |
+          npm ci --prefix tools/remote-server --prefer-offline --no-audit --fund=false
+          npm ci --prefix tools/remote-interop --prefer-offline --no-audit --fund=false
+          python3 -m tools.e2e.offline
 
   quality:
     name: 代码质量检查

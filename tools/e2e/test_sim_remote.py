@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-# 确保直接调用 `pytest tools/e2e/test_e2e_framework.py` 时也能按相对路径找到仓库根目录
+# 确保直接调用 `pytest tools/e2e/test_sim_remote.py` 时也能按相对路径找到仓库根目录
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))

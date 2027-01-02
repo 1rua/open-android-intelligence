@@ -183,12 +183,12 @@ def _component_checks(level: str, impact: Impact):
             "tools/test_smart_test.py", "tools/test_ci_planning.py", "tools/test_ci_android_planning.py",
             "tools/test_ci_workflow_wiring.py", "tools/test_android_ui_checks.py", "tools/test_android_jvm_reuse.py",
             "tools/test_android_app_performance.py", "tools/test_download_latest_apk.py",
-            "tools/test_developer_quality.py", "tools/e2e/test_streaming_acceptance.py", "tools/e2e/test_real_agent.py",
-            "tools/e2e/test_real_checks.py", "tools/e2e/test_real_process.py", "tools/e2e/test_login_keyboard.py",
+            "tools/test_developer_quality.py",
             "tools/test_check_hardcoded_chinese.py",
             "tools/test_check_hardcoded_chinese_assertions.py", "tools/test_check_hardcoded_chinese_syntax.py",
             "tools/test_test_string_resources_integrity.py", "tools/test_verify_pr_source.py",
         ]
+        yield "离线验收框架回归", [sys.executable, "-m", "tools.e2e.offline"]
     if impact.get("affects_remote") or level == "full":
         # 固定 ACP 投影观察独立于旧 Core，不作为后台委派放行门禁。
         yield "固定 ACP 投影关闭风险观察", ["npm", "run", "test:remote"]
