@@ -10,6 +10,7 @@ import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PendingDelivery
 import com.openandroidintelligence.conversation.ports.PendingDeliveryState
 import com.openandroidintelligence.conversation.ports.TimelineMessage
+import com.openandroidintelligence.conversation.ports.queryForRetry
 import kotlinx.coroutines.CancellationException
 
 internal suspend fun WorkbenchSession.recoverOrdinary(atom: LocalSendAtom) {

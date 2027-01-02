@@ -273,9 +273,9 @@ abstract class WorkbenchDuplicateAndDeliveryFixture {
 
     internal class Repository : ConversationRepository, GenerationTracker, MessageOutcomeQuery {
         var messageQueries = 0
-        override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? {
+        override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId): MessageReceipt {
             messageQueries++
-            return null
+            return MessageReceipt.NotFound
         }
         override val generationId = MutableStateFlow<String?>(null)
         override val generationState = MutableStateFlow(GenerationState.IDLE)

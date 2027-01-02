@@ -331,7 +331,7 @@ internal class EncryptedSendAtomRecoveryTest : EncryptedSendAtomFixture() {
             )
             override suspend fun submitMessage(conversationId: String, message: OutgoingMessage) =
                 MessageAcceptance(message.clientMessageId.value, message.clientMessageId.value, "turn-a", authoritative = false)
-            override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? = null
+            override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId) = MessageReceipt.NotFound
             override fun observeEvents(scope: ConversationScope): Flow<VerifiedConversationEvent> = liveEvents
             override suspend fun cancelGeneration(generationId: String, requestId: String) =
                 CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)

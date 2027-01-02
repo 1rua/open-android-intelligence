@@ -208,16 +208,18 @@ class ConversationFailureMirrorTest {
 
     @Test fun `纯上下文回执对展示不可见但重试不得据此重发`() = runTest {
         val mirror = open()
+        val hot = HotSwappableConversationRepository(OfflineMirrorRepository(mirror), backgroundScope)
         val remote = object : FailureHost(), MessageOutcomeQuery {
-            override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId) =
-                TimelineMessage("hidden", "user", listOf(MessagePart.Text("<system-reminder>内部</system-reminder>")),
-                    1, "CONFIRMED", conversation, clientMessageId = clientMessageId)
+            override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId) =
+                MessageReceipt.Found(TimelineMessage("hidden", "user", listOf(MessagePart.Text("<system-reminder>内部</system-reminder>")),
+                    1, "CONFIRMED", conversation, clientMessageId = clientMessageId))
         }
-        val repo = MirroredConversationRepository(remote, mirror)
         try {
-            assertNull(repo.queryMessage(conversation.value, client))
-            assertTrue(runCatching { repo.queryForRetry(conversation.value, client) }.exceptionOrNull() is IOException)
+            hot.attachOnline(MirroredConversationRepository(remote, mirror))
+            assertNull(hot.queryMessage(conversation.value, client))
+            assertTrue(runCatching { hot.queryForRetry(conversation.value, client) }.exceptionOrNull() is IOException)
         } finally {
+            hot.detachOnline()
             mirror.closeStore()
         }
     }
@@ -240,26 +242,31 @@ class ConversationFailureMirrorTest {
         val hot = HotSwappableConversationRepository(OfflineMirrorRepository(mirror), backgroundScope)
         val client = ClientMessageId("original")
         val remote = object : FailureHost(), MessageOutcomeQuery {
-            override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? {
+            override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId): MessageReceipt {
                 assertEquals(client, clientMessageId)
-                return null
+                return MessageReceipt.NotFound
             }
         }
         try {
             hot.attachOnline(MirroredConversationRepository(remote, mirror))
             hot.detachOnline()
+            assertTrue(runCatching { hot.queryForRetry(conversation.value, client) }.exceptionOrNull() is IOException)
             assertTrue(runCatching { hot.queryMessage(conversation.value, client) }.exceptionOrNull() is IOException)
             hot.attachOnline(MirroredConversationRepository(FailureHost(), mirror))
+            assertTrue(runCatching { hot.queryForRetry(conversation.value, client) }.exceptionOrNull() is IOException)
             assertTrue(runCatching { hot.queryMessage(conversation.value, client) }.exceptionOrNull() is IOException)
             hot.attachOnline(MirroredConversationRepository(remote, mirror))
+            assertNull(hot.queryForRetry(conversation.value, client))
             assertNull(hot.queryMessage(conversation.value, client))
             val superseded = object : FailureHost(), MessageOutcomeQuery {
-                override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? {
+                override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId): MessageReceipt {
                     hot.detachOnline()
                     hot.attachOnline(MirroredConversationRepository(remote, mirror))
-                    return null
+                    return MessageReceipt.NotFound
                 }
             }
+            hot.attachOnline(MirroredConversationRepository(superseded, mirror))
+            assertTrue(runCatching { hot.queryForRetry(conversation.value, client) }.exceptionOrNull() is IOException)
             hot.attachOnline(MirroredConversationRepository(superseded, mirror))
             assertTrue(runCatching { hot.queryMessage(conversation.value, client) }.exceptionOrNull() is IOException)
         } finally {

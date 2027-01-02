@@ -368,11 +368,12 @@ abstract class WorkbenchSendPersistenceFixture {
             if (loseBatchReceipt) throw java.io.IOException("RESPONSE_LOST")
             return BatchAcceptance(batch.batchId, batch.messages.associate { it.clientMessageId.value to "server_${it.clientMessageId.value}" })
         }
-        override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? {
+        override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId): MessageReceipt {
             queries++
             if (queryFailure) throw java.io.IOException("QUERY_UNAVAILABLE")
-            queryGates[clientMessageId.value]?.let { return it.await() }
+            queryGates[clientMessageId.value]?.let { return it.await()?.let(MessageReceipt::Found) ?: MessageReceipt.NotFound }
             return accepted[clientMessageId.value]?.takeIf { it.conversationId?.value == conversationId }
+                ?.let(MessageReceipt::Found) ?: MessageReceipt.NotFound
         }
         override suspend fun steerMessage(conversationId: String, message: OutgoingMessage) = submitMessage(conversationId, message)
         override suspend fun cancelGeneration(generationId: String, requestId: String) = CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)

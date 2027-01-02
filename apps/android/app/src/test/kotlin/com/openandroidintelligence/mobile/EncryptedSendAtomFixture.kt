@@ -118,9 +118,9 @@ internal abstract class EncryptedSendAtomFixture {
             submissionCount++
             return BatchAcceptance("server_${batch.batchId}", batch.messages.associate { it.clientMessageId.value to "msg_${it.clientMessageId.value}" })
         }
-        override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? {
+        override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId): MessageReceipt {
             queryIds += clientMessageId
-            return query
+            return query?.let(MessageReceipt::Found) ?: MessageReceipt.NotFound
         }
         override fun observeEvents(scope: ConversationScope): Flow<VerifiedConversationEvent> = flow {
             events.forEach { emit(it); cursor = it.eventId }

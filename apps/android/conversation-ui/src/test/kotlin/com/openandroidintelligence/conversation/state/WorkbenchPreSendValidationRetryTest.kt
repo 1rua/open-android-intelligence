@@ -35,9 +35,9 @@ import com.openandroidintelligence.conversation.ports.MessageOutcomeQuery
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.PendingSubmissionIntent
-import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.conversation.ports.MessageReceipt
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -460,7 +460,7 @@ class WorkbenchPreSendValidationRetryTest {
             error(errorCode)
         }
 
-        override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? {
+        override suspend fun queryReceipt(conversationId: String, clientMessageId: ClientMessageId): MessageReceipt {
             queryCalls++
             throw IOException("REMOTE_MESSAGE_QUERY_UNAVAILABLE")
         }
