@@ -125,16 +125,18 @@ private fun RemoteRuntime.canStartImmediateReconnect(state: AgentConnectionState
 }
 
 /** 只处理当前数据通道的终止；迟到旧连接或主动拆线不得覆盖新工作区。 */
-internal fun RemoteRuntime.handleDataConnectionClosure(closure: RemoteDataConnectionClosure, probeStartedAtMs: Long? = null) {
+internal fun RemoteRuntime.handleDataConnectionClosure(
+    closure: RemoteDataConnectionClosure, probeStartedAtMs: Long? = null, resumeForeground: Boolean = false,
+) {
     val closing = channel?.takeIf { it.scope == closure.scope } ?: return
     noteWorkbenchDataLoss(closing, closure.code, probeStartedAtMs)
     connectionTrace.closeObserved(closing, closure.code)
     controller.value?.setRemoteConversationOnline(false, recoveryWindow(closure.code))
     clearChannelTransport(closing)
-    reconnectWorker.scope().launch { selection.withLock { recoverClosedDataConnection(closure) } }
+    reconnectWorker.scope().launch { selection.withLock { recoverClosedDataConnection(closure, resumeForeground) } }
 }
 
-private suspend fun RemoteRuntime.recoverClosedDataConnection(closure: RemoteDataConnectionClosure) {
+private suspend fun RemoteRuntime.recoverClosedDataConnection(closure: RemoteDataConnectionClosure, resumeForeground: Boolean) {
     // 用户选择期间等待新工作区就绪，再核对关闭的是否仍是当前通道。
     if (channel?.scope != closure.scope) return
     val target = currentWorkspace(agentConnection.value.account)
@@ -154,7 +156,8 @@ private suspend fun RemoteRuntime.recoverClosedDataConnection(closure: RemoteDat
         it.copy(phase = AgentConnectionPhase.OFFLINE, offlineConfirmed = true,
             errorCode = if (closure.code == "CONNECTION_REPLACED") it.errorCode ?: closure.code else closure.code)
     })
-    if (dataRecoveryAvailable()) startBackgroundReconnectLoop(target, ticket, ReconnectReason.DATA_CHANNEL_CLOSED)
+    if (resumeForeground && foreground) reconnectAfterNetworkEvent(ticket, ReconnectReason.APP_FOREGROUND)
+    else if (dataRecoveryAvailable()) startBackgroundReconnectLoop(target, ticket, ReconnectReason.DATA_CHANNEL_CLOSED)
 }
 
 internal suspend fun RemoteRuntime.launchInPlaceReconnectUnderLock(

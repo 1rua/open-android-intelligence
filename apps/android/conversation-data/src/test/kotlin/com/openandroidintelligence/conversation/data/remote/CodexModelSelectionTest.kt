@@ -34,9 +34,12 @@ class CodexModelSelectionTest {
         try {
             val scope = ConversationScope("profile", "endpoint", "account", "install")
             repo.listConversations(scope, PageRequest())
+            repo.prepareNewDraft()
             repo.prewarmDraftModels()
             assertEquals(RemoteModelSelection(key(MODEL_B), "high"), repo.metadata.draftModels?.selected)
+            assertEquals(emptyList<JsonValue>(), channel.paramsFor("thread/start"))
             val id = repo.createConversation(scope, "new-draft").id.value
+            assertEquals(1, channel.paramsFor("thread/start").size)
             val params = send(repo, channel, id)
             assertNull(params.at("model"))
             assertNull(params.at("effort"))

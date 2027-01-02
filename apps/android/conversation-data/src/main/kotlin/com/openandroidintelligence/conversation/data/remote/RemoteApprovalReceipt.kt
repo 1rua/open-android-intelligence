@@ -19,6 +19,7 @@ class RemoteFollowFrame internal constructor(
     internal val questionUpdate: RemoteQuestionUpdate? = null,
     internal val sharedEventsStatus: RemoteSharedEventsStatus? = null,
     internal val questionControlStatus: RemoteSharedEventsStatus? = null,
+    internal val startupText: String? = null,
 )
 
 internal sealed interface RemoteSharedEventsStatus {

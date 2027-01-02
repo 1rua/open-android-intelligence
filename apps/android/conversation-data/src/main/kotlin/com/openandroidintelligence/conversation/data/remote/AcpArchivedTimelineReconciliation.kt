@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.ToolCallPairing
@@ -59,6 +60,16 @@ private data class ArchiveTurn(val user: TimelineMessage, val body: List<Timelin
         if (conflictsWith(echo.clientMessageId) || !after(echo)) return false
         return body.matchesAcpStream(stream)
     }
+
+    // 没有用户回显时也要核对回复所属的轮次。数字归档可以重编 Host 原生轮次。
+    private fun matchesTurn(client: ClientMessageId, stream: TimelineMessage) =
+        hasClient(client) || user.generationId == stream.generationId || stream.hasTemporaryTurn() ||
+            isNumericTurnId(user.generationId) && !isNumericTurnId(stream.generationId)
+
+    // 原生归档可能重编消息和轮次号。整轮、派发边界、原稿和附件须同时吻合。
+    fun coversSubmission(target: RemoteTimelineProjection, client: ClientMessageId, stream: TimelineMessage, echo: TimelineMessage?) =
+        stream.sentAfterSequence != null && !conflictsWith(client) && matchesTurn(client, stream) && (echo == null || samePrompt(echo)) &&
+            after(stream) && target.userEchoes.matchesArchive(user, client) && body.matchesAcpStream(stream)
 
     private fun samePrompt(echo: TimelineMessage) =
         user.conversationId == echo.conversationId && user.parts.matchesUserEcho(echo.parts)
@@ -126,7 +137,7 @@ internal class PriorStreamEvidence {
         } else if (row.id.startsWith("remote-acp-stream:")) streams[row.id] = row
     }
 
-    fun coveredBy(target: RemoteTimelineProjection, pageIds: Set<String>, idle: Boolean, recent: Boolean): List<TimelineMessage> {
+    fun coveredBy(target: RemoteTimelineProjection, pageIds: Set<String>, idle: Boolean, recent: Boolean, complete: Boolean): List<TimelineMessage> {
         val current = target.rows
         val page = pageIds.mapNotNull(current::get).filter { it.historySequence != null }
         observeTail(page)
@@ -142,9 +153,11 @@ internal class PriorStreamEvidence {
             val stream = replies[turn]?.singleOrNull()?.takeIf { it.isSettled(idle, current) }
             val echo = prompts[turn]?.singleOrNull()
             if (echo == null && turn in prompts) return@mapNotNull null
-            Attempt(echo, stream)
+            val client = target.completedAcpClient(turn)?.takeIf { echo == null || echo.clientMessageId == it }
+            Attempt(echo, stream, client)
         }.sortedBy { it.echo?.orderSequence ?: it.stream?.orderSequence }
-        val positions = uniqueArchivePositions(attempts.map { it.candidates(archives, recent) }, archives.indices)
+        val window = AcpArchiveWindow(archives, recent, complete, page.mapNotNullTo(hashSetOf()) { it.historySequence })
+        val positions = uniqueArchivePositions(attempts.map { it.candidates(target, window) }, archives.indices)
         return attempts.flatMapIndexed { index, attempt ->
             val position = positions[index] ?: return@flatMapIndexed emptyList()
             attempt.replacedRows(target, archives[position])
@@ -154,13 +167,35 @@ internal class PriorStreamEvidence {
     private fun TimelineMessage.isAcpEvidence(id: String) =
         this.id.startsWith("remote-acp-user:") && sender == "user" && isPriorEvidence(id)
 
+    private fun RemoteTimelineProjection.completedAcpClient(turn: String?): ClientMessageId? =
+        turn?.takeIf { terminal(it)?.state == GenerationState.COMPLETED }?.let(userEchoes::acceptedClient)
+
     // 仅旧连接的在途行允许由 Host 明确的空闲回执收口，不信任历史合成的结束事件。
     private fun TimelineMessage.isSettled(idle: Boolean, current: Map<String, TimelineMessage>) =
         state == "CONFIRMED" || state == "STREAMING" && idle && id !in current
 
-    private class Attempt(val echo: TimelineMessage?, val stream: TimelineMessage?) {
-        fun candidates(archives: List<ArchiveTurn>, recent: Boolean): Set<Int> {
-            if (echo == null) return if (recent) toolPositions(archives) else emptySet()
+    private class Attempt(val echo: TimelineMessage?, val stream: TimelineMessage?, val client: ClientMessageId?) {
+        fun candidates(target: RemoteTimelineProjection, window: AcpArchiveWindow): Set<Int> {
+            if (echo != null) {
+                val positions = echoPositions(window.turns, window.recent)
+                if (positions.isNotEmpty() || echo.hasTemporaryTurn() || client == null || stream == null) return positions
+            }
+            if (!window.recent) return emptySet()
+            if (client == null || stream == null) return toolPositions(window.turns)
+            return submissionPositions(target, window, client, stream)
+        }
+
+        private fun submissionPositions(
+            target: RemoteTimelineProjection, window: AcpArchiveWindow, client: ClientMessageId, stream: TimelineMessage,
+        ): Set<Int> {
+            if (!window.includesDispatch(stream)) return emptySet()
+            return window.turns.indices.filterTo(linkedSetOf()) {
+                window.turns[it].coversSubmission(target, client, stream, echo)
+            }
+        }
+
+        private fun echoPositions(archives: List<ArchiveTurn>, recent: Boolean): Set<Int> {
+            val echo = requireNotNull(echo)
             val identified = archives.indices.filterTo(linkedSetOf()) { archives[it].identifies(echo) }
             if (!recent || identified.isNotEmpty() || stream == null) return identified
             val matches = archives.indices.filterTo(linkedSetOf()) { archives[it].covers(echo, stream) }
@@ -181,7 +216,7 @@ internal class PriorStreamEvidence {
         }
 
         fun replacedRows(target: RemoteTimelineProjection, archive: ArchiveTurn): List<TimelineMessage> = buildList {
-            echo?.clientMessageId?.let { target.confirmArchivedUser(archive.user, it) }
+            (echo?.clientMessageId ?: client)?.let { target.confirmArchivedUser(archive.user, it) }
             if (echo != null && echo.isAcpEcho() && echo.id != archive.user.id) add(echo)
             // 当前连接已原位接收调用结果的行就是归档中的工具归属行。
             if (stream != null && archive.body.matchesAcpStream(stream)) {
@@ -190,6 +225,14 @@ internal class PriorStreamEvidence {
             }
         }
     }
+}
+
+private data class AcpArchiveWindow(
+    val turns: List<ArchiveTurn>, val recent: Boolean, val complete: Boolean, val sequences: Set<Long>,
+) {
+    // 窗口若缺少发送前后的交界，页内只有一个同文也不能证明是手机发出的消息。
+    fun includesDispatch(stream: TimelineMessage): Boolean =
+        stream.sentAfterSequence?.let { if (it < 0) complete else it in sequences } == true
 }
 
 /** 整轮核对成功后，按归档顺序移交阅读身份。任一正文行已有独立身份时整组保留。 */

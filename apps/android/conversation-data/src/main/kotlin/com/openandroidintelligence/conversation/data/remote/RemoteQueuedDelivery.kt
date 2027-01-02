@@ -46,13 +46,15 @@ private val validationErrors = setOf(
 // 数据层只依赖暂存接口。加密存储的损坏异常也通过既有稳定错误码交付。
 private val attachmentStateErrors = setOf("ENCRYPTED_ATTACHMENT_CORRUPTED", "REMOTE_ATTACHMENT_SCOPE_CHANGED")
 
-/** 普通文本保留订阅失败的原始诊断，队列和附件需要确认尚未派发。 */
+/** 订阅在派发前失败。普通文本保留原始诊断，所有路径都能确认本次尚未发送。 */
 internal suspend fun OutgoingMessage.ensureSubmissionFollow(ensureFollow: suspend () -> Unit) {
     val context = currentCoroutineContext()
-    if (attachmentIds.isEmpty() && context[QueuedSubmission] == null && context[RecoveryDispatch] == null) return ensureFollow()
     try {
         ensureFollow()
     } catch (failure: ConversationFailureException) {
+        if (attachmentIds.isEmpty() && context[QueuedSubmission] == null && context[RecoveryDispatch] == null) {
+            throw ConversationFailureException(failure.failure, confirmedNotDelivered = true).apply { initCause(failure) }
+        }
         throw failure.asUnsentSubmission(SUBMISSION_NOT_SENT)
     } catch (failure: RemoteSessionException) {
         throw failure.asUnsentSubmission(SUBMISSION_NOT_SENT)
@@ -367,6 +369,8 @@ internal suspend fun PendingTurn.runPrompt(
     recovery: RemoteRecoveryDispatch?, settle: suspend (Exception) -> Unit, send: suspend () -> Unit,
 ) {
     suspend fun fail(cause: Exception) {
+        // 切换电脑会取消原通道。此时晚到的传输错误不能再向已关闭仓储发布失败回执。
+        currentCoroutineContext().ensureActive()
         val failure = submissionFailure(cause)
         if (recovery?.reject(failure) != true) settle(failure)
     }
@@ -454,6 +458,16 @@ internal class RemotePromptFailure(val detail: ConversationFailure, val rejected
 
 private val hostDeliveryUnknown = setOf("CODEX_REQUEST_TIMEOUT", "RPC_TIMEOUT", "OUTCOME_UNKNOWN", "TRANSPORT_CLOSED")
 
+/** 创建和发送共享同一条判定。电脑报告超时也可能包装成拒绝，须同时核对外层和上游原因。 */
+internal fun Exception.definitelyRejected(outcome: RemoteDeliveryOutcome?, detail: ConversationFailure?): Boolean {
+    val code = when (this) {
+        is RemoteRpcException -> code
+        is RemoteSessionException -> code
+        else -> return false
+    }
+    return outcome == RemoteDeliveryOutcome.REJECTED && code !in hostDeliveryUnknown && detail?.code !in hostDeliveryUnknown
+}
+
 internal fun Exception.promptFailure(): RemotePromptFailure {
     val detail = conversationFailure() ?: ConversationFailure(ConversationFailureOrigin.UNKNOWN)
     val outcome = when (this) {
@@ -461,11 +475,9 @@ internal fun Exception.promptFailure(): RemotePromptFailure {
         is RemoteSessionException -> deliveryOutcome
         else -> null
     }
-    val rejected = outcome == RemoteDeliveryOutcome.REJECTED && (this as? RemoteRpcException)?.code !in hostDeliveryUnknown &&
-        detail.code !in hostDeliveryUnknown
     return when {
         outcome == RemoteDeliveryOutcome.NOT_SENT -> RemotePromptFailure(detail, true, SUBMISSION_NOT_SENT)
-        rejected -> RemotePromptFailure(detail, true, "REMOTE_SUBMISSION_REJECTED")
+        definitelyRejected(outcome, detail) -> RemotePromptFailure(detail, true, "REMOTE_SUBMISSION_REJECTED")
         else -> RemotePromptFailure(detail, false, "REMOTE_SUBMISSION_OUTCOME_UNKNOWN")
     }
 }

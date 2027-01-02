@@ -14,13 +14,13 @@ import kotlinx.coroutines.flow.*
 
 internal fun RemoteRuntime.onWorkspaceThreadChanged(active: AtomicReference<String?>, previous: String?, id: String?, primarySurface: Boolean) {
     if (activeThreadRef !== active) return
+    if (primarySurface && previous != id) {
+        updateLayerStates(workspaceTransform = { it.copy(models = null, modelBusy = false, modelConversationId = null) })
+    }
     clearWorkspaceErrorOnThreadChange()
     repository?.activeConversationChanged()
     if (!primarySurface) return
     quickControl.refreshQuickControlBinding(id)
-    if (id != null && previous != id && workspaceContext.value.activeWorkspace?.backendId?.value == "harness") {
-        updateLayerStates(workspaceTransform = { it.copy(models = null, modelBusy = false) })
-    }
     refreshModels(id)
 }
 
@@ -43,6 +43,7 @@ private fun RemoteRuntime.beginModelRequest(
     repo: RemoteConversationRepository, id: String?, manualSelection: Boolean = false,
 ): Long? = synchronized(stateLock) {
     if (repository !== repo || modelThreadId(repo) != id) return@synchronized null
+    if (manualSelection || confirmedDraftModel?.first != id) confirmedDraftModel = null
     modelSequence.incrementAndGet().also { sequence ->
         if (manualSelection) pendingModelSelectionSequence = sequence
     }
@@ -63,6 +64,7 @@ private fun RemoteRuntime.showingDraft(repo: RemoteConversationRepository) =
 internal fun RemoteRuntime.retireModelRequests() {
     val previous = synchronized(stateLock) {
         modelSequence.incrementAndGet()
+        confirmedDraftModel = null
         draftModelWarm.also { draftModelWarm = null }
     }
     previous?.cancel()
@@ -75,25 +77,17 @@ internal fun RemoteRuntime.refreshDraftSelection(active: AtomicReference<String?
     quickControl.refreshQuickControlBinding(null)
     updateLayerStates(workspaceTransform = { state ->
         if (!showingDraft(repo)) state
-        else state.copy(models = repo.metadata.draftModels, modelBusy = repo.metadata.creatingDraft)
+        else state.copy(models = repo.metadata.draftModels, modelBusy = repo.metadata.creatingDraft, modelConversationId = null)
     })
 }
 
 private fun RemoteRuntime.refreshDraftModels(repo: RemoteConversationRepository, sequence: Long): Job {
     val cached = repo.metadata.draftModels
-    updateModelWorkspace(repo, null, sequence) { it.copy(models = cached, modelBusy = repo.metadata.creatingDraft) }
-    if (repo.metadata.hasDraftModelDirectory) return CompletableDeferred(Unit)
-    val warm = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-        runWorkspaceOperation(onFailure = { failure -> logRemoteRuntimeFailure("DRAFT_MODEL_PREWARM_FAILED", failure) }) {
-            repo.prewarmDraftModels()
-            if (repo.carrier is AcpSessionCarrier && repo.metadata.draftModels?.models.isNullOrEmpty()) {
-                repo.metadata.awaitAvailableModels()
-            }
-            if (showingDraft(repo)) updateModelWorkspace(repo, null, sequence) {
-                it.copy(models = repo.metadata.draftModels, modelBusy = repo.metadata.creatingDraft)
-            }
-        }
+    updateModelWorkspace(repo, null, sequence) {
+        it.copy(models = cached, modelBusy = repo.metadata.creatingDraft, modelConversationId = null)
     }
+    if (repo.metadata.hasDraftModelDirectory) return CompletableDeferred(Unit)
+    val warm = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) { publishDraftModels(repo, sequence) }
     synchronized(stateLock) {
         // 关闭与预热可能交错，已过期的请求不得重新登记。
         if (ownsModelRequest(repo, null, sequence) && channel === repo.carrier.channel) draftModelWarm = warm
@@ -103,14 +97,38 @@ private fun RemoteRuntime.refreshDraftModels(repo: RemoteConversationRepository,
     return CompletableDeferred(Unit)
 }
 
+private suspend fun RemoteRuntime.publishDraftModels(repo: RemoteConversationRepository, sequence: Long) {
+    val current = controller.value ?: return
+    val epoch = current.state.value.draftEpoch
+    runWorkspaceOperation(onFailure = { failure ->
+        logRemoteRuntimeFailure("DRAFT_MODEL_PREWARM_FAILED", failure)
+        if (ownsModelRequest(repo, null, sequence)) current.reportDraftCatalogFailure(epoch, errorCodeOf(failure))
+    }) {
+        val failure = repo.draftCreationFailure()
+        if (failure != null) {
+            if (ownsModelRequest(repo, null, sequence)) current.reportDraftCreationFailure(epoch, errorCodeOf(failure))
+            return@runWorkspaceOperation
+        }
+        repo.prewarmDraftModels()
+        if (repo.shouldWaitForAcpModels()) repo.metadata.awaitAvailableModels()
+        if (showingDraft(repo)) updateModelWorkspace(repo, null, sequence) {
+            it.copy(models = repo.metadata.draftModels, modelBusy = repo.metadata.creatingDraft)
+        }
+    }
+}
+
+private fun RemoteConversationRepository.shouldWaitForAcpModels(): Boolean =
+    carrier is AcpSessionCarrier && !metadata.hasDraftModelDirectory && metadata.draftModels?.models.isNullOrEmpty()
+
 internal fun RemoteRuntime.confirmDraftModel(active: AtomicReference<String?>, id: String, model: RemoteModelSelection) {
     updateLayerStates(workspaceTransform = { state ->
         if (activeThreadRef !== active || active.get() != id) state else {
-            // 晚到的预选回执只更新当前已确认模型，正在等待的手动点选仍可发布成功或失败。
-            val selecting = pendingModelSelectionSequence == modelSequence.get()
-            if (!selecting) modelSequence.incrementAndGet()
-            val models = state.models ?: repository?.metadata?.draftModels
-            state.copy(models = models?.copy(selected = model), modelBusy = selecting && state.modelBusy)
+            val catalog = state.models?.takeIf { state.modelConversationId == id }
+            // 选择回执不代表目录已返回。只记住该会话的确认值，目录请求和手动改选仍可完成。
+            if (catalog == null || state.modelBusy && pendingModelSelectionSequence != modelSequence.get()) {
+                confirmedDraftModel = id to model
+            }
+            if (catalog == null) state else state.copy(models = catalog.copy(selected = model))
         }
     })
 }
@@ -127,23 +145,47 @@ internal fun RemoteRuntime.runtimeRefreshModels(id: String?): Job {
     return scope.launch {
         if (!ownsModelRequest(repo, id, sequence)) return@launch
         if (id == null) {
-            updateModelWorkspace(repo, id, sequence) { it.copy(models = null, modelBusy = false) }
+            updateModelWorkspace(repo, id, sequence) { it.copy(models = null, modelBusy = false, modelConversationId = null) }
             return@launch
         }
-        updateModelWorkspace(repo, id, sequence) { it.copy(modelBusy = true) }
-        try {
-            runWorkspaceOperation(onFailure = { failure ->
-                android.util.Log.w("RemoteRuntime", "MODEL_CATALOG_FAILED:" + failure.javaClass.simpleName)
-                // 元信息失败单独处理。原生 DSH 未确认当前选择时清除旧值。
-                if (repo.isNativeHarness) updateModelWorkspace(repo, id, sequence) { it.copy(models = null) }
-            }) {
-                val models = repo.modelCatalog(id)
-                updateModelWorkspace(repo, id, sequence) { it.copy(models = models) }
-            }
-        } finally {
-            finishModelRequest(repo, id, sequence)
-        }
+        refreshThreadModels(repo, id, sequence)
     }
+}
+
+private suspend fun RemoteRuntime.refreshThreadModels(repo: RemoteConversationRepository, id: String, sequence: Long) {
+    val current = controller.value
+    val navigation = current?.state?.value?.timelineRequestEpoch
+    updateModelWorkspace(repo, id, sequence) { workspace ->
+        // 只保留当前会话此前成功读取的目录，其他目录在发请求前即失效。
+        workspace.copy(models = workspace.models.takeIf { workspace.modelConversationId == id }, modelBusy = true)
+    }
+    try {
+        runWorkspaceOperation(onFailure = { failure ->
+            logRemoteRuntimeFailure("MODEL_CATALOG_FAILED", failure)
+            // 原生 DSH 重新读取会话投影失败时，旧目录不能代表本次连接的有效选择。
+            if (repo.isNativeHarness) updateModelWorkspace(repo, id, sequence) {
+                it.copy(models = null, modelConversationId = null)
+            }
+            if (current != null && navigation != null && ownsModelRequest(repo, id, sequence)) {
+                current.reportThreadCatalogFailure(id, navigation, errorCodeOf(failure))
+            }
+        }) {
+            val models = repo.modelCatalog(id)
+            updateModelWorkspace(repo, id, sequence) {
+                val confirmed = confirmedDraftModel?.takeIf { it.first == id }?.second
+                confirmedDraftModel = null
+                val current = confirmed?.takeIf { choice -> models.models.any { option -> option.key == choice.key } }
+                it.copy(models = if (current == null) models else models.copy(selected = current), modelConversationId = id)
+            }
+        }
+    } finally {
+        finishModelRequest(repo, id, sequence)
+    }
+}
+
+/** 弹出列表可能在导航期间仍收到旧点击，只有渲染该列表的目录还在生效才接受。 */
+internal fun RemoteRuntime.selectComposerModel(catalog: RemoteModelCatalog?, selection: RemoteModelSelection) = synchronized(stateLock) {
+    if (catalog == null || workspaceContext.value.models !== catalog) CompletableDeferred(Unit) else runtimeSelectModel(selection)
 }
 
 internal fun RemoteRuntime.runtimeSelectModel(selection: RemoteModelSelection): Job {
@@ -161,7 +203,11 @@ internal fun RemoteRuntime.runtimeSelectModel(selection: RemoteModelSelection): 
 
 private fun RemoteRuntime.selectThreadModel(repo: RemoteConversationRepository, selection: RemoteModelSelection): Job {
     val id = modelThreadId(repo) ?: return CompletableDeferred(Unit)
-    val sequence = beginModelRequest(repo, id, manualSelection = true) ?: return CompletableDeferred(Unit)
+    val sequence = synchronized(stateLock) {
+        val workspace = workspaceContext.value
+        if (workspace.modelConversationId != id || workspace.models?.models?.none { it.key == selection.key } != false) null
+        else beginModelRequest(repo, id, manualSelection = true)
+    } ?: return CompletableDeferred(Unit)
     val start = if (repo.isNativeHarness) CoroutineStart.UNDISPATCHED else CoroutineStart.DEFAULT
     return scope.launch(start = start) {
         if (!ownsModelRequest(repo, id, sequence)) return@launch

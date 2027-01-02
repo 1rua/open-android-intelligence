@@ -1,7 +1,6 @@
 package com.openandroidintelligence.mobile
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -18,7 +17,6 @@ import com.openandroidintelligence.conversation.ports.ConversationSummary
 import com.openandroidintelligence.conversation.remote.EndpointAvailability
 import com.openandroidintelligence.conversation.remote.ModelKey
 import com.openandroidintelligence.conversation.state.Loadable
-import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.workbench.DrawerAgentMenuState
 import com.openandroidintelligence.conversation.workbench.DrawerAgentOption
 import com.openandroidintelligence.conversation.workbench.DrawerHostMenuState
@@ -27,8 +25,6 @@ import com.openandroidintelligence.conversation.workbench.SessionQuickControlCal
 import com.openandroidintelligence.conversation.workbench.SessionQuickControlUiState
 import com.openandroidintelligence.conversation.workbench.WorkspaceConversationGroup
 import com.openandroidintelligence.conversation.workbench.WorkspaceMenuState
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 internal data class WorkbenchBannerUiState(
@@ -84,16 +80,8 @@ internal fun rememberQuickControlCallbacks(runtime: RemoteRuntime): SessionQuick
 internal fun rememberComposerModelSelector(
     workspaceCtx: WorkspaceContextState,
     runtime: RemoteRuntime,
-    controller: WorkbenchController,
-): ComposerModelSelectorState? {
-    val isDraft by remember(controller) {
-        controller.state.map { it.isDraftSession }.distinctUntilChanged()
-    }.collectAsState(initial = controller.state.value.isDraftSession)
-    return remember(workspaceCtx.models, workspaceCtx.modelBusy, runtime, isDraft) {
-        buildComposerModelSelectorState(workspaceCtx.models, workspaceCtx.modelBusy, isDraft) {
-            runtime.selectModel(it)
-        }
-    }
+): ComposerModelSelectorState? = remember(workspaceCtx.models, workspaceCtx.modelBusy, workspaceCtx.modelConversationId, runtime) {
+    buildComposerModelSelectorState(workspaceCtx.models, workspaceCtx.modelBusy) { runtime.selectComposerModel(workspaceCtx.models, it) }
 }
 
 @Composable
@@ -289,11 +277,11 @@ private fun encodeComposerModelKey(key: ModelKey): String =
 internal fun buildComposerModelSelectorState(
     catalog: RemoteModelCatalog?,
     busy: Boolean,
-    followBackendDefault: Boolean = false,
     onSelect: (RemoteModelSelection) -> Unit,
 ): ComposerModelSelectorState? {
-    val selected = catalog?.selected
-    val modelEntries = catalog?.models.orEmpty().map { option -> encodeComposerModelKey(option.key) to option }
+    if (catalog == null) return null
+    val selected = catalog.selected?.withReportedEffort(catalog)
+    val modelEntries = catalog.models.map { option -> encodeComposerModelKey(option.key) to option }
     val modelByEncodedKey = modelEntries.toMap()
     val modelOptions = modelEntries.map { (encodedKey, option) ->
         ComposerModelOption(
@@ -301,22 +289,22 @@ internal fun buildComposerModelSelectorState(
             label = option.displayName.ifBlank { option.key.modelId },
             providerId = option.key.providerId,
             providerName = option.providerName,
+            testId = listOfNotNull(option.key.providerId, option.key.modelId).joinToString("/"),
         )
     }
-    val activeEfforts = selected?.let { catalog?.efforts?.get(it.key) }.orEmpty()
+    val activeEfforts = selected?.let { catalog.efforts[it.key] }.orEmpty()
     val effortOptions = activeEfforts.map { effort ->
         ComposerEffortOption(id = effort.id, label = effort.displayName.ifBlank { effort.id })
     }
-    if (modelOptions.isEmpty() && effortOptions.isEmpty() && !followBackendDefault) return null
+    if (modelOptions.isEmpty() && effortOptions.isEmpty()) return null
     return ComposerModelSelectorState(
-        currentModelLabel = catalog?.let { resolveSelectedModelLabel(it, selected) },
+        currentModelLabel = resolveSelectedModelLabel(catalog, selected),
         currentModelKey = selected?.key?.let(::encodeComposerModelKey),
         models = modelOptions,
         currentEffortLabel = resolveSelectedEffortLabel(activeEfforts, selected),
         currentEffortId = selected?.effortId,
         efforts = effortOptions,
         busy = busy,
-        followBackendDefault = followBackendDefault,
         onSelectModel = { encodedKey ->
             modelByEncodedKey[encodedKey]?.let { option -> onSelect(RemoteModelSelection(option.key)) }
         },
@@ -325,6 +313,9 @@ internal fun buildComposerModelSelectorState(
         },
     )
 }
+
+private fun RemoteModelSelection.withReportedEffort(catalog: RemoteModelCatalog) =
+    if (effortId == null) copy(effortId = catalog.defaultEfforts[key]) else this
 
 private fun resolveSelectedModelLabel(
     catalog: RemoteModelCatalog,

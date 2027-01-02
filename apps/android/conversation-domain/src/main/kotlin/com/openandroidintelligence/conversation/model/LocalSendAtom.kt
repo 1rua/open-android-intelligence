@@ -41,6 +41,8 @@ data class LocalSendAtom(
     val command: MessagePart.Command? = null,
 ) {
     val isDeleted: Boolean get() = snapshotDeleted || tombstoneRevision != null
+    val lacksAcceptanceAfterFailure: Boolean get() =
+        submissionState == LocalSubmissionState.FAILED || submissionState == LocalSubmissionState.OUTCOME_UNKNOWN
 
     fun accepted(serverId: String, serverBatchId: String? = batchId): LocalSendAtom {
         require(serverId.isNotBlank()) { "MESSAGE_ID_MISSING" }
@@ -163,10 +165,12 @@ private fun localPlaceholderId(rows: Map<String, TimelineMessage>, atom: LocalSe
 }
 
 /** 仅凭明确身份回并发送事实；空快照和无正文的受理查询不能抹掉本地内容。 */
-fun mergeLocalSendAtoms(remote: List<TimelineMessage>, atoms: List<LocalSendAtom>): List<TimelineMessage> {
-    val rows = remote.claimUserEchoes(atoms).associateByTo(linkedMapOf()) { it.id }
+fun mergeLocalSendAtoms(
+    remote: List<TimelineMessage>, atoms: List<LocalSendAtom>, completeHistory: Boolean = false,
+): List<TimelineMessage> {
+    val rows = remote.claimUserEchoes(atoms, completeHistory).associateByTo(linkedMapOf()) { it.id }
     atoms.forEach { rows.mergeSendAtom(it) }
-    return rows.values.filterNot { it.isDeleted }.reconcileArchivedTurns(atoms).inTimelineOrder().restoreExecutionBoundaries()
+    return rows.values.filterNot { it.isDeleted }.reconcileArchivedTurns(atoms, completeHistory).inTimelineOrder().restoreExecutionBoundaries()
 }
 
 private fun MutableMap<String, TimelineMessage>.mergeSendAtom(atom: LocalSendAtom) {
@@ -175,13 +179,32 @@ private fun MutableMap<String, TimelineMessage>.mergeSendAtom(atom: LocalSendAto
         matching?.let { remove(it.id) }
         return
     }
-    val syntheticSteer = atom.delivery == MessageDeliveryMode.STEER &&
-        LocalSendAtom.isLegacySyntheticSteerId(atom.messageId, atom.clientMessageId)
+    // 失败记录和断线后的查询凭据只用于恢复，不能单独证明 Agent 收到过这条消息。
+    if (atom.lacksAcceptanceAfterFailure) return removeUnacceptedPlaceholder(atom)
+    val syntheticSteer = atom.isSyntheticSteer()
     val proposedId = matching?.id ?: atom.messageId.takeUnless { syntheticSteer } ?: "local_${atom.clientMessageId.value}"
     val idConflict = matching == null && proposedId in this
     val id = if (idConflict) localPlaceholderId(this, atom) else proposedId
     val isPlaceholder = matching?.localPlaceholder ?: atom.isTimelinePlaceholder(syntheticSteer, idConflict)
     this[id] = atom.toMergedTimelineMessage(id, matching, isPlaceholder)
+}
+
+private fun LocalSendAtom.isSyntheticSteer(): Boolean =
+    delivery == MessageDeliveryMode.STEER && LocalSendAtom.isLegacySyntheticSteerId(messageId, clientMessageId)
+
+/** 补存原件使用发送日志，不依赖这些消息是否在时间线上可见。 */
+fun LocalSendAtom.recoverableMediaMessage(): TimelineMessage? {
+    if (isDeleted || bodyOrigin == MessageBodyOrigin.UNVERIFIED || !lacksAcceptanceAfterFailure) return null
+    val attachments = parts.filterIsInstance<MessagePart.Attachment>()
+    if (attachments.isEmpty()) return null
+    return toMergedTimelineMessage(messageId ?: "local_${clientMessageId.value}", null, true).copy(parts = attachments)
+}
+
+private fun MutableMap<String, TimelineMessage>.removeUnacceptedPlaceholder(atom: LocalSendAtom) {
+    // 旧镜像可能保存了尚未受理的本地占位，按原请求和会话过滤，保留真实回显。
+    val placeholder = get("local_${atom.clientMessageId.value}") ?: return
+    if (placeholder.clientMessageId == atom.clientMessageId && placeholder.isInAtomScope(atom) &&
+        placeholder.bodyOrigin == MessageBodyOrigin.LOCAL_SUBMISSION) remove(placeholder.id)
 }
 
 /** 本地投递终态不能作为取得权威消息编号的证据。 */

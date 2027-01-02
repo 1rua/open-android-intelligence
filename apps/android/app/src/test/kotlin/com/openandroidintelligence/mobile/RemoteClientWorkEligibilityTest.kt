@@ -2,7 +2,11 @@ package com.openandroidintelligence.mobile
 
 import android.app.Application
 import android.content.Intent
+import android.os.Looper
 import android.os.Messenger
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
@@ -12,6 +16,8 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
 import com.openandroidintelligence.mobile.conversations.nativeNotificationInput
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.PRIMARY
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.TARGET
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.agent
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.TEST_TIMEOUT
 import com.openandroidintelligence.mobile.assistant.AssistantBridgeService
 import com.openandroidintelligence.mobile.assistant.AssistantScreenImportBridgeFixture.Bridge
@@ -27,6 +33,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ServiceController
 import org.robolectric.annotation.Config
 
@@ -72,6 +79,122 @@ class RemoteClientWorkEligibilityTest : RemoteRuntimeRedesignTestSupport() {
         assertTrue(enabled.value)
         assertSame(workbench, runtime.controller.value)
         assertTrue(workbench.state.value.isOnline)
+    }
+
+    @Test
+    fun 空闲禁止后台待命时锁屏或退后台均恢复原会话并允许切换电脑与后端() = runBlocking {
+        val owner = object : LifecycleOwner {
+            override val lifecycle = LifecycleRegistry(this)
+        }
+        RemoteAppVisibility(context, owner.lifecycle, { visible ->
+            if (visible) runtime.onAppForegrounded() else runtime.onAppBackgrounded()
+        }, runtime::onAppStarting).start()
+        owner.lifecycle.currentState = Lifecycle.State.RESUMED
+        openPrimary()
+        val workbench = requireNotNull(runtime.controller.value)
+        val thread = workbench.state.value.activeThreadId
+        workbench.editDraft("恢复前输入的草稿")
+        repeat(2) { cycle ->
+            val old = connection.channel(PRIMARY)
+            if (cycle == 0) {
+                context.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+                shadowOf(Looper.getMainLooper()).idle()
+            } else owner.lifecycle.currentState = Lifecycle.State.CREATED
+            assertFalse("未授权待命且空闲时应休眠", enabled.value)
+            // 失效发生在休眠入口，前台恢复不能依赖迟到的关闭通知。
+            old.close()
+            if (cycle == 0) {
+                context.sendBroadcast(Intent(Intent.ACTION_USER_PRESENT))
+                shadowOf(Looper.getMainLooper()).idle()
+            } else owner.lifecycle.currentState = Lifecycle.State.RESUMED
+
+            withTimeout(5_000) {
+                workbench.state.first { it.isOnline && connection.channel(PRIMARY) !== old }
+                connection.channel(PRIMARY).awaitStream("session/follow")
+            }
+            assertSame(workbench, runtime.controller.value)
+            assertEquals(thread, workbench.state.value.activeThreadId)
+            assertEquals("恢复前输入的草稿", workbench.state.value.draft)
+        }
+        runtime.switchHost(TARGET).finish()
+        assertActive(TARGET, "harness")
+        val targetChannel = connection.channel(TARGET)
+        runtime.selectAgent(agent(TARGET, "codex")).finish()
+        assertActive(TARGET, "codex")
+        assertSame(targetChannel, connection.channel(TARGET))
+    }
+
+    @Test
+    fun 解锁发现旧电脑失效后用户切换优先于在途恢复() = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary()
+        val old = connection.channel(PRIMARY)
+        runtime.onAppBackgrounded()
+        old.close()
+        val openingPrimary = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        connection.connectHook = { hostId ->
+            if (hostId == PRIMARY) {
+                openingPrimary.complete(Unit)
+                release.await()
+            }
+        }
+        try {
+            runtime.onAppForegrounded()
+            openingPrimary.finish()
+            runtime.switchHost(TARGET).finish()
+            assertActive(TARGET, "harness")
+            // 原电脑的迟到恢复和关闭通知都不得撤销新选择。
+            release.complete(Unit)
+            connection.emitClosure(old)
+            assertActive(TARGET, "harness")
+            assertTrue(requireNotNull(runtime.controller.value).state.value.isOnline)
+        } finally {
+            release.complete(Unit)
+            connection.connectHook = {}
+        }
+    }
+
+    @Test
+    fun 解锁时旧通道失效且暂不能重连仍会在网络恢复后重新挂载原工作台() = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary()
+        val current = requireNotNull(runtime.controller.value)
+        val previous = connection.channel(PRIMARY)
+        current.editDraft("待恢复")
+        runtime.onAppBackgrounded()
+        // 模拟解锁时连接服务暂未放行，探测先发现旧数据通道已失效。
+        previous.onDescribe = { enabled.value = false }
+        previous.describeFailure = RemoteRpcException("TRANSPORT_CLOSED", RemoteDeliveryOutcome.NOT_SENT)
+        runtime.onAppForegrounded()
+        awaitAgent { it.phase == AgentConnectionPhase.OFFLINE }
+        assertTrue(previous.closed)
+        assertFalse(current.state.value.isOnline)
+        enabled.value = true
+        runtime.onNetworkAvailable()
+        awaitAgent { it.phase == AgentConnectionPhase.CONNECTED }
+        assertSame(current, runtime.controller.value)
+        assertTrue(current.state.value.isOnline)
+        assertTrue(previous !== connection.channel(PRIMARY))
+        assertEquals("待恢复", current.state.value.draft)
+    }
+
+    @Test
+    fun 回前台确认原通道健康后原样复用() = runBlocking {
+        runtime.onAppForegrounded()
+        openPrimary()
+        val workbench = requireNotNull(runtime.controller.value)
+        val old = connection.channel(PRIMARY)
+        val described = CompletableDeferred<Unit>()
+        old.onDescribe = { described.complete(Unit) }
+
+        runtime.onAppBackgrounded()
+        assertFalse(enabled.value)
+        runtime.onAppForegrounded()
+        described.finish()
+        assertTrue(workbench.state.value.isOnline)
+        assertSame(workbench, runtime.controller.value)
+        assertSame(old, connection.channel(PRIMARY))
     }
 
     @Test

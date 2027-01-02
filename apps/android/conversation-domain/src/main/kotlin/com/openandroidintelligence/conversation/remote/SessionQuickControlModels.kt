@@ -127,7 +127,7 @@ data class SessionPermissionState(
     val error: String? = null,
     /** 区分宿主明确清空目录和只更新当前模式的增量。 */
     val optionsReported: Boolean = options.isNotEmpty(),
-    /** 新建草稿暂未收到新会话权限默认时只提示跟随后端默认。 */
+    /** 草稿未指定权限时由后端决定，显示值和可选目录分别取自宿主。 */
     val followBackendDefault: Boolean = false,
     /** 区分服务端尚未报告当前值和明确清空当前值。 */
     val currentReported: Boolean = currentPreset != null,

@@ -32,6 +32,7 @@ internal class RemoteUserEchoes(private val backend: String) {
     private val olderUsers = mutableSetOf<String>()
     // 受理后只保留原文摘要及附件指纹，用于归档回显核对。
     private val acceptedAcp = mutableMapOf<String, String>()
+    private val acceptedTurns = mutableMapOf<String, MutableSet<ClientMessageId>>()
     private val liveCodexPositions = mutableMapOf<String, Position>()
     private val historyCodexPositions = mutableMapOf<String, Position>()
 
@@ -67,8 +68,8 @@ internal class RemoteUserEchoes(private val backend: String) {
         val requests = record.acpArchiveRequests()
         if (requests.isNotEmpty()) acpArchiveRequests[id] = requests
         archiveFingerprints.remove(id)
-        if (requests.singleOrNull() in acceptedAcp && blocks != null) {
-            EchoContent.from(blocks)?.let { archiveFingerprints[id] = it.fingerprint() }
+        if (acceptedAcp.isNotEmpty() && blocks != null) {
+            EchoContent.from(blocks)?.fingerprint()?.takeIf { it in acceptedAcp.values }?.let { archiveFingerprints[id] = it }
         }
         if (recent) olderUsers.remove(id) else if (!known) olderUsers.add(id)
     }
@@ -80,12 +81,26 @@ internal class RemoteUserEchoes(private val backend: String) {
     /** 归档元数据只有与本会话已受理的原稿一致时才能补写本机身份。 */
     fun archivedClient(row: TimelineMessage): ClientMessageId? {
         val request = row.archiveRequestIds.singleOrNull() ?: return null
-        val sent = acceptedAcp[request] ?: return null
-        if (archiveFingerprints[row.id] != sent) return null
+        return ClientMessageId(request).takeIf { matchesArchive(row, it) }
+    }
+
+    fun acceptedClient(turn: String): ClientMessageId? = acceptedTurns[turn]?.singleOrNull()
+
+    /** 同一请求重试会换本机轮次。只核对该轮登记的请求号，未登记的直派沿用完整轮次匹配。 */
+    fun matchesAcpRequest(turn: String, requestId: String): Boolean {
+        dispatched[turn]?.let { return it.clientId.value == requestId }
+        acceptedTurns[turn]?.let { return it.singleOrNull()?.value == requestId }
+        return turn == "request:$requestId"
+    }
+
+    /** 仅供已经确认轮次和完整回复的请求核对归档用户的正文与附件。 */
+    fun matchesArchive(row: TimelineMessage, client: ClientMessageId): Boolean {
+        val request = client.value
+        val sent = acceptedAcp[request] ?: return false
+        if (archiveFingerprints[row.id] != sent) return false
         val visible = row.parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value }
-        val attachments = row.parts.filterIsInstance<MessagePart.Attachment>().map { it.sha256 ?: return null }
-        if (EchoContent(visible.userEchoText(), attachments).fingerprint() != sent) return null
-        return ClientMessageId(request)
+        val attachments = row.parts.filterIsInstance<MessagePart.Attachment>().map { it.sha256 ?: return false }
+        return EchoContent(visible.userEchoText(), attachments).fingerprint() == sent
     }
 
     fun observeAcp(turn: String?, id: String, blocks: List<JsonValue>): AcpEchoMatch {
@@ -102,18 +117,30 @@ internal class RemoteUserEchoes(private val backend: String) {
 
     fun accept(request: String, nativeTurn: String, explicitItem: String?, ended: Boolean): Pair<String, ClientMessageId>? {
         val dispatch = dispatched[request] ?: return null
-        dispatch.nativeTurn = nativeTurn
         if (explicitItem != null) {
             discard(request)
             return explicitItem to dispatch.clientId
         }
-        if (backend == "codex") return null
-        // ACP 的分片编号用于聚合消息。收到本机请求回执后才能使用该窗口的完整正文。
-        dispatch.content?.let { acceptedAcp[dispatch.clientId.value] = it.fingerprint() }
+        if (backend == "codex") {
+            dispatch.nativeTurn = nativeTurn
+            return null
+        }
+        bindAcpTurn(request, nativeTurn)
         val matched = dispatch.matchAcp()
         // 回执可能赶在最后一段用户回显之前，只将未匹配请求保留到本轮终态。
         if (ended || matched != null) discard(request)
         return matched
+    }
+
+    /** 明确指向本机请求的终态和派发回执共享同一份凭据，收到全部补帧后再判定回显是否唯一。 */
+    fun bindAcpTurn(request: String, nativeTurn: String) {
+        val dispatch = dispatched[request] ?: return
+        dispatch.nativeTurn = nativeTurn
+        dispatch.content?.let {
+            acceptedAcp[dispatch.clientId.value] = it.fingerprint()
+            acceptedTurns.getOrPut(request, ::mutableSetOf).add(dispatch.clientId)
+            acceptedTurns.getOrPut(nativeTurn, ::mutableSetOf).add(dispatch.clientId)
+        }
     }
 
     private fun Dispatch.matchAcp(): Pair<String, ClientMessageId>? {

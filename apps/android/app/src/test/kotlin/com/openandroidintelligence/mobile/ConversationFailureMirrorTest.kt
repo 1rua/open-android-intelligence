@@ -12,6 +12,7 @@ import com.openandroidintelligence.mobile.conversations.MirroredConversationRepo
 import com.openandroidintelligence.mobile.conversations.OfflineMirrorRepository
 import com.openandroidintelligence.mobile.storage.EncryptedDocuments
 import java.io.File
+import java.io.IOException
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -19,6 +20,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
@@ -204,9 +206,72 @@ class ConversationFailureMirrorTest {
         }
     }
 
+    @Test fun `纯上下文回执对展示不可见但重试不得据此重发`() = runTest {
+        val mirror = open()
+        val remote = object : FailureHost(), MessageOutcomeQuery {
+            override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId) =
+                TimelineMessage("hidden", "user", listOf(MessagePart.Text("<system-reminder>内部</system-reminder>")),
+                    1, "CONFIRMED", conversation, clientMessageId = clientMessageId)
+        }
+        val repo = MirroredConversationRepository(remote, mirror)
+        try {
+            assertNull(repo.queryMessage(conversation.value, client))
+            assertTrue(runCatching { repo.queryForRetry(conversation.value, client) }.exceptionOrNull() is IOException)
+        } finally {
+            mirror.closeStore()
+        }
+    }
+
+    @Test fun `点击后通道已经解绑时明确告知当前消息尚未派发`() = runTest {
+        val mirror = open()
+        val hot = HotSwappableConversationRepository(OfflineMirrorRepository(mirror), backgroundScope)
+        try {
+            hot.attachOnline(MirroredConversationRepository(FailureHost(), mirror))
+            hot.detachOnline()
+            val cause = runCatching { hot.submitMessage(conversation.value, OutgoingMessage(client, "原文")) }.exceptionOrNull()
+            assertTrue(cause is IOException && cause is ConfirmedUnsentFailure && cause.confirmedNotDelivered)
+        } finally {
+            mirror.closeStore()
+        }
+    }
+
+    @Test fun `离线或不支持查询不能冒充原请求不存在且重连后只采信实际查询`() = runTest {
+        val mirror = open()
+        val hot = HotSwappableConversationRepository(OfflineMirrorRepository(mirror), backgroundScope)
+        val client = ClientMessageId("original")
+        val remote = object : FailureHost(), MessageOutcomeQuery {
+            override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? {
+                assertEquals(client, clientMessageId)
+                return null
+            }
+        }
+        try {
+            hot.attachOnline(MirroredConversationRepository(remote, mirror))
+            hot.detachOnline()
+            assertTrue(runCatching { hot.queryMessage(conversation.value, client) }.exceptionOrNull() is IOException)
+            hot.attachOnline(MirroredConversationRepository(FailureHost(), mirror))
+            assertTrue(runCatching { hot.queryMessage(conversation.value, client) }.exceptionOrNull() is IOException)
+            hot.attachOnline(MirroredConversationRepository(remote, mirror))
+            assertNull(hot.queryMessage(conversation.value, client))
+            val superseded = object : FailureHost(), MessageOutcomeQuery {
+                override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? {
+                    hot.detachOnline()
+                    hot.attachOnline(MirroredConversationRepository(remote, mirror))
+                    return null
+                }
+            }
+            hot.attachOnline(MirroredConversationRepository(superseded, mirror))
+            assertTrue(runCatching { hot.queryMessage(conversation.value, client) }.exceptionOrNull() is IOException)
+        } finally {
+            hot.detachOnline()
+            mirror.closeStore()
+        }
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun `热切换仓库在工作台处理事件前不得确认交付`() = runTest {
-        val mirror = open()
+        // 与收件方共用测试时钟，runCurrent 也要推进独立的镜像读取队列。
+        val mirror = EncryptedConversationMirror(context, scope, key, StandardTestDispatcher(testScheduler))
         val hot = HotSwappableConversationRepository(OfflineMirrorRepository(mirror), backgroundScope)
         val approval = VerifiedConversationEvent.ApprovalTextFallback(
             "approval", 1L, conversation, ApprovalId("pending"), "pwd", "查看当前目录",
@@ -254,7 +319,7 @@ class ConversationFailureMirrorTest {
         "event_${row.id}_${row.contentRevision}", row.timestamp, checkNotNull(row.contentRevision), row,
     )
 
-    private class FailureHost(
+    private open class FailureHost(
         private val page: TimelinePage = TimelinePage(emptyList(),null),
         private val events: List<VerifiedConversationEvent> = emptyList(),
     ) : ConversationRepository, GenerationTracker, StreamHealthSource {

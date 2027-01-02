@@ -7,10 +7,12 @@ import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 fun List<TimelineMessage>.inTimelineOrder(): List<TimelineMessage> {
     val snapshot = toMutableList()
     if (snapshot.size < 2) return snapshot
-    val (archived, pending) = snapshot.partition { it.historySequence != null }
-    val history = archived.sortedBy { it.historySequence }
+    // 新建会话时首问已在本地显示。开场公告没有归档号，按空值排在归档和实时消息之前。
+    val (positioned, pending) = snapshot.partition(TimelineMessage::hasFixedPosition)
+    val history = positioned.sortedBy { it.historySequence }
     if (pending.isEmpty()) return history
-    val turns = history.indices.filter { !history[it].generationId.isNullOrBlank() }.groupBy { history[it].generationId }
+    val turns = history.indices.filter { history[it].historySequence != null && !history[it].generationId.isNullOrBlank() }
+        .groupBy { history[it].generationId }
     val live = pending.inLiveTurnOrder(turns.keys)
     if (history.isEmpty()) return live
 
@@ -36,6 +38,14 @@ fun List<TimelineMessage>.inTimelineOrder(): List<TimelineMessage> {
         addAll(positions[history.size].orEmpty())
         addAll(fresh)
     }
+}
+
+private fun TimelineMessage.hasFixedPosition(): Boolean {
+    if (historySequence != null) return true
+    // 仅认本地投影分配的独立开场轮次，同文回复和外部消息保留原位置。
+    if (!id.startsWith("remote-acp-startup:") || localOrderSource.isNullOrBlank() || sender != "assistant") return false
+    val sequence = id.substringAfterLast(':').toLongOrNull() ?: return false
+    return sequence > 0 && id == "remote-acp-startup:$localOrderSource:$sequence" && generationId == "remote-turn:$id"
 }
 
 private fun TimelineMessage.isUserMessage() =

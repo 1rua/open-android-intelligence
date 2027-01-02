@@ -34,6 +34,7 @@ import org.robolectric.shadows.ShadowSystemClock
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class, qualifiers = "w411dp-h900dp-160dpi")
+@OptIn(ExperimentalCoroutinesApi::class)
 class RemoteWorkbenchRecoveryUiTest : RemoteWorkspaceUiFixture() {
     @Test
     fun `在线刷新会话与工作区目录时保持当前通道`() {
@@ -131,7 +132,6 @@ class RemoteWorkbenchRecoveryUiTest : RemoteWorkspaceUiFixture() {
     }
 
     @Test
-    @OptIn(ExperimentalCoroutinesApi::class)
     fun `真实仓储下甲带准备中附件切走且乙暂停创建时甲走独立建会话不偷乙预选`() = runTest {
         val harness = RealHarnessHarness(this, "iso_late_attachment")
         val upload = MutableStateFlow(AttachmentDraftState(AttachmentDraftId("img_late"), AttachmentState.LOCAL_PREPARING))
@@ -177,8 +177,7 @@ class RemoteWorkbenchRecoveryUiTest : RemoteWorkspaceUiFixture() {
     }
 
     @Test
-    @OptIn(ExperimentalCoroutinesApi::class)
-    fun `真实仓储下甲选readOnly首发后切走遇RPC_TIMEOUT乙改选后重试甲仍先发readOnly`() = runTest {
+    fun `甲离页后创建结果未知时重试保留原只读权限且不另建会话或影响乙`() = runTest {
         val harness = RealHarnessHarness(this, "readonly_timeout_retry")
         val controller = harness.newController(null)
         try {
@@ -199,21 +198,25 @@ class RemoteWorkbenchRecoveryUiTest : RemoteWorkspaceUiFixture() {
             gate.complete(Unit)
             runCurrent()
 
-            val failed = controller.state.value.failedDraftCreations.single()
-            assertEquals(clientA, failed.clientMessageId)
-            val savedFailed = harness.mirror.load()!!.failedDraftCreations.single()
-            assertNotNull("必须保留甲的原创建号", savedFailed.creationClientId)
+            assertEquals(clientA, controller.state.value.failedDraftCreations.single().clientMessageId)
+            val creationId = requireNotNull(harness.mirror.load()?.failedDraftCreations?.single()?.creationClientId)
             assertEquals("乙的预选不得被甲覆盖", "workspace-write", harness.repository.metadata.draftPermission?.currentPreset)
 
-            // 重试甲时须沿用原创建号，在真实仓储中恢复 read-only 并先发 /permission read-only。
+            // 电脑可能已建好甲。原创建号只用于找回预选，不能据此再向电脑发起一次创建。
             controller.retryFailedDraftCreation(clientA)
             runCurrent()
             assertEquals("乙草稿内容", controller.state.value.draft)
             assertEquals("workspace-write", harness.repository.metadata.draftPermission?.currentPreset)
-            val sessionA = harness.createdSessions.single()
-            val permIndex = harness.events.indexOfFirst { it == "perm:$sessionA:/permission read-only" }
-            val promptIndex = harness.events.indexOfFirst { it == "prompt:$sessionA:$clientA" }
-            assertTrue("重试甲必须先发 /permission read-only，实际事件：${harness.events}", permIndex in 0 until promptIndex)
+            val failed = controller.state.value.failedDraftCreations.single()
+            assertEquals(clientA to "甲只读首发", failed.clientMessageId to failed.text)
+            assertEquals("OUTCOME_UNKNOWN", failed.errorCode)
+            assertFalse(failed.retrying)
+            assertEquals(creationId, harness.mirror.load()?.failedDraftCreations?.single()?.creationClientId)
+            val selection = requireNotNull(harness.savedSelections["creation:$creationId"])
+            assertTrue(selection.preparedOutcomeUnknown)
+            assertEquals("read-only", selection.permission)
+            assertEquals(1, harness.createCalls.get())
+            assertTrue(harness.createdSessions.isEmpty() && harness.events.isEmpty())
             controller.closeAndAwait()
         } finally {
             harness.close()
@@ -221,7 +224,6 @@ class RemoteWorkbenchRecoveryUiTest : RemoteWorkspaceUiFixture() {
     }
 
     @Test
-    @OptIn(ExperimentalCoroutinesApi::class)
     fun `真实仓储下甲选readOnly带准备中图片首发且乙不碰权限暂停创建时乙不收readOnly而甲先发readOnly`() = runTest {
         val harness = RealHarnessHarness(this, "r2_1_readonly_late_img")
         val upload = MutableStateFlow(AttachmentDraftState(AttachmentDraftId("img_r21"), AttachmentState.LOCAL_PREPARING))
@@ -260,7 +262,6 @@ class RemoteWorkbenchRecoveryUiTest : RemoteWorkspaceUiFixture() {
     }
 
     @Test
-    @OptIn(ExperimentalCoroutinesApi::class)
     fun `真实仓储下甲选readOnly首发遇明确拒绝CREATE_REJECTED后重试仍先发readOnly且乙不受影响`() = runTest {
         val harness = RealHarnessHarness(this, "r2_2_readonly_rejected")
         val controller = harness.newController(null)
@@ -283,6 +284,7 @@ class RemoteWorkbenchRecoveryUiTest : RemoteWorkspaceUiFixture() {
             controller.retryFailedDraftCreation(clientA)
             runCurrent()
             assertEquals("乙正常草稿", controller.state.value.draft)
+            assertEquals(2, harness.createCalls.get())
             val sessionA = harness.createdSessions.single()
             val permIdx = harness.events.indexOfFirst { it == "perm:$sessionA:/permission read-only" }
             val promptIdx = harness.events.indexOfFirst { it == "prompt:$sessionA:$clientA" }
@@ -389,7 +391,6 @@ class RemoteWorkbenchRecoveryUiTest : RemoteWorkspaceUiFixture() {
         override suspend fun close() = Unit
     }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
     private inner class RealHarnessHarness(private val test: TestScope, profile: String) {
         private val scope = ConversationScope(profile, "endpoint", "account", "install")
         private val key = object : AesGcmKeyProvider {

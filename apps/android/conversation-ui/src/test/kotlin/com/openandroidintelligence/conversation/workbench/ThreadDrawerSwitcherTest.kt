@@ -169,6 +169,42 @@ class ThreadDrawerSwitcherTest {
     }
 
     @Test
+    fun 当前工作台掉线仍能切换在线电脑或同电脑其他可用后端() {
+        val selected = mutableListOf<String>()
+        val menu = multiAgentMenu { selected += it }
+        val computers = DrawerHostMenuState(
+            activeHostName = "旧电脑",
+            hosts = listOf(
+                DrawerHostOption("old", "旧电脑", true, true),
+                DrawerHostOption("other", "备用电脑", true, false),
+            ),
+            onSelectHost = { selected += it },
+        )
+        mountDrawer(onlineProvider = { false }, hostMenuProvider = { computers }, agentMenuProvider = { menu })
+        compose.onNodeWithTag("drawer-agent-switcher").assertIsEnabled().performClick()
+        compose.onNodeWithTag("drawer-agent-option:claude").assertIsNotEnabled()
+        compose.onNodeWithTag("drawer-agent-option:codex").assertIsEnabled().performClick()
+        compose.onNodeWithTag("drawer-host-switcher").assertIsEnabled().performClick()
+        compose.onNodeWithTag("drawer-host-option:other").assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(listOf("codex", "other"), selected) }
+    }
+
+    @Test
+    fun 当前后端在线时仍可查看其他离线后端() {
+        val menu = DrawerAgentMenuState(
+            activeAgentLabel = "DSH",
+            agents = listOf(
+                DrawerAgentOption("dsh", "DSH", online = true, selected = true),
+                DrawerAgentOption("codex", "Codex", online = false, selected = false),
+            ),
+            onSelectAgent = {},
+        )
+        mountDrawer(agentMenuProvider = { menu })
+        compose.onNodeWithTag("drawer-agent-switcher").assertIsEnabled().performClick()
+        compose.onNodeWithTag("drawer-agent-option:codex").assertIsDisplayed().assertIsNotEnabled()
+    }
+
+    @Test
     fun `底栏后端Agent选择器完整覆盖单Agent与离线与无数据三态`() {
         var online by mutableStateOf(true)
         var agentMenu by mutableStateOf<DrawerAgentMenuState?>(

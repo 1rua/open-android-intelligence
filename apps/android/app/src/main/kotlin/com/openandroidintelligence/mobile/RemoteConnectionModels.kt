@@ -147,6 +147,8 @@ data class WorkspaceContextState(
     val modelBusy: Boolean = false,
     /** 各工作区最近读取的会话组织信息，供全局排序与离线切换一致使用。 */
     val organizationsByWorkspace: Map<EndpointKey, ConversationOrganization> = emptyMap(),
+    /** 已确认模型目录只属于该会话。空值用于尚未绑定的草稿。 */
+    val modelConversationId: String? = null,
 )
 
 /** 会话级快捷控制独立状态（与输入草稿物理隔离，避免打字与键盘动画重组）。 */

@@ -3,10 +3,24 @@ package com.openandroidintelligence.conversation.ports
 import com.openandroidintelligence.conversation.model.*
 import kotlinx.coroutines.flow.Flow
 
+/** 先保存与创建号对应的预选和当前结果，再由工作台保存原稿，最后补齐尚在途的回执。 */
+class DraftCreationCheckpoint(
+    val persistSelection: suspend () -> Unit,
+    val awaitReceipt: (suspend () -> Unit)? = null,
+) {
+    suspend operator fun invoke() {
+        persistSelection()
+        if (awaitReceipt != null) {
+            awaitReceipt()
+            persistSelection()
+        }
+    }
+}
+
 interface ConversationRepository {
     suspend fun listConversations(scope: ConversationScope, page: PageRequest): ConversationPage
-    /** 点击时按创建号交接预选。若返回保存操作，工作台必须先完成它，才能写入可恢复的提交。 */
-    fun captureDraftCreationSettings(clientConversationId: String): (suspend () -> Unit)? = null
+    /** 点击时按创建号交接预选。工作台不可在保存原稿前等待远端回执。 */
+    fun captureDraftCreationSettings(clientConversationId: String): DraftCreationCheckpoint? = null
     suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation
     /** 脱离当前空白草稿的独立建会话（如晚到附件或已离页失败原稿重试），不得争抢或覆盖当前草稿锁与预选。 */
     suspend fun createIsolatedConversation(scope: ConversationScope, clientConversationId: String): Conversation =

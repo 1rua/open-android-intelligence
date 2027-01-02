@@ -9,6 +9,7 @@ import android.graphics.Rect
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -39,6 +40,8 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
     private var sampledWindowId: Int? = null
     private var windowSummary = ""
     private var systemObscuresHost = false
+    private var systemUiObscuresHost = false
+    private var shadeDismissAccepted: Boolean? = null
 
     fun checkExpandedConversation() {
         val original = automation.serviceInfo
@@ -83,16 +86,20 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
     /** 事件流空闲不代表切换已完成。启动助理前和退出后都核对原宿主与当前可读的焦点窗口。 */
     private fun awaitHostWindow(closingAssistant: Boolean = false) {
         val start = SystemClock.elapsedRealtime()
-        var deadline = start + 5_000
+        val normalDeadline = start + 5_000
+        var deadline = normalDeadline
         var focused: Boolean
         var canDismiss = closingAssistant
         do {
             val windowId = focusedApplicationWindowId()
             focused = hostHasFocus()
             val assistantFocused = isAssistantWindow(windowId)
-            if (focused && windowId != null && !assistantFocused) return
-            // 仅在启动前被系统窗口完全遮挡时等它自行退出。总等待有上限，不向系统窗口发送按键。
-            deadline = maxOf(deadline, start + systemWindowGrace(closingAssistant, focused))
+            if (focused && isHostWindow(windowId)) return
+            // 先等临时窗口自行退出。若仍被主屏系统界面遮挡，只请求收起一次通知栏，再按原条件验焦点。
+            if (isHostObscuredAtStart(closingAssistant, focused)) {
+                deadline = start + 15_000
+                dismissShadeOnce(normalDeadline, deadline)
+            }
             // 系统临时窗口可能短暂抢焦点。仅对本轮已识别且当前聚焦的助理发送一次返回。
             if (canDismiss && !focused && assistantFocused) {
                 assertTrue("应能返回测试窗口", automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
@@ -106,13 +113,28 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
             SystemClock.sleep(minOf(100L, remaining))
         } while (true)
         val elapsed = SystemClock.elapsedRealtime() - start
-        throw AssertionError("测试宿主未取得可读的前台应用窗口，等待=${elapsed}ms，上限=${deadline - start}ms，宿主焦点=$focused，$windowSummary")
+        throw AssertionError(
+            "测试宿主未取得可读的前台应用窗口，等待=${elapsed}ms，上限=${deadline - start}ms，宿主焦点=$focused，" +
+                "系统界面遮挡=$systemUiObscuresHost，收起通知栏请求已受理=$shadeDismissAccepted，$windowSummary",
+        )
     }
 
-    private fun systemWindowGrace(closingAssistant: Boolean, focused: Boolean) =
-        if (!closingAssistant && !focused && systemObscuresHost) 15_000L else 0L
-
     private fun focusedApplicationWindowId() = applicationRoots().firstOrNull { it.window?.isFocused == true }?.windowId
+
+    private fun isHostWindow(windowId: Int?) = windowId != null && !isAssistantWindow(windowId)
+
+    private fun isHostObscuredAtStart(closingAssistant: Boolean, focused: Boolean) =
+        !closingAssistant && !focused && systemObscuresHost
+
+    // 系统面板也可能在两个窗口交接期间出现。整轮最多请求一次，不接受系统对话框。
+    private fun dismissShadeOnce(after: Long, deadline: Long) {
+        if (InstrumentationRegistry.getArguments().getString("oaiDedicatedEmulator") != "true") return
+        if (displayId == Display.DEFAULT_DISPLAY && systemUiObscuresHost &&
+            shadeDismissAccepted == null && SystemClock.elapsedRealtime() in after until deadline
+        ) {
+            shadeDismissAccepted = automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+        }
+    }
 
     private fun isAssistantWindow(windowId: Int?) = windowId != null && windowId == (sampledWindowId ?: assistantWindowId)
 
@@ -138,6 +160,8 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
         val registered = automation.serviceInfo.flags and windowFlags == windowFlags
         systemObscuresHost = interactive && !locked && registered && apps.isEmpty() &&
             focused?.type == AccessibilityWindowInfo.TYPE_SYSTEM && focused.id == active?.windowId
+        // 只识别系统界面所属包，不读取或记录通知正文、窗口标题等内容。
+        systemUiObscuresHost = systemObscuresHost && active?.packageName?.toString() == "com.android.systemui"
         windowSummary = "屏幕=$displayId，亮屏=$interactive，锁屏=$locked，窗口标志=$registered，" +
             "应用窗=${apps.size}，可读根=${roots.size}，本包=${own.size}，聚焦窗=${focused?.id}/${focused?.type}，" +
             "活动窗=${active?.windowId}/${active?.window?.type}，助理事件窗=$assistantWindowId"
@@ -170,7 +194,8 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
 
     /** 首次连接主进程后，助理才会开放交接和输入操作。仅从应用自己的前台窗口取样。 */
     private fun awaitAssistantWindow(ready: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo {
-        val deadline = SystemClock.elapsedRealtime() + 20_000
+        val start = SystemClock.elapsedRealtime()
+        val deadline = start + 20_000
         var snapshot = "尚未读取本包节点"
         do {
             for (root in applicationRoots()) {
@@ -186,9 +211,10 @@ internal class AssistantWindowAccessibility(private val host: Activity) {
                 val crop = root.named(UiR.string.assistant_compact_action_screen_crop) != null
                 snapshot = "可见节点数=${root.visibleNodes().count()}，手柄=$handle，圈选=$crop"
             }
+            dismissShadeOnce(start + 5_000, deadline)
             SystemClock.sleep(100)
         } while (SystemClock.elapsedRealtime() < deadline)
-        throw AssertionError("未在应用前台窗口读到所需的助理无障碍节点，$windowSummary，$snapshot")
+        throw AssertionError("未在应用前台窗口读到所需的助理无障碍节点，收起通知栏请求已受理=$shadeDismissAccepted，$windowSummary，$snapshot")
     }
 
     private fun AccessibilityNodeInfo.button(@StringRes label: Int): AccessibilityNodeInfo {

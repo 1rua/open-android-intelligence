@@ -11,7 +11,9 @@ import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.*
 import java.io.ByteArrayInputStream
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.*
@@ -26,20 +28,49 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34], application = Application::class)
 internal class RemoteConnectionRetryTest : RemoteConnectionFixture() {
     @Test
+    fun `冷恢复的连接回调与草稿操作必须在同一队列依次生效`() = withConnectedRuntime { runtime, _ ->
+        val controller = requireNotNull(runtime.controller.value)
+        eventually { controller.state.value.isOnline && controller.state.value.activeThreadId != null }
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val edit = scope.async(workbenchDispatcher) {
+            controller.editDraft("重试时保留的原稿")
+            entered.complete(Unit)
+            // 暂停本次界面操作，确认连接通知不会越过尚未退出的写入。
+            check(release.await(5, TimeUnit.SECONDS))
+        }
+        try {
+            withTimeout(5_000) { entered.await() }
+            controller.setRemoteConversationOnline(false)
+            assertTrue("工作台队列正被占用，后台通知不能抢先改写状态", controller.state.value.isOnline)
+        } finally {
+            release.countDown()
+            edit.await()
+        }
+        eventually { !controller.state.value.isOnline }
+        controller.flushPendingPersistence()
+        assertEquals("重试时保留的原稿", controller.state.value.draft)
+    }
+
+    @Test
     fun 离线列表刷新恢复原会话时保留选中的附件和草稿() = withConnectedRuntime { runtime, account ->
         val original = requireNotNull(runtime.controller.value)
-        val sessionId = original.state.value.activeThreadId
-        original.editDraft("尚未提交的草稿")
-        original.addAttachment(LocalAttachmentSelection("recovery.txt", "text/plain", AttachmentContentSource {
-            ByteArrayInputStream("draft".encodeToByteArray())
-        }))
+        val sessionId = RemoteLocalIds.encode("s1")
+        eventually { original.state.value.activeThreadId == sessionId && original.state.value.isOnline }
+        withContext(workbenchDispatcher) {
+            original.editDraft("尚未提交的草稿")
+            original.addAttachment(LocalAttachmentSelection("recovery.txt", "text/plain", AttachmentContentSource {
+                ByteArrayInputStream("draft".encodeToByteArray())
+            }))
+        }
         eventually { original.state.value.attachments.singleOrNull()?.state == AttachmentState.VERIFIED }
         val attachment = original.state.value.attachments.single().id
         account.closeDataConnection(account.channels.last().scope)
-        eventually { runtime.agentConnection.value.phase == AgentConnectionPhase.OFFLINE }
+        eventually { runtime.agentConnection.value.phase == AgentConnectionPhase.OFFLINE && !original.state.value.isOnline }
         runtime.refreshActiveConversations().join()
         assertSame(original, runtime.controller.value)
-        val restored = original.state.value
+        // 重连工作结束时，在线通知已排入工作台。与用户在界面查看结果一样，在同一队列读取快照。
+        val restored = withContext(workbenchDispatcher) { original.state.value }
         assertTrue(restored.isOnline)
         assertEquals(sessionId, restored.activeThreadId)
         assertEquals("尚未提交的草稿", restored.draft)

@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.components
 
 import com.openandroidintelligence.conversation.model.AttachmentState
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.state.WorkbenchNotices
 import com.openandroidintelligence.conversation.workbench.attachmentStateLabel
 import com.openandroidintelligence.conversation.workbench.formatAttachmentSize
 import com.openandroidintelligence.conversation.workbench.generationLabel
@@ -21,6 +22,22 @@ class StateViewsTest {
     private val context get() = RuntimeEnvironment.getApplication()
     private val connectionFallbackText get() = context.getString(UiR.string.conv_state_fallback_connection)
 
+    @Test
+    fun `缺回执时保留原批次和附件的操作指引且不显示内部错误码`() {
+        assertEquals("原批次含已删除消息，只能查询其余成员，禁止重发", context.noticeText(WorkbenchNotices.BatchDeleted))
+        assertEquals("原批次已有受理或删除事实，请重新查询确认", context.noticeText(WorkbenchNotices.BatchAccepted))
+        assertEquals("点击发送可查询并重试原消息", context.noticeText(WorkbenchNotices.RetryMessage))
+        assertEquals("请确认并查询待处理批次", context.noticeText(WorkbenchNotices.RetryBatch))
+        assertTrue(context.noticeText("ATTACHMENT_DELIVERY_UNCONFIRMED").contains("移除"))
+        assertEquals("电脑没有返回发送结果。", context.noticeText("SEND_OUTCOME_UNKNOWN:UNKNOWN"))
+    }
+
+    @Test
+    fun `投递包装后仍能识别引导不可用和建会话的具体原因`() {
+        assertEquals(context.getString(UiR.string.conv_state_steer_failed), context.noticeText("SEND_FAILED:STEER_UNAVAILABLE"))
+        assertEquals(context.getString(UiR.string.conv_create_hermes_upstream),
+            context.noticeText("SEND_FAILED:CONVERSATION_CREATE_FAILED:HERMES_UPSTREAM_ERROR"))
+    }
 
     @Test
     fun knownFailuresAndFallbacksDoNotMentionRetiredServices() {

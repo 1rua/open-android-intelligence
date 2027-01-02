@@ -38,15 +38,14 @@ internal const val PRESET_DANGER_FULL_ACCESS = "danger-full-access"
 internal fun isHighRiskPermissionPreset(preset: String?): Boolean =
     preset?.trim()?.lowercase() == PRESET_DANGER_FULL_ACCESS
 
+/** 胶囊、选中项与只读详情只采用宿主实际报告的非空权限。 */
+internal val SessionPermissionState.visiblePreset: String?
+    get() = currentPreset?.trim()?.takeIf(String::isNotEmpty)
+
 /** 解析权限快捷胶囊展示名称。 */
 @Composable
 internal fun permissionPresetPillLabel(permission: SessionPermissionState): String {
-    val value = permission.currentPreset?.trim()
-    if (value.isNullOrEmpty()) {
-        val label = if (permission.followBackendDefault) UiR.string.composer_follow_backend_default
-        else UiR.string.conv_quick_control_permission_default_label
-        return stringResource(label)
-    }
+    val value = permission.visiblePreset ?: return stringResource(UiR.string.conv_quick_control_permission_default_label)
     val matchedOption = permission.options.firstOrNull { it.value.trim() == value }
     return matchedOption?.name?.takeIf { it.isNotBlank() } ?: value
 }

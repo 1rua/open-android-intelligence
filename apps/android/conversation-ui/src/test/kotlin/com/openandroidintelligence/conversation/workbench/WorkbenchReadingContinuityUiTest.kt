@@ -1,21 +1,34 @@
 package com.openandroidintelligence.conversation.workbench
 
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.unit.dp
+import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
+import com.openandroidintelligence.conversation.ports.ConversationRepository
 import com.openandroidintelligence.conversation.ports.ConversationScope
+import com.openandroidintelligence.conversation.ports.MessageAcceptance
+import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.state.ConversationReadingProgress
 import com.openandroidintelligence.conversation.state.ConversationReadingProgressStore
 import com.openandroidintelligence.conversation.state.Loadable
+import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.conversation.state.WorkbenchUiState
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -26,6 +39,77 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [34], qualifiers = "zh-rCN-w411dp-h891dp-420dpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class WorkbenchReadingContinuityUiTest : WorkbenchHistoryUiFixture() {
+    @Test fun `跟尾动画进行时输入栏增高不能用首次显示的行数定位`() {
+        val count = mutableIntStateOf(2)
+        val dock = mutableIntStateOf(100)
+        val snackbar = SnackbarHostState()
+        compose.setContent {
+            val size = count.intValue
+            val rows = List(size) { i ->
+                val user = i % 2 == 0
+                TimelineEntry("key-$i", if (user) "user" else "assistant", "正文 $i", user, i.toLong(),
+                    pendingAcceptance = i == 20, batchGroupId = null)
+            }
+            val state = WorkbenchUiState(timeline = Loadable.Ready(rows),
+                generation = if (size == 21) GenerationState.QUEUED else GenerationState.IDLE)
+            val handles = rememberWorkbenchTimelineHandles(controller, state, settingsOpen = false)
+            ObserveWorkbenchTimelineEffects(controller, state, handles, snackbar, dock, reduceMotion = false)
+            LazyColumn(Modifier.height(260.dp), state = handles.listState) {
+                items(handles.itemCount) { index -> Text("位置 $index", Modifier.height(80.dp)) }
+            }
+        }
+        compose.runOnIdle { count.intValue = 20 }
+        compose.onNodeWithText("位置 20").assertIsDisplayed()
+        // 新提问和排队状态出现后，在动画进行中通知输入栏高度变化。
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { count.intValue = 21 }
+        compose.mainClock.advanceTimeByFrame()
+        compose.runOnIdle { dock.intValue += 50 }
+        compose.mainClock.advanceTimeBy(480)
+        compose.onNodeWithText("位置 21").assertIsDisplayed()
+        compose.onNodeWithText("位置 1").assertDoesNotExist()
+    }
+
+    @Test fun `重开一轮后继续多轮再发送时输入栏增高仍跟随最新提问`() {
+        val submit = CompletableDeferred<Unit>()
+        val gateway = object : ConversationRepository by repo {
+            override suspend fun submitMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance {
+                submit.await()
+                return MessageAcceptance("submitted", message.clientMessageId.value)
+            }
+        }
+        val active = WorkbenchController(scope, gateway, catalog,
+            { ConversationScope("profile", "host", "account", "device") }, restoreLastThread = false)
+        try {
+            repo.recent = TimelinePage(listOf(row("a-user", 1, "第一问"), row("a-answer", 2, "第一答")), null)
+            // 复用已有阅读进度，模拟从历史重开时第一帧就能直接展示上一轮。
+            compose.runOnUiThread {
+                active.recordReadingProgress(thread.value, ConversationReadingProgress(emptyList()), true)
+                active.openThread(thread.value)
+            }
+            showWorkbench(workbench = active)
+            compose.onNodeWithText("第一答").assertIsDisplayed()
+            for (i in 3L..20L) {
+                val suffix = if (i % 2L == 1L) "user" else "answer"
+                val next = row("$i-$suffix", i, "消息第 $i 条")
+                compose.runOnIdle {
+                    assertTrue(repo.events.tryEmit(VerifiedConversationEvent.TimelineUpsert(next.id, i, i, next)))
+                }
+            }
+            compose.onNodeWithText("消息第 20 条").assertIsDisplayed()
+            compose.runOnIdle { active.editDraft("刚刚发出的提问") }
+            compose.waitForIdle()
+            // 发送引起输入栏增高。在回执和新回复到达前就要保持末轮可见。
+            compose.runOnIdle { active.sendDraft() }
+            compose.mainClock.advanceTimeBy(640)
+            assertTrue("断言必须发生在提交仍待受理时", (active.state.value.timeline as Loadable.Ready).value.last().pendingAcceptance)
+            compose.onNodeWithText("刚刚发出的提问").assertIsDisplayed()
+            compose.onNodeWithText("第一问").assertDoesNotExist()
+        } finally {
+            active.close()
+        }
+    }
+
     @Test fun `重开补读只增长末行文字时仍保存完整阅读位置`() {
         val known = "首".repeat(45) + "\n\n末"
         val complete = known + "行仍有新字"

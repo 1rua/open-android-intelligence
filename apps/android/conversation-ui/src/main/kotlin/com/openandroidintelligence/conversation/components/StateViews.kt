@@ -20,6 +20,7 @@ import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.READING_PROGRESS_READ_FAILED
 import com.openandroidintelligence.conversation.state.READING_PROGRESS_WRITE_FAILED
 import com.openandroidintelligence.conversation.state.WorkbenchHistoryFailure
+import com.openandroidintelligence.conversation.state.WorkbenchNotices
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.resources.R as UiR
 
@@ -59,7 +60,7 @@ fun <T> LoadableRegion(state: Loadable<T>, emptyHint: String, onRetry: () -> Uni
                 icon = Icons.Default.ErrorOutline,
                 title = stringResource(if (state.isHistoryReadFailure) UiR.string.conv_history_load_failed
                     else UiR.string.common_status_load_failed),
-                body = if (state.isHistoryReadFailure) null else localizedLoadFailure(state.code),
+                body = if (state.isHistoryReadFailure) historyExplanation(state.code) else localizedLoadFailure(state.code),
                 failed = true,
                 action = if (state.retryable) stringResource(state.retryLabelRes) to onRetry else null,
             )
@@ -74,7 +75,7 @@ fun OpeningHistoryStatus(state: Loadable<*>, onRetry: () -> Unit, modifier: Modi
     when (state) {
         Loadable.Loading -> LinearProgressIndicator(modifier.fillMaxWidth())
         is Loadable.Failed -> Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            val title = if (state.isHistoryReadFailure) stringResource(UiR.string.conv_history_load_failed)
+            val title = if (state.isHistoryReadFailure) historyExplanation(state.code) ?: stringResource(UiR.string.conv_history_load_failed)
                 else localizedLoadFailure(state.code)
             Text(
                 title,
@@ -100,7 +101,16 @@ internal fun workbenchHistoryFailureText(failure: WorkbenchHistoryFailure): Stri
     WorkbenchHistoryFailure.PI_HISTORY_BAD_FORMAT -> UiR.string.conv_history_pi_bad_format
     WorkbenchHistoryFailure.PI_HISTORY_TRANSPORT -> UiR.string.conv_failure_local_transport
     WorkbenchHistoryFailure.PI_HISTORY_REJECTED -> UiR.string.conv_history_host_rejected
+    WorkbenchHistoryFailure.PI_UPSTREAM_ERROR -> UiR.string.conv_history_pi_upstream
+    WorkbenchHistoryFailure.HERMES_UPSTREAM_ERROR -> UiR.string.conv_history_hermes_upstream
+    WorkbenchHistoryFailure.OPENCODE_UPSTREAM_ERROR -> UiR.string.conv_history_opencode_upstream
+    WorkbenchHistoryFailure.CURSOR_SESSION_OWNED -> UiR.string.conv_history_session_owned
 })
+
+/** 历史错误只显示已识别的失败原因，不把电脑端异常原文带入列表。 */
+@Composable
+private fun historyExplanation(code: String): String? =
+    WorkbenchHistoryFailure.fromCode(code)?.takeIf { it.isAgentFailure }?.let { workbenchHistoryFailureText(it) }
 
 @Composable
 private fun localizedLoadFailure(code: String): String =
@@ -118,8 +128,23 @@ private fun Context.specificFailureText(code: String): String? {
     if (value.startsWith("POST_LOGIN_INITIALIZATION_FAILED:")) {
         return getString(UiR.string.conv_state_init_failed, getString(initializationStage(value.substringAfter(':'))))
     }
+    if (value.startsWith("SEND_OUTCOME_UNKNOWN:")) {
+        return getString(missingSendResult(value))
+    }
     val id = sessionFailure(value) ?: conversationFailure(value) ?: serviceFailure(value)
     return id?.let { getString(it) }
+}
+
+/** 只显示已经发生的错误。回执缺失时不能断言电脑没有收到，也不提示重新发送。 */
+private fun missingSendResult(code: String): Int = when {
+    // 已有的批次限制和原消息核对指引优先于通用缺回执提示。
+    code == WorkbenchNotices.BatchDeleted -> UiR.string.conv_send_batch_deleted
+    code == WorkbenchNotices.BatchAccepted -> UiR.string.conv_send_batch_accepted
+    code == WorkbenchNotices.RetryBatch -> UiR.string.conv_send_retry_batch
+    code == WorkbenchNotices.RetryMessage -> UiR.string.conv_send_retry_message
+    code.contains("TIMEOUT") -> UiR.string.conv_send_timed_out
+    code.includesAny("TRANSPORT_CLOSED", "DISCONNECTED", "CONNECTION", "CHANNEL_CLOSED") -> UiR.string.conv_send_disconnected
+    else -> UiR.string.conv_send_no_result
 }
 
 private fun conversationFailure(value: String): Int? =
@@ -169,9 +194,15 @@ private fun approvalFailure(value: String): Int? = when {
     value.contains("APPROVAL_UNSUPPORTED") -> UiR.string.conv_state_approval_unavailable
     value.contains("APPROVAL_EXPIRED") -> UiR.string.conv_state_approval_timeout
     value.contains("APPROVAL_FAILED") -> UiR.string.conv_state_approval_not_delivered
+    else -> steeringNotice(value)
+}
+
+private fun steeringNotice(value: String): Int? = when {
     value.startsWith("STEERED:") -> UiR.string.conv_state_steer_delivered
+    value.substringAfterLast(':') == "STEERING_GENERATION_CHANGED" -> UiR.string.conv_steer_task_changed
+    value.substringAfterLast(':') == "NO_RUNNING_GENERATION" -> UiR.string.conv_steer_task_ended
     value.contains("STEERING_UNSUPPORTED") -> UiR.string.conv_state_steering_unsupported
-    value.startsWith("STEERING_UNAVAILABLE:") -> when {
+    value.startsWith("STEERING_UNAVAILABLE:") || value.substringAfterLast(':') == "STEER_UNAVAILABLE" -> when {
         value.endsWith(":ATTACHMENTS") -> UiR.string.conv_state_steer_attachments_rejected
         else -> UiR.string.conv_state_steer_failed
     }
@@ -208,12 +239,21 @@ private fun creationFailure(value: String): Int? = when {
     value.contains("CONVERSATION_CREATE_UNAVAILABLE") -> UiR.string.conv_state_create_unavailable
     value.contains("CONVERSATION_CREATE_TIMEOUT") -> UiR.string.conv_state_create_timeout
     value.contains("CONVERSATION_CREATE_CANCELLED") || value.contains("USER_CANCELLED") -> UiR.string.conv_state_create_stopped
-    value == "CONVERSATION_CREATE_FAILED:OUTCOME_UNKNOWN" -> UiR.string.conv_state_outcome_unknown
-    value.contains("CONVERSATION_CREATE_FAILED") -> UiR.string.conv_state_create_failed_fallback
+    value.startsWith("MODEL_CATALOG_FAILED:") -> UiR.string.conv_catalog_missing
+    value.contains("CONVERSATION_CREATE_FAILED") -> creationReason(value.substringAfterLast(':'))
     else -> null
 }
 
+private fun creationReason(code: String) = when (code) {
+    "OUTCOME_UNKNOWN" -> UiR.string.conv_create_no_receipt
+    "PI_UPSTREAM_ERROR" -> UiR.string.conv_create_pi_upstream
+    "HERMES_UPSTREAM_ERROR" -> UiR.string.conv_create_hermes_upstream
+    "OPENCODE_UPSTREAM_ERROR" -> UiR.string.conv_create_opencode_upstream
+    else -> if (rejectedWorkspacePath(code)) UiR.string.conv_workspace_path_denied else UiR.string.conv_state_create_failed_fallback
+}
+
 private fun requestFailure(value: String): Int? = when {
+    value == "ATTACHMENT_DELIVERY_UNCONFIRMED" -> UiR.string.conv_attachment_delivery_unconfirmed
     rejectedWorkspacePath(value) -> UiR.string.conv_workspace_path_denied
     value == com.openandroidintelligence.conversation.state.LOCAL_RECOVERY_SEND_FAILED -> UiR.string.conv_composer_delivery_failed
     value.contains("RENAME") || value.contains("TITLE_UPDATE") -> UiR.string.conv_state_rename_failed

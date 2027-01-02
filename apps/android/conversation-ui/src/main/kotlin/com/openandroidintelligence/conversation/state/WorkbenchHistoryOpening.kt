@@ -150,7 +150,6 @@ private fun WorkbenchSession.prepareThreadOpening(threadId: String, clickedAt: L
     activeThreadId = threadId
     val savedComposer = composerDrafts[threadId]
     restoreOpeningDraftState(threadId, savedComposer, restored)
-    onActiveThreadChanged(threadId)
     if (sendAtomPersistence==null) sendAtomsByThread.putIfAbsent(threadId,linkedMapOf())
     clearOpeningMirror()
     memory?.let { restoreOpeningCache(threadId, it) }
@@ -163,6 +162,8 @@ private fun WorkbenchSession.prepareThreadOpening(threadId: String, clickedAt: L
     val waiting = waitingAttachmentSubmissions.values.filter { it.submission.conversationId == threadId }
     pendingSubmission = waiting.lastOrNull()?.submission
     publishThreadOpening(threadId, clickedAt, memory, restored, savedComposer, waiting)
+    // 首次目录请求要绑定刚刚发布的会话与页面代次，快速失败也能在当前页提示。
+    onActiveThreadChanged(threadId)
     loadCatalog()
     GatewayLog.protocolEvidence("timeline.opened", mapOf("conversationId" to threadId, "epoch" to threadEpoch,
         "source" to if (memory != null) "memory" else "pending", "clickedAtNs" to clickedAt))

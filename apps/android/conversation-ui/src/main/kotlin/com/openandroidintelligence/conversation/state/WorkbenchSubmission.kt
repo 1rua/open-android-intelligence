@@ -79,6 +79,7 @@ private class SubmissionAttempt(
     private var draftWasCleared = submission.optimisticEntry != null
     private var recoveringAttachments = false
     private var preparingNewMessage = false
+    private var retryingUnknown = false
     private var confirmedUnsentBeforeRetry: LocalSendAtom? = null
 
     suspend fun dispatch() = with(session) {
@@ -111,12 +112,15 @@ private class SubmissionAttempt(
             command = command,
             delivery = submission.delivery,
         )
-        val previous = atomsFor(target)[message.clientMessageId.value]
         localEntryKey = entry.key
+        val previous = atomsFor(target)[message.clientMessageId.value]
+        retryingUnknown = previous.hasUnconfirmedOutcome()
         persistOutgoing(target, entry, message, attachments)
         if (moved(target)) return@with
-        publishEntry(target, entry)
-        suggestTitle(target, message, attachments)
+        if (!retryingUnknown) {
+            publishEntry(target, entry)
+            suggestTitle(target, message, attachments)
+        }
         if (shouldBatch(command)) {
             collectingUnits[message.clientMessageId.value] = target to message
             persistCheckpoint()
@@ -128,11 +132,7 @@ private class SubmissionAttempt(
             val acceptance = submit(target, message, previous) ?: return@with
             if (!applyAcceptance(target, message, entry, attachments, acceptance)) return@with
         }
-        // 受理前保留附件，供失败后重试。
-        localSendRecovery.forget(submission.clientMessageId)
-        submission.attachmentIds.forEach { releaseSubmittedAttachment(target, it) }
-        if (failedSubmission?.clientMessageId == submission.clientMessageId) failedSubmission = null
-        persistCheckpoint()
+        finishAcceptedDraft(target, submission)
     }
 
     private suspend fun resolveTarget(): String = with(session) {
@@ -205,18 +205,15 @@ private class SubmissionAttempt(
             previous ?: LocalSendAtom(
                 conversationId = ConversationId(target), clientMessageId = message.clientMessageId,
                 parts = parts(message, attachments), timestamp = entry.timestamp, delivery = submission.delivery,
-                bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION, command = message.command,
+                bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION, command = message.command, generationId = submission.expectedGenerationId,
             )
         }
         flushPendingPersistence()
         recoveredAttachmentSubmissions.remove(submission.clientMessageId)
         confirmFailedDraftCreationPersisted(submission.clientMessageId)
         persistCheckpoint()
-        archiveBeforeMessageSubmit(target,submission.attachmentIds)
-        if (submission.delivery == com.openandroidintelligence.conversation.ports.MessageDeliveryMode.STEER &&
-            submission.expectedGenerationId != null && submission.expectedGenerationId !=
-            (repository as? com.openandroidintelligence.conversation.ports.GenerationTracker)?.generationId?.value)
-            error("STEERING_GENERATION_CHANGED")
+        // 未知消息先核对原结果，确认不存在后由附件恢复流程重新归档。
+        if (!retryingUnknown) archiveBeforeMessageSubmit(target, submission.attachmentIds)
     }
 
     private fun publishEntry(target: String, entry: TimelineEntry) = with(session) {
@@ -233,9 +230,7 @@ private class SubmissionAttempt(
             generation = if (submission.keepsGenerationWhilePreparing(state.generation)) state.generation else GenerationState.QUEUED,
         ) }
 
-        if (eventJob?.isActive != true) {
-            observeThreadEvents()
-        }
+        if (eventJob?.isActive != true) observeThreadEvents()
     }
 
     private fun suggestTitle(target: String, message: OutgoingMessage, submittedAttachments: List<TimelineAttachment>) =
@@ -300,7 +295,7 @@ private class SubmissionAttempt(
             recoveringAttachments = true
             remoteIds = retrySubmittedAttachments(target, previous).remoteIds
             recoveringAttachments = false
-            original.copy(attachmentIds = remoteIds)
+            original.copy(attachmentIds = remoteIds, command = previous.command)
         } else original
         val latest = atomsFor(target)[clientId]
         if (wasDeleted(target, clientId)) return@with null
@@ -333,7 +328,7 @@ private class SubmissionAttempt(
             }
             acceptance.delivery == MessageDeliveryMode.STEER -> {
                 acceptSteering(target, message, entry, acceptance)
-                false
+                acceptance.authoritative
             }
             !acceptance.authoritative -> {
                 rememberProvisional(target, message)
@@ -367,12 +362,7 @@ private class SubmissionAttempt(
 
     private suspend fun rememberProvisional(target: String, message: OutgoingMessage) = with(session) {
         nativePendingSubmissions[message.clientMessageId.value] = submission.provisionalAttachments(target, drafts)
-        // 实时回执可能早于本地提交返回。
-        if (atomsFor(target)[message.clientMessageId.value]?.submissionState == LocalSubmissionState.ACCEPTED) {
-            nativePendingSubmissions.remove(message.clientMessageId.value)
-            submission.attachmentIds.forEach { releaseSubmittedAttachment(target, it) }
-            if (failedSubmission?.clientMessageId == submission.clientMessageId) failedSubmission = null
-        }
+        // 实时回执可能早于本地提交返回，统一按已保存的结果结算。
         updateProvisionalAcceptanceState(target, submission.clientMessageId) { it.copy(notice = null) }
         persistCheckpoint()
     }
@@ -404,9 +394,11 @@ private class SubmissionAttempt(
         statusReceipt?.let { receipt -> messageStatusRevisions.putIfAbsent(acceptance.messageId, receipt.revision) }
         update { state ->
             val remainingBatch = state.pendingBatch.filterNot { row -> row.key == entry.key }
+            val deliveries = state.pendingDeliveries.withoutClient(message.clientMessageId)
             state.copy(
                 composer = ComposerState.EDITING,
-                timeline = Loadable.Ready(renderTimeline(remainingBatch)),
+                timeline = Loadable.Ready(renderTimeline(remainingBatch, deliveries)),
+                pendingDeliveries = deliveries,
                 pendingBatch = remainingBatch,
                 notice = null,
                 generation = generationAfterAcceptance(target, listOf(message.clientMessageId.value), state.generation),
@@ -437,21 +429,25 @@ private class SubmissionAttempt(
         val ownsTarget = ownsFailureTarget()
         if (ownsTarget) failedSubmission = submission.copy(conversationId = sendTarget ?: submission.conversationId)
         val failure = (cause as? ConversationFailureException)?.failure
-        val prior = confirmedUnsentBeforeRetry ?: sendTarget?.let { atomsFor(it)[submission.clientMessageId] }
-        val alreadyUnknown = sendTarget?.let { atomsFor(it)[submission.clientMessageId]?.submissionState == LocalSubmissionState.OUTCOME_UNKNOWN } == true
-        val resolved = resolveAttemptFailure(cause, prior, alreadyUnknown, failure)
+        val atom = sendTarget?.let { atomsFor(it)[submission.clientMessageId] }
+        val resolved = resolveAttemptFailure(cause, atom, failure)
         persistFailureAtom(resolved, failure)
+        if (settleAcceptedDraftAfterFailure(sendTarget, submission)) return@with
         if (restoreRecoveryBeforeDispatch(submission, resolved.unknown)) return@with
         if (!ownsTarget) { restoreInactiveFailedDraft(sendTarget, submission, drafts); return@with }
-        publishFailure(failure, resolved.unknown, resolved.code)
+        publishFailure(failure, resolved)
     }
 
     // 新消息在派发前保存失败可以重试。已有未知回执一律保留原判断。
     private fun resolveAttemptFailure(
-        cause: Throwable, prior: LocalSendAtom?, alreadyUnknown: Boolean, failure: ConversationFailure?,
-    ) = if (preparingNewMessage && cause is java.io.IOException && !alreadyUnknown) {
-        ResolvedSubmissionFailure(errorCodeOf(cause), unknown = false, confirmedNotDelivered = true)
-    } else resolveSubmissionFailure(cause, prior, recoveringAttachments, alreadyUnknown, failure)
+        cause: Throwable, atom: LocalSendAtom?, failure: ConversationFailure?,
+    ): ResolvedSubmissionFailure {
+        val alreadyUnknown = retryingUnknown || atom.hasUnconfirmedOutcome(atDispatch = true)
+        if (preparingNewMessage && cause is java.io.IOException && !alreadyUnknown) {
+            return ResolvedSubmissionFailure(errorCodeOf(cause), unknown = false, confirmedNotDelivered = true)
+        }
+        return resolveSubmissionFailure(cause, confirmedUnsentBeforeRetry ?: atom, recoveringAttachments, alreadyUnknown, failure)
+    }
 
     private suspend fun persistFailureAtom(resolved: ResolvedSubmissionFailure, failure: ConversationFailure?) = with(session) {
         val target = sendTarget ?: return@with
@@ -464,23 +460,25 @@ private class SubmissionAttempt(
         }
     }
 
-    private fun publishFailure(failure: ConversationFailure?, unknown: Boolean, code: String) = with(session) {
+    private fun publishFailure(failure: ConversationFailure?, resolved: ResolvedSubmissionFailure) = with(session) {
         val target = sendTarget
+        val restoreDraft = resolved.canRestoreDraft(target)
         update { state ->
             val remaining = state.pendingBatch.filterNot { it.key == localEntryKey }
             state.copy(
                 composer = ComposerState.FAILED,
                 attachments = state.attachments.withRestoredAttachments(failedDraftAttachments(target, submission, drafts)),
-                notice = if (failure == null) "${if (unknown) "SEND_OUTCOME_UNKNOWN" else "SEND_FAILED"}:$code" else null,
-                generation = generationAfterSubmissionFailure(state.generation, unknown),
+                notice = failureNotice(failure, resolved),
+                generation = generationAfterSubmissionFailure(state.generation, resolved.unknown),
                 timeline = when {
                     target != null && state.activeThreadId == target -> Loadable.Ready(renderTimeline(remaining))
                     // 建会话已明确失败，还没有远端消息。只撤下这次点击的占位，不影响并行等待的附件。
-                    target == null && !unknown -> state.withoutDraftPlaceholder(localEntryKey)
+                    target == null && !resolved.unknown -> state.withoutDraftPlaceholder(localEntryKey)
                     else -> state.timeline
                 },
                 pendingBatch = remaining,
-                draft = if (canRestoreText(state)) submission.text else state.draft,
+                // 断线时保存原请求供恢复。只有已确认没有投递的原稿才能直接回到输入框。
+                draft = if (restoreDraft && canRestoreText(state)) submission.text else state.draft,
             )
         }
     }
@@ -492,7 +490,7 @@ private class SubmissionAttempt(
 private suspend fun WorkbenchSession.queryPreviousMessage(target: String, clientId: ClientMessageId): TimelineMessage? {
     val query = repository as? com.openandroidintelligence.conversation.ports.MessageOutcomeQuery
         ?: throw java.io.IOException("MESSAGE_QUERY_UNAVAILABLE")
-    return timelineLoadResult { query.queryMessage(target, clientId) }.getOrElse { cause ->
+    return timelineLoadResult { query.queryForRetry(target, clientId) }.getOrElse { cause ->
         throw java.io.IOException("MESSAGE_QUERY_FAILED:${errorCodeOf(cause)}", cause)
     }
 }

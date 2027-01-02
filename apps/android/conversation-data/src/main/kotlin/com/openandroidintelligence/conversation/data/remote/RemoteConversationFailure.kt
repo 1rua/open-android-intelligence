@@ -76,25 +76,41 @@ private fun RemoteRpcException.rpcConversationFailure(): ConversationFailure = w
     RemoteRpcFailureOrigin.LOCAL -> ConversationFailure(ConversationFailureOrigin.LOCAL, code)
 }
 
-/** Pi 历史读取与实时开流分别向界面交付失败，分片外层异常沿用已携带的内层原因。 */
+/** 历史和开流各自交付失败。只采信当前助手在远端明确报告的历史错误。 */
 internal suspend fun RemoteSessionCarrier.readTimelineHistory(sessionId: String, page: PageRequest): RemoteHistoryPage {
-    if (backend != "pi") return history(sessionId, page)
     return try {
         history(sessionId, page)
     } catch (failure: RemoteSessionException) {
-        throw failure.asPiHistoryFailure()
+        throw failure.asHistoryFailure(backend)
     } catch (failure: RemoteRpcException) {
-        throw failure.asPiHistoryFailure()
+        throw failure.asHistoryFailure(backend)
     } catch (failure: RemoteProtocolException) {
-        throw failure.asPiHistoryFailure()
+        throw failure.asHistoryFailure(backend)
     }
 }
 
-private fun Exception.asPiHistoryFailure(): ConversationHistoryFailureException {
-    val detail = conversationFailure() ?: throw this
+private val historyFailureCodes = mapOf(
+    "pi" to "PI_UPSTREAM_ERROR",
+    "hermes" to "HERMES_UPSTREAM_ERROR",
+    "opencode" to "OPENCODE_UPSTREAM_ERROR",
+    "cursor" to "CURSOR_SESSION_OWNED",
+)
+
+private fun Exception.asHistoryFailure(backend: String): Exception {
+    val expected = historyFailureCodes[backend] ?: return this
+    val parsed = conversationFailure() ?: return this
+    // 内层进程的数字码不能覆盖已确认的读取原因，其余助手的通用失败沿用原处理。
+    val wireCode = (this as? RemoteRpcException)?.diagnostic?.wireCode
+    val reported = parsed.origin == ConversationFailureOrigin.REMOTE && (parsed.code == expected || wireCode == expected)
+    if (!reported && backend != "pi") return this
+    val detail = if (reported) parsed.copy(code = expected) else parsed
+    if (backend == "pi") logPiHistoryFailure(detail)
+    return ConversationHistoryFailureException(detail).apply { initCause(this@asHistoryFailure) }
+}
+
+private fun logPiHistoryFailure(detail: ConversationFailure) {
     val code = detail.code?.takeIf(PI_HISTORY_LOG_CODES::contains) ?: "OTHER"
     GatewayLog.w("RemotePiHistory", "stage=history.read origin=${detail.origin} code=$code")
-    return ConversationHistoryFailureException(detail).apply { initCause(this@asPiHistoryFailure) }
 }
 
 private fun JsonValue.present(key: String): JsonValue? = at(key)?.takeUnless { it == JsonValue.JNull }

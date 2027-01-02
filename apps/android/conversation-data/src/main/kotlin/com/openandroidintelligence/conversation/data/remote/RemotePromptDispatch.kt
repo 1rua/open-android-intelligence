@@ -106,6 +106,11 @@ private suspend fun RemoteConversationRepository.prepareAndSubmit(
             // 预选与正文共用单飞、队首和失败结算，拒绝时保留未发送许可与宿主错误详情。
             draftSettings.applyBeforePrompt(this@prepareAndSubmit, conversationId, turn)
             val model = models[conversationId]
+            // 已向界面返回准备回执。等本会话在途的首屏快照取完再派发，避免旧请求只截到新提问。
+            if (carrier is AcpSessionCarrier) {
+                target.acpHistoryReads.awaitStartedReads()
+                current()
+            }
             val result = carrier.dispatchSubmission(nativeSessionId, turn, content, model, preparing) {
                 beginPromptDispatch(conversationId, turn, recovery, images.forEcho(content))
             }
@@ -139,7 +144,10 @@ internal suspend fun RemoteConversationRepository.steerMessageInternal(
         return admitSubmission(conversationId, submission, recovery, mustQueue = true)
     }
     val target = projection(conversationId)
-    val generation = target.steerGeneration() ?: throw RemoteSessionException("NO_RUNNING_GENERATION")
+    // 缺少目标轮次时尚未调用载体，明确告知上层可以退回原稿。
+    val generation = target.steerGeneration() ?: throw RemoteSessionException(
+        "NO_RUNNING_GENERATION", deliveryOutcome = com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome.NOT_SENT,
+    )
     if (carrier is CodexSessionCarrier) validateSubmission(conversationId, message)
     val text = deviceContextFor(message)?.let { "$it\n\n${message.text}" }
         ?.takeUnless { carrier is CodexSessionCarrier && it.length > PROMPT_TEXT_LIMIT } ?: message.text
@@ -229,14 +237,14 @@ private suspend fun RemoteConversationRepository.publishPromptResult(id: String,
 private suspend fun RemoteConversationRepository.settlePromptFailure(id: String, turn: PendingTurn, cause: Exception) {
     val target = projection(id)
     val settled = withSessionLock(id) {
-        if (!isCurrentTurn(id, turn)) return@withSessionLock false
+        if (!isCurrent() || !isCurrentTurn(id, turn)) return@withSessionLock false
         if (turn.shouldDefer(target, cause)) {
             deferUntilIdle(id, turn)
             return@withSessionLock true
         }
         turn.consumeQueueHead()
         val failure = cause.promptFailure()
-        if (carrier is AcpSessionCarrier && failure.isBusyRejection() && currentCoroutineContext()[RemoteRecoveryDispatch] == null) {
+        if (shouldParkBusyPrompt(failure)) {
             parkBusyPrompt(id, target, turn)
             return@withSessionLock false
         }
@@ -272,6 +280,9 @@ private suspend fun RemoteConversationRepository.publishPromptRejection(id: Stri
 }
 
 /** 只有宿主明确拒绝的正忙响应可排队；丢失回执不能授权重发。 */
+private suspend fun RemoteConversationRepository.shouldParkBusyPrompt(failure: RemotePromptFailure) =
+    carrier is AcpSessionCarrier && failure.isBusyRejection() && currentCoroutineContext()[RemoteRecoveryDispatch] == null
+
 private fun RemotePromptFailure.isBusyRejection(): Boolean {
     if (!rejected || detail.origin != ConversationFailureOrigin.REMOTE) return false
     if (detail.code == "ACP_SESSION_BUSY") return true
@@ -316,7 +327,11 @@ private suspend fun RemoteConversationRepository.beginPromptDispatch(
     }
     recovery?.begin(carrier.channel.guardsTransportSend) { isCurrent() && isCurrentTurn(id, turn) }
     turn.consumeQueueHead()
-    synchronized(target) { target.userEchoes.dispatch(turn, content) }
+    synchronized(target) {
+        // 准备发送期间可能读完上一轮，用户回显与回复都使用实际派发时的边界。
+        target.recordAcpBoundary()
+        target.userEchoes.dispatch(turn, content)
+    }
     turn.preparation = null
     turn.awaitingDispatch = false
 }

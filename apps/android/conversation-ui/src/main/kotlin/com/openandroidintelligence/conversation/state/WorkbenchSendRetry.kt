@@ -18,6 +18,15 @@ internal suspend fun WorkbenchSession.recoverOrdinary(atom: LocalSendAtom) {
     OrdinaryRecovery(this, atom).recover()
 }
 
+/** 从持久提交取回正文，保留旧记录里以命令分片保存的原始输入。 */
+internal fun LocalSendAtom.originalSubmissionText() = parts.joinToString("") { part ->
+    when (part) {
+        is MessagePart.Text -> part.value
+        is MessagePart.Command -> part.rawText
+        else -> ""
+    }
+}
+
 private class OrdinaryRecovery(private val session: WorkbenchSession, private val atom: LocalSendAtom) {
     private val threadId = atom.conversationId.value
     private val clientId = atom.clientMessageId.value
@@ -46,7 +55,7 @@ private class OrdinaryRecovery(private val session: WorkbenchSession, private va
     private suspend fun recoverMessage() = with(session) {
         val known = queryOutcome()
         if (clearDeleted(known, save = true)) return@with
-        val text = originalText()
+        val text = atom.originalSubmissionText()
         val retried = retryAttachments(known)
         if (clearDeleted(null, save = false)) return@with
         val acceptedFromEvent = acceptedMessageId()
@@ -71,7 +80,7 @@ private class OrdinaryRecovery(private val session: WorkbenchSession, private va
         }
         val query = repository as? com.openandroidintelligence.conversation.ports.MessageOutcomeQuery
             ?: throw java.io.IOException("MESSAGE_QUERY_UNAVAILABLE")
-        val known = query.queryMessage(threadId, atom.clientMessageId)
+        val known = query.queryForRetry(threadId, atom.clientMessageId)
         hydrateSendAtoms(threadId,refresh=true)
         querying = false
         known
@@ -83,14 +92,6 @@ private class OrdinaryRecovery(private val session: WorkbenchSession, private va
         if (activeThreadId == threadId) update { it.copy(timeline = Loadable.Ready(renderTimeline(it.pendingBatch))) }
         else if (save) persistCheckpoint()
         true
-    }
-
-    private fun originalText() = atom.parts.joinToString("") { part ->
-        when (part) {
-            is MessagePart.Text -> part.value
-            is MessagePart.Command -> part.rawText
-            else -> ""
-        }
     }
 
     private fun acceptedMessageId() = session.atomsFor(threadId)[clientId]
@@ -121,6 +122,7 @@ private class OrdinaryRecovery(private val session: WorkbenchSession, private va
         }
         if (acceptance.delivery == com.openandroidintelligence.conversation.ports.MessageDeliveryMode.STEER) {
             recordSteering(threadId, clientId, acceptance, retried.localDraftIds)
+            if (acceptance.authoritative) retried.localDraftIds.forEach { releaseSubmittedAttachment(threadId, it) }
             if (activeThreadId == threadId) update { state -> state.copy(composer=ComposerState.EDITING,
                 timeline=Loadable.Ready(renderTimeline(state.pendingBatch)),notice="STEERED:CURRENT_TURN") }
             persistCheckpoint()
@@ -142,7 +144,8 @@ private class OrdinaryRecovery(private val session: WorkbenchSession, private va
             mutableState.value.attachments.map { attachmentCoordinator?.remoteAttachmentId(it.id.value) } == attachmentIds
         update { state ->
             val pending = state.pendingBatch.filterNot { it.key == "local_${atom.clientMessageId.value}" }
-            state.copy(timeline = Loadable.Ready(renderTimeline(pending)), pendingBatch = pending,
+            val deliveries = state.pendingDeliveries.withoutClient(atom.clientMessageId)
+            state.copy(timeline = Loadable.Ready(renderTimeline(pending, deliveries)), pendingBatch = pending, pendingDeliveries = deliveries,
                 draft = if (matchingDraft) "" else state.draft, composer = ComposerState.EDITING,
                 generation = generationAfterAcceptance(threadId, listOf(atom.clientMessageId.value), state.generation), notice = null)
         }
@@ -150,10 +153,12 @@ private class OrdinaryRecovery(private val session: WorkbenchSession, private va
             .map { it.id.value }.plus(retried.localDraftIds).distinct().forEach { releaseSubmittedAttachment(threadId,it) }
     }
 
+    private fun mustKeepUnknown(): Boolean = querying || remotelyAccepted || atom.hasUnconfirmedOutcome()
+
     private suspend fun recordFailure(cause: Throwable) = with(session) {
         // 恢复附件尚未返回时，原 prompt 未发送的事实不能被这次附件错误覆盖。
         val prior = if (recoveringAttachments) atom else (atomsFor(threadId)[clientId] ?: atom)
-        val resolved = resolveSubmissionFailure(cause, prior, recoveringAttachments, querying || remotelyAccepted)
+        val resolved = resolveSubmissionFailure(cause, prior, recoveringAttachments, mustKeepUnknown())
         changeSendAtom(threadId, atom.clientMessageId.value) { old ->
             old?.takeIf { it.submissionState != LocalSubmissionState.ACCEPTED }?.copy(
                 submissionState = if (resolved.unknown) LocalSubmissionState.OUTCOME_UNKNOWN else LocalSubmissionState.FAILED,
@@ -184,7 +189,7 @@ internal suspend fun WorkbenchSession.recoverBatch(threadId: String, messages: L
         timelineLoadResult {
             val known = live.map { message ->
                 val atom = atomsFor(threadId)[message.clientMessageId.value]
-                if (isConfirmedNotDelivered(atom)) null else requireNotNull(query).queryMessage(threadId, message.clientMessageId)
+                if (isConfirmedNotDelivered(atom)) null else requireNotNull(query).queryForRetry(threadId, message.clientMessageId)
             }
             hydrateSendAtoms(threadId, refresh = true)
             settleRecoveredBatch(threadId, messages, frozenId, live, known)

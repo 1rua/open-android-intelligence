@@ -162,7 +162,7 @@ class TimelineReconciliationTest {
             reply("tool", "saved", 3).copy(parts = emptyList(), executionSteps = listOf(read)).saved(3),
             answer.saved(4).copy(executionSteps = emptyList(), replyPhase = ReplyPhase.FINAL, parts = answer.parts + attachment),
         )
-        val rows = mergeLocalSendAtoms(listOf(before, answer) + archive, listOf(atom("live")))
+        val rows = mergeLocalSendAtoms(listOf(before, answer) + archive, listOf(atom("live")), completeHistory = true)
         assertEquals(listOf("live", "progress", "result"), rows.map { it.id })
         assertEquals(listOf(false, true, false), rows.map { it.endsExecutionSegment })
         assertEquals(listOf(read.stepId), rows.last().executionSteps.map { it.stepId })
@@ -174,20 +174,133 @@ class TimelineReconciliationTest {
         val one = reply("first", "a", 1)
         val two = reply("second", "b", 2)
         val archive = listOf(archivedUser(1), one.saved(2), archivedUser(5, "next"), two.saved(6, "next"))
-        val rows = mergeLocalSendAtoms(listOf(one, two) + archive, listOf(atom("a"), atom("b")))
+        val rows = mergeLocalSendAtoms(listOf(one, two) + archive, listOf(atom("a"), atom("b")), completeHistory = true)
         assertEquals(listOf("a", "first", "b", "second"), rows.map { it.id })
         assertEquals(listOf(1L, 2L, 5L, 6L), rows.map { it.historySequence })
-        val overlap = mergeLocalSendAtoms(rows + archive, listOf(atom("a"), atom("b")))
+        val overlap = mergeLocalSendAtoms(rows + archive, listOf(atom("a"), atom("b")), completeHistory = true)
         assertEquals(rows, overlap)
     }
 
     @Test fun `多端出现同文同答或发送边界缺失时不猜测归属`() {
         val live = reply("same", "a", 1)
         val archive = listOf(archivedUser(1), live.saved(2), archivedUser(5, "next"), live.saved(6, "next"))
-        val conflicts = mergeLocalSendAtoms(listOf(live) + archive, listOf(atom("a")))
+        val conflicts = mergeLocalSendAtoms(listOf(live) + archive, listOf(atom("a")), completeHistory = true)
         assertEquals(3, conflicts.count { it.sender == "user" })
         val unknown = mergeLocalSendAtoms(listOf(live) + archive.take(2), listOf(atom("a").copy(sentAfterSequence = null)))
         assertEquals(2, unknown.count { it.sender == "user" })
+    }
+
+    @Test fun `前一轮已对账的回复仍是跨页续发的可见边界`() {
+        val first = atom("first").copy(submissionState = LocalSubmissionState.ACCEPTED)
+        val one = reply("答", "first", 1).copy(id = "remote-acp-stream:first")
+        val prior = archivedUser(2, "1").copy(id = "antigravity-history:chat:2")
+        val mirror = mergeLocalSendAtoms(listOf(prior, one.saved(3, "1"), one), listOf(first), completeHistory = true)
+        assertEquals(listOf(prior.id, one.id), mirror.map { it.id })
+        val second = atom("second").copy(submissionState = LocalSubmissionState.ACCEPTED, sentAfterSequence = 3)
+        val two = one.copy(id = "remote-acp-stream:second", generationId = "second")
+        val prompt = archivedUser(8, "2").copy(id = "antigravity-history:chat:8")
+        val sent = listOf(first, second)
+        val workbench = mergeLocalSendAtoms(mirror + listOf(prompt, two.saved(9, "2"), two), sent)
+        assertEquals(listOf(prior.id, one.id, prompt.id, two.id), workbench.map { it.id })
+        assertEquals(listOf(2L, 3L, 8L, 9L), workbench.map { it.historySequence })
+        assertEquals(sent.map { it.clientMessageId }, workbench.filter { it.sender == "user" }.map { it.clientMessageId })
+        val again = mergeLocalSendAtoms(workbench, sent)
+        assertEquals(listOf(prior.id, one.id, prompt.id, two.id), again.map { it.id })
+        assertEquals(listOf(2L, 3L, 8L, 9L), again.map { it.historySequence })
+    }
+
+    @Test fun `已保存空历史之后的不完整归档保留其他设备同文末尾提问`() {
+        val sent = atom("a").copy(submissionState = LocalSubmissionState.ACCEPTED)
+        val live = reply("样例回答", "a", 1).copy(id = "remote-acp-stream:reply", state = "CONFIRMED")
+        val other = archivedUser(13, "another-turn").copy(id = "opencode-history:chat:13")
+        val rows = mergeLocalSendAtoms(listOf(live, other), listOf(sent), completeHistory = false)
+        assertEquals(setOf(sent.clientMessageId.value, other.id), rows.filter { it.sender == "user" }.map { it.id }.toSet())
+        assertEquals(null, rows.single { it.id == other.id }.clientMessageId)
+        val onlyPrompt = mergeLocalSendAtoms(listOf(other), listOf(sent.copy(generationId = "request:a")), completeHistory = false)
+        assertEquals(setOf(sent.clientMessageId.value, other.id), onlyPrompt.map { it.id }.toSet())
+        assertEquals(null, onlyPrompt.single { it.id == other.id }.clientMessageId)
+    }
+
+    @Test fun `空历史已过期时以当前回复派发前的可见归档尾序核对末轮提问`() {
+        val sent = atom("b").copy(submissionState = LocalSubmissionState.ACCEPTED)
+        val prior = reply("上轮答", "1", 1).saved(3, "1")
+        val prompt = archivedUser(8, "2").copy(id = "opencode-history:chat:8")
+        val live = reply("本轮答", "b", 1).copy(id = "remote-acp-stream:b", state = "CONFIRMED", sentAfterSequence = 3)
+        val rows = mergeLocalSendAtoms(listOf(prior, prompt, live), listOf(sent))
+        assertEquals(listOf(prior.id, prompt.id, live.id), rows.map { it.id })
+        assertEquals(sent.clientMessageId, rows[1].clientMessageId)
+        val missing = mergeLocalSendAtoms(listOf(prompt, live), listOf(sent))
+        assertEquals(2, missing.count { it.sender == "user" })
+    }
+
+    @Test fun `重复对账时迟到的归档答复跟随已认领的同轮提问`() {
+        val request = atom("b").copy(submissionState = LocalSubmissionState.ACCEPTED, sentAfterSequence = 3)
+        val prior = reply("上轮答", "1", 1).saved(3, "1")
+        val prompt = archivedUser(8, "2").copy(id = "antigravity-history:chat:8")
+        val live = reply("本轮答", "b", 1).copy(id = "remote-acp-stream:b")
+        val sent = listOf(request)
+        val opened = mergeLocalSendAtoms(listOf(prior, prompt, live), sent)
+        assertEquals(listOf("1", "2", "2"), opened.map { it.generationId })
+        assertEquals(listOf(3L, 8L, null), opened.map { it.historySequence })
+        val saved = live.saved(9, "2")
+        val completed = mergeLocalSendAtoms(opened + saved, sent)
+        assertEquals(listOf(prior.id, prompt.id, live.id), completed.map { it.id })
+        assertEquals(listOf(3L, 8L, 9L), completed.map { it.historySequence })
+        assertEquals(completed, mergeLocalSendAtoms(completed + saved, sent))
+    }
+
+    @Test fun `已知是其他原生轮次或请求的同文末轮不能抢占续发`() {
+        val request = atom("b").copy(generationId = "host-turn-b", submissionState = LocalSubmissionState.ACCEPTED,
+            sentAfterSequence = 3)
+        val prior = reply("上轮答", "1", 1).saved(3, "1")
+        val live = reply("本轮答", "host-turn-b", 1).copy(id = "remote-acp-stream:b")
+        val prompt = archivedUser(8, "2").copy(id = "antigravity-history:chat:8")
+        for (foreign in listOf(prompt.copy(archiveRequestIds = setOf("other")), prompt.copy(generationId = "other-host-turn"),
+            prompt.copy(clientMessageId = ClientMessageId("other")))) {
+            val rows = mergeLocalSendAtoms(listOf(prior, foreign, live), listOf(request))
+            assertEquals(setOf(foreign.id, "b"), rows.filter { it.sender == "user" }.map { it.id }.toSet())
+            assertEquals(foreign, rows.single { it.id == foreign.id })
+            // 他端恰好给出同一答案，也不能使冲突的请求或原生轮次获得本机身份。
+            val answer = live.saved(9, requireNotNull(foreign.generationId))
+            val completed = mergeLocalSendAtoms(listOf(prior, foreign, answer, live), listOf(request))
+            assertEquals(setOf(foreign.id, "b"), completed.filter { it.sender == "user" }.map { it.id }.toSet())
+            assertEquals(setOf(prior.id, answer.id, live.id), completed.filter { it.sender == "assistant" }.map { it.id }.toSet())
+        }
+    }
+
+    @Test fun `部分页只有明确指向本机请求的提问时无需猜测发送边界`() {
+        val sent = atom("b").copy(submissionState = LocalSubmissionState.ACCEPTED, sentAfterSequence = null)
+        val prompt = archivedUser(8, "2").copy(id = "opencode-history:chat:8", archiveRequestIds = setOf("b"))
+        val live = reply("本轮答", "b", 1).copy(id = "remote-acp-stream:b", state = "CONFIRMED")
+        val rows = mergeLocalSendAtoms(listOf(prompt, live), listOf(sent))
+        assertEquals(listOf(prompt.id, live.id), rows.map { it.id })
+        assertEquals(sent.clientMessageId, rows.first().clientMessageId)
+        val conflict = prompt.copy(archiveRequestIds = setOf("b", "other"))
+        assertEquals(2, mergeLocalSendAtoms(listOf(conflict, live), listOf(sent)).count { it.sender == "user" })
+    }
+
+    @Test fun `重连后已认领的四个归档提问与各自临时回复交替排列`() {
+        val sent = (1..4).map { atom("client-$it").copy(submissionState = LocalSubmissionState.ACCEPTED) }
+        val records = sent.flatMapIndexed { index, request ->
+            val n = index + 1
+            val seq = 6L * index + 2
+            val user = archivedUser(seq, "saved-$n").copy(
+                id = "antigravity-history:chat:$seq", clientMessageId = request.clientMessageId)
+            val live = reply("回复$n", "client-$n", 1).copy(id = "remote-acp-stream:$n", state = "CONFIRMED")
+            listOf(user, live)
+        }
+        val rows = mergeLocalSendAtoms(records, sent)
+        assertEquals(records.map { it.id }, rows.map { it.id })
+        assertEquals(listOf(null, null, null, null), rows.filter { it.sender == "assistant" }.map { it.historySequence })
+        assertEquals(rows, rows.inTimelineOrder())
+    }
+
+    @Test fun `旧本机占位与同请求的已认领归档并存时只呈现归档`() {
+        val sent = atom("client").copy(submissionState = LocalSubmissionState.ACCEPTED)
+        val local = mergeLocalSendAtoms(emptyList(), listOf(sent)).single()
+        val user = archivedUser(2).copy(id = "opencode-history:chat:2", clientMessageId = sent.clientMessageId)
+        val rows = mergeLocalSendAtoms(listOf(local, user), listOf(sent))
+        assertEquals(listOf(user.id), rows.map { it.id })
     }
 
     @Test fun `两次本机同文同答之间保留另一设备的真实插话`() {
@@ -199,7 +312,7 @@ class TimelineReconciliationTest {
             reply("interruption", "other", 4).saved(4, "other"),
             archivedUser(5, "next"), second.saved(6, "next"),
         )
-        val rows = mergeLocalSendAtoms(listOf(first, second) + archive, listOf(atom("a"), atom("b")))
+        val rows = mergeLocalSendAtoms(listOf(first, second) + archive, listOf(atom("a"), atom("b")), completeHistory = true)
         assertEquals(listOf("a", "same", "user-3", "archive-4", "b", "same-again"), rows.map { it.id })
     }
 
@@ -217,7 +330,7 @@ class TimelineReconciliationTest {
                 executionSteps = tools.takeLast(7).map { it.copy(output = "ok") }).saved(3),
             answer.saved(4).copy(parts = answer.parts + attachment, replyPhase = ReplyPhase.FINAL),
         )
-        val rows = mergeLocalSendAtoms(listOf(live) + archive, listOf(atom("a")))
+        val rows = mergeLocalSendAtoms(listOf(live) + archive, listOf(atom("a")), completeHistory = true)
         assertEquals(listOf("a", live.id), rows.map { it.id })
         assertEquals(live.parts + attachment, rows.last().parts)
         assertEquals(ReplyPhase.UNKNOWN, rows.last().replyPhase)
@@ -280,13 +393,13 @@ class TimelineReconciliationTest {
         val echo = archivedUser(2, "request:a").copy(id = "remote-acp-user:echo", historySequence = null,
             localPlaceholder = true)
         val archive = archivedUser(3, "1").copy(id = "antigravity-history:chat:3")
-        val rows = mergeLocalSendAtoms(listOf(echo, archive), listOf(sent))
+        val rows = mergeLocalSendAtoms(listOf(echo, archive), listOf(sent), completeHistory = true)
         assertEquals(listOf(archive.id), rows.map { it.id })
         assertEquals(sent.clientMessageId, rows.single().clientMessageId)
         val another = echo.copy(generationId = "request:other")
-        assertEquals(2, mergeLocalSendAtoms(listOf(another, archive), listOf(sent)).size)
+        assertEquals(2, mergeLocalSendAtoms(listOf(another, archive), listOf(sent), completeHistory = true).size)
         val queued = sent.copy(status = AgentMessageStatus.QUEUED)
-        assertEquals(3, mergeLocalSendAtoms(listOf(echo, archive), listOf(queued)).size)
+        assertEquals(3, mergeLocalSendAtoms(listOf(echo, archive), listOf(queued), completeHistory = true).size)
     }
 
     @Test fun `冲突归档请求号和仅翻页所见的旧输入不能按内容认领或替换当前轮`() {
@@ -312,6 +425,28 @@ class TimelineReconciliationTest {
         assertEquals(sorted, sorted.inTimelineOrder())
         val sameSource = progress.copy(localOrderSource = "live")
         assertEquals(listOf(answer, sameSource), listOf(sameSource, answer).inTimelineOrder())
+    }
+
+    @Test fun `只有独立的本机开场公告排在归档之前且不改变同文外部消息的位置`() {
+        val id = "remote-acp-startup:local:1"
+        val opening = reply("开场", "remote-turn:$id", 8).copy(
+            id = id, localOrderSource = "local", localPlaceholder = false,
+        )
+        val prompt = archivedUser(1)
+        val answer = reply("开场", "saved", 2).saved(2)
+        val ordered = listOf(answer, opening, prompt).inTimelineOrder()
+        assertEquals(listOf(opening, prompt, answer), ordered)
+        assertEquals(ordered, ordered.inTimelineOrder())
+
+        // 外部消息可能沿用相似的名称，归档已经给出位置时也应尊重原序。
+        val similar = "remote-acp-startup:local:extra:1"
+        for (other in listOf(
+            opening.copy(localOrderSource = null), opening.copy(localOrderSource = "other"),
+            opening.copy(generationId = "external"), opening.copy(sender = "user"),
+            opening.copy(id = similar, generationId = "remote-turn:$similar"), opening.copy(historySequence = 3),
+        )) {
+            assertEquals(listOf(prompt, answer, other), listOf(other, answer, prompt).inTimelineOrder())
+        }
     }
 
     private fun atom(turn: String) = LocalSendAtom(

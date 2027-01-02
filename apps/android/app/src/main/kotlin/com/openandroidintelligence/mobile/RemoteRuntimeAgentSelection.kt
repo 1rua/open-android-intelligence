@@ -113,7 +113,7 @@ private suspend fun RemoteRuntime.activateSelectedAgent(
     val reuse = current != null && hotRepository?.isOnline == true && channel === targetChannel &&
         request.agent == request.previousAgent && workspaceContext.value.activeWorkspace == catalog.target.endpoint.key
     if (reuse) {
-        initialThreadId?.let { current?.openThread(it) }
+        initialThreadId?.let { current?.openThreadAndAwaitSelection(it) }
     } else {
         switchWorkspaceControllerLocked(request.account, targetChannel, catalog.carrier, catalog.target, initialThreadId,
             preparedHost = request.preparedHost, selectionTicket = request.ticket)

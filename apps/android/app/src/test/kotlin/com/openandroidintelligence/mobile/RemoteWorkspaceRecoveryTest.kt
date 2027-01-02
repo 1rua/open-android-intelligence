@@ -88,7 +88,7 @@ internal class RemoteWorkspaceRecoveryTest : RemoteConnectionFixture() {
             testRuntime.selectWorkspace(wsOne).join()
             val firstController = testRuntime.controller.value!!
             eventually { firstController.state.value.activeThreadId != null }
-            firstController.editDraft("切工作区失败应保活旧草稿")
+            withContext(workbenchDispatcher) { firstController.editDraft("切工作区失败应保活旧草稿") }
 
             failKeyInit.set(true)
             testRuntime.selectWorkspace(wsTwo).join()

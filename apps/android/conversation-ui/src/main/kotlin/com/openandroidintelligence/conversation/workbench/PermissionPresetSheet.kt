@@ -30,12 +30,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.remote.PermissionPresetOption
@@ -46,7 +48,7 @@ import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 import com.openandroidintelligence.ui.resources.R as UiR
 
 /** 权限模式管理底部弹层。 */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 fun PermissionPresetBottomSheet(
     permission: SessionPermissionState,
@@ -61,7 +63,8 @@ fun PermissionPresetBottomSheet(
         shape = RoundedCornerShape(topStart = AppRadius.Card, topEnd = AppRadius.Card),
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         contentColor = MaterialTheme.colorScheme.onSurface,
-        modifier = modifier.testTag(SessionQuickControlTags.PERMISSION_SHEET),
+        // 权限弹窗拥有独立窗口，需要在根节点上为系统测试重新启用资源标识。
+        modifier = modifier.testTag(SessionQuickControlTags.PERMISSION_SHEET).semantics { testTagsAsResourceId = true },
     ) {
         PermissionPresetSheetContent(
             permission = permission,
@@ -93,7 +96,10 @@ fun PermissionPresetSheetContent(
         )
         PermissionPresetListBody(
             permission = permission,
-            options = permission.options,
+            options = permission.options.ifEmpty {
+                // 宿主只报告当前状态时，该值作为只读详情展示。
+                listOfNotNull(permission.visiblePreset?.let { PermissionPresetOption(it, it, displayOnly = true) })
+            },
             onSelectPreset = callbacks.onSelectPermissionPreset,
         )
     }
@@ -105,7 +111,7 @@ private fun PermissionPresetListBody(
     options: List<PermissionPresetOption>,
     onSelectPreset: (String) -> Unit,
 ) {
-    val normalizedCurrent = permission.currentPreset?.trim()?.takeIf { it.isNotEmpty() }
+    val normalizedCurrent = permission.visiblePreset
     Column(
         modifier = Modifier
             .fillMaxWidth()

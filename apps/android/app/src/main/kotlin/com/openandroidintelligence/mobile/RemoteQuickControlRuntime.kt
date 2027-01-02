@@ -38,8 +38,10 @@ internal class RemoteQuickControlRuntime(
     private val currentThread: () -> String?,
     private val onlineRepository: () -> RemoteConversationRepository?,
     private val ownsConversation: (RemoteConversationRepository, String) -> Boolean,
+    private val draftPermissionReadError: () -> String,
     private val errorCodeOf: (Throwable) -> String,
 ) {
+    private val draftPermissionErrorCode = Regex("[A-Z][A-Z0-9_]{2,63}")
     private enum class Field { TASKS, TEAM, PERMISSION }
 
     private class Binding(
@@ -71,7 +73,6 @@ internal class RemoteQuickControlRuntime(
     private var draftWarm: Job? = null
     private var jobLogObserver: Job? = null
     private var previewObserver: Job? = null
-
     fun refreshQuickControlBinding(threadId: String?) {
         val (previous, observer) = synchronized(lock) {
             // 迟到的控制器通知只能操作自己所属的会话。
@@ -85,14 +86,12 @@ internal class RemoteQuickControlRuntime(
         previous?.cancel()
         observer?.start()
     }
-
     fun clearQuickControlBinding() {
         val previous = synchronized(lock) {
             resetBindingLocked().also { mutableState.value = SessionQuickControlState() }
         }
         previous?.cancel()
     }
-
     private fun resetBindingLocked(): Job? {
         val previous = binding?.owner ?: draftWarm
         draftWarm = null
@@ -101,7 +100,6 @@ internal class RemoteQuickControlRuntime(
         previewObserver = null
         return previous
     }
-
     private fun bindLocked(repo: RemoteConversationRepository?, threadId: String?): Job? {
         if (threadId == null && isDraft()) return bindDraftLocked(repo)
         val nativeId = if (repo != null && threadId != null) decodeThreadId(threadId) else null
@@ -116,23 +114,30 @@ internal class RemoteQuickControlRuntime(
         mutableState.value = SessionQuickControlState(conversationId = threadId)
         return worker.launch(start = CoroutineStart.LAZY) { observeQuickControl(next) }
     }
-
     private fun bindDraftLocked(repo: RemoteConversationRepository?): Job? {
         showDraftPermission(repo?.metadata ?: cachedDraft())
-        if (repo == null || repo.metadata.draftPermission != null) return null
-        return scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-            readQuickControl { repo.prewarmDraftPermission() }
-            synchronized(lock) {
-                if (isDraft() && currentThread() == null && onlineRepository() === repo) showDraftPermission(repo.metadata)
+        if (repo == null || repo.metadata.hasDraftPermissionDirectory) return null
+        return scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) { readDraftPermission(repo) }.also { draftWarm = it }
+    }
+    private fun showDraftPermission(metadata: WorkspaceMetadata?, error: String? = null) {
+        val snapshot = SessionQuickControlSnapshot(permission = metadata?.draftPermission?.copy(error = error))
+        mutableState.value = SessionQuickControlState(snapshot = snapshot, permissionError = error)
+    }
+    private suspend fun readDraftPermission(repo: RemoteConversationRepository) {
+        val owner = currentCoroutineContext().job
+        var error: String? = null
+        handleRemoteFailure(onFailure = { failure ->
+            // 日志保留脱敏分类，界面统一显示本地化说明。
+            val code = errorCodeOf(failure).takeIf(draftPermissionErrorCode::matches) ?: "REMOTE_PERMISSION_READ_FAILED"
+            Log.w("RemoteRuntime", "DRAFT_PERMISSION_READ_FAILED: $code")
+            error = draftPermissionReadError()
+        }) { repo.prewarmDraftPermission() }
+        synchronized(lock) {
+            if (draftWarm === owner && isDraft() && currentThread() == null && onlineRepository() === repo) {
+                showDraftPermission(repo.metadata, error)
             }
-        }.also { draftWarm = it }
+        }
     }
-
-    private fun showDraftPermission(metadata: WorkspaceMetadata?) {
-        val snapshot = SessionQuickControlSnapshot(permission = metadata?.draftPermission)
-        mutableState.value = SessionQuickControlState(snapshot = snapshot)
-    }
-
     fun confirmDraftPermission(carrier: RemoteSessionCarrier, id: String, permission: SessionPermissionState) {
         synchronized(lock) {
             val active = activeBindingLocked() ?: return
@@ -143,17 +148,14 @@ internal class RemoteQuickControlRuntime(
             mutableState.value = state.copy(snapshot = state.snapshot.copy(permission = updated))
         }
     }
-
     private fun decodeThreadId(threadId: String): String? = try {
         RemoteLocalIds.decode(threadId)
     } catch (failure: IllegalArgumentException) {
         logFailure("QUICK_CONTROL_INVALID_THREAD_ID", failure)
         null
     }
-
     private fun ownsBindingLocked(candidate: Binding): Boolean =
         binding === candidate && ownsConversation(candidate.repo, candidate.conversationId)
-
     private fun activeBindingLocked(): Binding? = binding?.takeIf(::ownsBindingLocked)
 
     private fun update(candidate: Binding, transform: (SessionQuickControlState) -> SessionQuickControlState) {
@@ -301,7 +303,6 @@ internal class RemoteQuickControlRuntime(
         pendingServerPermission = RemoteQuickControlUpdate.PermissionUpdated(merged)
         return current
     }
-
     fun followBackgroundJob(jobId: String): Job {
         val (previous, job) = synchronized(lock) {
             val active = activeBindingLocked() ?: return CompletableDeferred(Unit)

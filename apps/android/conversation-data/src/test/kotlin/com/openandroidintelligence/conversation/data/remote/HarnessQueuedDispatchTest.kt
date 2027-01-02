@@ -181,6 +181,22 @@ class HarnessQueuedDispatchTest {
         }
     }
 
+    @Test fun `没有活跃轮次的引导明确未发送请求`() = runTest {
+        val host = Host()
+        val repository = repository(host, deviceNameProvider = { "手机" })
+        try {
+            repository.timeline(conversationId, PageRequest())
+            val failure = assertFailsWith<RemoteSessionException> {
+                repository.steerMessage(conversationId, OutgoingMessage(ClientMessageId("follow"), "继续", delivery = MessageDeliveryMode.STEER))
+            }
+            assertEquals("NO_RUNNING_GENERATION", failure.code)
+            assertTrue(failure.confirmedNotDelivered)
+            assertTrue(host.prompts.isEmpty())
+        } finally {
+            repository.close()
+        }
+    }
+
     @Test fun `Harness 引导随当前轮提交且带上手机来源`() = runTest {
         val host = Host()
         val repository = repository(host, deviceNameProvider = { "手机" })

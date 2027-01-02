@@ -27,6 +27,19 @@ class EncryptedMirrorRecoveryTest {
     private val context get()=ApplicationProvider.getApplicationContext<Application>()
     private val key=object:AesGcmKeyProvider {override fun getOrCreate()=SecretKeySpec(ByteArray(32){7},"AES");override fun delete(){}}
     private val scope=ConversationScope("profile_mirror","https://first.example","acct_same","install_one")
+    @Test fun `重开加密镜像保留失败空白页的创建号且不占用已有会话草稿`() {
+        val testScope = scope.copy(profileId = "failed_text_creation")
+        val failed = SavedSubmission("首发原文", emptyList(), 8, null, "first", creationClientId = "creation")
+        val draft = SavedComposerDraft(null, failed.text, failed.revision, emptyList(), failedText = failed)
+        val saved = WorkbenchCheckpoint(emptyList(), "conv_a", "", emptyList(), emptyMap(), "已有会话文字", 1,
+            emptyList(), null, emptySet(), emptySet(), composerDrafts = listOf(draft))
+        EncryptedConversationMirror(context, testScope, key).save(saved)
+        val reopened = requireNotNull(EncryptedConversationMirror(context, testScope, key).load())
+        assertEquals(draft, reopened.composerDrafts.single())
+        assertEquals("已有会话文字", reopened.draft)
+        assertNull(reopened.submission)
+    }
+
     @Test fun creationDispatchFactsSurviveEncryptedMirrorReopenAndLegacyAbsenceMeansPossiblySent() {
         for (mayHaveBeenSent in listOf(false, true)) {
             val testScope = scope.copy(profileId = "creation_dispatch_$mayHaveBeenSent")

@@ -10,6 +10,7 @@ import com.openandroidintelligence.conversation.ports.AgentCommandCatalogReposit
 import com.openandroidintelligence.conversation.ports.ConversationRepository
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.ConversationSummary
+import com.openandroidintelligence.conversation.ports.DraftCreationCheckpoint
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.state.WorkbenchController.NewConversationTimeouts
@@ -18,6 +19,7 @@ import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -67,11 +69,13 @@ internal class WorkbenchSession(
     val readingProgress: ConversationReadingProgressStore,
     var supportsSteering: Boolean = true,
     val lazyDraftCreation: Boolean = false,
+    val stateDispatcher: CoroutineDispatcher? = null,
 ) {
     val controllerJob = SupervisorJob(scope.coroutineContext[Job])
     // 控制器协程里的未捕获异常只应结束这一条订阅，而不是带走整个进程：
     // 事件投影出错是「这一帧没应用上」，不是「App 该退出」。
-    val workScope = CoroutineScope(scope.coroutineContext + controllerJob + CoroutineExceptionHandler { _, failure ->
+    private val stateContext = stateDispatcher ?: kotlin.coroutines.EmptyCoroutineContext
+    val workScope = CoroutineScope(scope.coroutineContext + stateContext + controllerJob + CoroutineExceptionHandler { _, failure ->
         GatewayLog.e("OaiWorkbench", "workbench coroutine failed: ${failure.javaClass.simpleName}: ${failure.message}")
     })
 
@@ -205,7 +209,7 @@ internal class WorkbenchSession(
 
     var checkpointJob: Job? = null
     // 保留捕获时的存储归属，换页或断线后仍向原工作区保存。
-    val pendingDraftWrites = java.util.concurrent.ConcurrentHashMap<String, suspend () -> Unit>()
+    val pendingDraftWrites = java.util.concurrent.ConcurrentHashMap<String, DraftCreationCheckpoint>()
     var pendingCheckpoint: WorkbenchCheckpoint? = null
     var savedCheckpoint: WorkbenchCheckpoint? = null
     var checkpointFailure: Throwable? = null
@@ -328,4 +332,11 @@ internal class WorkbenchSession(
     init {
         startWorkbench()
     }
+}
+
+/** 连接回调可能持有宿主的锁。排入状态线程，不在后台阻塞等待界面回调。 */
+internal fun WorkbenchSession.onState(action: () -> Unit) {
+    val dispatcher = stateDispatcher
+    if (dispatcher == null || !dispatcher.isDispatchNeeded(workScope.coroutineContext)) action()
+    else workScope.launch { action() }
 }

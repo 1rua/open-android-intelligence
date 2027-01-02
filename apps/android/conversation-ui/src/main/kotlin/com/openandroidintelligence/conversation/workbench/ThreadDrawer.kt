@@ -173,7 +173,8 @@ private fun canExpandHostMenu(hostMenu: DrawerHostMenuState?): Boolean {
 
 private fun canExpandAgentMenu(agentMenu: DrawerAgentMenuState?, online: Boolean): Boolean {
     if (agentMenu == null || agentMenu.switchingAgentId != null) return false
-    return online && agentMenu.enabled && agentMenu.agents.size >= 2
+    // 当前会话断开时仍可选择目录中已确认在线的其他后端。
+    return agentMenu.enabled && agentMenu.agents.size >= 2 && (online || agentMenu.agents.any { it.online && !it.selected })
 }
 
 @Composable

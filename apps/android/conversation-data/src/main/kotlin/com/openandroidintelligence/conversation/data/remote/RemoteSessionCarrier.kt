@@ -33,6 +33,8 @@ interface RemoteSessionCarrier {
     val channel: RemoteRpcChannel
     val backend: String
     val capabilities: Set<SessionCapability>
+    /** 只读查询无法给出新会话选项时才允许在点新建后申请会话。 */
+    val requiresSessionForDraftOptions: Boolean get() = false
     /** 只有已接通结构化提问的载体才进入问答状态流。 */
     val supportsAgentQuestions: Boolean get() = SessionCapability.AGENT_QUESTIONS in capabilities
     fun questionRemovals(onReady: () -> Unit): Flow<RemoteQuestionUpdate.Ended>? = null
@@ -147,8 +149,13 @@ data class RemoteHistoryPage(
     internal val windowHarnessEvidence: List<JsonValue> = emptyList(),
 )
 data class RemoteModelSelection(val key: ModelKey, val effortId: String? = null)
-data class RemoteModelCatalog(val models: List<SessionModelOption>,
-    val efforts: Map<ModelKey, List<ReasoningEffortOption>>, val selected: RemoteModelSelection? = null)
+data class RemoteModelCatalog(
+    val models: List<SessionModelOption>,
+    val efforts: Map<ModelKey, List<ReasoningEffortOption>>,
+    val selected: RemoteModelSelection? = null,
+    /** 仅保留宿主按模型明确发布且存在于选项中的默认强度。 */
+    val defaultEfforts: Map<ModelKey, String> = emptyMap(),
+)
 
 open class RemoteSessionException(
     val code: String,

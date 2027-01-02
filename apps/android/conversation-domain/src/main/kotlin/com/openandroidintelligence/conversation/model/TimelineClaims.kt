@@ -39,16 +39,37 @@ private fun TimelineMessage.isAcpArchive() =
     historySequence != null && id.substringBefore(':').endsWith("-history") && id.substringAfterLast(':').toLongOrNull() != null
 
 /** 只有唯一已派发的输入能使用同轮证据。明确身份匹配优先于内容核对。 */
-fun List<TimelineMessage>.claimUserEchoes(atoms: List<LocalSendAtom>): List<TimelineMessage> {
+fun List<TimelineMessage>.claimUserEchoes(atoms: List<LocalSendAtom>, completeHistory: Boolean): List<TimelineMessage> {
     if (isEmpty() || atoms.isEmpty()) return this
     val users = filter { it.sender == "user" && !it.localPlaceholder && !it.isAcpUserEcho() }
     val live = filter { it.localPlaceholder && it.sender == "assistant" }.mapTo(hashSetOf()) { it.generationId }
-    val claims = users.echoClaims(atoms, live)
+    val claims = users.echoClaims(atoms, live, completeHistory)
     val claimed = if (claims.isEmpty()) this else map { row -> claims[row.id]?.let { row.copy(clientMessageId = it) } ?: row }
-    return claimed.withoutArchivedEchoes(atoms)
+    return claimed.withoutArchivedEchoes(atoms).withoutClaimedPlaceholders(atoms)
 }
 
-private fun List<TimelineMessage>.echoClaims(atoms: List<LocalSendAtom>, live: Set<String?>): Map<String, ClientMessageId?> {
+/** 重连可以同时带回旧连接的本机占位和已核对的归档。只撤下同次提交的占位。 */
+private fun List<TimelineMessage>.withoutClaimedPlaceholders(atoms: List<LocalSendAtom>): List<TimelineMessage> {
+    val claimed = filter { it.sender == "user" && it.isAcpArchive() && !it.localPlaceholder && it.clientMessageId != null }
+        .groupBy { it.clientMessageId }
+    if (claimed.isEmpty()) return this
+    val byClient = atoms.associateBy { it.clientMessageId }
+    return filterNot { row ->
+        if (!row.localPlaceholder || row.sender != "user" || row.historySequence != null) return@filterNot false
+        val atom = byClient[row.clientMessageId] ?: return@filterNot false
+        val archive = claimed[row.clientMessageId]?.singleOrNull() ?: return@filterNot false
+        archive.replacesLocalSubmission(row, atom)
+    }
+}
+
+private fun TimelineMessage.replacesLocalSubmission(row: TimelineMessage, atom: LocalSendAtom) =
+    row.conversationId == atom.conversationId && atom.matchesTimelineIdentity(this) &&
+        (row.id == atom.clientMessageId.value || row.id == "local_${atom.clientMessageId.value}") &&
+        !isDeleted && !hasUnverifiedBody && !hasHiddenBodyBlocks && parts.matchesUserEcho(row.parts)
+
+private fun List<TimelineMessage>.echoClaims(
+    atoms: List<LocalSendAtom>, live: Set<String?>, completeHistory: Boolean,
+): Map<String, ClientMessageId?> {
     val candidates = atoms.filter { it.mayClaim() }.groupBy { it.generationId }
     val known = mapNotNullTo(hashSetOf()) { it.clientMessageId }
     val byTurn = groupBy { it.generationId }
@@ -57,14 +78,14 @@ private fun List<TimelineMessage>.echoClaims(atoms: List<LocalSendAtom>, live: S
         val user = when {
             turn in byTurn -> byTurn[turn]?.singleOrNull()?.takeIf { it.canRepresent(atom) }
             turn in live -> null
-            else -> uniqueArchivedEcho(atom)
+            else -> uniqueArchivedEcho(atom, completeHistory)
         }
         user?.id?.let { it to atom.clientMessageId }
     }.groupBy({ it.first }, { it.second }).mapValues { it.value.singleOrNull() }
 }
 
-private fun List<TimelineMessage>.uniqueArchivedEcho(atom: LocalSendAtom): TimelineMessage? {
-    val start = atom.sentAfterSequence ?: return null
+private fun List<TimelineMessage>.uniqueArchivedEcho(atom: LocalSendAtom, completeHistory: Boolean): TimelineMessage? {
+    val start = atom.sentAfterSequence?.takeIf { it.isUsableHistoryBoundary(completeHistory) } ?: return null
     if (!atom.hasAcpEcho && atom.generationId?.startsWith("request:") != true) return null
     return singleOrNull { it.isAcpArchive() && requireNotNull(it.historySequence) > start && it.canRepresent(atom) }
 }
@@ -107,12 +128,14 @@ private fun TimelineMessage.canRepresent(atom: LocalSendAtom): Boolean =
         ContextInjectionFilter.projectMessage(this)?.parts?.matchesUserEcho(atom.parts) == true
 
 /** 归档重新编号时，用本次请求、调用序列和整轮正文核验投影等价性。 */
-fun List<TimelineMessage>.reconcileArchivedTurns(atoms: List<LocalSendAtom>): List<TimelineMessage> {
+fun List<TimelineMessage>.reconcileArchivedTurns(atoms: List<LocalSendAtom>, completeHistory: Boolean = false): List<TimelineMessage> {
     if (none { it.historySequence != null } || none { it.localPlaceholder && it.sender == "assistant" }) return this
     // 已对账的实时段也会携带归档序号，重叠页再到时仍以其原始身份接收补证。
     val projectedTurns = filter { it.localPlaceholder && it.sender == "assistant" }.mapNotNullTo(hashSetOf()) { it.generationId }
-    val (liveRows, records) = partition { it.isProjectionOf(projectedTurns) }
-    val archived = records.filter { it.historySequence != null }.groupBy { it.generationId }
+    // 已认领的提问同时标识实时回复和归档轮次，迟到的归档回复还须与它组成整轮。
+    val liveRows = filter { it.isProjectionOf(projectedTurns) }
+    val records = filter { it.historySequence != null && !it.localPlaceholder }
+    val archived = records.groupBy { it.generationId }
         .values.map { it.sortedBy(TimelineMessage::historySequence) }
     val byClient = atoms.associateBy { it.clientMessageId }
     // 镜像可能已经认领了归档提问，原始回复仍按发送时的临时轮次保存。
@@ -122,8 +145,9 @@ fun List<TimelineMessage>.reconcileArchivedTurns(atoms: List<LocalSendAtom>): Li
         rows.completedTurn(byClient, linked[id]?.singleOrNull())
     }.associateBy { it.atom.clientMessageId }
     val ordered = atoms.mapNotNull { turns[it.clientMessageId] }
-    val window = SubmissionWindow(archived)
-    val matches = ordered.groupBy { it.atom.sentAfterSequence }.values.flatMap(window::match)
+    // 已对账的实时回复也有可信归档位置，下一轮续发可以它为界。
+    val window = SubmissionWindow(archived, mapNotNullTo(hashSetOf()) { it.historySequence })
+    val matches = ordered.groupBy { it.dispatchBoundary(completeHistory) }.flatMap { (start, group) -> window.match(start, group) }
     return mergeReplays(matches.groupBy { it.second.first().id }.values.mapNotNull { it.singleOrNull() })
 }
 
@@ -131,14 +155,12 @@ private fun TimelineMessage.isProjectionOf(turns: Set<String>): Boolean =
     generationId in turns && (historySequence == null || localPlaceholder || sender == "user" && clientMessageId != null)
 
 /** 归档允许夹杂其他终端的消息。只有从发送窗口两端核对得到同一位置时才认领。 */
-private class SubmissionWindow(archives: List<List<TimelineMessage>>) {
-    private val visible = archives.flatten().mapNotNullTo(hashSetOf()) { it.historySequence }
+private class SubmissionWindow(archives: List<List<TimelineMessage>>, private val visible: Set<Long>) {
     private val prompts = archives.filter { it.first().sender == "user" }.sortedBy { it.first().historySequence }
 
-    fun match(turns: List<CompletedTurn>): List<Pair<CompletedTurn, List<TimelineMessage>>> {
-        val start = turns.first().atom.sentAfterSequence
-        val known = start != null && (start < 0 || start in visible)
-        val candidates = turns.map { turn -> turn.candidates(prompts, known) }
+    fun match(start: Long?, turns: List<CompletedTurn>): List<Pair<CompletedTurn, List<TimelineMessage>>> {
+        val boundary = start?.takeIf { it < 0 || it in visible }
+        val candidates = turns.map { turn -> turn.candidates(prompts, boundary) }
         val positions = uniqueArchivePositions(candidates, prompts.indices)
         return turns.mapIndexedNotNull { index, turn ->
             positions[index]?.let { turn to prompts[it] }
@@ -180,26 +202,67 @@ private class CompletedTurn(
     private val replies: List<TimelineMessage>,
     val atom: LocalSendAtom,
 ) {
-    fun candidates(archives: List<List<TimelineMessage>>, known: Boolean): Set<Int> {
+    // 首发可能先于镜像保存空首屏。此时只从已完成的同轮 ACP 回复读取派发边界。
+    fun dispatchBoundary(completeHistory: Boolean): Long? {
+        val beforeDispatch = replies.map { it.acpDispatchBoundary() }.distinct().singleOrNull()
+        // 创建发送记录与实际派发间可能读完上一轮。优先使用已证实的较新边界。
+        return listOfNotNull(atom.sentAfterSequence, beforeDispatch).maxOrNull()
+            ?.takeIf { it.isUsableHistoryBoundary(completeHistory) }
+    }
+
+    fun candidates(archives: List<List<TimelineMessage>>, boundary: Long?): Set<Int> {
         val same = archives.indices.filter { samePrompt(archives[it].first()) }
         val identified = same.filter { hasIdentity(archives[it].first()) }
         val positions = when {
             identified.isNotEmpty() -> identified
             user.historySequence != null -> same.filter { archives[it].first().historySequence == user.historySequence }
-            known -> same.filter { requireNotNull(archives[it].first().historySequence) > requireNotNull(atom.sentAfterSequence) }
+            boundary != null -> same.filter { requireNotNull(archives[it].first().historySequence) > boundary }
             // 旧镜像缺少发送边界时还要核验临时回执、完整回复及归档唯一位置。
             atom.sentAfterSequence == null && atom.hasAcpEcho -> same.filter { archives[it].first().isAcpArchive() }
             else -> emptyList()
         }
-        return positions.filterTo(linkedSetOf()) { covers(archives[it]) }
+        return comparablePositions(archives, positions, boundary)
     }
+
+    private fun comparablePositions(
+        archives: List<List<TimelineMessage>>, positions: List<Int>, boundary: Long?,
+    ): Set<Int> = positions.filterTo(linkedSetOf()) { index ->
+        val archive = archives[index]
+        val prompt = archive.first()
+        val linked = prompt.clientMessageId == atom.clientMessageId || prompt.archiveRequestIds == setOf(atom.clientMessageId.value)
+        // 补齐回答不会消除明确的原生轮次冲突。归档仅有提问和完整问答沿用同一规则。
+        if (prompt.isAcpArchive() && !linked && !compatibleArchiveTurn(prompt)) return@filterTo false
+        if (archive.size == 1) {
+            // 历史读取与发送交错时，末轮可能只有用户消息。只合并已核验的提问，实时回复保留原身份。
+            val atTail = boundary != null && index == archives.lastIndex
+            positions.size == 1 && (linked || atTail) && canAdoptOpenPrompt(prompt, linked)
+        } else covers(archive)
+    }
+
+    // 数字归档允许重编 Host 轮次。两边已有不同原生轮次时，不能仅凭末尾同文认领。
+    private fun compatibleArchiveTurn(prompt: TimelineMessage): Boolean {
+        val live = user.generationId ?: return false
+        if (live == prompt.generationId || live.startsWith("request:") || live.startsWith("acp-turn:")) return true
+        return prompt.generationId?.toLongOrNull() != null && live.toLongOrNull() == null
+    }
+
+    private fun canAdoptOpenPrompt(first: TimelineMessage, linked: Boolean): Boolean =
+        first.isAcpArchive() && first.verifiedPromptOrigin(linked) && atom.mayClaim() &&
+            atom.submissionState == LocalSubmissionState.ACCEPTED && (user.localPlaceholder || linked && user.id == first.id) &&
+            replies.all { it.id.startsWith("remote-acp-stream:") && it.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE }
+
+    // 归档已明确绑定原请求时，镜像会展示用户提交的原文。只允许该绑定保留排序位置。
+    private fun TimelineMessage.verifiedPromptOrigin(linked: Boolean) =
+        bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE || linked && bodyOrigin == MessageBodyOrigin.LOCAL_SUBMISSION &&
+            clientMessageId == atom.clientMessageId && atom.matchesTimelineIdentity(this)
 
     private fun samePrompt(first: TimelineMessage) = first.sender == "user" && first.parts.matchesUserEcho(user.parts) &&
         first.conversationId == user.conversationId && !first.isDeleted && !first.hasUnverifiedBody && !first.hasHiddenBodyBlocks &&
         first.allowsClaim(atom.clientMessageId) && (first.clientMessageId == null || first.clientMessageId == user.clientMessageId)
 
     private fun hasIdentity(first: TimelineMessage) =
-        first.clientMessageId == user.clientMessageId || first.generationId == user.generationId
+        first.clientMessageId == user.clientMessageId || first.generationId == user.generationId ||
+            first.archiveRequestIds == setOf(atom.clientMessageId.value)
 
     private fun covers(archive: List<TimelineMessage>): Boolean {
         val body = archive.drop(1)
@@ -222,22 +285,35 @@ private class CompletedTurn(
     /** 同轮已核对整段顺序。按正文与工具首次出现的位置对齐，保留决策前后的消息边界。 */
     fun merge(archive: List<TimelineMessage>): List<TimelineMessage> {
         val results = archive.flatMap { it.executionSteps }.associateBy { it.stepId }
-        val first = archive.first()
-        val adopt = first.isAcpArchive() && atom.hasAcpEcho
-        val prompt = user.copy(
-            id = if (adopt) first.id else user.id, localPlaceholder = !adopt && user.localPlaceholder,
-            generationId = if (adopt) first.generationId else user.generationId,
-            archiveRequestIds = first.archiveRequestIds, olderHistoryOnly = first.olderHistoryOnly,
-            historySequence = first.historySequence, timestamp = first.timestamp.takeIf { it > 0 } ?: user.timestamp,
-        )
+        val prompt = mergedPrompt(archive.first())
         val body = archive.drop(1)
+        // 已核实同一次提问时实时答复跟随归档轮次，保留原回复标识，不伪造尚未到达的归档序号。
+        if (body.isEmpty()) return listOf(prompt) + replies.map { it.copy(generationId = prompt.generationId) }
         val positions = ReplayPositions(body)
         return listOf(prompt) + replies.map { reply ->
             val updated = reply.mergeResults(results).copy(historySequence = positions.next(reply), generationId = prompt.generationId)
             if (reply === replies.last()) updated.withFinalEvidence(body.last()) else updated
         }
     }
+
+    private fun mergedPrompt(first: TimelineMessage): TimelineMessage {
+        // 没有实时用户回显时，用已经核对过的 Agent 原始归档接管本机受理占位。
+        val adopt = first.isAcpArchive() && (atom.hasAcpEcho || user.localPlaceholder)
+        return (if (adopt && !atom.hasAcpEcho) first else user).copy(
+            id = if (adopt) first.id else user.id, localPlaceholder = !adopt && user.localPlaceholder,
+            generationId = if (adopt) first.generationId else user.generationId,
+            archiveRequestIds = first.archiveRequestIds, olderHistoryOnly = first.olderHistoryOnly,
+            historySequence = first.historySequence, timestamp = first.timestamp.takeIf { it > 0 } ?: user.timestamp,
+            clientMessageId = user.clientMessageId, state = user.state,
+        )
+    }
 }
+
+private fun TimelineMessage.acpDispatchBoundary(): Long? =
+    sentAfterSequence.takeIf { id.startsWith("remote-acp-stream:") && bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE }
+
+// 已核实为空的派发边界只适用于当前已读到历史起点的窗口。
+private fun Long.isUsableHistoryBoundary(completeHistory: Boolean) = this >= 0 || completeHistory
 
 private fun TimelineMessage.withFinalEvidence(last: TimelineMessage): TimelineMessage {
     if (last.replyPhase != ReplyPhase.FINAL || !hasFinalTail(last)) return this

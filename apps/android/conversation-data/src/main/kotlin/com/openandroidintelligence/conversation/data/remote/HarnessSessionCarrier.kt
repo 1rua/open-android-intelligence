@@ -146,8 +146,8 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
             if (current.supported && !current.optionsReported) readPermissionOptions(sessionId)
             retainPermissionOptions(sessionId, current)
         }
-        val rows = readQuickControlSessionRows()
-        return snapshot.copy(permission = permission, agentTeam = enrichTeam(sessionId, snapshot.agentTeam, rows))
+        val team = enrichTeam(sessionId, snapshot.agentTeam, readQuickControlSessionRows())
+        return snapshot.copy(permission = permission, agentTeam = team)
     }
 
     override suspend fun readPermissionOptions(sessionId: String): List<PermissionPresetOption> {

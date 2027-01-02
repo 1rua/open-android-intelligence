@@ -40,7 +40,11 @@ class RemoteSessionDeliveryIntegrationTest : RemoteSessionDeliveryTestSupport() 
         val conversation = RemoteLocalIds.encode(HERMES_SESSION_ID)
         assertTrue(controller.state.value.isDraftSession)
         assertNull(controller.state.value.activeThreadId)
-        assertTrue(account.calls.none { it.method == "session/new" })
+        // Hermes 必须先拿到新会话才能查询默认项。等待该次预建，首发只可复用这一个会话。
+        withTimeout(5_000) {
+            while (account.calls.none { it.method == "session/new" }) delay(10)
+        }
+        assertTrue(account.calls.none { it.method == "session/prompt" })
 
         val draft = "请回复一条测试消息"
         controller.editDraft(draft)
@@ -334,15 +338,21 @@ class RemoteSessionDeliveryIntegrationTest : RemoteSessionDeliveryTestSupport() 
     @Test fun `Codex同轮引导缺少请求关联时保留独立发送且不能冒认普通用户身份`() = runBlocking {
         val controller = ready()
         controller.editDraft("初始问题")
-        controller.sendDraft()
+        val firstId = requireNotNull(controller.enqueueDraft())
         val prompt = withTimeout(5_000) { connection.rpc.prompts.receive() }
         connection.rpc.frame("turn/started", obj("turn" to obj("id" to "steer-turn")))
         connection.rpc.frame("item/started", obj("turnId" to "steer-turn", "item" to obj("id" to "normal-user", "type" to "userMessage",
             "content" to listOf(obj("type" to "text", "text" to "初始问题")))))
-        prompt.complete(turnReceipt("steer-turn", "normal-user"))
         connection.rpc.frame("item/agentMessage/delta", obj("turnId" to "steer-turn", "itemId" to "normal-reply", "delta" to "继续执行"))
         awaitReply(controller, "继续执行")
-        val normalClientId = requireNotNull(rows(controller).single { it.key == "normal-user" }.clientMessageId)
+        // 固定先收到助手正文、后收到用户回执的顺序。追加引导前需确认原问题已绑定到自己的原生行。
+        prompt.complete(turnReceipt("steer-turn", "normal-user"))
+        val settled = withTimeout(5_000) {
+            controller.state.map { (it.timeline as? Loadable.Ready)?.value.orEmpty() }.first { entries ->
+                entries.any { it.isUser && it.key == "normal-user" && it.clientMessageId?.value == firstId }
+            }
+        }
+        val normalClientId = requireNotNull(settled.single { it.key == "normal-user" }.clientMessageId)
         controller.editDraft("保留当前任务并纠正方向")
         controller.sendDraft(MessageDeliveryMode.STEER)
         val steer = withTimeout(5_000) { connection.rpc.steers.receive() }

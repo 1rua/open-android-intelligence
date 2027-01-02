@@ -63,12 +63,16 @@ class SessionQuickControlBarTest {
     }
 
     @Test
-    fun completelyEmptyOrUnsupportedSnapshotRendersNothing() {
+    fun 空快照无入口且仅有当前权限时展示只读详情() {
         var state by mutableStateOf(SessionQuickControlUiState(SessionQuickControlSnapshot()))
         mountQuickControl(stateProvider = { state })
 
         compose.onNodeWithTag(SessionQuickControlTags.BAR).assertDoesNotExist()
         compose.onNodeWithTag(SessionQuickControlTags.PILL_ROW).assertDoesNotExist()
+
+        val empty = SessionPermissionState(currentPreset = "   ", supported = true)
+        compose.runOnIdle { state = SessionQuickControlUiState(SessionQuickControlSnapshot(permission = empty)) }
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertDoesNotExist()
 
         compose.runOnIdle {
             state = SessionQuickControlUiState(
@@ -79,7 +83,8 @@ class SessionQuickControlBarTest {
             )
         }
         compose.waitForIdle()
-        compose.onNodeWithTag(SessionQuickControlTags.BAR).assertDoesNotExist()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertTextContains("workspace-write").performClick()
+        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("workspace-write")).assertIsNotEnabled()
     }
 
     @Test
@@ -305,7 +310,7 @@ class SessionQuickControlBarTest {
     }
 
     @Test
-    fun 权限目录到达后才显示入口且显式空目录清除入口() {
+    fun 权限目录可补齐只读详情且清空权限会撤回入口() {
         val complete = samplePermissionState()
         var permission by mutableStateOf(complete.copy(options = emptyList(), optionsReported = false))
         val selectedPresets = mutableListOf<String>()
@@ -314,7 +319,7 @@ class SessionQuickControlBarTest {
             callbacks = SessionQuickControlCallbacks(onSelectPermissionPreset = { selectedPresets += it }),
         )
 
-        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertDoesNotExist()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertIsDisplayed()
 
         compose.runOnIdle { permission = complete }
 
@@ -324,13 +329,15 @@ class SessionQuickControlBarTest {
         compose.onNodeWithTag(SessionQuickControlTags.permissionOption("danger-full-access")).assertIsDisplayed()
         compose.onNodeWithTag(SessionQuickControlTags.permissionOption("workspace-write")).assertIsSelected()
         assertTrue(selectedPresets.isEmpty())
-        compose.runOnIdle { permission = complete.copy(options = emptyList()) }
+        compose.runOnIdle { permission = complete.copy(currentPreset = null, options = emptyList()) }
         compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertDoesNotExist()
         compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_SHEET).assertDoesNotExist()
     }
 
     @Test fun 权限目录明确撤回后隐藏入口并保留本次切换失败原因() {
-        val failed = samplePermissionState().copy(options = emptyList(), optionsReported = true, error = "PERMISSION_DENIED")
+        val failed = samplePermissionState().copy(
+            currentPreset = null, options = emptyList(), optionsReported = true, error = "PERMISSION_DENIED",
+        )
         mountQuickControl(
             stateProvider = { SessionQuickControlUiState(SessionQuickControlSnapshot(permission = failed)) },
         )

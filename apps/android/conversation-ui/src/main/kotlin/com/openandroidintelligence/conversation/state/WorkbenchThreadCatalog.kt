@@ -92,7 +92,12 @@ private fun WorkbenchSession.installThreadCatalog(request: CatalogRead, page: Co
     val threads = catalogRows(summaries, installedOrganization)
     publishThreadCatalog(threads, installedOrganization)
     reconcileThreadSelection(request, page.authoritative, threads)
-    if (canRestoreSelection()) threads.firstOrNull { !it.archived }?.let { openThread(it.id.value) }
+    if (canRestoreSelection()) {
+        val first = threads.firstOrNull { !it.archived }
+        if (first != null) openThread(first.id.value)
+        // 自动恢复空目录只开本地欢迎页，不能替用户在电脑上留下新会话。
+        else if (lazyDraftCreation && remoteConversationOnline && page.authoritative) startDraftThread(prepareRemote = false)
+    }
 }
 
 private fun WorkbenchSession.publishThreadCatalog(threads: List<ConversationSummary>, installedOrganization: ConversationOrganization) {

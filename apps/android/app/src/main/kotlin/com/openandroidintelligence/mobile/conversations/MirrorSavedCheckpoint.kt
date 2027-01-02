@@ -75,8 +75,7 @@ internal fun EncryptedConversationMirror.writeCheckpoint(checkpoint: WorkbenchCh
             id != null && (isConversationDeleted(id) || isTombstoned(id,row.id))
         }.map(::message),"revisions" to checkpoint.revisions,"draft" to checkpoint.draft,
         "draftRevision" to checkpoint.draftRevision,"draftVersion" to checkpoint.draftVersion,"draftExplicit" to checkpoint.draftExplicit,
-        "composerDrafts" to checkpoint.composerDrafts.map { draft -> mapOf("threadId" to draft.threadId,
-            "text" to draft.text,"revision" to draft.revision,"explicit" to draft.explicit,"attachments" to draft.attachments.map(::encodeCheckpointAttachment)) },
+        "composerDrafts" to checkpoint.composerDrafts.map(::encodeComposerDraft),
         "pendingSubmissions" to checkpoint.pendingSubmissions.map(::encodeSavedSubmission),
         "localRecoveryDrafts" to checkpoint.localRecoveryDrafts.map(::encodeLocalRecoveryDraft),
         "failedDraftCreations" to checkpoint.failedDraftCreations.map(::encodeFailedDraftCreation),

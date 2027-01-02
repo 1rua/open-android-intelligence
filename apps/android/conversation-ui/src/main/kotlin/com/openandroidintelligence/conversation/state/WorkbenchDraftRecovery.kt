@@ -90,9 +90,23 @@ internal fun WorkbenchSession.recoveredSubmissionsFor(threadId: String?): List<D
 internal fun WorkbenchSession.recoveredSubmissionFor(threadId: String?): DraftSubmission? =
     recoveredAttachmentSubmissions.values.lastOrNull { it.conversationId == threadId }
 
-/** 空白页只承接输入框中确实回填的失败图片。独立等待校验的提交仍按各自消息号恢复。 */
+/** 只记录当前空白页未绑定会话的失败原文，后续另写的文字不能继承创建号。 */
+internal fun SavedComposerDraft.withFailedText(submission: DraftSubmission?, epoch: Long): SavedComposerDraft {
+    val original = submission?.takeIf { it.isUnboundActiveDraft(epoch) }?.toSavedSubmission()
+    return if (original != null && ownsText(original)) copy(failedText = original) else this
+}
+
+private fun SavedComposerDraft.ownsText(original: SavedSubmission) =
+    threadId == null && original.conversationId == null && !original.creationClientId.isNullOrBlank() &&
+        attachments.isEmpty() && original.attachmentIds.isEmpty() &&
+        text.isNotBlank() && text == original.text && revision == original.revision
+
+/** 只承接原输入框快照或确实回填的失败图片，待校验的其他提交仍按各自消息号恢复。 */
 internal fun WorkbenchSession.recoveredComposerSubmission(attachments: List<AttachmentDraft>): DraftSubmission? {
-    if (attachments.isEmpty()) return null
+    if (attachments.isEmpty()) {
+        val draft = composerDrafts[null] ?: return null
+        return draft.failedText?.takeIf(draft::ownsText)?.toDraftSubmission()?.copy(draftSourceEpoch = threadEpoch)
+    }
     val ids = attachments.map { it.id.value }
     return recoveredSubmissionsFor(null).singleOrNull { it.attachmentIds == ids }
         ?.copy(draftSourceEpoch = threadEpoch)

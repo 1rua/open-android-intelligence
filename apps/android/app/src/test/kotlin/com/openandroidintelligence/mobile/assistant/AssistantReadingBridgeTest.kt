@@ -41,11 +41,7 @@ class AssistantReadingBridgeTest {
 private fun verifySharedAssistantReading() = withAssistantScreenImportBridge(local(MAIN_SESSION)) {
     val text = "字".repeat(500)
     val conversationId = local(MAIN_SESSION)
-    val question = "请介绍实验结果"
-    emitQuestion(question)
-    await { state.timeline.any { it.text == question } && mainController.containsMessage(question) }
-    emitReply(text, seq = 2)
-    await { state.timeline.any { it.text == text } && mainController.containsMessage(text) }
+    verifySharedOpening("请介绍实验结果", text)
     await { state.reading?.loading == false }
     val readyFrames = frames.size
     // 首次声明可见时会话已经取到正文和阅读位置；继续显示这一份投影。
@@ -199,6 +195,17 @@ private fun AssistantTimelineEntryDto.readingMark(offset: Int) = ReplyReadingMar
     id, generationId, clientMessageId, offset, prefix(text, offset),
     historySequence = historySequence, orderSequence = orderSequence, revision = presentationRevision,
 )
+
+// 同一条实时提问只注入一次。两个窗口必须分别保留且只显示一条。
+private suspend fun AssistantScreenImportBridgeFixture.Bridge.verifySharedOpening(question: String, text: String) {
+    emitQuestion(question)
+    await { state.timeline.any { it.text == question } && mainController.containsMessage(question) }
+    emitReply(text, seq = 2)
+    await { state.timeline.any { it.text == text } && mainController.containsMessage(text) }
+    assertEquals(1, state.timeline.count { it.sender == "user" && it.text == question })
+    val mainRows = (mainController.state.value.displayedTimeline as? Loadable.Ready)?.value.orEmpty()
+    assertEquals(1, mainRows.count { it.isUser && it.text == question })
+}
 
 private fun WorkbenchController.containsMessage(text: String) =
     (state.value.displayedTimeline as? Loadable.Ready)?.value.orEmpty().any { it.text == text }

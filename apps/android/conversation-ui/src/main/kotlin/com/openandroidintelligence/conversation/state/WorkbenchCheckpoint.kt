@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.AttachmentDraft
+import com.openandroidintelligence.conversation.ports.DraftCreationCheckpoint
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import kotlinx.coroutines.CoroutineStart
@@ -100,11 +101,23 @@ private suspend fun WorkbenchSession.writeCheckpoint(store: WorkbenchPersistence
     // 失败时保留保存操作，不得产生只有创建号、没有原权限的可恢复提交。
     val selections = pendingDraftWrites.entries.map { it.key to it.value }
     withContext(persistenceDispatcher) {
-        selections.forEach { (_, save) -> save() }
+        selections.forEach { (_, save) -> save.persistSelection() }
         val durable = store as? AwaitableWorkbenchPersistence
         if (durable != null) durable.saveCheckpoint(checkpoint) else store.save(checkpoint)
     }
-    selections.forEach { (id, save) -> pendingDraftWrites.remove(id, save) }
+    selections.forEach { (id, save) -> observeDraftReceipt(id, save) }
+}
+
+// 独立等待每份草稿的回执，其他草稿照常保存。确认后沿用原写入队列的报错和重试。
+private fun WorkbenchSession.observeDraftReceipt(id: String, save: DraftCreationCheckpoint) {
+    if (!pendingDraftWrites.remove(id, save)) return
+    val wait = save.awaitReceipt ?: return
+    workScope.launch {
+        wait()
+        if (closed || persistenceRetired) return@launch
+        val confirmed = DraftCreationCheckpoint(save.persistSelection)
+        if (pendingDraftWrites.putIfAbsent(id, confirmed) == null) persistCheckpoint()
+    }
 }
 
 private fun WorkbenchSession.recordCheckpointWriteFailure(failure: Throwable, attempt: Long, checkpoint: WorkbenchCheckpoint?) {
@@ -153,11 +166,21 @@ private fun WorkbenchSession.buildCheckpoint(): WorkbenchCheckpoint {
         messageGenerations=messageGenerations.map { (key,value) -> SavedMessageGeneration(key.first,key.second,value.id,value.revision) },
         pendingFolderAssignments=pendingFolderAssignments.map { SavedFolderAssignment(it.key,it.value) },
         pendingConversationCreation=unconfirmedConversationCreation?.saved(),
-        draftExplicit=deferred?.draftExplicit ?: true,draftVersion=ui.draftVersion,
+        draftExplicit=deferred?.draftExplicit ?: !hasFrozenFirstText(ui, pending),draftVersion=ui.draftVersion,
         composerDrafts=composerDrafts.values.toList(),
         pendingSubmissions=savedPendingSubmissions(),
         localRecoveryDrafts = localSendRecovery.savedDrafts(scopeFactory()),
         failedDraftCreations = savedFailedDraftCreations())
+}
+
+// 程序冻结首问会清空输入框。用户改写、主动清空或切页后不能再用原提交回填。
+private fun WorkbenchSession.hasFrozenFirstText(ui: WorkbenchUiState, submission: DraftSubmission?): Boolean {
+    val frozen = submission ?: return false
+    val thread = frozen.conversationId
+    if (thread != null && frozen.clientMessageId in atomsFor(thread)) return false
+    return ui.draft.isEmpty() && frozen.revision == draftRevision &&
+        frozen.ownsActiveContext(activeThreadId, threadEpoch) && !frozen.creationClientId.isNullOrBlank() &&
+        frozen.attachmentIds.isEmpty() && frozen.voiceAttempt == null && frozen.text.isNotBlank()
 }
 
 private fun WorkbenchSession.savedPendingSubmissions(): List<SavedSubmission> =

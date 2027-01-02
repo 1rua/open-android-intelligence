@@ -80,21 +80,23 @@ private fun mirrorSendParts(existing: LocalSendAtom, content: LocalSendAtom) =
 private fun mirrorSendFailure(
     existing: LocalSendAtom, incoming: LocalSendAtom, status: LocalSendAtom, submission: LocalSubmissionState,
 ): ConversationFailure? {
-    if (status.status != AgentMessageStatus.FAILED) return incoming.failure.takeIf { submission == LocalSubmissionState.FAILED }
+    if (status.status != AgentMessageStatus.FAILED) return incoming.failure.takeIf { submission.keepsSubmissionFailure() }
     if (existing.statusRevision == incoming.statusRevision && incoming.status == AgentMessageStatus.FAILED) {
         return preserveFailure(incoming.failure, status.failure)
     }
     return status.failure
 }
 
-/** 空结果会消费旧的未发送许可，只有明确保留该证据的未知结果可继续使用。 */
-private fun mirrorSubmissionErrorCode(incoming: LocalSendAtom, submission: LocalSubmissionState): String? =
-    when (submission) {
-        LocalSubmissionState.FAILED -> incoming.submissionErrorCode
-        LocalSubmissionState.OUTCOME_UNKNOWN -> incoming.submissionErrorCode
-            ?.takeIf { it.startsWith("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:") }
-        else -> null
-    }
+/** 保存发送错误原因。是否允许重发仍独立取决于明确的未派发证据。 */
+private fun mirrorSubmissionErrorCode(incoming: LocalSendAtom, submission: LocalSubmissionState): String? {
+    val code = incoming.submissionErrorCode ?: return null
+    // 派发状态仍未知时不能复活旧的「确定未发」许可，超时、断线及独立上传错误照常保留。
+    if (submission == LocalSubmissionState.OUTCOME_UNKNOWN && code.substringBefore(':') == "REMOTE_SUBMISSION_NOT_SENT") return null
+    return code.takeIf { submission.keepsSubmissionFailure() }
+}
+
+private fun LocalSubmissionState.keepsSubmissionFailure() =
+    this == LocalSubmissionState.FAILED || this == LocalSubmissionState.OUTCOME_UNKNOWN
 
 /** 无状态修订的受理回执可以确认送达，已写入的终态继续优先。 */
 private fun preferMirrorSendStatus(existing: LocalSendAtom, incoming: LocalSendAtom): LocalSendAtom {

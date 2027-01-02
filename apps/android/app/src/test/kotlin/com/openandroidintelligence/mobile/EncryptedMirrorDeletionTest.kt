@@ -2,6 +2,7 @@ package com.openandroidintelligence.mobile
 
 import android.app.Application
 import com.openandroidintelligence.conversation.model.*
+import com.openandroidintelligence.conversation.components.noticeText
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.state.*
 import com.openandroidintelligence.gateway.schema.*
@@ -182,8 +183,14 @@ internal class EncryptedMirrorDeletionTest : EncryptedSendAtomFixture() {
             assertEquals(0, host.submissionCount)
             assertEquals(listOf(ClientMessageId("cm_unknown")), host.queryIds)
             assertTrue(controller.state.value.hasRecoverableSubmissions)
-            assertTrue(controller.state.value.notice?.contains("禁止重发") == true)
-            assertEquals(listOf("仍未知成员的原稿"), userTexts(controller))
+            val notice = requireNotNull(controller.state.value.notice)
+            assertEquals(context.getString(com.openandroidintelligence.ui.resources.R.string.conv_send_batch_deleted),
+                context.noticeText(notice))
+            // 未收到电脑确认的成员只保存在恢复记录里，重新打开也不能显示为已发用户消息。
+            assertTrue(userTexts(controller).isEmpty())
+            val unresolved = mirror.loadSendAtoms("conv_a").single { it.clientMessageId.value == "cm_unknown" }
+            assertEquals("仍未知成员的原稿", (unresolved.parts.single() as MessagePart.Text).value)
+            assertEquals(LocalSubmissionState.OUTCOME_UNKNOWN, unresolved.submissionState)
             assertEquals("独立草稿", controller.state.value.draft)
             val restored = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
             val frozen = restored.load()!!.batches.single()

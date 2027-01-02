@@ -29,6 +29,8 @@ internal abstract class RemoteConnectionFixture {
     protected val context get() = ApplicationProvider.getApplicationContext<Application>()
     protected val root = SupervisorJob()
     protected val scope = CoroutineScope(root + Dispatchers.Unconfined)
+    // 正式应用在主线程顺序提交状态。测试主线程可在回调线程恢复，单独为界面与重连共用一个串行队列。
+    protected val workbenchDispatcher = Dispatchers.Default.limitedParallelism(1)
     protected lateinit var account: FakeAccountConnection
     protected lateinit var runtime: RemoteRuntime
     protected val origin = "https://remote.example"
@@ -70,6 +72,7 @@ internal abstract class RemoteConnectionFixture {
         return RemoteRuntime(
             context = context,
             scope = customScope,
+            workbenchDispatcher = workbenchDispatcher,
             accountFactory = { customAccount },
             localDocumentKeyProvider = customKeyProvider,
             recoveryPolicy = policy,

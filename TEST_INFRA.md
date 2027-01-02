@@ -59,6 +59,51 @@ python3 tools/e2e/run.py --scenario streaming_reply --device emulator-5554 \
 
 每轮在 `build/reports/e2e/streaming-*/` 单独生成报告和构建日志。用例上报的帧数、显示耗时和触觉请求次数会写入 `measurements.json`。仅显式加 `--record` 时录制模拟器整个屏幕，视频为同目录的 `screen.webm`。请使用不含私人内容的模拟器。样本来自本地，真实网络和马达手感需另行验证。
 
+### 2.4 模拟器连接真实助手
+
+先运行 `npm run agent:status` 检查本地依赖。它按照 [Python 项目声明](pyproject.toml)核对解释器版本，检查所选 SDK 内的 adb、录屏工具、Python 模块和 Host 路径。它不会连接手机、启动网关或显示密钥与本机路径。若未激活其他环境，检查优先使用本工作树的 `.venv/remote-e2e`。首次准备时可运行以下命令，后续终端只需重新激活。验收不依赖上次的报告目录。
+
+```sh
+python3 -m venv .venv/remote-e2e
+source .venv/remote-e2e/bin/activate
+python3 -m pip install uiautomator2 Pillow
+```
+
+使用专用、无私人内容、无锁屏密码的模拟器和已获准调用的测试模型。测试会创建真实会话并使用模型配额。先在专用 Python 环境安装 `uiautomator2` 与 Pillow，准备项目的 Node、Android SDK 和 `ffprobe`。在本机设置 `OAI_E2E_HOST_PLUGIN` 指向已安装的官方 Host 插件入口，`OAI_E2E_DSH_MANIFEST` 指向本机 DSH 的包清单。
+
+```sh
+npm run test:android -- :app:assembleFullDebug
+adb -s emulator-5554 install -r apps/android/app/build/outputs/apk/full/debug/app-full-debug.apk
+node tools/e2e/real_remote_host.mjs
+```
+
+该命令用回环服务和独立账号启动两个验收 Host，在系统临时目录注册独立项目。把它输出的 `OAI_E2E_REAL_CONFIG` 导出到另一个终端。使用已安装本次构建的设备编号，保留原数据。首次从引导页进入。关闭手机的「允许后台任务」后运行恢复用例。
+
+```sh
+python3 tools/e2e/run.py --auth-mode real-host --device emulator-5554 --record \
+  --scenario agent_history_and_send --agent pi --rounds 5 --report-dir build/reports/e2e/pi
+python3 tools/e2e/run.py --auth-mode real-host --device emulator-5554 --record \
+  --scenario agent_message_identity --agent antigravity --rounds 20 --report-dir build/reports/e2e/agy
+```
+
+| 场景 | 实际操作及断言 |
+| --- | --- |
+| `agent_history_and_send` | Pi、OpenCode、Hermes 分别新建，展开原生菜单，检查备选项确实能点、强度与权限勾选和入口值相同，收起后保留默认值。专用验收环境需要提供可切换的选项。收发后离开，从历史重开并继续发送。默认两轮，指定 `--rounds` 时至少两轮。用 `--model` 指定含提供方的模型标识时只接受完全匹配，`OAI_E2E_EXPECT_MODEL` 用于核对 Pi、OpenCode 的初始模型全名。 |
+| `agent_session_controls` | 在 Antigravity 切换模型、强度和权限，检查勾选、返回及首发。 |
+| `agent_message_identity` | 连续多轮核对 Host 每次收到一个请求、原生终态、屏幕上本轮各一个问答气泡。 |
+| `agent_foreground_recovery` | 先进入连接设置，核对当前账号的「允许后台任务」开关和关闭说明并截图。状态不符时停止，不代替用户改开关。每轮实际按 Home、锁屏和解锁，核对进程未变、原会话上轮回复唯一，然后续发。若进程退出，按原进程号报告系统原因码，不自动重发。 |
+| `agent_switch_during_disconnect` | 临时暂停专用测试转发，检查断线时的选择入口，再恢复网络、换助手、切到第二台电脑收发并返回。 |
+| `agent_send_failure` | 测试断线时的未发原文、气泡和重连不重发，再验证手动发送。 |
+
+收发与去重用例完成后，可用独立的 Host 按重开时的会话编号只读查档，检查每个测试短句和对应回复各出现一次，结果保存在 `archive.json`。
+
+```sh
+node tools/e2e/verify_agent_history.mjs pi build/reports/e2e/pi
+node tools/e2e/verify_agent_history.mjs antigravity build/reports/e2e/agy
+```
+
+每个场景使用独立报告目录。核对 `report.html`、`report.json`、`apk.sha256` 和截图。录屏按轮次单独保存，长轮次在采集界面时每约 120 秒换段并逐段检查视频帧。单次回复最长等 10 分钟，等待时不重复发送。测试服务中输入 `q` 退出。报告可能含本机助手列表、工作区名称与模型配置，外发前应脱敏，账号配置文件不可公开。
+
 ## 3. 核心专项质量门禁
 
 ### 3.1 固定上游完整性门禁：`npm run lock:check`

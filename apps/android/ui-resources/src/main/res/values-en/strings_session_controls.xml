@@ -95,6 +95,7 @@
     <string name="conv_quick_control_permission_sheet_title">Permissions</string>
     <string name="conv_quick_control_permission_default_label">Permissions</string>
     <string name="conv_quick_control_permission_switching">Updating permission mode…</string>
+    <string name="conv_quick_control_permission_read_failed">Could not read permission options from the host.</string>
     <string name="conv_quick_control_permission_selected_cd">Selected</string>
 
     <!-- 草稿权限恢复 -->

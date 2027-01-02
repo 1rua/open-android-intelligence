@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.remote.EndpointKey
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import com.openandroidintelligence.gateway.remote.runtime.RemoteDataConnectionClosure
 import com.openandroidintelligence.mobile.diagnostics.WorkbenchConnectionTrace.ReconnectReason
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -43,6 +44,27 @@ private fun RemoteRuntime.ownsRefreshSelection(target: ConversationRefreshTarget
     switchGeneration.get() == target.generation && agentConnection.value.account == target.account &&
         workspaceContext.value.activeWorkspace == target.workspace && controller.value === target.controller
 
+/** 休眠结束时旧仓储可能尚未收到关流通知。只检查原通道，用户切换后丢弃探测结果。 */
+internal fun RemoteRuntime.verifyForegroundConnection() {
+    val target = currentRefreshTarget() ?: return
+    scope.launch {
+        val started = workbenchElapsedRealtime()
+        if (isReusableChannel(target.channel)) return@launch
+        synchronized(selectionRequestLock) {
+            if (!foreground || currentRefreshTarget() != target || userSelectionJob?.isCompleted == false) return@synchronized
+            // 即使此时网络或预取仍阻止重连，也要先退役旧通道，让之后的恢复信号能接管。
+            handleDataConnectionClosure(RemoteDataConnectionClosure(target.channel.scope, "CONNECTION_FAILED"),
+                started, resumeForeground = true)
+        }
+    }
+}
+
+private fun RemoteRuntime.markUnreachable(target: ConversationRefreshTarget, started: Long) {
+    val reason = "CONNECTION_FAILED"
+    noteWorkbenchDataLoss(target.channel, reason, started)
+    target.controller.setRemoteConversationOnline(false, recoveryWindow(reason))
+}
+
 private suspend fun RemoteRuntime.refreshConversationsFor(target: ConversationRefreshTarget) {
     clientActivity.refresh()
     val probeStartedAtMs = workbenchElapsedRealtime()
@@ -54,9 +76,7 @@ private suspend fun RemoteRuntime.refreshConversationsFor(target: ConversationRe
             return@synchronized listOf(recoverForConversationRefresh())
         }
         if (!reachable) {
-            val reason = "CONNECTION_FAILED"
-            noteWorkbenchDataLoss(target.channel, reason, probeStartedAtMs)
-            target.controller.setRemoteConversationOnline(false, recoveryWindow(reason))
+            markUnreachable(target, probeStartedAtMs)
             return@synchronized listOf(recoverForConversationRefresh())
         }
         listOfNotNull(target.controller.startThreadRefresh(), hydrateWorkspaces(force = true))

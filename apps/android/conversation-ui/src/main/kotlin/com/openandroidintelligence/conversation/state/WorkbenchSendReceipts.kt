@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.LocalSubmissionState
+import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.ports.GenerationTracker
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
@@ -58,25 +59,43 @@ private fun WorkbenchSession.recordSendStatusFacts(event: VerifiedConversationEv
 private suspend fun WorkbenchSession.applySendAcceptance(event: VerifiedConversationEvent.MessageAccepted) {
     val target = event.conversationId?.value ?: return
     // 只允许回执结算关联到的本地发送，无效回执不能中断事件处理。
-    if (event.correlationId.isBlank() || event.messageId.isBlank() || atomsFor(target)[event.correlationId] == null) return
+    if (event.correlationId.isBlank() || event.messageId.isBlank()) return
+    val prior = atomsFor(target)[event.correlationId] ?: return
     acceptSendAtom(target, event.correlationId, event.messageId, promoteDelivered = event.agentReceived)
-    releaseNativePendingAttachments(target, event.correlationId)
+    releaseNativePendingAttachments(target, event.correlationId, prior)
 }
 
-private suspend fun WorkbenchSession.releaseNativePendingAttachments(threadId: String, clientId: String) {
-    val (_, attachments) = nativePendingSubmissions[clientId]?.takeIf { it.threadId == threadId } ?: return
+private suspend fun WorkbenchSession.releaseNativePendingAttachments(threadId: String, clientId: String, prior: LocalSendAtom?) {
+    val attachments = nativePendingSubmissions[clientId]?.takeIf { it.threadId == threadId }?.attachmentIds
+        ?: returnedAttachmentIds(threadId, prior) ?: return
     nativePendingSubmissions.remove(clientId)
     if (failedSubmission?.clientMessageId == clientId) failedSubmission = null
     // 同一帧移除整批草稿引用，逐个归档期间其他已受理附件也不会重新出现。
-    if (attachments.isNotEmpty()) update { state -> state.copy(attachments = state.attachments.withoutAttachmentIds(attachments)) }
+    if (attachments.isEmpty()) return
+    composerDrafts[threadId]?.let { saved ->
+        composerDrafts[threadId] = saved.copy(attachments = saved.attachments.withoutAttachmentIds(attachments))
+    }
+    if (activeThreadId == threadId) update { state -> state.copy(attachments = state.attachments.withoutAttachmentIds(attachments)) }
     attachments.forEach { releaseSubmittedAttachment(threadId, it) }
+}
+
+// 断线后附件已离开待回执集合。晚到的受理只能收回该会话中与原上传引用一致的卡片。
+private fun WorkbenchSession.returnedAttachmentIds(threadId: String, prior: LocalSendAtom?): List<String>? {
+    if (prior?.lacksAcceptanceAfterFailure != true || prior.clientMessageId.value in inFlightAttachmentSubmissions) return null
+    val refs = prior.parts.filterIsInstance<MessagePart.Attachment>().map { it.draftId.value }
+    if (refs.isEmpty()) return null
+    val drafts = if (threadId == activeThreadId) mutableState.value.editableAttachments else composerDrafts[threadId]?.attachments.orEmpty()
+    return drafts.filter { attachmentCoordinator?.remoteAttachmentId(it.id.value) in refs }.map { it.id.value }
 }
 
 private suspend fun WorkbenchSession.applySendStatus(event: VerifiedConversationEvent.MessageStatus) {
     val threadId = event.conversationId.value
     val clientId = event.clientMessageId.value
+    val prior = atomsFor(threadId)[clientId]
     changeSendAtom(threadId, clientId) { it?.applyMessageStatus(event) }
-    if (event.status != AgentMessageStatus.QUEUED) settleNativePendingAttachments(threadId, clientId)
+    if (event.status != AgentMessageStatus.QUEUED || prior?.lacksAcceptanceAfterFailure == true) {
+        settleNativePendingAttachments(threadId, clientId, prior)
+    }
 }
 
 private suspend fun WorkbenchSession.applyPendingSendDelivery(delivery: PendingDelivery) {
@@ -86,20 +105,16 @@ private suspend fun WorkbenchSession.applyPendingSendDelivery(delivery: PendingD
         if (delivery.state == PendingDeliveryState.QUEUED) atom.withQueueAdmission()
         else atom?.takeUnless { it.submissionState == LocalSubmissionState.ACCEPTED || it.isDeleted }?.applyPendingDelivery(delivery)
     }
-    if (delivery.state == PendingDeliveryState.FAILED) settleNativePendingAttachments(threadId, clientId)
+    if (delivery.finishedAttempt) settleNativePendingAttachments(threadId, clientId)
 }
 
-internal suspend fun WorkbenchSession.settleNativePendingAttachments(threadId: String, clientId: String) {
-    val pending = nativePendingSubmissions[clientId]?.takeIf { it.threadId == threadId } ?: return
+internal suspend fun WorkbenchSession.settleNativePendingAttachments(threadId: String, clientId: String, prior: LocalSendAtom? = null) {
     val atom = atomsFor(threadId)[clientId]?.takeUnless { it.isDeleted } ?: return
-    when (atom.submissionState) {
-        LocalSubmissionState.ACCEPTED -> releaseNativePendingAttachments(threadId, clientId)
-        LocalSubmissionState.FAILED -> {
-            nativePendingSubmissions.remove(clientId)
-            restoreRejectedNativeDraft(threadId, pending.frozen)
-        }
-        else -> Unit
-    }
+    if (atom.submissionState == LocalSubmissionState.ACCEPTED) return releaseNativePendingAttachments(threadId, clientId, prior)
+    if (atom.submissionState != LocalSubmissionState.FAILED && !atom.hasUnconfirmedOutcome(atDispatch = true)) return
+    val pending = nativePendingSubmissions[clientId]?.takeIf { it.threadId == threadId } ?: return
+    nativePendingSubmissions.remove(clientId)
+    restoreRejectedNativeDraft(threadId, pending.frozen, atom)
 }
 
 private suspend fun WorkbenchSession.restoreUndispatchedAttachments(event: VerifiedConversationEvent.GenerationCancelled) {
@@ -109,12 +124,12 @@ private suspend fun WorkbenchSession.restoreUndispatchedAttachments(event: Verif
     settleNativePendingAttachments(thread, client)
 }
 
-private fun WorkbenchSession.restoreRejectedNativeDraft(threadId: String, frozen: FrozenAttachmentSubmission?) {
+private fun WorkbenchSession.restoreRejectedNativeDraft(threadId: String, frozen: FrozenAttachmentSubmission?, atom: LocalSendAtom) {
     val (submission, drafts) = frozen ?: return
     if (activeThreadId != threadId) { restoreInactiveFailedDraft(threadId, submission, drafts); return }
     failedSubmission = submission.copy(conversationId = threadId)
     val attachments = failedDraftAttachments(threadId, submission, drafts)
-    update { state -> state.restoreRejectedAttachmentDraft(submission, attachments, draftRevision) }
+    update { state -> state.restoreRejectedAttachmentDraft(submission, attachments, draftRevision, atom.canReturnFailedText()) }
 }
 
 private suspend fun WorkbenchSession.applySendBody(event: VerifiedConversationEvent.TimelineUpsert) {
@@ -122,6 +137,7 @@ private suspend fun WorkbenchSession.applySendBody(event: VerifiedConversationEv
     if (event.message.isDeleted) snapshotDeletedIdsByThread.getOrPut(threadId) { linkedSetOf() }.add(event.message.id)
     val atom = loadSendAtomsOnIo(threadId).singleOrNull { it.matchesTimelineIdentity(event.message) } ?: return
     changeSendAtom(threadId, atom.clientMessageId.value) { it?.reconcileTimelineBody(event.message, event.revision) }
+    if (atom.lacksAcceptanceAfterFailure) settleNativePendingAttachments(threadId, atom.clientMessageId.value, atom)
 }
 
 private suspend fun WorkbenchSession.applySendTombstone(event: VerifiedConversationEvent.TimelineTombstoned) {
@@ -189,6 +205,22 @@ internal suspend fun WorkbenchSession.updateProvisionalAcceptanceState(
             timeline = Loadable.Ready(renderTimeline(reconciledPending)),
         )
     }
+}
+
+/** 受理事件可能先于提交调用返回。迟到的传输错误不能把已受理的原稿退回。 */
+internal suspend fun WorkbenchSession.settleAcceptedDraftAfterFailure(target: String?, submission: DraftSubmission): Boolean {
+    if (target == null || atomsFor(target)[submission.clientMessageId]?.submissionState != LocalSubmissionState.ACCEPTED) return false
+    updateProvisionalAcceptanceState(target)
+    finishAcceptedDraft(target, submission)
+    return true
+}
+
+/** 受理前保留附件供失败后重试，受理后释放提交引用。 */
+internal suspend fun WorkbenchSession.finishAcceptedDraft(target: String, submission: DraftSubmission) {
+    localSendRecovery.forget(submission.clientMessageId)
+    submission.attachmentIds.forEach { releaseSubmittedAttachment(target, it) }
+    if (failedSubmission?.clientMessageId == submission.clientMessageId) failedSubmission = null
+    persistCheckpoint()
 }
 
 internal fun WorkbenchSession.withLatestMessageStatus(message: TimelineMessage): TimelineMessage {

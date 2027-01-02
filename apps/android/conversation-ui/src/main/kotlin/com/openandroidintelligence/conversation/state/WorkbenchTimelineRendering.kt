@@ -2,6 +2,8 @@ package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.AttachmentLocalState
 import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.model.ConversationFailure
+import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
 import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.MessagePart
@@ -104,12 +106,14 @@ internal fun WorkbenchSession.renderTimeline(
         messageGenerations[key]?.let { atom.copy(generationId = it.id) } ?: atom
     }
     val messageFacts = renderingFacts(submissionClients, activeAtoms)
-    val mergedMessages = ContextInjectionFilter.projectTimeline(mergeLocalSendAtoms(messageFacts, activeAtoms))
+    val complete = historyWindow.showsCompleteHistory
+    val mergedMessages = ContextInjectionFilter.projectTimeline(mergeLocalSendAtoms(messageFacts, activeAtoms, complete))
         .map { it.withoutReturnedAttachments(atoms[it.clientMessageId?.value]) }
     val mirroredEntries = visibleEntries(mergedMessages, pendingDeliveries)
     val settled = settledClientIds(activeThreadId, messages = messageFacts, atoms = activeAtoms)
-    val unconfirmedPending = remainingSubmissions(pendingBatch, mergedMessages, submissionClients, settled)
-    val rawList = mirroredEntries + unconfirmedPending
+    val failedClients = activeAtoms.filter { it.lacksAcceptanceAfterFailure }.map { it.clientMessageId.value }
+    val unconfirmedPending = remainingSubmissions(pendingBatch, mergedMessages, submissionClients, settled + failedClients)
+    val rawList = mirroredEntries + unconfirmedPending + activeAtoms.mapNotNull { it.submissionDiagnostic() }
     // 诊断不参加正文去重或助手执行段合并。
     val bodyRows = deduplicateTimelineEntries(rawList.filterNot { it.failureDiagnostic }, authoritativeMessageIds)
     val rendered = activeThreadId?.let { threadId ->
@@ -121,6 +125,18 @@ internal fun WorkbenchSession.renderTimeline(
     // 新建会话回执保持独立导航。
     val receiptRow = activeThreadId?.let(::creationReceiptRow) ?: return ensureUniqueKeys(withCards)
     return ensureUniqueKeys(withCards + receiptRow)
+}
+
+/** 失败原因随原请求恢复，不把发送记录里的正文当作 Agent 历史。 */
+private fun LocalSendAtom.submissionDiagnostic(): TimelineEntry? {
+    if (isDeleted || !lacksAcceptanceAfterFailure || failure == null && submissionErrorCode == null) return null
+    return TimelineEntry(
+        key = "send-failure:${clientMessageId.value}", sender = "assistant", text = "", isUser = false,
+        timestamp = timestamp, pendingAcceptance = false, batchGroupId = batchId,
+        clientMessageId = clientMessageId, generationId = generationId, failureDiagnostic = true,
+        submissionFailureCode = submissionErrorCode,
+        failure = failure ?: ConversationFailure(ConversationFailureOrigin.UNKNOWN, code = submissionErrorCode),
+    )
 }
 
 private fun WorkbenchSession.renderingFacts(submissionClients: Set<String>?, activeAtoms: List<LocalSendAtom>): List<TimelineMessage> {

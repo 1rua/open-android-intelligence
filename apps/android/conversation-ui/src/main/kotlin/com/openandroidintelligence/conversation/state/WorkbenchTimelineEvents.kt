@@ -3,6 +3,7 @@ package com.openandroidintelligence.conversation.state
 import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.MessagePart
+import com.openandroidintelligence.conversation.model.ToolCallPairing
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
@@ -45,17 +46,45 @@ internal class WorkbenchTimelineEvents(
     fun replacesUnverifiedProjection(message: TimelineMessage): Boolean =
         messages[message.id]?.bodyOrigin == MessageBodyOrigin.UNVERIFIED && message.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE
 
-    /** 同一正文修订的归档只补齐新附件，保留现有正文、可见性版本与实时展示状态。 */
-    fun mergeSnapshotAttachments(message: TimelineMessage) {
+    /** 同一正文修订可以补齐已核对的归档位置和新附件，保留原文与实时展示状态。 */
+    fun mergeSnapshotEvidence(message: TimelineMessage) {
         val current = messages[message.id] ?: return
-        if (message.bodyOrigin != MessageBodyOrigin.REMOTE_VISIBLE || message.bodyOrigin != current.bodyOrigin) return
-        if (message.contentRevision == null || message.contentRevision != revisions[message.id] ||
-            message.bodyVisibilityRevision != current.bodyVisibilityRevision) return
+        if (!message.sharesVisibleRevision(current)) return
         val known = current.parts.filterIsInstance<MessagePart.Attachment>().mapTo(hashSetOf()) { it.draftId }
         val added = message.parts.filterIsInstance<MessagePart.Attachment>().filter { known.add(it.draftId) }
-        if (added.isEmpty()) return
-        messages[message.id] = current.copy(parts = current.parts + added, rawParts = current.rawParts?.plus(added))
+        val positioned = current.withArchivePosition(message)
+        if (added.isEmpty() && positioned === current) return
+        messages[message.id] = if (added.isEmpty()) positioned
+            else positioned.copy(parts = current.parts + added, rawParts = current.rawParts?.plus(added))
     }
+
+    private fun TimelineMessage.sharesVisibleRevision(current: TimelineMessage) =
+        bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE && bodyOrigin == current.bodyOrigin &&
+            conversationId == current.conversationId && sender == current.sender &&
+            contentRevision != null && contentRevision == revisions[id] && bodyVisibilityRevision == current.bodyVisibilityRevision
+
+    // 归档与实时回复可能具有相同修订。仅给已验证的同一行补序号，避免窗口滑动后旧回复被排到新轮之后。
+    private fun TimelineMessage.withArchivePosition(saved: TimelineMessage): TimelineMessage {
+        if (saved.historySequence == null) return this
+        if (historySequence != null && historySequence != saved.historySequence) return this
+        if (!sameConfirmedReply(saved)) return this
+        // 仅归档能将临时请求号补为真实轮次，不能重写宿主已经确认的轮次。
+        val turn = confirmedTurn() ?: saved.confirmedTurn() ?: generationId
+        if (turn == generationId && historySequence == saved.historySequence) return this
+        return copy(historySequence = saved.historySequence, generationId = turn)
+    }
+
+    private fun TimelineMessage.confirmedTurn() =
+        generationId?.takeUnless { it.isBlank() || ToolCallPairing.isProvisionalGenerationId(it) }
+
+    private fun TimelineMessage.isVerifiedReply() =
+        localPlaceholder && sender == "assistant" && conversationId != null && state == "CONFIRMED" &&
+            !hasUnverifiedBody && !hasHiddenBodyBlocks
+
+    private fun TimelineMessage.sameConfirmedReply(saved: TimelineMessage) =
+        isVerifiedReply() && saved.isVerifiedReply() && clientMessageId == saved.clientMessageId &&
+            parts.filterNot { it is MessagePart.Attachment } == saved.parts.filterNot { it is MessagePart.Attachment } &&
+            saved.parts.containsAll(parts.filterIsInstance<MessagePart.Attachment>())
 
     fun restoreRevisions(rows: List<TimelineMessage>, restored: Map<String, Long>) {
         val unverifiedIds = rows.filter { it.bodyOrigin == MessageBodyOrigin.UNVERIFIED }.mapTo(hashSetOf()) { it.id }

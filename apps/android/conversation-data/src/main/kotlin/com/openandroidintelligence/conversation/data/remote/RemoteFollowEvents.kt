@@ -235,6 +235,17 @@ private suspend fun RemoteConversationRepository.flushReplies(buffered: MutableL
 private suspend fun RemoteConversationRepository.acceptTurnFrame(
     id: String, sessionId: String, frame: RemoteFollowFrame, buffered: MutableList<VerifiedConversationEvent.TimelineUpsert>,
 ) {
+    // 启动清单与外部客户端的同文开场可能完全同形。原文照常交付，不建立本机在途轮次。
+    val text = frame.startupText ?: return acceptActiveTurnFrame(id, sessionId, frame, buffered)
+    flushReplies(buffered)
+    val target = projection(id)
+    val events = synchronized(target) { target.projectStartupText(text, clock()) }
+    events.forEach { publish(id, it) }
+}
+
+private suspend fun RemoteConversationRepository.acceptActiveTurnFrame(
+    id: String, sessionId: String, frame: RemoteFollowFrame, buffered: MutableList<VerifiedConversationEvent.TimelineUpsert>,
+) {
     val target = projection(id)
     if (isStalePreloadFrame(id, target, frame.value)) return flushReplies(buffered)
     val approvalEvents = if (SessionCapability.APPROVAL in carrier.capabilities) {

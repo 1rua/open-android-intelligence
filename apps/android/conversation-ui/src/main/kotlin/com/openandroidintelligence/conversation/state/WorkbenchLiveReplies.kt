@@ -277,6 +277,8 @@ internal fun WorkbenchSession.applyPendingDeliveryEvent(event: VerifiedConversat
     val generationId = delivery.generationId
     val clientId = delivery.clientMessageId.value
     val atom = atomsFor(threadId)[clientId]
+    // 迟到的排队失败不能覆盖已由 Agent 受理的原请求。
+    if (atom?.submissionState == com.openandroidintelligence.conversation.model.LocalSubmissionState.ACCEPTED) return
     if (delivery.state == PendingDeliveryState.QUEUED && atom != null && !atom.canApplyQueueAdmission()) return
     val terminalFailure = delivery.isTerminalAttachmentDelivery()
     if (terminalFailure && generationId != null) {

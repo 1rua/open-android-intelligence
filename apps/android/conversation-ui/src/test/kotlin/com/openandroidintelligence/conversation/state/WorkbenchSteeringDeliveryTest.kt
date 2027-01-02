@@ -10,6 +10,28 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchSteeringDeliveryTest : WorkbenchDuplicateAndDeliveryFixture() {
+    @Test fun `引导派发前轮次变化会退回原稿且不会调用宿主`() = runTest {
+        val repository = Repository().apply {
+            generationId.value = "before"
+            generationState.value = GenerationState.RUNNING
+        }
+        val persistence = MemoryPersistence()
+        val controller = controller(repository, resetGenerationOnOpen = false, persistence = persistence)
+        try {
+            controller.openThread("conv_a"); runCurrent()
+            controller.editDraft("保留引导原稿")
+            controller.sendDraft(MessageDeliveryMode.STEER)
+            repository.generationId.value = "after"
+            runCurrent()
+            assertTrue(repository.steeringClientIds.isEmpty())
+            assertEquals("保留引导原稿", controller.state.value.draft)
+            assertTrue(rows(controller).none { it.isUser })
+            val atom = persistence.loadSendAtoms("conv_a").single()
+            assertTrue(atom.confirmedNotDelivered)
+            assertEquals("STEERING_GENERATION_CHANGED", atom.submissionErrorCode)
+        } finally { controller.close() }
+    }
+
     @Test
     fun queueChoiceCreatesASeparateCardUntilTheHostAcceptsTheMessage() = runTest {
         val repository = Repository()
@@ -107,7 +129,7 @@ class WorkbenchSteeringDeliveryTest : WorkbenchDuplicateAndDeliveryFixture() {
     }
 
     @Test
-    fun steeringFailureOrOutcomeUnknownRetainsUserBubbleIdentity() = runTest {
+    fun steeringFailureOrOutcomeUnknownRetainsDiagnosticIdentity() = runTest {
         for (loseReceipt in listOf(false, true)) {
             val repository = Repository()
             repository.generationId.value = "gen_live"
@@ -123,11 +145,11 @@ class WorkbenchSteeringDeliveryTest : WorkbenchDuplicateAndDeliveryFixture() {
             controller.sendDraft(MessageDeliveryMode.STEER)
             runCurrent()
 
-            // 无论明确失败还是回执丢失/结果未知，用户气泡身份必须始终为 user，且原任务不被中断退出
-            val userRow = rows(controller).single { it.isUser }
-            assertEquals(if (loseReceipt) "网络丢失回执的引导" else "明确失败的引导", userRow.text)
-            assertEquals("user", userRow.sender)
-            assertTrue("气泡身份必须始终为 user", userRow.isUser)
+            // 失败或断线只保留与原请求对应的诊断，已有任务继续运行。
+            assertTrue(rows(controller).none { it.isUser })
+            val diagnostic = rows(controller).single { it.failureDiagnostic }
+            assertEquals(repository.steeringClientIds.single(), diagnostic.clientMessageId)
+            assertEquals(if (loseReceipt) "STEERING_RECEIPT_LOST" else "STEER_UNAVAILABLE", diagnostic.submissionFailureCode)
             assertEquals("原任务保持运行", GenerationState.RUNNING, repository.generationState.value)
             controller.close()
         }
@@ -339,9 +361,10 @@ class WorkbenchSteeringDeliveryTest : WorkbenchDuplicateAndDeliveryFixture() {
         controller.sendDraft(MessageDeliveryMode.STEER)
         runCurrent()
         assertTrue(controller.state.value.hasUnknownSubmissionOutcome)
-        assertEquals(text, controller.state.value.draft)
+        assertEquals("", controller.state.value.draft)
         val unknownClientId = repository.steeringClientIds.single()
 
+        controller.editDraft(text)
         controller.sendDraft(MessageDeliveryMode.QUEUE)
         runCurrent()
 
@@ -352,8 +375,8 @@ class WorkbenchSteeringDeliveryTest : WorkbenchDuplicateAndDeliveryFixture() {
         assertTrue(controller.state.value.pendingDeliveries.isEmpty())
         assertEquals("", controller.state.value.draft)
         assertTrue("旧 steer 结果仍保留为未知", controller.state.value.hasUnknownSubmissionOutcome)
-        assertEquals(setOf(unknownClientId, repository.submittedClientIds.single()),
-            rows(controller).filter { it.isUser }.mapNotNull { it.clientMessageId }.toSet())
+        assertEquals(repository.submittedClientIds.single(), rows(controller).single { it.isUser }.clientMessageId)
+        assertEquals(unknownClientId, rows(controller).single { it.failureDiagnostic }.clientMessageId)
         assertEquals(0, repository.messageQueries)
         controller.close()
     }
@@ -377,14 +400,16 @@ class WorkbenchSteeringDeliveryTest : WorkbenchDuplicateAndDeliveryFixture() {
         assertEquals(2, unknownIds.size)
         assertEquals(2, unknownIds.toSet().size)
         assertTrue(controller.state.value.hasUnknownSubmissionOutcome)
-
+        assertEquals("", controller.state.value.draft)
+        controller.editDraft(text)
         controller.sendDraft(MessageDeliveryMode.STEER)
         runCurrent()
 
         assertEquals(listOf(text, text, text), repository.steered)
         assertEquals(3, repository.steeringClientIds.toSet().size)
         assertTrue("新发送不得复用任一未知提交身份", repository.steeringClientIds.last() !in unknownIds)
-        assertEquals(3, rows(controller).count { it.isUser })
+        assertEquals(1, rows(controller).count { it.isUser })
+        assertEquals(unknownIds.toSet(), rows(controller).filter { it.failureDiagnostic }.mapNotNull { it.clientMessageId }.toSet())
         assertEquals(0, repository.messageQueries)
         controller.close()
     }

@@ -113,15 +113,23 @@ internal fun RemoteRuntime.runtimeReleaseBubbleConversation(controller: Workbenc
     assistantControllers.entries.firstOrNull { it.value === controller }?.let { releaseAssistantSession(it.key) }
 }
 
-internal suspend fun RemoteRuntime.runtimeActivateNotificationEndpoint(target: ReplyNotificationTarget): Boolean {
+internal suspend fun RemoteRuntime.runtimeActivateNotificationEndpoint(
+    target: ReplyNotificationTarget,
+    initialThreadId: String? = null,
+): Boolean {
     if (isBubbleTargetCurrent(target) && repository != null) return true
     val endpoint = endpointForNotification(target) ?: return false
-    selectWorkspace(endpoint).join()
+    selectWorkspace(endpoint, initialThreadId).join()
     return isBubbleTargetCurrent(target) && repository != null
 }
 
 internal suspend fun RemoteRuntime.runtimeOpenReplyNotification(target: ReplyNotificationTarget): Boolean {
-    if (!activateNotificationEndpoint(target)) return false
-    controller.value?.openThread(target.conversationId) ?: return false
-    return true
+    // 主窗口通知与工作区一起选定会话。独立气泡只激活端点，不改动主窗口选择。
+    if (!runtimeActivateNotificationEndpoint(target, target.conversationId)) return false
+    val workbench = controller.value ?: return false
+    if (workbench.state.value.activeThreadId != target.conversationId) {
+        workbench.openThreadAndAwaitSelection(target.conversationId)
+    }
+    return controller.value === workbench && isBubbleTargetCurrent(target) &&
+        workbench.state.value.activeThreadId == target.conversationId
 }

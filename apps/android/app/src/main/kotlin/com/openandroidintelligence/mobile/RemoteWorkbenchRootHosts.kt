@@ -178,7 +178,7 @@ private fun RemoteWorkbenchScreenMount(
         onSettingsOpenChange = onSettingsOpenChange,
         settingsPanel = { close -> RemoteSettings(app, presentation, close, hostOpen = workbenchSettingsOpen) },
         workspaceMenu = rememberWorkspaceMenu(agentConn, workspaceCtx, workbenchThreads, workbenchOrganization, runtime),
-        modelSelector = rememberComposerModelSelector(workspaceCtx, runtime, current),
+        modelSelector = rememberComposerModelSelector(workspaceCtx, runtime),
         hostMenu = rememberDrawerHostMenu(agentConn, runtime),
         agentMenu = rememberDrawerAgentMenu(agentConn, runtime),
         transportRoute = agentConn.activeTransport,

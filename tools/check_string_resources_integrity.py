@@ -200,6 +200,12 @@ def validate_resource_file(file_path: Path, id_registry: dict[str, list[tuple[Pa
                 continue
             line = find_approx_line(lines, name)
             id_registry[name].append((file_path, line))
+            # 历史面板独立维护，其他会话状态沿用工作台资源文件。
+            if file_path.name == "strings_conversation_history.xml" and not name.startswith(("conv_history_", "conv_older_history_")):
+                violations.append(ResourceViolation(
+                    "HISTORY_RESOURCE_DOMAIN", file_path, line, name,
+                    "历史文件只收录 conv_history_ 和 conv_older_history_。请将其他会话文案移至同语言的 strings_conversation.xml。",
+                ))
             if tag == "plurals":
                 violations.extend(check_rule_4_plurals(elem, name, file_path, line))
             elif tag == "string":
@@ -211,13 +217,20 @@ def validate_resource_file(file_path: Path, id_registry: dict[str, list[tuple[Pa
     return violations
 
 
+def resource_variants(res_dirs: list[Path]) -> list[Path]:
+    directories = set(res_dirs)
+    for base in res_dirs:
+        if base.name == "values":
+            directories.update(base.parent.glob("values-*"))
+    return sorted(directories)
+
+
 def validate_directories(res_dirs: list[Path]) -> list[ResourceViolation]:
     """全量校验指定 values 目录集合，并执行跨文件 ID 唯一性审计 (Rule 3)。"""
     all_violations: list[ResourceViolation] = []
-    # 模块维度的 ID 注册表: module_path -> (res_id -> [(file, line), ...])
-    module_registries: dict[Path, dict[str, list[tuple[Path, int]]]] = defaultdict(lambda: defaultdict(list))
-
-    for res_dir in res_dirs:
+    # 按模块及资源限定符隔离，同名的默认文案和翻译合法，不能互相掩盖文件归属错误。
+    module_registries: dict[tuple[Path, str], dict[str, list[tuple[Path, int]]]] = defaultdict(lambda: defaultdict(list))
+    for res_dir in resource_variants(res_dirs):
         if not res_dir.is_dir():
             continue
 
@@ -232,11 +245,11 @@ def validate_directories(res_dirs: list[Path]) -> list[ResourceViolation]:
 
         xml_files = sorted(list(res_dir.glob("*.xml")))
         for xml_file in xml_files:
-            v = validate_resource_file(xml_file, module_registries[module_root])
+            v = validate_resource_file(xml_file, module_registries[module_root, res_dir.name])
             all_violations.extend(v)
 
     # Rule 3: 模块内 ID 唯一性交叉核验
-    for module_root, registry in module_registries.items():
+    for registry in module_registries.values():
         for res_id, locations in registry.items():
             if len(locations) > 1:
                 loc_desc = ", ".join(f"{loc[0].name}:{loc[1]}" for loc in locations)

@@ -37,7 +37,9 @@ internal fun SavedSubmission.toDraftSubmission(): DraftSubmission =
     )
 
 data class SavedComposerDraft(val threadId: String?, val text: String, val revision: Long,
-    val attachments: List<AttachmentDraft>, val explicit: Boolean = true)
+    val attachments: List<AttachmentDraft>, val explicit: Boolean = true,
+    /** 仅属于这一份未绑定的失败文字原稿，切走或工作台重建后仍沿用原创建号。 */
+    val failedText: SavedSubmission? = null)
 
 /**
  * 交给主 App 的助手草稿快照（上滑交接）。

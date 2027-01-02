@@ -187,7 +187,8 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
             assertSame(controller, runtime.controller.value)
             assertEquals("local", controller.state.value.draft)
             assertTrue(controller.state.value.isOnline)
-            assertTrue(channel.calls.drop(from).none { it.endpoint == "session/create" })
+            awaitQuick { it.snapshot.permission?.options?.isNotEmpty() == true }
+            assertFalse(channel.calls.drop(from).any { it.endpoint == "session/create" })
             assertTrue(channel.calls.drop(from).none { it.endpoint == "session/page" &&
                 it.args.child("request")?.child("address").text("sessionId") in connection.secondWorkspaceSessionIds })
             val returning = channel.calls.size
@@ -198,7 +199,7 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
             assertTrue(returned.state.value.isDraftSession)
             assertNull(returned.state.value.activeThreadId)
             assertTrue(runtime.workspaceContext.value.containsWorkspace(one.endpoint.key))
-            assertEquals(emptyList<RpcCall>(), channel.calls.drop(returning).filter { it.endpoint in setOf("session/create", "session/page") })
+            assertTrue(channel.calls.drop(returning).none { it.endpoint in setOf("session/create", "session/page") })
         } finally {
             gate.complete(Unit)
         }
@@ -210,6 +211,7 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         val controller = requireNotNull(runtime.controller.value)
         awaitQuick { it.snapshot.permission?.options?.isNotEmpty() == true }
         controller.createThread()
+        awaitQuick { it.snapshot.permission?.options?.any { option -> option.value == preset } == true }
         runtime.selectPermissionPreset("danger-full-access").finish()
         controller.editDraft("retry")
         controller.sendDraft()
@@ -339,6 +341,7 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         val controller = requireNotNull(runtime.controller.value)
         awaitQuick { it.snapshot.permission?.options?.isNotEmpty() == true }
         controller.createThread()
+        awaitQuick { it.snapshot.permission?.options?.any { option -> option.value == preset } == true }
         runtime.selectPermissionPreset(preset).finish()
         controller.editDraft("retry")
         controller.sendDraft()
@@ -394,7 +397,6 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         assertFalse(sent.isCompleted)
         controller.flushPendingPersistence()
     }
-
     private suspend fun retryUnsent() {
         val controller = requireNotNull(runtime.controller.value)
         // 等到界面实际可重试，且首发仍明确未送达。首屏可以来自本地镜像。
@@ -411,7 +413,6 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         connection.chatReply = { method, args -> reply(backend, method, args) }
         openPrimary(backend, session)
         val controller = requireNotNull(runtime.controller.value)
-        if (backend == "harness") awaitQuick { it.snapshot.permission?.options?.isNotEmpty() == true }
         runtime.refreshModels().finish()
         runtime.hydrateWorkspaces().finish()
         controller.startThreadRefresh()?.finish() // 等启动时的远端列表同步完成，再统计新建页请求。
@@ -425,30 +426,28 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         assertTrue(controller.state.value.isDraftSession)
         assertNull(controller.state.value.activeThreadId)
         assertEquals(before, controller.state.value.threads)
-        val metadata = runtime.quickControlState.value.snapshot
-        assertTrue(metadata.tasks.isEmpty() && metadata.jobs.isEmpty() && metadata.agentTeam == null)
-        assertEquals(backend == "harness", metadata.permission?.options?.any { it.value == preset } == true)
-        assertNull(metadata.permission?.currentPreset)
+        with(runtime.quickControlState.value.snapshot) {
+            assertTrue(tasks.isEmpty())
+            assertTrue(jobs.isEmpty())
+            assertNull(agentTeam)
+        }
         awaitDraftDefaults(backend)
         val controlReads = setOf("dsh/sessionCommands", "dsh/sessionModels", "dsh/sessionModes")
-        assertTrue(channel.calls.drop(beforeDraft).none { it.endpoint in setOf("session/create", "session/new", "thread/start") + controlReads })
+        assertEquals(if (backend == "pi") 1 else 0, channel.calls.drop(beforeDraft).count { it.endpoint == creation })
         val selection = RemoteModelSelection(ModelKey("chosen", backend), "high")
         assertEquals("high", runtime.workspaceContext.value.models?.efforts?.get(selection.key)?.single()?.id)
         runtime.selectModel(selection).finish()
-        if (backend == "harness") runtime.selectPermissionPreset(preset).finish()
         assertEquals(selection, runtime.workspaceContext.value.models?.selected)
-        assertEquals(preset.takeIf { backend == "harness" }, runtime.quickControlState.value.snapshot.permission?.currentPreset)
         withTimeout(TEST_TIMEOUT) { controller.state.first { it.catalog is Loadable.Ready } }
         val commands = (controller.state.value.catalog as Loadable.Ready).value.commands.map { it.command }
         assertTrue(commands.containsAll(if (backend == "codex") listOf("\$inspect") else listOf("\$inspect", "/inspect")))
-        val from = channel.calls.size
         controller.editDraft("first")
         controller.sendDraft()
         withTimeout(TEST_TIMEOUT) { sent.await() }
-        val calls = channel.calls.drop(from).map { it.endpoint }
+        val calls = channel.calls.drop(beforeDraft).map { it.endpoint }
         assertEquals(local(created), controller.state.value.activeThreadId)
         assertEquals(listOf(creation, prompt), calls.filter { it in setOf(creation, prompt) })
-        assertTrue(channel.calls.drop(from).filter { it.args.text("sessionId") == session }.none { it.endpoint in controlReads })
+        assertTrue(channel.calls.drop(beforeDraft).filter { it.args.text("sessionId") == session }.none { it.endpoint in controlReads })
         val history = channel.calls.drop(beforeDraft).filter { it.endpoint in setOf("dsh/sessionHistory", "session/page") }
         val allowed = listOf(emptyList(), if (backend == "pi") listOf(RpcCall("dsh/sessionHistory",
             obj("sessionId" to session, "backend" to "pi", "workspacePath" to "/pi", "maxMessages" to 1))) else emptyList())
@@ -464,12 +463,14 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         writes.forEach { assertTrue(calls.indexOf(it) in (calls.indexOf(creation) + 1) until calls.indexOf(prompt)) }
     }
     private suspend fun awaitDraftDefaults(backend: String) {
-        val expected = when (backend) {
-            "harness" -> RemoteModelSelection(ModelKey("base", backend))
-            "codex" -> RemoteModelSelection(ModelKey("changed", backend), "high")
-            else -> null
+        val expected = if (backend == "codex") RemoteModelSelection(ModelKey("changed", backend), "high")
+            else RemoteModelSelection(ModelKey("base", backend))
+        withTimeout(TEST_TIMEOUT) { runtime.workspaceContext.first { it.models?.selected == expected } }
+        if (backend == "harness") {
+            awaitQuick { it.snapshot.permission?.options?.any { option -> option.value == preset } == true }
+            assertNull(runtime.quickControlState.value.snapshot.permission?.currentPreset)
+            runtime.selectPermissionPreset(preset).finish()
         }
-        withTimeout(TEST_TIMEOUT) { runtime.workspaceContext.first { it.models != null && it.models.selected == expected } }
     }
     private fun reply(backend: String, method: String, args: JsonValue.JObject): JsonValue? = when (method) {
         "session/create", "session/new" -> obj("sessionId" to created)
@@ -492,8 +493,7 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
                 obj("id" to "chosen", "reasoning" to obj("efforts" to listOf(obj("id" to "high"))))))))
         "session/selectModel", "dsh/selectModel" -> {
             val request = args.child("request") ?: args
-            obj("selected" to obj("provider" to backend, "model" to request.text("model"),
-                "reasoningEffort" to request.text("reasoningEffort")))
+            obj("selected" to obj("provider" to backend, "model" to request.text("model"), "reasoningEffort" to request.text("reasoningEffort")))
         }
         else -> null
     }

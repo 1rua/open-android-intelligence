@@ -167,10 +167,10 @@ internal fun DraftSubmission.restorableAttachments(
 }
 
 internal fun WorkbenchUiState.restoreRejectedAttachmentDraft(
-    submission: DraftSubmission, restored: List<AttachmentDraft>, draftRevision: Long,
+    submission: DraftSubmission, restored: List<AttachmentDraft>, draftRevision: Long, restoreText: Boolean,
 ): WorkbenchUiState = copy(
     attachments = attachments.withRestoredAttachments(restored),
-    draft = if (draft.isEmpty() && draftRevision == submission.revision) submission.text else draft,
+    draft = if (restoreText && draft.isEmpty() && draftRevision == submission.revision) submission.text else draft,
 )
 
 internal fun submissionAttachmentIds(waiting: List<List<String>>, provisional: List<List<String>>): Set<String> =
@@ -214,9 +214,10 @@ internal fun restoreComposerAttachments(
     threadId: String?,
     submission: DraftSubmission,
     attachments: Collection<AttachmentDraft>,
+    restoreText: Boolean,
 ): SavedComposerDraft {
     val previous = saved ?: SavedComposerDraft(threadId, "", submission.revision, emptyList())
-    val text = if (previous.text.isEmpty() && previous.revision == submission.revision) submission.text else previous.text
+    val text = if (restoreText) submission.text else previous.text
     return previous.copy(text = text, attachments = previous.attachments.withRestoredAttachments(attachments))
 }
 
@@ -307,9 +308,33 @@ internal data class ResolvedSubmissionFailure(
     val confirmedNotDelivered: Boolean,
 )
 
+// 建会话前的本地失败也可恢复。已经到达 Agent 的失败正文留在真实会话记录中。
+internal fun ResolvedSubmissionFailure.canRestoreDraft(target: String?): Boolean =
+    !unknown && (target == null || confirmedNotDelivered || canReturnRejectedText(code))
+
+// 明确拒收时归还原文。旧通道的拒收不证明附件从未上传，重试仍要查询原请求。
+internal fun canReturnRejectedText(code: String?): Boolean =
+    code != null && (code == "SEND_REJECTED" || isConfirmedDeliveryFailureCode(code))
+
+/** 同页与切页后的迟到回执都只在明确退稿时归还原文，未决请求仅归还附件供核对。 */
+internal fun LocalSendAtom?.canReturnFailedText(): Boolean =
+    this != null && submissionState == LocalSubmissionState.FAILED &&
+        (confirmedNotDelivered || canReturnRejectedText(submissionErrorCode))
+
+internal fun failureNotice(
+    failure: com.openandroidintelligence.conversation.model.ConversationFailure?, resolved: ResolvedSubmissionFailure,
+): String? = if (failure == null) {
+    "${if (resolved.unknown) "SEND_OUTCOME_UNKNOWN" else "SEND_FAILED"}:${resolved.code}"
+} else null
+
 internal fun isConfirmedUnsentFailure(cause: Throwable, code: String): Boolean =
     (cause as? com.openandroidintelligence.conversation.model.ConfirmedUnsentFailure)?.confirmedNotDelivered == true ||
         isConfirmedUnsentCode(code)
+
+/** 原请求已有未知结果，或本次派发后另收到了未知回执。单独写盘的派发标记不算回执。 */
+internal fun LocalSendAtom?.hasUnconfirmedOutcome(atDispatch: Boolean = false): Boolean =
+    this != null && submissionState == LocalSubmissionState.OUTCOME_UNKNOWN && !isConfirmedNotDelivered(this) &&
+        (!atDispatch || submissionErrorCode != null)
 
 internal fun resolveSubmissionFailure(
     cause: Throwable,
@@ -318,15 +343,23 @@ internal fun resolveSubmissionFailure(
     alreadyUnknown: Boolean,
     failure: com.openandroidintelligence.conversation.model.ConversationFailure? = null,
 ): ResolvedSubmissionFailure {
+    val code = errorCodeOf(cause)
     // 附件恢复阶段遭遇 IO 错误时，若重试前已确认未送达，必须保留原失败态、原原因码与未派发事实。
-    val confirmedBeforeRetry = recoveringAttachments && isConfirmedNotDelivered(priorAtom)
-    val causeCode = errorCodeOf(cause)
-    val code = if (confirmedBeforeRetry) priorAtom?.submissionErrorCode ?: causeCode else causeCode
-    val confirmedUnsent = confirmedBeforeRetry || isConfirmedUnsentFailure(cause, code)
+    if (recoveringAttachments && isConfirmedNotDelivered(priorAtom)) {
+        return ResolvedSubmissionFailure(priorAtom?.submissionErrorCode ?: code, unknown = false, confirmedNotDelivered = true)
+    }
+    // 本次重试未发出，不代表上一次也未送达。错误码只解释本次失败，不能成为下一次免查凭据。
+    if (alreadyUnknown) return ResolvedSubmissionFailure(unknownRetryCode(code), unknown = true, confirmedNotDelivered = false)
+    // 原件归档失败中止于提交前，不能把原稿当成已经在网络中传输。
+    val confirmedUnsent = isConfirmedUnsentFailure(cause, code) || cause is LocalArchiveFailure && !recoveringAttachments
     val unknown = failure == null && !confirmedUnsent &&
-        !isConfirmedDeliveryFailureCode(code) && (alreadyUnknown || cause is java.io.IOException)
+        !isConfirmedDeliveryFailureCode(code) && cause is java.io.IOException
     return ResolvedSubmissionFailure(code = code, unknown = unknown, confirmedNotDelivered = confirmedUnsent)
 }
+
+// 旧记录中的上传错误前缀单独证明正文尚未投递。核对旧请求时新发生的上传错误不能冒充这一凭据。
+private fun unknownRetryCode(code: String): String =
+    if (code.isUploadNotSentCode()) "ATTACHMENT_RECOVERY_FAILED:$code" else code
 
 internal fun isConfirmedNotDelivered(atom: LocalSendAtom?): Boolean {
     if (atom == null) return false
@@ -347,6 +380,7 @@ private val PRE_SEND_VALIDATION_ERROR_CODES = setOf(
     "ATTACHMENT_COUNT_EXCEEDED",
     "IMAGE_ATTACHMENT_UNSUPPORTED",
     "STEERING_UNSUPPORTED",
+    "STEER_UNAVAILABLE",
 )
 
 internal fun isConfirmedUnsentCode(code: String): Boolean =

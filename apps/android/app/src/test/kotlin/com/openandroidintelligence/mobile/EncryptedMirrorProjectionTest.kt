@@ -19,6 +19,85 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 internal class EncryptedMirrorProjectionTest : EncryptedSendAtomFixture() {
+    @Test fun `隐藏未受理气泡后重开仍可从发送日志单独取回待补存的附件`() = runBlocking {
+        val file = MessagePart.Attachment(AttachmentDraftId("asset"), "样例.png", "image/png")
+        val submission = atom("phone", "原稿").copy(parts = listOf(MessagePart.Text("原稿"), file),
+            submissionState = LocalSubmissionState.OUTCOME_UNKNOWN, bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION)
+        val mirror = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        mirror.saveSendAtoms("conv_a", listOf(submission))
+        mirror.closeStore()
+        val reopened = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        try {
+            assertTrue(reopened.loadTimeline("conv_a")!!.messages.isEmpty())
+            val reference = reopened.loadKnownMediaMessages().single()
+            assertEquals(submission.clientMessageId, reference.clientMessageId)
+            assertEquals(listOf(file), reference.parts)
+            assertEquals(submission.parts, reopened.loadSendAtoms("conv_a").single().parts)
+        } finally { reopened.closeStore() }
+    }
+
+    @Test fun `重开时 AGY 无用户回显的完成回执能合并实时与同轮归档`() = runBlocking {
+        verifyNoLiveEchoAfterReopen("antigravity")
+    }
+
+    @Test fun `重开时 Pi 的无编号实时片段和数字归档只显示一轮`() = runBlocking {
+        verifyNoLiveEchoAfterReopen("pi")
+    }
+
+    private suspend fun verifyNoLiveEchoAfterReopen(backend: String) {
+        val sent = atom("send-request", "检查样例文件。").copy(messageId = "send-request", generationId = "host-turn",
+            status = AgentMessageStatus.COMPLETED, submissionState = LocalSubmissionState.ACCEPTED,
+            bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION)
+        val live = row("remote-acp-stream:reply", "样例有一行。").copy(
+            sender = "assistant", generationId = sent.generationId, state = "CONFIRMED",
+            bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE, localPlaceholder = true, sentAfterSequence = -1)
+        val user = row("$backend-history:fixture:2", "检查样例文件。").copy(
+            historySequence = 2, timestamp = 0, generationId = "1", bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE)
+        val reply = live.copy(id = "$backend-history:fixture:3", historySequence = 3,
+            timestamp = 0, generationId = "1", localPlaceholder = false)
+        val mirror = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        mirror.saveSendAtoms("conv_a", listOf(sent))
+        mirror.apply(VerifiedConversationEvent.TimelineUpsert("实时回答", 1, 1, live))
+        mirror.closeStore()
+
+        val reopened = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        reopened.commitTimeline("conv_a", TimelinePage(listOf(user, reply), null), null)
+        reopened.closeStore()
+        val restored = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        try {
+            val rows = requireNotNull(restored.loadTimeline("conv_a")).messages
+            assertEquals(setOf(user.id, live.id), rows.map { it.id }.toSet())
+            assertEquals(sent.clientMessageId, rows.single { it.sender == "user" }.clientMessageId)
+            assertEquals(3L, rows.single { it.sender == "assistant" }.historySequence)
+        } finally { restored.closeStore() }
+    }
+
+    @Test fun `重开镜像时本机未确认的旧用户占位不显示且同文的 Agent 记录仍在`() = runBlocking {
+        val failure = ConversationFailure(ConversationFailureOrigin.LOCAL_TRANSPORT, code = "TRANSPORT_CLOSED")
+        val prepared = atom("from-phone", "相同输入").copy(bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION)
+        val original = prepared.copy(submissionState = LocalSubmissionState.OUTCOME_UNKNOWN,
+            submissionErrorCode = "REMOTE_SUBMISSION_OUTCOME_UNKNOWN", failure = failure)
+        val placeholder = row("local_from-phone", "相同输入", "from-phone").copy(
+            localPlaceholder = true, state = "PENDING", bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION)
+        val known = row("agent-user", "相同输入", "from-desktop").copy(bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE)
+        val answer = row("agent-answer", "真实回答").copy(sender = "assistant", bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE)
+        val mirror = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        mirror.commitTimeline("conv_a", TimelinePage(listOf(placeholder, known, answer), null), null)
+        mirror.saveSendAtoms("conv_a", listOf(prepared))
+        mirror.saveSendAtoms("conv_a", listOf(original))
+        mirror.closeStore()
+
+        val reopened = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        try {
+            val visible = requireNotNull(reopened.loadTimeline("conv_a")).messages
+            assertEquals(setOf(known.id, answer.id), visible.map { it.id }.toSet())
+            val saved = reopened.loadSendAtoms("conv_a").single()
+            assertEquals(original.clientMessageId, saved.clientMessageId)
+            assertEquals(original.submissionErrorCode, saved.submissionErrorCode)
+            assertEquals(failure, saved.failure)
+        } finally { reopened.closeStore() }
+    }
+
     @Test fun `外来请求号和到达序来源经过加密镜像重开后不丢失也不认领本机输入`() = runBlocking {
         val mirror = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
         val foreign = row("pi-history:session:4", "same").copy(historySequence = 4, generationId = "1",

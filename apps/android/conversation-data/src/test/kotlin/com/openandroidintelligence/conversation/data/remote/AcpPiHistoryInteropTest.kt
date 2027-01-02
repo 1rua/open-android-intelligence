@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.model.ConfirmedUnsentFailure
 import com.openandroidintelligence.conversation.model.ConversationFailureException
 import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.model.ConversationHistoryFailureException
@@ -46,8 +47,10 @@ class AcpPiHistoryInteropTest {
 
             val sendFailure = assertFailsWith<ConversationFailureException> {
                 repository.submitMessage(id, OutgoingMessage(ClientMessageId("attempt"), "继续"))
-            }.failure
-            assertEquals("CURSOR_SESSION_OWNED", sendFailure.code)
+            }
+            assertEquals("CURSOR_SESSION_OWNED", sendFailure.failure.code)
+            val evidence: Throwable = sendFailure
+            assertTrue(evidence is ConfirmedUnsentFailure && evidence.confirmedNotDelivered)
 
             channel.streamError = null
             val reread = repository.timeline(id, PageRequest())
@@ -279,6 +282,17 @@ class AcpPiHistoryInteropTest {
         }
     }
 
+    @Test fun `上游内部错误不覆盖读取历史的具体原因`() = runTest {
+        val upstream = obj("details" to obj("upstream" to obj("code" to -32603, "message" to "Internal error")))
+        for ((backend, code) in listOf("pi" to "PI_UPSTREAM_ERROR", "hermes" to "HERMES_UPSTREAM_ERROR",
+            "opencode" to "OPENCODE_UPSTREAM_ERROR", "cursor" to "CURSOR_SESSION_OWNED")) {
+            val failure = RemoteRpcException("-32603", origin = RemoteRpcFailureOrigin.REMOTE,
+                diagnostic = com.openandroidintelligence.gateway.remote.rpc.RemoteRpcDiagnostic(code, upstream))
+            assertHistoryFailure(AcpHistoryTestChannel(obj(), historyError = { failure }, backend = backend),
+                ConversationFailureOrigin.REMOTE, code, backend = backend)
+        }
+    }
+
     @Test fun `Pi历史正文格式错误和Host拒绝保留各自来源`() = runTest {
         val badRecord = messageRecord(0, "user", listOf(obj("type" to "text", "text" to 42)))
         assertHistoryFailure(AcpHistoryTestChannel(obj("events" to listOf(badRecord))),
@@ -348,8 +362,9 @@ class AcpPiHistoryInteropTest {
         origin: ConversationFailureOrigin,
         code: String,
         streamFailureCode: String? = null,
+        backend: String = "pi",
     ) {
-        val carrier = AcpSessionCarrier(channel, "pi")
+        val carrier = AcpSessionCarrier(channel, backend)
         val id = RemoteLocalIds.encode(SESSION)
         val repository = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { id })
         try {

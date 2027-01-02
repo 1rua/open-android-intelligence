@@ -50,7 +50,7 @@ private suspend fun RemoteRuntime.resumeCurrentWorkspaceLocked(
     val activeController = controller.value ?: return false
     if (hotRepository?.isOnline == true) {
         updateLayerStates(agentTransform = { it.withConnectedWorkspace() })
-        initialThreadId?.let(activeController::openThread)
+        initialThreadId?.let { activeController.openThreadAndAwaitSelection(it) }
     } else {
         launchInPlaceReconnectUnderLock(account, workspace, ticket, lossEpochAtStart, forceClientControl = false)
     }
@@ -155,6 +155,12 @@ private suspend fun RemoteRuntime.activateWorkspaceDraft(
     if (restored != account) throw RemoteRpcException("ACCOUNT_AUTH_REQUIRED")
     connectAndUpgradeCurrentWorkspaceLocked(account, workspace)
     if (switchGeneration.get() != ticket) return
+    refreshActivatedDraftCatalog(account, key, switchingAgent, refreshCatalog)
+}
+
+private fun RemoteRuntime.refreshActivatedDraftCatalog(
+    account: RemoteActiveAccount, key: EndpointKey, switchingAgent: Boolean, refreshCatalog: Boolean,
+) {
     if (switchingAgent) preferences.edit().putString(lastHostBackendKey(account, key.hostId), key.backendId.value).apply()
     if (refreshCatalog) hydrateWorkspaces(force = true)
     refreshModels()
@@ -215,12 +221,12 @@ private fun RemoteRuntime.rollbackWorkspaceDraft(handles: PreparedWorkspaceHandl
     updateLayerStates(workspaceTransform = { it.copy(activeWorkspace = null, models = null, modelBusy = false) })
 }
 
-private fun RemoteRuntime.presentWorkspaceDraft(handles: PreparedWorkspaceHandles, key: EndpointKey, transfer: RejectedDraft?) {
+private suspend fun RemoteRuntime.presentWorkspaceDraft(handles: PreparedWorkspaceHandles, key: EndpointKey, transfer: RejectedDraft?) {
     val cached = channel?.let { workspaceMetadata.existing(key, it.scope) }
     val agent = AgentKey.fromEndpointKey(key)
     cached?.enterDraft(discardPrevious = false)
-    handles.controller.startWorkspaceDraft(cached?.draftCommands)
-    transfer?.copyTextTo(handles.controller)
+    handles.local.prepareDraftOnAttach = transfer == null
+    handles.controller.startWorkspaceDraft(cached?.draftCommands) { transfer?.copyTextTo(it) }
     mutableController.value = handles.controller
     updateLayerStates(
         agentTransform = { it.withDraftAgent(agent) },

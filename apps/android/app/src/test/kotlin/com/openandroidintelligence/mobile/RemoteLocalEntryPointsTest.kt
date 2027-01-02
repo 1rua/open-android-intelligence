@@ -137,11 +137,8 @@ class RemoteLocalEntryPointsTest {
         assertNull(buildComposerModelSelectorState(RemoteModelCatalog(emptyList(), emptyMap(), null), false) {})
     }
 
-    @Test fun `草稿没有远端目录时仅显示跟随默认提示`() {
-        val draft = requireNotNull(buildComposerModelSelectorState(null, false, followBackendDefault = true) {})
-        assertTrue(draft.followBackendDefault)
-        assertNull(draft.currentModelLabel)
-        assertTrue(draft.models.isEmpty() && draft.efforts.isEmpty())
+    @Test fun `没有宿主目录时不生成不可点击的模型选择器`() {
+        assertNull(buildComposerModelSelectorState(null, false) {})
     }
 
     @Test @Config(qualifiers = "w411dp-h891dp-mdpi")
@@ -163,7 +160,7 @@ class RemoteLocalEntryPointsTest {
         val order = listOf("提供商甲", "Alpha", "Extra", "provider-b", "Beta")
             .map { compose.onNodeWithText(it).getUnclippedBoundsInRoot().top }
         assertTrue(order.zipWithNext().all { (top, next) -> top < next })
-        compose.onNodeWithText("Beta").performClick()
+        compose.onNodeWithTag(UnifiedComposerTags.modelOption("provider-b/shared")).performClick()
         assertEquals(listOf(RemoteModelSelection(second)), chosen)
     }
 

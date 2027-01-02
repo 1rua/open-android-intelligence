@@ -320,6 +320,8 @@ internal fun assistantContentIsEmpty(
 
 /** 单条 ACP 聚合消息的位置与正文一起保存，实时流和历史各自维护当前段。 */
 internal class AcpAssistantMessage(val id: String, val timestamp: Long, val order: Long) {
+    // 补帧只可延续同一原生消息，不得把另一条正文拼到已有回答后面。
+    val textMessageIds = mutableSetOf<String?>()
     // 只对当前助手段延后判定，决策或换轮结束该段时自动失效。
     var pendingEchoId: String? = null
     val content = AssistantContent()

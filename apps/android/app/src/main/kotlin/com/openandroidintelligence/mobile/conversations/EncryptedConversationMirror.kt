@@ -283,11 +283,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         val ids = listOf("timeline", "send-atoms", "legacy-sent").flatMap { type ->
             documents.keys(type).map { it.removePrefix("$type:") }
         }.distinct()
-        ids.flatMap { id -> localTimeline(id, reportLocalFailure = false)?.messages.orEmpty().mapNotNull { row ->
-            check(row.conversationId?.value?.let { it == id } != false) { "MESSAGE_CONVERSATION_CONFLICT" }
-            val attachments=row.parts.filterIsInstance<MessagePart.Attachment>()
-            if (row.isDeleted || attachments.isEmpty()) null else row.copy(conversationId=ConversationId(id),parts=attachments)
-        } }
+        ids.flatMap { id -> knownMediaMessages(id, localTimeline(id, reportLocalFailure = false)?.messages.orEmpty()) }
     }
     override suspend fun saveCheckpoint(checkpoint: WorkbenchCheckpoint) = withContext(ioDispatcher) { save(checkpoint) }
     override suspend fun saveSendAtomsDurably(conversationId: String, atoms: List<LocalSendAtom>) =
@@ -390,9 +386,13 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     @Synchronized fun deleteConversation(id: String): Unit = documents.transaction {
         if (isConversationDeleted(id)) return@transaction
         val storedRows = timeline(id)?.messages.orEmpty() + legacySent(id)
-        val atomRows = mergeLocalSendAtoms(emptyList(),loadSendAtoms(id))
-        (storedRows + atomRows).groupBy { it.id }.forEach { (messageId, rows) ->
-            enqueueMediaTransition(id,messageId,null,attachmentIds(rows.flatMap { it.parts }),true)
+        val atoms = loadSendAtoms(id)
+        // 发送日志可能保留失败原稿的附件，即便该记录不会显示在消息列表中。
+        val attachments = atoms.filter { !it.isDeleted && it.lacksAcceptanceAfterFailure }
+            .map { (it.messageId ?: "local_${it.clientMessageId.value}") to it.parts }
+        val rowParts = (storedRows + mergeLocalSendAtoms(emptyList(), atoms)).map { it.id to it.parts }
+        (rowParts + attachments).groupBy({ it.first }, { it.second }).forEach { (messageId, parts) ->
+            enqueueMediaTransition(id,messageId,null,attachmentIds(parts.flatten()),true)
         }
         advanceHistoryEpoch()
         documents.write("deleted-conversation:$id",encode(mapOf("deleted" to true)))

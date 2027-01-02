@@ -24,6 +24,7 @@ internal class RemoteTimelineProjection(internal val sessionId: String, internal
         internal set
 
     val idleHistory = RemoteIdleHistory()
+    val acpHistoryReads = AcpHistoryReads()
     var clientRequestId: String? = null
         internal set
 
@@ -225,8 +226,8 @@ internal class RemoteTimelineProjection(internal val sessionId: String, internal
     }
 
     /** 仅随历史页交付撤回，镜像在同一事务内替换。只读状态核对不改变本机可见消息。 */
-    internal fun acpHistoryRetractions(pageIds: Set<String>, idle: Boolean, recent: Boolean): Map<String, Long> =
-        priorStreams.coveredBy(this, pageIds, idle, recent).associate { it.id to nextRevision() }
+    internal fun acpHistoryRetractions(pageIds: Set<String>, idle: Boolean, recent: Boolean, complete: Boolean): Map<String, Long> =
+        priorStreams.coveredBy(this, pageIds, idle, recent, complete).associate { it.id to nextRevision() }
 
     internal var acpSentAfter: Long? = null
     internal fun recordAcpBoundary() {

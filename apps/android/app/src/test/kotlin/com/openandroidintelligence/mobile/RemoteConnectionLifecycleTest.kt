@@ -183,7 +183,7 @@ internal class RemoteConnectionLifecycleTest : RemoteConnectionFixture() {
         runtime.selectWorkspace(firstWorkspace).join()
         val firstController = runtime.controller.value!!
         eventually { firstController.state.value.activeThreadId != null }
-        firstController.editDraft("工作区一草稿")
+        withContext(workbenchDispatcher) { firstController.editDraft("工作区一草稿") }
 
         runtime.selectWorkspace(secondWorkspace).join()
         val secondController = runtime.controller.value!!

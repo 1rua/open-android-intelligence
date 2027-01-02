@@ -31,7 +31,6 @@ class RemoteCommandCatalogTest {
         history.recordHistory(history.beginRead(), obj("skills" to skills))
         assertEquals(listOf("\$run", "\$check"), history.snapshots.value.commands.map { it.command })
     }
-
     @Test fun `斜杠命令和同名技能保持独立，大小写重复项仅保留首次出现`() {
         val catalog = RemoteCommandCatalog.decode(obj("availableCommands" to listOf(
             obj("name" to "review", "description" to "命令"), obj("name" to "\$review", "description" to "技能"),
@@ -43,7 +42,6 @@ class RemoteCommandCatalogTest {
             catalog.commands.map { it.trigger })
         assertEquals(listOf('/', '$', '/', '$'), catalog.commands.map { it.trigger.prefix })
     }
-
     @Test fun `解析带版本的目录和真实参数提示并拒绝缺失数组的响应`() {
         val decoded = RemoteCommandCatalog.decode(obj("catalogVersion" to "rev-3", "commands" to listOf(
             obj("invocation" to "/find_entry", "description" to "查找", "argumentHint" to "<名称>"),
@@ -57,7 +55,6 @@ class RemoteCommandCatalogTest {
         val failure = assertThrows(RemoteSessionException::class.java) { RemoteCommandCatalog.decode(obj()) }
         assertEquals("REMOTE_INVALID_COMMAND_CATALOG", failure.code)
     }
-
     @Test fun `ACP 目录公告按原生会话隔离且空公告不撤下已有命令`() = runTest {
         val channel = Channel()
         val firstId = RemoteLocalIds.encode("session-1")
@@ -97,7 +94,6 @@ class RemoteCommandCatalogTest {
         first.close()
         second.close()
     }
-
     @Test fun `ACP创建响应前的唯一公告在两轮各自可见并由后到公告覆盖`() = runTest {
         val channel = Channel()
         val repo = RemoteConversationRepository(AcpSessionCarrier(channel, "hermes"), workspace("work"), backgroundScope, { null })
@@ -110,6 +106,8 @@ class RemoteCommandCatalogTest {
                 obj("sessionId" to nativeId)
             }
             val beforeCreate = channel.calls.size
+            repo.prepareNewDraft()
+            assertNull(repo.draftCreationFailure())
             val created = repo.createConversation(conversationScope, "new-$round").id.value
             assertEquals(RemoteLocalIds.encode(nativeId), created)
             val initial = repo.commandCatalog.get("work", "zh-CN", created)
@@ -139,6 +137,8 @@ class RemoteCommandCatalogTest {
                 if (round == 1) channel.announce(sessionId, sessionId, "early")
                 obj("sessionId" to sessionId)
             }
+            repo.prepareNewDraft()
+            assertNull(repo.draftCreationFailure())
             val created = repo.createConversation(conversationScope, "new-$round").id.value
             assertEquals(if (round == 0) emptyList() else listOf("/early"),
                 repo.commandCatalog.get("work", "zh-CN", created).commands.map { it.command })

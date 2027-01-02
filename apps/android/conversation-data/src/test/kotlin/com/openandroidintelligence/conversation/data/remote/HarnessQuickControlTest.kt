@@ -124,6 +124,7 @@ class HarnessQuickControlTest {
             val repo = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { null })
             try {
                 repo.listConversations(ConversationScope("profile", "work", "account", "install"), PageRequest())
+                repo.prepareNewDraft()
                 repo.prewarmDraftPermission()
                 return repo.metadata.draftPermission
             } finally {

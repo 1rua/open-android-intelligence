@@ -40,16 +40,17 @@ class WorkbenchUnknownSendTest : WorkbenchSendPersistenceFixture() {
      * 失败后输入框自动回填的原始草稿仍是同一条消息：用户直接再点发送时，必须先按原身份查询，
      * 不能因为「结果未知」就换一个新身份再发一次，否则远端其实已受理时会被执行两遍。
      */
-    @Test fun resendingTheAutomaticallyRestoredDraftQueriesTheOriginalIdentity() = runTest {
+    @Test fun retryingAnUnknownSendQueriesTheOriginalIdentity() = runTest {
         val repository = EmptyHostHistory().apply { loseMessageReceipt = true }
         val controller = controller(repository)
         runCurrent(); controller.openThread("conv_a"); runCurrent()
         controller.editDraft("未知结果的原消息"); controller.sendDraft(); runCurrent()
         val originalId = repository.messages.single().clientMessageId
-        assertEquals("失败后正文回到输入框", "未知结果的原消息", controller.state.value.draft)
+        assertEquals("", controller.state.value.draft)
+        assertTrue(controller.state.value.hasRecoverableSubmissions)
 
         repository.loseMessageReceipt = false
-        controller.sendDraft(); runCurrent()
+        controller.retryPendingSubmissions(); runCurrent()
 
         assertEquals("必须按原身份查询，而不是直接发第二条", 1, repository.queries)
         assertEquals("同一草稿不能产生第二个客户端身份", listOf(originalId), repository.messages.map { it.clientMessageId })
@@ -95,9 +96,9 @@ class WorkbenchUnknownSendTest : WorkbenchSendPersistenceFixture() {
         assertEquals(LocalSubmissionState.OUTCOME_UNKNOWN,
             persistence.loadSendAtoms("conv_a").single { it.clientMessageId == originalId }.submissionState)
         val renderedUsers = (controller.state.value.timeline as Loadable.Ready).value.filter { it.isUser }
-        assertEquals("旧记录和两条主动新消息必须全部保留", 3, renderedUsers.size)
+        assertEquals("两条主动发送均保留，旧未知记录只保存在发送日志中", 2, renderedUsers.size)
         assertEquals("按独立客户端身份保留每条消息的正文",
-            sent.associate { it.clientMessageId to it.text },
+            sent.drop(1).associate { it.clientMessageId to it.text },
             renderedUsers.associate { it.clientMessageId to it.text })
         controller.close()
     }
@@ -171,7 +172,8 @@ class WorkbenchUnknownSendTest : WorkbenchSendPersistenceFixture() {
 
         assertEquals(1, repository.queries)
         assertEquals("查询失败不能自动重发", 1, repository.messages.size)
-        assertEquals(listOf("查询失败时先保留"), userTexts(controller))
+        assertTrue(userTexts(controller).isEmpty())
+        assertTrue(controller.state.value.hasRecoverableSubmissions)
         assertTrue(controller.state.value.notice?.startsWith("SEND_OUTCOME_UNKNOWN:") == true)
         controller.close()
     }

@@ -15,6 +15,7 @@ import com.openandroidintelligence.conversation.ports.ConversationPage
 import com.openandroidintelligence.conversation.ports.ConversationRepository
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.ConversationSummary
+import com.openandroidintelligence.conversation.ports.DraftCreationCheckpoint
 import com.openandroidintelligence.conversation.ports.MessageAcceptance
 import com.openandroidintelligence.conversation.ports.MessageBatch
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
@@ -36,10 +37,84 @@ import org.junit.Test
 /** 覆盖失败首发原稿重试持久化、进程重启不丢稿及新建创建中禁取回回归测试。 */
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchFailedDraftRetryAndGuardTest {
-    @Test
-    fun `同页首发失败后编辑正文只换消息号仍按原创建号恢复`() = runTest {
+    @Test fun `回执未到时重开工作台仍可编辑原文并按原创建号发送`() = runTest {
+        val store = MemoryStore()
         val repo = GatedCreationRepo()
-        val controller = newController(repo, MemoryStore())
+        val gate = CompletableDeferred<Unit>()
+        repo.pauseNextCreate = gate
+        val first = newController(repo, store)
+        try {
+            runCurrent()
+            first.startDraftThread()
+            first.editDraft("原来的首问")
+            requireNotNull(first.enqueueDraft())
+            runCurrent()
+            val snapshot = requireNotNull(store.checkpoint)
+            val restoredRepo = GatedCreationRepo()
+            val restored = newController(restoredRepo, MemoryStore(snapshot), restoreLast = true)
+            try {
+                runCurrent()
+                assertEquals("原来的首问", restored.state.value.draft)
+                restored.editDraft("改过的首问")
+                requireNotNull(restored.enqueueDraft())
+                runCurrent()
+                assertEquals(listOf(snapshot.submission?.creationClientId), restoredRepo.creations + restoredRepo.isolatedCreations)
+            } finally { restored.close() }
+            first.editDraft("新字")
+            first.editDraft("")
+            runCurrent()
+            val cleared = newController(GatedCreationRepo(), MemoryStore(store.checkpoint), restoreLast = true)
+            try { runCurrent(); assertEquals("", cleared.state.value.draft) } finally { cleared.close() }
+        } finally { gate.complete(Unit); first.close() }
+    }
+
+    @Test fun `第一份草稿尚在等回执时第二份首问与两个创建号都能保存`() = runTest {
+        val store = MemoryStore()
+        val repo = GatedCreationRepo()
+        val gate = CompletableDeferred<Unit>()
+        repo.pauseNextCreate = gate
+        repo.checkpoint = DraftCreationCheckpoint({}, { gate.await() })
+        val controller = newController(repo, store)
+        try {
+            runCurrent()
+            val ids = listOf("第一份", "第二份").map { text ->
+                controller.createThread()
+                controller.editDraft(text)
+                requireNotNull(controller.enqueueDraft()).also { runCurrent() }
+            }
+            val saved = requireNotNull(store.checkpoint)
+            val drafts = saved.failedDraftCreations.map { it.submission } + requireNotNull(saved.submission)
+            assertEquals(ids, drafts.map { it.clientMessageId })
+            assertEquals(2, drafts.mapNotNull { it.creationClientId }.distinct().size)
+        } finally { gate.complete(Unit); controller.close() }
+    }
+
+    @Test
+    fun `同页首发失败后编辑正文只换消息号仍按原创建号恢复`() = verifyOriginalCreation(false)
+
+    @Test
+    fun `切回仍有失败原文的新建页不会换掉创建号`() = verifyOriginalCreation(true)
+
+    @Test
+    fun `失败原文经过已有会话再返回时只使用自己的创建号`() = verifyOriginalCreation(true, viaThread = true)
+
+    @Test
+    fun `离开前另写的新文字不能继承失败首发的创建号`() = verifyOriginalCreation(true, viaThread = true, replaced = true)
+
+    @Test
+    fun `停在已有会话重启后回到失败原稿仍沿用原创建号`() =
+        verifyOriginalCreation(true, viaThread = true, restart = true)
+
+    @Test
+    fun `停在已有会话重启后另写的文字不能继承失败创建号`() =
+        verifyOriginalCreation(true, viaThread = true, replaced = true, restart = true)
+
+    private fun verifyOriginalCreation(
+        reopen: Boolean, viaThread: Boolean = false, replaced: Boolean = false, restart: Boolean = false,
+    ) = runTest {
+        val repo = GatedCreationRepo()
+        val store = MemoryStore()
+        var controller = newController(repo, store)
         try {
             runCurrent()
             controller.startDraftThread("work")
@@ -50,11 +125,31 @@ class WorkbenchFailedDraftRetryAndGuardTest {
             val creation = repo.creations.single()
             assertTrue(repo.sentMessages.isEmpty())
 
+            if (replaced) controller.editDraft("另一份文字")
+            if (viaThread) {
+                controller.openThread("conv_existing")
+                runCurrent()
+                controller.editDraft("已有会话草稿")
+            }
+            if (restart) {
+                runCurrent()
+                controller.close()
+                controller = newController(repo, store, restoreLast = true)
+                runCurrent()
+                assertEquals("已有会话草稿", controller.state.value.draft)
+            }
+            if (reopen) {
+                controller.startDraftThread("work")
+                runCurrent()
+                assertEquals(if (replaced) "另一份文字" else "原稿", controller.state.value.draft)
+            }
             controller.editDraft("改过的原稿")
             val edited = requireNotNull(controller.enqueueDraft())
             runCurrent()
             assertTrue(edited != original)
-            assertEquals(listOf(creation, creation), repo.creations)
+            assertEquals(2, repo.creations.size)
+            if (replaced) assertTrue(creation != repo.creations.last())
+            else assertEquals(creation, repo.creations.last())
             assertEquals(edited, repo.sentMessages.single().second.clientMessageId.value)
         } finally {
             controller.close()
@@ -285,7 +380,7 @@ class WorkbenchFailedDraftRetryAndGuardTest {
         return clientId to creationId
     }
 
-    private fun TestScope.newController(repo: GatedCreationRepo, store: MemoryStore) = WorkbenchController(
+    private fun TestScope.newController(repo: GatedCreationRepo, store: MemoryStore, restoreLast: Boolean = false) = WorkbenchController(
         scope = workbenchTestScope(),
         repository = repo,
         catalogRepository = object : AgentCommandCatalogRepository {
@@ -297,7 +392,7 @@ class WorkbenchFailedDraftRetryAndGuardTest {
         persistenceDispatcher = StandardTestDispatcher(testScheduler),
         supportsConversationManagement = true,
         lazyDraftCreation = true,
-        restoreLastThread = false,
+        restoreLastThread = restoreLast,
         replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false),
     )
 
@@ -333,6 +428,8 @@ class WorkbenchFailedDraftRetryAndGuardTest {
     }
 
     private class GatedCreationRepo : ConversationRepository {
+        var checkpoint: DraftCreationCheckpoint? = null
+        override fun captureDraftCreationSettings(clientConversationId: String) = checkpoint
         val creations = mutableListOf<String>()
         val isolatedCreations = mutableListOf<String>()
         val sentMessages = mutableListOf<Pair<String, OutgoingMessage>>()

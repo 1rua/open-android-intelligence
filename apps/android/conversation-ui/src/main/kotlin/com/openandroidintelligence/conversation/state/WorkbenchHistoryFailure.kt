@@ -12,7 +12,14 @@ internal enum class WorkbenchHistoryFailure {
     LOCAL_HISTORY_UNAVAILABLE,
     PI_HISTORY_BAD_FORMAT,
     PI_HISTORY_TRANSPORT,
+    PI_UPSTREAM_ERROR,
+    HERMES_UPSTREAM_ERROR,
+    OPENCODE_UPSTREAM_ERROR,
+    CURSOR_SESSION_OWNED,
     PI_HISTORY_REJECTED;
+
+    val isAgentFailure get() = this == PI_UPSTREAM_ERROR || this == HERMES_UPSTREAM_ERROR ||
+        this == OPENCODE_UPSTREAM_ERROR || this == CURSOR_SESSION_OWNED
 
     val noticeCode: String get() = "HISTORY_SYNC_FAILED:$name"
 
@@ -24,14 +31,15 @@ internal enum class WorkbenchHistoryFailure {
         fun fromNotice(notice: String?): WorkbenchHistoryFailure? = entries.firstOrNull { it.noticeCode == notice }
 
         fun fromCause(cause: Throwable): WorkbenchHistoryFailure? {
-            if (cause.message == REMOTE_HISTORY_NOT_RETURNED.name) return REMOTE_HISTORY_NOT_RETURNED
+            fromCode(cause.message.orEmpty())?.let { return it }
             if (cause is LocalTimelineFailure) return LOCAL_HISTORY_UNAVAILABLE
             // Pi 历史使用专用异常，连接提示取决于已确认的错误来源。
             val failure = (cause as? ConversationHistoryFailureException)?.failure ?: return null
             return when (failure.origin) {
                 ConversationFailureOrigin.LOCAL -> PI_HISTORY_BAD_FORMAT.takeIf { failure.code in invalidHistoryCodes }
                 ConversationFailureOrigin.LOCAL_TRANSPORT -> PI_HISTORY_TRANSPORT
-                ConversationFailureOrigin.REMOTE -> PI_HISTORY_REJECTED
+                ConversationFailureOrigin.REMOTE ->
+                    fromCode(failure.code.orEmpty())?.takeIf { it.isAgentFailure } ?: PI_HISTORY_REJECTED
                 ConversationFailureOrigin.UNKNOWN -> null
             }
         }

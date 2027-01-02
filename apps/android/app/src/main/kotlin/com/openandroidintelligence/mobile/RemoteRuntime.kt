@@ -23,6 +23,7 @@ import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.mobile.assistant.*
 import com.openandroidintelligence.mobile.conversations.*
+import com.openandroidintelligence.ui.resources.R as UiR
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -45,6 +46,7 @@ class RemoteRuntime(
     private val reconnectRandom: () -> Double = { Random.nextDouble() },
     internal val coldStartOnInit: Boolean = true,
     internal val workbenchElapsedRealtime: () -> Long = SystemClock::elapsedRealtime,
+    workbenchDispatcher: CoroutineDispatcher? = null,
 ) {
     internal val stateLock = Any()
     internal val diagnostics = RuntimeDiagnostics.from(context)
@@ -84,8 +86,13 @@ class RemoteRuntime(
     internal val acpCarrierFactory = AcpSessionCarrier.Factory()
     internal val workspaceControllerFactory = RemoteWorkspaceControllerFactory(
         context, localDocumentKeyProvider, { repository?.carrier?.capabilities.orEmpty() }, ::onWorkspaceThreadChanged,
+        stateDispatcher = workbenchDispatcher,
         enterDraft = { active, discardPrevious ->
-            if (activeThreadRef === active) (repository?.metadata ?: cachedDraftMetadata())?.enterDraft(discardPrevious)
+            if (activeThreadRef === active) {
+                (repository?.metadata ?: cachedDraftMetadata())?.enterDraft(discardPrevious)
+                if (hotRepository?.isOnline == true) repository?.prepareNewDraft()
+                else localWorkspace?.takeIf { it.activeThread === active }?.prepareDraftOnAttach = true
+            }
         },
         reserveCreation = { active, ownsDraft ->
             repository?.takeIf { activeThreadRef === active && hotRepository?.isOnline == true }
@@ -140,6 +147,7 @@ class RemoteRuntime(
             repository?.takeIf { hotRepository?.isOnline == true && it.carrier.channel === channel && !hasPendingNetworkLoss() }
         },
         ownsConversation = { repo, id -> repository === repo && activeThreadRef?.get() == id && !hasPendingNetworkLoss() },
+        draftPermissionReadError = { context.getString(UiR.string.conv_quick_control_permission_read_failed) },
         errorCodeOf = ::errorCodeOf,
     )
     val quickControlState: StateFlow<SessionQuickControlState> = quickControl.quickControlState
@@ -215,6 +223,8 @@ class RemoteRuntime(
     internal val modelSequence = AtomicLong()
     // 在状态锁内记录仍在等待回执的手动模型请求。
     internal var pendingModelSelectionSequence: Long? = null
+    // 新会话首个模型目录可能晚于首发的预选确认。
+    internal var confirmedDraftModel: Pair<String, RemoteModelSelection>? = null
     internal val mutableAssistantVersion = MutableStateFlow(0L)
     val assistantWorkspaceVersion = mutableAssistantVersion.asStateFlow()
 

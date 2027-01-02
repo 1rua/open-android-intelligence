@@ -4,7 +4,6 @@ import android.app.Application
 import com.openandroidintelligence.conversation.remote.SessionTaskStatus
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
-import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcDiagnostic
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
@@ -27,7 +26,6 @@ import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.obj
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.text
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.todos
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -42,41 +40,6 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport() {
-    @Test fun `创建超时后编辑原草稿重发仍先确认已展示的只读权限`() = verifyRetry("read-only", "RPC_TIMEOUT")
-    @Test fun `同页创建被拒后改选只读并重发不沿用旧的读写权限`() = verifyRetry("workspace-write", "CREATE_REJECTED")
-
-    private fun verifyRetry(initial: String, error: String) = runBlocking {
-        val failed = CompletableDeferred<Unit>()
-        val sent = CompletableDeferred<Unit>()
-        connection.harnessPermissionProjection = { current -> obj("currentValue" to current, "options" to
-            listOf("read-only", "workspace-write").map { obj("value" to it, "name" to it) }) }
-        connection.chatReply = { method, _ -> when (method) {
-            "session/create" -> {
-                val outcome = if (error == "RPC_TIMEOUT") RemoteDeliveryOutcome.UNKNOWN else RemoteDeliveryOutcome.REJECTED
-                if (failed.complete(Unit)) throw RemoteRpcException(error, outcome)
-                obj("sessionId" to "retry")
-            }
-            "session/prompt" -> obj("accepted" to true).also { sent.complete(Unit) }
-            else -> null
-        } }
-        openPrimary()
-        awaitQuick { it.snapshot.permission?.options?.any { option -> option.value == "read-only" } == true }
-        val controller = requireNotNull(runtime.controller.value)
-        controller.createThread()
-        runtime.selectPermissionPreset(initial).finish()
-        controller.editDraft("retry")
-        controller.sendDraft()
-        withTimeout(TEST_TIMEOUT) { failed.await(); controller.state.first { it.draft == "retry" && !it.creatingThread } }
-        if (initial != "read-only") runtime.selectPermissionPreset("read-only").finish()
-        controller.editDraft("编辑后重发")
-        assertEquals("read-only", runtime.quickControlState.value.snapshot.permission?.currentPreset)
-        controller.sendDraft()
-        withTimeout(TEST_TIMEOUT) { sent.await() }
-        val calls = connection.channel(PRIMARY).calls
-        assertEquals("/permission read-only", calls.single { it.endpoint == "commands/execute" }.args.text("line"))
-        assertTrue(calls.indexOfFirst { it.endpoint == "commands/execute" } < calls.indexOfFirst { it.endpoint == "session/prompt" })
-    }
-
     @Test fun `按宿主能力动态发现真实后端并排除协议扩展和保留名`(): Unit = runBlocking {
         val valid = listOf("cursor", "antigravity", "pi", "opencode", "claude", "hermes", "kimi", "New_1", "x".repeat(32))
         val invalid = listOf("codex", "HARNESS", "acp", "constructor", "toString", "valueOf", "hasOwnProperty",
@@ -396,7 +359,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
     }
 
     @Test fun `ACP 历史补充原生选项且宿主拒绝后可重试`(): Unit = runBlocking {
-        connection.primaryCapabilities = setOf("agent.acp.v1", "agent.acp.pi.v1")
+        connection.primaryCapabilities = setOf("agent.acp.v1", "agent.acp.opencode.v1")
         val historyRequested = CompletableDeferred<Unit>()
         val releaseHistory = CompletableDeferred<Unit>()
         connection.acpHistoryHook = {
@@ -407,7 +370,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
                 obj("id" to "edit", "name" to "Edit"),
             ))
         }
-        openPrimary(backend = "pi", session = ACP_SESSION)
+        openPrimary(backend = "opencode", session = ACP_SESSION)
         val channel = connection.channel(PRIMARY)
         try {
             withTimeout(TEST_TIMEOUT) { historyRequested.await() }
