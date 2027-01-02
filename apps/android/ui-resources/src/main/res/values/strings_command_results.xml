@@ -1,0 +1,25 @@
+<resources>
+    <!-- 只展示电脑确认的会话信息，缺少的字段单独标明。 -->
+    <string name="conv_command_missing">未提供</string>
+    <string name="conv_command_status">状态：%1$s\n模型：%2$s\n权限：%3$s</string>
+    <string name="conv_command_permission">当前权限：%1$s</string>
+    <string name="conv_command_fork">已创建分支 %1$s，当前仍在原会话。</string>
+    <string name="conv_command_goal">状态：%1$s\n目标：%2$s</string>
+    <string name="conv_command_goal_cleared">已清除目标</string>
+    <string name="conv_command_no_goal">当前会话没有目标</string>
+    <string name="conv_command_no_diff">工作区没有未提交的改动</string>
+    <string name="conv_command_not_git">当前工作区不在 Git 仓库中</string>
+    <string name="conv_command_binary_diff">仅有二进制文件发生变化，无法展示文字差异。</string>
+    <string name="conv_command_review_started">已开始审查工作区改动</string>
+    <string name="conv_command_compact_started">已开始压缩会话上下文</string>
+    <string name="conv_command_truncated">电脑只返回了部分结果\n\n%1$s</string>
+
+    <!-- 未确认的操作不自动重发，其他失败保留具体原因。 -->
+    <string name="conv_command_outcome_unknown">电脑尚未确认执行结果。请先核实是否已执行，避免重复操作。</string>
+    <string name="conv_command_unsupported">当前连接不支持此命令</string>
+    <string name="conv_command_invalid_argument">命令参数无效，请检查后再发送。</string>
+    <string name="conv_command_attachments">命令不支持附件。请移除附件或另发消息。</string>
+    <string name="conv_command_busy">当前会话有任务正在运行，请等待任务结束。</string>
+    <string name="conv_command_permission_unconfirmed">电脑未确认权限变更，请先检查当前权限。</string>
+    <string name="conv_command_failed">命令执行失败（%1$s）</string>
+</resources>

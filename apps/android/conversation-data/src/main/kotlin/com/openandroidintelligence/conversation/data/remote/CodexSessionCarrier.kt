@@ -19,7 +19,8 @@ private const val ARCHIVED_THREAD_CURSOR = "archive:"
 class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessionCarrier {
     override val backend = "codex"
     private val wire = RemoteCarrierWire(channel, "codex.app")
-    private val permissionPresets = RemotePermissionPresetCache()
+    internal val rejectedCommands = ConcurrentHashMap.newKeySet<String>()
+    internal val permissionPresets = RemotePermissionPresetCache()
     private val workingDirectories = ConcurrentHashMap<String, String>()
     override val capabilities: Set<SessionCapability> = if ("codex.appserver.v1" in channel.capabilities)
         setOf(SessionCapability.LIST, SessionCapability.HISTORY, SessionCapability.CREATE, SessionCapability.SEND,
@@ -27,8 +28,10 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
             SessionCapability.MODEL_SELECTION, SessionCapability.EFFORT_SELECTION, SessionCapability.RENAME,
             SessionCapability.ARCHIVE, SessionCapability.UNARCHIVE, SessionCapability.SESSION_TASKS,
             SessionCapability.AGENT_TEAMS, SessionCapability.AGENT_QUESTIONS,
-            SessionCapability.COMMANDS, SessionCapability.SKILL_COMMANDS) else emptySet()
-    private suspend fun call(
+            SessionCapability.COMMANDS, SessionCapability.SLASH_COMMANDS) +
+            if ("codex.commands.v1" in channel.capabilities) setOf(SessionCapability.SKILL_COMMANDS) else emptySet()
+    else emptySet()
+    internal suspend fun call(
         method: String, params: JsonValue.JObject, transfer: Boolean = false,
         beforeDispatch: (suspend () -> Unit)? = null,
     ): JsonValue = wire.call(obj("method" to method, "params" to params), transfer, beforeDispatch = beforeDispatch)
@@ -84,25 +87,31 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
             "sortKey" to "updated_at", "sortDirection" to "desc", "archived" to archived,
         ) + listOfNotNull(nativeCursor?.let { "cursor" to it })
         val result = call("thread/list", obj(*params.toTypedArray()))
-        val items = result.requiredArray("data").map { row(it, workspace.path).copy(archived = archived) }
+        val items = result.requiredArray("data").map { row(it).copy(archived = archived) }
         val next = result.text("nextCursor")?.takeIf { it.isNotEmpty() }?.let { prefix + it }
             ?: ARCHIVED_THREAD_CURSOR.takeUnless { archived }
         return RemoteSessionPage(items, next)
     }
 
-    private fun row(value: JsonValue, path: String) = RemoteSessionRow(value.requiredText("id"),
+    private fun row(value: JsonValue) = RemoteSessionRow(value.requiredText("id"),
         with(com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter) {
             value.text("name")?.let(::sanitizeTitleText) ?: sanitizeSummaryText(value.text("preview"))
         },
         secondsMillis(value, "createdAt"), secondsMillis(value, "updatedAt"), value.flag("archived") == true,
         value.text("model")?.let { RemoteModelSelection(ModelKey(it, "codex"), value.text("reasoningEffort")) }
-    ).also { workingDirectories[it.id] = value.text("cwd")?.takeIf(String::isNotBlank) ?: path }
+    ).also { row ->
+        // 查询参数不能替代电脑返回的实际目录。未确认目录的会话不得借给草稿。
+        workingDirectories[row.id] = value.nonBlankText("cwd").orEmpty()
+    }
+
+    internal fun belongsToDirectory(thread: String, path: String) =
+        path.isNotBlank() && workingDirectories[thread] == path
 
     override suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow {
         val readOrder = permissionPresets.beginRead()
         val result = call("thread/start", obj("cwd" to workspace.path))
         val thread = result.at("thread") ?: throw RemoteSessionException("REMOTE_INVALID_SESSION")
-        val created = row(thread, workspace.path)
+        val created = row(thread)
         permissionPresets.recordRead(created.id, codexPermissionPreset(result), readOrder)
         // 原生 thread/start 的模型和推理强度可以和 thread 并列返回。
         val model = result.nonBlankText("model")?.let { RemoteModelSelection(
@@ -186,14 +195,11 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     override suspend fun respond(sessionId: String, handle: String, allow: Boolean): JsonValue =
         channel.invoke("codex.app.respond", obj("requestHandle" to handle, "decision" to if (allow) "accept" else "decline"))
 
-    override suspend fun commands(sessionId: String?) = workspaceSkills(sessionId?.let(workingDirectories::get))
+    override suspend fun commands(sessionId: String?) = codexCatalog(sessionId)
 
-    internal suspend fun workspaceSkills(cwd: String?): AgentCommandCatalog {
-        if (SessionCapability.SKILL_COMMANDS !in capabilities) return RemoteCommandCatalog.empty
-        val params = if (cwd == null) obj() else obj("cwds" to listOf(cwd))
-        return RemoteCommandCatalog.optional("skills/list") {
-            RemoteCommandCatalog.decodeSkills(RemoteCommandCatalog.checkedReply(call("skills/list", params)))
-        }
+    internal suspend fun readSkills(sessionId: String): AgentCommandCatalog {
+        val reply = RemoteCommandCatalog.checkedReply(call("dsh/skills", obj("threadId" to nativeThread(sessionId))))
+        return decodeCodexSkills(reply)
     }
 
     internal suspend fun modelDirectory(): RemoteModelCatalog {

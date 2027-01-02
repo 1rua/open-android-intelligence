@@ -153,7 +153,7 @@ class RemoteCommandCatalogTest {
 
     @Test fun `并行创建只接纳当前连接上与各工作区创建结果一致的公告`() = runTest {
         val channel = Channel()
-        val otherConnection = Channel(channel.scope.copy(connectionId = "other-connection", generation = 2))
+        val otherConnection = Channel(scope = channel.scope.copy(connectionId = "other-connection", generation = 2))
         val carrier = AcpSessionCarrier(channel, "hermes")
         val first = RemoteConversationRepository(carrier, workspace("first"), backgroundScope, { null })
         val second = RemoteConversationRepository(carrier, workspace("second"), backgroundScope, { null })
@@ -235,37 +235,37 @@ class RemoteCommandCatalogTest {
         repo.close()
     }
 
-    @Test fun `没有既有会话的 Codex 工作区只读取限定目录的技能和模型且不创建线程`() = runTest {
+    @Test fun `空工作区仍展示支持的操作，技能等待首发且不创建线程`() = runTest {
         val host = Channel()
         val work = workspace("empty", "codex")
         val repo = RemoteConversationRepository(CodexSessionCarrier(host), work, backgroundScope, { null })
         try {
             host.codexResult = obj("data" to emptyList<JsonValue>())
             repo.listConversations(conversationScope, PageRequest())
-            host.codexResult = obj("skills" to listOf(obj("name" to "inspect")))
-            repo.commandCatalog.get("empty", "zh-CN", null)
-            runCurrent()
-            assertEquals(listOf("thread/list", "skills/list"), host.calls)
-            assertEquals(obj("cwds" to listOf("/empty")), host.lastCodexParams)
-            assertEquals("\$inspect", repo.commandCatalog.get("empty", "zh-CN", null).commands.single().command)
+            val catalog = repo.commandCatalog.get("empty", "zh-CN", null)
+            assertEquals(SkillAvailability.NEEDS_SESSION, catalog.skillAvailability)
+            assertTrue(catalog.commands.any { it.command == "/review" })
+            assertEquals(listOf("thread/list"), host.calls)
             host.codexResult = obj("data" to listOf(obj("id" to "model", "supportedReasoningEfforts" to emptyList<JsonValue>())))
             repo.prewarmDraftModels()
             assertEquals("model", repo.metadata.draftModels?.models?.single()?.key?.modelId)
             repo.prewarmDraftPermission()
             assertNull(repo.metadata.draftPermission)
-            assertEquals(listOf("thread/list", "skills/list", "model/list"), host.calls)
+            assertEquals(listOf("thread/list", "model/list"), host.calls)
         } finally {
             repo.close()
         }
     }
 
-    @Test fun `旧 Codex 宿主拒绝技能列表时只尝试读取并返回空目录`() = runTest {
-        val channel = Channel()
+    @Test fun `旧 Codex 宿主保留基础命令且不探测未声明的技能方法`() = runTest {
+        val channel = Channel(features = emptySet())
         val workspace = workspace("codex-workspace", "codex")
         val local = RemoteLocalIds.encode("thread-id")
         val repo = RemoteConversationRepository(CodexSessionCarrier(channel), workspace, backgroundScope, { local })
-        assertEquals(emptyList<AgentCommand>(), repo.commandCatalog.get("codex", "zh-CN", local).commands)
-        assertEquals(listOf("skills/list"), channel.calls)
+        val catalog = repo.commandCatalog.get("codex", "zh-CN", local)
+        assertEquals(SkillAvailability.UNSUPPORTED, catalog.skillAvailability)
+        assertEquals(listOf("/permission", "/status", "/fork", "/goal"), catalog.commands.map { it.command })
+        assertTrue(channel.calls.isEmpty())
         repo.close()
     }
 
@@ -417,7 +417,7 @@ class RemoteCommandCatalogTest {
         }
     }
 
-    @Test fun `Codex 每组技能必须显式提供数组，方法不存在可以降级，其他错误须可见`() = runTest {
+    @Test fun `技能格式须有效，Codex 已声明接口的拒绝须可见`() = runTest {
         val channel = Channel()
         val carrier = CodexSessionCarrier(channel)
         for (group in listOf(obj(), obj("skills" to "invalid"))) {
@@ -427,12 +427,11 @@ class RemoteCommandCatalogTest {
             assertEquals("REMOTE_INVALID_COMMAND_CATALOG", failure.code)
         }
         channel.codexResult = obj("jsonrpc" to "2.0", "id" to 1, "error" to obj("code" to -32601))
-        assertEquals(RemoteCommandCatalog.empty, carrier.commands("session"))
+        assertEquals(SkillAvailability.UNSUPPORTED, CodexSessionCarrier(channel).commands("session").skillAvailability)
         channel.codexResult = obj("ok" to false, "error" to obj("code" to "METHOD_NOT_ALLOWED"))
-        assertEquals(RemoteCommandCatalog.empty, carrier.commands("session"))
+        assertEquals(SkillAvailability.UNSUPPORTED, CodexSessionCarrier(channel).commands("session").skillAvailability)
         channel.codexResult = obj("error" to obj("code" to "AUTH_REQUIRED"))
-        val failure = runCatching { carrier.commands("session") }.exceptionOrNull()
-        assertEquals("AUTH_REQUIRED", (failure as? RemoteSessionException)?.code)
+        assertEquals("AUTH_REQUIRED", carrier.commands("session").skillFailure)
     }
 
     private fun workspace(name: String, backend: String = "hermes") = RemoteWorkspace(AgentEndpoint(EndpointKey(
@@ -440,9 +439,10 @@ class RemoteCommandCatalogTest {
     ), name, EndpointAvailability.AVAILABLE), "/$name")
 
     private class Channel(
+        features: Set<String> = setOf("codex.commands.v1"),
         override val scope: RemoteRpcConnectionScope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "connection", 1),
     ) : RemoteRpcChannel {
-        override val capabilities = setOf("agent.acp.v1", "agent.acp.hermes.v1", "codex.appserver.v1")
+        override val capabilities = setOf("agent.acp.v1", "agent.acp.hermes.v1", "codex.appserver.v1") + features
         override val events = MutableSharedFlow<RemoteRpcEvent>(extraBufferCapacity = 16)
         val calls = mutableListOf<String>()
         val sessionsByPath = mutableMapOf<String, List<String>>()

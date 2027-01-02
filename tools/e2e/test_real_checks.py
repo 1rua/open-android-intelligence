@@ -1,11 +1,12 @@
 """真实验收必须有明确的后台设置及菜单证据，不得修改用户的实际设置。"""
 
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from tools.e2e import real_controls
-from tools.e2e.core import SemanticNode, SmartWait
+from tools.e2e.core import E2ERuntimeContext, EvidenceRecorder, SemanticNode, SmartWait
 from tools.e2e.real_agent import RealChat
 from tools.e2e.test_real_agent import verify_archive
 
@@ -110,3 +111,118 @@ def test_menu_rejects_disabled_alternatives_or_wrong_initial_permission():
     # 长模型列表的勾选项可能在屏幕下方，已显示的冲突选中项仍然必须拒绝。
     assert not real_controls.operable_menu([current, enabled], prefix, "冲突")
     assert real_controls.operable_menu([enabled], prefix, "其他模型")
+
+
+class CommandDevice:
+    """通过语义树模拟测试设备，实际运行页面的点击、输入和等待。"""
+
+    def __init__(self, events):
+        self.events = events
+        self.drawer = True
+        self.draft = ""
+        self.sent = []
+        self.skill = "isolated-test-skill"
+        self.thread = "workspace-thread:test:remote_dGhyZWFk"
+
+    def call(self, method, result="ok"):
+        with self.events.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"host": "测试电脑", "method": method, "result": result}) + "\n")
+
+    def dump_semantics(self):
+        def node(tag, index, text="", **attrs):
+            center_y = (index + 1) * 30
+            return SemanticNode(tag, "", text, "", (20, center_y - 10, 80, center_y + 10), (50, center_y), **attrs)
+
+        if self.drawer:
+            return [
+                node("workspace-conversation-browser", 0),
+                node("workspace-group-header:test", 1, "测试电脑"),
+                node(self.thread, 2, clickable=True),
+                node("drawer-agent-switcher", 6, "Codex"),
+            ]
+        nodes = [node("chat-workbench-root", 0), node("chat-timeline", 1),
+                 node("chat-composer-input", 2, self.draft, editable=True, focused=True),
+                 node("message-bubble:history", 6, "OAI 菜单验收")]
+        if self.draft == "/":
+            nodes.append(node("chat-command-item:/permission", 3, clickable=True))
+        if self.draft == "/sk":
+            nodes.append(node("chat-command-item:/skills", 3, clickable=True))
+        if self.draft == "$":
+            nodes.append(node("chat-command-item:$other", 3, clickable=True))
+        if self.draft == f"${self.skill[:3]}":
+            nodes.append(node(f"chat-command-item:${self.skill}", 3, clickable=True))
+        if self.draft.strip() == "/skills":
+            nodes.append(node("chat-composer-send", 4, clickable=True))
+        if self.sent:
+            nodes.append(node("chat-command-result", 5, f"${self.skill}"))
+        return nodes
+
+    def tap_point(self, _x, y):
+        if self.drawer and y == 90:
+            self.drawer = False
+            self.call("codex.app.transfer.commit")
+            self.call("dsh/skills")
+        elif y == 120 and self.draft == f"${self.skill[:3]}":
+            self.draft = f"${self.skill} "
+        elif y == 120 and self.draft == "/sk":
+            self.draft = "/skills "
+        elif y == 150 and self.draft.strip() == "/skills":
+            self.sent.append(self.draft.strip())
+            self.draft = ""
+            self.call("dsh/skills")
+
+    def input_text(self, value, *, clear_first):
+        assert clear_first
+        self.draft = value
+
+    def hide_keyboard(self):
+        if self.sent:
+            raise AssertionError("发送后再按返回键会误关命令回执")
+        return False
+
+    def capture_screenshot_bytes(self):
+        return b""
+
+
+def command_chat(tmp_path):
+    events = tmp_path / "events.jsonl"
+    events.touch()
+    device = CommandDevice(events)
+    context = E2ERuntimeContext(device, SmartWait(device, poll_interval=0, include_layout_on_timeout=False), EvidenceRecorder(),
+                                SimpleNamespace(), report_dir=tmp_path)
+    chat = RealChat(context)
+    chat.events = events
+    chat.host = "测试电脑"
+    return chat, device
+
+
+def test_codex_acceptance_uses_the_existing_thread_and_sends_only_the_readonly_command(tmp_path):
+    from tools.e2e.real_codex_commands import exercise_codex_commands
+
+    chat, device = command_chat(tmp_path)
+
+    exercise_codex_commands(chat, "thread", device.skill)
+
+    assert device.sent == ["/skills"]
+    assert chat.ctx.evidence.steps
+    assert device.skill not in json.dumps([step.to_json_dict() for step in chat.ctx.evidence.steps])
+
+
+@pytest.mark.parametrize("method,result", [
+    ("codex.app.transfer.commit", "ok"), ("turn/start", "ok"), ("thread/start", "failed"),
+])
+def test_codex_acceptance_rejects_unexpected_calls_after_opening(tmp_path, method, result):
+    from tools.e2e.real_codex_commands import exercise_codex_commands
+
+    chat, device = command_chat(tmp_path)
+    original = device.input_text
+
+    def type_and_dispatch(value, *, clear_first):
+        original(value, clear_first=clear_first)
+        if value == "$":
+            device.call(method, result)
+
+    device.input_text = type_and_dispatch
+    with pytest.raises(AssertionError, match="分片调用|创建会话"):
+        exercise_codex_commands(chat, "thread", device.skill)
+    assert not device.sent

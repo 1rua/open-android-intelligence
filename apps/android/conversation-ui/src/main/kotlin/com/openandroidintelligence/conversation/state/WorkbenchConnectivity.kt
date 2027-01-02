@@ -102,7 +102,7 @@ private fun WorkbenchSession.refreshAfterConnectivityChange(online: Boolean, was
     refreshLocalSendRecovery(online)
     update { it.withStopConnection(online) }
     if (wasOnline == online) return
-    onCommandCatalogConnectivityChanged(online)
+    onCommandConnectionChanged(online)
     localThread?.let(::reloadTimeline)
     if (online && recoverOnConnect) {
         onForegrounded()

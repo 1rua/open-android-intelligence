@@ -17,6 +17,8 @@ internal fun WorkbenchSession.close() {
     cancelLocalRecoveryDraft(restoreComposer = false)
     closingJobs=controllerJob.children.toList()
     closed = true
+    commandFeedback.value = null
+    pendingCommands.clear()
     activeWork.clear()
     historyWindow.reset()
     mutableState.update { it.copy(isOnline=false, localSendRecoveryActive=false, agentQuestions=emptyList(),

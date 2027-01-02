@@ -104,6 +104,25 @@ node tools/e2e/verify_agent_history.mjs antigravity build/reports/e2e/agy
 
 每个场景使用独立报告目录。核对 `report.html`、`report.json`、`apk.sha256` 和截图。录屏按轮次单独保存，长轮次在采集界面时每约 120 秒换段并逐段检查视频帧。单次回复最长等 10 分钟，等待时不重复发送。测试服务中输入 `q` 退出。报告可能含本机助手列表、工作区名称与模型配置，外发前应脱敏，账号配置文件不可公开。
 
+#### 原生 Codex 命令菜单
+
+使用同样的专用模拟器与 APK、支持 `codex.commands.v1` 的官方 Remote Host（已核对 0.7.0），并确保 `PATH` 上有与之配套的 Codex。启动时指定 `--codex-commands`。启动器使用临时配置和独立回环账号，新建一条隔离工作区的测试会话，并确认原生 Codex 已加载工作区内的验收技能。为使会话进入历史，预置首问会收到本机生成的固定终止响应，无需访问外部模型。
+
+```sh
+node tools/e2e/real_remote_host.mjs --codex-commands
+```
+
+在另一终端导出启动器输出的 `OAI_E2E_REAL_CONFIG` 后运行。保留测试应用数据，使用本轮 Host 对应的隔离账号。
+
+```sh
+python3 tools/e2e/run.py --auth-mode real-host --device emulator-5554 \
+  --agent codex --scenario codex_commands --report-dir build/reports/e2e/codex-commands
+```
+
+验收会保留应用数据并冷启动测试应用，打开预置的原生 Codex 会话，先确认历史消息和分片传输回执。`codex.app.transfer.commit` 的外层日志没有内部方法名。打开历史时允许成功的分片传输，菜单操作期间出现此类传输则因用途无法确认而失败。
+
+在输入框键入 `/` 和 `$` 后分别核对候选，再用前缀筛选技能和 `/skills`，确认点选只填入草稿。手动发送 `/skills` 后核对结果中的验收技能。报告记录 `dsh/skills` 的成功次数，核对测试期间的会话创建、普通生成与 ACP 调用均为零。缺少原生技能或无法读取 Host 回执会使验收失败。此场景仅记录脱敏断言与计数，关闭截图、语义树转储和录屏。测试结束后在启动器终端输入 `q`。
+
 ## 3. 核心专项质量门禁
 
 ### 3.1 固定上游完整性门禁：`npm run lock:check`

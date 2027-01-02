@@ -138,6 +138,10 @@ class WorkbenchController(
     )
 
     val state: StateFlow<WorkbenchUiState> get() = session.state
+    internal val commandFeedback: StateFlow<CommandFeedback?> get() = session.commandFeedback
+    internal fun dismissCommandFeedback(feedback: CommandFeedback) {
+        session.commandFeedback.compareAndSet(feedback, null)
+    }
 
     /** 同步读取当前账号及工作区的内存阅读位置。 */
     fun cachedReadingProgress(threadId: String): ConversationReadingProgress? = session.cachedReadingProgress(threadId)
@@ -175,7 +179,10 @@ class WorkbenchController(
             val alreadyOnline = session.remoteConversationOnline
             session.updateRemoteCapabilities(online, send, delete, archive, rename, approvals, unarchive, steer)
             // 离线转在线已恢复订阅并补读历史。只有在线原地替换通道时需另行刷新。
-            if (reattached && online && alreadyOnline && !session.retiring && !session.closed) session.retryTimeline()
+            if (reattached && online && alreadyOnline && !session.retiring && !session.closed) {
+                session.onCommandConnectionChanged(true)
+                session.retryTimeline()
+            }
         }
 
     /** 所有会话中尚未完成的发送，包含网关确认前的请求。 */

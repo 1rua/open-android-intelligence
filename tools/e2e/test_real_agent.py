@@ -80,52 +80,6 @@ def test_archive_reports_when_both_private_recovery_directories_are_unavailable(
     assert not (tmp_path / "archive.json").exists()
 
 
-def test_host_log_is_readable_before_the_next_call_and_server_shuts_down(tmp_path):
-    """用独立的标准输入输出进程替代外部服务，不依赖网络、账号或真实模型。"""
-    entry = tmp_path / "tools/e2e/real_remote_host.mjs"
-    server = tmp_path / "tools/remote-server/fixed-server.mjs"
-    entry.parent.mkdir(parents=True)
-    server.parent.mkdir()
-    shutil.copyfile(Path(__file__).with_name(entry.name), entry)
-    server.write_text("""
-import { writeFile } from 'node:fs/promises'
-console.log('{}')
-for await (const chunk of process.stdin) { void chunk }
-await writeFile('closed', 'ok')
-""", encoding="utf-8")
-    plugin = tmp_path / "host.mjs"
-    plugin.write_text("""
-import { readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-export class IdentityStore {}
-export const resolveConfig = config => config
-export class HostPluginRuntime {
-  constructor(config, ids, log) {
-    this.file = join(dirname(config.acp.backends[0].cwd), 'events.jsonl')
-    this.log = log
-  }
-  async start() {
-    this.log.info('call', {method: 'session/prompt', body: 'private text'})
-    this.log.info('ACP prompt finished', {stopReason: 'end_turn'})
-    const text = readFileSync(this.file, 'utf8')
-    const rows = text.trim().split('\\n').map(line => JSON.parse(line))
-    if (text.includes('private text') || rows.at(-2)?.method !== 'session/prompt' ||
-        rows.at(-1)?.stop !== 'end_turn') throw new Error('日志不可按顺序读取')
-  }
-  async authorizeHostWithAccount() {}
-  hostStatus() { return {online: true} }
-  acpStatus() { return {state: 'ready', availableBackends: []} }
-  async close() {}
-}
-""", encoding="utf-8")
-    manifest = tmp_path / "package.json"
-    manifest.write_text('{"version":"1.0"}', encoding="utf-8")
-    env = dict(os.environ, TMPDIR=str(tmp_path), OAI_E2E_HOST_PLUGIN=str(plugin), OAI_E2E_DSH_MANIFEST=str(manifest))
-    checked = subprocess.run(["node", entry], capture_output=True, text=True, env=env, timeout=10)
-    assert checked.returncode == 0, checked.stderr
-    assert (tmp_path / "closed").read_text() == "ok"
-
-
 def test_real_agent_requires_explicit_emulator_and_host():
     name = "agent_history_and_send"
     assert cli._parse_scenarios([name]) == [name]

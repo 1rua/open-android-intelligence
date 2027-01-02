@@ -9,28 +9,51 @@ import { createInterface } from 'node:readline'
 import { setTimeout as wait } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+import { codexLogRow, prepareCodexHome, seedCodex } from './real_codex_host.mjs'
+
 const repo = fileURLToPath(new URL('../../', import.meta.url))
 const plugin = process.env.OAI_E2E_HOST_PLUGIN
 const manifest = process.env.OAI_E2E_DSH_MANIFEST
 if (!plugin || !manifest) throw new Error('需指定官方 Host 插件入口和 DSH 清单')
+const codexCommands = process.argv[2] === '--codex-commands'
+const root = await mkdtemp(join(tmpdir(), 'oai-host-'))
+const localModel = codexCommands ? await prepareCodexHome(root) : undefined
 const { HostPluginRuntime, IdentityStore, resolveConfig } = await import(pathToFileURL(resolve(plugin)))
 const version = JSON.parse(await readFile(resolve(manifest), 'utf8')).version
 process.env.DSH_REMOTE_HARNESS_VERSION = version
-const root = await mkdtemp(join(tmpdir(), 'oai-host-'))
 const name = 'OAI' + root.slice(-6)
 const events = join(root, 'events.jsonl')
+await writeFile(events, '', { mode: 0o600 })
 const running = []
+
+function legacyLogRow(event, { method, code, stopReason } = {}) {
+  if (event === 'ACP prompt finished' || code || method) return { method, code, stop: stopReason }
+}
 
 function logger(host) {
   // 仅保留操作名、时间和结果。不要将事件载荷、凭据或会话文本写入验收日志。
+  const select = codexCommands ? codexLogRow : legacyLogRow
   const log = (event, data) => {
-    const end = event === 'ACP prompt finished'
-    if (!end && !data?.code && !data?.method) return
-    const row = { at: Date.now(), host, method: data?.method, code: data?.code, stop: data?.stopReason }
+    const row = select(event, data)
+    if (!row) return
     // 测试驱动在下一步按字节位置核对请求，回调返回时必须已经能读到完整记录。
-    appendFileSync(events, JSON.stringify(row) + '\n', { mode: 0o600 })
+    appendFileSync(events, JSON.stringify({ at: Date.now(), host, ...row }) + '\n', { mode: 0o600 })
   }
   return { debug: log, info: log, warn: log, error: log }
+}
+
+async function hostReady(host) {
+  const helperReady = codexCommands ? () => host.codexStatus().available : () => host.acpStatus().state === 'ready'
+  const deadline = Date.now() + 60_000
+  while (!host.hostStatus().online || !helperReady()) {
+    if (codexCommands && host.codexStatus().state === 'unavailable') {
+      throw new Error('原生 Codex 应用服务器不可用')
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(host.hostStatus().online ? '等待电脑上的验收助手就绪超时' : '等待验收电脑上线超时')
+    }
+    await wait(400)
+  }
 }
 
 async function boot({ origin, account, password }, deviceName, agents) {
@@ -40,18 +63,21 @@ async function boot({ origin, account, password }, deviceName, agents) {
   const backends = ids.map(id => ({ id, enabled: agents.includes(id), cwd }))
   const config = resolveConfig({
     serverUrl: origin, deviceName, acp: { enabled: true, backends }, forceRelay: true,
+    ...(codexCommands ? { codex: { enabled: true } } : {}),
     terminal: { enabled: false }, modelShare: { enabled: false },
   })
   const directory = await mkdtemp(join(root, 'identity-'))
   const host = new HostPluginRuntime(config, new IdentityStore({ directory, role: 'host' }), logger(deviceName))
   running.push(host)
-  await host.start()
-  await host.authorizeHostWithAccount(account, password)
-  const deadline = Date.now() + 60_000
-  while (!host.hostStatus().online || host.acpStatus().state !== 'ready') {
-    if (Date.now() >= deadline) throw new Error('等待验收电脑上线超时')
-    await wait(400)
+  try {
+    await host.start()
+    await host.authorizeHostWithAccount(account, password)
+  } catch (failure) {
+    if (!codexCommands) throw failure
+    throw new Error('无法启动原生 Codex Host 或授权独立测试账号')
   }
+  await hostReady(host)
+  if (codexCommands) return seedCodex(host, cwd, deviceName)
   for (const backend of host.acpStatus().availableBackends) {
     await host.acpCall({ method: 'dsh/workspaceCreate', params: { backend, path: cwd, title: deviceName } })
   }
@@ -90,16 +116,31 @@ try {
   ])
   const { origin, account, password } = JSON.parse(line)
   const credentials = { origin, account, password }
-  await boot(credentials, name, ['pi', 'opencode', 'antigravity', 'hermes'])
-  await boot(credentials, name + 'B', ['pi'])
+  let codexSeed = {}
+  if (codexCommands) {
+    codexSeed = await boot(credentials, name, ['codex'])
+  } else {
+    await boot(credentials, name, ['pi', 'opencode', 'antigravity', 'hermes'])
+    await boot(credentials, name + 'B', ['pi'])
+  }
   const output = join(root, 'factory.json')
-  await writeFile(output, JSON.stringify({ ...credentials, host: name, events }), { mode: 0o600 })
+  await writeFile(output, JSON.stringify({ ...credentials, ...codexSeed, host: name, events }), { mode: 0o600 })
   console.log('OAI_E2E_REAL_CONFIG=' + output)
   console.log('输入 q 停止验收服务')
   await Promise.race([finished, stopped.then(() => { throw new Error('验收服务意外退出') })])
 } finally {
   input.close()
+  localModel?.close()
   const results = await Promise.allSettled(running.map(async host => host.close()))
-  await stopServer()
-  if (results.some(result => result.status === 'rejected')) throw new Error('验收电脑未正常关闭')
+  // 清理出错时只输出固定诊断，保留原先的启动或执行错误。
+  if (results.some(result => result.status === 'rejected')) {
+    console.error('验收电脑未正常关闭')
+    process.exitCode = 1
+  }
+  try {
+    await stopServer()
+  } catch {
+    console.error('验收服务未正常退出')
+    process.exitCode = 1
+  }
 }

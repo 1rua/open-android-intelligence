@@ -1,5 +1,4 @@
 package com.openandroidintelligence.mobile
-
 import android.app.Application
 import android.content.SharedPreferences
 import com.openandroidintelligence.conversation.data.remote.RemoteModelSelection
@@ -26,7 +25,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-
 /** 只替换认证通道的宿主应答，走真实工作台、加密镜像与三种载体。 */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
@@ -410,6 +408,7 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         withTimeout(TEST_TIMEOUT) { sent.await() }
     }
     private suspend fun verifyFirstMessage(backend: String, session: String, creation: String, prompt: String) {
+        if (backend == "codex") connection.primaryCapabilities += "codex.commands.v1"
         connection.chatReply = { method, args -> reply(backend, method, args) }
         openPrimary(backend, session)
         val controller = requireNotNull(runtime.controller.value)
@@ -477,6 +476,7 @@ class RemoteDraftSessionTest : RemoteRuntimeRedesignTestSupport() {
         "thread/start" -> obj("thread" to obj("id" to created, "cwd" to "/codex", "updatedAt" to 1, "createdAt" to 1))
         "session/prompt", "turn/start" -> obj("accepted" to true, "generationId" to "turn").also { sent.complete(Unit) }
         "commands/list" -> obj("items" to listOf(obj("name" to "inspect")))
+        "dsh/skills" -> obj("names" to listOf("inspect"), "truncated" to false)
         "skills/list" -> obj("skills" to listOf(obj("name" to "inspect")))
         "dsh/sessionCommands" -> obj("commands" to listOf(obj("name" to "inspect"), obj("name" to "\$inspect")))
         else -> modelReply(backend, method, args)

@@ -44,11 +44,14 @@ class SmartWait:
         default_timeout: float = 12.0,
         poll_interval: float = 0.25,
         stability_px: int = 2,
+        *,
+        include_layout_on_timeout: bool = True,
     ) -> None:
         self.driver = driver
         self.default_timeout = float(default_timeout)
         self.poll_interval = float(poll_interval)
         self.stability_px = int(stability_px)
+        self.include_layout_on_timeout = include_layout_on_timeout
 
     def _is_stable(
         self, prev_center: tuple[int, int] | None, current: SemanticNode
@@ -87,7 +90,7 @@ class SmartWait:
                 raise SmartWaitTimeoutError(
                     locator_desc=description,
                     timeout=effective_timeout,
-                    last_layout_summary=format_pruned_summary(last_roots),
+                    last_layout_summary=format_pruned_summary(last_roots) if self.include_layout_on_timeout else "",
                 )
             self._sleep_step(deadline)
 

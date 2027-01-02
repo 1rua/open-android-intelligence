@@ -195,6 +195,7 @@ fun WorkbenchScreen(
         header = header, olderHistoryNotice = olderHistoryNotice, emptyTimelineMessage = "发送消息开始对话",
     )
     WorkbenchResponsiveHost(hostParams, availableWidthOverride, modifier)
+    WorkbenchCommandResult(controller)
 }
 
 internal data class WorkbenchHostParams(

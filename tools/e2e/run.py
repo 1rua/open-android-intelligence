@@ -29,6 +29,7 @@ from tools.e2e.core import (
     resolve_repo_root,
     write_html_report,
 )
+from tools.e2e.real_codex_commands import CODEX_COMMANDS
 from tools.e2e.scenario_failure import ScenarioCleanup, ScenarioFailure, print_failure_traceback, record_failure
 from tools.e2e.scenarios import SCENARIOS
 from tools.e2e.streaming import STREAMING, run_streaming
@@ -36,6 +37,7 @@ from tools.e2e.streaming import STREAMING, run_streaming
 REAL_SCENARIOS = (
     "agent_history_and_send", "agent_session_controls", "agent_foreground_recovery",
     "agent_switch_during_disconnect", "agent_message_identity", "agent_send_failure",
+    CODEX_COMMANDS,
 )
 
 
@@ -301,6 +303,10 @@ def validate_real_run(parser: argparse.ArgumentParser, args: argparse.Namespace,
         parser.error("真实会话场景须单独指定 --auth-mode real-host，禁止回退到模拟后端")
     if not re.fullmatch(r"emulator-[0-9]+", args.device or "") or args.avd or args.clear_app_state is not None:
         parser.error("请明确指定专用模拟器，不允许清理现有应用数据")
+    if CODEX_COMMANDS in scenario_names and args.agent != "codex":
+        parser.error("Codex 命令场景须使用 --agent codex")
+    if CODEX_COMMANDS in scenario_names and args.record:
+        parser.error("Codex 命令场景只保留脱敏计数，请关闭录屏")
     history = "agent_history_and_send" in scenario_names
     if args.rounds is None:
         args.rounds = 2 if history else 1

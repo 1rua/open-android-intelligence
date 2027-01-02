@@ -1,0 +1,16 @@
+<resources>
+    <!-- 命令说明与技能目录状态 -->
+    <string name="conv_menu_unsupported">This computer does not offer skill lookup. Update DSH Remote or type a skill manually.</string>
+    <string name="conv_menu_needs_session">Skills will be available after the first message in this directory.</string>
+    <string name="conv_menu_empty">No skills are enabled in this directory.</string>
+    <string name="conv_menu_failed">Could not load skills (%1$s)</string>
+    <string name="conv_menu_partial">The computer returned a partial skill list.</string>
+    <string name="conv_menu_status">Show session status, model and permissions</string>
+    <string name="conv_menu_permission">View permissions or enter a preset to switch</string>
+    <string name="conv_menu_fork">Fork this conversation and keep the original</string>
+    <string name="conv_menu_goal">View or set a goal, or use get, pause, resume or clear</string>
+    <string name="conv_menu_diff">Show uncommitted changes</string>
+    <string name="conv_menu_compact">Compact the conversation context</string>
+    <string name="conv_menu_review">Review uncommitted changes</string>
+    <string name="conv_menu_skills">List skills enabled in this directory</string>
+</resources>

@@ -94,6 +94,7 @@ data class FailedDraftCreationSummary(
     val errorCode: String,
     val targetFolderId: String? = null,
     val retrying: Boolean = false,
+    val restoreOnly: Boolean = false,
 )
 
 data class WorkbenchUiState(

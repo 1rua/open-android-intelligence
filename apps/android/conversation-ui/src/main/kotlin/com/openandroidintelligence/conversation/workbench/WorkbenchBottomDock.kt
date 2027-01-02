@@ -222,7 +222,7 @@ private fun FailedDraftCreationRow(
             TextButton(onClick = onRestore, enabled = canRestore && !item.retrying) {
                 Text(stringResource(UiR.string.conv_composer_delivery_restore))
             }
-            TextButton(onClick = onRetry, enabled = canRetry && !item.retrying) {
+            if (!item.restoreOnly) TextButton(onClick = onRetry, enabled = canRetry && !item.retrying) {
                 Text(stringResource(UiR.string.conv_composer_delivery_retry))
             }
         }

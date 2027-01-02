@@ -1,0 +1,16 @@
+<resources>
+    <!-- 命令说明与技能目录状态 -->
+    <string name="conv_menu_unsupported">当前电脑未提供技能查询，请更新 DSH Remote。仍可手动输入技能</string>
+    <string name="conv_menu_needs_session">当前目录还没有可查询的会话，首发后可查看技能</string>
+    <string name="conv_menu_empty">当前目录没有已启用的技能</string>
+    <string name="conv_menu_failed">技能读取失败（%1$s）</string>
+    <string name="conv_menu_partial">电脑只返回了部分技能</string>
+    <string name="conv_menu_status">查看会话状态、模型和权限</string>
+    <string name="conv_menu_permission">查看权限，或输入权限预设进行切换</string>
+    <string name="conv_menu_fork">创建会话分支并保留原会话</string>
+    <string name="conv_menu_goal">查看或设置目标，可用 get、pause、resume、clear</string>
+    <string name="conv_menu_diff">查看工作区未提交的改动</string>
+    <string name="conv_menu_compact">压缩当前会话的上下文</string>
+    <string name="conv_menu_review">审查工作区未提交的改动</string>
+    <string name="conv_menu_skills">查看当前目录已启用的技能</string>
+</resources>

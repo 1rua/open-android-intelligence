@@ -2,7 +2,11 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
+import com.openandroidintelligence.conversation.ports.AgentCommandResult
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.conversation.ports.CommandTrigger
+import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.conversation.ports.SkillAvailability
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.conversation.remote.SessionCapability
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
@@ -15,6 +19,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -29,10 +34,45 @@ internal class RemoteRepositoryCommands(
     private val carrier = repository.carrier
     private val metadata = repository.metadata
     private val lastCommands = mutableMapOf<String, AgentCommandCatalog>()
+    private class DraftLookup(val thread: String?)
+    @Volatile private var codexLookup: DraftLookup? = null
     private val draftHistoryLock = Mutex()
     private var draftHistory: Pair<String, JsonValue>? = null
     private var emptyDraftCommandRow: String? = null
     private var emptyDraftModelRow: String? = null
+
+    override fun handlesCommand(text: String) = carrier is CodexSessionCarrier && isCodexCommand(text)
+    override fun commandMatcher(): (String) -> Boolean = if (carrier is CodexSessionCarrier) ::isCodexCommand else { _ -> false }
+
+    override fun commandError(text: String): String? {
+        if (carrier !is CodexSessionCarrier || !isCodexCommand(text)) return null
+        if (codexCommandName(text) !in carrier.commandNames()) return "COMMAND_UNSUPPORTED"
+        return codexArgumentError(text)
+    }
+
+    // 工作台和助理共享读取结果，写操作只接受发起界面仍然选中的会话。
+    fun forSurface(selected: () -> String?) = object : AgentCommandCatalogRepository by this {
+        override suspend fun get(gatewayId: String, languageCode: String) = get(gatewayId, languageCode, selected())
+        override suspend fun execute(conversationId: String, text: String) = executeFor(conversationId, text, selected)
+    }
+
+    override suspend fun execute(conversationId: String, text: String) = executeFor(conversationId, text, activeConversationId)
+
+    private suspend fun executeFor(conversationId: String, text: String, selected: () -> String?): AgentCommandResult {
+        repository.current()
+        if (carrier !is CodexSessionCarrier || codexCommandName(text) !in carrier.commandNames()) {
+            throw RemoteSessionException("COMMAND_UNSUPPORTED", deliveryOutcome = RemoteDeliveryOutcome.NOT_SENT)
+        }
+        return try {
+            carrier.executeCodexCommand(repository, RemoteLocalIds.decode(conversationId), text) { selected() == conversationId }
+        } catch (failure: RemoteSessionException) {
+            // 准备阶段的拒绝不能说明命令本身不可用。
+            if (failure.deliveryOutcome != RemoteDeliveryOutcome.NOT_SENT) {
+                carrier.rememberUnsupported(codexCommandName(text), failure.code)
+            }
+            throw failure
+        }
+    }
 
     override suspend fun get(gatewayId: String, languageCode: String) =
         get(gatewayId, languageCode, activeConversationId())
@@ -40,6 +80,11 @@ internal class RemoteRepositoryCommands(
     override suspend fun get(gatewayId: String, languageCode: String, conversationId: String?): AgentCommandCatalog {
         repository.current()
         if (conversationId == null) return draftCatalog()
+        if (carrier is CodexSessionCarrier) {
+            if (!contains(conversationId)) return RemoteCommandCatalog.empty
+            val thread = RemoteLocalIds.decode(conversationId)
+            return codexDirectory(carrier, thread)
+        }
         if (carrier is AcpSessionCarrier && !contains(conversationId)) return RemoteCommandCatalog.empty
         val fetched = carrier.commands(RemoteLocalIds.decode(conversationId)) ?: RemoteCommandCatalog.empty
         return merge(conversationId, fetched).also(metadata::rememberCommands)
@@ -63,7 +108,38 @@ internal class RemoteRepositoryCommands(
 
     private fun AgentCommandCatalog.hasSlash() = commands.any { it.trigger == CommandTrigger.SLASH }
 
+    private suspend fun codexDirectory(codex: CodexSessionCarrier, thread: String?): AgentCommandCatalog {
+        val catalog = codex.commands(thread)
+        repository.current()
+        if (thread != null && codex.belongsToDirectory(thread, repository.workspace.path)) {
+            metadata.rememberCommands(catalog)
+        }
+        return catalog
+    }
+
+    private fun codexDraftThread(codex: CodexSessionCarrier, page: RemoteSessionPage? = repository.firstSessionPage.value) =
+        page?.items.orEmpty().filter {
+            !it.archived && codex.belongsToDirectory(it.id, repository.workspace.path)
+        }.maxByOrNull { it.updatedAt }?.id
+
+    private suspend fun codexDraft(codex: CodexSessionCarrier): AgentCommandCatalog {
+        val page = repository.firstSessionPage.value
+        val lookup = DraftLookup(codexDraftThread(codex, page))
+        codexLookup = lookup
+        if (page != null || "/skills" !in codex.commandNames()) return codexDirectory(codex, lookup.thread)
+        // 工作台首次同步尚无结果时允许独立重试，只读首页，不能替换工作台正在同步的快照。
+        val fetched = remoteOperation { codex.sessions(repository.workspace, PageRequest()) }.getOrElse { failure ->
+            repository.current()
+            val code = failure.conversationFailure()?.code ?: throw failure
+            return codex.commands(null).copy(skillAvailability = SkillAvailability.FAILED, skillFailure = code)
+        }
+        repository.current()
+        val thread = codexDraftThread(codex, repository.firstSessionPage.value ?: fetched)
+        return codexDirectory(codex, thread)
+    }
+
     private suspend fun draftCatalog(retrySlash: Boolean = false): AgentCommandCatalog {
+        if (carrier is CodexSessionCarrier) return codexDraft(carrier)
         val cached = metadata.commands.value
         if (cached != null && (!retrySlash || cached.hasSlash())) return cached
         // 工作台异步读取目录。让出点击调用栈，同时将失败交给发起读取的草稿展示和重试。
@@ -83,7 +159,6 @@ internal class RemoteRepositoryCommands(
     private suspend fun readDraftCommands(row: RemoteSessionRow?, cached: AgentCommandCatalog?): AgentCommandCatalog = when {
         carrier is AcpSessionCarrier -> readAcpDraftCommands(row, cached)
         row != null -> merge(RemoteLocalIds.encode(row.id), carrier.commands(row.id) ?: RemoteCommandCatalog.empty)
-        carrier is CodexSessionCarrier -> carrier.workspaceSkills(repository.workspace.path)
         else -> carrier.commands(null) ?: RemoteCommandCatalog.empty
     }
 
@@ -163,11 +238,28 @@ internal class RemoteRepositoryCommands(
         RemoteCommandCatalog.merge(live, lastCommands[id] ?: fetched)
     }
 
+    // 草稿可能早于会话首页。绑定完成后按目录补读，旧页的结果不投递给新目标。
+    private fun observeCodexDraft(codex: CodexSessionCarrier) = flow {
+        repository.firstSessionPage.filterNotNull().map { codexDraftThread(codex) }
+            .distinctUntilChanged().collect { thread ->
+                // 首次查询负责当前页，订阅只补读换页后变化的参考会话。
+                val before = codexLookup ?: return@collect
+                if (before.thread == thread || !repository.canPrewarmDraft()) return@collect
+                val lookup = DraftLookup(thread)
+                codexLookup = lookup
+                val catalog = codexDirectory(codex, thread)
+                if (codexLookup === lookup && repository.canPrewarmDraft() && codexDraftThread(codex) == thread) emit(catalog)
+            }
+    }
+
+    private fun observeDraft() = when (carrier) {
+        is CodexSessionCarrier -> observeCodexDraft(carrier)
+        else -> metadata.commands.filterNotNull().filter { repository.isCurrent() }
+    }
+
     override fun observe(gatewayId: String, conversationId: String?): Flow<AgentCommandCatalog> {
         if (!repository.isCurrent()) return emptyFlow()
-        if (conversationId == null) {
-            return metadata.commands.filterNotNull().filter { repository.isCurrent() }
-        }
+        if (conversationId == null) return observeDraft()
         val live = announcements.map { it[conversationId] }.distinctUntilChanged()
         if (carrier !is AcpSessionCarrier) return live.filterNotNull()
         if (!contains(conversationId)) return emptyFlow()

@@ -136,6 +136,11 @@ internal class WorkbenchSession(
     val timelineReplies = WorkbenchTimelineReplies(mirrored, timelineEvents, authoritativeMessageIds) { mutableState.value.pendingBatch }
     val streamPresentations = mutableMapOf<String, MessageStreamPresentation>()
     @Volatile var threadEpoch = 0L
+        set(value) {
+            // 两个不同的空白页会话号都为空，按页面代次隔离回执。
+            if (field != value) commandFeedback.value = null
+            field = value
+        }
     val historyWindow = WorkbenchHistoryWindow()
     var openingHistoryEpoch: Long? = null
     var unverifiedRecentHistoryEpoch: Long? = null
@@ -237,6 +242,7 @@ internal class WorkbenchSession(
     @Volatile var activeThreadId: String? = null
         set(value) {
             if (field != null && field != value) readingProgress.requestFlush()
+            if (field != value) commandFeedback.value = null
             field = value
         }
 
@@ -246,6 +252,9 @@ internal class WorkbenchSession(
     var catalogEventRevision = 0L
     var catalogLoadJob: Job? = null
     var catalogEventJob: Job? = null
+    val pendingCommands = mutableMapOf<Long, String?>()
+    val commandFeedback = MutableStateFlow<CommandFeedback?>(null)
+    var commandConnectionRevision = 0L
 
     /** 单份旧草稿暂不展示；初始化刷新不能用空白页把它覆盖。 */
     var deferredThreadCheckpoint: WorkbenchCheckpoint? = null
