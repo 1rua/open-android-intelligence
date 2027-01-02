@@ -44,6 +44,8 @@ internal data class DraftSubmission(
     val creationClientId: String? = null,
     /** 点击发送时固化的句中点选命令/技能快照，防止后续编辑或合批丢失命令身份。 */
     val selectedCommand: SelectedDraftCommand? = null,
+    /** 正文卡片的回答是独立的普通消息，不能解析成命令或与输入栏草稿合并。 */
+    val replyQuestion: Boolean = false,
 )
 
 /** 判断该提交是否仍归属于当前页面上下文，防止两份空白草稿互串状态。 */

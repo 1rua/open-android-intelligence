@@ -20,6 +20,7 @@ sealed interface RemoteQuestionUpdate {
         val managedByProjection: Boolean = false,
         /** 已核对会话归属的原生轮次。 */
         val turnId: String? = null,
+        val nativeCallId: String? = null,
     ) : RemoteQuestionUpdate
 
     data class Ended(

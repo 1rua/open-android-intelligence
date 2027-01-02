@@ -5,6 +5,7 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.UUID
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.filter
 
 /** 一条已认证连接的不可变归属；切换目标必须创建新连接或代际。 */
 data class RemoteRpcConnectionScope(
@@ -22,6 +23,31 @@ data class RemoteRpcConnectionScope(
 }
 
 data class RemoteRpcEvent(val event: String, val data: JsonValue)
+
+/** 只匹配认证外层的流标识。部分后端也会通过会话别名交付同一流。 */
+class RemoteStreamRoute(prefix: String, private val streamId: String, private val sessionStreamId: String?) {
+    private val frame = "$prefix.frame"
+    val closed = "$prefix.stream.closed"
+
+    fun accepts(event: RemoteRpcEvent): Boolean {
+        if (event.event != frame && event.event != closed) return false
+        val raw = (event.data as? JsonValue.JObject)?.fields?.firstOrNull { it.first == "streamId" }?.second
+        val id = (raw as? JsonValue.JString)?.value ?: return false
+        return id == streamId || id == sessionStreamId
+    }
+}
+
+/** 包装通道可能显式替换事件源。只对仍由认证连接持有的事件源提前分流。 */
+internal class RoutedRpcEvents(
+    all: Flow<RemoteRpcEvent>,
+    val subscribe: (RemoteStreamRoute) -> Flow<RemoteRpcEvent>,
+) : Flow<RemoteRpcEvent> by all
+
+fun RemoteRpcChannel.streamEvents(route: RemoteStreamRoute): Flow<RemoteRpcEvent> =
+    when (val source = events) {
+        is RoutedRpcEvents -> source.subscribe(route)
+        else -> source.filter(route::accepts)
+    }
 
 /** 原始 Remote RPC；各后端适配器自行管理其真实 stream.open/close 语义。 */
 interface RemoteRpcChannel {

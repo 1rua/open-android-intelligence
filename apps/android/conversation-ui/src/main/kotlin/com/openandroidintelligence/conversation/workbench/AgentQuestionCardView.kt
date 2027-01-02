@@ -220,25 +220,21 @@ private fun questionTitle(card: AgentQuestionCard, showForm: Boolean): String? {
 
 @Composable
 private fun AnswerSummary(card: AgentQuestionCard) {
-    val summary = remember(card.form, card.answers) {
-        val answerById = card.answers.associateBy { it.questionId }
-        card.form.questions.mapNotNull { question ->
-            val answer = answerById[question.id] ?: return@mapNotNull null
-            val optionTitles = question.options.filter { it.id in answer.selectedOptionIds }.map { it.title }
-            val customText = answer.customText?.takeUnless(String::isBlank)?.let {
-                if (question.isSecret) SECRET_ANSWER_MASK else it
-            }
-            (optionTitles + listOfNotNull(customText))
-                .joinToString(" · ").takeUnless(String::isBlank)
-        }.joinToString("\n")
+    val answers = remember(card.answers) { card.answers.associateBy { it.questionId } }
+    val title = questionTitle(card, showForm = false)
+    card.form.questions.forEachIndexed { index, question ->
+        val answer = answers[question.id] ?: return@forEachIndexed
+        // 外部恢复的历史卡也不能把敏感选项标题或自定义内容带入摘要。
+        val text = if (question.isSecret) SECRET_ANSWER_MASK else {
+            val options = question.options.filter { it.id in answer.selectedOptionIds }.map { it.title }
+            (options + listOfNotNull(answer.customText?.takeUnless(String::isBlank))).joinToString(" · ")
+        }
+        if (text.isBlank()) return@forEachIndexed
+        if (index != 0 || question.prompt != title) {
+            Text(question.prompt, style = MaterialTheme.typography.bodyMedium)
+        }
+        Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
-    if (summary.isNotBlank()) Text(
-        text = summary,
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        maxLines = 2,
-        overflow = TextOverflow.Ellipsis,
-    )
 }
 
 @Composable
@@ -386,7 +382,7 @@ private fun questionDeadlineReached(deadlineAtMillis: Long?): Boolean {
 }
 
 private fun questionStatus(card: AgentQuestionCard, expired: Boolean, actionsAvailable: Boolean): Int = when (card.state) {
-    AgentQuestionState.PENDING -> pendingStatus(card, expired, actionsAvailable)
+    AgentQuestionState.PENDING -> pendingQuestionLabel(card, expired, actionsAvailable)
     AgentQuestionState.SUBMITTING -> UiR.string.agent_question_submitting
     AgentQuestionState.RECEIVED -> UiR.string.agent_question_received
     AgentQuestionState.CONFIRMING -> UiR.string.agent_question_confirming
@@ -394,6 +390,13 @@ private fun questionStatus(card: AgentQuestionCard, expired: Boolean, actionsAva
     AgentQuestionState.ANSWERED -> UiR.string.agent_question_answered
     AgentQuestionState.CANCELLED -> UiR.string.agent_question_cancelled
     AgentQuestionState.CLOSED -> UiR.string.agent_question_closed
+}
+
+private fun pendingQuestionLabel(card: AgentQuestionCard, expired: Boolean, actionsAvailable: Boolean): Int = when {
+    !card.id.value.startsWith(REPLY_QUESTION_PREFIX) -> pendingStatus(card, expired, actionsAvailable)
+    !card.canSubmit -> UiR.string.agent_question_reply_readonly
+    !actionsAvailable -> UiR.string.agent_question_offline
+    else -> UiR.string.agent_question_reply_message
 }
 
 private fun pendingStatus(card: AgentQuestionCard, expired: Boolean, actionsAvailable: Boolean): Int = when {

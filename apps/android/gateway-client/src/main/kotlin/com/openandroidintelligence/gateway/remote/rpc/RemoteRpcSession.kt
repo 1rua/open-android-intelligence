@@ -70,7 +70,7 @@ class RemoteRpcSession(
     private val pending = mutableMapOf<String, Pending>()
     private val sendingIds = mutableSetOf<String>()
     private val subscriberIds = AtomicLong()
-    private val subscribers = mutableSetOf<RpcReceiveQueue<RemoteRpcEvent>>()
+    private val subscribers = mutableMapOf<RpcReceiveQueue<RemoteRpcEvent>, RemoteStreamRoute?>()
     private val requests = mutableSetOf<String>()
     private var closedCode: String? = null
     private var lastEventSeq: Long? = null
@@ -78,9 +78,11 @@ class RemoteRpcSession(
     private val incoming = RpcReceiveQueue<ByteArray>(scope.generation, RpcReceiveQueue.Stage.INCOMING)
     private var messageSubscription: AutoCloseable? = null
     private var closeSubscription: AutoCloseable? = null
-    override val events: Flow<RemoteRpcEvent> = flow {
+    override val events: Flow<RemoteRpcEvent> = RoutedRpcEvents(subscribe(null), ::subscribe)
+
+    private fun subscribe(route: RemoteStreamRoute?): Flow<RemoteRpcEvent> = flow {
         val channel = RpcReceiveQueue<RemoteRpcEvent>(scope.generation, RpcReceiveQueue.Stage.SUBSCRIBER, subscriberIds.incrementAndGet())
-        synchronized(lock) { closedCode?.let { throw channelFailure(it) }; subscribers += channel }
+        synchronized(lock) { closedCode?.let { throw channelFailure(it) }; subscribers[channel] = route }
         try { channel.consume { emit(it) } } finally { synchronized(lock) { subscribers -= channel }; channel.cancel() }
     }
     init {
@@ -244,7 +246,9 @@ class RemoteRpcSession(
         }
         val event = RemoteRpcEvent(payload.requiredText("event"), payload.value("data"))
         // 订阅者可能在投递线程直接运行并更新会话投影，不能持有 RPC 锁唤醒它。
-        recipients.forEach { recipient ->
+        recipients.forEach { (recipient, route) ->
+            // 无关会话的事件不消耗本流的条数和字节预算。
+            if (route != null && !route.accepts(event)) return@forEach
             val result = recipient.offer(event, size)
             if (result == RpcReceiveQueue.Admission.EXHAUSTED) {
                 // 仅终止已经发生缺口的订阅。收包协程继续接收其他流以及分片读取的响应。
@@ -301,7 +305,7 @@ class RemoteRpcSession(
         synchronized(lock) {
             if (closedCode != null) return
             closedCode = code; pendingCopy = pending.values.toList(); pending.clear()
-            subscriberCopy = subscribers.toList(); subscribers.clear(); requests.clear()
+            subscriberCopy = subscribers.keys.toList(); subscribers.clear(); requests.clear()
         }
         GatewayLog.connectionEvent("RPC_END", scope.generation, rpcCloseReason(code, cause),
             result = "CLOSED", fields = mapOf("pending" to pendingCopy.size, "sent" to pendingCopy.count { it.sent },

@@ -112,6 +112,7 @@ internal class RemoteTimelineProjection(internal val sessionId: String, internal
 
     internal var toolTurn: String? = null
     internal val knownTools = TurnToolRecords<NativeExecutionStep>()
+    internal val lateQuestions = HarnessLateQuestions()
     internal val toolOwnerMessageId = TurnToolRecords<String>()
 
     // 决策前已显示的独立工具保留原归属，迟到的归档只更新原行。

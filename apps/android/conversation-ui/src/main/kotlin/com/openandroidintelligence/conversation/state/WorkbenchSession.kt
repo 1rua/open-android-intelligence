@@ -204,6 +204,8 @@ internal class WorkbenchSession(
 
     var eventJob: Job? = null
     var timelineJob: Job? = null
+    // 同一会话的缺口尚未补齐时，接连断流和读取超时共用恢复次数。
+    var deliveryGapAttempts = 0
     var healthJob: Job? = null
     var generationJob:Job?=null
 

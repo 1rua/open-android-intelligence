@@ -24,7 +24,7 @@ class AssistantQuestionProtocolTest {
     @Test fun `状态帧保留完整问卷和回答且丢弃其他会话投影`() {
         val pending = card.copy(retryableError = true, canCancel = true, deadlineAtMillis = 1234L)
         val answered = card.copy(id = AgentQuestionId("answered"), state = AgentQuestionState.ANSWERED,
-            canSubmit = false, answers = answer.answers, nextTurn = true)
+            canSubmit = false, answers = answer.answers, nextTurn = true, nativeCallId = "call", anchorMessageId = "record")
         val restored = decodeState(encodeState(AssistantStateDto(
             activeThread = "thread", questionNavigationEpoch = 9L,
             agentQuestions = listOf(pending, answered, card.copy(conversationId = "other")),

@@ -131,7 +131,7 @@ private fun renderFinalAnswerInBubble(
 ) {
     if (!rememberMathDiskSizesReady(entryStreaming, entry.text, finalBlocks)) return
     renderInBubble {
-        if (presentations != null) {
+        if (presentations != null || entry.replyQuestions.isNotEmpty()) {
             StreamingReplyBody(entry, presentations, finalOnly = true) { shownBlocks, presenting ->
                 MarkdownDocumentView(
                     blocks = if (shownBlocks.isNotEmpty() || presenting) shownBlocks else finalBlocks,

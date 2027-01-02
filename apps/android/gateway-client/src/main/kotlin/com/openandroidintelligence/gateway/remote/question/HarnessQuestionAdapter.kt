@@ -393,6 +393,7 @@ class HarnessQuestionAdapter(
             deadlineAtMillis = offer.deadlineAtMillis,
             respond = if (canSubmit) ({ action -> respond(question, offer, action) }) else null,
             managedByProjection = question.callId != null,
+            nativeCallId = question.callId,
         ))
     }
 

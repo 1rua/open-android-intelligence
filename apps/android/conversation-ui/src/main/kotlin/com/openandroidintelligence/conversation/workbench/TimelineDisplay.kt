@@ -88,8 +88,9 @@ class TimelineDisplayModel(
         val stepIndex = collectTimelineNativeStepIndex(entries)
         val currentTurnKeys = resolveCurrentTurnKeys(entries, generation, generationId, stepIndex)
         val lastMessageIndexByTurn = computeLastMessageIndexByTurn(entries, stepIndex)
-        val questionPositions = timelineQuestionPositions(entries, threadId, agentQuestions)
-        val items = assembleDisplayItems(entries, generation, stepIndex, currentTurnKeys, lastMessageIndexByTurn, questionPositions)
+        val questionPositions = timelineQuestionPositions(entries, threadId, agentQuestions, stepIndex)
+        val displayed = entries.withReplyQuestions(threadId, generation, questionPositions.values.flatten())
+        val items = assembleDisplayItems(displayed, generation, stepIndex, currentTurnKeys, lastMessageIndexByTurn, questionPositions)
         val withCompletionFlags = markCompletedFinalAnswers(
             items,
             activeTurnKeys = if (generation.isActiveExecution()) currentTurnKeys else emptySet(),

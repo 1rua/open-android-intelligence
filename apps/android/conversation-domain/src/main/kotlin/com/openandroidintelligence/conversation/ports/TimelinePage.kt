@@ -21,4 +21,6 @@ data class TimelinePage(
     val earlierTurnStartIds: List<String> = emptyList(),
     /** 独立于消息版本推进的可见工具事实。 */
     val executionEvents: List<VerifiedConversationEvent.ExecutionStepsUpdated> = emptyList(),
+    /** 本机镜像已收录、但属于最近窗口以外的发送消息编号。只随读取结果传递。 */
+    val olderSendMessageIds: Set<String> = emptySet(),
 )

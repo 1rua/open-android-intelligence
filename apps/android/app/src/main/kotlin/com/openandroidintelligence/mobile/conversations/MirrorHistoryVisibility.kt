@@ -39,7 +39,7 @@ internal fun retainedSnapshotRow(
     val revision = row.contentRevision
     if (revision == null) return previous?.takeIf(::isVersionedSnapshotBody)?.addingOlderTimelineEvidence(row)
     if (verifiesOldBody || !content.suppresses(revision)) return null
-    if (previous != null) return previous
+    if (previous != null) return previous.addingConfirmedQuestionAnswers(row)
     return atom?.let { row.copy(parts = it.parts, rawParts = null, bodyOrigin = it.bodyOrigin,
         contentRevision = it.contentRevision) } ?: row
 }

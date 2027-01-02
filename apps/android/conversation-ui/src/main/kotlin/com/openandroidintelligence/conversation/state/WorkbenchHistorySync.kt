@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.state
 
+import com.openandroidintelligence.conversation.model.ConversationStreamFailure
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.model.inTimelineOrder
@@ -11,8 +12,11 @@ import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -63,10 +67,39 @@ internal fun WorkbenchSession.reloadTimeline(threadId: String) {
     }
 }
 
-internal suspend fun WorkbenchSession.syncRecentHistory(request: CoroutineScope, threadId: String, remoteEpoch: Long, firstOpen: Boolean = false) {
+private val gapRetryDelays = listOf(0L, 250L, 500L)
+
+private suspend fun WorkbenchSession.readAfterGap(
+    threadId: String, epoch: Long, gap: ConversationStreamFailure?,
+): Result<TimelinePage>? {
+    if (gap == null) return readLoggedRemoteHistory(threadId, epoch)
+    val scope = scopeFactory()
+    var result: Result<TimelinePage>? = null
+    // 新缺口接替旧缺口时沿用剩余次数，已耗尽则只保留手动重试。
+    while (deliveryGapAttempts < gapRetryDelays.size && ownsLocalGap(gap, scope, epoch)) {
+        delay(gapRetryDelays[deliveryGapAttempts])
+        if (!ownsLocalGap(gap, scope, epoch)) return null
+        deliveryGapAttempts++
+        result = readLoggedRemoteHistory(threadId, epoch)
+        if (result.exceptionOrNull()?.isTemporaryGapReadFailure() != true) break
+    }
+    return result
+}
+
+private fun Throwable.isTemporaryGapReadFailure() = when (this) {
+    is RemoteRpcException -> origin == RemoteRpcFailureOrigin.LOCAL_TRANSPORT && code == "RPC_TIMEOUT"
+    is java.io.IOException -> true
+    is IllegalStateException -> message == "HISTORY_INCOMPLETE"
+    else -> false
+}
+
+internal suspend fun WorkbenchSession.syncRecentHistory(
+    request: CoroutineScope, threadId: String, remoteEpoch: Long, firstOpen: Boolean = false,
+    gap: ConversationStreamFailure? = null,
+) {
     turnFileChanges.withHistoryRead(threadId) { snapshotBaseVersion ->
         val turnRevision = generationFactRevision
-        val result = readLoggedRemoteHistory(threadId, remoteEpoch)
+        val result = readAfterGap(threadId, remoteEpoch, gap) ?: return@withHistoryRead
         if (!isCurrentTimelineRequest(request, threadId, remoteEpoch)) return@withHistoryRead
         result.fold(
             onSuccess = { page ->

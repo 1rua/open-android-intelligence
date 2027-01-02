@@ -8,6 +8,7 @@ import com.openandroidintelligence.gateway.remote.question.RemoteQuestionUpdate
 import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.channels.ReceiveChannel
@@ -38,7 +39,10 @@ private suspend fun RemoteConversationRepository.followConversation(id: String, 
     var failure: Exception? = null
     try {
         // 新会话首次建流没有断线缺口。不要让界面把初次连接误判为掉线而补读空历史。
-        if (id !in freshlyCreatedSessions) sessionFollowHealth.update { it + (id to StreamHealth.CONNECTING) }
+        // 本地队列缺口不改变连接状态，避免引发全工作台刷新与重复补读。
+        if (id !in freshlyCreatedSessions && streamFailures[id]?.isLocalDeliveryGap() != true) {
+            sessionFollowHealth.update { it + (id to StreamHealth.CONNECTING) }
+        }
         activeConversationChanged()
         failure = receiveFollow(id, follow)
     } finally {
@@ -97,6 +101,14 @@ private suspend fun RemoteConversationRepository.restorePriorStreams(id: String)
     synchronized(target) { target.priorStreams.remember(target, saved) }
 }
 
+internal fun ConversationStreamFailure.isLocalDeliveryGap() =
+    failure.origin == ConversationFailureOrigin.LOCAL && failure.code == "EVENT_DELIVERY_FAILED"
+
+private val deliveryGapIds = AtomicLong()
+
+private fun ConversationStreamFailure.withGapSequence() =
+    if (isLocalDeliveryGap()) copy(gapSequence = deliveryGapIds.incrementAndGet()) else this
+
 private fun RemoteConversationRepository.finishFollow(id: String, failure: Exception?) {
     val detail = failure?.followFailure()
     val transportFailed = failure?.isFollowTransportFailure() == true
@@ -106,6 +118,7 @@ private fun RemoteConversationRepository.finishFollow(id: String, failure: Excep
     }
     if (detail == null) streamFailures.remove(id)
     else streamFailures[id] = ConversationStreamFailure(id, detail, sessionNotice = !transportFailed, canRetry = true)
+        .withGapSequence()
     sessionFollowHealth.update { if (transportFailed) it + (id to StreamHealth.FAILED) else it - id }
     if (carrier.backend == "harness") projections[id]?.disconnectQuestionTurn()
     questions.disconnect(id)
@@ -141,7 +154,8 @@ private suspend fun RemoteConversationRepository.acceptFollowFrame(
     current()
     if (acceptFollowControl(id, frame)) return null
     if (frame.value.text("type") == "remote-stream-ready") {
-        streamFailures.remove(id)
+        // 重新订阅只能恢复之后的事件，先前缺口要等本次历史补读成功才能确认。
+        streamFailures.computeIfPresent(id) { _, detail -> detail.takeIf { it.isLocalDeliveryGap() } }
         sessionNotices.remove(id)
         follow.opened()
         sessionFollowHealth.update { it + (id to StreamHealth.LIVE) }

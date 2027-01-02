@@ -48,6 +48,26 @@ import org.robolectric.annotation.GraphicsMode
 class AgentQuestionCardViewTest {
     @get:Rule val compose = createComposeRule()
 
+    @Test fun `已确认的多题答案按题目显示完整选项和自定义内容且不泄露敏感选项`() {
+        val answered = card(
+            AgentQuestionItem("mode", "选择哪些模块？", options = listOf(
+                AgentQuestionOption("a", "界面"), AgentQuestionOption("b", "网络"),
+            ), multiple = true),
+            AgentQuestionItem("note", "还有哪些要求？"),
+            AgentQuestionItem("token", "验证信息", options = listOf(AgentQuestionOption("key", "私密选项")), isSecret = true),
+        ).copy(state = AgentQuestionState.ANSWERED, canSubmit = false, answers = listOf(
+            AgentQuestionAnswer("note", customText = "保留原始配置"),
+            AgentQuestionAnswer("token", listOf("key")),
+            AgentQuestionAnswer("mode", listOf("a", "b"), "补充文档"),
+        ))
+        render({ answered }) { _, _, _ -> error("已答题不可再次发送") }
+        compose.onNodeWithText("选择哪些模块？").assertExists()
+        compose.onNodeWithText("界面 · 网络 · 补充文档").assertExists()
+        compose.onNodeWithText("还有哪些要求？").assertExists()
+        compose.onNodeWithText("保留原始配置").assertExists()
+        compose.onNodeWithText("私密选项", substring = true).assertDoesNotExist()
+    }
+
     @Test fun `每题有效才能提交且单选与自定义互斥`() {
         val longLabel = "保持当前设置。根据本轮任务要求，使用已有内容和当前目录，不需要更改其他设置。".repeat(6)
         val details = "选项详情支持完整换行。".repeat(12)

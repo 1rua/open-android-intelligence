@@ -7,10 +7,11 @@ import com.openandroidintelligence.conversation.model.ReplyPhase
 import com.openandroidintelligence.conversation.model.ToolCallPairing
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.gateway.remote.question.withoutSecretQuestionOutput
 import com.openandroidintelligence.gateway.schema.JsonValue
 
 internal fun mergeExecutionStep(existing: NativeExecutionStep, incoming: NativeExecutionStep): NativeExecutionStep {
-    val merged = existing.mergeWith(incoming)
+    val merged = existing.mergeWith(incoming).withoutSecretQuestionOutput()
     // Codex 的空 changes 数组是明确的预览撤回；其他工具的缺省列表仍沿用通用合并规则。
     return if (incoming.toolName == "fileChange" && incoming.arguments == "[]" &&
         (!ToolCallPairing.isTerminalStatus(existing.status) || ToolCallPairing.isTerminalStatus(incoming.status))

@@ -196,13 +196,16 @@ internal fun EncryptedConversationMirror.projectHistorySlice(id: String, slice: 
     val storedIds by lazy { JsonFields.strings(documents.readTimelineIndex(id), "recordIndex").toHashSet() }
     val legacy = legacySent(id).filter { it.id in ids || recent && it.id !in storedIds }
     val generations = rows.mapNotNullTo(mutableSetOf()) { it.generationId } + page.turnFileChanges.keys
-    val atoms = loadSendAtoms(id).filter { atom ->
+    val (atoms, outside) = loadSendAtoms(id).partition { atom ->
         atom.messageId in ids || rows.any(atom::matchesTimelineIdentity) ||
             atom.generationId in generations || recent && atom.messageId !in storedIds
     }
     val projected = projectTimelineRows(id, page, legacy, atoms, turnFileChanges.read(id, generations), indexedWindow = true)
         .withExecutionEvents(id, recent)
-    return projected.withVisibleTurnStarts(slice.ids)
+    val result = projected.withVisibleTurnStarts(slice.ids)
+    if (!recent || page.nextCursor == null || outside.isEmpty()) return result
+    // 只传递索引已确认的旧消息编号，避免工作台重新补出旧页提问或额外读取旧页正文。
+    return result.copy(olderSendMessageIds = outside.mapNotNullTo(hashSetOf()) { it.messageId })
 }
 
 private fun EncryptedConversationMirror.readWindowRows(id: String, ids: List<String>) = readLocalTimelineRecord(true) {

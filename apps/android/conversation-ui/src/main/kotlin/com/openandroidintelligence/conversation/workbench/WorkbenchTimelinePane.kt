@@ -486,6 +486,7 @@ private fun WorkbenchTimelineListItem(
             onOpenAttachmentPreview = openPreview,
             onOpenFileDiff = openFileDiff,
             questionActionsAvailable = config.state.isOnline,
+            replyActionsAvailable = config.state.canSendReplyAnswer,
             onQuestionAction = { conversationId, questionId, action ->
                 config.controller.submitQuestionAction(conversationId, config.state.timelineRequestEpoch, questionId, action)
             },

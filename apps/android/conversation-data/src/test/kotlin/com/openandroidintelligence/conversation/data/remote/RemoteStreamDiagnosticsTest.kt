@@ -70,6 +70,42 @@ class RemoteStreamDiagnosticsTest {
         }
     }
 
+    @Test fun 同连接另一个会话的高频事件不能挤断等待分片的会话() = runTest {
+        val host = RemoteStreamTestHost()
+        val rpc = RemoteRpcSession(identity, emptySet(), host, backgroundScope)
+        val carrier = CodexSessionCarrier(rpc)
+        val first = obj("method" to "fixture-first")
+        val last = obj("method" to "fixture-last")
+        val received = backgroundScope.async {
+            runCatching { carrier.follow("fixture-thread").first { it == last } }
+        }
+        runCurrent()
+        val other = backgroundScope.launch { carrier.follow("fixture-other").collect {} }
+        try {
+            runCurrent()
+            host.offerTransfer(first)
+            runCurrent()
+            // 原会话等待大帧，后续少量正文仍应在取回后按序交付。
+            repeat(24) {
+                host.offerReply("fixture-reply-$it")
+                runCurrent()
+            }
+            repeat(300) {
+                host.offerFrame(first, "fixture-other")
+                runCurrent()
+            }
+            host.completeTransfer(first)
+            host.offerFrame(last, "fixture-thread")
+            runCurrent()
+            assertTrue(received.isCompleted)
+            assertEquals(last, received.await().getOrThrow())
+        } finally {
+            other.cancel()
+            received.cancel()
+            rpc.close()
+        }
+    }
+
     @Test fun `下游仍未接收时记录流发送等待并在恢复后结束`() = runTest {
         val host = RemoteStreamTestHost()
         val rpc = RemoteRpcSession(identity, emptySet(), host, backgroundScope)
@@ -224,6 +260,51 @@ class RemoteStreamDiagnosticsTest {
         }
     }
 
+    @Test fun 第一次补读期间再次积压会通知每个窗口并保留新缺口() = runTest {
+        val host = RemoteStreamTestHost()
+        val rpc = RemoteRpcSession(identity, emptySet(), host, backgroundScope)
+        val carrier = CodexSessionCarrier(rpc)
+        val local = RemoteLocalIds.encode("fixture-thread")
+        var held = CompletableDeferred<Unit>()
+        val repository = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { local },
+            onEvent = { _, _ -> held.await() })
+        val surface = repository.openSurface { local }
+        suspend fun overflow(batch: String) {
+            held = CompletableDeferred()
+            repeat(420) {
+                host.offerFrame(host.replyFrame("$batch-$it"), "fixture-thread")
+                runCurrent()
+            }
+            held.complete(Unit)
+            runCurrent()
+        }
+        try {
+            repository.timeline(local, PageRequest())
+            overflow("first")
+            val first = requireNotNull(repository.streamFailureDetail.first())
+            assertEquals("EVENT_DELIVERY_FAILED", first.failure.code)
+            host.holdHistory = CompletableDeferred()
+            val reading = backgroundScope.async { repository.timeline(local, PageRequest()) }
+            runCurrent()
+            assertFalse(reading.isCompleted)
+            overflow("second")
+            host.holdHistory?.complete(Unit)
+            reading.await()
+            val second = requireNotNull(repository.streamFailureDetail.first())
+            assertEquals("EVENT_DELIVERY_FAILED", second.failure.code)
+            assertNotEquals(first, second)
+            assertEquals(second, surface.streamFailureDetail.first())
+            surface.timeline(local, PageRequest())
+            assertNull(repository.streamFailureDetail.first())
+        } finally {
+            held.complete(Unit)
+            host.holdHistory?.complete(Unit)
+            surface.close()
+            repository.close()
+            rpc.close()
+        }
+    }
+
     @Test fun 回放在慢日志阈值前压满队列也能关联界面和仓储阻塞() = runTest {
         val host = RemoteStreamTestHost()
         val rpc = RemoteRpcSession(identity, emptySet(), host, backgroundScope)
@@ -248,11 +329,7 @@ class RemoteStreamDiagnosticsTest {
                     host.offerReply("fixture-reply-$it")
                     runCurrent()
                 }
-                val full = logs.events("RPC_QUEUE").single { it.text("result") == "FULL" }
-                assertEquals("SUBSCRIBER", full.text("reason"))
-                assertEquals(1L, full.number("repositoryConsume"))
-                assertEquals(1L, full.number("repositorySend"))
-                assertEquals(1L, full.number("carrierSend"))
+                verifySubscriberBacklog(logs)
                 assertTrue(logs.raw.none { "fixture-" in it })
                 assertEquals(1, carrier.workspaces().size)
 
@@ -261,8 +338,11 @@ class RemoteStreamDiagnosticsTest {
                 val failure = requireNotNull(repository.streamFailureDetail.first())
                 assertEquals("EVENT_DELIVERY_FAILED", failure.failure.code)
                 assertTrue("同一连接上的历史请求可以重建订阅", failure.canRetry)
-                repository.timeline(local, PageRequest())
+                // 重开订阅只能接收之后的新帧，读回遗漏的历史前仍需保留重试入口。
+                verifyRejectedHistory(host, repository, local)
                 assertNotEquals(originalStream, host.streamId("fixture-thread"))
+                assertEquals(failure, repository.streamFailureDetail.first())
+                repository.timeline(local, PageRequest())
                 assertNull(repository.streamFailureDetail.first())
                 host.offerFrame(host.replyFrame("fixture-resumed"), "fixture-thread")
                 runCurrent()
@@ -274,6 +354,21 @@ class RemoteStreamDiagnosticsTest {
                 rpc.close()
             }
         }
+    }
+
+    private fun verifySubscriberBacklog(logs: ConnectionLogs) {
+        val full = logs.events("RPC_QUEUE").single { it.text("result") == "FULL" }
+        assertEquals("SUBSCRIBER", full.text("reason"))
+        assertEquals(1L, full.number("repositoryConsume"))
+        assertEquals(1L, full.number("repositorySend"))
+        assertEquals(1L, full.number("carrierSend"))
+    }
+
+    private suspend fun verifyRejectedHistory(host: RemoteStreamTestHost, repository: RemoteConversationRepository, local: String) {
+        host.rejectHistory = true
+        val rejected = runCatching { repository.timeline(local, PageRequest()) }.exceptionOrNull()
+        assertEquals("HISTORY_UNAVAILABLE", (rejected as RemoteRpcException).code)
+        host.rejectHistory = false
     }
 
     @Test fun 分片读取完成后关闭应答迟到仍按序交付后续帧() = runTest {

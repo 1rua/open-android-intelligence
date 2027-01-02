@@ -138,6 +138,12 @@ internal fun StreamingReplyBody(
     val mountedBatch = remember(registry, displayKey) { frame?.batchId ?: 0L }
     val prefix = frame?.text ?: entry.text
     val displayed = prefix.drop(sourceStart)
+    if (entry.replyQuestions.isNotEmpty() && entry.text.startsWith(prefix)) {
+        ReplyQuestionBody(entry, sourceStart, displayed, modifier.onGloballyPositioned { layout ->
+            registry?.recordVisibleReply(entry, sourceStart, displayed, layout)
+        })
+        return
+    }
     val (document, renderFrame) = rememberParsedPresentation(displayed, frame)
     // 已消费完源文仍需等待最后一次 Markdown 解析真正上屏，之后才结束光标。
     val active = hasLiveContent(frame, document.sourceText != displayed)

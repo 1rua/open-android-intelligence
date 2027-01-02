@@ -72,6 +72,8 @@ data class TimelineEntry(
     val endsExecutionSegment: Boolean = false,
     /** 临时用户回显所处归档边界：若归档用户行序号不大于此值，则为新一轮提问，禁止误合并。 */
     val sentAfterSequence: Long? = null,
+    /** 由展示层从助手正文提取，不写回原始消息。 */
+    val replyQuestions: List<com.openandroidintelligence.conversation.workbench.ReplyQuestion> = emptyList(),
 ) {
     /** 是否包含原生或统一时间线中的工具调用步骤。 */
     val hasExecutionSteps: Boolean
@@ -208,6 +210,7 @@ data class WorkbenchUiState(
     val canSend: Boolean get() = (isOnline || (localSendRecoveryActive && activeThreadId != null)) && composerReady &&
         (draft.isNotBlank() || attachments.any(::isEditableAttachment))
     val canRetryLocalRecovery: Boolean get() = isOnline && composerReady
+    val canSendReplyAnswer: Boolean get() = isOnline && composerReady && !(creatingThread && creationSourceThreadId == activeThreadId)
     val activeThreadArchived: Boolean get() = (threads as? Loadable.Ready)?.value?.any { it.id.value == activeThreadId && it.archived } == true
 }
 

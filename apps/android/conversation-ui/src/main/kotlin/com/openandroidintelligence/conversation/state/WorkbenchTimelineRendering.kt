@@ -101,7 +101,8 @@ internal fun WorkbenchSession.renderTimeline(
     submissionClients: Set<String>? = null,
 ): List<TimelineEntry> {
     val atoms = activeThreadId?.let(::atomsFor).orEmpty()
-    val activeAtoms = (submissionClients?.mapNotNull(atoms::get) ?: atoms.values.toList()).map { atom ->
+    val visibleAtoms = submissionClients?.mapNotNull(atoms::get) ?: atoms.values.filterNot { historyWindow.defersSubmission(it, mirrored) }
+    val activeAtoms = visibleAtoms.map { atom ->
         val key = atom.conversationId.value to atom.clientMessageId.value
         messageGenerations[key]?.let { atom.copy(generationId = it.id) } ?: atom
     }
@@ -110,7 +111,7 @@ internal fun WorkbenchSession.renderTimeline(
     val mergedMessages = ContextInjectionFilter.projectTimeline(mergeLocalSendAtoms(messageFacts, activeAtoms, complete))
         .map { it.withoutReturnedAttachments(atoms[it.clientMessageId?.value]) }
     val mirroredEntries = visibleEntries(mergedMessages, pendingDeliveries)
-    val settled = settledClientIds(activeThreadId, messages = messageFacts, atoms = activeAtoms)
+    val settled = settledClientIds(activeThreadId, messages = messageFacts, atoms = atoms.values)
     val failedClients = activeAtoms.filter { it.lacksAcceptanceAfterFailure }.map { it.clientMessageId.value }
     val unconfirmedPending = remainingSubmissions(pendingBatch, mergedMessages, submissionClients, settled + failedClients)
     val rawList = mirroredEntries + unconfirmedPending + activeAtoms.mapNotNull { it.submissionDiagnostic() }
