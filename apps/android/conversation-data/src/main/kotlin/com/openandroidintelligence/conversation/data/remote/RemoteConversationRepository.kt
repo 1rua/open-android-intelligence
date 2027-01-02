@@ -262,10 +262,7 @@ class RemoteConversationRepository(
         val capabilities get() = repository.carrier.capabilities
         internal fun isSelected(id: String) = !closed && activeThread() == id
 
-        val commandCatalog: AgentCommandCatalogRepository = object : AgentCommandCatalogRepository by repository.commandCatalog {
-            override suspend fun get(gatewayId: String, languageCode: String): AgentCommandCatalog =
-                repository.commandCatalog.get(gatewayId, languageCode, activeThread())
-        }
+        val commandCatalog = repository.commands.forSurface { if (closed) null else activeThread() }
 
         fun activeConversationChanged() {
             var selected: String? = null

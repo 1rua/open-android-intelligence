@@ -1,0 +1,25 @@
+<resources>
+    <!-- 只展示电脑确认的会话信息，缺少的字段单独标明。 -->
+    <string name="conv_command_missing">Not reported</string>
+    <string name="conv_command_status">Status: %1$s\nModel: %2$s\nPermissions: %3$s</string>
+    <string name="conv_command_permission">Current permissions: %1$s</string>
+    <string name="conv_command_fork">Created branch %1$s. You are still in the original conversation.</string>
+    <string name="conv_command_goal">Status: %1$s\nGoal: %2$s</string>
+    <string name="conv_command_goal_cleared">Goal cleared</string>
+    <string name="conv_command_no_goal">This conversation has no goal.</string>
+    <string name="conv_command_no_diff">No uncommitted changes in this workspace.</string>
+    <string name="conv_command_not_git">This workspace is outside a Git repository.</string>
+    <string name="conv_command_binary_diff">Only binary files changed. No text diff is available.</string>
+    <string name="conv_command_review_started">Started reviewing workspace changes.</string>
+    <string name="conv_command_compact_started">Started compacting the conversation context.</string>
+    <string name="conv_command_truncated">The computer returned partial results.\n\n%1$s</string>
+
+    <!-- 未确认的操作不自动重发，其他失败保留具体原因。 -->
+    <string name="conv_command_outcome_unknown">The computer has not confirmed the outcome. Check whether the command ran before trying again.</string>
+    <string name="conv_command_unsupported">This connection does not support the command.</string>
+    <string name="conv_command_invalid_argument">Check the command arguments and try again.</string>
+    <string name="conv_command_attachments">Commands cannot include attachments. Remove them or send a separate message.</string>
+    <string name="conv_command_busy">Wait for the current task to finish.</string>
+    <string name="conv_command_permission_unconfirmed">The computer did not confirm the change. Check the current permissions.</string>
+    <string name="conv_command_failed">Command failed (%1$s)</string>
+</resources>

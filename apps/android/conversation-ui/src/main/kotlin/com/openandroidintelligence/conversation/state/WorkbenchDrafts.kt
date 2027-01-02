@@ -124,14 +124,10 @@ internal fun WorkbenchSession.enqueueDraft(delivery: com.openandroidintelligence
         return null
     }
     val current = mutableState.value
-    if (!current.historyHydrated) {
-        update { it.copy(notice=WorkbenchNotices.Loading) }
-        return null
-    }
-    if (!current.canSend) return null
-    if (creationBlocksActiveThread()) {
-        // 等待创建时禁止将消息发回原会话。
-        update { it.copy(notice = "CONVERSATION_CREATING:SEND_BLOCKED") }
+    if (!canSubmitComposer(current)) return null
+    // 已由远端认领的命令走专用通路，不产生模型消息、标题或重发记录。
+    if (catalogRepository.handlesCommand(current.draft)) {
+        executeRemoteCommand(current)
         return null
     }
     val draftAttachments = current.editableAttachments
@@ -141,6 +137,20 @@ internal fun WorkbenchSession.enqueueDraft(delivery: com.openandroidintelligence
     val frozen = selection.copy(recoveryTarget = recoveryTarget)
     acceptDraft(frozen, current.generation, draftAttachments, clickedAt)
     return frozen.clientMessageId
+}
+
+private fun WorkbenchSession.canSubmitComposer(current: WorkbenchUiState): Boolean {
+    if (!current.historyHydrated) {
+        update { it.copy(notice = WorkbenchNotices.Loading) }
+        return false
+    }
+    if (!current.canSend) return false
+    // 等待创建时禁止将消息或命令发回原会话。
+    if (creationBlocksActiveThread()) {
+        update { it.copy(notice = "CONVERSATION_CREATING:SEND_BLOCKED") }
+        return false
+    }
+    return true
 }
 
 private fun WorkbenchSession.localRecoveryTargetForClick(delivery: MessageDeliveryMode): RecoverySendTarget? {

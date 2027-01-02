@@ -73,7 +73,7 @@ internal fun WorkbenchSession.publishFrozenDraft(
 }
 
 /** 点击发送时固化空白草稿代次与目标文件夹，避免晚到附件借用后续草稿。 */
-private fun WorkbenchSession.freezePendingDraft(
+internal fun WorkbenchSession.freezePendingDraft(
     frozen: DraftSubmission, localEntry: TimelineEntry?, generation: GenerationState,
 ): DraftSubmission {
     val isNewDraft = frozen.conversationId == null && frozen.isolatedThreadEpoch == null

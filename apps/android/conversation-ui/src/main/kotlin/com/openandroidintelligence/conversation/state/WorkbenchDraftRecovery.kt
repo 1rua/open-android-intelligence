@@ -135,6 +135,7 @@ internal fun WorkbenchSession.failedDraftCreationSummaries(activeThreadId: Strin
             errorCode = failed.errorCode,
             targetFolderId = failed.submission.draftTargetFolderId,
             retrying = failed.retrying,
+            restoreOnly = catalogRepository.handlesCommand(failed.submission.text),
         )
     }
 }
@@ -200,6 +201,8 @@ internal fun WorkbenchSession.retryFailedDraftCreation(clientId: String) {
     if (!canRetryFailedDraftCreation()) return
     val failed = failedDraftCreations[clientId] ?: return
     if (failed.retrying || failed.submission.conversationId in deletedThreads) return
+    // 命令原稿只能取回输入框，禁止由普通消息的重发通路派发。
+    if (catalogRepository.handlesCommand(failed.submission.text)) return
     val creationId = failed.creationClientId ?: newCreationClientId()
     failedDraftCreations[clientId] = failed.copy(retrying = true, creationClientId = creationId)
     val submission = failed.submission.copy(

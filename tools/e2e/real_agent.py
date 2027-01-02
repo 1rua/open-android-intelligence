@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import time
@@ -12,16 +11,15 @@ from urllib.parse import urlsplit
 
 from tools.e2e import real_controls
 from tools.e2e.core import (
-    DEFAULT_APK_REL_PATH,
     BySemantics,
     E2ERuntimeContext,
     IsolatedAuthEndpoint,
     SmartWait,
     find_nodes,
 )
-from tools.e2e.core.layout_pruner import prune_layout_xml
 from tools.e2e.pages import ChatScreen, HomeScreen, OnboardingScreen
-from tools.e2e.real_recording import RealRecordingDevice
+from tools.e2e.real_codex_commands import CODEX_COMMANDS, exercise_codex_commands
+from tools.e2e.real_recording import CodexCommandDevice, RealDevice
 
 
 def real_endpoint():
@@ -284,40 +282,6 @@ class RealChat(ChatScreen):
         raise AssertionError("未找到本次发送的会话，禁止打开其他记录")
 
 
-class RealDevice(RealRecordingDevice):
-    """同一场景复用界面采集连接，保持语义定位和连续两次稳定才操作。"""
-
-    def verify_package(self):
-        from tools.e2e.core.device_apps import DEFAULT_APP_PACKAGE
-
-        apk = self.repo_root / DEFAULT_APK_REL_PATH
-        digest = hashlib.sha256(apk.read_bytes()).hexdigest()
-        installed = self._run(["shell", "pm", "path", DEFAULT_APP_PACKAGE]).stdout.splitlines()
-        path = next(row.removeprefix("package:") for row in installed if row.endswith("/base.apk"))
-        actual = self._run(["shell", "sha256sum", path]).stdout.split()[0]
-        if digest != actual:
-            raise AssertionError("设备上安装的应用与本工作树构建的 APK 不一致")
-        return actual
-
-    def is_stopped(self):
-        from tools.e2e.core.device_apps import DEFAULT_APP_PACKAGE
-
-        result = self._run(["shell", "dumpsys", "activity", "activities", DEFAULT_APP_PACKAGE])
-        return "state=STOPPED" in result.stdout or "mState=STOPPED" in result.stdout
-
-    def connect_ui(self):
-        import uiautomator2
-
-        self.ui = uiautomator2.connect(self.serial)
-        if not self.ui.info["screenOn"]:
-            self.ui.screen_on()
-            self._run(["shell", "wm", "dismiss-keyguard"])
-
-    def dump_semantics(self):
-        self.rotate_recording()
-        return prune_layout_xml(self.ui.dump_hierarchy(root_in_active=True))
-
-
 def background_cycle(chat, lock):
     driver = chat.ctx.driver
     pid = driver.foreground_process()
@@ -436,11 +400,13 @@ def exercise_chat(chat, args, scenario_name):
 
 
 def run_real_agent(args, evidence, report_dir, scenario_name, repo_root):
-    driver = RealDevice(serial=args.device, repo_root=repo_root)
+    device_type = CodexCommandDevice if scenario_name == CODEX_COMMANDS else RealDevice
+    driver = device_type(serial=args.device, repo_root=repo_root)
     with driver.exclusive_session():
         driver.ready_user()
         driver.connect_ui()
-        evidence.driver = driver
+        if scenario_name != CODEX_COMMANDS:
+            evidence.driver = driver
         report_dir.mkdir(parents=True, exist_ok=True)
         video = report_dir / "screen.webm" if args.record else None
         return exercise_agent(driver, args, evidence, report_dir, scenario_name, video)
@@ -450,10 +416,14 @@ def exercise_agent(driver, args, evidence, report_dir, scenario_name, video):
     auth, config = real_endpoint()
     evidence.add_secret(auth.fixture_token)
     evidence.add_secret(auth.fixture_account)
+    codex = scenario_name == CODEX_COMMANDS
+    if codex and not (config.get("codex_thread") and config.get("codex_skill")):
+        raise ValueError("请使用专用 `--codex-commands` Host 配置")
     port = urlsplit(auth.origin).port
     with driver.acceptance_reverse_tcp(port):
         context = E2ERuntimeContext(
-            driver=driver, wait=SmartWait(driver, poll_interval=0.12), evidence=evidence, auth=auth,
+            driver=driver, wait=SmartWait(driver, poll_interval=0.12, include_layout_on_timeout=not codex),
+            evidence=evidence, auth=auth,
             repo_root=driver.repo_root, report_dir=report_dir, clear_app_state=False,
         )
         digest = driver.verify_package()
@@ -461,6 +431,12 @@ def exercise_agent(driver, args, evidence, report_dir, scenario_name, video):
         chat = RealChat(context)
         chat.events = Path(config["events"])
         chat.host = auth.host_name
+        if codex:
+            offset = chat.events.stat().st_size
+            chat.connect(args.agent)
+            with driver.require_same_process():
+                exercise_codex_commands(chat, config["codex_thread"], config["codex_skill"], offset)
+            return auth
         chat.connect(args.agent)
         with driver.require_same_process():
             if scenario_name == "agent_foreground_recovery":

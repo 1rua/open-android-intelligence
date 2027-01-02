@@ -139,9 +139,34 @@ data class AgentCommand(
     val description: String,
     val argumentHint: String? = null,
     val trigger: CommandTrigger = if (command.startsWith("$")) CommandTrigger.SKILL else CommandTrigger.SLASH,
+    val remoteAction: Boolean = false,
 )
 
-data class AgentCommandCatalog(val version: CatalogVersion, val commands: List<AgentCommand>)
+/** 一类目录读取失败时，另一类仍可独立展示。 */
+enum class SkillAvailability { UNSUPPORTED, NEEDS_SESSION, EMPTY, FAILED }
+
+data class AgentCommandCatalog(
+    val version: CatalogVersion,
+    val commands: List<AgentCommand>,
+    val skillAvailability: SkillAvailability? = null,
+    val skillsTruncated: Boolean = false,
+    val skillFailure: String? = null,
+)
+
+enum class AgentCommandResultKind {
+    STATUS, PERMISSION, FORK, GOAL, GOAL_CLEARED, NO_GOAL, DIFF, NO_DIFF, NOT_GIT, BINARY_DIFF,
+    REVIEW_STARTED, COMPACT_STARTED, SKILLS,
+}
+
+/** 状态与目标按字段交付，正文可以包含任意换行。 */
+data class AgentCommandResult(
+    val kind: AgentCommandResultKind,
+    val detail: String = "",
+    val truncated: Boolean = false,
+    val status: String = "",
+    val model: String = "",
+    val permission: String = "",
+)
 
 data class MirrorScope(
     val profileId: String,
@@ -208,6 +233,13 @@ private suspend fun ConversationRepository.readConversationPages(scope: Conversa
 }
 
 interface AgentCommandCatalogRepository {
+    /** 由载体认领的控制命令必须走专用接口，不能混为普通消息。 */
+    fun handlesCommand(text: String): Boolean = false
+    fun commandError(text: String): String? = null
+    fun commandMatcher(): (String) -> Boolean = ::handlesCommand
+
+    suspend fun execute(conversationId: String, text: String): AgentCommandResult = error("COMMAND_UNSUPPORTED")
+
     suspend fun get(gatewayId: String, languageCode: String): AgentCommandCatalog
 
     suspend fun get(gatewayId: String, languageCode: String, conversationId: String?): AgentCommandCatalog =

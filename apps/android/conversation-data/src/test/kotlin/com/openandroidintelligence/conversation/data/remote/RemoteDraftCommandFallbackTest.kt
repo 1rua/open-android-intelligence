@@ -107,16 +107,22 @@ class RemoteDraftCommandFallbackTest : RemoteRepositoryFixture() {
         }
     }
 
-    @Test fun `无缓存 Codex 草稿在旧宿主缺少技能扩展时返回空目录`() = runTest {
-        for (code in listOf("METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND")) {
-            verifyCatalog("codex", "skills/list", code, emptyList())
+    @Test fun `无缓存旧版 Codex 草稿不依赖会话首页也能列出基础操作`() = runTest {
+        val work = RemoteWorkspace(AgentEndpoint(key("work", "codex"), "work"), "/work")
+        val host = object : RemoteRpcChannel by RepositoryTestCarrier(work).channel {
+            override val capabilities = setOf("codex.appserver.v1")
         }
+        val repo = RemoteConversationRepository(CodexSessionCarrier(host), work, backgroundScope, { null })
+        try {
+            val commands = repo.commandCatalog.forInput("work", "zh-CN", null).commands
+            assertEquals(listOf("/permission", "/status", "/fork", "/goal"), commands.map { it.command })
+        } finally { repo.close() }
     }
 
     @Test fun `无缓存 Harness 草稿保留旧宿主仍支持的命令或技能`() = runTest {
         for (code in listOf("METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND")) {
-            verifyCatalog("harness", "skills/list", code, listOf("/check"))
-            verifyCatalog("harness", "commands/list", code, listOf("\$inspect"))
+            verifyCatalog("skills/list", code, listOf("/check"))
+            verifyCatalog("commands/list", code, listOf("\$inspect"))
         }
     }
 
@@ -249,8 +255,8 @@ class RemoteDraftCommandFallbackTest : RemoteRepositoryFixture() {
         }
     }
 
-    private suspend fun TestScope.verifyCatalog(backend: String, missing: String, missingCode: String, expected: List<String>) {
-        val workspace = RemoteWorkspace(AgentEndpoint(key("work", backend), "work"), "/work")
+    private suspend fun TestScope.verifyCatalog(missing: String, missingCode: String, expected: List<String>) {
+        val workspace = RemoteWorkspace(AgentEndpoint(key("work", "harness"), "work"), "/work")
         var failure = "AUTH_REQUIRED"
         val host = object : RemoteRpcChannel by RepositoryTestCarrier(workspace).channel {
             override val capabilities = setOf("harness.remote.v3", "codex.appserver.v1")
@@ -264,7 +270,7 @@ class RemoteDraftCommandFallbackTest : RemoteRepositoryFixture() {
                 throw RemoteRpcException(failure, outcome)
             }
         }
-        val carrier = if (backend == "codex") CodexSessionCarrier(host) else HarnessSessionCarrier(host)
+        val carrier = HarnessSessionCarrier(host)
         val repo = RemoteConversationRepository(carrier, workspace, backgroundScope, { null })
         try {
             repo.firstSessionPage.value = RemoteSessionPage(listOf(RemoteSessionRow("own", "", 0, 1)))

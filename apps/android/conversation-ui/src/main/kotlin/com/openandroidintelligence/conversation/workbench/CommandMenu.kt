@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.ListItem
+import androidx.compose.ui.platform.testTag
+import com.openandroidintelligence.conversation.ports.SkillAvailability
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -122,16 +124,14 @@ fun CommandAutocompletePopup(
         resolveCommands(catalogState)
     }
     val missingSlash = catalogState is Loadable.Ready && commands.missingSlashCommands(query)
-    val catalogStatus = when (catalogState) {
-        Loadable.Idle -> stringResource(UiR.string.conv_command_menu_catalog_idle)
-        Loadable.Loading -> stringResource(UiR.string.conv_command_menu_catalog_loading)
-        Loadable.Empty -> stringResource(UiR.string.conv_command_menu_catalog_empty)
-        is Loadable.Failed -> stringResource(UiR.string.conv_command_menu_catalog_failed, catalogState.code)
-        is Loadable.Ready -> if (missingSlash) stringResource(UiR.string.conv_command_menu_no_match) else null
+    val skills = (catalogState as? Loadable.Ready)?.value?.takeIf {
+        activeCommandToken(query)?.kind == CommandTriggerKind.SKILL
     }
-    val retryAvailable = missingSlash || catalogState is Loadable.Empty || (catalogState as? Loadable.Failed)?.retryable == true
+    val catalogStatus = commandStatus(catalogState, missingSlash, skills)
+    val retryAvailable = canRetryCatalog(catalogState, missingSlash, skills)
     CommandAutocompletePopup(
         commands = commands,
+        partialSkills = skills?.skillsTruncated == true,
         query = query,
         onSelect = onSelect,
         modifier = modifier,
@@ -154,6 +154,7 @@ fun CommandAutocompletePopup(
     catalogStatus: String? = null,
     onRetry: (() -> Unit)? = null,
     retryAvailable: Boolean = false,
+    partialSkills: Boolean = false,
 ) {
     val reduced = LocalMotionPolicy.current.isReduced
     var dismissedLocally by remember { mutableStateOf(false) }
@@ -185,6 +186,7 @@ fun CommandAutocompletePopup(
             CommandAutocompletePopupContent(
                 catalogStatus = catalogStatus,
                 matchedCommands = matchedCommands,
+                partialSkills = partialSkills,
                 retryAvailable = retryAvailable,
                 onRetry = onRetry,
                 onSelect = { selectedCmd ->
@@ -230,6 +232,7 @@ private fun commandMenuExitTransition(reduced: Boolean, risePx: Int): ExitTransi
 private fun CommandAutocompletePopupContent(
     catalogStatus: String?,
     matchedCommands: List<AgentCommand>,
+    partialSkills: Boolean,
     retryAvailable: Boolean,
     onRetry: (() -> Unit)?,
     onSelect: (String) -> Unit,
@@ -257,6 +260,7 @@ private fun CommandAutocompletePopupContent(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
             ) {
+                if (partialSkills) item { Text(stringResource(UiR.string.conv_menu_partial)) }
                 items(matchedCommands, key = { it.command }) { command ->
                     CommandItemRow(command = command, onSelect = onSelect)
                 }
@@ -296,12 +300,13 @@ fun CommandItemRow(
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val description = if (command.remoteAction) actionDescription(command.command) else command.description
     ListItem(
         onClick = { onSelect(command.command) },
-        modifier = modifier.fillMaxWidth().heightIn(min = Dimensions.MinimumTouchTarget)
+        modifier = modifier.testTag("chat-command-item:${command.command}").fillMaxWidth().heightIn(min = Dimensions.MinimumTouchTarget)
             .semantics { role = Role.Button },
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-        supportingContent = { Text(command.description) },
+        supportingContent = if (description.isBlank()) null else ({ Text(description) }),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -321,7 +326,47 @@ fun CommandItemRow(
     }
 }
 
-/** 目录只负责发现与填入；原始命令的含义始终由 Agent 解释。向后兼容包装。 */
+private fun canRetryCatalog(state: Loadable<*>, missingSlash: Boolean, skills: AgentCommandCatalog?) =
+    missingSlash || state is Loadable.Empty || (state as? Loadable.Failed)?.retryable == true ||
+        skills?.skillAvailability in setOf(SkillAvailability.EMPTY, SkillAvailability.FAILED)
+
+@Composable
+private fun commandStatus(state: Loadable<*>, missingSlash: Boolean, skills: AgentCommandCatalog?): String? =
+    when (state) {
+        Loadable.Idle -> stringResource(UiR.string.conv_command_menu_catalog_idle)
+        Loadable.Loading -> stringResource(UiR.string.conv_command_menu_catalog_loading)
+        Loadable.Empty -> stringResource(UiR.string.conv_command_menu_catalog_empty)
+        is Loadable.Failed -> stringResource(UiR.string.conv_command_menu_catalog_failed, state.code)
+        is Loadable.Ready -> when {
+            missingSlash -> stringResource(UiR.string.conv_command_menu_no_match)
+            skills != null -> skillMessage(skills)
+            else -> null
+        }
+    }
+
+@Composable
+private fun skillMessage(catalog: AgentCommandCatalog): String? = when (catalog.skillAvailability) {
+    SkillAvailability.UNSUPPORTED -> stringResource(UiR.string.conv_menu_unsupported)
+    SkillAvailability.NEEDS_SESSION -> stringResource(UiR.string.conv_menu_needs_session)
+    SkillAvailability.EMPTY -> stringResource(UiR.string.conv_menu_empty)
+    SkillAvailability.FAILED -> stringResource(UiR.string.conv_menu_failed, catalog.skillFailure.orEmpty())
+    null -> null
+}
+
+@Composable
+private fun actionDescription(command: String): String = when (command) {
+    "/status" -> stringResource(UiR.string.conv_menu_status)
+    "/permission" -> stringResource(UiR.string.conv_menu_permission)
+    "/fork" -> stringResource(UiR.string.conv_menu_fork)
+    "/goal" -> stringResource(UiR.string.conv_menu_goal)
+    "/diff" -> stringResource(UiR.string.conv_menu_diff)
+    "/compact" -> stringResource(UiR.string.conv_menu_compact)
+    "/review" -> stringResource(UiR.string.conv_menu_review)
+    "/skills" -> stringResource(UiR.string.conv_menu_skills)
+    else -> ""
+}
+
+/** 兼容已有的列表入口。 */
 @Composable
 fun CommandMenu(
     catalogState: Loadable<AgentCommandCatalog>,

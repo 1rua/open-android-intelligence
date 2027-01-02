@@ -368,7 +368,16 @@ class HotSwappableCommandCatalogRepository(
     private var delegate: AgentCommandCatalogRepository? = null
     private val delegateFlow = MutableStateFlow<AgentCommandCatalogRepository?>(null)
 
+    // 断线时仍须识别控制命令，防止恢复队列把它当成普通消息重发。
+    @Volatile private var commandMatcher: (String) -> Boolean = { false }
+    override fun commandError(text: String) = delegate?.commandError(text)
+    override fun handlesCommand(text: String) = commandMatcher(text)
+
+    override suspend fun execute(conversationId: String, text: String): AgentCommandResult =
+        (delegate ?: throw offlineFailureFactory()).execute(conversationId, text)
+
     fun attach(repository: AgentCommandCatalogRepository) {
+        commandMatcher = repository.commandMatcher()
         delegate = repository
         delegateFlow.value = repository
     }

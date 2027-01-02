@@ -1,5 +1,6 @@
 """真实助手可能需要几分钟才能返回。长时间等待仍保留原请求和每一段录屏。"""
 
+import hashlib
 import re
 import sys
 import time
@@ -7,7 +8,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from subprocess import TimeoutExpired
 
-from tools.e2e.core import E2EDeviceError
+from tools.e2e.core import DEFAULT_APK_REL_PATH, E2EDeviceError, prune_layout_xml
 from tools.e2e.core.device_apps import DEFAULT_APP_PACKAGE
 from tools.e2e.streaming import StreamingDevice, verify_recording
 
@@ -119,3 +120,43 @@ class RealRecordingDevice(StreamingDevice):
                 self._rotate = None
         for part in parts:
             verify_recording(part)
+
+
+class RealDevice(RealRecordingDevice):
+    """同一场景复用界面采集连接，保持语义定位和连续两次稳定才操作。"""
+
+    def verify_package(self):
+        from tools.e2e.core.device_apps import DEFAULT_APP_PACKAGE
+
+        apk = self.repo_root / DEFAULT_APK_REL_PATH
+        digest = hashlib.sha256(apk.read_bytes()).hexdigest()
+        installed = self._run(["shell", "pm", "path", DEFAULT_APP_PACKAGE]).stdout.splitlines()
+        path = next(row.removeprefix("package:") for row in installed if row.endswith("/base.apk"))
+        actual = self._run(["shell", "sha256sum", path]).stdout.split()[0]
+        if digest != actual:
+            raise AssertionError("设备上安装的应用与本工作树构建的 APK 不一致")
+        return actual
+
+    def is_stopped(self):
+        from tools.e2e.core.device_apps import DEFAULT_APP_PACKAGE
+
+        result = self._run(["shell", "dumpsys", "activity", "activities", DEFAULT_APP_PACKAGE])
+        return "state=STOPPED" in result.stdout or "mState=STOPPED" in result.stdout
+
+    def connect_ui(self):
+        import uiautomator2
+
+        self.ui = uiautomator2.connect(self.serial)
+        if not self.ui.info["screenOn"]:
+            self.ui.screen_on()
+            self._run(["shell", "wm", "dismiss-keyguard"])
+
+    def dump_semantics(self):
+        self.rotate_recording()
+        return prune_layout_xml(self.ui.dump_hierarchy(root_in_active=True))
+
+
+class CodexCommandDevice(RealDevice):
+    def capture_screenshot_bytes(self):
+        # 命令目录可能同时显示其他技能。保留语义断言和计数，跳过屏幕图像。
+        return b""

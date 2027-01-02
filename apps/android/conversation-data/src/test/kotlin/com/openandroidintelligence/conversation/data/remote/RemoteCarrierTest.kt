@@ -308,8 +308,8 @@ class RemoteCarrierTest {
         }
     }
 
-    @Test fun `Codex 按线程绑定技能工作目录，未知线程不猜路径`() = runTest {
-        val channel = Channel()
+    @Test fun `Codex 只传线程标识由电脑绑定技能目录`() = runTest {
+        val channel = Channel(setOf("codex.commands.v1"))
         val carrier: RemoteSessionCarrier = CodexSessionCarrier(channel)
         assertTrue(carrier.capabilities.containsAll(listOf(SessionCapability.COMMANDS, SessionCapability.SKILL_COMMANDS)))
         val requests = mutableListOf<JsonValue>()
@@ -322,10 +322,9 @@ class RemoteCarrierTest {
                     obj("data" to listOf(obj("id" to "known", "cwd" to "/project")))
                 } else obj("data" to listOf(obj("id" to "listed", "cwd" to "/nested")))
                 "thread/start" -> obj("thread" to obj("id" to "new"))
-                "skills/list" -> {
+                "dsh/skills" -> {
                     requests += args
-                    obj("data" to listOf(obj("skills" to listOf(obj("name" to "review"), obj("name" to "/lint"))),
-                        obj("skills" to listOf(obj("name" to "\$REVIEW")))))
+                    obj("names" to listOf("review", "lint", "REVIEW"), "truncated" to false)
                 }
                 else -> error("未预期的 Codex 请求")
             }
@@ -334,10 +333,9 @@ class RemoteCarrierTest {
         val listed = carrier.sessions(workspace, PageRequest()).items.single()
         val created = carrier.create(workspace)
         for (thread in listOf("known", listed.id, created.id, "unknown")) {
-            assertEquals(listOf("\$review", "\$lint"), carrier.commands(thread)?.commands?.map { it.command })
+            assertEquals(listOf("\$review", "\$lint"), carrier.commands(thread)?.commands?.filter { it.command.startsWith("$") }?.map { it.command })
         }
-        assertEquals(listOf(obj("cwds" to listOf("/project")), obj("cwds" to listOf("/nested")),
-            obj("cwds" to listOf("/project")), obj()), requests)
+        assertEquals(listOf("known", "listed", "new", "unknown").map { obj("threadId" to it) }, requests)
     }
 
     @Test fun `ACP 方法能力与主动读取使用动态后端和原生标识，错误不能影响历史`() = runTest {

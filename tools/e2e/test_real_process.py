@@ -2,7 +2,11 @@
 
 import hashlib
 import json
+import os
+import shutil
+import subprocess
 from asyncio import CancelledError
+from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 from traceback import format_exception
 from types import SimpleNamespace
@@ -10,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from tools.e2e import real_agent
+from tools.e2e import run as cli
 from tools.e2e.core import DEFAULT_APK_REL_PATH, E2EDeviceError, EvidenceRecorder
 from tools.e2e.real_recording import RealRecordingDevice
 
@@ -166,3 +171,135 @@ def test_reverse_cleanup_failure_fails_a_successful_run(monkeypatch, exercise_wi
         exercise_with_failing_reverse_cleanup(installed=True)
 
     assert "模拟的清理私密日志正文" not in "".join(format_exception(failure.value))
+
+
+HOST = """
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+export class IdentityStore {}
+export const resolveConfig = config => config
+export class HostPluginRuntime {
+  constructor(config, ids, log) {
+    this.file = join(dirname(config.acp.backends[0].cwd), 'events.jsonl')
+    this.log = log
+    this.config = config
+  }
+  async start() {
+    this.log.info('call', {method: 'session/prompt', body: 'private text'})
+    this.log.info('ACP prompt finished', {stopReason: 'end_turn'})
+    const native = this.config.codex?.enabled === true
+    if (native) this.recordCodexCalls()
+    const text = readFileSync(this.file, 'utf8')
+    const rows = text.trim().split('\\n').slice(-2).map(line => JSON.parse(line))
+    if (text.includes('private')) throw new Error('日志未脱敏')
+    if (native && (text.includes('session/prompt') || rows[0]?.method !== 'dsh/skills' ||
+        rows[0]?.result !== 'ok' || rows[1]?.method !== 'turn/start' || rows[1]?.result !== 'failed')) {
+      throw new Error('原生调用未按顺序脱敏记录')
+    }
+    if (!native && (rows[0]?.method !== 'session/prompt' || rows[1]?.stop !== 'end_turn')) {
+      throw new Error('原有 ACP 证据未保留')
+    }
+  }
+  recordCodexCalls() {
+    this.log.debug('host rpc ok', {method: 'codex.app.call', subMethod: 'dsh/skills', names: ['private skill']})
+    this.log.warn('Codex call failed', {method: 'turn/start', code: 'private failure'})
+    this.log.debug('host rpc ok', {method: 'codex.app.call', subMethod: 'private method'})
+  }
+  async authorizeHostWithAccount() {}
+  hostStatus() { return {online: true} }
+  acpStatus() { return {state: 'ready', availableBackends: []} }
+  codexStatus() { return {available: this.config.codex?.enabled === true} }
+  async codexCall({method, params}) {
+    const cwd = this.config.acp.backends[0].cwd
+    if (dirname(process.env.CODEX_HOME) !== dirname(cwd)) throw new Error('Codex 未隔离')
+    if (method === 'project/create' && params.roots[0].path === cwd) return {project: {id: 'project'}}
+    if (method === 'thread/start' && params.cwd === cwd) return {thread: {id: 'thread'}}
+    if (method === 'turn/start' && params.threadId === 'thread') {
+      this.saved = true
+      return {turn: {id: 'turn'}}
+    }
+    if (method === 'thread/name/set' && params.threadId === 'thread') {
+      this.thread = {id: params.threadId, name: params.name}
+      return {}
+    }
+    if (method === 'thread/list' && params.cwd === cwd) return {data: this.saved ? [this.thread] : []}
+    if (method === 'dsh/skills' && params.threadId === 'thread') {
+      if (process.env.CHECK_FAILURE) throw new Error('private upstream detail')
+      const skill = readFileSync(join(cwd, '.agents', 'skills', 'oai-e2e-command-check', 'SKILL.md'), 'utf8')
+      if (skill.includes('name: oai-e2e-command-check')) return {names: ['oai-e2e-command-check']}
+    }
+    throw new Error('调用了意外的 Codex 方法')
+  }
+  async close() { if (process.env.CHECK_FAILURE) throw new Error('private host detail') }
+}
+"""
+
+
+def create_isolated_host(tmp_path):
+    """用进程标准输入输出替代远程服务与已安装插件。"""
+    entry = tmp_path / "tools/e2e/real_remote_host.mjs"
+    server = tmp_path / "tools/remote-server/fixed-server.mjs"
+    entry.parent.mkdir(parents=True)
+    server.parent.mkdir()
+    for name in (entry.name, "real_codex_host.mjs"):
+        shutil.copyfile(Path(__file__).with_name(name), entry.parent / name)
+    server.write_text("""
+import { writeFile } from 'node:fs/promises'
+console.log('{}')
+for await (const chunk of process.stdin) { void chunk }
+await writeFile('closed', 'ok')
+if (process.env.CHECK_FAILURE) process.exitCode = 1
+""", encoding="utf-8")
+    plugin = tmp_path / "host.mjs"
+    plugin.write_text(HOST, encoding="utf-8")
+    manifest = tmp_path / "package.json"
+    manifest.write_text('{"version":"1.0"}', encoding="utf-8")
+    env = dict(os.environ, TMPDIR=str(tmp_path), OAI_E2E_HOST_PLUGIN=str(plugin), OAI_E2E_DSH_MANIFEST=str(manifest))
+    return entry, env
+
+
+@pytest.mark.parametrize("codex_commands", [False, True])
+def test_host_log_is_readable_before_the_next_call_and_server_shuts_down(tmp_path, codex_commands):
+    entry, env = create_isolated_host(tmp_path)
+    command = ["node", entry, *(["--codex-commands"] if codex_commands else [])]
+    checked = subprocess.run(command, input="q\n", capture_output=True, text=True, env=env, timeout=10)
+    assert checked.returncode == 0, checked.stderr
+    assert (tmp_path / "closed").read_text() == "ok"
+    if codex_commands:
+        config_path = next(line.split("=", 1)[1] for line in checked.stdout.splitlines()
+                           if line.startswith("OAI_E2E_REAL_CONFIG="))
+        config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        assert (config["codex_thread"], config["codex_skill"]) == ("thread", "oai-e2e-command-check")
+
+
+def test_codex_host_preserves_primary_failure_when_both_cleanup_steps_fail(tmp_path):
+    entry, env = create_isolated_host(tmp_path)
+    env["CHECK_FAILURE"] = "1"
+    checked = subprocess.run(["node", entry, "--codex-commands"], input="q\n", capture_output=True,
+                             text=True, env=env, timeout=10)
+    assert checked.returncode != 0
+    assert "隔离的原生 Codex 调用 dsh/skills 失败" in checked.stderr
+    assert "验收电脑未正常关闭" in checked.stderr
+    assert "验收服务未正常退出" in checked.stderr
+    assert "private" not in checked.stderr
+
+
+def test_codex_commands_rejects_other_agents_before_device_access(capsys):
+    with pytest.raises(SystemExit):
+        list(cli.run_scenarios([
+            "--scenario", "codex_commands", "--auth-mode", "real-host", "--agent", "pi",
+            "--device", "emulator-1234",
+        ]))
+    assert "--agent codex" in capsys.readouterr().err
+
+
+def test_codex_commands_rejects_recording_of_the_skill_directory(capsys, monkeypatch):
+    from tools.e2e import real_agent
+
+    monkeypatch.setattr(real_agent, "CodexCommandDevice", lambda **_: pytest.fail("已开始连接设备"))
+    with pytest.raises(SystemExit):
+        list(cli.run_scenarios([
+            "--scenario", "codex_commands", "--auth-mode", "real-host", "--agent", "codex",
+            "--device", "emulator-1234", "--record",
+        ]))
+    assert "录屏" in capsys.readouterr().err
