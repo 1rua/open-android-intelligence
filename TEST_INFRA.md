@@ -119,7 +119,7 @@ python3 tools/e2e/run.py --auth-mode real-host --device emulator-5554 \
   --agent codex --scenario codex_commands --report-dir build/reports/e2e/codex-commands
 ```
 
-验收会打开预置的原生 Codex 会话，先确认历史消息和分片传输回执。`codex.app.transfer.commit` 的外层日志没有内部方法名。打开历史时允许成功的分片传输，菜单操作期间出现此类传输则因用途无法确认而失败。
+验收会保留应用数据并冷启动测试应用，打开预置的原生 Codex 会话，先确认历史消息和分片传输回执。`codex.app.transfer.commit` 的外层日志没有内部方法名。打开历史时允许成功的分片传输，菜单操作期间出现此类传输则因用途无法确认而失败。
 
 在输入框键入 `/` 和 `$` 后分别核对候选，再用前缀筛选技能和 `/skills`，确认点选只填入草稿。手动发送 `/skills` 后核对结果中的验收技能。报告记录 `dsh/skills` 的成功次数，核对测试期间的会话创建、普通生成与 ACP 调用均为零。缺少原生技能或无法读取 Host 回执会使验收失败。此场景仅记录脱敏断言与计数，关闭截图、语义树转储和录屏。测试结束后在启动器终端输入 `q`。
 

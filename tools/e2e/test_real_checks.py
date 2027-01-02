@@ -176,6 +176,8 @@ class CommandDevice:
         self.draft = value
 
     def hide_keyboard(self):
+        if self.sent:
+            raise AssertionError("发送后再按返回键会误关命令回执")
         return False
 
     def capture_screenshot_bytes(self):

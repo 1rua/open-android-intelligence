@@ -49,9 +49,9 @@ class RealChat(ChatScreen):
     AGENTS = BySemantics(tag="drawer-agent-switcher")
     HOSTS = BySemantics(tag="drawer-host-switcher")
 
-    def connect(self, agent: str):
+    def connect(self, agent: str, *, cold: bool = False):
         driver = self.ctx.driver
-        driver.start_app(cold=False, clear_data=False)
+        driver.start_app(cold=cold, clear_data=False)
         roots = driver.dump_semantics()
         if find_nodes(roots, BySemantics(tag="session_quick_control_permission_sheet")):
             self.press_back("返回工作台")
@@ -433,7 +433,8 @@ def exercise_agent(driver, args, evidence, report_dir, scenario_name, video):
         chat.host = auth.host_name
         if codex:
             offset = chat.events.stat().st_size
-            chat.connect(args.agent)
+            # 重跑时也要读取本轮历史回执，保留账号与本地数据。
+            chat.connect(args.agent, cold=True)
             with driver.require_same_process():
                 exercise_codex_commands(chat, config["codex_thread"], config["codex_skill"], offset)
             return auth

@@ -95,10 +95,11 @@ def exercise_codex_commands(chat, thread, skill, offset=None):
     if find_nodes(chat.ctx.driver.dump_semantics(), COMMAND_RESULT):
         raise AssertionError("手动发送前已出现命令结果")
 
+    # 发送后返回键可能关闭刚到达的结果弹窗，提前收起键盘。
+    chat.ctx.driver.hide_keyboard()
     sent = chat.events.stat().st_size
     catalog_count = opening_count + assert_native_calls(chat, offset)
     chat.click(chat.COMPOSER_SEND_ENABLED, "手动发送只读命令")
-    chat.ctx.driver.hide_keyboard()
     chat.assert_visible(BySemantics(tag=COMMAND_RESULT.tag, text_contains=f"${skill}"), "看到只读命令返回的技能", timeout=25)
     sent_count = assert_native_calls(chat, sent, require_skills=True)
     assert_native_calls(chat, offset)
