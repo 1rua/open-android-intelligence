@@ -2,7 +2,6 @@
 
 import hashlib
 import re
-import sys
 import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -10,6 +9,7 @@ from subprocess import TimeoutExpired
 
 from tools.e2e.core import DEFAULT_APK_REL_PATH, E2EDeviceError, prune_layout_xml
 from tools.e2e.core.device_apps import DEFAULT_APP_PACKAGE
+from tools.e2e.device_cleanup import DeviceCleanup, report_device_failure
 from tools.e2e.streaming import StreamingDevice, verify_recording
 
 
@@ -20,17 +20,8 @@ class RealRecordingDevice(StreamingDevice):
     def acceptance_reverse_tcp(self, port):
         """场景结束后移除本次转发，并保留先发生的失败或中断。"""
         self.reverse_tcp(port, port)
-        try:
+        with DeviceCleanup("无法移除验收使用的 ADB 反向转发", lambda: self.remove_reverse_tcp(port)):
             yield
-        finally:
-            failure = sys.exception()
-            try:
-                self.remove_reverse_tcp(port)
-            except E2EDeviceError:
-                diagnostic = "无法移除验收使用的 ADB 反向转发"
-                if failure is None:
-                    raise E2EDeviceError(diagnostic) from None
-                failure.add_note(diagnostic)
 
     def foreground_process(self):
         # 只采信单个进程号或明确没有进程的返回。其他输出无法确定原进程是否退出。
@@ -63,10 +54,7 @@ class RealRecordingDevice(StreamingDevice):
             diagnostic = "设备通信失败，无法核对应用退出原因"
             summary = self.exit_summary(pid)
         except (AssertionError, E2EDeviceError, TimeoutError, TimeoutExpired):
-            # 查询失败时保留已知故障，仅补充固定的诊断文字。
-            if failure is None:
-                raise AssertionError(diagnostic) from None
-            failure.add_note(diagnostic)
+            report_device_failure(failure, diagnostic, AssertionError)
         else:
             raise AssertionError(summary) from failure
 

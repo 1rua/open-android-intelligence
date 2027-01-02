@@ -9,6 +9,7 @@ import { createInterface } from 'node:readline'
 import { setTimeout as wait } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+import { AcceptanceCleanup } from './acceptance_cleanup.mjs'
 import { codexLogRow, prepareCodexHome, seedCodex } from './real_codex_host.mjs'
 
 const repo = fileURLToPath(new URL('../../', import.meta.url))
@@ -17,14 +18,14 @@ const manifest = process.env.OAI_E2E_DSH_MANIFEST
 if (!plugin || !manifest) throw new Error('需指定官方 Host 插件入口和 DSH 清单')
 const codexCommands = process.argv[2] === '--codex-commands'
 const root = await mkdtemp(join(tmpdir(), 'oai-host-'))
-const localModel = codexCommands ? await prepareCodexHome(root) : undefined
+await using cleanup = new AcceptanceCleanup()
+if (codexCommands) await prepareCodexHome(root, cleanup)
 const { HostPluginRuntime, IdentityStore, resolveConfig } = await import(pathToFileURL(resolve(plugin)))
 const version = JSON.parse(await readFile(resolve(manifest), 'utf8')).version
 process.env.DSH_REMOTE_HARNESS_VERSION = version
 const name = 'OAI' + root.slice(-6)
 const events = join(root, 'events.jsonl')
 await writeFile(events, '', { mode: 0o600 })
-const running = []
 
 function legacyLogRow(event, { method, code, stopReason } = {}) {
   if (event === 'ACP prompt finished' || code || method) return { method, code, stop: stopReason }
@@ -87,9 +88,18 @@ async function boot({ origin, account, password }, deviceName, agents) {
 const server = spawn(process.execPath, ['--experimental-vm-modules', 'tools/remote-server/fixed-server.mjs'], {
   cwd: repo, stdio: ['pipe', 'pipe', 'inherit'],
 })
+const stopped = once(server, 'close')
+cleanup.defer('验收服务未正常退出', stopServer)
 const lines = createInterface({ input: server.stdout })
 const input = createInterface({ input: process.stdin })
-const stopped = once(server, 'close')
+cleanup.defer('验收输入未正常关闭', () => input.close())
+// 两台验收电脑独立关闭。等两边都结束后再退出共用服务。
+const running = []
+cleanup.defer('验收电脑未正常关闭', async () => {
+  const results = await Promise.allSettled(running.map(async host => host.close()))
+  const failure = results.find(result => result.status === 'rejected')
+  if (failure) throw failure.reason
+})
 const finished = once(input, 'close')
 input.on('line', key => { if (key === 'q') input.close() })
 process.once('SIGTERM', () => input.close())
@@ -109,38 +119,21 @@ async function stopServer() {
   }
 }
 
-try {
-  const [line] = await Promise.race([
-    once(lines, 'line', { signal: AbortSignal.timeout(30000) }),
-    stopped.then(() => { throw new Error('验收服务在准备就绪前退出') }),
-  ])
-  const { origin, account, password } = JSON.parse(line)
-  const credentials = { origin, account, password }
-  let codexSeed = {}
-  if (codexCommands) {
-    codexSeed = await boot(credentials, name, ['codex'])
-  } else {
-    await boot(credentials, name, ['pi', 'opencode', 'antigravity', 'hermes'])
-    await boot(credentials, name + 'B', ['pi'])
-  }
-  const output = join(root, 'factory.json')
-  await writeFile(output, JSON.stringify({ ...credentials, ...codexSeed, host: name, events }), { mode: 0o600 })
-  console.log('OAI_E2E_REAL_CONFIG=' + output)
-  console.log('输入 q 停止验收服务')
-  await Promise.race([finished, stopped.then(() => { throw new Error('验收服务意外退出') })])
-} finally {
-  input.close()
-  localModel?.close()
-  const results = await Promise.allSettled(running.map(async host => host.close()))
-  // 清理出错时只输出固定诊断，保留原先的启动或执行错误。
-  if (results.some(result => result.status === 'rejected')) {
-    console.error('验收电脑未正常关闭')
-    process.exitCode = 1
-  }
-  try {
-    await stopServer()
-  } catch {
-    console.error('验收服务未正常退出')
-    process.exitCode = 1
-  }
+const [line] = await Promise.race([
+  once(lines, 'line', { signal: AbortSignal.timeout(30000) }),
+  stopped.then(() => { throw new Error('验收服务在准备就绪前退出') }),
+])
+const { origin, account, password } = JSON.parse(line)
+const credentials = { origin, account, password }
+let codexSeed = {}
+if (codexCommands) {
+  codexSeed = await boot(credentials, name, ['codex'])
+} else {
+  await boot(credentials, name, ['pi', 'opencode', 'antigravity', 'hermes'])
+  await boot(credentials, name + 'B', ['pi'])
 }
+const output = join(root, 'factory.json')
+await writeFile(output, JSON.stringify({ ...credentials, ...codexSeed, host: name, events }), { mode: 0o600 })
+console.log('OAI_E2E_REAL_CONFIG=' + output)
+console.log('输入 q 停止验收服务')
+await Promise.race([finished, stopped.then(() => { throw new Error('验收服务意外退出') })])

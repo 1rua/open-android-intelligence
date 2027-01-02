@@ -15,6 +15,7 @@ from pathlib import Path
 
 from tools.e2e.core import DEFAULT_APP_PACKAGE, AdbAndroidDriver, E2EDeviceError, EvidenceRecorder
 from tools.e2e.core.project_paths import resolve_toolchains_root
+from tools.e2e.device_cleanup import DeviceCleanup
 from tools.kotlin_lex import mask_kotlin_non_code
 
 STREAMING = "streaming_reply"
@@ -117,16 +118,8 @@ class StreamingDevice(AdbAndroidDriver):
         if "\n" in str(video) or "\r" in str(video):
             raise ValueError("录屏目录不能包含换行")
         self.recording_command("start", "--fps", "30", str(video))
-        try:
+        with DeviceCleanup("录屏未正常结束", lambda: self.recording_command("stop")):
             yield
-        finally:
-            active = sys.exception()
-            try:
-                self.recording_command("stop")
-            except E2EDeviceError as error:
-                if active is None:
-                    raise
-                active.add_note(f"录屏未正常结束 {error}")
 
 
 def verify_recording(video: Path) -> None:

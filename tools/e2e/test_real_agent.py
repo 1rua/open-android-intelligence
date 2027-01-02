@@ -41,7 +41,8 @@ export class HostPluginRuntime {
                CHECK_FAILURE=str(fail) if fail else "")
     command = tmp_path / "tools/e2e/verify_agent_history.mjs"
     command.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(Path(__file__).with_name(command.name), command)
+    for name in (command.name, "acceptance_cleanup.mjs"):
+        shutil.copyfile(Path(__file__).with_name(name), command.parent / name)
     if block_local:
         (tmp_path / ".worktrees").write_text("private local path", encoding="utf-8")
     return subprocess.run(["node", command, "pi", tmp_path], capture_output=True, text=True, env=env, timeout=10)

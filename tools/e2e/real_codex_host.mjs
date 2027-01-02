@@ -5,6 +5,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
+import { promisify } from 'node:util'
 
 const testSkill = 'oai-e2e-command-check'
 const methods = new Set(['dsh/skills', 'thread/start', 'thread/fork', 'turn/start', 'thread/compact/start', 'review/start'])
@@ -32,7 +33,7 @@ function offlineModel() {
   })
 }
 
-export async function prepareCodexHome(root) {
+export async function prepareCodexHome(root, cleanup) {
   // 测试使用新建的 Codex、DSH 配置与身份，且无需登录外部模型。
   const codexHome = join(root, 'codex-home')
   process.env.CODEX_HOME = codexHome
@@ -44,8 +45,9 @@ export async function prepareCodexHome(root) {
   const model = offlineModel()
   model.listen(0, '127.0.0.1')
   await once(model, 'listening')
-  try {
-    await writeFile(join(codexHome, 'config.toml'), `model_provider = "oai-e2e"
+  // 等待监听器真正关闭，配置写入或后续插件加载失败也能执行回收。
+  cleanup.defer('验收模型未正常关闭', promisify(model.close.bind(model)))
+  await writeFile(join(codexHome, 'config.toml'), `model_provider = "oai-e2e"
 [model_providers.oai-e2e]
 name = "OAI E2E"
 base_url = "http://127.0.0.1:${model.address().port}/v1"
@@ -53,11 +55,6 @@ wire_api = "responses"
 request_max_retries = 0
 stream_max_retries = 0
 `, { mode: 0o600 })
-  } catch (failure) {
-    model.close()
-    throw failure
-  }
-  return model
 }
 
 async function seedCall(host, method, params) {
