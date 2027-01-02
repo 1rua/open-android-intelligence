@@ -270,6 +270,7 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
 
     private fun AgentQuestionCard.withOffer(offer: RemoteQuestionUpdate.Present): AgentQuestionCard = copy(
         form = offer.form,
+        nativeCallId = offer.nativeCallId,
         canSubmit = offer.canSubmit && !replyUnsupported,
         canCancel = offer.canCancel,
         nextTurn = offer.nextTurn,

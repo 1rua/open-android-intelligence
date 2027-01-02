@@ -1,6 +1,9 @@
 package com.openandroidintelligence.conversation.state
 
+import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
+import com.openandroidintelligence.conversation.model.ConversationStreamFailure
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
@@ -31,14 +34,37 @@ internal fun WorkbenchSession.observeStreamHealth() {
 }
 
 private fun WorkbenchSession.applyStreamFailureDetail(
-    detail: com.openandroidintelligence.conversation.model.ConversationStreamFailure?,
+    detail: ConversationStreamFailure?,
 ) {
+    val previous = state.value.streamFailureDetail
     update { state ->
         // 若先收到 FAILED 后收到会话级业务拒绝，撤回误报的实时通道断开提示。
         val notice = if (detail?.sessionNotice == true) {
             state.notice?.takeUnless { it == STREAM_FAILED_NOTICE }
         } else state.notice
         state.copy(streamFailureDetail = detail, notice = notice)
+    }
+    val gap = detail?.takeIf { it.canRetry && it.failure.origin == ConversationFailureOrigin.LOCAL &&
+        it.failure.code == "EVENT_DELIVERY_FAILED" }
+    if (gap == null || previous?.conversationId != gap.conversationId) deliveryGapAttempts = 0
+    if (gap != null) recoverLocalGap(gap)
+}
+
+internal fun WorkbenchSession.ownsLocalGap(gap: ConversationStreamFailure, scope: ConversationScope, epoch: Long): Boolean =
+    !closed && !retiring && canContinueRemoteHistory(epoch) && scopeFactory() == scope &&
+        activeThreadId == gap.conversationId && state.value.streamFailureDetail === gap
+
+private fun WorkbenchSession.recoverLocalGap(detail: ConversationStreamFailure) {
+    val epoch = threadEpoch
+    val scope = scopeFactory()
+    val previous = timelineJob
+    workScope.launch {
+        // 等当前首屏完成。用户切换会话或主动刷新后，不再替换新的读取任务。
+        previous?.join()
+        if (timelineJob !== previous || !ownsLocalGap(detail, scope, epoch)) return@launch
+        timelineJob = workScope.launch {
+            syncRecentHistory(this, detail.conversationId, epoch, gap = detail)
+        }
     }
 }
 

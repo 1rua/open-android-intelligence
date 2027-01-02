@@ -43,4 +43,6 @@ data class ConversationStreamFailure(
     val failure: ConversationFailure,
     val sessionNotice: Boolean = false,
     val canRetry: Boolean = false,
+    /** 同一会话补读未完成时再次断流，新的缺口也必须通知每个窗口。 */
+    val gapSequence: Long = 0L,
 )

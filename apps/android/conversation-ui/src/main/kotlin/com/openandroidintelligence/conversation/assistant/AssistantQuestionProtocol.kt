@@ -106,6 +106,8 @@ internal fun AgentQuestionCard.toQuestionJson(): JSONObject = JSONObject().apply
     put("conversationId", conversationId)
     put("requestedAt", requestedAt)
     put("state", state.name)
+    putOpt("anchorMessageId", anchorMessageId)
+    putOpt("nativeCallId", nativeCallId)
     put("canSubmit", canSubmit)
     put("canCancel", canCancel)
     val secretIds = form.questions.filter { it.isSecret }.mapTo(hashSetOf()) { it.id }
@@ -172,6 +174,8 @@ internal fun JSONObject.toQuestionCard(): AgentQuestionCard {
         retryableError = optBoolean("retryableError"),
         deadlineAtMillis = (opt("deadlineAtMillis") as? Number)?.toLong(),
         replyUnsupported = optBoolean("replyUnsupported"),
+        anchorMessageId = opt("anchorMessageId") as? String,
+        nativeCallId = opt("nativeCallId") as? String,
     )
 }
 

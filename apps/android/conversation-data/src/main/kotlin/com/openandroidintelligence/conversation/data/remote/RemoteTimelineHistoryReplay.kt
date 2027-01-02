@@ -110,7 +110,9 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     val archiveCompletion = codexArchivePagination.completion(history, requestCursor)
     verifyArchiveTurns(history, firstPage)
     val croppedReplacements = replayCroppedHarnessArchives(history, mediaRead)
+    lateQuestions.beginWindow(requestCursor, history.nextCursor)
     val replacements = replayHistoryRecords(history, mediaRead, firstPage, archiveEvidence, archiveCompletion, acceptedPageIds, retractions)
+    lateQuestions.finishWindow(this)
     // 同一次首屏校验约束轮次对账与空闲发布。
     val reconcileActivity = generationRead?.let { applyHistoryActivity(it, history) } == true
     val finished = finishHistoricalReplay(

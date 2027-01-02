@@ -74,6 +74,8 @@
     <string name="agent_question_confirming">Waiting to confirm the submission</string>
     <string name="agent_question_queued">Queued for processing</string>
     <string name="agent_question_queued_next_turn">Queued for the next turn</string>
+    <string name="agent_question_reply_readonly">Read only</string>
+    <string name="agent_question_reply_message">Submit to send as the next message</string>
     <string name="agent_question_next_turn">The answer will be processed in the next turn</string>
     <string name="agent_question_answered">Answered</string>
     <string name="agent_question_cancelled">Canceled</string>

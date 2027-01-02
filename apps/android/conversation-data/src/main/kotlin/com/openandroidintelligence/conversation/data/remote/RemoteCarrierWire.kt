@@ -11,6 +11,8 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
+import com.openandroidintelligence.gateway.remote.rpc.RemoteStreamRoute
+import com.openandroidintelligence.gateway.remote.rpc.streamEvents
 import kotlinx.coroutines.CancellationException
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
@@ -195,16 +197,12 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
     private suspend fun collectMatchingFrames(
         queued: Channel<RemoteRpcEvent>, streamId: String, sessionStreamId: String?,
     ) {
-        val frameEvent = "$prefix.frame"
-        val endEvent = "$prefix.stream.closed"
+        val route = RemoteStreamRoute(prefix, streamId, sessionStreamId)
         try {
             // 只保留匹配流的事件引用，实际分片取回由下游串行完成。
-            rpc.events.catch { queued.close(it) }.firstOrNull { event ->
-                if (event.event != frameEvent && event.event != endEvent) return@firstOrNull false
-                val receivedId = event.data.text("streamId")
-                if (receivedId == null || (receivedId != streamId && receivedId != sessionStreamId)) return@firstOrNull false
+            rpc.streamEvents(route).catch { queued.close(it) }.firstOrNull { event ->
                 queued.send(event)
-                event.event == endEvent
+                event.event == route.closed
             }
         } finally {
             queued.close()

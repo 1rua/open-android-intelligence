@@ -11,6 +11,7 @@ import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.model.ToolCallPairing
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import com.openandroidintelligence.gateway.remote.question.withoutSecretQuestionOutput
 
 internal fun TimelineEntry.withFinalStreamingState(streamActive: Boolean, nativeOnly: Boolean): TimelineEntry =
     if (!streamActive && isStreaming && !nativeOnly) copy(isStreaming = false) else this
@@ -84,7 +85,8 @@ internal fun nativeStepToToolCallBlock(
 ): TimelineBlock.ToolCallBlock = TimelineBlock.ToolCallBlock(
     toolName = step.toolName,
     command = step.arguments,
-    output = step.output,
+    // 旧版镜像可能仍保留完整的原生工具输出。
+    output = step.withoutSecretQuestionOutput().output,
     isSuccess = effectiveStatus != NativeExecutionStatus.FAILED,
     isRunning = effectiveStatus == NativeExecutionStatus.RUNNING,
     executionStatus = effectiveStatus,

@@ -341,6 +341,7 @@ fun TimelineDisplayRow(
     onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)? = null,
     questionActionsAvailable: Boolean = true,
     onQuestionAction: AgentQuestionActionHandler? = null,
+    replyActionsAvailable: Boolean = questionActionsAvailable,
 ) {
     if (item is TimelineDisplayItem.Single && item.bodyRange != null) {
         ProcessReplySlice(item, item.bodyRange, modifier, onOpenFileDiff)
@@ -350,6 +351,7 @@ fun TimelineDisplayRow(
     ObserveTimelineDisplayEvidence(item = item, evidenceOwner = evidenceOwner)
     CompositionLocalProvider(
         LocalExecutionTiming provides timing,
+        LocalReplyAction provides onQuestionAction.takeIf { replyActionsAvailable },
         LocalStreamingPresentationRegistry provides presentations,
         LocalToolCardRevealTracker provides toolCardRevealTracker,
         LocalImagePreviewScope provides (evidenceOwner ?: inheritedPreviewScope),

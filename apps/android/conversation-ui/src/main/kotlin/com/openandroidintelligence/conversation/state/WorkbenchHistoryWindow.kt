@@ -1,6 +1,8 @@
 package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
+import com.openandroidintelligence.conversation.model.LocalSendAtom
+import com.openandroidintelligence.conversation.model.LocalSubmissionState
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.ports.ConversationScope
@@ -53,12 +55,14 @@ internal class WorkbenchHistoryWindow {
         private set
     private var deferred: HistoryBatch? = null
     private var recentIds: Set<String> = emptySet()
+    private var olderSendMessageIds: Set<String> = emptySet()
     private val visibleExecutionSteps = mutableMapOf<Pair<String, String>, MutableSet<String>>()
     private var nextCursor: String? = null
     private var advanced = false
     private var reachedStart = false
     // 单轮首屏也会带最近轮次标记。只有读到起点且没有折叠行，才可用空历史作发送边界。
     val showsCompleteHistory: Boolean get() = initialized && reachedStart && deferred == null && nextCursor == null
+
     private val offlineCursors = hashSetOf<String>()
     private val onlineCursors = hashSetOf<String>()
     private var prependVersion = 0L
@@ -66,6 +70,12 @@ internal class WorkbenchHistoryWindow {
     private var request: OlderHistoryRead? = null
     private var job: Job? = null
     private var failureId: Long? = null
+
+    /** 已归入折叠历史的发送只在展开所属轮次时显示，完整发送记录仍供回执和失败恢复使用。 */
+    fun defersSubmission(atom: LocalSendAtom, visible: Map<String, TimelineMessage>): Boolean {
+        if (atom.submissionState != LocalSubmissionState.ACCEPTED || atom.messageId in visible) return false
+        return atom.messageId in olderSendMessageIds || deferred?.containsSubmission(atom) == true
+    }
 
     fun uiState(visible: Boolean): WorkbenchHistoryWindowState = if (!visible) WorkbenchHistoryWindowState() else
         WorkbenchHistoryWindowState(
@@ -105,6 +115,7 @@ internal class WorkbenchHistoryWindow {
         val previous = deferred?.takeIf { reuseDepth }
         deferred = deferredHistory(page, hidden, previous, diffVersion)
         recentIds = page.messages.mapTo(hashSetOf()) { it.id }
+        olderSendMessageIds = page.olderSendMessageIds
     }
 
     fun beginOlder(online: Boolean): OlderHistoryRead? {
@@ -169,6 +180,7 @@ internal class WorkbenchHistoryWindow {
         initialized = false
         deferred = null
         recentIds = emptySet()
+        olderSendMessageIds = emptySet()
         nextCursor = null
         advanced = false
         reachedStart = false
@@ -259,7 +271,16 @@ private fun splitDeferred(batch: HistoryBatch, startId: String): DeferredHistory
     return DeferredHistorySlice(HistoryBatch(batch.page.withHistoryRows(turn, earlier), batch.diffVersion), remaining)
 }
 
-internal data class HistoryBatch(val page: TimelinePage, val diffVersion: Long)
+internal data class HistoryBatch(val page: TimelinePage, val diffVersion: Long) {
+    // 仅在折叠页需要核对本机回执时建立索引，流式更新不再逐条扫描整页。
+    private val users by lazy { page.messages.filter { it.sender == "user" }.associateBy { it.id } }
+    private val byClient by lazy { users.values.filter { it.clientMessageId != null }.groupBy { it.clientMessageId } }
+
+    fun containsSubmission(atom: LocalSendAtom): Boolean {
+        val row = users[atom.messageId] ?: byClient[atom.clientMessageId]?.singleOrNull() ?: return false
+        return atom.matchesTimelineIdentity(row)
+    }
+}
 
 internal data class DeferredHistorySlice(val visible: HistoryBatch, val remaining: HistoryBatch?)
 

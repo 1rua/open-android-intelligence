@@ -1,9 +1,10 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.data.remote.RemoteTimelineProjection.PendingToolResult
+import com.openandroidintelligence.conversation.data.remote.RemoteTimelineSource as Source
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
-import com.openandroidintelligence.conversation.data.remote.RemoteTimelineSource as Source
-import com.openandroidintelligence.conversation.data.remote.RemoteTimelineProjection.PendingToolResult
+import com.openandroidintelligence.gateway.remote.question.withoutSecretQuestionOutput
 
 internal fun RemoteTimelineProjection.bindSubmittedGeneration(localId: String, nativeId: String) {
     val previous = generationAliases[localId]
@@ -111,7 +112,10 @@ private fun RemoteTimelineProjection.bufferedToolStatus(
     else -> status
 }
 
-internal fun RemoteTimelineProjection.applyBufferedResultToCall(step: NativeExecutionStep): NativeExecutionStep {
+internal fun RemoteTimelineProjection.applyBufferedResultToCall(step: NativeExecutionStep): NativeExecutionStep =
+    withBufferedResult(step).withoutSecretQuestionOutput()
+
+private fun RemoteTimelineProjection.withBufferedResult(step: NativeExecutionStep): NativeExecutionStep {
     val canonical = ToolCallPairing.normalizeCallId(step.stepId) ?: return step
     val pending = pendingResults.remove(canonical) ?: return step
     val pendingStatus = if (pending.failed) NativeExecutionStatus.FAILED else pending.status

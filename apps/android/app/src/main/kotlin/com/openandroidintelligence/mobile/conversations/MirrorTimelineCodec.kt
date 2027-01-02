@@ -9,6 +9,7 @@ import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.StreamAttemptPosition
+import com.openandroidintelligence.gateway.remote.question.withConfirmedReplyFrom
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
@@ -169,6 +170,25 @@ internal fun TimelineMessage.addingOlderTimelineEvidence(previous: TimelineMessa
         sentAfterSequence = sentAfterSequence ?: previous.sentAfterSequence,
         historySequence = historySequence ?: previous.historySequence, orderSequence = orderSequence ?: previous.orderSequence)
         .retainingExecutionBoundary(previous)
+        .addingConfirmedQuestionAnswers(previous)
+
+/** 独立工具行使用兼容来源，仍须核对原消息、会话和原生轮次。 */
+private fun TimelineMessage.matchesQuestionOwner(incoming: TimelineMessage) =
+    id == incoming.id && conversationId == incoming.conversationId && !generationId.isNullOrBlank() &&
+        generationId == incoming.generationId && sender == "assistant" && incoming.sender == sender
+
+/** 旧页正文仍由本机版本保护。问答回执按原会话、轮次和调用身份补到两种步骤表示中。 */
+internal fun TimelineMessage.addingConfirmedQuestionAnswers(incoming: TimelineMessage): TimelineMessage {
+    if (!matchesQuestionOwner(incoming) || incoming.hasUnverifiedBody || incoming.hasHiddenBodyBlocks || incoming.isDeleted) return this
+    val records = (incoming.executionSteps + incoming.timelineSteps.filterIsInstance<ExecutionTimelineStep.ToolCallStep>().map { it.step })
+        .filter { it.toolName == "ask_user_question" }.distinct().groupBy { it.stepId }
+    if (records.isEmpty()) return this
+    fun complete(step: NativeExecutionStep) = records[step.stepId]?.singleOrNull()?.let(step::withConfirmedReplyFrom) ?: step
+    return copy(
+        executionSteps = executionSteps.map(::complete),
+        timelineSteps = timelineSteps.map { if (it is ExecutionTimelineStep.ToolCallStep) it.copy(step = complete(it.step)) else it },
+    )
+}
 
 private fun decodeTimelineRow(bytes: ByteArray): TimelineMessage =
     decodeMessage(JsonFields.obj(Json.parse(bytes.decodeToString())) ?: throw MirrorRecordCorruptionException())

@@ -24,6 +24,8 @@ internal fun WorkbenchSession.startThreadRefresh(): Job? {
     return workScope.launch {
         timelineLoadResult { loadThreads(request) }.onFailure { failure ->
             if (request.epoch != threadRequestEpoch || request.scope != scopeFactory()) return@launch
+            // 只记录读取阶段和异常类型，不将会话名称、令牌或远端错误正文写入日志。
+            GatewayLog.w("OaiWorkbench", "stage=${request.stage} kind=${failure.javaClass.simpleName}")
             update { state ->
                 if (state.threads is Loadable.Ready || state.threads is Loadable.Empty) state.copy(notice="THREAD_SYNC_FAILED:${errorCodeOf(failure)}")
                 else state.copy(threads=Loadable.Failed(errorCodeOf(failure)))
@@ -32,9 +34,11 @@ internal fun WorkbenchSession.startThreadRefresh(): Job? {
     }
 }
 
-private data class CatalogRead(
+private class CatalogRead(
     val epoch: Long, val mutation: Long, val scope: ConversationScope, val threadEpoch: Long, val activeId: String?,
-)
+) {
+    var stage = "local.list_read"
+}
 
 private suspend fun WorkbenchSession.loadThreads(request: CatalogRead) {
     val local = (persistence as? AwaitableWorkbenchPersistence)?.let { store ->
@@ -55,12 +59,15 @@ private suspend fun WorkbenchSession.loadThreads(request: CatalogRead) {
 
 private suspend fun WorkbenchSession.loadRemoteCatalog(request: CatalogRead) {
     val remoteStarted = System.nanoTime()
+    request.stage = "remote.list_read"
     val page = repository.completeConversations(request.scope)
     GatewayLog.protocolEvidence("remote.list_synced", mapOf("elapsedNs" to System.nanoTime() - remoteStarted,
         "source" to "remote", "authoritative" to page.authoritative))
-    val organization=if (supportsConversationManagement) repository.readOrganization() else mutableState.value.organization
+    request.stage = "organization.read"
+    val organization = if (supportsConversationManagement) repository.readOrganization() else mutableState.value.organization
     if (closed || request.epoch != threadRequestEpoch || request.mutation != organizationMutationEpoch ||
         request.scope != scopeFactory()) return
+    request.stage = "catalog.publish"
     installThreadCatalog(request, page, organization)
 }
 
@@ -90,7 +97,7 @@ private fun WorkbenchSession.installThreadCatalog(request: CatalogRead, page: Co
     val summaries = (catalogSummaries + creationsAwaitingCatalog.filterKeys { it.first == request.scope }.values)
         .distinctBy { it.id }
     val threads = catalogRows(summaries, installedOrganization)
-    publishThreadCatalog(threads, installedOrganization)
+    publishThreadCatalog(threads, installedOrganization, page.authoritative)
     reconcileThreadSelection(request, page.authoritative, threads)
     if (canRestoreSelection()) {
         val first = threads.firstOrNull { !it.archived }
@@ -100,8 +107,12 @@ private fun WorkbenchSession.installThreadCatalog(request: CatalogRead, page: Co
     }
 }
 
-private fun WorkbenchSession.publishThreadCatalog(threads: List<ConversationSummary>, installedOrganization: ConversationOrganization) {
+private fun WorkbenchSession.publishThreadCatalog(
+    threads: List<ConversationSummary>, installedOrganization: ConversationOrganization, authoritative: Boolean,
+) {
     update { state -> state.copy(organization=installedOrganization,
+        // 只有远端正式目录才能消除本次同步提示，本地缓存和其他错误不受影响。
+        notice = state.notice?.takeUnless { authoritative && it.startsWith("THREAD_SYNC_FAILED:") },
         selectedFolderId=state.selectedFolderId?.takeIf { id -> installedOrganization.folders.any { it.folderId == id } },
         threads=if (threads.isEmpty()) Loadable.Empty else Loadable.Ready(threads),
         activeThreadTitle=if (activeThreadId in userRenamedThreads) state.activeThreadTitle

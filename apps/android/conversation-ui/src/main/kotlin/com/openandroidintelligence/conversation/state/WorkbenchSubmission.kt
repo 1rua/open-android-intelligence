@@ -104,7 +104,7 @@ private class SubmissionAttempt(
         if (!prepareTarget(target)) return@with
         val attachments = submissionDisplayAttachments(submission, drafts)
         val entry = localEntry(target, attachments)
-        val command = resolveCommandWithFallback(submission.text, initialCommand, submission.selectedCommand)
+        val command = if (submission.replyQuestion) null else resolveCommandWithFallback(submission.text, initialCommand, submission.selectedCommand)
         val message = OutgoingMessage(
             ClientMessageId(entry.key.removePrefix("local_")),
             submission.text,

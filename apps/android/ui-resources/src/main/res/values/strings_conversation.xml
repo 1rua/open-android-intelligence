@@ -677,6 +677,8 @@
     <string name="agent_question_confirming">提交结果待确认</string>
     <string name="agent_question_queued">已入队，等待处理</string>
     <string name="agent_question_queued_next_turn">已入队，将在下一轮处理</string>
+    <string name="agent_question_reply_readonly">仅供查看</string>
+    <string name="agent_question_reply_message">提交后将作为下一条消息发送</string>
     <string name="agent_question_next_turn">回答将在下一轮处理</string>
     <string name="agent_question_answered">已回答</string>
     <string name="agent_question_cancelled">已取消</string>

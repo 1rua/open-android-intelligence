@@ -78,6 +78,8 @@ data class AgentQuestionCard(
     val replyUnsupported: Boolean = false,
     /** 实时提问到达时已呈现的末行，供同秒及跨时钟调用分段。 */
     val anchorMessageId: String? = null,
+    /** 后端明确给出的工具调用编号，不能从题目内容推断。 */
+    val nativeCallId: String? = null,
 ) {
     val canEditAnswers: Boolean get() = canSubmit &&
         (state == AgentQuestionState.PENDING || state == AgentQuestionState.QUEUED && nextTurn)

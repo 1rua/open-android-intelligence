@@ -5,6 +5,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.model.CatalogVersion
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ConversationId
+import com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ToolCallStep
 import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.LocalSubmissionState
 import com.openandroidintelligence.conversation.model.MessagePart
@@ -14,6 +15,7 @@ import com.openandroidintelligence.conversation.model.ReplyPhase
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
+import com.openandroidintelligence.conversation.ports.ConversationRepository
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.PageRequest
@@ -29,6 +31,7 @@ import com.openandroidintelligence.conversation.workbench.TimelineDisplayModel
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
+import com.openandroidintelligence.mobile.conversations.MirroredConversationRepository
 import com.openandroidintelligence.mobile.conversations.OfflineMirrorRepository
 import com.openandroidintelligence.mobile.storage.EncryptedDocuments
 import javax.crypto.spec.SecretKeySpec
@@ -121,6 +124,77 @@ class NativeTimelineMirrorFactsTest {
 
     private fun oldPrompt() = TimelineMessage("old-prompt", "user", listOf(MessagePart.Text("旧提示")), 10,
         conversationId = conversation, bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE)
+
+    @Test fun `跨页归档后冷开工作台只在上翻时显示旧提问且不丢尚无归档的新发送`() = runTest {
+        val old = oldPrompt()
+        val sent = LocalSendAtom(conversation, client, old.parts, 10, bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION)
+            .accepted(old.id).copy(status = AgentMessageStatus.COMPLETED)
+        val writer = openMirror()
+        try {
+            writer.saveSendAtomsDurably(conversation.value, listOf(sent))
+            val host = object : ConversationRepository by OfflineMirrorRepository(writer) {
+                override suspend fun readRecentHistory(conversationId: String) = TimelinePage(
+                    listOf(old.copy(id = "recent-question", timestamp = 30, parts = listOf(MessagePart.Text("新提示"))),
+                        old.copy(id = "recent-reply", timestamp = 40, sender = "assistant", parts = listOf(MessagePart.Text("新回复")))),
+                    "older", hasCompleteHistory = false, hasRecentHistory = true, recentTurnStartId = "recent-question",
+                )
+                override suspend fun readOlderHistory(conversationId: String, cursor: String) = TimelinePage(
+                    listOf(old, old.copy(id = "older-reply", timestamp = 20, sender = "assistant", parts = listOf(MessagePart.Text("旧回复")))), null,
+                )
+            }
+            val online = MirroredConversationRepository(host, writer)
+            val recent = online.readRecentHistory(conversation.value)
+            online.readOlderHistory(conversation.value, requireNotNull(recent.nextCursor))
+            // 切走前还有一次同文发送，只有接收回执，不能随旧轮隐藏。
+            val fresh = LocalSendAtom(conversation, ClientMessageId("fresh"), old.parts, 50,
+                bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION).accepted("fresh-question").copy(status = AgentMessageStatus.DELIVERED)
+            writer.saveSendAtomsDurably(conversation.value, listOf(fresh))
+        } finally { writer.closeStore() }
+        withOfflineWorkbench(openMirror()) { controller, opened ->
+            fun WorkbenchUiState.keys() = (displayedTimeline as Loadable.Ready).value.map { it.key }
+            assertEquals(listOf("recent-question", "recent-reply", "fresh-question"), opened.keys())
+            controller.loadOlderHistory()
+            val expanded = withTimeout(5000) { controller.state.first { it.historyWindow.prependVersion == 1L } }
+            assertEquals(listOf("old-prompt", "older-reply", "recent-question", "recent-reply", "fresh-question"), expanded.keys())
+        }
+    }
+
+    @Test fun 已缓存的待答记录在上翻时补入远端确认结果并保留本机新正文() = runTest {
+        val args = """{"questions":[{"id":"ui","question":"如何安装？"}]}"""
+        val pending = NativeExecutionStep("ask", "event", "ask_user_question", args,
+            """{"pending":true,"callId":"ask"}""", NativeExecutionStatus.COMPLETED)
+        val confirmed = pending.copy(output = """{"answers":[{"id":"ui","selected":[],"custom":"保留"}]}""")
+        fun row(step: NativeExecutionStep, text: String) = TimelineMessage(
+            "card", "assistant", listOf(MessagePart.Text(text)), 3L, conversationId = conversation,
+            bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE, generationId = "turn",
+            executionSteps = listOf(step), timelineSteps = listOf(ToolCallStep(step)),
+        )
+        val id = conversation.value
+        val original = row(pending, "本机较新的正文")
+        val writer = openMirror()
+        try {
+            val host = object : ConversationRepository by OfflineMirrorRepository(writer) {
+                override suspend fun readRecentHistory(conversationId: String) = TimelinePage(listOf(original), null)
+            }
+            MirroredConversationRepository(host, writer).readRecentHistory(id)
+        } finally { writer.closeStore() }
+
+        val mirror = openMirror()
+        try {
+            val host = object : ConversationRepository by OfflineMirrorRepository(mirror) {
+                override suspend fun readRecentHistory(conversationId: String) =
+                    TimelinePage(listOf(oldPrompt().copy(timestamp = 50L)), "cursor", hasCompleteHistory = false)
+                override suspend fun readOlderHistory(conversationId: String, cursor: String) =
+                    TimelinePage(listOf(row(confirmed, "过时正文")), null)
+            }
+            val online = MirroredConversationRepository(host, mirror)
+            online.readRecentHistory(id)
+            val restored = online.readOlderHistory(id, "cursor").messages.single { it.id == original.id }
+            assertEquals(original.parts, restored.parts)
+            assertEquals(confirmed.output, restored.executionSteps.single().output)
+            assertEquals(confirmed.output, (restored.timelineSteps.single() as ToolCallStep).step.output)
+        } finally { mirror.closeStore() }
+    }
 
     private fun oldExecution(): VerifiedConversationEvent.ExecutionStepsUpdated {
         val oldTool = NativeExecutionStep("old-scan", "call", "read", "older.txt",

@@ -1,12 +1,15 @@
 package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.CatalogVersion
+import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
+import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
 import com.openandroidintelligence.conversation.ports.CancelGenerationResult
 import com.openandroidintelligence.conversation.ports.ConversationRepository
@@ -34,6 +37,46 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchProgressiveHistoryTest {
+    @Test fun `多轮完成后切回会话不会把折叠轮次的本机提问追加到终答下方`() = runTest {
+        val rows = (1..3).flatMap { turn ->
+            val seq = 2L * turn
+            listOf(
+                message("user-$turn", seq, text = "继续").copy(clientMessageId = ClientMessageId("request-$turn"),
+                    generationId = "turn-$turn", historySequence = seq),
+                message("reply-$turn", seq + 1, "assistant").copy(generationId = "turn-$turn", historySequence = seq + 1),
+            )
+        }
+        val disk = MemoryStore(null)
+        disk.saveSendAtoms(thread.value, rows.filter { it.sender == "user" }.map { row ->
+            val status = if (row.id == "user-1") AgentMessageStatus.COMPLETED else AgentMessageStatus.DELIVERED
+            LocalSendAtom(thread, requireNotNull(row.clientMessageId), row.parts, row.timestamp, generationId = row.generationId)
+                .accepted(row.id).copy(status = status)
+        })
+        val repo = ProgressiveRepository().apply {
+            recentPage = { id ->
+                if (id == thread) TimelinePage(rows, null, recentTurnStartId = "user-3",
+                    earlierTurnStartIds = listOf("user-1", "user-2"))
+                else TimelinePage(emptyList(), null)
+            }
+        }
+        val workbench = controller(repo, disk)
+        try {
+            workbench.openThread(thread.value)
+            runCurrent()
+            workbench.openThread("other")
+            runCurrent()
+            workbench.openThread(thread.value)
+            runCurrent()
+            assertEquals(listOf("user-3", "reply-3"), workbench.keys())
+            workbench.loadOlderHistory()
+            runCurrent()
+            assertEquals(listOf("user-2", "reply-2", "user-3", "reply-3"), workbench.keys())
+            workbench.loadOlderHistory()
+            runCurrent()
+            assertEquals(listOf("user-1", "reply-1", "user-2", "reply-2", "user-3", "reply-3"), workbench.keys())
+        } finally { workbench.close() }
+    }
+
     @Test fun `只有思考进度时重开沿用正常历史窗口`() = runTest {
         val repo = ProgressiveRepository().apply {
             recentPage = {

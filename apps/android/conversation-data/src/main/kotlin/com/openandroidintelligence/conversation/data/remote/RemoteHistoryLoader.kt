@@ -88,9 +88,12 @@ private suspend fun RemoteConversationRepository.readAndReplayHistory(
 /** 成功重读只确认开始时看到的那一条。并发到达的同码提示也有独立身份。 */
 private fun RemoteConversationRepository.sessionNoticeRetry(id: String, notify: Boolean, page: PageRequest): (() -> Unit)? {
     if (!notify || page.cursor != null) return null
-    val notice = sessionNotices[id] ?: return null
+    val notice = sessionNotices[id]
+    val gap = streamFailures[id]?.takeIf { it.isLocalDeliveryGap() }
+    if (notice == null && gap == null) return null
     return {
         sessionNotices.computeIfPresent(id) { _, current -> current.takeUnless { it === notice } }
+        if (gap != null) streamFailures.computeIfPresent(id) { _, current -> current.takeUnless { it === gap } }
         activeConversationChanged()
     }
 }

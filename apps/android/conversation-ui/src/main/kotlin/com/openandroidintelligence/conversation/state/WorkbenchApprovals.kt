@@ -141,7 +141,12 @@ internal fun WorkbenchSession.submitQuestionAction(
         val state = mutableState.value
         if (!ownsQuestionTarget(target, state) || !state.isOnline) return@launch
         val card = state.agentQuestions.firstOrNull { it.conversationId == conversationId && it.id == questionId }
-            ?: return@launch
+        if (card == null) {
+            onState {
+                if (ownsQuestionTarget(target, mutableState.value)) submitReplyQuestion(conversationId, questionId, action)
+            }
+            return@launch
+        }
         if (canSubmitAnswer(card, action)) repository.submitQuestionAction(conversationId, questionId, action)
     }
 }

@@ -14,6 +14,8 @@ internal class RemoteStreamTestHost(private val holdClose: Boolean = false) : Re
     val opened = CompletableDeferred<String>()
     private val streams = mutableMapOf<String, String>()
     val readRequest = CompletableDeferred<String>()
+    var rejectHistory = false
+    var holdHistory: CompletableDeferred<Unit>? = null
 
     data class Traffic(
         val offeredEvents: Int,
@@ -39,8 +41,7 @@ internal class RemoteStreamTestHost(private val holdClose: Boolean = false) : Re
         when (payload.requiredText("method")) {
             "codex.app.call" -> respond(id, workspaceResult(params))
             "codex.app.transfer.open", "codex.app.transfer.chunk" -> respond(id, obj())
-            "codex.app.transfer.commit" -> respond(id, obj("kind" to "inline",
-                "response" to obj("records" to emptyList<JsonValue>(), "cursor" to 0L)))
+            "codex.app.transfer.commit" -> respondHistory(id)
             "codex.app.stream.open" -> {
                 val stream = params.requiredText("streamId")
                 streams[params.requiredText("threadId")] = stream
@@ -52,6 +53,12 @@ internal class RemoteStreamTestHost(private val holdClose: Boolean = false) : Re
             "codex.app.stream.close" -> respond(id, obj())
             else -> error("收到超出订阅协议的请求")
         }
+    }
+
+    private suspend fun respondHistory(id: String) {
+        holdHistory?.await()
+        if (rejectHistory) deliver("rpc.error", obj("requestId" to id, "code" to "HISTORY_UNAVAILABLE"))
+        else respond(id, obj("kind" to "inline", "response" to obj("records" to emptyList<JsonValue>(), "cursor" to 0L)))
     }
 
     private fun workspaceResult(params: JsonValue): JsonValue {

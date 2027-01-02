@@ -1,10 +1,12 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.data.remote.RemoteTimelineSource as Source
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
+import com.openandroidintelligence.gateway.remote.question.ConfirmedLateQuestion
+import com.openandroidintelligence.gateway.remote.question.readConfirmedLateQuestion
 import com.openandroidintelligence.gateway.schema.JsonValue
-import com.openandroidintelligence.conversation.data.remote.RemoteTimelineSource as Source
 
 internal fun RemoteTimelineProjection.durable(event: JsonValue, source: Source, acpArchive: Boolean): List<VerifiedConversationEvent> {
     val data = event.at("data") ?: obj()
@@ -105,7 +107,9 @@ private fun RemoteTimelineProjection.durableUserMessage(
     if (RemoteBodyVisibility.isHidden(data) || RemoteBodyVisibility.isHidden(message)) {
         return hideDurableUser(message, source, mayBeArchived = true)
     }
-    if (backend == "harness" && !humanSource) return hideDurableUser(message, source, mayBeArchived = false)
+    if (backend == "harness" && !humanSource) {
+        return confirmedLateQuestion(message, source) + hideDurableUser(message, source, mayBeArchived = false)
+    }
     val request = durableUserRequest(data, message, humanSource, source)
     return upsert(data, "user", false, seq, source, messageTurn,
         inheritsHumanSource = backend == "harness" && humanSource,
@@ -128,3 +132,52 @@ private fun RemoteTimelineProjection.hideDurableUser(message: JsonValue, source:
 private fun RemoteTimelineProjection.isAcpArchiveUser(data: JsonValue, message: JsonValue): Boolean =
     data.at("message") == null && message.matchesAcpArchiveMessage("user", "user", backend, nativeSessionId) &&
         RemoteBodyVisibility.allowsUserBlock(message, inheritsHumanSource = false)
+
+/** 迟答会出现在下一轮，只有服务器记录的明确来源和唯一原始调用才可回填。 */
+private fun RemoteTimelineProjection.confirmedLateQuestion(message: JsonValue, source: Source): List<VerifiedConversationEvent> {
+    val call = message.confirmedQuestionCall() ?: return emptyList()
+    val block = message.array("content")?.singleOrNull() ?: return emptyList()
+    if (block.text("type") != "text" || RemoteBodyVisibility.isHidden(block)) return emptyList()
+    val reply = readConfirmedLateQuestion(call, block.text("text").orEmpty()) ?: return emptyList()
+    val applied = applyLateQuestion(call, reply, source)
+    if (applied == null && source.historical) lateQuestions.remember(call, reply, source)
+    return listOfNotNull(applied)
+}
+
+private fun RemoteTimelineProjection.applyLateQuestion(call: String, reply: ConfirmedLateQuestion, source: Source): VerifiedConversationEvent? {
+    val step = knownTools.uniqueOwner(call) ?: return null
+    val confirmed = reply.outputFor(step) ?: return null
+    val turn = toolGenerationByCallId.uniqueOwner(call) ?: return null
+    return inToolTurn(turn) {
+        val updated = step.copy(output = confirmed, status = NativeExecutionStatus.COMPLETED, revision = nextRevision())
+        knownTools[call] = updated
+        applyToolUpdateToOwnerRow(updated, source)
+    }
+}
+
+/** 仅在同一次连续向前翻页中暂存至多一页已脱敏的迟答，不为它们创建额外消息。 */
+internal class HarnessLateQuestions {
+    private val pending = linkedMapOf<String, Pair<ConfirmedLateQuestion, Source>>()
+    private var next: String? = null
+
+    fun beginWindow(cursor: String?, nextCursor: String?) {
+        if (cursor == null || cursor != next) pending.clear()
+        next = nextCursor
+    }
+
+    fun remember(call: String, reply: ConfirmedLateQuestion, source: Source) {
+        if (pending.size < HISTORY_PAGE_SIZE) pending.putIfAbsent(call, reply to source)
+    }
+
+    fun finishWindow(target: RemoteTimelineProjection) {
+        pending.entries.removeAll { (call, record) ->
+            target.applyLateQuestion(call, record.first, record.second) != null || next == null
+        }
+    }
+}
+
+private fun JsonValue.confirmedQuestionCall(): String? {
+    val origin = at("source") ?: return null
+    if (origin.text("kind") != "user-question-reply" || origin.text("outcome") != "answered") return null
+    return origin.nonBlankText("callId")
+}

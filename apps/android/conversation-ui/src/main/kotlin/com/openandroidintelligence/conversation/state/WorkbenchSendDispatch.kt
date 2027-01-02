@@ -199,7 +199,7 @@ internal fun WorkbenchSession.canHaveUnknownOutcome(failure: ConversationFailure
     failure == null && !isConfirmedUnsentCode(code)
 
 internal fun WorkbenchSession.canBatchVerifiedSubmission(submission: DraftSubmission, remoteIds: List<String>): Boolean =
-    remoteIds.isEmpty() && submission.recoveryTarget == null
+    remoteIds.isEmpty() && submission.recoveryTarget == null && !submission.replyQuestion
 
 internal fun WorkbenchSession.rememberVerifiedAttachmentSubmission(submission: DraftSubmission) {
     if (submission.recoveryTarget != null) return

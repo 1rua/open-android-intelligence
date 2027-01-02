@@ -15,7 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-private const val HISTORY_PAGE_SIZE = 50
+internal const val HISTORY_PAGE_SIZE = 50
 private const val HISTORY_MAX_PAGES = 3
 private const val HISTORY_SUPPLEMENT_BUDGET_MS = 5_000L
 private const val MAX_SAFE_SEQUENCE = 9_007_199_254_740_991L
