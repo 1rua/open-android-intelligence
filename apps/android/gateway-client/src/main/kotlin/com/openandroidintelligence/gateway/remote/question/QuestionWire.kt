@@ -36,17 +36,30 @@ fun readQuestionToolRecord(method: String, arguments: String): AgentQuestionForm
     return decodeQuestionForm(body, QuestionDialect.ACP)
 }
 
+// 全敏感问卷经逐题校验后只存确认状态，不将空答案列表视为确认。
+private val redactedConfirmation = Json.canonical(obj("answered" to true, "redacted" to true))
+
 /** 只接受已由原生调用编号配对的完整问答记录，待答和失败记录不能用作答案。 */
 fun readConfirmedQuestionRecord(arguments: String, output: String): Pair<AgentQuestionForm, List<AgentQuestionAnswer>>? {
     val form = decodeQuestionForm(RemoteWireJson.parseObjectCandidate(arguments)) ?: return null
+    if (output == redactedConfirmation && form.questions.all { it.isSecret }) return form to emptyList()
     val result = RemoteWireJson.parseObjectCandidate(output) ?: return null
-    if (result.flag("pending") == true || result.field("error") != null || result.flag("isError") == true) return null
+    if (result.isPendingOrFailed()) return null
     val answers = decodeHarnessAnswers(result)
     if (answers.size != result.rows("answers")?.size) return null
     // 镜像会先移除敏感答案，仍须逐项核对其余问题，不能把缺失的普通答案认作已确认。
     val visible = form.copy(questions = form.questions.filterNot { it.isSecret })
     if (!form.accepts(answers) && !visible.accepts(answers)) return null
     return form to form.displayAnswers(answers)
+}
+
+private fun JsonValue.isPendingOrFailed() =
+    flag("pending") == true || field("error") != null || flag("isError") == true
+
+private fun AgentQuestionForm.confirmedOutput(answers: List<AgentQuestionAnswer>): String? {
+    val visible = questions.filterNot { it.isSecret }
+    if (visible.isEmpty()) return redactedConfirmation
+    return copy(questions = visible).encodeAnswers(answers)?.let(Json::canonical)
 }
 
 /** 已确认的敏感答案也不能进入工具详情和本机记录。只重新编码能核对的普通题目。 */
@@ -57,9 +70,8 @@ fun NativeExecutionStep.withoutSecretQuestionOutput(): NativeExecutionStep {
     if (body.rows("questions")?.none { it.flag("isSecret") == true } == true) return this
     // 仅保留可供迟答核验的等待凭据，拒绝夹带任何原始回答。
     if (awaitsLateQuestion()) return copy(output = Json.canonical(obj("pending" to true, "callId" to stepId)))
-    val record = readConfirmedQuestionRecord(arguments, raw) ?: return copy(output = null)
-    val visible = record.first.copy(questions = record.first.questions.filterNot { it.isSecret })
-    return copy(output = visible.encodeAnswers(record.second)?.let(Json::canonical))
+    val (form, answers) = readConfirmedQuestionRecord(arguments, raw) ?: return copy(output = null)
+    return copy(output = form.confirmedOutput(answers))
 }
 
 /** 已核验的迟答，不保留原文和敏感题的答案。 */
@@ -75,9 +87,7 @@ fun readConfirmedLateQuestion(callId: String, text: String): ConfirmedLateQuesti
     val reply = RemoteWireJson.parseObjectCandidate(text) ?: return null
     if (reply.text("kind") != "answer_to_pending_question" || reply.text("tool") != "ask_user_question" || reply.text("callId") != callId) return null
     val (form, answers) = readConfirmedQuestionRecord(text, text) ?: return null
-    val visible = form.copy(questions = form.questions.filterNot { it.isSecret })
-    val output = visible.encodeAnswers(answers) ?: return null
-    return ConfirmedLateQuestion(form, Json.canonical(output))
+    return ConfirmedLateQuestion(form, form.confirmedOutput(answers) ?: return null)
 }
 
 /** 上翻旧页只允许相同原生调用补齐等待中的答案，旧页不能重写已经确认的结果。 */

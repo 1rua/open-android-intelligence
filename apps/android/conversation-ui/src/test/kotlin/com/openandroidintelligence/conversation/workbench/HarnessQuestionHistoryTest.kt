@@ -143,7 +143,41 @@ class HarnessQuestionHistoryTest {
         }
     }
 
-    private class Host(private val includeSecret: Boolean = false, private val late: Boolean = false, private val paged: Boolean = false) : RemoteRpcChannel {
+    @Test fun 全部为敏感题时即时和迟到的确认都只恢复已回答状态() = runTest {
+        for (late in listOf(false, true)) {
+            val repo = repository(Host(onlySecret = true, late = late))
+            try {
+                val page = repo.timeline(id, PageRequest())
+                assertFalse(page.messages.any { row -> row.executionSteps.any { "私密答案" in it.output.orEmpty() } })
+                val entries = page.messages.map { it.toWorkbenchEntry(false, it.generationId, null, emptyList()) }
+                val items = TimelineDisplayModel().build(entries, threadId = id)
+                val cards = items.filterIsInstance<TimelineDisplayItem.Question>().map { it.card }
+                assertEquals(listOf(AgentQuestionState.ANSWERED), cards.map { it.state })
+                assertEquals(emptyList<AgentQuestionAnswer>(), cards.single().answers)
+                assertFalse(cards.single().canSubmit)
+            } finally {
+                repo.close()
+            }
+        }
+    }
+
+    @Test fun 全敏感问卷的空回执不能当作已确认回答() = runTest {
+        val repo = repository(Host(onlySecret = true, emptyReceipt = true))
+        try {
+            val page = repo.timeline(id, PageRequest())
+            val entries = page.messages.map { it.toWorkbenchEntry(false, it.generationId, null, emptyList()) }
+            val items = TimelineDisplayModel().build(entries, threadId = id)
+            assertFalse(items.filterIsInstance<TimelineDisplayItem.Question>().any { it.card.state == AgentQuestionState.ANSWERED })
+        } finally {
+            repo.close()
+        }
+    }
+
+    private class Host(
+        private val onlySecret: Boolean = false, private val includeSecret: Boolean = onlySecret,
+        private val late: Boolean = false, private val paged: Boolean = false,
+        private val emptyReceipt: Boolean = false,
+    ) : RemoteRpcChannel {
         override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "conn", 1)
         override val capabilities = setOf("harness.remote.v3")
         override val events = MutableSharedFlow<RemoteRpcEvent>()
@@ -162,10 +196,14 @@ class HarnessQuestionHistoryTest {
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
             if (JsonFields.string(params, "endpoint") == "session/follow") stream = requireNotNull(JsonFields.string(params, "streamId"))
             if (JsonFields.string(params, "endpoint") != "session/page") return obj("ok" to true)
-            val secret = if (includeSecret) """{"id":"token","question":"密钥","isSecret":true},""" else ""
-            val reply = if (includeSecret) """{"id":"token","selected":[],"custom":"私密答案"},""" else ""
-            val arguments = """{"questions":[$secret{"id":"modules","question":"选择模块","multi_select":true,"options":[{"label":"界面"},{"label":"网络"}]}]}"""
-            val result = """{"answers":[$reply{"id":"modules","selected":["界面","网络"],"custom":"自定义"}]}"""
+            val arguments = items("questions",
+                """{"id":"token","question":"密钥","isSecret":true}""",
+                """{"id":"modules","question":"选择模块","multi_select":true,"options":[{"label":"界面"},{"label":"网络"}]}""",
+            )
+            val result = if (emptyReceipt) """{"answers":[]}""" else items("answers",
+                """{"id":"token","selected":[],"custom":"私密答案"}""",
+                """{"id":"modules","selected":["界面","网络"],"custom":"自定义"}""",
+            )
             val output = if (late) """{"pending":true,"callId":"call"}""" else result
             val records = listOf(
                 event(1, "turn/start", obj("turn" to 1)),
@@ -178,6 +216,15 @@ class HarnessQuestionHistoryTest {
             )
             val replies = if (late) lateReplies(arguments, result) else emptyList()
             return historyPage(params, records, replies)
+        }
+
+        private fun items(key: String, secret: String, plain: String): String {
+            val rows = when {
+                onlySecret -> secret
+                includeSecret -> "$secret,$plain"
+                else -> plain
+            }
+            return """{"$key":[$rows]}"""
         }
 
         private fun historyPage(params: JsonValue.JObject, records: List<JsonValue>, replies: List<JsonValue>): JsonValue {
