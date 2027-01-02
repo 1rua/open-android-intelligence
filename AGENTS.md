@@ -16,5 +16,7 @@
 | 逐轮核对实时回复与历史，覆盖终态先到、回显缺失和多次重开。明确不同的请求或原生轮次即使同文也要分别保留 | `AcpDeliveryTimelineInteropTest`、`TimelineReconciliationTest`、`WorkbenchAcpTimelineIdentityTest` |
 | 开场清单不得隔开首问与回答。跟随最新消息时，发送后要在回复到达前检查新提问仍然可见，保留手动翻阅历史的位置 | `AcpPiStartupInteropTest`、`WorkbenchReadingContinuityUiTest`、`WorkbenchScrollToLatestTest` |
 | 中英文提示按业务归属放入对应资源文件，保留失败原因 | [资源校验](tools/check_string_resources_integrity.py)、`StateViewsTest`、`WorkbenchSendPersistenceTest` |
-| [真实会话验收](TEST_INFRA.md)须核对目标、保留原稿、原会话续发和独立查档。恢复前核实后台开关，清理失败时保留原始错误 | [流程反例](tools/e2e/test_real_agent.py)、[菜单与开关](tools/e2e/test_real_checks.py)、[进程诊断](tools/e2e/test_real_process.py)和[命令选测](tools/test_smart_test.py) |
+| [真实会话验收](TEST_INFRA.md)聚焦前复核落点，写入前核对原稿和唯一焦点，点选候选前核对筛选词。首发确认空白页，续发确认上轮回复或已绑定的选中会话，电脑、工作区或轮次冲突时停止。恢复前核实后台开关，回到原会话续发并独立查档 | [目标与原稿](tools/e2e/test_real_targets.py)、[流程反例](tools/e2e/test_real_agent.py)、[菜单与开关](tools/e2e/test_real_checks.py) |
+| 验收中断后停止派发。恢复设备、关闭服务失败时保留首因与取消状态，只补充脱敏诊断 | [设备恢复](tools/e2e/test_recovery_cleanup.py)、[进程与中断](tools/e2e/test_real_process.py)、[查档](tools/e2e/test_real_checks.py) |
+| 新增验收测试时区分离线自测和设备场景。日常自测不连接手机，即使本机已开启真机验收 | [统一入口](tools/e2e/offline.py)和[本地及两条 CI 的选测回归](tools/test_smart_test.py) |
 | 重连回放、实时事件和输入框操作应在同一线程更新工作台，运行期持久化留在后台。显式选择会话时，先完成选择再发布工作台 | `WorkbenchPersistenceThreadTest`、`RemoteRuntimeDiagnosticsTest` 和[退后台与锁屏验收](tools/e2e/real_agent.py) |
