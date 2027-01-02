@@ -3,7 +3,9 @@
 import hashlib
 import json
 import os
+import select
 import shutil
+import signal
 import subprocess
 from asyncio import CancelledError
 from pathlib import Path
@@ -161,16 +163,48 @@ def test_reverse_cleanup_failure_preserves_cancellation(exercise_with_failing_re
     assert failure.value.__notes__ == ["无法移除验收使用的 ADB 反向转发"]
 
 
-def test_reverse_cleanup_failure_fails_a_successful_run(monkeypatch, exercise_with_failing_reverse_cleanup):
+@pytest.fixture
+def completed_chat(monkeypatch):
     chat = SimpleNamespace(
         connect=lambda _: None, prepare=lambda: None, send_once=lambda: ("测试消息", "测试回复"), reopen=lambda _: None,
     )
     monkeypatch.setattr(real_agent, "RealChat", lambda _: chat)
 
+
+def test_reverse_cleanup_failure_fails_a_successful_run(completed_chat, exercise_with_failing_reverse_cleanup):
     with pytest.raises(E2EDeviceError, match="^无法移除验收使用的 ADB 反向转发$") as failure:
         exercise_with_failing_reverse_cleanup(installed=True)
 
     assert "模拟的清理私密日志正文" not in "".join(format_exception(failure.value))
+
+
+@pytest.mark.parametrize("original", [AssertionError("验收未完成"), CancelledError("验收取消")])
+def test_recording_cleanup_keeps_original_without_adb_details(tmp_path, monkeypatch, original):
+    device = RealRecordingDevice("emulator-example")
+    monkeypatch.setattr(shutil, "which", lambda name: name)
+
+    def reply(args, **_):
+        if args[:3] == ["emu", "screenrecord", "start"]:
+            return CompletedProcess(args, 0, "OK", "")
+        assert args == ["emu", "screenrecord", "stop"]
+        raise E2EDeviceError("私密设备输出")
+
+    device._run = reply
+    with pytest.raises(type(original)) as failure:
+        with device.recording(tmp_path / "record.webm"):
+            raise original
+
+    assert failure.value is original
+    assert failure.value.__notes__ == ["录屏未正常结束"]
+    assert "私密设备输出" not in "".join(format_exception(failure.value))
+
+
+def test_cleanup_failure_ignores_already_handled_errors(completed_chat, exercise_with_failing_reverse_cleanup):
+    try:
+        raise TimeoutError("上一次验收已处理")
+    except TimeoutError:
+        with pytest.raises(E2EDeviceError, match="^无法移除验收使用的 ADB 反向转发$"):
+            exercise_with_failing_reverse_cleanup(installed=True)
 
 
 HOST = """
@@ -205,7 +239,9 @@ export class HostPluginRuntime {
     this.log.warn('Codex call failed', {method: 'turn/start', code: 'private failure'})
     this.log.debug('host rpc ok', {method: 'codex.app.call', subMethod: 'private method'})
   }
-  async authorizeHostWithAccount() {}
+  async authorizeHostWithAccount() {
+    if (process.env.CHECK_FAILURE === 'startup') throw new Error('验收电脑启动失败')
+  }
   hostStatus() { return {online: true} }
   acpStatus() { return {state: 'ready', availableBackends: []} }
   codexStatus() { return {available: this.config.codex?.enabled === true} }
@@ -241,7 +277,7 @@ def create_isolated_host(tmp_path):
     server = tmp_path / "tools/remote-server/fixed-server.mjs"
     entry.parent.mkdir(parents=True)
     server.parent.mkdir()
-    for name in (entry.name, "real_codex_host.mjs"):
+    for name in (entry.name, "real_codex_host.mjs", "acceptance_cleanup.mjs"):
         shutil.copyfile(Path(__file__).with_name(name), entry.parent / name)
     server.write_text("""
 import { writeFile } from 'node:fs/promises'
@@ -272,15 +308,99 @@ def test_host_log_is_readable_before_the_next_call_and_server_shuts_down(tmp_pat
         assert (config["codex_thread"], config["codex_skill"]) == ("thread", "oai-e2e-command-check")
 
 
-def test_codex_host_preserves_primary_failure_when_both_cleanup_steps_fail(tmp_path):
+@pytest.mark.parametrize(("stage", "stop", "expected"), [
+    ("start", signal.SIGINT, 130),
+    ("project/create", signal.SIGTERM, 143),
+    ("thread/start", signal.SIGINT, 130),
+])
+def test_cancellation_stops_boot_before_next_request_and_preserves_exit_code(tmp_path, stage, stop, expected):
     entry, env = create_isolated_host(tmp_path)
-    env["CHECK_FAILURE"] = "1"
-    checked = subprocess.run(["node", entry, "--codex-commands"], input="q\n", capture_output=True,
-                             text=True, env=env, timeout=10)
+    # 由测试插件向当前测试进程本身发信号，待信号被收到后再结束本次调用。
+    plugin = Path(env["OAI_E2E_HOST_PLUGIN"])
+    plugin.write_text(HOST + """
+import { once } from 'node:events'
+const api = HostPluginRuntime.prototype
+let cancelled = false
+for (const name of ['start', 'authorizeHostWithAccount', 'codexCall', 'close']) {
+  const original = api[name]
+  api[name] = async function (...args) {
+    const stage = name === 'codexCall' ? args[0].method : name
+    if (cancelled) console.log('后续调用', stage)
+    if (stage === process.env.CANCEL_AT) {
+      const stop = process.env.CANCEL_SIGNAL
+      const received = once(process, stop)
+      cancelled = true
+      process.kill(process.pid, stop)
+      await received
+    }
+    return original.apply(this, args)
+  }
+}
+""", encoding="utf-8")
+    env.update(CANCEL_AT=stage, CANCEL_SIGNAL=stop.name, CHECK_FAILURE="1" if stage == "thread/start" else "")
+    command = ["node", entry, "--codex-commands"]
+    checked = subprocess.run(command, input="", capture_output=True, text=True, env=env, timeout=10)
+    assert [line for line in checked.stdout.splitlines() if line.startswith("后续调用")] == ["后续调用 close"], checked.stderr
+    assert "OAI_E2E_REAL_CONFIG=" not in checked.stdout
+    assert (tmp_path / "closed").read_text() == "ok"
+    assert checked.returncode == expected, checked.stderr
+    if env["CHECK_FAILURE"]:
+        assert "验收电脑未正常关闭" in checked.stderr and "验收服务未正常退出" in checked.stderr
+    assert "private" not in checked.stderr
+
+
+@pytest.mark.parametrize(("stop", "expected"), [(signal.SIGINT, 130), (signal.SIGTERM, 143)])
+def test_operator_signal_after_ready_is_not_a_successful_quit(tmp_path, stop, expected):
+    entry, env = create_isolated_host(tmp_path)
+    # 等待公开的就绪通知，模拟操作者取消已启动的专用验收服务。
+    command = ["node", entry, "--codex-commands"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, env=env) as process:
+        try:
+            assert select.select([process.stdout], [], [], 10)[0]
+            assert process.stdout.readline().startswith("OAI_E2E_REAL_CONFIG=")
+            process.send_signal(stop)
+            assert process.wait(timeout=10) == expected
+        finally:
+            if process.poll() is None:
+                process.kill()
+    assert (tmp_path / "closed").read_text() == "ok"
+
+
+def test_acp_host_keeps_startup_failure_when_host_and_server_cleanup_fail(tmp_path):
+    entry, env = create_isolated_host(tmp_path)
+    env["CHECK_FAILURE"] = "startup"
+    checked = subprocess.run(["node", entry], input="q\n", capture_output=True, text=True, env=env, timeout=10)
     assert checked.returncode != 0
-    assert "隔离的原生 Codex 调用 dsh/skills 失败" in checked.stderr
-    assert "验收电脑未正常关闭" in checked.stderr
-    assert "验收服务未正常退出" in checked.stderr
+    assert "验收电脑启动失败" in checked.stderr
+    assert "验收电脑未正常关闭" in checked.stderr and "验收服务未正常退出" in checked.stderr
+    assert "private" not in checked.stderr
+    assert (tmp_path / "closed").read_text() == "ok"
+
+
+@pytest.mark.parametrize("primary_failure", [False, True])
+def test_codex_host_reports_model_cleanup_with_or_without_primary_failure(tmp_path, primary_failure):
+    entry, env = create_isolated_host(tmp_path)
+    # 回环服务关闭后才报告故障，验证最后一道清理也不能覆盖原错误。
+    fault = tmp_path / "model-fault.mjs"
+    fault.write_text("""
+import { Server } from 'node:http'
+const close = Server.prototype.close
+Server.prototype.close = function (callback) {
+  return close.call(this, () => callback?.(new Error('private model detail')))
+}
+""", encoding="utf-8")
+    env["CHECK_FAILURE"] = "1" if primary_failure else ""
+    command = ["node", "--import", fault, entry, "--codex-commands"]
+    checked = subprocess.run(command, input="q\n", capture_output=True, text=True, env=env, timeout=10)
+    assert checked.returncode != 0
+    if primary_failure:
+        assert "隔离的原生 Codex 调用 dsh/skills 失败" in checked.stderr
+        assert "验收电脑未正常关闭" in checked.stderr
+        assert "验收服务未正常退出" in checked.stderr
+    else:
+        assert "OAI_E2E_REAL_CONFIG=" in checked.stdout
+    assert "验收模型未正常关闭" in checked.stderr
     assert "private" not in checked.stderr
 
 

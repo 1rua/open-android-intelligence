@@ -8,6 +8,7 @@ requires-python = ">=3.12"
 dev = [
   "pytest>=8.3.0,<9",
   "PyYAML==6.0.3",
+  "Pillow",
 ]
 
 [tool.pytest.ini_options]

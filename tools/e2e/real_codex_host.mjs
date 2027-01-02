@@ -5,6 +5,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
+import { promisify } from 'node:util'
 
 const testSkill = 'oai-e2e-command-check'
 const methods = new Set(['dsh/skills', 'thread/start', 'thread/fork', 'turn/start', 'thread/compact/start', 'review/start'])
@@ -32,7 +33,7 @@ function offlineModel() {
   })
 }
 
-export async function prepareCodexHome(root) {
+export async function prepareCodexHome(root, cleanup) {
   // 测试使用新建的 Codex、DSH 配置与身份，且无需登录外部模型。
   const codexHome = join(root, 'codex-home')
   process.env.CODEX_HOME = codexHome
@@ -44,8 +45,9 @@ export async function prepareCodexHome(root) {
   const model = offlineModel()
   model.listen(0, '127.0.0.1')
   await once(model, 'listening')
-  try {
-    await writeFile(join(codexHome, 'config.toml'), `model_provider = "oai-e2e"
+  // 等待监听器真正关闭，配置写入或后续插件加载失败也能执行回收。
+  cleanup.defer('验收模型未正常关闭', promisify(model.close.bind(model)))
+  await writeFile(join(codexHome, 'config.toml'), `model_provider = "oai-e2e"
 [model_providers.oai-e2e]
 name = "OAI E2E"
 base_url = "http://127.0.0.1:${model.address().port}/v1"
@@ -53,11 +55,6 @@ wire_api = "responses"
 request_max_retries = 0
 stream_max_retries = 0
 `, { mode: 0o600 })
-  } catch (failure) {
-    model.close()
-    throw failure
-  }
-  return model
 }
 
 async function seedCall(host, method, params) {
@@ -68,11 +65,11 @@ async function seedCall(host, method, params) {
   }
 }
 
-async function waitForListedThread(host, cwd, threadId) {
+async function waitForListedThread(call, cwd, threadId) {
   const deadline = Date.now() + 20_000
   let listed
   do {
-    const { data } = await seedCall(host, 'thread/list', { cwd, limit: 10 })
+    const { data } = await call('thread/list', { cwd, limit: 10 })
     listed = data.find(item => item.id === threadId)
     if (listed && listed.status?.type !== 'active') return
     await wait(400)
@@ -80,7 +77,8 @@ async function waitForListedThread(host, cwd, threadId) {
   throw new Error(listed ? '隔离测试会话仍有未结束的轮次' : '隔离测试会话未出现在目录中')
 }
 
-export async function seedCodex(host, cwd, deviceName) {
+export async function seedCodex(host, cwd, deviceName, interruptible) {
+  const call = (method, params) => interruptible(() => seedCall(host, method, params))
   const folder = join(cwd, '.agents', 'skills', testSkill)
   await mkdir(folder, { recursive: true, mode: 0o700 })
   await writeFile(join(folder, 'SKILL.md'), `---
@@ -90,19 +88,19 @@ description: 验收命令菜单的只读测试技能
 
 仅用于确认 Codex 能列出本目录的技能。
 `, { mode: 0o600 })
-  const { project } = await seedCall(host, 'project/create', {
+  const { project } = await call('project/create', {
     name: deviceName, roots: [{ path: cwd }], idempotencyKey: randomUUID(),
   })
   if (!project?.id) throw new Error('原生 Codex 未确认验收项目')
-  const { thread } = await seedCall(host, 'thread/start', { cwd })
+  const { thread } = await call('thread/start', { cwd })
   if (!thread?.id) throw new Error('原生 Codex 未确认验收会话')
   // 用闭环首发让这条专用会话进入历史，等它结束后再运行手机场景。
-  await seedCall(host, 'turn/start', {
+  await call('turn/start', {
     threadId: thread.id, input: [{ type: 'text', text: 'OAI 菜单验收' }],
   })
-  await seedCall(host, 'thread/name/set', { threadId: thread.id, name: deviceName })
-  const { names } = await seedCall(host, 'dsh/skills', { threadId: thread.id })
+  await call('thread/name/set', { threadId: thread.id, name: deviceName })
+  const { names } = await call('dsh/skills', { threadId: thread.id })
   if (!names.includes(testSkill)) throw new Error('原生 Codex 未加载隔离测试技能')
-  await waitForListedThread(host, cwd, thread.id)
+  await waitForListedThread(call, cwd, thread.id)
   return { codex_thread: thread.id, codex_skill: testSkill }
 }

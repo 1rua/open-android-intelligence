@@ -16,6 +16,8 @@
 
 协议测试 `npm run test:remote` 使用 Node 24.18.0 或更高的 24.x 版本。系统版本不符时，Linux x64 会尝试复用已安装的仓库工具链，不自动下载。其他平台请先切换到兼容的 Node 版本。
 
+本地和两条 CI 统一运行 `python3 -m tools.e2e.offline`。新自测放在 `tools/e2e/test_*.py`，需要设备的场景放在 `tools/e2e/scenarios/`。离线自测使用 Python 开发依赖（含 Pillow）和本机回环服务，首次准备需在 `tools/remote-server` 与 `tools/remote-interop` 分别运行 `npm ci`。它不访问手机或外部模型。
+
 单独修改安装占用工具也会触发 `npm test`。修改分发脚本或签名校验时，本地另测脚本和包体边界，PR 的快速门禁使用 Java 21、Android SDK 和测试证书验证实际重压缩、对齐和重签名。未知变更和全量检查也包含这组验证。
 
 > 支持附加 `-- --since <git-ref>` 指定增量比对基线（例如 `npm run test:pr -- --since origin/dev`）；未指定时自动探测 `origin/dev` merge-base 或 `HEAD~1` 并合并当前未跟踪与未提交变更。
@@ -102,7 +104,7 @@ node tools/e2e/verify_agent_history.mjs pi build/reports/e2e/pi
 node tools/e2e/verify_agent_history.mjs antigravity build/reports/e2e/agy
 ```
 
-每个场景使用独立报告目录。核对 `report.html`、`report.json`、`apk.sha256` 和截图。录屏按轮次单独保存，长轮次在采集界面时每约 120 秒换段并逐段检查视频帧。单次回复最长等 10 分钟，等待时不重复发送。测试服务中输入 `q` 退出。报告可能含本机助手列表、工作区名称与模型配置，外发前应脱敏，账号配置文件不可公开。
+每个场景使用独立报告目录。核对 `report.html`、`report.json`、`apk.sha256` 和截图。录屏按轮次单独保存，长轮次在采集界面时每约 120 秒换段并逐段检查视频帧。单次回复最长等 10 分钟，等待时不重复发送。测试服务中输入 `q` 正常退出。收到 `SIGINT` 或 `SIGTERM` 时停止后续派发，退出码分别为 130 和 143。设备恢复或服务关闭失败会附加脱敏诊断，保留最先发生的错误。报告可能含本机助手列表、工作区名称与模型配置，外发前应脱敏，账号配置文件不可公开。
 
 #### 原生 Codex 命令菜单
 

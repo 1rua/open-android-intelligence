@@ -2,6 +2,7 @@
 
 import re
 
+from tools.e2e import real_targets
 from tools.e2e.core import BySemantics, find_nodes
 
 
@@ -146,8 +147,12 @@ def reveal_history(chat, target):
     for _ in range(12):
         frame = chat.wait_visible(browser)
         footer = chat.wait_visible(chat.AGENTS)
-        rows = find_nodes(chat.ctx.driver.dump_semantics(), locator)
-        if rows and row_in_view(rows[0], frame, footer):
+        roots = chat.ctx.driver.dump_semantics()
+        real_targets.require_active(chat, roots)
+        rows = find_nodes(roots, locator)
+        if len(rows) > 1:
+            raise AssertionError("会话列表中存在重复编号，已阻止打开")
+        if rows and rows[0].enabled and row_in_view(rows[0], frame, footer):
             return
         chat.scroll_node(frame, upwards=not rows or rows[0].center[1] >= frame.bounds[1])
     raise AssertionError("重开目标未进入可点击列表范围")
@@ -317,22 +322,29 @@ def select_plan(chat):
     chat.snapshot("controls")
 
 
+def choose_host(chat, selector, host, step, timeout):
+    tag = chat.ctx.wait.wait_for_predicate(
+        "等到指定验收电脑在线", lambda roots: named_option(roots, selector, host), timeout=timeout,
+    )
+
+    def confirm(roots):
+        if named_option(roots, selector, host) != tag:
+            raise AssertionError("验收电脑列表已变化，已阻止连接")
+
+    chat.click(BySemantics(tag=tag, enabled=True), step, guard=confirm)
+
+
 def select_host(chat, host):
     chat.ensure_drawer()
     chat.click(chat.HOSTS, "展开电脑列表")
     chat.click(BySemantics(tag="drawer-host-refresh"), "刷新电脑列表")
 
     options = BySemantics(tag_prefix="drawer-host-option:")
-    tag = chat.ctx.wait.wait_for_predicate(
-        "等到指定验收电脑在线", lambda roots: named_option(roots, options, host), timeout=18,
-    )
-    chat.click(BySemantics(tag=tag), f"切换到 {host}")
+    choose_host(chat, options, host, f"切换到 {host}", 18)
     chat.wait_visible(chat.OPEN_DRAWER_BUTTON, timeout=35)
     chat.ensure_drawer()
     chat.ctx.wait.wait_for_predicate(
-        f"确认已切到 {host}", lambda roots: any(
-            child.text == host for bar in find_nodes(roots, chat.HOSTS) for child in bar.flatten()
-        ), timeout=30,
+        f"确认已切到 {host}", lambda roots: real_targets.active_host(roots, host), timeout=30,
     )
     chat.host = host
 

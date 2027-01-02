@@ -95,8 +95,7 @@ class ChatScreen(BasePage):
     def send_message(self, text: str, *, timeout: float = 25.0) -> None:
         """向对话输入框填入消息并点击发送，等待草稿清空与时间线更新。"""
         self.fill(self.COMPOSER_INPUT, text, f"输入测试消息: {text}", timeout=timeout)
-        self.wait_visible(self.COMPOSER_SEND_ENABLED, timeout=timeout)
-        self.click(self.COMPOSER_SEND_ENABLED, "点击发送消息按钮", timeout=timeout)
+        self._submit_message(text, timeout=timeout)
 
         # 等待时间线容器呈现，并确认输入框草稿已提交清空（避免后续文本断言误匹配输入草稿）
         self.wait_visible(self.TIMELINE, timeout=timeout)
@@ -105,6 +104,10 @@ class ChatScreen(BasePage):
             lambda roots: self._composer_draft_cleared(roots, text),
             timeout=timeout,
         )
+
+    def _submit_message(self, text: str, *, timeout: float) -> None:
+        self.wait_visible(self.COMPOSER_SEND_ENABLED, timeout=timeout)
+        self.click(self.COMPOSER_SEND_ENABLED, "点击发送消息按钮", timeout=timeout)
 
     @classmethod
     def _composer_draft_cleared(cls, roots: list[SemanticNode], sent_text: str) -> bool:

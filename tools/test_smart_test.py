@@ -1,6 +1,9 @@
 """验证 Remote、手机和 Android 的测试选路与失败传播。"""
 import importlib.util
+import os
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -320,23 +323,31 @@ def test_pure_android_kotlin_edit_does_not_trigger_python_ci_planning_tests_loca
     assert not any("pytest" in command for command in commands)
 
 
-def test_agent_acceptance_checks_run_locally_and_in_both_ci_workflows():
-    """验收脚本自身的断言要在日常门禁执行，不需要连接手机或模型。"""
+@pytest.mark.parametrize(("workflow", "job"), [
+    ("remote-client.yml", "fast"), ("ci.yml", "gateway-and-protocol"),
+])
+def test_offline_gate_selects_every_suite_locally_and_in_ci(workflow, job):
+    """从实际运行的任务核对入口，避免把其他任务或注释里的文件名当作已执行。"""
+    config = yaml.safe_load((REPO_ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8"))
+    lines = [line for step in config["jobs"][job]["steps"] for line in step.get("run", "").splitlines()]
+    commands = [shlex.split(line.rstrip("\\")) for line in lines if line.strip().startswith(("python ", "python3 "))]
+    invocation = ["-m", "tools.e2e.offline"]
+    assert [cmd[1:] for cmd in commands].count(invocation) == 1, f"{workflow} 的 {job} 应运行 python -m tools.e2e.offline"
     runner = load_runner()
-    commands = []
-    runner.run_command = lambda command, **kwargs: commands.append(command) or 0
-    assert runner.execute_strategy("fast", runner.analyze_impact(["tools/e2e/real_agent.py"])) == 0
-    plans = {"tools/smart-test.py": [" ".join(command) for command in commands]}
-    for workflow in ("remote-client.yml", "ci.yml"):
-        config = yaml.safe_load((REPO_ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8"))
-        plans[workflow] = [step.get("run", "") for job in config["jobs"].values() for step in job.get("steps", [])]
-    for source, steps in plans.items():
-        tests = {token for step in steps if "-m pytest" in step for token in step.split()}
-        for suite in (
-            "tools/e2e/test_real_agent.py", "tools/e2e/test_real_checks.py", "tools/e2e/test_real_process.py",
-            "tools/e2e/test_streaming_acceptance.py", "tools/e2e/test_login_keyboard.py",
-        ):
-            assert suite in tests, f"{source} 的 pytest 命令漏选 {suite}"
+    runner.run_command = lambda command, **kwargs: 41 if command[1:] == invocation else 0
+    assert runner.execute_strategy("fast", runner.analyze_impact(["tools/e2e/test_new.py"])) == 41
+
+
+def test_offline_collection_includes_new_tests_and_excludes_live_devices():
+    """实际让 pytest 收集文件。即使开发机保留真机开关，也不能选入设备场景。"""
+    result = subprocess.run(
+        [sys.executable, "-m", "tools.e2e.offline"], cwd=REPO_ROOT, capture_output=True, text=True,
+        env={**os.environ, "OAI_E2E_LIVE": "1", "PYTEST_ADDOPTS": "--collect-only"},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    suites = {p.relative_to(REPO_ROOT).as_posix() for p in (REPO_ROOT / "tools/e2e").glob("test_*.py")}
+    assert all(name in result.stdout for name in suites), result.stdout
+    assert "tools/e2e/scenarios/" not in result.stdout
 
 
 def test_pr_combines_full_and_targeted_play_but_keeps_fast_and_release_costs():

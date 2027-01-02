@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from tools.e2e.core import (
@@ -12,6 +12,7 @@ from tools.e2e.core import (
     E2ERuntimeContext,
     SemanticNode,
     SmartWaitTimeoutError,
+    find_nodes,
 )
 
 
@@ -91,19 +92,32 @@ class BasePage:
             logging.getLogger(__name__).debug("短时探测未发现目标节点")
             return False
 
+    def _confirm_tap(self, node, checked, guard):
+        if guard is None:
+            return node
+        # 截屏期间目录或原稿也可能改变。聚焦与正式点击都要在同一帧确认条件和落点。
+        roots = self.ctx.driver.dump_semantics()
+        guard(roots)
+        matches = find_nodes(roots, checked)
+        if len(matches) != 1 or not matches[0].enabled or matches[0].center != node.center:
+            raise AssertionError("点击前操作目标已变化，已停止操作")
+        return matches[0]
+
     def click(
         self,
         locator: BySemantics,
         step_name: str,
         *,
         timeout: float | None = None,
+        guard: Callable[[list[SemanticNode]], None] | None = None,
     ) -> SemanticNode:
         """等待目标语义稳定后执行点击，并记录操作前后视觉留痕。"""
         checked = self._ensure_semantics_locator(locator)
         started = time.monotonic()
         node = self.ctx.wait.wait_for(checked, timeout=timeout, require_stable=True)
-        tap_point = self._node_tap_point(node)
         before_png = self.ctx.driver.capture_screenshot_bytes()
+        node = self._confirm_tap(node, checked, guard)
+        tap_point = self._node_tap_point(node)
         self.ctx.driver.tap_point(tap_point[0], tap_point[1])
         self._settle_after_input(step_name)
         after_png = self.ctx.driver.capture_screenshot_bytes()
@@ -126,14 +140,16 @@ class BasePage:
         step_name: str,
         *,
         secret: bool = False,
+        guard: Callable[[list[SemanticNode]], None] | None = None,
         timeout: float | None = None,
     ) -> SemanticNode:
         """语义点击聚焦输入框，清空既有内容后输入文本并等待软键盘与布局稳定。"""
         checked = self._ensure_semantics_locator(locator)
         started = time.monotonic()
         node = self.ctx.wait.wait_for(checked, timeout=timeout, require_stable=True)
-        tap_point = self._node_tap_point(node)
         before_png = self.ctx.driver.capture_screenshot_bytes()
+        node = self._confirm_tap(node, checked, guard)
+        tap_point = self._node_tap_point(node)
 
         # 先点击输入框聚焦并等待软键盘弹出后的布局位移收敛
         self.ctx.driver.tap_point(tap_point[0], tap_point[1])
@@ -141,6 +157,14 @@ class BasePage:
         if focused.editable and not focused.focused:
             raise AssertionError(f"未聚焦目标输入框 {checked.describe()}，已停止输入")
 
+        if guard is not None:
+            # 键盘写入会清空当前聚焦框，原稿与唯一焦点必须取自同一帧。
+            roots = self.ctx.driver.dump_semantics()
+            guard(roots)
+            targets = find_nodes(roots, checked)
+            editors = [n for n in find_nodes(roots, BySemantics(editable=True)) if n.focused]
+            if len(targets) != 1 or not targets[0].enabled or editors != targets:
+                raise AssertionError("输入焦点已变化，已停止写入")
         # 清空已有预填文本后再输入目标内容，避免字符串追加拼接
         self.ctx.driver.input_text(value, clear_first=True)
         updated_node = self.ctx.wait.wait_for(checked, timeout=timeout, require_stable=True)
