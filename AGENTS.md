@@ -13,7 +13,7 @@
 | 新工作树用 `npm run agent:status` 核对工具链，Android 验证共用同一把锁 | [工作树与锁测试](tools/test_developer_quality.py) |
 | 新会话只展示后端确认的选项，读取目录不应额外创建会话。断线或重启后，创建结果未知的原稿不得另建 | `RemoteDraftReconnectTest`、`RemoteDraftSnapshotTest`、`WorkbenchFailedDraftRetryAndGuardTest`、`EncryptedMirrorRecoveryTest` |
 | 未派发的原稿应可编辑。投递结果未知时先按原请求查证，查不到通道不能当作查无消息 | `ConversationFailureMirrorTest`、`WorkbenchAttachmentOutcomeTest`、`WorkbenchNativeAttachmentReceiptTest` |
-| 逐轮核对实时回复与历史，覆盖终态先到、回显缺失和多次重开。明确不同的请求或原生轮次即使同文也要分别保留 | `AcpDeliveryTimelineInteropTest`、`TimelineReconciliationTest`、`WorkbenchAcpTimelineIdentityTest` |
+| 逐轮核对终态先到、回显缺失和多次重开。不同请求或原生轮次即使同文也要保留。折叠历史按请求号定位时，先排除其他会话、发送方及冲突归档，再判断是否唯一 | `WorkbenchHistoryWindow.selectRecent`、`WorkbenchProgressiveHistoryTest`、`AcpDeliveryTimelineInteropTest`、`TimelineReconciliationTest`、`WorkbenchAcpTimelineIdentityTest` |
 | 开场清单不得隔开首问与回答。跟随最新消息时，发送后要在回复到达前检查新提问仍然可见，保留手动翻阅历史的位置 | `AcpPiStartupInteropTest`、`WorkbenchReadingContinuityUiTest`、`WorkbenchScrollToLatestTest` |
 | 中英文提示按业务归属放入对应资源文件，保留失败原因 | [资源校验](tools/check_string_resources_integrity.py)、`StateViewsTest`、`WorkbenchSendPersistenceTest` |
 | [真实会话验收](TEST_INFRA.md)须核对目标、保留原稿、原会话续发和独立查档。恢复前核实后台开关，清理失败时保留原始错误 | [流程反例](tools/e2e/test_real_agent.py)、[菜单与开关](tools/e2e/test_real_checks.py)、[进程诊断](tools/e2e/test_real_process.py)和[命令选测](tools/test_smart_test.py) |

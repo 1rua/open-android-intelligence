@@ -20,16 +20,38 @@ data class WorkbenchHistoryWindowState(
     val olderFailureId: Long? = null,
 )
 
-/** 历史重读会把临时消息换成归档编号。只沿用同一会话、同一发送身份已经展示的轮次。 */
-internal fun TimelinePage.retainVisibleTurnIds(current: Map<String, TimelineMessage>): Set<String> {
-    if (recentTurnStartId == null || current.isEmpty()) return current.keys
-    val clients = current.values.filter { it.clientMessageId != null && it.canRetainPosition() }
-        .groupBy { Triple(it.conversationId, it.clientMessageId, it.sender) }
-    val eligible = messages.filter { it.canRetainPosition() }
-    val anchors = eligible.filter { row ->
-        val old = clients[Triple(row.conversationId, row.clientMessageId, row.sender)]?.singleOrNull()
-        row.retainsVisiblePosition(current[row.id], old)
+/** 请求号只用于缩小候选范围。先核对会话、发送方和归档证据，再要求唯一匹配。 */
+private class HistoryRequests(rows: Collection<TimelineMessage>) {
+    private val candidates = rows.filter { it.clientMessageId != null && !it.conflictsWithRequest(it.clientMessageId) }
+        .groupBy { it.clientMessageId }
+
+    // 同一轮的多段回复可以一起显示，跨轮同号时不能凭一个旧占位展开多轮。
+    fun placeholderReplacements(archive: List<TimelineMessage>): Set<String> = archive.asSequence()
+        .filter { it.historySequence != null && replacesPlaceholder(it) }
+        .groupBy { Triple(it.conversationId, it.sender, it.clientMessageId) }
+        .values.filter { rows ->
+            val turn = rows.first().generationId
+            rows.size == 1 || !turn.isNullOrBlank() && rows.all { it.generationId == turn }
+        }.flatten().mapTo(hashSetOf()) { it.id }
+
+    private fun replacesPlaceholder(row: TimelineMessage): Boolean {
+        if (row.conflictsWithRequest(row.clientMessageId)) return false
+        val old = candidates[row.clientMessageId]?.singleOrNull {
+            it.conversationId == row.conversationId && it.sender == row.sender && it.canRetainPosition()
+        }
+        return old?.localPlaceholder == true
     }
+
+    fun containsSubmission(atom: LocalSendAtom) =
+        candidates[atom.clientMessageId]?.singleOrNull(atom::matchesTimelineIdentity) != null
+}
+
+/** 历史重读会把临时消息换成归档编号。只沿用同一会话、同一发送身份已经展示的轮次。 */
+private fun TimelinePage.retainVisibleTurnIds(current: Map<String, TimelineMessage>): Set<String> {
+    if (recentTurnStartId == null || current.isEmpty()) return current.keys
+    val eligible = messages.filter { it.canRetainPosition() }
+    val replacements = HistoryRequests(current.values).placeholderReplacements(eligible)
+    val anchors = eligible.filter { row -> row.id in replacements || row.retainsVisiblePosition(current[row.id]) }
     // 轮次编号只在各自会话内有效。没有轮次时只保留已核对的消息本身。
     val turns = anchors.filterNot { it.generationId.isNullOrBlank() }.mapTo(hashSetOf()) { it.conversationId to it.generationId }
     return current.keys + eligible.filter { (it.conversationId to it.generationId) in turns }.map { it.id } + anchors.map { it.id }
@@ -37,15 +59,9 @@ internal fun TimelinePage.retainVisibleTurnIds(current: Map<String, TimelineMess
 
 private fun TimelineMessage.canRetainPosition() = conversationId != null && !isDeleted && !hasUnverifiedBody && !hasHiddenBodyBlocks
 
-private fun TimelineMessage.retainsVisiblePosition(previous: TimelineMessage?, old: TimelineMessage?): Boolean {
-    if (historySequence == null) return false
-    if (previous != null && previous.canRetainPosition() && previous.conversationId == conversationId && previous.sender == sender) return true
-    return replacesVisiblePlaceholder(old)
-}
-
-private fun TimelineMessage.replacesVisiblePlaceholder(old: TimelineMessage?): Boolean {
-    return old != null && old.localPlaceholder && old.sender == sender && !conflictsWithRequest(old.clientMessageId)
-}
+private fun TimelineMessage.retainsVisiblePosition(previous: TimelineMessage?): Boolean =
+    historySequence != null && previous != null && previous.canRetainPosition() &&
+        previous.conversationId == conversationId && previous.sender == sender
 
 /** 未展开的同页消息保持原始形态，直到界面确实需要投影它们。 */
 internal class WorkbenchHistoryWindow {
@@ -87,9 +103,10 @@ internal class WorkbenchHistoryWindow {
         )
 
     fun selectRecent(
-        page: TimelinePage, visibleIds: Set<String>, diffVersion: Long, online: Boolean,
+        page: TimelinePage, current: Map<String, TimelineMessage>, diffVersion: Long, online: Boolean,
         progress: ConversationReadingProgress? = null,
     ): TimelinePage {
+        val visibleIds = page.retainVisibleTurnIds(current)
         val start = page.recentStartAfterReading(progress)
         val hidden = page.messages.take(start).filterNot { it.isDeleted || it.id in visibleIds }
         val hiddenIds = hidden.mapTo(hashSetOf()) { it.id }
@@ -273,12 +290,12 @@ private fun splitDeferred(batch: HistoryBatch, startId: String): DeferredHistory
 
 internal data class HistoryBatch(val page: TimelinePage, val diffVersion: Long) {
     // 仅在折叠页需要核对本机回执时建立索引，流式更新不再逐条扫描整页。
-    private val users by lazy { page.messages.filter { it.sender == "user" }.associateBy { it.id } }
-    private val byClient by lazy { users.values.filter { it.clientMessageId != null }.groupBy { it.clientMessageId } }
+    private val messages by lazy { page.messages.associateBy { it.id } }
+    private val requests by lazy { HistoryRequests(page.messages) }
 
     fun containsSubmission(atom: LocalSendAtom): Boolean {
-        val row = users[atom.messageId] ?: byClient[atom.clientMessageId]?.singleOrNull() ?: return false
-        return atom.matchesTimelineIdentity(row)
+        val exact = messages[atom.messageId]
+        return exact?.let(atom::matchesTimelineIdentity) == true || requests.containsSubmission(atom)
     }
 }
 

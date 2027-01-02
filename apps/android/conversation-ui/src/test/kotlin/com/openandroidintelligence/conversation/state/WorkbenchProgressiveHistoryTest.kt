@@ -37,6 +37,31 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchProgressiveHistoryTest {
+    // 为同一请求同时加入外部会话和冲突归档，验证无关候选不挤掉有效记录。
+    @Test fun 折叠页同号的其他会话与冲突归档不能干扰原请求定位() = runTest {
+        val client = ClientMessageId("first-request")
+        val saved = message("archived", 1).copy(clientMessageId = client, historySequence = 1)
+        val disk = MemoryStore(null)
+        disk.saveSendAtoms(thread.value, listOf(LocalSendAtom(thread, client, saved.parts, 1).accepted(client.value)))
+        val repo = ProgressiveRepository().apply {
+            recentPage = {
+                val foreign = saved.copy(id = "foreign", conversationId = ConversationId("other"))
+                val conflict = saved.copy(id = "unrelated", archiveRequestIds = setOf("different-request"))
+                TimelinePage(listOf(foreign, conflict, saved, message("recent", 10)), null,
+                    recentTurnStartId = "recent", earlierTurnStartIds = listOf(foreign.id, conflict.id, saved.id))
+            }
+        }
+        val workbench = controller(repo, disk)
+        try {
+            workbench.openThread(thread.value)
+            runCurrent()
+            assertEquals(listOf("recent"), workbench.keys())
+            workbench.loadOlderHistory()
+            runCurrent()
+            assertEquals(listOf("archived", "recent"), workbench.keys())
+        } finally { workbench.close() }
+    }
+
     @Test fun `多轮完成后切回会话不会把折叠轮次的本机提问追加到终答下方`() = runTest {
         val rows = (1..3).flatMap { turn ->
             val seq = 2L * turn
